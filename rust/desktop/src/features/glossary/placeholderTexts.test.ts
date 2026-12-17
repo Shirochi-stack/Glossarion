@@ -1,5 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { nextUnusedCondition, placeholderStatus, resetPlaceholder, savePlaceholder, storedConditions, storedTexts } from "./placeholderTexts";
+import {
+  nextUnusedCondition,
+  placeholderStatus,
+  resetPlaceholder,
+  savePlaceholder,
+  setInteractivePlaceholderText,
+  storedConditions,
+  storedTexts,
+} from "./placeholderTexts";
+
+describe("interactive_images_placeholder_texts as PySide6's set_placeholder_text stores it", () => {
+  const iiNames = ["gender_male", "reference_line", "narrator_line"];
+  it("stores known names only and leaves out a text equal to the built-in one", () => {
+    const male = { name: "gender_male", default: "male" };
+    expect(setInteractivePlaceholderText({ narrator_line: "N", bogus: "x", gender_male: 3 }, iiNames, male, "man")).toEqual([
+      "interactive_images_placeholder_texts",
+      { narrator_line: "N", gender_male: "man" },
+    ]);
+    expect(setInteractivePlaceholderText({ gender_male: "man" }, iiNames, male, "male")).toEqual(["interactive_images_placeholder_texts", {}]);
+    expect(setInteractivePlaceholderText(undefined, iiNames, male, "")).toEqual(["interactive_images_placeholder_texts", { gender_male: "" }]);
+  });
+  it("writes reference_line to its own key", () => {
+    expect(setInteractivePlaceholderText({}, iiNames, { name: "reference_line", default: "d" }, "Ref {n}")).toEqual([
+      "interactive_images_reference_line",
+      "Ref {n}",
+    ]);
+  });
+});
 
 const names = ["example", "relations_instruction", "gender_instruction"];
 const example = { name: "example", default: "Example: x", default_conditions: ["!description"] };

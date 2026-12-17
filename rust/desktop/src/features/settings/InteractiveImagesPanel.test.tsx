@@ -204,4 +204,73 @@ describe("InteractiveImagesPanel", () => {
     );
     await waitFor(() => expect(box("Kael").checked).toBe(false));
   });
+
+  it("notes a profile that gives no appearance on its card", async () => {
+    const api = makeApi();
+    api.interactiveReferences.mockImplementation(async () => ({
+      ...refs,
+      characters: [
+        { ...refs.characters[0], appearance_unspecified: true },
+        { name: "Kael", profile: "Tall.", profile_source: "auto", profile_updated: "", user_images: [], drawn_images: [], appearance_unspecified: false },
+      ],
+    }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    await screen.findByLabelText("Profile of Kael");
+    expect(screen.getByTestId("profile-state-Mira").textContent).toBe("Profile: generated · 2026-12-01 · no appearance given");
+    expect(screen.getByTestId("profile-state-Kael").textContent).toBe("Profile: auto");
+  });
+
+  it("edits the placeholder texts and stores them where PySide6 does", async () => {
+    const api = makeApi();
+    const item = (name: string, def: string, text = def) => ({
+      name, default: def, text, stored: text !== def, note: `${name} note`, tokens: ["name"],
+      conditions: [], saved_conditions: [], default_conditions: [], locked: [], options: [], status: [], refinement_only: false,
+    });
+    const items = [
+      item("gender_male", "male"),
+      item("reference_line", "Image {n}: {name}"),
+      item("narrator_line", '{name} tells the story: "I" and "my" in the passages are {name}.'),
+    ];
+    const withPlaceholders = { ...api, interactivePlaceholders: vi.fn(async () => ({ items })) };
+    useSettings.setState({ api: withPlaceholders as unknown as Api, config: { interactive_images_placeholder_texts: { gender_male: "man", bogus: "x" } } });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit placeholder text…" }));
+    expect((await screen.findByTestId("placeholder-note")).textContent).toBe("gender_male note");
+    expect(screen.queryByText(/Active when all of these hold/)).toBeNull();
+    expect(screen.getByTestId("placeholder-status").textContent).toBe("Default text");
+
+    // pick {narrator_line}, edit, Save: the override joins the stored ones (unknown names dropped)
+    fireEvent.click(screen.getByRole("button", { name: "Placeholder" }));
+    fireEvent.click(screen.getByRole("option", { name: "{narrator_line}" }));
+    const editor = screen.getByLabelText("Placeholder text") as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: "{name} is I." } });
+    expect(screen.getByTestId("placeholder-status").textContent).toBe("Default text (unsaved changes)");
+    fireEvent.click(screen.getByRole("button", { name: /^Saved?!?$/ }));
+    await waitFor(() =>
+      expect(useSettings.getState().config.interactive_images_placeholder_texts).toEqual({ gender_male: "man", narrator_line: "{name} is I." }),
+    );
+
+    // Reset to Default only puts the built-in text back in the editor
+    fireEvent.click(screen.getByRole("button", { name: "Reset to Default" }));
+    expect(editor.value).toBe('{name} tells the story: "I" and "my" in the passages are {name}.');
+
+    // reference_line keeps its own key
+    fireEvent.click(screen.getByRole("button", { name: "Placeholder" }));
+    fireEvent.click(screen.getByRole("option", { name: "{reference_line}" }));
+    fireEvent.change(screen.getByLabelText("Placeholder text"), { target: { value: "Ref {n}" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Saved?!?$/ }));
+    await waitFor(() => expect(useSettings.getState().config.interactive_images_reference_line).toBe("Ref {n}"));
+
+    // Reset All to Defaults asks first, then clears the overrides
+    fireEvent.click(screen.getByRole("button", { name: "Reset All to Defaults" }));
+    expect(await screen.findByText("Reset every placeholder text to its default?")).toBeTruthy();
+    const confirmButtons = screen.getAllByRole("button", { name: "Reset All to Defaults" });
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]);
+    await waitFor(() => expect(useSettings.getState().config.interactive_images_placeholder_texts).toEqual({}));
+    expect(useSettings.getState().config.interactive_images_reference_line).toBe("Image {n}: {name}");
+  });
 });

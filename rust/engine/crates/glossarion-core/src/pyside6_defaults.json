@@ -446,6 +446,7 @@
     "interactive_images_reference_min_chars": 3,
     "interactive_images_reference_mode": "characters",
     "interactive_images_resolution": "1K",
+    "interactive_images_skip_unspecified_art": true,
     "interactive_images_skip_without_glossary": true,
     "interactive_images_subjects": "characters",
     "interactive_images_text_model": "",

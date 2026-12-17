@@ -4,7 +4,15 @@ import { ConfirmModal, SelectDropdown } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { Api, PlaceholderEditorItem } from "../../lib/api";
 import { useSettings } from "../../state/settings";
-import { nextUnusedCondition, placeholderStatus, resetPlaceholder, savePlaceholder } from "./placeholderTexts";
+import {
+  II_PLACEHOLDER_TEXTS_KEY,
+  II_REFERENCE_LINE_KEY,
+  nextUnusedCondition,
+  placeholderStatus,
+  resetPlaceholder,
+  savePlaceholder,
+  setInteractivePlaceholderText,
+} from "./placeholderTexts";
 
 function omit<T>(obj: Record<string, T>, key: string): Record<string, T> {
   const next = { ...obj };
@@ -19,8 +27,17 @@ type Confirm = { title: string; message: string; label: string; run: () => void 
  * editable glossary prompt placeholder, edit its text and the conditions under which it is sent,
  * then Save, Reset to Default or Reset All to Defaults. Unsaved edits are kept per placeholder while
  * the dialog is open; closing with unsaved edits asks first.
+ *
+ * `kind="interactive"`: the Interactive Images placeholder texts (interactive_images_gui.py
+ * PlaceholderTextDialog): no conditions; Reset to Default puts the built-in text in the editor
+ * (Save stores it); the texts are stored as PySide6 stores them.
  */
-export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () => void }) {
+export function PlaceholderTextModal({ api, onClose, kind = "glossary" }: {
+  api: Api;
+  onClose: () => void;
+  kind?: "glossary" | "interactive";
+}) {
+  const interactive = kind === "interactive";
   const { config, setValue, flushNow } = useSettings();
   const [items, setItems] = useState<PlaceholderEditorItem[]>([]);
   const [name, setName] = useState<string>("");
@@ -33,7 +50,7 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
   const load = useCallback(
     async (drafts: Record<string, string[]>) => {
       try {
-        const res = await api.glossaryPlaceholders(drafts);
+        const res = interactive ? await api.interactivePlaceholders() : await api.glossaryPlaceholders(drafts);
         setItems(res.items);
         setName((cur) => cur || res.items[0]?.name || "");
         setError("");
@@ -41,7 +58,7 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [api],
+    [api, interactive],
   );
 
   useEffect(() => {
@@ -88,7 +105,13 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
 
   const save = async () => {
     if (!item) return;
-    await store(savePlaceholder(config.glossary_placeholder_texts, names, item, text, conditions));
+    if (interactive) {
+      const [key, value] = setInteractivePlaceholderText(config[II_PLACEHOLDER_TEXTS_KEY], names, item, text);
+      setValue(key, value);
+      await flushNow();
+    } else {
+      await store(savePlaceholder(config.glossary_placeholder_texts, names, item, text, conditions));
+    }
     const restText = omit(textDrafts, item.name);
     const restCond = omit(conditionDrafts, item.name);
     setTextDrafts(restText);
@@ -99,6 +122,10 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
 
   const reset = () => {
     if (!item) return;
+    if (interactive) {
+      setText(item.default);
+      return;
+    }
     setConfirm({
       title: "Placeholder Text",
       message: `Reset {${item.name}} to the built-in default text and conditions?\n\nYour saved text and conditions and any unsaved changes for this placeholder will be removed.`,
@@ -116,6 +143,22 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
   };
 
   const resetAll = () => {
+    if (interactive) {
+      setConfirm({
+        title: "Reset Placeholder Texts",
+        message: "Reset every placeholder text to its default?",
+        label: "Reset All to Defaults",
+        run: async () => {
+          setValue(II_PLACEHOLDER_TEXTS_KEY, {});
+          setValue(II_REFERENCE_LINE_KEY, items.find((i) => i.name === "reference_line")?.default ?? "");
+          await flushNow();
+          setTextDrafts({});
+          await load({});
+          showFlash("All Reset!");
+        },
+      });
+      return;
+    }
     setConfirm({
       title: "Placeholder Text",
       message: `Reset all ${names.length} placeholder texts and conditions to their built-in defaults?\n\nEvery saved text and condition and every unsaved change in this window will be removed.`,
@@ -170,7 +213,7 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
             onChange={setName}
             options={items.map((i) => ({
               value: i.name,
-              label: `{${i.name}}${i.status.some((s) => s.active) ? "" : " (inactive)"}`,
+              label: `{${i.name}}${interactive || i.status.some((s) => s.active) ? "" : " (inactive)"}`,
             }))}
             className="w-80"
           />
@@ -178,6 +221,7 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
         {item && (
           <>
             <p className="text-[11.5px] leading-relaxed text-muted" data-testid="placeholder-note">{item.note}</p>
+            {!interactive && (<>
             <div className="text-[12px] text-fg">Active when all of these hold (no condition: always active):</div>
             <div className="space-y-1.5">
               {conditions.map((c, idx) => {
@@ -229,6 +273,7 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
                 .map((s) => (s.active ? `${s.label}: active` : `${s.label}: inactive (not met: ${s.unmet.join(", ")})`))
                 .join(" · ")}
             </p>
+            </>)}
             <textarea
               aria-label="Placeholder text"
               rows={10}
@@ -242,7 +287,8 @@ export function PlaceholderTextModal({ api, onClose }: { api: Api; onClose: () =
         )}
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <button type="button" className={btn} disabled={!item} onClick={() => void save()}>
+        <button type="button" className={btn} disabled={!item} onClick={() => void save()}
+          title={interactive ? "Save this placeholder's text" : undefined}>
           {flash === "Saved!" ? <Check size={12} className="text-ok" /> : <Save size={12} />} {flash === "Saved!" ? "Saved!" : "Save"}
         </button>
         <button type="button" className={btn} disabled={!item} onClick={reset}>
