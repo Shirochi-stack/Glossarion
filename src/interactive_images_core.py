@@ -3381,9 +3381,12 @@ def profile_request_text(settings, name, entry_text, gender_text, passages, narr
 def reference_request_text(settings, name, entry_text, profile, picked=()):
     """The reference-art request: the reference prompt with ``{art_style}``, ``{character_name}``,
     ``{glossary_entry}``, ``{character_profile}`` and ``{reference_list}`` (``picked``: :func:`own_art_references`,
-    written like the chapter image request's list); a line whose placeholder is empty is removed."""
+    written like the chapter image request's list); a line whose placeholder is empty is removed. With an
+    art-style picture attached (a ``None`` name in ``picked``) the ``{art_style}`` line is left out: any style
+    words, even plain "Anime illustration", pulled the drawing to a generic look instead of the picture's own."""
+    style_picture = any(who is None for who, _path in picked or ())
     return fill_placeholders(settings.reference_prompt, {
-        'art_style': settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
+        'art_style': '' if style_picture else settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
         'character_profile': profile_prompt_text(profile),
         'reference_list': reference_list_text(picked, settings.reference_line,
                                               placeholder_text(settings, 'style_reference')),

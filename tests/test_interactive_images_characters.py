@@ -277,11 +277,15 @@ def test_the_reference_list_expands_like_a_chapter_request_and_is_removed_when_e
     settings = core.settings_from_config({})
     picked = [(None, 'references/style_1.png'), ('Hana', 'references/hana_1.png')]
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.', picked)
-    assert text == ("Art style: Anime illustration\nCharacter reference sheet of Mira: the same "
+    # an art-style picture is attached: the Art style text line is left out (the picture sets the style)
+    assert text == ("Character reference sheet of Mira: the same "
                     "character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nFace visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\nMira: a young mage\n"
                     "Appearance: Tall.\nImage 1: art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours\nImage 2: Hana")
     assert core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.') == core.reference_request_text(
         settings, 'Mira', 'Mira: a young mage', 'Tall.', []) and not text.endswith('\n')
+    # only other characters' pictures: the Art style line stays
+    assert core.reference_request_text(settings, 'Mira', '', 'Tall.', [('Hana', 'references/hana_1.png')]).startswith(
+        'Art style: Anime illustration\n')
 
 
 def test_own_art_references_are_the_style_images_then_other_characters_user_images_never_drawn_ones():

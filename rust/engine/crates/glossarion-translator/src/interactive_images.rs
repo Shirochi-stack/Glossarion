@@ -2379,10 +2379,13 @@ pub fn reference_request_text(
 ) -> String {
     let mut drop: Vec<&str> = LINE_DROP_PLACEHOLDERS.to_vec();
     drop.push("reference_list");
+    // An art-style picture attached (a `None` name in `picked`): the Art style line is left out, since any style
+    // words, even plain "Anime illustration", pulled the drawing to a generic look instead of the picture's own.
+    let style_picture = picked.iter().any(|(who, _)| who.is_none());
     fill_placeholders(
         &s.reference_prompt,
         &[
-            ("art_style", s.art_style.clone()),
+            ("art_style", if style_picture { String::new() } else { s.art_style.clone() }),
             ("character_name", name.to_string()),
             ("glossary_entry", entry_text.to_string()),
             ("character_profile", profile.trim().to_string()),
@@ -5160,9 +5163,15 @@ mod tests {
             )
         );
         let picked = vec![(None, "references/style_1.png".to_string()), (Some("Hana".to_string()), "references/hana_1.png".to_string())];
-        assert!(reference_request_text(&s, "Mira", "Mira: a young mage", "Tall.", &picked).ends_with(
+        let with_style = reference_request_text(&s, "Mira", "Mira: a young mage", "Tall.", &picked);
+        assert!(with_style.ends_with(
             "Appearance: Tall.\nImage 1: art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours\nImage 2: Hana"
         ));
+        // an art-style picture is attached: the Art style text line is left out (the picture sets the style)
+        assert!(with_style.starts_with("Character reference sheet of Mira"));
+        // only other characters' pictures: the Art style line stays
+        let others = vec![(Some("Hana".to_string()), "references/hana_1.png".to_string())];
+        assert!(reference_request_text(&s, "Mira", "", "Tall.", &others).starts_with("Art style: Anime illustration\n"));
         assert_eq!(
             s.placeholder_text("style_reference"),
             "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours"
