@@ -1825,6 +1825,8 @@ Critical refinement rules:
 - {surname_tracking_instruction}
 - Reject useless entries where raw_name and translated_name are essentially the same word or duplicate text.
 - Do not invent entries, translations, genders, descriptions, aliases, or facts that are not present in the provided glossary content.
+- In the description column, fix pronouns that contradict a character's gender column and translate the same name or term the same way everywhere.
+- {relations_linking_instruction}
 - If two entries conflict, keep the more specific and translation-useful one.
 - Keep active custom entry types separate; do not move entries into another type unless the current entry type is plainly wrong.
 
@@ -1833,11 +1835,77 @@ Return only the refined glossary content. Do not include markdown, explanations,
 /// Expand `{surname_tracking_instruction}` (and `{{...}}`) in a Glossary Refinement prompt
 /// (`_apply_surname_tracking_placeholder`): PySide6's text, or the user's ("Edit placeholder text"),
 /// while its conditions hold (built in: an enabled Surnames entry type exists).
+#[cfg(test)]
 fn apply_surname_tracking_placeholder(prompt: &str, config: &ConfigStore) -> String {
     glossarion_core::glossary_prompt::apply_surname_tracking_placeholder(
         prompt,
         &crate::glossary_settings::prompt_settings(config),
     )
+}
+
+/// The refinement prompt placeholders `_render_prompt_placeholders` expands from the settings:
+/// `{surname_tracking_instruction}`, then `{relations_linking_instruction}`
+/// (`_apply_relations_linking_placeholder`: the stored or built-in text with `{field}` = the
+/// relations column while the Relations Tracker is on; its line is removed otherwise).
+fn apply_refinement_rule_placeholders(prompt: &str, config: &ConfigStore) -> String {
+    let settings = crate::glossary_settings::prompt_settings(config);
+    let prompt = glossarion_core::glossary_prompt::apply_surname_tracking_placeholder(prompt, &settings);
+    glossarion_core::glossary_prompt::apply_relations_linking_placeholder(&prompt, &settings)
+}
+
+/// `_with_tracker_relations`: the relations column `field` of every entry holds what the glossary's
+/// Relations Tracker knows (empty when nothing).
+fn with_tracker_relations(
+    terms: &mut [glossarion_core::glossary::GlossaryTerm],
+    field: &str,
+    settings: &glossarion_core::glossary_prompt::GlossaryPromptSettings,
+    glossary_path: &Path,
+) {
+    use glossarion_core::relations_links as links;
+    let cells = links::refinement_cells_for_glossary(glossary_path);
+    for t in terms {
+        t.extra.retain(|k, _| !settings.is_relations_field(k));
+        let cell = cells.get(&links::tracker_key(&t.source)).cloned().unwrap_or_default();
+        t.extra.insert(field.to_string(), cell);
+    }
+}
+
+/// `_record_refinement_relations`: record the relations cells of the refined `terms` in the
+/// Relations Tracker of the glossary at `glossary_path`, then take the column off the terms (the
+/// glossary file never holds it). Returns the log line, if any.
+fn record_refinement_relations(
+    terms: &mut [NewGlossaryTerm],
+    settings: &glossarion_core::glossary_prompt::GlossaryPromptSettings,
+    glossary_path: &Path,
+) -> Option<(&'static str, String)> {
+    use glossarion_core::relations_links as links;
+    let rows: Vec<links::RefinementRow> = terms
+        .iter()
+        .map(|t| links::RefinementRow {
+            raw_name: t.source.clone(),
+            translated_name: t.translation.clone(),
+            cell: t
+                .extra
+                .iter()
+                .find(|(k, v)| settings.is_relations_field(k) && !v.trim().is_empty())
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    for t in terms.iter_mut() {
+        t.extra.retain(|k, _| !settings.is_relations_field(k));
+    }
+    match links::record_refinement_links_for_glossary(glossary_path, &rows) {
+        Ok(stats) if stats.new > 0 => Some((
+            "info",
+            format!("🔗 Relations tracker: glossary refinement linked {} new pair(s).", stats.new),
+        )),
+        Ok(_) => None,
+        Err(e) => Some((
+            "warn",
+            format!("⚠️ Could not record the relations glossary refinement returned: {e}"),
+        )),
+    }
 }
 fn refinement_type_key(value: &str) -> String {
     let key = value.trim().to_lowercase();
@@ -2338,11 +2406,18 @@ pub async fn run_glossary_refinement(
         .get_str_any(&["glossary_refinement_system_prompt", "glossary_refinement_prompt"])
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_REFINEMENT_SYSTEM_PROMPT.to_string());
-    let raw_system_prompt = apply_surname_tracking_placeholder(&raw_system_prompt, config);
+    let raw_system_prompt = apply_refinement_rule_placeholders(&raw_system_prompt, config);
     let user_prompt_template = config
         .get_str("glossary_refinement_user_prompt")
         .unwrap_or_default();
-    let user_prompt_template = apply_surname_tracking_placeholder(&user_prompt_template, config);
+    let user_prompt_template = apply_refinement_rule_placeholders(&user_prompt_template, config);
+    // With the Relations Tracker on, the relations column is sent filled from the tracker (the
+    // glossary file never holds it) and the links refinement adds are recorded back
+    // (`_refinement_relations_field` / `_with_tracker_relations` / `_record_refinement_relations`).
+    let prompt_settings = crate::glossary_settings::prompt_settings(config);
+    let relations_field = prompt_settings
+        .relations_tracker
+        .then(|| prompt_settings.relations_field());
     let delimiter = if prompt_requests_unit_separator(&raw_system_prompt, &user_prompt_template) {
         '\u{001F}'
     } else {
@@ -2423,6 +2498,10 @@ pub async fn run_glossary_refinement(
             None,
         );
         return Ok((before_count, before_count));
+    }
+
+    if let Some(field) = &relations_field {
+        with_tracker_relations(&mut to_refine, field, &prompt_settings, &gpath);
     }
 
     // Group entries by canonical category key while preserving display label
@@ -2802,6 +2881,9 @@ pub async fn run_glossary_refinement(
             let target_lang = target_lang.clone();
             let active_entries_str = active_entries_str.clone();
             let rotators_ref = &rotators;
+            let records_relations = relations_field.is_some();
+            let prompt_settings = &prompt_settings;
+            let gpath = &gpath;
 
             async move {
                 let delim_str = if delimiter == '\u{001F}' { "\\x1F" } else { "," };
@@ -2954,7 +3036,7 @@ pub async fn run_glossary_refinement(
                     ));
                 }
 
-                let (parsed_terms, fmt) = parse_refinement_response(
+                let (mut parsed_terms, fmt) = parse_refinement_response(
                     &res.response.text,
                     &as_strs(&chunk.columns),
                     delimiter,
@@ -2979,6 +3061,21 @@ pub async fn run_glossary_refinement(
                         Some("empty_or_invalid_response".into()),
                     ))
                 } else {
+                    if records_relations {
+                        if let Some((level, line)) =
+                            record_refinement_relations(&mut parsed_terms, prompt_settings, gpath)
+                        {
+                            bus.log_stage(
+                                job_id,
+                                &book.id,
+                                "glossary",
+                                level,
+                                "glossary_refine_relations",
+                                line,
+                                None,
+                            );
+                        }
+                    }
                     bus.log_stage(
                         job_id,
                         &book.id,
@@ -3065,6 +3162,12 @@ pub async fn run_glossary_refinement(
         .flatten()
         .collect();
     refined_terms.extend(refined_only_terms.iter().cloned());
+    if relations_field.is_some() {
+        // the relations column is never saved in the glossary (kept-original chunks still carry it)
+        for t in &mut refined_terms {
+            t.extra.retain(|k, _| !prompt_settings.is_relations_field(k));
+        }
+    }
 
     // Persist per-type refinement completion/failure records with output identity hashes
     for (t_key, display) in &display_by_key {
@@ -3292,6 +3395,122 @@ mod settings_tests {
         );
         // The built-in prompt has the placeholder, as Glossarion's.
         assert!(DEFAULT_REFINEMENT_SYSTEM_PROMPT.contains("- {surname_tracking_instruction}\n"));
+    }
+
+    const GENDER_LINE: &str = "- In the description column, fix pronouns that contradict a character's gender column and translate the same name or term the same way everywhere.";
+
+    /// The built-in Refinement system prompt is PySide6's (`DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT`,
+    /// copied into pyside6_defaults.json by rust/scripts/sync_settings_defaults.py).
+    #[test]
+    fn default_refinement_prompt_is_pyside6s() {
+        let defaults: Value =
+            serde_json::from_str(include_str!("../../glossarion-core/src/pyside6_defaults.json")).unwrap();
+        let pyside6 = defaults
+            .as_object()
+            .and_then(|m| m.values().find_map(|v| v.get("glossary_refinement_system_prompt")).or_else(|| m.get("glossary_refinement_system_prompt")))
+            .and_then(Value::as_str)
+            .expect("pyside6_defaults.json has the refinement prompt");
+        assert_eq!(DEFAULT_REFINEMENT_SYSTEM_PROMPT, pyside6);
+        // test_default_prompt_has_the_gender_line_and_the_linking_placeholder_line
+        assert_eq!(
+            DEFAULT_REFINEMENT_SYSTEM_PROMPT
+                .matches(&format!("{GENDER_LINE}\n- {{relations_linking_instruction}}\n"))
+                .count(),
+            1
+        );
+        assert!(DEFAULT_REFINEMENT_SYSTEM_PROMPT.contains(&format!("content.\n{GENDER_LINE}")));
+        assert_eq!(DEFAULT_REFINEMENT_SYSTEM_PROMPT.chars().count(), 1560);
+    }
+
+    #[test]
+    fn linking_line_follows_the_relations_tracker() {
+        // off: the line is removed, the gender line is always sent
+        let off = apply_refinement_rule_placeholders(DEFAULT_REFINEMENT_SYSTEM_PROMPT, &cfg_with(&[]));
+        assert!(!off.contains("relations_linking_instruction") && !off.contains("same character"));
+        assert!(off.contains(&format!("{GENDER_LINE}\n- If two entries conflict")));
+        // on: the built-in text naming the relations column
+        let on = cfg_with(&[
+            ("glossary_enable_relations_tracker", Value::Bool(true)),
+            ("glossary_relations_field_name", Value::String("links".into())),
+        ]);
+        let text = glossarion_core::glossary_prompt::spec().texts["relations_linking_instruction"].replace("{field}", "links");
+        let out = apply_refinement_rule_placeholders(DEFAULT_REFINEMENT_SYSTEM_PROMPT, &on);
+        assert!(out.contains(&format!("{GENDER_LINE}\n- {text}\n- If two")));
+        // no migration: a saved older default is sent as it is
+        let old = DEFAULT_REFINEMENT_SYSTEM_PROMPT.replace(&format!("{GENDER_LINE}\n- {{relations_linking_instruction}}\n"), "");
+        assert_eq!(old.chars().count(), 1379);
+        let sent = apply_refinement_rule_placeholders(&old, &on);
+        assert!(!sent.contains(GENDER_LINE) && !sent.contains("same character"));
+    }
+
+    /// test_refinement_sends_the_tracker_relations_and_records_the_links_it_adds: the request rows
+    /// carry the tracker's relations, the links the response adds are recorded and the column is
+    /// never kept in the glossary.
+    #[test]
+    fn refinement_sends_the_tracker_relations_and_records_the_links_it_adds() {
+        use glossarion_core::relations_links as links;
+        let tmp = tempfile::tempdir().unwrap();
+        let gpath = tmp.path().join("glossary.csv");
+        let tracker = serde_json::json!({"version": 1, "entries": {
+            "김민수": {"raw_name": "김민수", "translated_name": "Kim Min-su", "relations": {
+                "김민지": {"target_raw": "김민지", "occurrences": [
+                    {"label": "Older Sister", "chapter_index": 2, "chapter_num": 3, "chapter_file": "ch003.xhtml"}]}}},
+            "검후": {"raw_name": "검후", "relations": {}, "descriptions": [
+                {"text": "Kim Min-ji's title", "chapter_index": 6, "chapter_num": 7, "chapter_file": "ch007.xhtml"}]}
+        }});
+        std::fs::write(links::tracker_path_for_glossary(&gpath), tracker.to_string()).unwrap();
+        let cfg = cfg_with(&[
+            ("glossary_enable_relations_tracker", Value::Bool(true)),
+            ("custom_glossary_fields", serde_json::json!(["description", "relations"])),
+        ]);
+        let settings = crate::glossary_settings::prompt_settings(&cfg);
+        let term = |raw: &str, tr: &str, gender: &str, note: &str| glossarion_core::glossary::GlossaryTerm {
+            id: 0,
+            book_id: "b".into(),
+            source: raw.into(),
+            translation: tr.into(),
+            category: "character".into(),
+            gender: gender.into(),
+            aliases: vec![],
+            note: note.into(),
+            auto_inject: true,
+            occurrences: 1,
+            first_chapter: String::new(),
+            extra: Default::default(),
+        };
+        let mut entries = vec![
+            term("김민지", "Kim Min-ji", "female", "A swordswoman"),
+            term("김민수", "Kim Min-su", "male", "Her brother"),
+            term("검후", "Sword Empress", "female", "Kim Min-ji's title"),
+        ];
+        with_tracker_relations(&mut entries, &settings.relations_field(), &settings, &gpath);
+        let fields = glossarion_core::glossary_output::persisted_custom_fields(&cfg);
+        let cols_owned = refinement_columns(&entries, &fields);
+        assert_eq!(cols_owned, ["type", "raw_name", "translated_name", "gender", "description", "relations"]);
+        let cols = as_strs(&cols_owned);
+        let payload = serialize_refinement_rows(&entries, &cols, ',');
+        let lines: Vec<&str> = payload.lines().collect();
+        assert_eq!(lines[0], "character,김민지,Kim Min-ji,female,A swordswoman,김민수: Older Sister");
+        assert_eq!(lines[1], "character,김민수,Kim Min-su,male,Her brother,");
+        assert_eq!(lines[2], "character,검후,Sword Empress,female,Kim Min-ji's title,");
+
+        let response = format!("{}\n{}\n{}", lines[0], lines[1], "character,검후,Sword Empress,female,Kim Min-ji's title,김민지: Title");
+        let (mut parsed, _) = parse_refinement_response(&response, &cols, ',');
+        assert_eq!(parsed[2].extra.get("relations").map(String::as_str), Some("김민지: Title"));
+        let log = record_refinement_relations(&mut parsed, &settings, &gpath);
+        assert_eq!(log, Some(("info", "🔗 Relations tracker: glossary refinement linked 1 new pair(s).".to_string())));
+        assert!(parsed.iter().all(|t| !t.extra.contains_key("relations")));
+
+        let back = links::load_for_glossary(&gpath).unwrap();
+        let link = &back["entries"]["김민지"]["relations"]["검후"];
+        assert_eq!(link["occurrences"][0]["label"], "Title");
+        assert_eq!(link["occurrences"][0]["chapter_num"], 7);
+        assert_eq!(link["same_character"], true);
+        assert_eq!(back["entries"]["김민수"]["relations"]["김민지"]["occurrences"].as_array().unwrap().len(), 1);
+        // the next refinement sends the link on 검후's row
+        let mut again = vec![term("검후", "Sword Empress", "female", "")];
+        with_tracker_relations(&mut again, "relations", &settings, &gpath);
+        assert_eq!(again[0].extra["relations"], "김민지: Title");
     }
 
     #[test]

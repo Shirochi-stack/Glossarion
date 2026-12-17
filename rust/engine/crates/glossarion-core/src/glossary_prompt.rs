@@ -926,6 +926,29 @@ pub fn apply_surname_tracking_placeholder(prompt: &str, s: &GlossaryPromptSettin
     expand_line_placeholder(&prompt, PH, &text)
 }
 
+/// `glossary_refinement.relations_linking_instruction_text`: the stored or built-in text with
+/// `{field}` = the relations column's name while its conditions hold (always: the Relations Tracker
+/// is on), else "" (its line is removed).
+pub fn relations_linking_instruction_text(s: &GlossaryPromptSettings) -> String {
+    if !Facts::new(s, PromptMode::Balanced).met("relations_linking_instruction") {
+        return String::new();
+    }
+    s.placeholder_text("relations_linking_instruction")
+        .replace("{field}", &s.relations_field())
+}
+
+/// `glossary_refinement._apply_relations_linking_placeholder`: expand
+/// `{relations_linking_instruction}` (and `{{...}}`); an empty expansion removes its line.
+pub fn apply_relations_linking_placeholder(prompt: &str, s: &GlossaryPromptSettings) -> String {
+    const PH: &str = "{relations_linking_instruction}";
+    if !prompt.contains(PH) {
+        return prompt.to_string();
+    }
+    let text = relations_linking_instruction_text(s);
+    let prompt = expand_line_placeholder(prompt, &format!("{{{PH}}}"), &text);
+    expand_line_placeholder(&prompt, PH, &text)
+}
+
 // ── The Placeholder Text editor (GlossaryManager_GUI._open_placeholder_text_dialog) ─────────────────
 // The editor's own UI texts, word for word from `extract_glossary_from_epub.py` (`_LINE_NOTE`,
 // `_INLINE_NOTE`, `_EDITABLE_PLACEHOLDERS`, `_CONDITION_PHRASES`, `CONDITION_LABELS`). They are shown
@@ -938,7 +961,7 @@ const INLINE_NOTE: (&str, &str) = (
 );
 
 /// `_EDITABLE_PLACEHOLDERS`: (name, note parts) in the order of the placeholder line.
-pub const EDITABLE_PLACEHOLDERS: [(&str, (&str, &str)); 12] = [
+pub const EDITABLE_PLACEHOLDERS: [(&str, (&str, &str)); 13] = [
     ("description_mandatory", LINE_NOTE),
     ("description_detailed", LINE_NOTE),
     ("description_in_language", INLINE_NOTE),
@@ -963,10 +986,17 @@ pub const EDITABLE_PLACEHOLDERS: [(&str, (&str, &str)); 12] = [
         ),
     ),
     ("surname_tracking_instruction", LINE_NOTE),
+    (
+        "relations_linking_instruction",
+        (
+            "; its line is removed otherwise.",
+            " An empty text removes the line. Token: {field} (the relations column name).",
+        ),
+    ),
 ];
 
 /// `REFINEMENT_ONLY_PLACEHOLDERS`: placeholders of the Glossary Refinement prompts only.
-pub const REFINEMENT_ONLY_PLACEHOLDERS: [&str; 1] = ["surname_tracking_instruction"];
+pub const REFINEMENT_ONLY_PLACEHOLDERS: [&str; 2] = ["surname_tracking_instruction", "relations_linking_instruction"];
 
 /// The flag conditions in the order of `CONDITION_LABELS`: (condition, sentence part, picker label).
 const CONDITION_TEXTS: [(&str, &str, &str); 8] = [
@@ -1152,9 +1182,21 @@ mod tests {
         let s = GlossaryPromptSettings::default();
         let items = placeholder_editor_items(&s, &Map::new());
         let names: Vec<&str> = items.iter().map(|i| i["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 13);
         assert_eq!(names[0], "description_mandatory");
         assert_eq!(names[11], "surname_tracking_instruction");
+        assert_eq!(names[12], "relations_linking_instruction");
+        // test_refinement_relations_linking.py::test_placeholder_is_refinement_only_and_locked_to_the_tracker
+        assert_eq!(items[12]["locked"], serde_json::json!(["relations"]));
+        assert_eq!(items[12]["refinement_only"], true);
+        assert_eq!(
+            items[12]["default"],
+            "Entries that the descriptions show are the same character (nicknames, titles, aliases) get a note in the `{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias), so they are linked."
+        );
+        assert_eq!(
+            items[12]["note"],
+            "Glossary Refinement prompts: active when the Relations Tracker is on (Minimal: and its Include Relations Column); its line is removed otherwise. An empty text removes the line. Token: {field} (the relations column name)."
+        );
         // placeholder_note('description_mandatory') in PySide6
         assert_eq!(
             items[0]["note"],
@@ -1292,6 +1334,41 @@ mod tests {
             apply_surname_tracking_placeholder(rule, &s),
             "- Remove generic entries.\n- Mine.\n- Reject useless entries."
         );
+    }
+
+    /// test_refinement_relations_linking.py: the line is removed with the tracker off, names the
+    /// relations column with it on, and a stored text (or an empty one) is used.
+    #[test]
+    fn relations_linking_rule_follows_the_tracker_and_the_stored_text() {
+        let rule = "- A.\n- {relations_linking_instruction}\n- B.";
+        let mut s = GlossaryPromptSettings::from_lookup(|_| None);
+        assert_eq!(apply_relations_linking_placeholder(rule, &s), "- A.\n- B.");
+        s.relations_tracker = true;
+        s.relations_field_setting = "links".into();
+        let text = spec().texts["relations_linking_instruction"].replace("{field}", "links");
+        assert!(text.contains("`links` column"));
+        assert_eq!(apply_relations_linking_placeholder(rule, &s), format!("- A.\n- {text}\n- B."));
+        assert_eq!(
+            apply_relations_linking_placeholder("- A.\n- {{relations_linking_instruction}}\n- B.", &s),
+            format!("- A.\n- {text}\n- B.")
+        );
+        s.relations_field_setting = String::new();
+        s.placeholder_texts = serde_json::json!({"relations_linking_instruction": "Link in {field}."})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(relations_linking_instruction_text(&s), "Link in relations.");
+        assert_eq!(apply_relations_linking_placeholder(rule, &s), "- A.\n- Link in relations.\n- B.");
+        // the tracker condition is locked: stored conditions without it keep it
+        s.placeholder_texts = serde_json::json!({
+            "relations_linking_instruction": "",
+            "@conditions": {"relations_linking_instruction": []}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(s.placeholder_conditions("relations_linking_instruction"), ["relations"]);
+        assert_eq!(apply_relations_linking_placeholder(rule, &s), "- A.\n- B.");
     }
 
     #[test]
