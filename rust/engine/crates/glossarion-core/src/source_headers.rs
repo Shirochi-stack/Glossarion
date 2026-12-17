@@ -164,9 +164,9 @@ fn read_mapping(epub: &Path) -> Option<SourceHeaderMapping> {
         // no OPF spine: the content files in alphabetical order
         let mut names: Vec<String> = zip
             .file_names()
+            .filter_map(|n| n.ok().map(|c| c.into_owned()))
             .filter(|n| (n.ends_with(".html") || n.ends_with(".xhtml") || n.ends_with(".htm")) && !n.starts_with("__MACOSX"))
             .filter(|n| !is_skipped_nav_name(n.rsplit('/').next().unwrap_or(n)))
-            .map(String::from)
             .collect();
         names.sort();
         names

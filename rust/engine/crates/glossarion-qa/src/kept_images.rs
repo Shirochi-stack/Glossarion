@@ -233,7 +233,8 @@ fn source_image_names(source: &Path) -> HashSet<String> {
     let Ok(file) = std::fs::File::open(source) else { return HashSet::new() };
     let Ok(zip) = zip::ZipArchive::new(file) else { return HashSet::new() };
     zip.file_names()
-        .map(|n| n.rsplit('/').next().unwrap_or(n).to_string())
+        .filter_map(|n| n.ok())
+        .map(|n| n.rsplit('/').next().unwrap_or(&n).to_string())
         .filter(|b| is_image_name(b))
         .map(|b| casefold(&b))
         .collect()
