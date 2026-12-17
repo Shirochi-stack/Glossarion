@@ -3386,6 +3386,9 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 if not isinstance(chapter_info, dict):
                     continue
                 status = str(chapter_info.get("status", "")).lower()
+                # An ignored QA failure counts as completed: never retried.
+                if status == "qa_failed" and chapter_info.get("qa_ignored"):
+                    continue
                 if foreign_character_only and not self._entry_has_foreign_character_qa_failure(chapter_info):
                     continue
                 issues = chapter_info.get("qa_issues_found") or []

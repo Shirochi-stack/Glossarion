@@ -607,6 +607,12 @@ def test_library_core_is_moved_verbatim_and_reexported():
         # 2026-11-02: an OPF href is a URL, decoded when read
         "_count_epub_spine_items": ("href = item.get('href', '')", "href = unquote(item.get('href', ''))"),
         "_parse_epub_details": ("os.path.basename(href)", "os.path.basename(unquote(href))"),
+        # 2026-12-17: an ignored QA failure counts as completed in the Library summary
+        "_read_progress_summary": (
+            "status = 'qa_failed'\n        if status == 'completed' and output_folder_ok:",
+            "status = 'qa_failed'\n        if status == 'qa_failed' and str(ch.get('status') or '').lower() == 'qa_failed'"
+            " and ch.get('qa_ignored'):\n            status = 'completed'\n"
+            "        if status == 'completed' and output_folder_ok:"),
     }
     moved = {name: text for name, text in defined.items() if name in legacy_defs}
     assert set(moved) <= set(library_core.__all__)

@@ -254,6 +254,7 @@ pub fn refresh_chapter_rows(db: &Db, progress: &ProgressStore, config: &ConfigSt
                     refined_at: None,
                     refinement_error: String::new(),
                     unrefined_backup_file: String::new(),
+                    qa_ignored: false,
                 })?;
                 report.added += 1;
             }
@@ -343,6 +344,7 @@ mod tests {
                     refined_at: None,
                     refinement_error: String::new(),
                     unrefined_backup_file: String::new(),
+                    qa_ignored: false,
                 })
                 .unwrap();
         }

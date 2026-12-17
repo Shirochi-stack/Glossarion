@@ -494,6 +494,7 @@ def test_row_actions_mirror_the_context_menu(epub_fixture, tmp_path):
         "📋 Copy QA issue": "copy_qa", "📖 Open in EPUB reader": "open_reader",
         "🔁 Retranslate Selected": "retranslate", "⚠️ Resolve QA issue": "resolve_qa",
         "🖼️ Insert Missing Image": "insert_missing_image", "🧹 Remove QA Failed Mark": "remove_qa",
+        "🙈 Ignore QA failure": "ignore_qa", "👁️ Unignore": "unignore_qa",
         "🧽 Remove Pending Mark": "remove_pending", "⭐ Remove refinement status": "remove_refinement",
         "Restore In Progress Status": "restore_in_progress",
     }
@@ -506,7 +507,15 @@ def test_row_actions_mirror_the_context_menu(epub_fixture, tmp_path):
 
         class Recorder(QMenu):
             def exec(self, *args, **kwargs):
-                seen.extend(action.text() for action in self.actions())
+                for action in self.actions():
+                    text = action.text()
+                    # Ignore QA failure / Unignore are always listed, enabled when a
+                    # selected row qualifies, with the count of those rows.
+                    if text.startswith("🙈 Ignore QA failure"):
+                        text = "🙈 Ignore QA failure" if action.isEnabled() else ""
+                    elif text.startswith("👁️ Unignore"):
+                        text = "👁️ Unignore" if action.isEnabled() else ""
+                    seen.append(text)
                 return None
 
         original = module.QMenu

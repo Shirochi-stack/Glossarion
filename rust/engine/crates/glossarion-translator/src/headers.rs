@@ -1307,6 +1307,7 @@ mod tests {
             refined_at: None,
             refinement_error: String::new(),
             unrefined_backup_file: String::new(),
+            qa_ignored: false,
         }
     }
 

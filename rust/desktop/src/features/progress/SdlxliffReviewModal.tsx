@@ -320,6 +320,8 @@ const STATUS_TEXT: Record<string, string> = {
   yellow: "text-amber-500",
   purple: "text-violet-400",
   red: "text-rose-500",
+  // An ignored QA failure (treated as completed)
+  pink: "text-qa-ignored",
 };
 
 const STATUS_BORDER: Record<string, string> = {

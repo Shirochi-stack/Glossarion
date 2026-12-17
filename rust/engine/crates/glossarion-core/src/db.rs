@@ -201,6 +201,7 @@ impl Db {
                     qa_failed INTEGER NOT NULL DEFAULT 0,
                     qa_issues_json TEXT NOT NULL DEFAULT '[]',
                     qa_issue_previews_json TEXT NOT NULL DEFAULT '[]',
+                    qa_ignored INTEGER NOT NULL DEFAULT 0,
                     content_hash TEXT NOT NULL DEFAULT '',
                     refinement_status TEXT NOT NULL DEFAULT '',
                     refined_at INTEGER,
@@ -351,6 +352,8 @@ impl Db {
                 "TEXT NOT NULL DEFAULT '[]'",
             )?;
             ensure_column(c, "chapters", "content_hash", "TEXT NOT NULL DEFAULT ''")?;
+            // "Ignore QA failure": a qa_failed chapter the user accepted (treated as completed).
+            ensure_column(c, "chapters", "qa_ignored", "INTEGER NOT NULL DEFAULT 0")?;
             ensure_column(c, "chapters", "refinement_model", "TEXT NOT NULL DEFAULT ''")?;
             ensure_column(
                 c,
@@ -513,7 +516,7 @@ impl Db {
     pub fn book_failed_count(&self, book_id: &str) -> i64 {
         self.with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT COUNT(*) FROM chapters WHERE book_id = ?1 AND (status IN ('failed', 'error', 'qa_failed') OR qa_failed != 0)",
+                "SELECT COUNT(*) FROM chapters WHERE book_id = ?1 AND (status IN ('failed', 'error', 'qa_failed') OR qa_failed != 0) AND NOT (status = 'qa_failed' AND qa_ignored != 0)",
             )?;
             let count: i64 = stmt.query_row(params![book_id], |r| r.get(0))?;
             Ok(count)

@@ -149,6 +149,14 @@ def progress_pending_translation_count(owner, rows, data=None):
     )
 
 
+def progress_qa_ignored_count(owner, rows, data=None):
+    """Rows whose QA failure is ignored (the pink 'QA ignored' legend; they also count as Completed)."""
+    return sum(
+        1 for info in rows or []
+        if isinstance(info, dict) and owner._progress_display_status(info, data) == 'qa_ignored'
+    )
+
+
 def _sync_parent_chunk_qa_summary(prog, parent_key, chunk_key, output_dir=None):
     """Mirror aggregate child QA state without failing the parent chapter."""
     if not isinstance(prog, dict):
@@ -209,10 +217,28 @@ def _pending_mark_output_path(info, output_dir):
     return path if os.path.isfile(path) else None
 
 
+#: Progress-entry flag of a QA failure the user chose to ignore. The entry keeps
+#: ``status: "qa_failed"`` and every QA field next to it, so unignoring gives back
+#: exactly the QA-failed row; while it is set the chapter counts as completed.
+QA_IGNORED_FIELD = "qa_ignored"
+
 _QA_MARK_FIELDS = (
     "qa_issues", "qa_timestamp", "qa_issues_found", "qa_issue_previews",
-    "duplicate_confidence", "failure_reason", "error_message",
+    "duplicate_confidence", "failure_reason", "error_message", QA_IGNORED_FIELD,
 )
+
+
+def progress_entry_is_qa_ignored(entry):
+    """Whether a progress entry is a QA failure marked as ignored.
+
+    The flag only counts while the entry is still ``qa_failed``: a QA scan that
+    passes the chapter or a new translation of it ends the ignore.
+    """
+    return (
+        isinstance(entry, dict)
+        and bool(entry.get(QA_IGNORED_FIELD))
+        and str(entry.get("status") or "").strip().lower() == "qa_failed"
+    )
 _CHUNK_QA_MIRROR_FIELDS = (
     "has_chunk_qa_failures", "chunk_qa_summary", "chunk_qa_issues_found",
 )
@@ -942,8 +968,8 @@ def _select_progress_entry_for_display(entries, display_status=None):
                 score += 100
             if _progress_entry_refined_for_display(entry):
                 score += 50
-        elif desired in ('failed', 'qa_failed'):
-            if status == desired:
+        elif desired in ('failed', 'qa_failed', 'qa_ignored'):
+            if status == desired or (desired == 'qa_ignored' and progress_entry_is_qa_ignored(entry)):
                 score += 100
             elif status in ('failed', 'qa_failed', 'error'):
                 score += 80
@@ -976,6 +1002,7 @@ PM_STATUS_ICONS = {
     'merged': '🔗',
     'failed': '❌',
     'qa_failed': '❌',
+    'qa_ignored': '🙈',
     'refine_failed': '💀',
     'in_progress': '🔄',
     'pending': '❓',
@@ -992,6 +1019,7 @@ PM_STATUS_LABELS = {
     'merged': 'Merged',
     'failed': 'Failed',
     'qa_failed': 'QA Failed',
+    'qa_ignored': 'QA Failed (ignored)',
     'refine_failed': 'Refine Failed',
     'in_progress': 'In Progress',
     'pending': 'Pending',
@@ -1008,6 +1036,8 @@ PM_STATUS_COLORS = {
     'merged': '#17a2b8',
     'failed': 'red',
     'qa_failed': 'red',
+    # a QA failure the user ignored: counts as completed, keeps its QA message
+    'qa_ignored': '#f9a8d4',
     'refine_failed': '#7f5f00',
     'not_translated': '#2b6cb0',
     'not_refined': '#8a63d2',
@@ -1025,13 +1055,15 @@ STATUS_VOCAB = {
 STATUS_VOCAB['file_missing'] = ('❓', 'file_missing', 'white')
 #: Stats-chip groups (the clickable legend of the desktop statistics row).
 STATUS_GROUPS = {
-    'completed': ('completed',),
+    'completed': ('completed', 'qa_ignored'),
     'merged': ('merged',),
     'in_progress': ('in_progress',),
     'pending': ('pending',),
     'pending_translation': ('pending_translation',),
     'missing': ('not_translated', 'not_refined', 'no_tts'),
     'failed': ('failed', 'qa_failed', 'refine_failed'),
+    # ignored QA failures: also inside 'completed' (they count as done); their own legend item and filter
+    'qa_ignored': ('qa_ignored',),
     'skipped': ('skipped',),
 }
 
@@ -4456,7 +4488,7 @@ class ProgressViewMixin:
                 else:
                     non_skipped.append(info)
             display_statuses = [self._progress_display_status(info, data) for info in non_skipped]
-            completed = sum(1 for status in display_statuses if status == 'completed')
+            completed = sum(1 for status in display_statuses if status in STATUS_GROUPS['completed'])
             merged = sum(1 for status in display_statuses if status == 'merged')
             in_progress = sum(1 for status in display_statuses if status == 'in_progress')
             pending = sum(1 for status in display_statuses if status == 'pending')
@@ -4493,7 +4525,7 @@ class ProgressViewMixin:
                 skipped += 1
                 continue
             _st = self._progress_display_status(ch, _stats_data)
-            if _st == 'completed':
+            if _st in STATUS_GROUPS['completed']:
                 completed += 1
             elif _st == 'merged':
                 merged += 1
@@ -5759,6 +5791,10 @@ class ProgressViewMixin:
             status = str(info.get('status') or 'pending').lower()
             if status in ('completed_empty', 'completed_image_only'):
                 return 'completed'
+            if status == 'qa_failed' and progress_entry_is_qa_ignored(
+                info.get('progress_entry') or info.get('info') or {}
+            ):
+                return 'qa_ignored'
             return status
         cover_status = self._progress_epub_cover_status(info, data)
         if cover_status is not None:
@@ -5803,6 +5839,8 @@ class ProgressViewMixin:
                 if resolved_path and os.path.exists(resolved_path):
                     return 'completed'
 
+        if status == 'qa_failed' and progress_entry_is_qa_ignored(entry):
+            return 'qa_ignored'
         if status in ('failed', 'qa_failed', 'in_progress', 'pending', 'merged', 'not_translated'):
             return status
         if mode == 'refinement':
@@ -6303,7 +6341,7 @@ class ProgressViewMixin:
         if hide_model_info:
             display = display.rstrip()
 
-        if status == 'qa_failed':
+        if status in ('qa_failed', 'qa_ignored'):
             qa_issues = chapter_info.get('qa_issues_found', []) if isinstance(chapter_info, dict) else []
             if qa_issues:
                 qa_issue_previews = chapter_info.get('qa_issue_previews', {})
@@ -6664,7 +6702,7 @@ def present_row(owner, info, data, *, show_special_files=None, widths=None):
 
     qa_issues = []
     qa_more = 0
-    if status == 'qa_failed':
+    if status in ('qa_failed', 'qa_ignored'):
         found = chapter_info.get('qa_issues_found', []) or []
         if isinstance(found, list) and found:
             previews = chapter_info.get('qa_issue_previews', {})
@@ -6737,6 +6775,8 @@ class ProgressStats:
     #: image rows of an image-only ZIP book, and those OCR'd but not translated yet
     images: int = 0
     pending_translation: int = 0
+    #: QA-failed rows the user ignored (already inside ``completed``)
+    qa_ignored: int = 0
 
     @property
     def done_fraction(self):
@@ -6770,6 +6810,7 @@ def compute_stats(owner, data):
         failed_color=failed_color,
         images=images,
         pending_translation=progress_pending_translation_count(owner, rows, data) if images else 0,
+        qa_ignored=progress_qa_ignored_count(owner, rows, data),
     )
 
 
@@ -7109,7 +7150,7 @@ def compute_book_summary(source_path, config=None, *, owner=None, output_dir=Non
                 continue
             status = owner._progress_display_status(info, data)
             chapters_total += 1
-            chapters_completed += status == 'completed'
+            chapters_completed += status in STATUS_GROUPS['completed']
             chapters_failed += status in STATUS_GROUPS['failed']
             chapters_in_progress += status == 'in_progress'
             entry = info.get('info') or {}

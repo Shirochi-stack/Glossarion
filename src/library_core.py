@@ -1009,6 +1009,9 @@ def _read_progress_summary(progress_file: str, exclude_special: bool = False,
             # the book-level aggregate rather than claiming the book is done.
             if chunk_summary["failed"] and status == "completed":
                 status = "qa_failed"
+        # An ignored QA failure counts as completed (its QA mark is kept).
+        if status == "qa_failed" and str(ch.get("status") or "").lower() == "qa_failed" and ch.get("qa_ignored"):
+            status = "completed"
         # Phantom-completion check: the progress JSON may say
         # "completed" but the actual output file could have been
         # deleted by the user. Verify it's still on disk before

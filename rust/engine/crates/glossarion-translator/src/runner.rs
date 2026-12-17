@@ -1648,9 +1648,11 @@ impl JobEngine {
         // chunking uses the character estimate.
         crate::runtime_data::prepare(&crate::runtime_data::O200K_BASE, cancel).await;
         let (_, chapters) = self.progress.list_chapters(book_id)?;
+        // Completed chapters and ignored QA failures are done (an ignored chapter whose output went
+        // missing was reset to pending by `reconcile_missing_outputs`).
         let mut pending: Vec<_> = chapters
             .iter()
-            .filter(|c| c.status != "completed")
+            .filter(|c| !c.is_done())
             .cloned()
             .collect();
         pending.sort_by_key(|c| c.spine_index);
@@ -1938,7 +1940,7 @@ impl JobEngine {
             })),
         );
 
-        let initial_done = chapters.iter().filter(|c| c.status == "completed").count();
+        let initial_done = chapters.iter().filter(|c| c.is_done()).count();
         let initial_failed = chapters.iter().filter(|c| c.status == "failed").count();
         let total = chapters.len();
         self.update_job_progress(
@@ -5108,7 +5110,7 @@ impl JobEngine {
             .filter(|ch| {
                 out_dir.join(&ch.output_file).is_file()
                     && (force || ch.refinement_status != "refined")
-                    && (norm_mode != "failed" || ch.qa_failed || ch.status == "qa_failed")
+                    && (norm_mode != "failed" || ch.needs_qa_retry())
             })
             .count();
         let info = JobInfo {
@@ -6015,7 +6017,7 @@ impl JobEngine {
         let (_, chapters) = self.progress.list_chapters(&book.id)?;
         let pending: Vec<_> = chapters
             .into_iter()
-            .filter(|c| c.status != "completed")
+            .filter(|c| !c.is_done())
             .collect();
         let info = JobInfo {
             id: job_id.clone(),

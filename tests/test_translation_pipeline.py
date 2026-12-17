@@ -108,6 +108,13 @@ NEW_METHODS = ("_prepare_translation_run", "_translation_worker", "_glossary_set
 
 #: The documented edits per moved method: (old text, new text, occurrences).
 EDITS = {
+    # 2026-12-17: an ignored QA failure (Progress Manager "Ignore QA failure") counts as completed: never retried
+    "_collect_translation_qa_failures": [
+        ('                status = str(chapter_info.get("status", "")).lower()\n',
+         '                status = str(chapter_info.get("status", "")).lower()\n'
+         '                # An ignored QA failure counts as completed: never retried.\n'
+         '                if status == "qa_failed" and chapter_info.get("qa_ignored"):\n'
+         '                    continue\n', 1)],
     # multi-instance: an instance >= 2 writes its glossary payload folders under Payloads/Instance N
     "_process_image_folder_for_glossary": [('os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")',
                                             'os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")', 1),

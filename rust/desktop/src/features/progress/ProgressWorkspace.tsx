@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { AlertCircle, BookMarked, Check, CheckCircle2, Clock, FileEdit, FolderOpen, Replace, RotateCcw, Save, Search, Sparkles, Star, X } from "lucide-react";
+import { AlertCircle, BookMarked, Check, CheckCircle2, Clock, Eye, EyeOff, FileEdit, FolderOpen, Replace, RotateCcw, Save, Search, Sparkles, Star, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { ProgressChapter, ProgressFileData, ProgressView, SdlxliffSegment } from "../../lib/api";
 import { revealPath } from "../../lib/platform";
@@ -8,11 +8,21 @@ import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { SdlxliffReviewModal } from "./SdlxliffReviewModal";
 
-type Filter = "all" | "completed" | "refined" | "glossary" | "failed" | "pending";
+type Filter = "all" | "completed" | "ignored" | "refined" | "glossary" | "failed" | "pending";
 type EditorMode = "notepad" | "bilingual" | "raw";
 
 const VIRTUALIZE_THRESHOLD = 100;
 const CHAPTER_ROW_HEIGHT = 58;
+
+/** An ignored QA failure: still qa_failed (its issues kept), but treated as completed. */
+export function isQaIgnored(ch: ProgressChapter): boolean {
+  return Boolean(ch.qa_ignored) && ch.status === "qa_failed";
+}
+
+/** QA-failed and not ignored: what "Ignore QA failure" and Fix QA act on. */
+export function isQaFailedNotIgnored(ch: ProgressChapter): boolean {
+  return (ch.status === "qa_failed" || ch.qa_failed) && !isQaIgnored(ch);
+}
 
 function formatChapterStatus(raw?: string): string {
   const s = (raw || "pending").trim().toLowerCase();
@@ -41,11 +51,13 @@ const ChapterRow = memo(function ChapterRow({
   onToggle: (key: string) => void;
   onEdit: (ch: ProgressChapter) => void;
 }) {
+  const ignored = isQaIgnored(ch);
   return (
     <div
       onClick={() => onToggle(ch.key)}
-      className={`grid grid-cols-[36px_1.8fr_120px_1fr_72px_96px] items-center px-4 py-3 text-[13px] transition-colors ${
-        isSel ? "bg-accent-soft" : "hover:bg-card-hover"
+      data-qa-ignored={ignored ? "true" : undefined}
+      className={`grid grid-cols-[36px_1.8fr_148px_1fr_72px_96px] items-center px-4 py-3 text-[13px] transition-colors ${
+        isSel ? "bg-accent-soft" : ignored ? "bg-qa-ignored/10 hover:bg-qa-ignored/15" : "hover:bg-card-hover"
       }`}
     >
       <input
@@ -94,6 +106,13 @@ const ChapterRow = memo(function ChapterRow({
               <Star size={11} fill="currentColor" /> Refined
             </span>
           )
+        ) : ignored ? (
+          <span
+            title={ch.qa_issues.length > 0 ? `QA failed (ignored): ${ch.qa_issues.join(" · ")}` : "QA failed (ignored)"}
+            className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-qa-ignored/15 px-2 py-0.5 text-[11px] font-medium text-qa-ignored"
+          >
+            <EyeOff size={11} /> QA failed (ignored)
+          </span>
         ) : ch.status === "completed" && !ch.qa_failed ? (
           <span className="inline-flex items-center gap-1 rounded-full bg-ok/15 px-2.5 py-0.5 text-[11.5px] font-medium text-ok">
             <CheckCircle2 size={11} /> Done
@@ -327,10 +346,12 @@ export function ProgressWorkspace() {
     const all = data?.chapters ?? [];
     const q = deferredQuery.trim().toLowerCase();
     return all.filter((c) => {
-      if (filter === "completed" && (c.status !== "completed" || c.qa_failed)) return false;
+      // Ignored QA failures are treated as completed (and have their own chip)
+      if (filter === "completed" && !isQaIgnored(c) && (c.status !== "completed" || c.qa_failed)) return false;
+      if (filter === "ignored" && !isQaIgnored(c)) return false;
       if (filter === "refined" && c.refinement_status !== "refined") return false;
       if (filter === "glossary" && !c.glossary_extracted) return false;
-      if (filter === "failed" && c.status !== "failed" && c.status !== "qa_failed" && !c.qa_failed) return false;
+      if (filter === "failed" && c.status !== "failed" && !isQaFailedNotIgnored(c)) return false;
       if (filter === "pending" && (c.status === "completed" || c.status === "failed" || c.status === "qa_failed")) return false;
       if (q && !c.title.toLowerCase().includes(q) && !c.key.toLowerCase().includes(q)) return false;
       return true;
@@ -420,6 +441,39 @@ export function ProgressWorkspace() {
     }
   };
 
+  // "Ignore QA failure" / "Unignore": only the selected rows that qualify are sent.
+  const selectedRows = useMemo(
+    () => (data?.chapters ?? []).filter((c) => selected.has(c.key)),
+    [data, selected],
+  );
+  const ignoreKeys = useMemo(
+    () => selectedRows.filter((c) => c.status === "qa_failed" && !isQaIgnored(c)).map((c) => c.key),
+    [selectedRows],
+  );
+  const unignoreKeys = useMemo(() => selectedRows.filter(isQaIgnored).map((c) => c.key), [selectedRows]);
+
+  const setQaIgnored = async (ignored: boolean) => {
+    const keys = ignored ? ignoreKeys : unignoreKeys;
+    if (!api || !data?.folder || keys.length === 0) return;
+    setBusy(true);
+    try {
+      const res = await api.setProgressQaIgnored(data.folder, keys, ignored);
+      const n = res.changed;
+      setNotice(
+        ignored
+          ? `Ignored the QA failure of ${n} chapter${n === 1 ? "" : "s"} (kept as QA failed, treated as completed).`
+          : `Unignored ${n} chapter${n === 1 ? "" : "s"}: back to QA failed.`,
+      );
+      setTimeout(() => setNotice(""), 4500);
+      load(false);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Could not update the QA status.");
+      setTimeout(() => setNotice(""), 4500);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const s = data?.summary ?? {
     total: 0,
     completed: 0,
@@ -427,9 +481,11 @@ export function ProgressWorkspace() {
     in_progress: 0,
     pending: 0,
     qa_failed: 0,
+    qa_ignored: 0,
     refined: 0,
     glossary_extracted: 0,
   };
+  const ignoredCount = s.qa_ignored ?? (data?.chapters ?? []).filter(isQaIgnored).length;
   const refinedCount = s.refined ?? (data?.chapters ?? []).filter((c) => c.refinement_status === "refined").length;
   const glossaryCount = s.glossary_extracted ?? (data?.chapters ?? []).filter((c) => c.glossary_extracted).length;
   const pct = s.total > 0 ? Math.round((s.completed / s.total) * 1000) / 10 : 0;
@@ -441,7 +497,7 @@ export function ProgressWorkspace() {
           <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-fg">Progress Manager</h1>
           <div className="mt-0.5 text-[12.5px] text-muted tabular-nums">
             {s.total > 0
-              ? `${s.completed} / ${s.total} chapters completed (${pct}%) · ★ ${refinedCount} refined · ${glossaryCount} glossary extracted · ${s.failed + s.qa_failed} flagged`
+              ? `${s.completed} / ${s.total} chapters completed (${pct}%) · ★ ${refinedCount} refined · ${glossaryCount} glossary extracted · ${s.failed + s.qa_failed} flagged${ignoredCount > 0 ? ` · ${ignoredCount} QA ignored` : ""}`
               : "Select a book workspace to manage chapter progress"}
           </div>
         </div>
@@ -479,9 +535,7 @@ export function ProgressWorkspace() {
             </button>
           )}
           {data?.folder && (s.qa_failed > 0 || selected.size > 0) && (() => {
-            const qaKeys = (data.chapters ?? [])
-              .filter((c) => c.qa_failed || c.status === "qa_failed")
-              .map((c) => c.key);
+            const qaKeys = (data.chapters ?? []).filter(isQaFailedNotIgnored).map((c) => c.key);
             const selectedQa = Array.from(selected).filter((k) => qaKeys.includes(k));
             const targetKeys = selectedQa.length > 0 ? selectedQa : qaKeys;
             if (targetKeys.length === 0) return null;
@@ -521,6 +575,24 @@ export function ProgressWorkspace() {
             className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
           >
             <Sparkles size={13} className="text-accent" /> Refine Selected ({selected.size})
+          </button>
+          <button
+            type="button"
+            disabled={busy || ignoreKeys.length === 0}
+            onClick={() => void setQaIgnored(true)}
+            title="Keep the QA failure and its message, but treat the selected QA-failed chapters as completed (pink)"
+            className="flex items-center gap-1.5 rounded-[8px] border border-qa-ignored/40 bg-qa-ignored/10 px-3 py-1.5 text-[12.5px] font-medium text-qa-ignored hover:bg-qa-ignored/20 disabled:opacity-40"
+          >
+            <EyeOff size={13} /> Ignore QA failure ({ignoreKeys.length})
+          </button>
+          <button
+            type="button"
+            disabled={busy || unignoreKeys.length === 0}
+            onClick={() => void setQaIgnored(false)}
+            title="Turn the selected ignored chapters back into QA failed"
+            className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+          >
+            <Eye size={13} /> Unignore ({unignoreKeys.length})
           </button>
           <button
             disabled={busy || selected.size === 0}
@@ -601,6 +673,7 @@ export function ProgressWorkspace() {
             {([
               ["all", `All (${s.total})`],
               ["completed", `Completed (${s.completed})`],
+              ["ignored", `QA ignored (${ignoredCount})`],
               ["refined", `Refined ★ (${refinedCount})`],
               ["glossary", `Glossary (${glossaryCount})`],
               ["failed", `Failed / QA (${s.failed + s.qa_failed})`],
@@ -663,7 +736,7 @@ export function ProgressWorkspace() {
           </div>
         ) : (
           <div className="surface-card w-full overflow-hidden rounded-[12px]">
-            <div className="grid grid-cols-[36px_1.8fr_120px_1fr_72px_96px] border-b border-hairline bg-field px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
+            <div className="grid grid-cols-[36px_1.8fr_148px_1fr_72px_96px] border-b border-hairline bg-field px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
               <span />
               <span>Chapter</span>
               <span>Status</span>

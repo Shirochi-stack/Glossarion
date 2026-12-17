@@ -159,6 +159,16 @@ CORE_MODULE_EDITS = {
          "        else:\n            from epub_library import record_library_raw_input\n"
          "            record_library_raw_input(source_path)\n"),
     ],
+    # 2026-12-17 Ignore QA failure: Remove QA Failed Mark also drops the ignore flag,
+    # and a display row asking for an ignored QA failure picks the ignored entry.
+    "_QA_MARK_FIELDS": [
+        ('"error_message",\n)', '"error_message", QA_IGNORED_FIELD,\n)'),
+    ],
+    "_select_progress_entry_for_display": [
+        ("        elif desired in ('failed', 'qa_failed'):\n            if status == desired:",
+         "        elif desired in ('failed', 'qa_failed', 'qa_ignored'):\n"
+         "            if status == desired or (desired == 'qa_ignored' and progress_entry_is_qa_ignored(entry)):"),
+    ],
 }
 
 #: RetranslationMixin line ranges (frozen RG) whose methods moved to ProgressViewMixin.
@@ -229,6 +239,18 @@ _IMAGE_ZIP_ROW_EDITS = {
 }
 for _name, _edits in _IMAGE_ZIP_ROW_EDITS.items():
     MIXIN_EDITS[_name] = MIXIN_EDITS.get(_name, []) + _edits
+#: 2026-12-17 Ignore QA failure: a QA-failed entry marked ``qa_ignored`` shows as
+#: ``qa_ignored`` (pink, counts as completed, keeps its QA message).
+MIXIN_EDITS['_progress_display_status'] = MIXIN_EDITS['_progress_display_status'] + [
+    ("        if status in ('completed_empty', 'completed_image_only'):\n            return 'completed'\n        return status\n",
+     "        if status in ('completed_empty', 'completed_image_only'):\n            return 'completed'\n"
+     "        if status == 'qa_failed' and progress_entry_is_qa_ignored(\n"
+     "            info.get('progress_entry') or info.get('info') or {}\n"
+     "        ):\n            return 'qa_ignored'\n        return status\n"),
+    ("    if status in ('failed', 'qa_failed', 'in_progress', 'pending', 'merged', 'not_translated'):\n",
+     "    if status == 'qa_failed' and progress_entry_is_qa_ignored(entry):\n        return 'qa_ignored'\n"
+     "    if status in ('failed', 'qa_failed', 'in_progress', 'pending', 'merged', 'not_translated'):\n"),
+]
 #: Methods covered by behavior tests after the original extraction.
 SPLIT_METHODS = {"_progress_list_display_text", "_append_image_gen_display_info"}
 
@@ -344,11 +366,14 @@ def test_split_refresh_and_stats_hold_the_frozen_blocks():
     _assert_block_in(source, 33728, 33767, strip=12, add=8, edits=[
         ("if self._progress_entry_is_skipped_special(info):",
          "if self._progress_entry_is_skipped_special(info, data) or self._progress_epub_no_images(info, data):"),
+        # 2026-12-17 Ignore QA failure: an ignored QA failure counts as completed
+        ("if status == 'completed')", "if status in STATUS_GROUPS['completed'])"),
     ])
     _assert_block_in(source, 27600, 27621, strip=8, add=8, edits=[
         ("_stats_data = {'prog': prog}", "_stats_data = data if data is not None else {'prog': prog}"),
         ("if self._progress_entry_is_skipped_special(ch):",
          "if self._progress_entry_is_skipped_special(ch, _stats_data) or self._progress_epub_no_images(ch, _stats_data):"),
+        ("if _st == 'completed':", "if _st in STATUS_GROUPS['completed']:"),
     ])
     _assert_block_in(source, 33158, 33193, strip=8, add=8, edits=[
         ("        status = self._progress_display_status(info, data)\n",
@@ -378,6 +403,9 @@ def test_split_refresh_and_stats_hold_the_frozen_blocks():
          '                f"{icon} {status_label}"\n'
          '            )\n'
          '        elif info.get("is_chunk_progress"):\n'),
+        # 2026-12-17 Ignore QA failure: an ignored row still shows its QA message
+        ("        if status == 'qa_failed':\n",
+         "        if status in ('qa_failed', 'qa_ignored'):\n"),
     ])
 
 
@@ -1078,7 +1106,8 @@ def test_status_vocabulary_is_the_desktop_one():
     rg = pl.legacy_rg()
     owner = rg.RetranslationMixin()
     for status, (icon, label, colour) in pc.STATUS_VOCAB.items():
-        if status in ("file_missing", "pending_translation"):  # pending_translation: image ZIP rows only
+        # pending_translation: image ZIP rows only; qa_ignored: added 2026-12-17 (Ignore QA failure)
+        if status in ("file_missing", "pending_translation", "qa_ignored"):
             continue
         info = {"num": 1, "output_file": "a.html", "status": status, "info": {},
                 "opf_position": 0, "original_filename": "a.xhtml"}
