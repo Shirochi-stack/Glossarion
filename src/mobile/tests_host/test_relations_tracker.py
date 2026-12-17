@@ -1977,6 +1977,46 @@ def test_long_press_menu_offers_the_name_actions(iso, tmp_path):
     asyncio.run(scenario())
 
 
+def test_same_character_link_from_the_menu_is_dashed_and_unlinks_from_the_sheet(iso, tmp_path):
+    """Owner 2026-12-17: several entries of ONE character are linked (``same_character`` on the main name's
+    relation), drawn dashed, and unlinked again; the same actions as the desktop diagram."""
+    from glossarion_mobile.ui.glossary.relations import open_diagram
+    from glossarion_mobile.ui.glossary.relations_diagram import SAME_CHARACTER_COLOR
+
+    schema = _schema()
+    store = _store(tmp_path, schema)
+    rt, glossary = _book(tmp_path)
+
+    async def scenario():
+        conn, session = _TB._fake_session("android")
+        ctx = _ctx(session.page, store, schema)
+        diagram = await open_diagram(ctx, str(glossary))
+        minjun, harin = _id(diagram, "민준"), _id(diagram, "하린")
+        next(c for c in diagram.node_controls if c.key == f"rel-node-{harin}").on_long_press(None)
+        _find(diagram.form_sheet, "rel-menu-same").on_click(None)
+        form = diagram.form_sheet
+        assert form.key.startswith("rel-same-sheet-")
+        assert not _find(form, "rel-add-label-ab").visible and not _find(form, "rel-add-chapter").visible
+        _find(form, "rel-add-name-b").value = "Min-jun"
+        _find(form, "rel-add-save").on_click(None)
+        await diagram.task
+        assert rt.same_character_groups(_saved(rt, glossary)) == {minjun: [harin]}
+        assert _saved(rt, glossary)["entries"][minjun]["relations"][harin]["same_character"] is True
+        dashed = [s for s in diagram.canvas.shapes if getattr(getattr(s, "paint", None), "stroke_dash_pattern", None)]
+        assert len(dashed) == 1 and dashed[0].paint.color == SAME_CHARACTER_COLOR
+        assert "same character" in [getattr(s, "value", None) for s in diagram.canvas.shapes]
+        sheet = diagram.show_history(minjun)
+        assert "Ha-rin is another name of Min-jun" in _texts(sheet)
+        _find(sheet, f"rel-same-unlink-{harin}").on_click(None)
+        await diagram.task
+        assert rt.same_character_groups(_saved(rt, glossary)) == {}
+        assert not [s for s in diagram.canvas.shapes if getattr(getattr(s, "paint", None), "stroke_dash_pattern", None)]
+        diagram.close()
+        store._saver.close()
+
+    asyncio.run(scenario())
+
+
 def test_gender_tints_history_gender_only_names_and_gender_edits(iso, tmp_path):
     from glossarion_mobile.ui.glossary.relations import open_diagram
     from glossarion_mobile.ui.glossary.relations_diagram import GENDER_TINTS, NEUTRAL_TINT

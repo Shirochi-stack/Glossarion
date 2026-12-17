@@ -885,6 +885,8 @@ def _name_words(name: Any) -> List[str]:
 
 
 def _merge_occurrences(target: Dict[str, Any], source: Mapping[str, Any]) -> None:
+    if source.get("same_character") is True:  # SAME_CHARACTER_KEY: a merged name keeps its link
+        target["same_character"] = True
     existing = {_occurrence_signature(o) for o in target.get("occurrences", []) if isinstance(o, Mapping)}
     for occurrence in source.get("occurrences", []) or []:
         if not isinstance(occurrence, Mapping):
@@ -1123,6 +1125,7 @@ def record_refinement_links(tracker: Dict[str, Any], entries: Iterable[Any], *, 
     names = [{"raw_name": e.get("raw_name", ""), "translated_name": e.get("translated_name", "")}
              for e in entry_list if str(e.get("raw_name") or "").strip()]
     batches: Dict[Tuple[Any, ...], Tuple[Mapping[str, Any], List[Dict[str, Any]]]] = {}
+    same_pairs: List[Tuple[str, str, str, str]] = []  # (main key, alias key, main raw, alias raw) of alias labels
     for entry in entry_list:
         keys = _entry_field_keys(entry, field)
         cell = next((entry[k] for k in keys if isinstance(entry.get(k), str) and entry[k].strip()), "")
@@ -1144,6 +1147,8 @@ def record_refinement_links(tracker: Dict[str, Any], entries: Iterable[Any], *, 
             batch = batches.setdefault(_chapter_sort_key(chapter), (chapter, []))
             batch[1].append({"raw_name": row_raw, "translated_name": entry.get("translated_name", ""),
                              field: f"{other_raw}: {label}"})
+            if is_same_character_label(label):
+                same_pairs.append((other_key, row_key, other_raw, row_raw))
     for chapter, rows in batches.values():
         result = record_relations(tracker, rows + [dict(n) for n in names], field=field,
                                   chapter_index=chapter.get("chapter_index"), chapter_num=chapter.get("chapter_num"),
@@ -1152,7 +1157,180 @@ def record_refinement_links(tracker: Dict[str, Any], entries: Iterable[Any], *, 
             stats[key] += int(result.get(key) or 0)
         stats["changes"].extend(result.get("changes") or [])
     stats["changed"] = len(stats["changes"])
+    # "main raw_name: Nickname" on an alias row: the alias is another name of the main entry (only links recorded
+    # just now; an edit that dropped the pair, or a link the user undid by hand, is left alone).
+    stats["same_character"] = 0
+    for main_key, alias_key, _main_raw, _alias_raw in same_pairs:
+        rel = _relation_of(tracker, main_key, alias_key)
+        if rel is not None and not rel.get(SAME_CHARACTER_KEY):
+            rel[SAME_CHARACTER_KEY] = True
+            stats["same_character"] += 1
     return stats
+
+
+# ---------------------------------------------------------------------------
+# Same-character links (one character under several glossary entries)
+# ---------------------------------------------------------------------------
+#
+# ``entries[MAIN].relations[ALIAS]["same_character"] = True`` says ALIAS is another name of MAIN
+# (an earlier name, a nickname, a designation). The relation dict may hold only the flag (no
+# occurrences). A group is every name joined by flagged pairs; its main is the name that is
+# never an alias, else (several such, or a cycle) the one with the most aliases, then the
+# earliest first chapter, then the smallest key. Trackers without the key have no groups.
+
+SAME_CHARACTER_KEY = "same_character"
+#: The label a same-character line shows in both diagrams.
+SAME_CHARACTER_EDGE_LABEL = "same character"
+#: Relation labels refinement writes for another name of the same character (compared case-insensitively).
+SAME_CHARACTER_LABELS = ("Nickname", "Title", "Alias", "Designation", "Other name", "Same character")
+_SAME_CHARACTER_LABEL_KEYS = frozenset(" ".join(label.casefold().split()) for label in SAME_CHARACTER_LABELS)
+
+
+def is_same_character_label(label: Any) -> bool:
+    return " ".join(unicodedata.normalize("NFKC", str(label or "")).casefold().split()) in _SAME_CHARACTER_LABEL_KEYS
+
+
+def is_same_character(rel: Any) -> bool:
+    """True when a relation dict carries the same-character flag."""
+    return isinstance(rel, Mapping) and rel.get(SAME_CHARACTER_KEY) is True
+
+
+def same_character_pairs(tracker: Optional[Mapping[str, Any]]) -> List[Tuple[str, str]]:
+    """``(main key, alias key)`` of every flagged relation, in tracker order."""
+    entries = tracker.get("entries") if isinstance(tracker, Mapping) else None
+    pairs: List[Tuple[str, str]] = []
+    for key, item in (entries.items() if isinstance(entries, Mapping) else ()):
+        relations = item.get("relations") if isinstance(item, Mapping) else None
+        for tkey, rel in (relations.items() if isinstance(relations, Mapping) else ()):
+            if is_same_character(rel) and key and tkey and key != tkey and (key, tkey) not in pairs:
+                pairs.append((str(key), str(tkey)))
+    return pairs
+
+
+def same_character_main(tracker: Optional[Mapping[str, Any]], a: Any, b: Any) -> Optional[str]:
+    """The key of the one of ``a`` / ``b`` that holds a same-character flag on the other (the main of that
+    pair), None when the two are not linked directly."""
+    ka, kb = tracker_key(a), tracker_key(b)
+    if not isinstance(tracker, Mapping) or not ka or not kb or ka == kb:
+        return None
+    for main, alias in ((ka, kb), (kb, ka)):
+        if is_same_character(_relation_of(tracker, main, alias)):
+            return main
+    return None
+
+
+def same_character_groups(tracker: Optional[Mapping[str, Any]]) -> Dict[str, List[str]]:
+    """``{main key: [alias key, ...]}`` of every same-character group (aliases by first chapter, then key)."""
+    pairs = same_character_pairs(tracker)
+    if not pairs:
+        return {}
+    parent: Dict[str, str] = {}
+
+    def _find(key: str) -> str:
+        parent.setdefault(key, key)
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    for main, alias in pairs:
+        ra, rb = _find(main), _find(alias)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    members: Dict[str, List[str]] = {}
+    for key in list(parent):
+        members.setdefault(_find(key), []).append(key)
+    alias_count: Dict[str, int] = {}
+    is_alias = set()
+    for main, alias in pairs:
+        alias_count[main] = alias_count.get(main, 0) + 1
+        is_alias.add(alias)
+    firsts: Dict[str, Tuple[Any, ...]] = {}
+
+    def _first(key: str) -> Tuple[Any, ...]:
+        if key not in firsts:
+            record = _first_chapter(tracker, {key}) if isinstance(tracker, Mapping) else None
+            firsts[key] = _chapter_sort_key(record) if record else (_BIG, _BIG, _BIG, "")
+        return firsts[key]
+
+    groups: Dict[str, List[str]] = {}
+    for group in members.values():
+        roots = [k for k in group if k not in is_alias]
+        candidates = roots if len(roots) == 1 else (roots or group)
+        main = min(candidates, key=lambda k: (-alias_count.get(k, 0), _first(k), k))
+        groups[main] = sorted((k for k in group if k != main), key=lambda k: (_first(k), k))
+    return groups
+
+
+def main_of(tracker: Optional[Mapping[str, Any]], key: Any, groups: Optional[Mapping[str, Sequence[str]]] = None) -> str:
+    """The main key of the group ``key`` (a raw name or key) is in; its own key when it is in none.
+    ``groups``: a ``same_character_groups`` result to reuse."""
+    key = tracker_key(key)
+    if groups is None:
+        groups = same_character_groups(tracker)
+    if key in groups:
+        return key
+    return next((main for main, aliases in groups.items() if key in aliases), key)
+
+
+def set_same_character(tracker: Dict[str, Any], main: Any, alias: Any, on: bool = True, *,
+                       main_translated: Any = "", alias_translated: Any = "") -> Dict[str, Any]:
+    """Link ``alias`` to ``main`` as another name of the same character (``on``), or unlink the pair.
+
+    Linking sets the flag on ``entries[main].relations[alias]`` (both entries are created when
+    missing), drops a flag the other way round and lifts the ignores that would drop the pair.
+    Unlinking removes the flag both ways; a relation that held only the flag is removed.
+    Returns ``{"changed"}``."""
+    result: Dict[str, Any] = {"changed": False}
+    if not isinstance(tracker, dict):
+        return result
+    key, akey = tracker_key(main), tracker_key(alias)
+    if not key or not akey or key == akey:
+        return result
+    if on:
+        edits = _edits(tracker)
+        _lift_name(edits, key, akey)
+        _lift_pair(edits, key, akey)
+        _ensure_entry(tracker, alias, alias_translated)
+        _own, item = _ensure_entry(tracker, main, main_translated)
+        relations = item.setdefault("relations", {})
+        rel = relations.get(akey)
+        if not isinstance(rel, dict):
+            alias_item = _entries_of(tracker).get(akey)
+            translated = str(alias_translated or "").strip() or (
+                str(alias_item.get("translated_name") or "") if isinstance(alias_item, Mapping) else "")
+            rel = _new_relation(str(alias or "").strip(), translated)
+            relations[akey] = rel
+        if not is_same_character(rel):
+            rel[SAME_CHARACTER_KEY] = True
+            result["changed"] = True
+        reverse = _relation_of(tracker, akey, key)
+        if reverse is not None and SAME_CHARACTER_KEY in reverse:
+            _unflag(tracker, akey, key)
+            result["changed"] = True
+    else:
+        for own, other in ((key, akey), (akey, key)):
+            rel = _relation_of(tracker, own, other)
+            if rel is not None and SAME_CHARACTER_KEY in rel:
+                result["changed"] = result["changed"] or is_same_character(rel)
+                _unflag(tracker, own, other)
+    return _finish(tracker, result) if result["changed"] else result
+
+
+def _unflag(tracker: Dict[str, Any], key: str, tkey: str) -> None:
+    rel = _relation_of(tracker, key, tkey)
+    if rel is None:
+        return
+    rel.pop(SAME_CHARACTER_KEY, None)
+    if not [o for o in rel.get("occurrences") or [] if isinstance(o, Mapping)]:
+        tracker["entries"][key]["relations"].pop(tkey, None)
+
+
+def _drop_if_empty(relations: Dict[str, Any], tkey: str) -> None:
+    """Remove a relation whose records are all gone, unless it still carries the same-character flag."""
+    rel = relations.get(tkey)
+    if isinstance(rel, dict) and not rel.get("occurrences") and not is_same_character(rel):
+        relations.pop(tkey, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1389,8 +1567,7 @@ def _apply_edits(tracker: Dict[str, Any]) -> None:
                     kept.append(occurrence)
                 if touched:
                     rel["occurrences"] = kept
-                    if not kept:
-                        relations.pop(tkey, None)
+                    _drop_if_empty(relations, tkey)
         descriptions = item.get("descriptions")
         if isinstance(descriptions, list):
             item["descriptions"] = [
@@ -1653,8 +1830,7 @@ def set_relation_label(tracker: Dict[str, Any], raw_name: Any, target: Any, labe
         rel["occurrences"] = [o for o in occurrences if not any(o is m for m in matching)]
         for wording in originals:
             _add_ignore(edits, key, tkey, wording)
-        if not rel["occurrences"]:
-            tracker["entries"][key]["relations"].pop(tkey, None)
+        _drop_if_empty(tracker["entries"][key]["relations"], tkey)
         result["changed"] = True
         return _finish(tracker, result)
     if all(o.get("label") == new and "wording" not in o for o in matching) and old == new:
@@ -1766,8 +1942,7 @@ def delete_history_entry(tracker: Dict[str, Any], raw_name: Any, target: Any, la
             _add_ignore(edits, key, tkey, wording, occurrence.get("chapter_num"),
                         occurrence.get("chapter_file"), every_chapter=False)
     rel["occurrences"] = [o for o in occurrences if not any(o is v for v in victims)]
-    if not rel["occurrences"]:
-        tracker["entries"][key]["relations"].pop(tkey, None)
+    _drop_if_empty(tracker["entries"][key]["relations"], tkey)
     result.update(changed=True, removed=len(victims))
     return _finish(tracker, result)
 
@@ -2145,8 +2320,8 @@ def character_history(tracker: Optional[Mapping[str, Any]], raw_name: Any,
                 "to_file": occurrence.get("chapter_file", ""),
                 "count": 1,
             })
-        if not timeline and not blips and up_to_chapter is not None:
-            continue  # nothing of this relation had been seen by then
+        if not timeline and not blips and (up_to_chapter is not None or not rel.get("occurrences")):
+            continue  # nothing of this relation had been seen by then (or it only carries a same-character link)
         target_item = entries.get(tkey)
         result.append({
             "target_key": tkey,
@@ -2816,6 +2991,8 @@ def edge_label_text(edge: Mapping[str, Any], show_former: bool = False) -> str:
         if show_former and former:
             return f"{label} [{', '.join(str(f) for f in former)}]"
         return label
+    if edge.get(SAME_CHARACTER_KEY):
+        return SAME_CHARACTER_EDGE_LABEL
     first = _side(edge.get('label_ab'), edge.get('former_ab'))
     second = _side(edge.get('label_ba'), edge.get('former_ba'))
     if not first or not second or first.casefold() == second.casefold():
@@ -2843,6 +3020,9 @@ def edge_description_lines(edge: Mapping[str, Any], name_for: Callable[[str], An
     ``name_for(node_id)`` gives the shown name. For tooltips and the mobile sheet."""
     lines = []
     a, b = str(edge.get('a')), str(edge.get('b'))
+    if edge.get(SAME_CHARACTER_KEY):
+        main = str(edge.get('main') or a)
+        lines.append(f"{name_for(b if main == a else a)} is another name of {name_for(main)}")
     for label, subject, other in ((edge.get('label_ab'), b, a), (edge.get('label_ba'), a, b)):
         label = str(label or '').strip()
         if label:
@@ -2942,12 +3122,32 @@ def build_graph(tracker: Optional[Mapping[str, Any]], glossary_entries: Optional
             if state.get("since") is not None:
                 edge["_since"].append(state["since"])
 
+    # Same-character links: drawn at every chapter (a name's other names are not a relation that
+    # starts somewhere), also when the relation holds only the flag. "main" is the pair's main name.
+    for main, alias in same_character_pairs(tracker):
+        if not show_unlisted and (not _listed(main) or not _listed(alias)):
+            continue
+        for key, item in ((main, entries.get(main)), (alias, entries.get(alias))):
+            if isinstance(item, Mapping):
+                raw_names.setdefault(key, str(item.get("raw_name") or key))
+        rel = _relation_of(tracker, main, alias) or {}
+        raw_names.setdefault(alias, str(rel.get("target_raw") or alias))
+        if rel.get("target_translated"):
+            translated.setdefault(alias, str(rel["target_translated"]))
+        a, b = (main, alias) if main < alias else (alias, main)
+        edge = pairs.setdefault((a, b), {"a": a, "b": b, "label_ab": "", "label_ba": "",
+                                         "former_ab": [], "former_ba": [], "changed": False, "since": None,
+                                         "_since": []})
+        edge["same_character"] = True
+        edge["main"] = main
+
     degree: Dict[str, int] = {}
     edges = []
     for (a, b) in sorted(pairs):
         edge = pairs[(a, b)]
         since_values = edge.pop("_since")
         edge["since"] = max(since_values, key=lambda v: (_num(v) if _num(v) is not None else -_BIG)) if since_values else None
+        edge.setdefault("same_character", False)
         edges.append(edge)
         degree[a] = degree.get(a, 0) + 1
         degree[b] = degree.get(b, 0) + 1

@@ -1392,11 +1392,13 @@ def test_tracker_window_title_filter_row_and_menus(qapp):
         leader = rt.tracker_key("민")
         menu = dialog.node_menu(leader)
         texts = [a.text() for a in menu.actions() if a.text()]
-        assert texts == ["Add relation…", "Edit description…", "Set gender…", "Hide from view", "Remove from tracker…"]
+        assert texts == ["Add relation…", "Same character as…", "Edit description…", "Set gender…", "Hide from view",
+                         "Remove from tracker…"]
         # A tracker handed in without a file: nothing to write to, but hiding works for this window.
         assert [a.text() for a in menu.actions() if a.text() and a.isEnabled()] == ["Hide from view"]
         edge = dialog.edge_menu(leader, rt.tracker_key("성규"))
-        assert [a.text() for a in edge.actions()] == ["Edit relation…", "Delete relation"]
+        assert [a.text() for a in edge.actions() if a.text()] == ["Edit relation…", "Delete relation",
+                                                                  "Mark as same character"]
         # Right-click / double-click find the name or relation under the mouse.
         item = dialog._node_items[leader]
         assert _item_key(item.text_item) == ("node", leader)
@@ -2083,3 +2085,48 @@ def test_earlier_descriptions_fold_to_one_line(qapp, tmp_path, isolated, monkeyp
         assert "Earlier descriptions (11)  show" in again.history_panel.toPlainText().replace("\xa0", " ")
     finally:
         _close(qapp, again)
+
+
+def test_same_character_links_from_the_menus_draw_dashed_and_undo(qapp, tmp_path, isolated, monkeypatch):
+    """Owner 2026-12-17: several glossary entries of ONE character are linked by hand (node menu "Same character
+    as…", edge menu "Mark as same character" / "Not the same character"), drawn dashed with "same character"."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QGraphicsLineItem
+    from relations_diagram_dialog import SAME_CHARACTER_COLOR
+    glossary = _write_book(tmp_path, _team_tracker())
+    path = rt.tracker_path_for_glossary(str(glossary))
+    dialog = _open_book(qapp, glossary)
+    leader, member, third = rt.tracker_key("민"), rt.tracker_key("성규"), rt.tracker_key("춘후")
+    try:
+        # node menu: link 성규 as another name of 민 (the picked name is the main one)
+        def pick_leader(d):
+            d.fields[0].setCurrentIndex(d.fields[0].findData("민"))
+            return True
+
+        seen = _answer_dialogs(monkeypatch, pick_leader)
+        next(a for a in dialog.node_menu(member).actions() if a.text() == "Same character as…").trigger()
+        assert seen and seen[-1].windowTitle() == "Same character"
+        assert rt.same_character_groups(rt.load_tracker(path)) == {leader: [member]}
+        _wait_idle(qapp, dialog)
+        texts = [a.text() for a in dialog.edge_menu(leader, member).actions() if a.text()]
+        assert texts == ["Edit relation…", "Delete relation", "Not the same character"]
+        lines = [i for i in dialog.scene.items() if isinstance(i, QGraphicsLineItem)
+                 and i.data(0) == f"edge\x1f{min(leader, member)}\x1f{max(leader, member)}"]
+        assert lines and lines[0].pen().style() == Qt.DashLine and lines[0].pen().color() == SAME_CHARACTER_COLOR
+        assert "same character" in _scene_texts(dialog)
+        assert " is another name of " in lines[0].toolTip()
+        # the side panel names the other names
+        dialog._on_node_clicked(leader)
+        assert "Other names:" in dialog.history_panel.toPlainText()
+        # edge menu: unlink, then mark again with the other name as the main one; Undo takes it back
+        next(a for a in dialog.edge_menu(leader, member).actions() if a.text() == "Not the same character").trigger()
+        assert rt.same_character_groups(rt.load_tracker(path)) == {}
+        mark = next(a for a in dialog.edge_menu(leader, third).actions() if a.text() == "Mark as same character")
+        choices = [a for a in mark.menu().actions()]
+        assert [a.text() for a in choices] == [f"Main name: {dialog._name(leader)}", f"Main name: {dialog._name(third)}"]
+        choices[1].trigger()
+        assert rt.same_character_groups(rt.load_tracker(path)) == {third: [leader]}
+        assert dialog.undo() is True
+        assert rt.same_character_groups(rt.load_tracker(path)) == {}
+    finally:
+        _close(qapp, dialog)

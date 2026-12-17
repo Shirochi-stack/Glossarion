@@ -280,7 +280,7 @@ def build_request(output_dir, config, settings, chapter_key, pictures):
     ii = core.settings_from_config(config)
     title, blocks = _chapter_blocks(output_dir, chapter_key)
     glossary = core.find_book_glossary(output_dir)
-    entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
+    entries = core.load_glossary_entries(output_dir, glossary, config=config) if glossary else []
     refs = core.load_references(output_dir)
     folder = core.interactive_dir(output_dir)
 
