@@ -69,7 +69,7 @@ def style_combo(combo, extra=""):
     combo.wheelEvent = lambda event: event.ignore()
     try:
         from review_dialog import _halgakos_arrow_style
-        combo.setStyleSheet(_halgakos_arrow_style(16) + """
+        combo.setStyleSheet(_halgakos_arrow_style(16) + _disabled_arrow_style(16) + """
             QComboBox { padding-right: 24px; }
             QComboBox::drop-down {
                 subcontrol-origin: padding;
@@ -77,9 +77,47 @@ def style_combo(combo, extra=""):
                 width: 22px;
                 border-left: 1px solid #4a5568;
             }
-        """ + (extra or ""))
+        """ + COMBO_DISABLED_STYLE + (extra or ""))
     except Exception:
         pass
+
+
+#: A switched-off dropdown looks switched off: dark box, grey text and border (the Glossary Manager's disabled
+#: dropdown colours). Put before ``extra`` so a caller's own colours still win.
+COMBO_DISABLED_STYLE = """
+    QComboBox:disabled { background-color: #1a1a1a; color: #666666; border: 1px solid #3a3a3a; }
+    QComboBox::drop-down:disabled { border-left: 1px solid #3a3a3a; }
+"""
+
+_dim_arrow_path = None
+
+
+def _disabled_arrow_style(size):
+    """The Halgakos arrow faded and grey on a switched-off dropdown (Halgakos.ico drawn grey at 35% opacity, made
+    once per run in the temp folder). Empty if it cannot be made: the normal arrow then shows."""
+    global _dim_arrow_path
+    if _dim_arrow_path is None:
+        _dim_arrow_path = ''
+        try:
+            import tempfile
+            from PySide6.QtGui import QIcon, QImage
+            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Halgakos.ico')
+            image = QIcon(icon_path).pixmap(64, 64).toImage().convertToFormat(QImage.Format_ARGB32)
+            if not image.isNull():
+                for y in range(image.height()):
+                    for x in range(image.width()):
+                        color = image.pixelColor(x, y)
+                        grey = int(color.red() * .3 + color.green() * .59 + color.blue() * .11)
+                        image.setPixelColor(x, y, QColor(grey, grey, grey, int(color.alpha() * .35)))
+                path = os.path.join(tempfile.gettempdir(), 'glossarion_halgakos_arrow_disabled.png')
+                if image.save(path, 'PNG'):
+                    _dim_arrow_path = path.replace('\\', '/')
+        except Exception:
+            _dim_arrow_path = ''
+    if not _dim_arrow_path:
+        return ''
+    return (f'QComboBox::down-arrow:disabled {{ image: url({_dim_arrow_path}); '
+            f'width: {size}px; height: {size}px; }}')
 
 
 def fill_endpoint_type_combo(combo, endpoint_type, options, normalize):
