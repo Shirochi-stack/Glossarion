@@ -157,4 +157,51 @@ describe("InteractiveImagesPanel", () => {
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "clear_pick" }),
     );
   });
+
+  it("marks one character as the narrator and unticking clears it", async () => {
+    const api = makeApi();
+    const two: InteractiveReferences = {
+      ...refs,
+      characters: [
+        { ...refs.characters[0], narrator: false },
+        { name: "Kael", profile: "", profile_source: "", profile_updated: "", user_images: [], drawn_images: [], narrator: false },
+      ],
+    };
+    const withNarrator = (name: string | null): InteractiveReferences => ({
+      ...two,
+      narrator: name,
+      characters: two.characters.map((c) => ({ ...c, narrator: c.name === name })),
+    });
+    api.interactiveReferences.mockImplementation(async () => two);
+    api.editInteractiveReferences.mockImplementation(async () => withNarrator("Mira"));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+
+    const box = (name: string) => screen.getByRole("checkbox", { name: `Narrator of ${name}` }) as HTMLInputElement;
+    await screen.findByLabelText("Profile of Kael");
+    expect(box("Mira").checked).toBe(false);
+    expect(box("Mira").closest("label")?.textContent).toBe('Narrator ("I")');
+    expect(box("Mira").closest("label")?.getAttribute("title")).toContain("One narrator per book.");
+    fireEvent.click(box("Mira"));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_narrator", name: "Mira" }),
+    );
+    await waitFor(() => expect(box("Mira").checked).toBe(true));
+    expect(box("Kael").checked).toBe(false);
+
+    // ticking another one moves it (the server keeps one narrator)
+    api.editInteractiveReferences.mockImplementation(async () => withNarrator("Kael"));
+    fireEvent.click(box("Kael"));
+    await waitFor(() => expect(box("Kael").checked).toBe(true));
+    expect(box("Mira").checked).toBe(false);
+
+    // unticking clears it
+    api.editInteractiveReferences.mockImplementation(async () => withNarrator(null));
+    fireEvent.click(box("Kael"));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenLastCalledWith({ folder: "/books/a.epub", action: "set_narrator" }),
+    );
+    await waitFor(() => expect(box("Kael").checked).toBe(false));
+  });
 });
