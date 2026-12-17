@@ -117,6 +117,8 @@ ACTION_RESULT_TITLES = {
 #: Why Ignore QA failure / Unignore is off for a selection (only QA-failed / ignored chapter rows qualify).
 NOT_QA_FAILED_REASON = "No QA-failed chapter selected"
 NOT_QA_IGNORED_REASON = "No ignored QA failure selected"
+#: More-menu actions left out (not shown greyed) while they cannot apply to the selection
+_HIDDEN_WHEN_OFF = frozenset({"ignore_qa", "unignore_qa"})
 #: Desktop row menu: "🔍 Edit Translation" is offered when Manual editing is on for an HTML
 #: row, or when the source exists and the row has a translated output.
 EDIT_TRANSLATION_REASON = "No translated output for this row (turn on Manual editing to edit it)"
@@ -1156,6 +1158,8 @@ class ChaptersTab:
         more = []
         for action in ("ignore_qa", "unignore_qa", "remove_pending", "remove_refinement", "restore_in_progress",
                        "resolve_qa", "insert_image", "do_not_skip", "delete_audio"):
+            if action in _HIDDEN_WHEN_OFF and self._reason(action, rows):
+                continue  # Ignore QA failure / Unignore are left out when they cannot apply
             more.append(BulkAction(action, pm.ACTION_LABELS[action], "CHEVRON_RIGHT",
                                    (lambda a=action: self.ctx.spawn(self.run_action(a, rows))),
                                    self._reason(action, rows)))
@@ -1414,6 +1418,8 @@ class ChaptersTab:
                        disabled_reason=None if single_ok else "Single-chapter jobs are not available in this build",
                        key="row-translate"),
         ]
+        # Ignore QA failure / Unignore are left out when they cannot apply (the desktop menu hides them too)
+        items = [item for item in items if not (item.key in ("row-ignore-qa", "row-unignore-qa") and item.disabled_reason)]
         sheet = ActionSheet(items, title=row.title, subtitle=f"{row.icon} {row.label}", tablet=self.ctx.tablet)
         self.ctx.show(sheet)
         return sheet

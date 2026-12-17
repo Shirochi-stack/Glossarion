@@ -509,12 +509,12 @@ def test_row_actions_mirror_the_context_menu(epub_fixture, tmp_path):
             def exec(self, *args, **kwargs):
                 for action in self.actions():
                     text = action.text()
-                    # Ignore QA failure / Unignore are always listed, enabled when a
-                    # selected row qualifies, with the count of those rows.
+                    # Ignore QA failure / Unignore are shown only when a selected row
+                    # qualifies, with the count of those rows (hidden otherwise).
                     if text.startswith("🙈 Ignore QA failure"):
-                        text = "🙈 Ignore QA failure" if action.isEnabled() else ""
+                        text = "🙈 Ignore QA failure" if action.isVisible() else ""
                     elif text.startswith("👁️ Unignore"):
-                        text = "👁️ Unignore" if action.isEnabled() else ""
+                        text = "👁️ Unignore" if action.isVisible() else ""
                     seen.append(text)
                 return None
 

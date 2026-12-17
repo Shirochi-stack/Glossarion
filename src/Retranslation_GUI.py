@@ -15012,12 +15012,12 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     f"🙈 Ignore QA failure ({_ignore_count})" if _ignore_count
                     else "🙈 Ignore QA failure"
                 )
-                act_ignore_qa.setEnabled(bool(_ignore_count))
+                act_ignore_qa.setVisible(bool(_ignore_count))
                 act_unignore_qa = menu.addAction(
                     f"👁️ Unignore ({_unignore_count})" if _unignore_count
                     else "👁️ Unignore"
                 )
-                act_unignore_qa.setEnabled(bool(_unignore_count))
+                act_unignore_qa.setVisible(bool(_unignore_count))
                 if _pending_mark_output_path(display_info, data['output_dir']):
                     act_remove_pending = menu.addAction("🧽 Remove Pending Mark")
                 act_remove_refinement = menu.addAction(
