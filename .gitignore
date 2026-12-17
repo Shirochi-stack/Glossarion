@@ -127,6 +127,7 @@ tests/
 !tests/
 tests/**
 !tests/test_autharena_proxy.py
+!tests/test_glossary_editor_header_resize.py
 !tests/test_autharena_worker.py
 !tests/test_autharena_browser.py
 !tests/test_autharena_upstream_transport.py
