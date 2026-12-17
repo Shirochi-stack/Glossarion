@@ -206,6 +206,8 @@ def _drive(work):
         "MAX_OUTPUT_TOKENS": "65536", "COMPRESSION_FACTOR": "1.0", "BATCH_TRANSLATION": "1", "BATCH_SIZE": "4",
         "SEND_INTERVAL_SECONDS": "0", "THREAD_SUBMISSION_DELAY_SECONDS": "0", "ENABLE_CHUNK_PROGRESS": "1",
         "ENABLE_AUTO_GLOSSARY": "0", "AUTO_GLOSSARY_MODE": "off", "CONTEXTUAL": "0", "RETRY_TRUNCATED": "0",
+        # the fake server answers plain JSON only (streaming is on by default since 2026-12-17)
+        "ENABLE_STREAMING": "0",
         "RETRY_TIMEOUT": "0", "ENABLE_POST_TRANSLATION_SCAN": "0", "SKIP_EPUB_BUILD": "1",
         "USE_MULTI_API_KEYS": "0", "MULTI_API_KEYS": "[]", "MULTIPASS_REFINEMENT_MODE": "full_with_raw",
     })

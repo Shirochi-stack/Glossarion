@@ -340,6 +340,15 @@ class PipelineHooksMixin(JobHooksMixin):
         return None
 
 
+def _image_glossary_run_stop(output_dir, folder_name):
+    """The image glossary run's stop tracker (glossary_history.RunStop) for ``<folder>_glossary``: a stop
+    that ends the run records the glossary when it started -> what it left behind. Tracking off: inert."""
+    import glossary_history
+    return glossary_history.RunStop(
+        glossary_history.glossary_file_for(os.path.join(output_dir, f"{folder_name}_glossary.json")),
+        "stop_image_glossary", "Image glossary")
+
+
 def _is_relations_tracker_file(name):
     """A relations tracker sidecar is never a glossary candidate."""
     try:
@@ -937,23 +946,23 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             # Ensure streaming flags are applied to glossary runtime (mirrors translation flow)
             _force_stream = bool(getattr(self, '_force_stream_all', False))
             try:
-                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', False)))
+                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', True)))
                 os.environ['ENABLE_STREAMING'] = '1' if stream_on else '0'
                 self.append_log(f"🛰️ Streaming {'enabled' if stream_on else 'disabled'} (exported ENABLE_STREAMING)")
             except Exception:
                 pass
             try:
-                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', False)))
+                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', True)))
                 os.environ['ALLOW_BATCH_STREAM_LOGS'] = '1' if allow_batch_logs else '0'
             except Exception:
                 pass
             try:
-                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', False)))
+                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', True)))
                 os.environ['ALLOW_AUTHGPT_BATCH_STREAM_LOGS'] = '1' if allow_authgpt_logs else '0'
             except Exception:
                 pass
             try:
-                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False)))
+                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', True)))
                 os.environ['STREAM_THINKING_LOGS'] = '1' if stream_thinking else '0'
             except Exception:
                 pass
@@ -1263,6 +1272,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             self.glossary_progress_manager = self._init_image_glossary_progress_manager(folder_name, output_dir)
             
             all_glossary_entries = []
+            run_stop = _image_glossary_run_stop(output_dir, folder_name)  # the diff history's stop version
             processed = 0
             skipped = 0
             
@@ -1367,6 +1377,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             for i, image_path in enumerate(image_files):
                 if self.stop_requested:
                     self.append_log("⏹️ Glossary extraction stopped by user")
+                    run_stop.where = f"before image {i+1}/{len(image_files)}"
                     break
                 
                 image_name = os.path.basename(image_path)
@@ -1527,6 +1538,7 @@ Important rules:
                         ),
                         messages, image_path, image_base64, log=self.append_log,
                         stop_check=lambda: self.stop_requested,
+                        history_path=os.path.join(output_dir, f"{folder_name}_glossary.json"),
                     )
                     
                     # If the user requested stop *after* this API call returned:
@@ -1535,6 +1547,7 @@ Important rules:
                     if self.stop_requested and not (bool(getattr(self, 'graceful_stop_active', False)) or (os.environ.get('GRACEFUL_STOP') == '1')):
                         self.append_log("⏹️ Glossary extraction stopped after API call")
                         self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")
+                        run_stop.record(f"after image {i+1}/{len(image_files)}")
                         return False
                     
                     # Get response content
@@ -1743,6 +1756,8 @@ Important rules:
                     final_entries = skip_duplicate_entries(
                         all_glossary_entries,
                         glossary_path=output_file,
+                        history_operation="dedup_image_glossary",
+                        history_context=f"Image glossary – final dedup ({processed} image(s))",
                     )
                 except:
                     # Fallback implementation
@@ -1857,6 +1872,8 @@ Important rules:
                     self.append_log(f"❌ File was not created!")
                     return False
                 
+                if self.stop_requested:  # a stop ended the run: what it left behind
+                    run_stop.record()
                 return True
                 
             except Exception as e:
@@ -1999,7 +2016,9 @@ Important rules:
             # Apply skip logic
             try:
                 from extract_glossary_from_epub import skip_duplicate_entries
-                unique_entries = skip_duplicate_entries(entries, glossary_path=output_file)
+                unique_entries = skip_duplicate_entries(
+                    entries, glossary_path=output_file, history_operation="dedup_image_glossary",
+                    history_context=f"Image glossary – intermediate save dedup ({len(entries)} entries)")
             except:
                 # Fallback
                 seen = set()
@@ -4537,23 +4556,23 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
             # regardless of the user's persisted settings.
             _force_stream = bool(getattr(self, '_force_stream_all', False))
             try:
-                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', False)))
+                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', True)))
                 os.environ['ENABLE_STREAMING'] = '1' if stream_on else '0'
                 self.append_log(f"🛰️ Streaming {'enabled' if stream_on else 'disabled'} (exported ENABLE_STREAMING)")
             except Exception:
                 pass
             try:
-                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', False)))
+                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', True)))
                 os.environ['ALLOW_BATCH_STREAM_LOGS'] = '1' if allow_batch_logs else '0'
             except Exception:
                 pass
             try:
-                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', False)))
+                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', True)))
                 os.environ['ALLOW_AUTHGPT_BATCH_STREAM_LOGS'] = '1' if allow_authgpt_logs else '0'
             except Exception:
                 pass
             try:
-                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False)))
+                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', True)))
                 os.environ['STREAM_THINKING_LOGS'] = '1' if stream_thinking else '0'
             except Exception:
                 pass

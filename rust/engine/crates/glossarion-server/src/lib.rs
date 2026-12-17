@@ -1921,6 +1921,15 @@ async fn import_library(
                         errors.push(e.to_string());
                         continue;
                     }
+                    // the source fingerprint the book is checked against before every run
+                    // (PySide6's `source_epub_content_fingerprint`)
+                    {
+                        let (db, rec) = (st.db.clone(), record.clone());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            glossarion_translator::source_check::record_import_fingerprint(&db, &rec)
+                        })
+                        .await;
+                    }
                     // `retain_source_extension`: outputs keep the source file names
                     let retain_names = st.config.get_bool_any(&["retain_source_extension"], false);
                     // `enable_decimal_chapters` (PySide6 default on): `Chapter_1.5` keeps its number as `Chapter_1_5`
@@ -2266,12 +2275,23 @@ async fn epub_preview(
         _ => return err_resp(StatusCode::NOT_FOUND, "Book not found"),
     };
 
+    // a replaced source EPUB (its fingerprint changed): the chapters are read again (not while a
+    // job runs), and the spine is cached per source version
+    let meta_key = {
+        let (jobs, b) = (st.jobs.clone(), book.clone());
+        let check = tokio::task::spawn_blocking(move || jobs.check_book_source_for_preview(&b)).await.ok().flatten();
+        match check.and_then(|c| c.fingerprint) {
+            Some(fp) => format!("{}\u{0}{}", book.source_path, fp.sha256),
+            None => book.source_path.clone(),
+        }
+    };
+
     let epub_meta = {
         let cached = st
             .epub_meta_cache
             .lock()
             .ok()
-            .and_then(|m| m.get(&book.source_path).cloned());
+            .and_then(|m| m.get(&meta_key).cloned());
         if cached.is_some() {
             cached
         } else {
@@ -2282,7 +2302,10 @@ async fn epub_preview(
                 .flatten();
             if let Some(ref meta) = parsed {
                 if let Ok(mut guard) = st.epub_meta_cache.lock() {
-                    guard.insert(book.source_path.clone(), meta.clone());
+                    // one version per book
+                    let prefix = format!("{}\u{0}", book.source_path);
+                    guard.retain(|k, _| k != &book.source_path && !k.starts_with(&prefix));
+                    guard.insert(meta_key.clone(), meta.clone());
                 }
             }
             parsed
@@ -2329,10 +2352,17 @@ async fn epub_preview(
     let mut active_has_translation = false;
 
     if !progress_chapters.is_empty() {
-        let (hdr_by_stem, hdr_by_num) = if source_pref != "original" {
-            glossarion_translator::headers::load_translated_headers_by_stem(out_dir)
+        // cached titles moved to this book's chapter numbers (never taken by position alone)
+        let cached_headers: HashMap<String, String> = if source_pref != "original" {
+            let (sp, od, rows) = (book.source_path.clone(), out_dir.to_path_buf(), progress_chapters.clone());
+            tokio::task::spawn_blocking(move || {
+                let spine = glossarion_translator::headers::spine_header_infos(Path::new(&sp), &od, &rows, false);
+                glossarion_translator::headers::load_compile_headers(&od, &spine)
+            })
+            .await
+            .unwrap_or_default()
         } else {
-            (HashMap::new(), std::collections::BTreeMap::new())
+            HashMap::new()
         };
         for (idx, ch) in progress_chapters.iter().enumerate() {
             let trans_path = out_dir.join(&ch.output_file);
@@ -2353,16 +2383,8 @@ async fn epub_preview(
             let display_title = if native_toc && !epub_title.trim().is_empty() {
                 epub_title.to_string()
             } else if source_pref != "original" {
-                let stem = glossarion_translator::headers::normalize_output_stem(
-                    if !ch.output_file.is_empty() {
-                        &ch.output_file
-                    } else {
-                        &ch.key
-                    },
-                );
-                hdr_by_stem
-                    .get(&stem)
-                    .or_else(|| hdr_by_num.get(&(idx + 1)))
+                cached_headers
+                    .get(&ch.key)
                     .cloned()
                     .or_else(|| {
                         if has_trans {
@@ -2536,7 +2558,11 @@ async fn epub_asset(
 
     match read_epub_entry_bytes(Path::new(&book.source_path), &name) {
         Ok(bytes) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
-        Err(e) => err_resp(StatusCode::NOT_FOUND, e.to_string()),
+        // a picture a replaced source EPUB dropped, kept for the translated pages that link to it
+        Err(e) => match glossarion_qa::kept_images::find_kept(out_dir, &name).and_then(|p| std::fs::read(p).ok()) {
+            Some(bytes) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+            None => err_resp(StatusCode::NOT_FOUND, e.to_string()),
+        },
     }
 }
 
@@ -2980,7 +3006,21 @@ async fn deduplicate_glossary(
     if let Some(ref dir) = out_dir {
         let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_remove_dupes");
     }
+    // Remove Duplicates is a dedup pass of the diff history (the file as it was is recorded first)
+    let gpath = glossary_file_path_for(&st, &book_id, out_dir.as_deref());
+    let pass_before = if glossary_history::is_enabled(&st.config) {
+        let terms = st.glossary.list(&book_id).unwrap_or_default();
+        let _ = glossary_history::catch_up(&gpath, &terms, &st.config, "outside");
+        Some(terms)
+    } else {
+        None
+    };
     let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
+    if let Some(before) = &pass_before {
+        let after = st.glossary.list(&book_id).unwrap_or_default();
+        let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
+        let _ = glossary_history::record_dedup(&gpath, &info, before, &after, &st.config);
+    }
     if let Some(ref dir) = out_dir {
         let _ = st.glossary.export_book_files(&book_id, dir);
     }

@@ -51,18 +51,127 @@ pub struct HeaderCache {
 }
 
 /// Canonical spine chapter descriptor used to align, translate, and apply chapter headers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SpineHeaderInfo {
-    /// 1-based chapter number in spine order.
+    /// 1-based chapter number: for an EPUB, PySide6's (`numbered_source_headers`: the spine
+    /// documents that have a header, in spine order from 1).
     pub number: usize,
     /// Stable chapter key from `ProgressStore`.
     pub chapter_key: String,
-    /// Source title (from EPUB heading / TOC / DB).
+    /// Source title (the document's first heading, as PySide6 reads it; else EPUB heading / TOC / DB).
     pub source_title: String,
     /// Normalized stem (without `response_` prefix or `.html`/`.xhtml` extensions).
     pub stem: String,
     /// Output HTML filename inside `output_dir` (e.g. `response_0001_ch1.html`).
     pub output_file: String,
+    /// The source document's file name without extensions (EPUB only): what PySide6 records as
+    /// the entry's `Output File` and matches cached entries by.
+    pub source_basename: String,
+    /// The header is translated in this run (false: kept as cached, e.g. a chapter without output
+    /// yet while compiling).
+    pub translate: bool,
+}
+
+impl SpineHeaderInfo {
+    /// The `Output File` a cache entry of this chapter records (PySide6: the source basename).
+    fn cache_output_name(&self) -> String {
+        if !self.source_basename.is_empty() {
+            self.source_basename.clone()
+        } else if self.output_file.is_empty() {
+            self.stem.clone()
+        } else {
+            self.output_file.clone()
+        }
+    }
+}
+
+/// The chapters of a book as header numbers (`numbered_source_headers` for an EPUB source; every
+/// row from 1 for other books). With `only_existing_outputs`, only chapters whose output file exists
+/// are translated (`translate`), but every chapter is listed so cached entries of the others are kept.
+pub fn spine_header_infos(
+    source_path: &Path,
+    output_dir: &Path,
+    chapters: &[glossarion_core::progress::ChapterProgress],
+    only_existing_outputs: bool,
+) -> Vec<SpineHeaderInfo> {
+    let is_epub = source_path.is_file()
+        && source_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("epub"));
+    let epub_meta = if is_epub { glossarion_core::epub::inspect_epub(source_path).ok() } else { None };
+    let numbered: HashMap<String, (usize, String)> = if is_epub {
+        let mapping = glossarion_core::source_headers::source_header_mapping(source_path);
+        glossarion_core::source_headers::numbered_source_headers(&mapping)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (basename, title))| (basename, (i + 1, title)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut extra_number = numbered.len();
+    let mut used_basenames = HashSet::new();
+    let mut spine = Vec::new();
+    for (idx, ch) in chapters.iter().enumerate() {
+        let out_file = if ch.output_file.is_empty() {
+            format!("chapter_{:04}.html", ch.spine_index + 1)
+        } else {
+            ch.output_file.clone()
+        };
+        let translate = !only_existing_outputs || {
+            let p = Path::new(&out_file);
+            if p.is_absolute() { p.is_file() } else { output_dir.join(p).is_file() }
+        };
+        let stem = normalize_output_stem(if !out_file.is_empty() {
+            &out_file
+        } else if !ch.source_href.is_empty() {
+            &ch.source_href
+        } else {
+            &ch.key
+        });
+        let basename = glossarion_core::source_headers::basename_without_ext(&ch.source_href);
+        if let Some((number, title)) = numbered.get(&basename).filter(|_| used_basenames.insert(basename.clone())) {
+            spine.push(SpineHeaderInfo {
+                number: *number,
+                chapter_key: ch.key.clone(),
+                source_title: title.clone(),
+                stem,
+                output_file: out_file,
+                source_basename: basename,
+                translate,
+            });
+            continue;
+        }
+        let epub_title = epub_meta
+            .as_ref()
+            .and_then(|m| m.spine.get(ch.spine_index.max(0) as usize))
+            .map(|s| s.title.as_str())
+            .unwrap_or("");
+        let source_title = if !epub_title.is_empty()
+            && !is_generic_chapter_stem(epub_title, &ch.source_href, &ch.key)
+            && is_generic_chapter_stem(&ch.title, &ch.source_href, &ch.key)
+        {
+            epub_title.to_string()
+        } else {
+            ch.title.clone()
+        };
+        let number = if is_epub {
+            // an EPUB chapter without a heading PySide6 would read (a TOC-label title): numbered
+            // after PySide6's chapters so it never takes one of their numbers
+            extra_number += 1;
+            extra_number
+        } else {
+            idx + 1
+        };
+        spine.push(SpineHeaderInfo {
+            number,
+            chapter_key: ch.key.clone(),
+            source_title,
+            stem,
+            output_file: out_file,
+            source_basename: if is_epub { basename } else { String::new() },
+            translate,
+        });
+    }
+    spine
 }
 
 /// Normalize a filename to its clean stem (matching Legacy `_output_stem`).
@@ -188,6 +297,9 @@ pub fn write_header_cache(path: &Path, cache: &HeaderCache) -> Result<()> {
     }
     out.push_str("\nSummary:\n");
     out.push_str(&format!("Total chapters: {}\n", cache.source_headers.len()));
+    if let (Some(first), Some(last)) = (cache.source_headers.keys().next(), cache.source_headers.keys().next_back()) {
+        out.push_str(&format!("Chapter range: {first} to {last}\n"));
+    }
     out.push_str(&format!(
         "Successfully translated: {}\n",
         cache.translated_headers.len()
@@ -207,6 +319,13 @@ pub fn rekey_header_cache(existing: &HeaderCache, current: &[SpineHeaderInfo]) -
     let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
     let mut info_by_num: HashMap<usize, &SpineHeaderInfo> = HashMap::new();
 
+    // An `Output File` names the source document (PySide6) or the Rust output file: both are matched,
+    // source names first.
+    for info in current {
+        if !info.source_basename.is_empty() {
+            by_stem.entry(info.source_basename.clone()).or_insert(info.number);
+        }
+    }
     for info in current {
         info_by_num.insert(info.number, info);
         if !info.stem.is_empty() {
@@ -257,16 +376,57 @@ pub fn rekey_header_cache(existing: &HeaderCache, current: &[SpineHeaderInfo]) -
         if let Some(tr) = existing.translated_headers.get(&old_num) {
             aligned.translated_headers.insert(new_num, tr.clone());
         }
-        aligned.output_files.insert(
-            new_num,
-            if cur.output_file.is_empty() {
-                cur.stem.clone()
-            } else {
-                cur.output_file.clone()
-            },
-        );
+        // PySide6 keeps the entry's own `Output File` (`out or basename`); one that names the Rust
+        // output file becomes the source basename, which PySide6 can match
+        let out_value = match out_name {
+            Some(o) if !cur.source_basename.is_empty() && normalize_output_stem(o) == cur.source_basename => o.to_string(),
+            _ => cur.cache_output_name(),
+        };
+        aligned.output_files.insert(new_num, out_value);
     }
     aligned
+}
+
+fn same_cache(a: &HeaderCache, b: &HeaderCache) -> bool {
+    a.source_headers == b.source_headers && a.translated_headers == b.translated_headers && a.output_files == b.output_files
+}
+
+/// The cached translated header of each chapter (by chapter key), for compile and the EPUB preview:
+/// `translated_headers.txt` (then `TOC.txt`) moved to this book's chapter numbers by
+/// [`rekey_header_cache`] (output file first, then the one chapter with its `Original` header; the
+/// `Original` always checked), so an added or removed chapter never shifts another chapter's
+/// title and a title is never taken by position alone.
+pub fn load_compile_headers(output_dir: &Path, spine: &[SpineHeaderInfo]) -> HashMap<String, String> {
+    let key_of: HashMap<usize, &str> = spine.iter().map(|i| (i.number, i.chapter_key.as_str())).collect();
+    let mut out = HashMap::new();
+    for path in [output_dir.join(TRANSLATED_HEADERS_FILE), output_dir.join(TOC_FILE)] {
+        if !path.is_file() {
+            continue;
+        }
+        let aligned = rekey_header_cache(&load_header_cache(&path), spine);
+        for (num, tr) in aligned.translated_headers {
+            if let Some(key) = key_of.get(&num) {
+                out.entry(key.to_string()).or_insert(tr);
+            }
+        }
+    }
+    out
+}
+
+/// PySide6's compile step (`epub_converter`): `translated_headers.txt` renumbered to the source
+/// EPUB's chapters and written back when that changed it. Returns whether the file was rewritten.
+pub fn rekey_header_file(output_dir: &Path, spine: &[SpineHeaderInfo]) -> Result<bool> {
+    let path = output_dir.join(TRANSLATED_HEADERS_FILE);
+    if !path.is_file() || spine.is_empty() {
+        return Ok(false);
+    }
+    let loaded = load_header_cache(&path);
+    let rekeyed = rekey_header_cache(&loaded, spine);
+    if same_cache(&loaded, &rekeyed) {
+        return Ok(false);
+    }
+    write_header_cache(&path, &rekeyed)?;
+    Ok(true)
 }
 
 /// Apply Legacy's `batch_header_prepend_number_pattern` to a single translated label at 0-based `offset`.
@@ -446,6 +606,9 @@ pub fn apply_headers_to_html_dir(
     let mut seq_offset = 0usize;
 
     for info in spine {
+        if !info.translate {
+            continue;
+        }
         let Some(raw_title) = translated.get(&info.number) else {
             continue;
         };
@@ -644,9 +807,12 @@ pub async fn translate_book_headers(
         aligned
     };
 
-    // Populate current spine entries into cache.source_headers / output_files
+    // Populate current spine entries into cache.source_headers / output_files (chapters not translated
+    // in this run keep only what the cache already has for them)
+    let translatable: HashSet<usize> = spine.iter().filter(|i| i.translate).map(|i| i.number).collect();
     for info in spine {
-        if info.source_title.trim().is_empty()
+        if !info.translate
+            || info.source_title.trim().is_empty()
             || is_generic_chapter_stem(&info.source_title, &info.stem, &info.chapter_key)
         {
             continue;
@@ -654,14 +820,10 @@ pub async fn translate_book_headers(
         cache
             .source_headers
             .insert(info.number, info.source_title.clone());
-        cache.output_files.insert(
-            info.number,
-            if info.output_file.is_empty() {
-                info.stem.clone()
-            } else {
-                info.output_file.clone()
-            },
-        );
+        cache
+            .output_files
+            .entry(info.number)
+            .or_insert_with(|| info.cache_output_name());
     }
 
     let total_headers = cache.source_headers.len();
@@ -671,7 +833,7 @@ pub async fn translate_book_headers(
     let missing_initial: Vec<(usize, String)> = cache
         .source_headers
         .iter()
-        .filter(|(num, _)| !cache.translated_headers.contains_key(num))
+        .filter(|&(&num, _)| translatable.contains(&num) && !cache.translated_headers.contains_key(&num))
         .map(|(&num, orig)| (num, orig.clone()))
         .collect();
 
@@ -899,7 +1061,7 @@ pub async fn translate_book_headers(
             remaining = cache
                 .source_headers
                 .iter()
-                .filter(|(num, _)| !cache.translated_headers.contains_key(num))
+                .filter(|&(&num, _)| translatable.contains(&num) && !cache.translated_headers.contains_key(&num))
                 .map(|(&num, orig)| (num, orig.clone()))
                 .collect();
         }
@@ -934,8 +1096,9 @@ pub async fn translate_book_headers(
 
     let unresolved = cache
         .source_headers
-        .len()
-        .saturating_sub(cache.translated_headers.len());
+        .keys()
+        .filter(|&&num| translatable.contains(&num) && !cache.translated_headers.contains_key(&num))
+        .count();
 
     Ok(BatchHeaderOutcome {
         cache,
@@ -944,34 +1107,6 @@ pub async fn translate_book_headers(
         unresolved,
         html_updated,
     })
-}
-
-/// Fast mtime-cached lookup of `translated_headers.txt` for EPUB Studio preview & compile.
-/// Maps both normalized output stem AND 1-based chapter number to the translated title.
-pub fn load_translated_headers_by_stem(
-    output_dir: &Path,
-) -> (HashMap<String, String>, BTreeMap<usize, String>) {
-    let headers_path = output_dir.join(TRANSLATED_HEADERS_FILE);
-    let toc_path = output_dir.join(TOC_FILE);
-    let mut by_stem = HashMap::new();
-    let mut by_num = BTreeMap::new();
-
-    for path in [&toc_path, &headers_path] {
-        if !path.is_file() {
-            continue;
-        }
-        let cache = load_header_cache(path);
-        for (num, tr) in cache.translated_headers {
-            by_num.insert(num, tr.clone());
-            if let Some(out) = cache.output_files.get(&num) {
-                let stem = normalize_output_stem(out);
-                if !stem.is_empty() {
-                    by_stem.insert(stem, tr);
-                }
-            }
-        }
-    }
-    (by_stem, by_num)
 }
 
 /// `TitleExtractor.extract_from_html`'s first-paragraph candidates, used only with
@@ -1003,26 +1138,20 @@ pub fn first_paragraph_title(html: &str) -> Option<String> {
     (n > 2 && n <= 100).then_some(text)
 }
 
-/// Convenience helper for compile-time fallback: resolves a translated title from
-/// `translated_headers.txt` -> `extract_html_heading(html)` -> (with `use_p_tag_toc_fallback`) the
-/// first paragraph -> `fallback_title`,
+/// Convenience helper for compile-time fallback: resolves a translated title from the chapter's
+/// cached header ([`load_compile_headers`]) -> `extract_html_heading(html)` -> (with
+/// `use_p_tag_toc_fallback`) the first paragraph -> `fallback_title`,
 /// then applies `batch_header_prepend_number_pattern` if configured.
 pub fn resolve_compile_chapter_title(
-    chapter_num: usize,
-    output_file: &str,
+    cached: Option<&str>,
     html: &str,
     fallback_title: &str,
-    by_stem: &HashMap<String, String>,
-    by_num: &BTreeMap<usize, String>,
     prepend_pattern: &str,
     toc_offset: usize,
     allow_p_fallback: bool,
 ) -> String {
-    let stem = normalize_output_stem(output_file);
-    let base = by_stem
-        .get(&stem)
-        .or_else(|| by_num.get(&chapter_num))
-        .cloned()
+    let base = cached
+        .map(str::to_string)
         .or_else(|| extract_html_heading(html))
         .or_else(|| if allow_p_fallback { first_paragraph_title(html) } else { None })
         .unwrap_or_else(|| fallback_title.to_string());
@@ -1071,6 +1200,8 @@ mod tests {
                 source_title: "序章".into(),
                 stem: "prologue".into(),
                 output_file: "response_0001_prologue.html".into(),
+                translate: true,
+                ..Default::default()
             },
             SpineHeaderInfo {
                 number: 2,
@@ -1078,6 +1209,8 @@ mod tests {
                 source_title: "第一章 开端".into(),
                 stem: "chapter0001".into(),
                 output_file: "response_chapter0001.html".into(),
+                translate: true,
+                ..Default::default()
             },
         ];
         let aligned = rekey_header_cache(&existing, &spine);
@@ -1145,10 +1278,144 @@ mod tests {
         assert_eq!(first_paragraph_title(html).as_deref(), Some("The Road."));
         assert_eq!(first_paragraph_title("<p>Prologue</p>").as_deref(), Some("Prologue"));
         assert!(first_paragraph_title(&format!("<p>{}</p>", "word ".repeat(40))).is_none());
-        let (by_stem, by_num) = (HashMap::new(), BTreeMap::new());
         let doc = "<p>Prologue</p>";
-        assert_eq!(resolve_compile_chapter_title(1, "a.html", doc, "Chapter 1", &by_stem, &by_num, "", 0, false), "Chapter 1");
-        assert_eq!(resolve_compile_chapter_title(1, "a.html", doc, "Chapter 1", &by_stem, &by_num, "", 0, true), "Prologue");
+        assert_eq!(resolve_compile_chapter_title(None, doc, "Chapter 1", "", 0, false), "Chapter 1");
+        assert_eq!(resolve_compile_chapter_title(None, doc, "Chapter 1", "", 0, true), "Prologue");
+        assert_eq!(resolve_compile_chapter_title(Some("The Start"), doc, "Chapter 1", "", 0, true), "The Start");
+    }
+
+    fn row(key: &str, spine_index: i64, href: &str, output_file: &str) -> glossarion_core::progress::ChapterProgress {
+        glossarion_core::progress::ChapterProgress {
+            book_id: "b".into(),
+            key: key.into(),
+            spine_index,
+            title: format!("Chapter {}", spine_index + 1),
+            subtitle: String::new(),
+            source_href: href.into(),
+            output_file: output_file.into(),
+            status: "completed".into(),
+            previous_status: String::new(),
+            model: String::new(),
+            key_identifier: String::new(),
+            chunks: 1,
+            qa_failed: false,
+            qa_issues: Vec::new(),
+            qa_issue_previews: Vec::new(),
+            content_hash: String::new(),
+            refinement_status: String::new(),
+            refinement_model: String::new(),
+            refined_at: None,
+            refinement_error: String::new(),
+            unrefined_backup_file: String::new(),
+        }
+    }
+
+    /// A source EPUB whose spine is `docs` (file stem, first heading or none).
+    fn header_epub(path: &Path, docs: &[(&str, Option<&str>)]) {
+        use std::io::Write;
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        zw.start_file("META-INF/container.xml", o).unwrap();
+        zw.write_all(br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#).unwrap();
+        let mut manifest = String::new();
+        let mut spine = String::new();
+        for (stem, _) in docs {
+            manifest.push_str(&format!(r#"<item id="{stem}" href="Text/{stem}.xhtml" media-type="application/xhtml+xml"/>"#));
+            spine.push_str(&format!(r#"<itemref idref="{stem}"/>"#));
+        }
+        zw.start_file("OEBPS/content.opf", o).unwrap();
+        zw.write_all(format!("<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>").as_bytes()).unwrap();
+        for (stem, heading) in docs {
+            zw.start_file(format!("OEBPS/Text/{stem}.xhtml"), o).unwrap();
+            let body = heading.map(|h| format!("<h1>{h}</h1>")).unwrap_or_default();
+            zw.write_all(format!("<html><body>{body}<p>text</p></body></html>").as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn compile_rekeys_a_pyside6_numbered_file_and_never_takes_a_title_by_position() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        // the source EPUB gained a prologue before chapter one, and "insert" (no heading) in between
+        let epub = tmp.path().join("book.epub");
+        header_epub(
+            &epub,
+            &[("prologue", Some("서장")), ("ch1", Some("제1화 시작")), ("insert", None), ("ch2", Some("제2화 끝")), ("ch3", Some("제3화 새벽"))],
+        );
+        // translated_headers.txt as PySide6 wrote it for the old EPUB (ch1, ch2, ch3 numbered 1-3;
+        // ch3's entry has no Output File and its old number 3 is ch2's place now)
+        std::fs::write(
+            out.join(TRANSLATED_HEADERS_FILE),
+            "Chapter Header Translations\n==================================================\n\n\
+             Chapter 1:\n  Original:   제1화 시작\n  Translated: Episode 1: The Start\n  Output File: response_ch1.html\n----------------------------------------\n\
+             Chapter 2:\n  Original:   제2화 끝\n  Translated: Episode 2: The End\n  Output File: ch2\n----------------------------------------\n\
+             Chapter 3:\n  Original:   제3화 새벽\n  Translated: Episode 3: Dawn\n----------------------------------------\n",
+        )
+        .unwrap();
+        let rows = vec![
+            row("1", 0, "OEBPS/Text/prologue.xhtml", "response_0001_prologue.html"),
+            row("2", 1, "OEBPS/Text/ch1.xhtml", "response_0002_ch1.html"),
+            row("3", 2, "OEBPS/Text/insert.xhtml", "response_0003_insert.html"),
+            row("4", 3, "OEBPS/Text/ch2.xhtml", "response_0004_ch2.html"),
+            row("5", 4, "OEBPS/Text/ch3.xhtml", "response_0005_ch3.html"),
+        ];
+        let spine = spine_header_infos(&epub, &out, &rows, false);
+        // PySide6's numbers: only the documents with a heading, from 1
+        let numbers: Vec<(String, usize)> = spine.iter().map(|i| (i.chapter_key.clone(), i.number)).collect();
+        assert_eq!(&numbers[..2], &[("1".to_string(), 1), ("2".to_string(), 2)]);
+        assert_eq!(numbers[3], ("4".to_string(), 3));
+        assert_eq!(numbers[4], ("5".to_string(), 4));
+
+        let titles = load_compile_headers(&out, &spine);
+        assert_eq!(titles.get("2").map(String::as_str), Some("Episode 1: The Start"));
+        assert_eq!(titles.get("4").map(String::as_str), Some("Episode 2: The End"));
+        // ch3 has no Output File: matched by its one Original header, not by the old number 3
+        assert_eq!(titles.get("5").map(String::as_str), Some("Episode 3: Dawn"));
+        // the prologue has no cached entry and never borrows the old "Chapter 1"
+        assert!(!titles.contains_key("1"));
+        assert!(!titles.contains_key("3"));
+
+        // compile writes the file back with this run's numbers, the source names as Output File
+        assert!(rekey_header_file(&out, &spine).unwrap());
+        let cache = load_header_cache(&out.join(TRANSLATED_HEADERS_FILE));
+        assert_eq!(cache.translated_headers.get(&2).map(String::as_str), Some("Episode 1: The Start"));
+        assert_eq!(cache.translated_headers.get(&3).map(String::as_str), Some("Episode 2: The End"));
+        assert_eq!(cache.translated_headers.get(&4).map(String::as_str), Some("Episode 3: Dawn"));
+        assert_eq!(cache.output_files.get(&2).map(String::as_str), Some("response_ch1.html"));
+        assert_eq!(cache.output_files.get(&4).map(String::as_str), Some("ch3"));
+        assert!(!rekey_header_file(&out, &spine).unwrap(), "a second compile has nothing to move");
+
+        // a changed source header drops the entry instead of giving it to the chapter at that place
+        header_epub(&epub, &[("prologue", Some("서장")), ("ch1", Some("제1화 다른 제목")), ("ch2", Some("제2화 끝")), ("ch3", Some("제3화 새벽"))]);
+        let spine = spine_header_infos(&epub, &out, &rows, false);
+        let titles = load_compile_headers(&out, &spine);
+        assert!(!titles.contains_key("2"));
+        assert_eq!(titles.get("4").map(String::as_str), Some("Episode 2: The End"));
+    }
+
+    #[test]
+    fn only_existing_outputs_keeps_the_entries_of_chapters_without_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let epub = tmp.path().join("book.epub");
+        header_epub(&epub, &[("ch1", Some("一")), ("ch2", Some("二"))]);
+        std::fs::write(out.join("response_0001_ch1.html"), "<h1>One</h1>").unwrap();
+        let rows = vec![
+            row("1", 0, "OEBPS/Text/ch1.xhtml", "response_0001_ch1.html"),
+            row("2", 1, "OEBPS/Text/ch2.xhtml", "response_0002_ch2.html"),
+        ];
+        let spine = spine_header_infos(&epub, &out, &rows, true);
+        assert_eq!(spine.len(), 2, "every chapter is listed");
+        assert!(spine[0].translate && !spine[1].translate);
+        let mut cache = HeaderCache::default();
+        cache.source_headers.insert(2, "二".into());
+        cache.translated_headers.insert(2, "Two".into());
+        cache.output_files.insert(2, "ch2".into());
+        let aligned = rekey_header_cache(&cache, &spine);
+        assert_eq!(aligned.translated_headers.get(&2).map(String::as_str), Some("Two"));
     }
 
     #[test]

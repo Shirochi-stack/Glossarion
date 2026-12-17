@@ -926,7 +926,7 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     if not steps:
         return result
     glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
-    entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
+    entries = core.load_glossary_entries(output_dir, glossary, config=config) if glossary else []
     tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
     batch, env_batch = split_batch(batch, settings.image_workers)
     clients = _Clients(client_factory, {'text': text_model, 'image': image_model}, config, output_dir)
@@ -1018,7 +1018,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         stylesheet = {'preset': preset_name, 'hash': hashlib.md5(css_text.encode('utf-8')).hexdigest()}
     ipc.set_book_info(path, str(config.get('active_interactive_images_prompt_profile') or 'Default'), stylesheet)
     glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
-    entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
+    entries = core.load_glossary_entries(output_dir, glossary, config=config) if glossary else []
     refs = core.load_references(output_dir)
     # the characters added by hand count like glossary characters: the planner may name them (and send their
     # references), a run makes their profile and art, and a chapter that mentions one is not skipped
@@ -1601,7 +1601,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
                   'prompt': item.prompt, 'refs': [], 'status': 'failed', 'error': ''}
         try:
             _check_stop(stop_event)
-            scene = [item.matched.get(name, name) for name in item.characters]
+            # each once: two names of one character (same-character links) both mean its main name
+            scene = list(dict.fromkeys(item.matched.get(name, name) for name in item.characters))
             record['scene'] = scene
             # a video route takes at most one image: the first reference goes along (the image model made it)
             picked = core.select_references(refs, scene, 1 if gif_mode else max_refs)

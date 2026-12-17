@@ -7234,6 +7234,25 @@ _PROVIDER_INFO_TAB_NEW = (
 )
 
 
+# 2026-12-17 every real-time streaming toggle is on by default (settings_rules.STREAMING_KEYS / STREAMING_DEFAULT):
+# enable_streaming, stream_thinking_logs, allow_batch_stream_logs, allow_authgpt_batch_stream_logs
+_STREAMING_KEYS = ("enable_streaming", "stream_thinking_logs", "allow_batch_stream_logs",
+                   "allow_authgpt_batch_stream_logs")
+_STREAMING_ENVS = ("ENABLE_STREAMING", "STREAM_THINKING_LOGS", "ALLOW_BATCH_STREAM_LOGS",
+                   "ALLOW_AUTHGPT_BATCH_STREAM_LOGS")
+# config.get(key, False) fallbacks (self.config / self.gui.config / gui.config / the client config)
+_STREAMING_GETS = [(f".get('{key}', False)", f".get('{key}', True)") for key in _STREAMING_KEYS]
+# settings_map rows (12 / 16 spaces) and bool_vars rows of the startup tables
+_STREAMING_ROWS = [(f"('{key}', ['{key}_checkbox', '{key}_var'], False, bool)",
+                    f"('{key}', ['{key}_checkbox', '{key}_var'], True, bool)") for key in _STREAMING_KEYS] + [
+    (f"('{key}_var', '{key}', False)", f"('{key}_var', '{key}', True)") for key in _STREAMING_KEYS]
+# Other Settings: the checkbox fallback when neither the config nor the environment has a value
+_STREAMING_DIALOG = [(f"os.environ.get('{env}', '0')", f"os.environ.get('{env}', '1')") for env in _STREAMING_ENVS] + [
+    ('"Default is off to reduce log noise.</p></qt>"', '"On by default; turn it off to reduce log noise.</p></qt>"'),
+    ('"tokens and reasoning in the log during batch mode. Off by default.</p></qt>"',
+     '"tokens and reasoning in the log during batch mode. On by default.</p></qt>"'),
+]
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9148,6 +9167,26 @@ APPROVED = (
             ],
         },
         "values": {},
+    },
+    {
+        "date": "2026-12-17",
+        "what": "Every real-time streaming toggle is on by default: Enable streaming responses, Stream thinking/"
+                "reasoning logs, Allow streaming logs during batch mode and Allow forced-stream batch log "
+                "(settings_rules.STREAMING_DEFAULT). Owner: \"Enable all real time streaming toggles by default\". "
+                "A saved value still wins (no migration of existing configs)",
+        "source": {
+            **{path: _STREAMING_GETS + _STREAMING_ROWS
+               for path in ("src/owner_state.py", "src/settings_persistence.py", "src/translator_gui.py",
+                            "src/run_env.py", "src/translation_pipeline.py", "src/async_batch_core.py",
+                            "src/async_api_processor.py", "src/review_generator.py", "src/unified_api_client.py")},
+            "src/other_settings.py": _STREAMING_GETS + _STREAMING_DIALOG,
+        },
+        # recorded values (config key, owner attribute, exported env var): old -> new
+        "values": {
+            **{key: (False, True) for key in _STREAMING_KEYS},
+            **{f"{key}_var": (False, True) for key in _STREAMING_KEYS},
+            **{env: ("0", "1") for env in _STREAMING_ENVS},
+        },
     },
 )
 

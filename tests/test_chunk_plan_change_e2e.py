@@ -183,6 +183,8 @@ def _drive(work, batch, via, trigger):
         "MAX_OUTPUT_TOKENS": "65536", "COMPRESSION_FACTOR": "1.0", "BATCH_TRANSLATION": batch, "BATCH_SIZE": "3",
         "SEND_INTERVAL_SECONDS": "0", "THREAD_SUBMISSION_DELAY_SECONDS": "0", "ENABLE_CHUNK_PROGRESS": "1",
         "ENABLE_AUTO_GLOSSARY": "0", "AUTO_GLOSSARY_MODE": "off", "CONTEXTUAL": "0", "RETRY_TRUNCATED": "0",
+        # the fake server answers plain JSON only (streaming is on by default since 2026-12-17)
+        "ENABLE_STREAMING": "0",
         "RETRY_TIMEOUT": "0", "ENABLE_POST_TRANSLATION_SCAN": "0", "SKIP_EPUB_BUILD": "1",
     })
     import TransateKRtoEN

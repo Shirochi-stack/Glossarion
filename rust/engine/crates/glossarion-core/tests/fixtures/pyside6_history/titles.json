@@ -1,0 +1,30 @@
+{
+ "20261217_141404_074": {
+  "label": "Dedup · Editor Remove Duplicates",
+  "full_label": "Dedup: Editor · Glossary Editor – Remove Duplicates"
+ },
+ "20261217_141404_068": {
+  "label": "Unified · merge from Moonlit Sword",
+  "full_label": "Unified · merge from Moonlit Sword"
+ },
+ "20261217_141404_055": {
+  "label": "Stop · Extraction after batch 3/10 (graceful)",
+  "full_label": "Stop: Extraction · Glossary extraction – stopped after batch 3/10 (graceful stop)"
+ },
+ "20261217_141404_049": {
+  "label": "Glossary extraction",
+  "full_label": "Glossary extraction"
+ },
+ "20261217_141404_037": {
+  "label": "Dedup · Refinement character chunk 2/3 (3 entries)",
+  "full_label": "Dedup: Refinement · Glossary refinement – character chunk 2/3 (3 entries)"
+ },
+ "20261217_141404_031": {
+  "label": "Dedup · Extraction batch 1/2 (4 chapters, parallel)",
+  "full_label": "Dedup: Extraction · Glossary extraction – batch 1/2 dedup (4 chapters, parallel requests)"
+ },
+ "20261217_141404_024": {
+  "label": "Tracking started",
+  "full_label": "Tracking started"
+ }
+}

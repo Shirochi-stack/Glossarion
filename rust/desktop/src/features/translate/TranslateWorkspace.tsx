@@ -1560,7 +1560,7 @@ export function TranslateWorkspace() {
                     <label className="flex items-center justify-between text-[12px] text-fg">
                       <span>Stream Tokens Live (SSE)</span>
                       <Toggle
-                        checked={Boolean(config.enable_streaming ?? false)}
+                        checked={Boolean(config.enable_streaming ?? true)}
                         label="Enable live token streaming"
                         onChange={(v) => setValue("enable_streaming", v)}
                       />
@@ -1568,7 +1568,7 @@ export function TranslateWorkspace() {
                     <label className="flex items-center justify-between text-[12px] text-fg">
                       <span>Log Model Thinking</span>
                       <Toggle
-                        checked={Boolean(config.stream_thinking_logs ?? false)}
+                        checked={Boolean(config.stream_thinking_logs ?? true)}
                         label="Stream reasoning/thinking traces into logs"
                         onChange={(v) => setValue("stream_thinking_logs", v)}
                       />

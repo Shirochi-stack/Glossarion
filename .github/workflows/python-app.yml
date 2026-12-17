@@ -149,6 +149,10 @@ jobs:
           tests/test_glossary_document.py \
           tests/test_gender_exclude_decision.py \
           tests/test_glossary_history.py \
+          tests/test_glossary_dedup_history.py \
+          tests/test_glossary_dedup_history_extraction.py \
+          tests/test_glossary_dedup_history_minimal.py \
+          tests/test_glossary_stop_chunk_history.py \
           tests/test_glossary_files.py \
           tests/test_glossary_backups.py \
           tests/test_parallel_epub_core.py \
@@ -221,6 +225,7 @@ jobs:
           tests/test_placeholder_conditions.py \
           tests/test_placeholder_links.py \
           tests/test_refinement_relations_linking.py \
+          tests/test_same_character_links.py \
           tests/test_custom_endpoint_discovery.py \
           tests/test_custom_image_references.py \
           tests/test_interactive_images_style_reference.py \

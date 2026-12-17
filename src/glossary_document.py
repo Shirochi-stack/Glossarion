@@ -2203,6 +2203,24 @@ def clean_empty_fields_message(total_cleaned, fields_cleaned):
     return msg
 
 
+def _records_dedup_pass(remove):
+    """Remove Duplicates as a deduplication pass in the glossary's diff history (glossary_history,
+    when tracking is on): the entries before and after it, so its diff is what it removed."""
+    import functools
+
+    @functools.wraps(remove)
+    def wrapper(data, glossary_path, gender_tracker, disable_honorifics_filter):
+        import glossary_history
+        before = glossary_history.dedup_snapshot(glossary_path, data)
+        result = remove(data, glossary_path, gender_tracker, disable_honorifics_filter)
+        if before is not None:
+            glossary_history.record_dedup(glossary_path, before, result, operation="dedup_editor",
+                                          context="Glossary Editor – Remove Duplicates")
+        return result
+    return wrapper
+
+
+@_records_dedup_pass
 def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honorifics_filter):
     """Remove Duplicates with the Balanced/Full extractor's dedup engine (skip_duplicate_entries).
 

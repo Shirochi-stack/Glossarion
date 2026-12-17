@@ -13,6 +13,7 @@ pub mod file_checks;
 pub mod glossary_name_check;
 pub mod hunter;
 pub mod image_repair;
+pub mod kept_images;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

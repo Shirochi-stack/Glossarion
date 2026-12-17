@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use glossarion_core::relations_links as links;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/relations/graph", post(graph_route))
         .route("/api/relations/history", post(history_route))
+        .route("/api/relations/same-character", post(same_character_route))
         .route("/api/relations/gender/statuses", post(gender_statuses_route))
         .route("/api/relations/gender", post(gender_summary_route))
         .route("/api/relations/gender/decision", post(gender_decision_route))
@@ -557,6 +559,9 @@ pub(crate) fn build_graph(
         former_ba: Vec<String>,
         changed: bool,
         since: Vec<Value>,
+        /// The `same_character` flag: one of the two is another name of the other.
+        same_character: bool,
+        same_main: String,
     }
     let mut pairs: BTreeMap<(String, String), Edge> = BTreeMap::new();
     for (key, item) in entries {
@@ -570,9 +575,12 @@ pub(crate) fn build_graph(
             if tkey == key || !rel.is_object() {
                 continue;
             }
-            let Some(state) = relation_state(rel, bound, mode) else {
+            // a same-character link is not dated: it shows at every chapter, even with no occurrences
+            let same = rel.get(links::SAME_CHARACTER_KEY).and_then(|v| v.as_bool()).unwrap_or(false);
+            let state = relation_state(rel, bound, mode);
+            if state.is_none() && !same {
                 continue;
-            };
+            }
             let target_raw = s(rel.get("target_raw"));
             raw_names
                 .entry(tkey.clone())
@@ -602,7 +610,16 @@ pub(crate) fn build_graph(
                 former_ba: Vec::new(),
                 changed: false,
                 since: Vec::new(),
+                same_character: false,
+                same_main: String::new(),
             });
+            if same {
+                edge.same_character = true;
+                edge.same_main = key.clone();
+            }
+            let Some(state) = state else {
+                continue;
+            };
             if *key == a {
                 edge.label_ab = state.label.clone();
                 edge.former_ab = state.former.clone();
@@ -639,6 +656,8 @@ pub(crate) fn build_graph(
             "former_ba": edge.former_ba,
             "changed": edge.changed,
             "since": since,
+            "same_character": edge.same_character,
+            "same_main": if edge.same_character { json!(edge.same_main) } else { Value::Null },
         }));
         *degree.entry(a.clone()).or_insert(0) += 1;
         *degree.entry(b.clone()).or_insert(0) += 1;
@@ -746,6 +765,12 @@ pub(crate) fn build_graph(
     }
     graph["nodes"] = Value::Array(nodes);
     graph["edges"] = Value::Array(edges_json);
+    graph["same_character_groups"] = Value::Array(
+        links::character_groups(tracker)
+            .into_iter()
+            .map(|g| json!({"main": g.main, "aliases": g.aliases}))
+            .collect(),
+    );
     graph
 }
 
@@ -1029,6 +1054,32 @@ async fn history_route(State(st): State<AppState>, headers: HeaderMap, Json(body
     }
 }
 
+/// "Same character as…" / "Unlink": `{folder, main, alias, linked}` sets or removes the
+/// `same_character` flag on `entries[main].relations[alias]` of the book's relations tracker.
+async fn same_character_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let main = body.get("main").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let alias = body.get("alias").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let linked = body.get("linked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let book = st2.db.get_book(&folder).ok().flatten().ok_or_else(|| "Book not found".to_string())?;
+        let path = find_tracker(Path::new(&book.output_folder))
+            .ok_or_else(|| "This book has no relations tracker yet".to_string())?;
+        let changed = links::update_tracker_file(&path, &main, &alias, linked)?;
+        Ok(json!({"ok": true, "changed": changed}))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Same-character link failed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1070,6 +1121,27 @@ mod tests {
         assert_eq!(e["former_ab"], json!(["Best Friend"]));
         assert_eq!(e["changed"], true);
         assert_eq!(g["chapters"], json!([1.0, 5.0]));
+    }
+
+    #[test]
+    fn same_character_links_are_their_own_edges() {
+        let mut t = tracker();
+        // a flag-only relation (no occurrences) still draws a dashed edge at every chapter
+        t["entries"]["하린"]["relations"]["하린이"] = json!({"target_raw": "하린이", "occurrences": [], "same_character": true});
+        t["entries"]["민준"]["relations"]["하린"]["same_character"] = json!(false);
+        let g = build_graph(&t, None, Some(0.0), false, "previous", None, false);
+        let edges = g["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0]["same_character"], true);
+        assert_eq!(edges[0]["same_main"], "하린");
+        assert_eq!(edges[0]["label_ab"], "");
+        let full = build_graph(&t, None, None, false, "previous", None, false);
+        let plain = full["edges"].as_array().unwrap().iter().find(|e| e["b"] == "하린" || e["a"] == "민준").unwrap();
+        assert_eq!(plain["same_character"], false);
+        assert!(plain["same_main"].is_null());
+        assert_eq!(full["same_character_groups"], json!([{"main": "하린", "aliases": ["하린이"]}]));
+        let node = full["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "하린이").unwrap();
+        assert_eq!(node["label"], "하린이");
     }
 
     #[test]

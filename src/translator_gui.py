@@ -29194,6 +29194,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             m3_row.addStretch()
             p3_lay.addLayout(m3_row)
             
+            import settings_rules as _streaming_rules
             toggle_data = [
                 {
                     "key": "translate_book_title", "emoji": "📖", "title": "Translate Book Title / Metadata",
@@ -29209,8 +29210,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 },
                 {
                     "key": "enable_streaming", "emoji": "🛰️", "title": "Enable Streaming",
-                    "desc": "Stream API responses token-by-token for real-time output.\nStreaming logs are hidden during batch mode unless explicitly enabled in Other Settings.",
-                    "default": False,
+                    "desc": "Stream API responses token-by-token for real-time output.\nAlso switches thinking logs and streaming logs during batch mode.",
+                    "default": _streaming_rules.STREAMING_DEFAULT,
                     "bg": "#1e1828", "accent": "#a878d8",
                 },
                 {
@@ -29337,9 +29338,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     def handler(state):
                         toggle_states[key] = checkbox.isChecked()
                         chk_lbl.setStyleSheet(f"color: {'#1a1a2e' if checkbox.isChecked() else 'transparent'}; background: transparent; border: none;")
-                        # When streaming is toggled ON, also enable stream thinking logs
-                        if key == 'enable_streaming':
-                            toggle_states['stream_thinking_logs'] = checkbox.isChecked()
                     return handler
                 cb.stateChanged.connect(_make_toggle_handler(td["key"], cb, check_label, td["accent"]))
                 
@@ -29628,14 +29626,18 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     self.config['batch_translate_headers'] = tb_headers
                     self.batch_translate_headers_var = tb_headers
                     # Save additional toggles from page 3
-                    tb_streaming = toggle_states.get('enable_streaming', False)
-                    self.config['enable_streaming'] = tb_streaming
-                    self.enable_streaming_var = tb_streaming
-                    # Stream thinking follows streaming: if user enables streaming, also enable stream thinking
-                    tb_stream_thinking = toggle_states.get('stream_thinking_logs', tb_streaming)
-                    self.config['stream_thinking_logs'] = tb_stream_thinking
-                    self.stream_thinking_logs_var = tb_stream_thinking
-                    os.environ['STREAM_THINKING_LOGS'] = '1' if tb_stream_thinking else '0'
+                    # Enable Streaming drives every real-time streaming toggle (settings_rules.STREAMING_KEYS:
+                    # streaming responses, thinking logs, batch-mode logs, forced-stream batch logs)
+                    import settings_rules as _streaming_rules
+                    tb_streaming = bool(toggle_states.get('enable_streaming', _streaming_rules.STREAMING_DEFAULT))
+                    for _stream_key in _streaming_rules.STREAMING_KEYS:
+                        self.config[_stream_key] = tb_streaming
+                        setattr(self, f'{_stream_key}_var', tb_streaming)
+                        os.environ[_streaming_rules.STREAMING_ENV[_stream_key]] = '1' if tb_streaming else '0'
+                    if tb_streaming:
+                        # stream thinking ON locks Enable thoughts on (other_settings._sync_thoughts_lock_state)
+                        os.environ.update(_streaming_rules.apply_thoughts_lock(self.config, True))
+                        self.enable_thoughts_var = True
                     tb_pdf = toggle_states.get('enable_pdf_output', False)
                     self.config['enable_pdf_output'] = tb_pdf
                     self.enable_pdf_output_var = tb_pdf

@@ -1736,6 +1736,9 @@ pub struct GEntry {
     pub aliases: Vec<String>,
     pub gender: String,
     pub description: String,
+    /// The other names of this character (same-character links of the Relations Tracker, folded in
+    /// by [`merge_linked_entries`]): `(display name, description)` of each linked row.
+    pub linked: Vec<(String, String)>,
 }
 
 impl GEntry {
@@ -1747,6 +1750,7 @@ impl GEntry {
             aliases: t.aliases.clone(),
             gender: t.gender.clone(),
             description: t.note.clone(),
+            linked: Vec::new(),
         }
     }
 
@@ -1762,6 +1766,69 @@ impl GEntry {
     fn is_character_row(&self) -> bool {
         self.kind.is_empty() || self.kind.starts_with("char")
     }
+}
+
+/// The book's Relations Tracker (`relations_tracker.json` beside `glossary.csv`) while relations
+/// tracking (`glossary_enable_relations_tracker`) is on; None otherwise.
+pub fn load_relations_tracker(cfg: &Map<String, Value>, out_dir: &Path) -> Option<Value> {
+    use glossarion_core::relations_links as links;
+    if !cfg.get(links::CONFIG_ENABLE).map(py_bool).unwrap_or(false) {
+        return None;
+    }
+    links::load_for_glossary(&out_dir.join("glossary.csv"))
+}
+
+/// One character under several glossary names: the rows of a same-character group (Relations
+/// Tracker links) become ONE row, the main name's (the first row of another name of the group when
+/// the main has none). Its aliases take every spelling of the other rows (so passages, mentions and
+/// planned names of any of them resolve to the main) and `linked` keeps each other row's name and
+/// description. No tracker, or no links: the rows are returned unchanged.
+pub fn merge_linked_entries(entries: Vec<GEntry>, tracker: Option<&Value>) -> Vec<GEntry> {
+    use glossarion_core::relations_links as links;
+    let Some(tracker) = tracker else { return entries };
+    let groups = links::character_groups(tracker);
+    if groups.is_empty() {
+        return entries;
+    }
+    let mut entries = entries;
+    let keys: Vec<String> = entries.iter().map(|e| links::tracker_key(&e.raw)).collect();
+    let mut removed = vec![false; entries.len()];
+    for g in &groups {
+        let mut rows: Vec<usize> = Vec::new();
+        for k in std::iter::once(&g.main).chain(g.aliases.iter()) {
+            if k.is_empty() {
+                continue;
+            }
+            rows.extend((0..entries.len()).filter(|&i| !removed[i] && keys[i] == *k));
+        }
+        let Some(&host) = rows.first() else { continue };
+        let host_key = keys[host].clone();
+        for i in rows.into_iter().filter(|&i| keys[i] != host_key) {
+            let other = entries[i].clone();
+            let h = &mut entries[host];
+            for spelling in std::iter::once(&other.translated).chain(std::iter::once(&other.raw)).chain(other.aliases.iter()) {
+                let s = norm_space(spelling);
+                if s.is_empty() {
+                    continue;
+                }
+                let folded = fold(&s);
+                let known = std::iter::once(&h.translated)
+                    .chain(std::iter::once(&h.raw))
+                    .chain(h.aliases.iter())
+                    .any(|x| fold(&norm_space(x)) == folded);
+                if !known {
+                    h.aliases.push(s);
+                }
+            }
+            let display = other.display();
+            if !display.is_empty() {
+                h.linked.push((display, other.description.clone()));
+            }
+            h.linked.extend(other.linked.iter().cloned());
+            removed[i] = true;
+        }
+    }
+    entries.into_iter().zip(removed).filter(|(_, r)| !r).map(|(e, _)| e).collect()
 }
 
 fn type_names(types: &[String]) -> HashSet<String> {
@@ -2311,6 +2378,11 @@ pub fn relevant_glossary_entries_text(entries: &[GEntry], scene: &[String], scen
         }
         seen.insert(fold(&display));
         lines.push(glossary_entry_line(&display, &e.description, s));
+        for (other, description) in &e.linked {
+            if seen.insert(fold(other)) {
+                lines.push(glossary_entry_line(other, description, s));
+            }
+        }
     }
     lines.join("\n")
 }
@@ -2322,7 +2394,18 @@ pub fn character_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> Str
         return String::new();
     };
     let entry = found.iter().find(|e| !norm_space(&e.description).is_empty()).unwrap_or(first);
-    glossary_entry_line(name, &entry.description, s)
+    let mut lines = vec![glossary_entry_line(name, &entry.description, s)];
+    // the character's other names (same-character links): their glossary lines too
+    for e in &found {
+        for (other, description) in &e.linked {
+            let line = glossary_entry_line(other, description, s);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    lines.retain(|l| !l.is_empty());
+    lines.join("\n")
 }
 
 /// `{gender}` of the profile prompt: the `gender_line` text for a confident gender, else ''.
@@ -4468,11 +4551,14 @@ impl Ctx<'_> {
         let mut records: Vec<Map<String, Value>> = Vec::new();
         for (k, (block, item)) in placed.iter().enumerate() {
             let k = k + 1;
-            let scene: Vec<String> = item
-                .characters
-                .iter()
-                .map(|n| item.matched.iter().find(|(p, _)| p == n).map(|(_, g)| g.clone()).unwrap_or_else(|| n.clone()))
-                .collect();
+            let mut scene: Vec<String> = Vec::new();
+            for n in &item.characters {
+                let name = item.matched.iter().find(|(p, _)| p == n).map(|(_, g)| g.clone()).unwrap_or_else(|| n.clone());
+                // two names of one linked character are one character
+                if !scene.iter().any(|x| fold(x) == fold(&name)) {
+                    scene.push(name);
+                }
+            }
             // a video route takes at most one image: the first reference goes along
             let picked = select_references(&self.refs, &scene, if gif_mode { 1 } else { self.max_refs });
             let ratio = pick_aspect_ratio(&self.s, ch.position, k);
@@ -4768,6 +4854,8 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     let out_dir = PathBuf::from(&env.book.output_folder);
     std::fs::create_dir_all(interactive_dir(&out_dir))?;
     let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    // the Relations Tracker's same-character links: one character, one profile and reference sheet
+    let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
     let refs = References::load(&out_dir);
     let name_map = glossary_name_map(&entries, &refs);
     let names = character_names(&entries, &refs);
@@ -5036,7 +5124,86 @@ mod tests {
             aliases: Vec::new(),
             gender: gender.into(),
             description: description.into(),
+            linked: Vec::new(),
         }
+    }
+
+    fn geum_entries() -> Vec<GEntry> {
+        vec![
+            entry("character", "Dr. Geum", "금 박사", "female", "A scientist in a lab coat"),
+            entry("character", "Geum Ba-ri", "금바리", "", "Her childhood name"),
+            entry("character", "H-1124", "초상현상 H-1124", "", "Her anomaly designation"),
+            entry("character", "Ha-rin", "하린", "female", "A student"),
+        ]
+    }
+
+    fn geum_tracker() -> Value {
+        json!({"entries": {
+            "금 박사": {"raw_name": "금 박사", "relations": {
+                "금바리": {"target_raw": "금바리", "occurrences": [], "same_character": true},
+                "초상현상 h-1124": {"target_raw": "초상현상 H-1124", "occurrences": [], "same_character": true},
+                "하린": {"target_raw": "하린", "occurrences": [{"label": "Teacher", "chapter_num": 1}]}
+            }}
+        }})
+    }
+
+    #[test]
+    fn linked_names_merge_into_one_character() {
+        let entries = merge_linked_entries(geum_entries(), Some(&geum_tracker()));
+        assert_eq!(entries.len(), 2);
+        let refs = References::default();
+        let s = Settings::default();
+        // the candidate list shows the main only
+        assert_eq!(selected_characters(&entries, &s, &refs), vec!["Dr. Geum", "Ha-rin"]);
+        assert_eq!(character_names(&entries, &refs), vec!["Dr. Geum", "Ha-rin"]);
+        // a planned alias resolves to the main (references and profiles are the main's)
+        let map = glossary_name_map(&entries, &refs);
+        assert_eq!(match_name("Geum Ba-ri", &map).as_deref(), Some("Dr. Geum"));
+        assert_eq!(match_name("h-1124", &map).as_deref(), Some("Dr. Geum"));
+        // passages of every name of the group
+        let spellings = vec![("Dr. Geum".to_string(), character_spellings(&entries, "Dr. Geum"))];
+        let htmls = vec!["<p>Geum Ba-ri ran home.</p><p>H-1124 stirred.</p><p>Ha-rin waited.</p>".to_string()];
+        let found = find_passages(htmls, &spellings, 5, 0);
+        assert_eq!(found["Dr. Geum"], vec!["Geum Ba-ri ran home.", "H-1124 stirred."]);
+        // the glossary entry text of every name
+        assert_eq!(
+            character_entry_text(&entries, "Dr. Geum", &s),
+            "Dr. Geum: A scientist in a lab coat\nGeum Ba-ri: Her childhood name\nH-1124: Her anomaly designation"
+        );
+        let m = MentionMatcher::new(&entries, &["Dr. Geum".to_string(), "Ha-rin".to_string()]);
+        assert_eq!(m.mentioned("Geum Ba-ri smiled."), vec!["Dr. Geum"]);
+        let scene = vec!["Dr. Geum".to_string()];
+        let text = relevant_glossary_entries_text(&entries, &scene, "", &s);
+        assert!(text.contains("Geum Ba-ri: Her childhood name"));
+    }
+
+    #[test]
+    fn without_links_the_rows_are_unchanged() {
+        assert_eq!(merge_linked_entries(geum_entries(), None), geum_entries());
+        let unlinked = json!({"entries": {"금 박사": {"relations": {"금바리": {"occurrences": [{"label": "Nickname", "chapter_num": 1}]}}}}});
+        assert_eq!(merge_linked_entries(geum_entries(), Some(&unlinked)), geum_entries());
+        let s = Settings::default();
+        assert_eq!(character_entry_text(&geum_entries(), "Dr. Geum", &s), "Dr. Geum: A scientist in a lab coat");
+        // the tracker is read only while relations tracking is on
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("relations_tracker.json"), geum_tracker().to_string()).unwrap();
+        let off = json!({}).as_object().unwrap().clone();
+        assert!(load_relations_tracker(&off, tmp.path()).is_none());
+        let on = json!({"glossary_enable_relations_tracker": true}).as_object().unwrap().clone();
+        assert!(load_relations_tracker(&on, tmp.path()).is_some());
+    }
+
+    #[test]
+    fn an_alias_hosts_the_group_when_the_main_has_no_row() {
+        let rows = vec![
+            entry("character", "Geum Ba-ri", "금바리", "", "Her childhood name"),
+            entry("character", "H-1124", "초상현상 H-1124", "", ""),
+        ];
+        let merged = merge_linked_entries(rows, Some(&geum_tracker()));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].translated, "Geum Ba-ri");
+        assert!(merged[0].aliases.iter().any(|a| a == "H-1124"));
+        assert_eq!(merged[0].linked, vec![("H-1124".to_string(), String::new())]);
     }
 
     #[test]

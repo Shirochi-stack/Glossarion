@@ -6,8 +6,8 @@ use crate::dispatch::{
 use crate::eta::EtaEstimator;
 use crate::events::EventBus;
 use crate::glossary_engine::{
-    build_single_pass_system_prompt, harvest_and_sync_glossary, run_glossary_extraction,
-    run_glossary_refinement, split_single_pass_response,
+    build_single_pass_system_prompt, harvest_and_sync_glossary_recorded, run_auto_glossary_extraction,
+    run_glossary_extraction, run_glossary_refinement, split_single_pass_response,
 };
 use crate::refinement::run_multipass_refinement;
 use anyhow::{anyhow, Result};
@@ -590,6 +590,46 @@ impl JobEngine {
         None
     }
 
+    /// Before translation, glossary extraction and compile: has the source EPUB been replaced since
+    /// the book was imported (`source_check`, PySide6's source fingerprint)? When it has, the chapter
+    /// rows follow the new spine and the pictures translated pages link to are kept. Logged; a
+    /// failure is logged and never stops the run.
+    async fn check_source_inline(&self, job_id: &str, book: &BookRecord) -> Option<crate::source_check::SourceCheck> {
+        let (db, progress, config, b) = (self.db.clone(), self.progress.clone(), self.config.clone(), book.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            crate::source_check::check_book_source(&db, &progress, &config, &b, true)
+        })
+        .await;
+        match res {
+            Ok(Ok(check)) => {
+                for (level, line) in check.log_lines() {
+                    self.bus.log_stage(job_id, &book.id, "source", level, "source_check", line, None);
+                }
+                Some(check)
+            }
+            Ok(Err(e)) => {
+                self.bus.log_stage(job_id, &book.id, "source", "warn", "source_check",
+                    format!("⚠️ Could not check the source EPUB for changes: {e}"), None);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// The EPUB preview's check (no job of its own): the same as [`Self::check_source_inline`], but
+    /// while a job runs a changed source is only reported, never refreshed under it.
+    pub fn check_book_source_for_preview(&self, book: &BookRecord) -> Option<crate::source_check::SourceCheck> {
+        let idle = self.state.lock().map(|g| g.0.is_none()).unwrap_or(false);
+        let check = crate::source_check::check_book_source(&self.db, &self.progress, &self.config, book, idle).ok()?;
+        // (the preview asks on every page: only a refresh is worth a line)
+        if check.rows.is_some() {
+            for (level, line) in check.log_lines() {
+                self.bus.log_stage("", &book.id, "source", level, "source_check", line, None);
+            }
+        }
+        Some(check)
+    }
+
     /// The saved glossary extraction status of each chapter (None: never extracted).
     fn glossary_chapter_statuses(
         &self,
@@ -807,6 +847,8 @@ impl JobEngine {
             .get_book(book_id)?
             .ok_or_else(|| anyhow!("Book disappeared: {book_id}"))?;
         std::fs::create_dir_all(&book.output_folder)?;
+        // a replaced source EPUB: its chapters are read again before anything uses them
+        self.check_source_inline(job_id, &book).await;
 
         // Picture and video files (single image / .mp4 input): PySide6's image job, not the chapter pipeline
         let (_, media_rows) = self.progress.list_chapters(book_id)?;
@@ -947,7 +989,7 @@ impl JobEngine {
                     },
                 );
             };
-            let mut summary_g = run_glossary_extraction(
+            let mut summary_g = run_auto_glossary_extraction(
                 &self.config,
                 &self.glossary,
                 &self.providers,
@@ -993,7 +1035,7 @@ impl JobEngine {
                         ),
                         None,
                     );
-                    summary_g = run_glossary_extraction(
+                    summary_g = run_auto_glossary_extraction(
                         &self.config,
                         &self.glossary,
                         &self.providers,
@@ -1883,7 +1925,7 @@ impl JobEngine {
             "preflight",
             format!(
                 "⚙️ Chunk Budget: {chunk_budget} tok · Input limit: {input_limit} · Temp: {temp_str} · Max Out: {max_out_str} · Retries: {max_retries} · Context: {context_mode} · Glossary: {gloss_label} · Streaming: {} · Pending: {}/{}",
-                if self.config.get_bool_any(&["enable_streaming"], false) { "On" } else { "Off" },
+                if self.config.get_bool_any(&["enable_streaming"], true) { "On" } else { "Off" },
                 pending.len(),
                 chapters.len()
             ),
@@ -2712,7 +2754,13 @@ impl JobEngine {
                             let chunk_html = if is_single_pass {
                                 let (g_block, body) = split_single_pass_response(&resp.text);
                                 if let Some(gb) = g_block {
-                                    harvest_and_sync_glossary(
+                                    // the merge of this chunk's entries is a dedup pass of the diff history
+                                    let history = glossarion_core::glossary_history::PassInfo::dedup(
+                                        "dedup_single_pass",
+                                        format!("Single Pass glossary – {tag} dedup"),
+                                    )
+                                    .chunk(c_idx + 1, total_chunks);
+                                    harvest_and_sync_glossary_recorded(
                                         &engine.glossary,
                                         &engine.bus,
                                         &job_id,
@@ -2720,6 +2768,7 @@ impl JobEngine {
                                         &tag,
                                         &gb,
                                         fuzzy_threshold,
+                                        &history,
                                     );
                                 }
                                 body
@@ -2965,6 +3014,16 @@ impl JobEngine {
                                 glossarion_qa::image_repair::record_translated_page(
                                     Path::new(&book_clone.output_folder),
                                     &page,
+                                    &combined,
+                                    Path::new(&book_clone.source_path),
+                                );
+                            }
+                            // the pictures the page links to are kept while the source has them,
+                            // so a replaced source EPUB that drops one cannot take it from the book
+                            if book_is_epub(&book_clone.source_path) {
+                                let _ = glossarion_qa::kept_images::snapshot_page(
+                                    Path::new(&book_clone.output_folder),
+                                    Path::new(&book_clone.source_path),
                                     &combined,
                                 );
                             }
@@ -3302,10 +3361,12 @@ impl JobEngine {
         let out_dir = Path::new(&book.output_folder);
         let _guard = image_repair::map_lock();
         let prepared = (|| -> Result<(ReferenceMap, std::collections::HashMap<String, String>)> {
-            let images = image_repair::epub_images(Path::new(&book.source_path))?;
+            // the source's images, then the kept pictures a replaced source dropped (PySide6's
+            // images/ keeps them the same way)
+            let images = glossarion_qa::kept_images::current_images(out_dir, Path::new(&book.source_path))?;
             let mut map = ReferenceMap::load(out_dir)?;
             map.recover(out_dir)?;
-            let renames = image_repair::renames(out_dir);
+            let renames = image_repair::renames(out_dir, Path::new(&book.source_path));
             let pages: Vec<(String, String)> = inputs.iter().map(|i| (page_name(i), i.translated_html.clone())).collect();
             map.sync(&images, &pages, &renames);
             map.save(out_dir)?;
@@ -3891,7 +3952,12 @@ impl JobEngine {
             .iter()
             .map(crate::interactive_images::GEntry::from_term)
             .collect();
-        let cancel = self.state.lock().ok().and_then(|g| g.0.as_ref().map(|r| r.cancel.clone())).unwrap_or_default();
+        // same-character links: a linked character's other names come with its glossary line
+        let entries = crate::interactive_images::merge_linked_entries(
+            entries,
+            crate::interactive_images::load_relations_tracker(&cfg_map, &out_dir).as_ref(),
+        );
+        let cancel =self.state.lock().ok().and_then(|g| g.0.as_ref().map(|r| r.cancel.clone())).unwrap_or_default();
         let (mut checked, mut failed_n, mut redone, mut redo_failed) = (0usize, 0usize, 0usize, 0usize);
         let mut stopped = false;
         let fix_log = |level: &str, msg: String| log(level, format!("   {msg}"));
@@ -4491,74 +4557,12 @@ impl JobEngine {
         chapters: &[glossarion_core::progress::ChapterProgress],
         only_existing_outputs: bool,
     ) -> Vec<crate::headers::SpineHeaderInfo> {
-        let out_dir = Path::new(&book.output_folder);
-        let src_path = Path::new(&book.source_path);
-        let epub_meta = if src_path.is_file()
-            && src_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("epub"))
-                .unwrap_or(false)
-        {
-            glossarion_core::epub::inspect_epub(src_path).ok()
-        } else {
-            None
-        };
-
-        let mut spine = Vec::new();
-        for (idx, ch) in chapters.iter().enumerate() {
-            let out_file = if ch.output_file.is_empty() {
-                format!("chapter_{:04}.html", ch.spine_index + 1)
-            } else {
-                ch.output_file.clone()
-            };
-            if only_existing_outputs {
-                let p = Path::new(&out_file);
-                let full = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    out_dir.join(p)
-                };
-                if !full.is_file() {
-                    continue;
-                }
-            }
-            let epub_title = epub_meta
-                .as_ref()
-                .and_then(|m| m.spine.get(idx))
-                .map(|s| s.title.as_str())
-                .unwrap_or("");
-            let source_title = if !epub_title.is_empty()
-                && !glossarion_core::epub::is_generic_chapter_stem(
-                    epub_title,
-                    &ch.source_href,
-                    &ch.key,
-                )
-                && glossarion_core::epub::is_generic_chapter_stem(
-                    &ch.title,
-                    &ch.source_href,
-                    &ch.key,
-                ) {
-                epub_title.to_string()
-            } else {
-                ch.title.clone()
-            };
-            let stem = crate::headers::normalize_output_stem(if !out_file.is_empty() {
-                &out_file
-            } else if !ch.source_href.is_empty() {
-                &ch.source_href
-            } else {
-                &ch.key
-            });
-            spine.push(crate::headers::SpineHeaderInfo {
-                number: idx + 1,
-                chapter_key: ch.key.clone(),
-                source_title,
-                stem,
-                output_file: out_file,
-            });
-        }
-        spine
+        crate::headers::spine_header_infos(
+            Path::new(&book.source_path),
+            Path::new(&book.output_folder),
+            chapters,
+            only_existing_outputs,
+        )
     }
 
     async fn translate_headers_inline(
@@ -4680,6 +4684,7 @@ impl JobEngine {
         cancel: &CancellationToken,
         pdf_after_epub: bool,
     ) -> Result<PathBuf> {
+        self.check_source_inline(job_id, book).await;
         let src_ext = Path::new(&book.source_path)
             .extension()
             .and_then(|e| e.to_str())
@@ -4817,8 +4822,16 @@ impl JobEngine {
 
             // 3. EPUB 3 Compilation (applies `translated_headers.txt` / `TOC.txt` + optional prepend pattern
             // consistently to chapter `<title>`, `<h1>`–`<h3>`, `nav.xhtml`, and `toc.ncx`)
-            let (hdr_by_stem, hdr_by_num) =
-                crate::headers::load_translated_headers_by_stem(out_dir);
+            // the cached titles moved to this book's chapter numbers first (PySide6's compile
+            // renumbers translated_headers.txt the same way), never taken by position alone
+            let header_spine = Self::build_spine_header_infos(&b, &chapters, false);
+            if ext == "epub" {
+                if let Ok(true) = crate::headers::rekey_header_file(out_dir, &header_spine) {
+                    eng.bus.log_stage(&jid, &b.id, "compile", "info", "compile_headers_rekeyed",
+                        "🔗 Renumbered translated_headers.txt to the source EPUB's chapters", None);
+                }
+            }
+            let cached_headers = crate::headers::load_compile_headers(out_dir, &header_spine);
             let prepend_pattern = eng
                 .config
                 .get_str("batch_header_prepend_number_pattern")
@@ -4835,7 +4848,7 @@ impl JobEngine {
                 Vec::new()
             };
             let mut compile_chapters = Vec::new();
-            for (idx, ch) in chapters.iter().enumerate() {
+            for ch in chapters.iter() {
                 let out_path = if ch.output_file.is_empty() {
                     out_dir.join(format!("chapter_{:04}.html", ch.spine_index + 1))
                 } else {
@@ -4848,25 +4861,17 @@ impl JobEngine {
                 };
                 if out_path.is_file() {
                     let raw_html = std::fs::read_to_string(&out_path)?;
-                    let out_name = out_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| ch.output_file.clone());
                     let toc_offset = compile_chapters.len();
+                    let cached_header = cached_headers.get(&ch.key).map(String::as_str);
                     let final_heading = crate::headers::resolve_compile_chapter_title(
-                        idx + 1,
-                        &out_name,
+                        cached_header,
                         &raw_html,
                         &ch.title,
-                        &hdr_by_stem,
-                        &hdr_by_num,
                         &prepend_pattern,
                         toc_offset,
                         allow_p_fallback,
                     );
-                    let stem = crate::headers::normalize_output_stem(&out_name);
-                    let has_cached_header =
-                        hdr_by_stem.contains_key(&stem) || hdr_by_num.contains_key(&(idx + 1));
+                    let has_cached_header = cached_header.is_some();
                     // the chapter's own heading is only rewritten while `update_html_headers` is on
                     let html = if update_html_headers
                         && ((has_cached_header && (batch_headers || !translate_toc))
@@ -4967,6 +4972,18 @@ impl JobEngine {
                             out_dir,
                             compile_chapters.iter().map(|c| c.html.as_str()),
                         );
+                        // pictures translated pages link to that a replaced source EPUB dropped
+                        // (kept_images/; the build takes the source's images first)
+                        if ext == "epub" {
+                            for p in glossarion_qa::kept_images::kept_assets(
+                                out_dir,
+                                compile_chapters.iter().map(|c| c.html.as_str()),
+                            ) {
+                                if !assets.contains(&p) {
+                                    assets.push(p);
+                                }
+                            }
+                        }
                         // a PDF's page images (saved to <output>/images by the import)
                         if ext == "pdf" {
                             for p in crate::remote_images::referenced_output_images(
@@ -5259,6 +5276,18 @@ impl JobEngine {
                 .await
                 .map(|_| ())
             } else {
+                // the same source fingerprint as translation: a replaced EPUB's chapters are read again
+                let chapters = match engine.check_source_inline(&jid, &book).await {
+                    Some(check) if check.rows.is_some() => {
+                        // the chapters asked for that are still in the book, at their new places
+                        let asked: std::collections::HashSet<String> =chapters.iter().map(|c| c.key.clone()).collect();
+                        match engine.progress.list_chapters(&book.id) {
+                            Ok((_, rows)) => rows.into_iter().filter(|c| asked.contains(&c.key)).collect(),
+                            Err(_) => chapters,
+                        }
+                    }
+                    _ => chapters,
+                };
                 let mode = glossarion_core::glossary_rules::auto_glossary_mode(&engine.config)
                     .filter(|m| matches!(m.as_str(), "minimal" | "balanced" | "full"))
                     .unwrap_or_else(|| "balanced".into());
@@ -5924,6 +5953,7 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
+            engine.check_source_inline(&jid, &book).await;
             let res = match engine
                 .translate_headers_inline(&jid, &book, force, false, true, None, &cancel)
                 .await

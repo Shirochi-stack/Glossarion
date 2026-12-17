@@ -726,6 +726,48 @@ def _payload_type_counts(payload_text: str, columns: List[str], delimiter: str =
     return counts
 
 
+def _payload_entries(payload_text: str, columns: List[str], delimiter: str = ",") -> List[Dict]:
+    """A chunk's payload rows as entry dicts (the columns it was built with), for its diff history version."""
+    try:
+        if delimiter == "\x1F":
+            rows = [line.split(delimiter) for line in str(payload_text or "").splitlines() if str(line or "").strip()]
+        else:
+            rows = list(csv.reader(io.StringIO(str(payload_text or ""))))
+        return [dict(zip(columns, row)) for row in rows if row]
+    except Exception:
+        return []
+
+
+def _record_refinement_chunk(history_path, result, chunks, chunk_types, columns, delimiter) -> None:
+    """One refinement chunk as a diff history version per entry type in it: its input rows -> the rows the
+    model returned, named by the request's own chunk number. Never raises; tracking off: nothing."""
+    try:
+        import glossary_history
+        if not glossary_history.dedup_tracking(history_path):
+            return
+        idx = result.get("chunk_idx")
+        chunk = next((c for c in chunks if c[1] == idx), None)
+        if chunk is None:
+            return
+        text, _idx, total, _chunk_type, _whole = chunk
+        before_all = _payload_entries(text, columns, delimiter)
+        after_all = [row for row in (result.get("entries") or []) if isinstance(row, dict)]
+        types = list(chunk_types.get(idx) or [])
+        for selected_type in types:
+            if len(types) > 1:
+                key = _refinement_type_key(selected_type)
+                before = [row for row in before_all if _refinement_type_key(row.get("type", "")) == key]
+                after = [row for row in after_all if _refinement_type_key(row.get("type", "")) == key]
+            else:
+                before, after = before_all, after_all
+            glossary_history.record_dedup(
+                history_path, before, after, operation="dedup_refinement",
+                context=f"Glossary refinement – {selected_type} chunk {idx}/{total} ({len(before)} entries)",
+                chunk=f"{idx}/{total}")
+    except Exception:
+        pass
+
+
 def _format_type_counts(counts: Dict[str, int]) -> str:
     if not counts:
         return "no recognizable entry rows"
@@ -1451,7 +1493,12 @@ def refine_glossary_entries(
     log: Callable[[str], None] = print,
     options: Optional[RefinementRunOptions] = None,
     plan: Optional[RefinementPlan] = None,
+    history_path: Optional[str] = None,
 ) -> List[Dict]:
+    # history_path: the glossary file whose diff history gets this run's dedup passes (default: output_path's)
+    if history_path is None and output_path:
+        import glossary_history
+        history_path = glossary_history.glossary_file_for(output_path)
     options = options or RefinementRunOptions()
     if not refinement_enabled() and not options.run_when_disabled:
         return glossary
@@ -2032,6 +2079,8 @@ def refine_glossary_entries(
 
         def _mark_type_chunk_success(result):
             successful_results[result["chunk_idx"]] = result
+            # the diff history: this chunk's own version (its input rows -> what the model returned)
+            _record_refinement_chunk(history_path, result, chunks, chunk_types, payload_columns, payload_delimiter)
             if send_all_types:
                 broad_update = {
                     "entry_type": "all selected entry types",
@@ -2066,7 +2115,12 @@ def refine_glossary_entries(
                     ]
                     original_entries = entries_by_type[selected_type]
                     if not skip_dedupe:
-                        typed_entries = dedupe_fn(typed_entries)
+                        import glossary_history  # the dedup pass goes into the glossary's diff history
+                        typed_entries = glossary_history.run_dedup(
+                            dedupe_fn, typed_entries, history_path, operation="dedup_refinement",
+                            context=(f"Glossary refinement – {selected_type} entries dedup "
+                                     f"({per_type_total_chunks[selected_type]} chunk(s) of "
+                                     f"{len(original_entries)} entries)"))
                     typed_entries = typed_entries or original_entries
                     completed_type_results[selected_type] = typed_entries
                     chunk_update.update({
@@ -2311,6 +2365,8 @@ def refine_glossary_entries(
                 break
 
     if not refined_by_type:
+        if stopped:
+            _record_refinement_stop(history_path, original_glossary, original_glossary, refined_by_type, selected_types)
         return original_glossary if stopped else glossary
 
     selected_lc = {_refinement_type_key(t) for t in refined_by_type}
@@ -2319,6 +2375,25 @@ def refine_glossary_entries(
         rebuilt.extend(refined_by_type.get(entry_type, []))
     rebuilt = _strip_inactive_description(rebuilt)
     if not skip_dedupe:
-        rebuilt = dedupe_fn(rebuilt)
+        import glossary_history  # the dedup pass goes into the glossary's diff history
+        rebuilt = glossary_history.run_dedup(
+            dedupe_fn, rebuilt, history_path, operation="dedup_refinement",
+            context=f"Glossary refinement – final merge dedup ({', '.join(refined_by_type)})")
         rebuilt = _strip_inactive_description(rebuilt)
+    if stopped:
+        _record_refinement_stop(history_path, original_glossary, rebuilt, refined_by_type, selected_types)
     return rebuilt
+
+
+def _record_refinement_stop(history_path, before, after, refined_by_type, selected_types) -> None:
+    """A stopped refinement's diff history version: the glossary it was given -> what it returns (the entry
+    types it finished). Never raises; tracking off: nothing."""
+    try:
+        import glossary_history
+        done = [entry_type for entry_type in selected_types if entry_type in refined_by_type]
+        where = (f"with {len(done)} of {len(selected_types)} entry types done"
+                 + (f" ({', '.join(done)})" if done else ""))
+        glossary_history.record_stop(history_path, before, after, operation="stop_refinement",
+                                     source="Glossary refinement", where=where)
+    except Exception:
+        pass

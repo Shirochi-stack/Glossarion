@@ -9,6 +9,8 @@ from gender_tracking import (display_gender, is_name_only_header, looks_like_gen
                              repair_gender_description)
 import sys
 import threading
+import contextlib
+import functools
 import tempfile
 import queue
 import time
@@ -712,6 +714,32 @@ def _atomic_write_file(filepath, content, encoding='utf-8'):
                 print(f"⚠️ Fallback write also failed: {e2}")
                 return False
 
+def _records_stopped_generation(save_fn):
+    """A generation a stop flag ended gets a diff history version: the auto-glossary when it started -> what
+    the run left behind (glossary_history.RunStop). The Minimal glossary pass (a dedup_history_target)
+    records its own stop. Never raises; tracking off: nothing is read."""
+    @functools.wraps(save_fn)
+    def wrapper(output_dir, *args, **kwargs):
+        run_stop = None
+        try:
+            if _dedup_history is None:
+                import glossary_history
+                run_stop = glossary_history.RunStop(_dedup_history_for(output_dir, "")[0], "stop_auto_glossary",
+                                                    "Translation auto-glossary (Minimal)")
+        except Exception:
+            run_stop = None
+        try:
+            return save_fn(output_dir, *args, **kwargs)
+        finally:
+            try:
+                if run_stop is not None and run_stop.tracking and is_stop_requested():
+                    run_stop.record()
+            except Exception:
+                pass
+    return wrapper
+
+
+@_records_stopped_generation
 def save_glossary(output_dir, chapters, instructions, language="korean", log_callback=None,
                   relations_output=None):
     """Targeted glossary generator with true CSV format output and parallel processing
@@ -1231,7 +1259,10 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
             # Apply fuzzy deduplication (deferred until after all chunks)
             try:
                 print(f"📑 Applying fuzzy deduplication (threshold: {fuzzy_threshold})...")
-                all_csv_lines = _deduplicate_glossary_with_fuzzy(all_csv_lines, fuzzy_threshold)
+                all_csv_lines = _deduplicate_glossary_with_fuzzy(
+                    all_csv_lines, fuzzy_threshold,
+                    history=_dedup_history_for(
+                        output_dir, f"final dedup after {len(chunks_to_process)} chunks (parallel requests)"))
             except Exception as e:
                 print(f"⚠️ Deduplication error: {e} — continuing without dedup")
             
@@ -1353,7 +1384,8 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                     
                     # Incremental update (per chunk file inside incremental_glossary folder)
                     try:
-                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode)
+                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                                     total_chunks=len(chunks_to_process), mode="sequential")
                         print(f"📑 Incremental write: chunk {chunk_idx} (+{len(chunk_lines)} entries)")
                     except Exception as e2:
                         print(f"⚠️ Incremental write failed for chunk {chunk_idx}: {e2}")
@@ -1456,7 +1488,10 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
         # Apply fuzzy deduplication (deferred until after all chunks)
         print(f"📑 Applying fuzzy deduplication (threshold: {fuzzy_threshold})...")
         original_count = len(csv_lines) - 1
-        csv_lines = _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold)
+        csv_lines = _deduplicate_glossary_with_fuzzy(
+            csv_lines, fuzzy_threshold,
+            history=_dedup_history_for(
+                output_dir, f"final dedup after {len(chunks_to_process)} chunks (sequential requests)"))
         deduped_count = len(csv_lines) - 1
         if original_count > deduped_count:
             print(f"📑 Removed {original_count - deduped_count} duplicate entries")
@@ -2160,7 +2195,8 @@ def _process_chunks_batch_api(chunks_to_process, custom_prompt, language,
 
                     # Incremental writes (best-effort)
                     try:
-                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode)
+                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                                     total_chunks=total_chunks, mode="parallel")
                         print(f"📑 Incremental write: chunk {chunk_idx} (+{len(chunk_lines)} entries)")
                     except Exception as e2:
                         print(f"⚠️ Incremental write failed: {e2}")
@@ -2235,8 +2271,13 @@ def _process_chunks_batch_api(chunks_to_process, custom_prompt, language,
     )
     return all_csv_lines
 
-def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode):
+def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                 total_chunks=None, mode=""):
     """Incrementally update glossary output.
+
+    With diff tracking on, each chunk is a version of the glossary's history (glossary_history): the entries
+    collected before it -> with its entries, named by the request's own chunk number (``chunk_idx`` of
+    ``total_chunks``, so chunks finishing out of order keep theirs) and ``mode`` ("parallel").
 
     Creates per-chunk CSV snapshots in an "incremental_glossary" subfolder:
     glossary.incremental1.csv, glossary.incremental2.csv, ...
@@ -2285,6 +2326,7 @@ def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honor
     # Append to aggregator (raw append, no merging/deduping to preserve full history)
     # Use lock to prevent concurrent appends - use proper file locking/flushing
     with _file_write_lock:
+        chunk_history = _chunk_history_before(output_dir, agg_path)  # None with tracking off
         try:
             # Force close/reopen to ensure flush
             # Read first to check header
@@ -2304,6 +2346,7 @@ def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honor
                     os.fsync(f.fileno())
         except Exception as e:
             print(f"⚠️ Failed to append to incremental aggregator: {e}")
+        _record_chunk_history(chunk_history, header, chunk_lines, chunk_idx, total_chunks, mode)
 
     # Update visible glossary.csv (merged and deduped)
     # DISABLED: Per user request, we only do this at the very end to save performance
@@ -2713,6 +2756,7 @@ def _refine_csv_lines_if_enabled(csv_lines, output_dir, *, extraction_complete=T
             send_fn=send_with_interrupt,
             progress_file=progress_file,
             output_path=os.path.join(output_dir, "glossary.csv"),
+            history_path=_dedup_history_for(output_dir, "")[0],
             log=print,
         )
         refined_lines = _refinement_entries_to_csv_lines(refined_entries, header_parts)
@@ -5786,8 +5830,10 @@ def _extract_with_custom_prompt(custom_prompt, all_text, language,
                     dedup_start = time.time()
                     original_count = len(csv_lines) - 1  # Exclude header
                     
-                    csv_lines = _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold)
-                    
+                    csv_lines = _deduplicate_glossary_with_fuzzy(
+                        csv_lines, fuzzy_threshold,
+                        history=_dedup_history_for(output_dir, "dedup (single request)"))
+
                     dedup_time = time.time() - dedup_start
                     final_count = len(csv_lines) - 1  # Exclude header
                     removed_count = original_count - final_count
@@ -6339,15 +6385,89 @@ def _process_ai_response(response_text, all_text, min_frequency,
     
     return finish(csv_lines)
 
-def _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold):
+# The glossary diff history (glossary_history) of this generator's dedup passes: by default the
+# translation's auto-glossary (<output_dir>/glossary.csv); the Balanced/Full "Minimal glossary pass"
+# runs it in a subfolder and points its passes at the book's own glossary (dedup_history_target).
+_dedup_history = None
+
+
+@contextlib.contextmanager
+def dedup_history_target(glossary_path, operation, source):
+    """While a run is inside, its dedup passes are recorded for ``glossary_path`` as ``operation``,
+    their context starting with ``source`` ("Minimal glossary pass")."""
+    global _dedup_history
+    previous = _dedup_history
+    _dedup_history = (glossary_path, operation, source)
+    try:
+        yield
+    finally:
+        _dedup_history = previous
+
+
+def _csv_text_entries(text):
+    """Glossary CSV text (a header row first) as entry dicts."""
+    import csv as _csv
+    import io as _io
+    rows = list(_csv.reader(_io.StringIO(text or "")))
+    if not rows:
+        return []
+    header = [str(name).strip() for name in rows[0]]
+    return [dict(zip(header, row)) for row in rows[1:] if row and any(str(c).strip() for c in row)]
+
+
+def _chunk_history_before(output_dir, agg_path):
+    """``(glossary_path, operation, source, entries before this chunk)`` for a chunk's diff history version,
+    or None when tracking is off (then nothing is read). Never raises."""
+    try:
+        import glossary_history
+        path, operation, context = _dedup_history_for(output_dir, "")
+        if not glossary_history.dedup_tracking(path):
+            return None
+        before = []
+        if os.path.exists(agg_path):
+            with open(agg_path, encoding="utf-8") as f:
+                before = _csv_text_entries(f.read())
+        return path, operation, context.rsplit(" – ", 1)[0], before
+    except Exception:
+        return None
+
+
+def _record_chunk_history(chunk_history, header, chunk_lines, chunk_idx, total_chunks, mode):
+    """Record one chunk of a generation: the entries before it -> with its entries. Never raises."""
+    if not chunk_history:
+        return
+    try:
+        import glossary_history
+        path, operation, source, before = chunk_history
+        added = _csv_text_entries("\n".join([header] + list(chunk_lines or [])))
+        chunk = f"{chunk_idx}/{total_chunks}" if total_chunks else str(chunk_idx)
+        context = f"{source} – chunk {chunk} ({len(added)} entries" + (f", {mode})" if mode else ")")
+        glossary_history.record_dedup(path, before, before + added, operation=operation, context=context,
+                                      chunk=chunk)
+    except Exception:
+        pass
+
+
+def _dedup_history_for(output_dir, phase):
+    """``(glossary_path, operation, context)`` of a dedup pass of this generator in ``output_dir``."""
+    path, operation, source = _dedup_history or (
+        os.path.join(output_dir or ".", "glossary.csv"), "dedup_auto_glossary",
+        "Translation auto-glossary (Minimal)")
+    return path, operation, f"{source} – {phase}"
+
+
+def _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold, history=None):
     """Apply deduplication to glossary CSV lines using the shared 2-pass engine.
-    
+
     Converts CSV lines → dicts, delegates to skip_duplicate_entries() for
     config-driven fuzzy matching (Pass 1) and translated-name exact matching
     (Pass 2), then converts back to CSV lines.
-    
+
     This ensures consistent algorithm selection, partial_ratio weighting,
     Unicode normalization, and field-counting semantics across all pipelines.
+
+    ``history``: ``(glossary_path, operation, context)`` (_dedup_history_for) records the pass in
+    that glossary's diff history when tracking is on.
     """
     # Check stop flag at start
     if is_stop_requested():
@@ -6402,7 +6522,13 @@ def _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold):
     
     try:
         from extract_glossary_from_epub import skip_duplicate_entries
-        deduplicated = skip_duplicate_entries(entries)
+        if history:
+            history_path, history_operation, history_context = history
+            deduplicated = skip_duplicate_entries(
+                entries, history_operation=history_operation, history_context=history_context,
+                history_path=history_path)
+        else:
+            deduplicated = skip_duplicate_entries(entries)
     except ImportError:
         # Fallback: if extract_glossary_from_epub is not importable, return as-is
         print(f"⚠️ Could not import shared dedup engine — skipping deduplication")
@@ -6922,7 +7048,8 @@ def _extract_with_patterns(all_text, language, min_frequency,
         return _parse_csv_to_dict(csv_content)
     
     # Fuzzy matching deduplication
-    csv_lines = _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold)
+    csv_lines = _deduplicate_glossary_with_fuzzy(
+        csv_lines, fuzzy_threshold, history=_dedup_history_for(output_dir, "dedup (pattern extraction)"))
     csv_lines = _refine_csv_lines_if_enabled(csv_lines, output_dir)
     
     # Create CSV content

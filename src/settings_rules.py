@@ -97,7 +97,7 @@ __all__ = [
     # thinking (other_settings)
     "THOUGHTS_LOCK_KEYS", "THOUGHTS_LOCK_REASON", "thoughts_lock_state", "apply_thoughts_lock", "thoughts_lock",
     # streaming (other_settings texts; the Glossarion Mobile Streaming switch)
-    "STREAMING_TRUNCATION_WARNING", "FORCED_STREAM_NOTE", "STREAMING_ENV", "STREAMING_KEYS", "streaming_states",
+    "STREAMING_TRUNCATION_WARNING", "FORCED_STREAM_NOTE", "STREAMING_ENV", "STREAMING_KEYS", "STREAMING_DEFAULT", "streaming_states",
     "streaming_mode", "apply_streaming",
     # Retry-After policy (other_settings + Multi API Key Manager; the mobile Retries group)
     "RETRY_AFTER_COOLDOWN_HINT",
@@ -1578,15 +1578,18 @@ STREAMING_ENV = {
     'allow_authgpt_batch_stream_logs': 'ALLOW_AUTHGPT_BATCH_STREAM_LOGS',
 }
 STREAMING_KEYS = tuple(STREAMING_ENV)
+#: What an absent streaming toggle means (run_env / translation_pipeline / other_settings fall back to
+#: it, the welcome screen's Enable Streaming card starts from it). On since 2026-12-17.
+STREAMING_DEFAULT = True
 
 
-def streaming_states(config, unset=False):
+def streaming_states(config, unset=STREAMING_DEFAULT):
     """``{key: bool}`` of the four streaming toggles as a run reads them (``bool(config.get(key,
-    unset))``, run_env / translation_pipeline); *unset* is what an absent key means (desktop: False)."""
+    unset))``, run_env / translation_pipeline); *unset* is what an absent key means (STREAMING_DEFAULT)."""
     return {key: bool(config.get(key, unset)) for key in STREAMING_KEYS}
 
 
-def streaming_mode(config, unset=False):
+def streaming_mode(config, unset=STREAMING_DEFAULT):
     """'on' (all four toggles on), 'off' (all off) or 'custom' (they differ)."""
     states = streaming_states(config, unset)
     if all(states.values()):
@@ -1596,7 +1599,7 @@ def streaming_mode(config, unset=False):
     return 'custom'
 
 
-def apply_streaming(config, on, unset=False):
+def apply_streaming(config, on, unset=STREAMING_DEFAULT):
     """Every streaming toggle to *on* (in place), each the way its desktop checkbox writes it; returns
     the env exports.
 
@@ -1604,7 +1607,7 @@ def apply_streaming(config, on, unset=False):
     stream thinking logs runs the thoughts lock (``_change_stream_thinking``: OFF also unchecks Enable
     thoughts) even when its own value does not change. Turning on always applies stream thinking, so
     the lock is re-applied the way the dialog does when it opens with stream thinking on (that never
-    unchecks thoughts). *unset*: what an absent key means (desktop False).
+    unchecks thoughts). *unset*: what an absent key means (STREAMING_DEFAULT).
     """
     on = bool(on)
     states = streaming_states(config, unset)

@@ -108,6 +108,13 @@ NEW_METHODS = ("_prepare_translation_run", "_translation_worker", "_glossary_set
 
 #: The documented edits per moved method: (old text, new text, occurrences).
 EDITS = {
+    # 2026-12-17: an ignored QA failure (Progress Manager "Ignore QA failure") counts as completed: never retried
+    "_collect_translation_qa_failures": [
+        ('                status = str(chapter_info.get("status", "")).lower()\n',
+         '                status = str(chapter_info.get("status", "")).lower()\n'
+         '                # An ignored QA failure counts as completed: never retried.\n'
+         '                if status == "qa_failed" and chapter_info.get("qa_ignored"):\n'
+         '                    continue\n', 1)],
     # multi-instance: an instance >= 2 writes its glossary payload folders under Payloads/Instance N
     "_process_image_folder_for_glossary": [('os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")',
                                             'os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")', 1),
@@ -123,7 +130,33 @@ EDITS = {
                                             "                        ),\n"
                                             "                        messages, image_path, image_base64, log=self.append_log,\n"
                                             "                        stop_check=lambda: self.stop_requested,\n"
+                                            # 2026-12-17: a chunk merge's dedup goes to the glossary diff history
+                                            '                        history_path=os.path.join(output_dir, f"{folder_name}_glossary.json"),\n'
                                             "                    )\n", 1),
+                                           # 2026-12-17: the final dedup is a glossary diff history version
+                                           ("                        all_glossary_entries,\n"
+                                            "                        glossary_path=output_file,\n",
+                                            "                        all_glossary_entries,\n"
+                                            "                        glossary_path=output_file,\n"
+                                            '                        history_operation="dedup_image_glossary",\n'
+                                            '                        history_context=f"Image glossary – final dedup ({processed} image(s))",\n', 1),
+                                           # 2026-12-17: a stop that ends the run is a diff history version
+                                           ("            all_glossary_entries = []\n",
+                                            "            all_glossary_entries = []\n"
+                                            "            run_stop = _image_glossary_run_stop(output_dir, folder_name)  # the diff history's stop version\n", 1),
+                                           ('                    self.append_log("⏹️ Glossary extraction stopped by user")\n',
+                                            '                    self.append_log("⏹️ Glossary extraction stopped by user")\n'
+                                            '                    run_stop.where = f"before image {i+1}/{len(image_files)}"\n', 1),
+                                           ('                        self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")\n'
+                                            "                        return False\n",
+                                            '                        self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")\n'
+                                            '                        run_stop.record(f"after image {i+1}/{len(image_files)}")\n'
+                                            "                        return False\n", 1),
+                                           ("                \n                return True\n",
+                                            "                \n"
+                                            "                if self.stop_requested:  # a stop ended the run: what it left behind\n"
+                                            "                    run_stop.record()\n"
+                                            "                return True\n", 1),
         # 2026-11-06: an image without names (the reply is only the CSV header, or []) is a completed
         # image with 0 entries, and a folder whose images all finished that way is a completed extraction
         ("                                from extract_glossary_from_epub import parse_api_response\n",
@@ -165,6 +198,13 @@ EDITS = {
          '                    self.append_log(f"\\n📝 No glossary entries in {len(image_files)} image(s); extraction is complete")\n'
          "                    return True\n", 1)],
     # 2026-11-02: an OPF href is a URL, decoded when read
+    # 2026-12-17: the intermediate save's dedup is a glossary diff history version
+    "_save_intermediate_glossary_with_skip": [
+        ("                unique_entries = skip_duplicate_entries(entries, glossary_path=output_file)\n",
+         "                unique_entries = skip_duplicate_entries(\n"
+         '                    entries, glossary_path=output_file, history_operation="dedup_image_glossary",\n'
+         '                    history_context=f"Image glossary – intermediate save dedup ({len(entries)} entries)")\n', 1),
+    ],
     "_get_spine_filenames_for_preview": [("href = item.get('href')", "href = unquote(item.get('href') or '')", 1)],
     "_get_opf_file_order": [("href = item.get('href')", "href = unquote(item.get('href') or '')", 1)],
     "_filter_translation_qa_failures_to_current_range": [

@@ -182,6 +182,11 @@ fn references(html: &str) -> Vec<Reference> {
     out
 }
 
+/// The file names of the local images a page links to (`_references`), in document order.
+pub fn linked_image_names(html: &str) -> Vec<String> {
+    references(html).iter().map(|r| local_basename(&r.url)).filter(|n| !n.is_empty()).collect()
+}
+
 fn escape_attr(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
 }
@@ -245,9 +250,47 @@ pub fn epub_images(epub: &Path) -> Result<Vec<SourceImage>> {
     Ok(out)
 }
 
+/// Whether the output folder's `image_rename_map.json` may be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameMapState {
+    /// The folder has no rename map.
+    Absent,
+    /// PySide6's `.resources_extracted` marker vouches for the map: its source fingerprint is the
+    /// current source EPUB's.
+    Valid,
+    /// The map belongs to another source (or nothing says which): it is ignored.
+    Stale(&'static str),
+}
+
+/// PySide6 trusts `image_rename_map.json` only while its `.resources_extracted` marker's source
+/// fingerprint matches the source EPUB (`_extract_all_resources` deletes the map otherwise); the
+/// Rust app reads it under the same rule and never deletes it.
+pub fn rename_map_state(folder: &Path, source_epub: &Path) -> RenameMapState {
+    use glossarion_core::source_fingerprint::{cached_source_fingerprint, pyside6_resource_marker_fingerprint};
+    if !folder.join(RENAME_MAP).is_file() {
+        return RenameMapState::Absent;
+    }
+    let Some(marker) = pyside6_resource_marker_fingerprint(folder) else {
+        return RenameMapState::Stale("no valid .resources_extracted marker says which source EPUB it belongs to");
+    };
+    match cached_source_fingerprint(source_epub) {
+        None => RenameMapState::Stale("the source EPUB could not be fingerprinted"),
+        Some(fp) if fp.same_as(&marker) => RenameMapState::Valid,
+        Some(_) => RenameMapState::Stale("it was made for another version of the source EPUB"),
+    }
+}
+
 /// `_renames`: PySide6's `image_rename_map.json` of the output folder, each name followed to its
-/// last target, keyed by the casefolded original name. Empty when the folder has none.
-pub fn renames(folder: &Path) -> HashMap<String, String> {
+/// last target, keyed by the casefolded original name. Empty when the folder has none or the map
+/// does not belong to `source_epub` ([`rename_map_state`]).
+pub fn renames(folder: &Path, source_epub: &Path) -> HashMap<String, String> {
+    if rename_map_state(folder, source_epub) != RenameMapState::Valid {
+        return HashMap::new();
+    }
+    raw_renames(folder)
+}
+
+fn raw_renames(folder: &Path) -> HashMap<String, String> {
     let raw: Map<String, Value> = std::fs::read_to_string(folder.join(RENAME_MAP))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -636,7 +679,7 @@ pub fn map_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// `record_translated_page`: after a translation writes `page` (a file of `folder`), bind its
 /// references to the current images, when the folder has a map.
-pub fn record_translated_page(folder: &Path, page: &str, html: &str) {
+pub fn record_translated_page(folder: &Path, page: &str, html: &str, source_epub: &Path) {
     if !ReferenceMap::exists(folder) {
         return;
     }
@@ -645,7 +688,7 @@ pub fn record_translated_page(folder: &Path, page: &str, html: &str) {
     if map.pending || map.recover(folder).is_err() {
         return;
     }
-    let renames = renames(folder);
+    let renames = renames(folder, source_epub);
     map.record_page(page, html, &renames);
     let _ = map.save(folder);
 }
@@ -725,6 +768,41 @@ mod tests {
         }
         zip.finish().unwrap();
         path
+    }
+
+    /// PySide6's `.resources_extracted` marker for `source`, as `_write_resource_extraction_marker` writes it.
+    fn write_marker(folder: &Path, source: &Path) {
+        let fp = glossarion_core::source_fingerprint::source_epub_content_fingerprint(source).unwrap();
+        let marker = serde_json::json!({
+            "version": 3,
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "source_epub": fp,
+            "images": {"source_filenames": []},
+            "resources": {"css": [], "fonts": [], "epub_structure": [], "other": []},
+        });
+        std::fs::write(folder.join(".resources_extracted"), serde_json::to_string_pretty(&marker).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_stale_rename_map_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let old = epub(tmp.path(), "old.epub", &[("OEBPS/Images/1.png", b"ONE")]);
+        let new = epub(tmp.path(), "new.epub", &[("OEBPS/Images/1.png", b"OTHER-ONE")]);
+        assert_eq!(rename_map_state(&out, &new), RenameMapState::Absent);
+        std::fs::write(out.join(RENAME_MAP), r#"{"1.png": "chapter001_img_1.png"}"#).unwrap();
+        // no marker: nothing says which source the map belongs to
+        assert!(matches!(rename_map_state(&out, &new), RenameMapState::Stale(_)));
+        assert!(renames(&out, &new).is_empty());
+        // PySide6 extracted it from the old source: stale for the new one, valid for the old one
+        write_marker(&out, &old);
+        assert!(matches!(rename_map_state(&out, &new), RenameMapState::Stale(_)));
+        assert!(renames(&out, &new).is_empty());
+        assert_eq!(rename_map_state(&out, &old), RenameMapState::Valid);
+        assert_eq!(renames(&out, &old)["1.png"], "chapter001_img_1.png");
+        // ignoring never deletes it
+        assert!(out.join(RENAME_MAP).is_file());
     }
 
     #[test]
@@ -825,8 +903,10 @@ mod tests {
         );
         std::fs::write(tmp.path().join(SIDECAR), py).unwrap();
         std::fs::write(tmp.path().join(RENAME_MAP), r#"{"old.jpg": "mid.jpg", "mid.jpg": "a.jpg"}"#).unwrap();
-        assert_eq!(renames(tmp.path())["old.jpg"], "a.jpg");
-        record_translated_page(tmp.path(), "c2.html", r#"<img src="old.jpg"/><img src="none.jpg"/>"#);
+        let source = epub(tmp.path(), "src.epub", &[("OEBPS/Images/a.jpg", b"A")]);
+        write_marker(tmp.path(), &source);
+        assert_eq!(renames(tmp.path(), &source)["old.jpg"], "a.jpg");
+        record_translated_page(tmp.path(), "c2.html", r#"<img src="old.jpg"/><img src="none.jpg"/>"#, &source);
         let map = ReferenceMap::load(tmp.path()).unwrap();
         assert_eq!(map.pages["c2.html"]["old.jpg"].as_deref(), Some(id.as_str()));
         assert_eq!(map.pages["c2.html"]["none.jpg"], None);

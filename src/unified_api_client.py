@@ -21337,7 +21337,7 @@ class UnifiedClient:
         if env_stream is not None:
             return str(env_stream).strip().lower() not in ("", "0", "false", "no", "off")
         try:
-            if bool(getattr(self, 'config', {}).get('enable_streaming', False)):
+            if bool(getattr(self, 'config', {}).get('enable_streaming', True)):
                 return True
         except Exception:
             pass

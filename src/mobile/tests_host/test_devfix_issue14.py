@@ -37,7 +37,7 @@ and ReaderScreen. Only the model is the offline fake OpenAI server (``diagnostic
 4. ``test_desktop_other_settings_streaming_texts_identical``: the two desktop notes moved into settings_rules
    render exactly as before in Other Settings (offscreen Qt, the section built by the real builder, compared
    with the pre-move other_settings.py from git when the history is available); the desktop keeps its four
-   checkboxes, unchecked for a config without the keys (the desktop default stays off); the mobile-only
+   checkboxes, checked for a config without the keys (the desktop default is on since 2026-12-17); the mobile-only
    divergences are recorded in tests/parity/DISCREPANCIES.md.
 
 Real data is never touched: ``app_env`` points the data / output / Library / HOME / CONFIG_FILE paths at
@@ -885,9 +885,10 @@ def test_desktop_other_settings_streaming_texts_identical(tmp_path):
     rows = _render_response_section(tmp_path, "head")
     texts = [row[1] for row in rows]
     assert DESKTOP_WARNING in texts and DESKTOP_NOTE in texts
-    # the desktop keeps its four streaming checkboxes, OFF for a config without the keys (desktop default)
+    # the desktop keeps its four streaming checkboxes, ON for a config without the keys (desktop default
+    # since 2026-12-17, settings_rules.STREAMING_DEFAULT)
     boxes = {row[1]: row[3] for row in rows if row[0] == "QCheckBox" and "stream" in row[1].lower()}
-    assert len(boxes) == 4 and not any(boxes.values()), boxes
+    assert len(boxes) == 4 and all(boxes.values()), boxes
     old = _pre_move_other_settings()
     if old is None:
         pytest.skip(f"git history without {PRE_MOVE_SHA}: the before/after render comparison is skipped")
@@ -899,7 +900,8 @@ def test_desktop_other_settings_streaming_texts_identical(tmp_path):
     # Only the rows the move touched are compared: the two texts (with their style) and the four streaming
     # checkboxes (label, default, order). Later owner-approved edits elsewhere in the section (AuthZA in the
     # reasoning help, "Gemini 3 and later", the Retry-After rows of 2026-10-17) are not part of this move.
-    assert _streaming_rows(before) == _streaming_rows(rows), \
+    # the default of the four checkboxes changed later (off -> on, 2026-12-17): compare without it
+    assert [row[:3] for row in _streaming_rows(before)] == [row[:3] for row in _streaming_rows(rows)], \
         "Other Settings › Response Handling renders the streaming group differently than before the move"
     assert len(_streaming_rows(rows)) == 6
 

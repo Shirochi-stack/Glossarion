@@ -45,7 +45,10 @@ def _char_format(colour: str) -> QTextCharFormat:
     fmt.setForeground(QColor(colour))
     return fmt
 TIP = ("Keeps every saved version of this glossary in Backups/History and shows what changed between them, "
-       "like a GitHub diff: editor saves, extractions, restores and changes made outside the editor.")
+       "like a GitHub diff: editor saves, extractions, refinements, minimal passes, restores and changes made "
+       "outside the editor, unified glossary merges. Every deduplication pass of a run (each batch, chunk or "
+       "merge) is kept too, with what it removed, merged or changed, and every run a stop ended, with what it "
+       "left behind.")
 
 
 def _save_config(gm) -> None:
@@ -180,9 +183,10 @@ class GlossaryHistoryDialog(QDialog):
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(self._build_versions())
         splitter.addWidget(self._build_diff())
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 3)
-        splitter.setSizes([int(self.width() * 0.38), int(self.width() * 0.62)])
+        # the versions list gets half the window: its "What" column carries the dedup pass's source and phase
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([int(self.width() * 0.5), int(self.width() * 0.5)])
         layout.addWidget(splitter, 1)
 
         buttons = QHBoxLayout()
@@ -243,6 +247,13 @@ class GlossaryHistoryDialog(QDialog):
         self.hide_empty.toggled.connect(lambda _on: self._fill_versions())
         filters.addWidget(self.hide_empty)
         layout.addLayout(filters)
+        self.what_filter = QLineEdit()
+        self.what_filter.setPlaceholderText("Filter What…")
+        self.what_filter.setToolTip("Keep the versions whose What (and its full context) has these words, "
+                                    "e.g. \"chunk 2/3\", \"stop extraction\"")
+        self.what_filter.setClearButtonEnabled(True)
+        self.what_filter.textChanged.connect(lambda _text: self._fill_versions())  # live as you type
+        layout.addWidget(self.what_filter)
         self.version_search = QLineEdit()
         self.version_search.setPlaceholderText("Versions that changed a name or value… (Enter)")
         self.version_search.setToolTip("Keep the versions whose changes mention this name or value")
@@ -258,6 +269,7 @@ class GlossaryHistoryDialog(QDialog):
         header = self.version_tree.header()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setStretchLastSection(False)  # What gets the room, not Entries
         self.version_tree.itemSelectionChanged.connect(self._show_selected)
         layout.addWidget(self.version_tree, 1)
         self.version_count = QLabel("")
@@ -376,8 +388,9 @@ class GlossaryHistoryDialog(QDialog):
             _save_config(self.gm)
 
     def _version_matches(self, row) -> bool:
-        wanted = gh.OPERATION_FILTERS.get(self.operation_combo.currentText())
-        if wanted and row.get("operation") not in wanted:
+        if not gh.in_filter(row, self.operation_combo.currentText()):
+            return False
+        if not gh.what_matches(row, self.what_filter.text()):
             return False
         if self.hide_empty.isChecked() and not (row.get("added") or row.get("removed") or row.get("modified")):
             return False
@@ -396,6 +409,8 @@ class GlossaryHistoryDialog(QDialog):
         for row in self.rows:
             if not self._version_matches(row):
                 continue
+            # one line, every fact once ("Dedup · Extraction batch 3/12 (4 files, parallel)"); the tooltip
+            # and the comparison header have the full context
             item = QTreeWidgetItem([gh.format_time(row["time"]), row["label"], str(row.get("added", 0)),
                                     str(row.get("removed", 0)), str(row.get("modified", 0)),
                                     str(row.get("entries", ""))])
@@ -403,7 +418,14 @@ class GlossaryHistoryDialog(QDialog):
             for column, kind in ((2, "added"), (3, "removed"), (4, "modified")):
                 if row.get(kind):
                     item.setForeground(column, QBrush(QColor(KIND_COLOURS[kind])))
-            item.setToolTip(1, row["label"] + (f" (from version {row['note']})" if row.get("note") else ""))
+            tip = row["full_label"] + (f" (from version {row['note']})" if row.get("note") else "")
+            if gh.is_dedup(row):
+                tip += (f"\n{row.get('entries_before', '?')} → {row.get('entries', '?')} entries in this pass; "
+                        "its diff is what the pass removed, merged or changed")
+            elif gh.is_stop(row):
+                tip += (f"\n{row.get('entries_before', '?')} → {row.get('entries', '?')} entries: the glossary when "
+                        "the run started → what the stopped run left behind")
+            item.setToolTip(1, tip)
             self.version_tree.addTopLevelItem(item)
             if row["id"] in selected:
                 item.setSelected(True)
@@ -438,7 +460,9 @@ class GlossaryHistoryDialog(QDialog):
 
     def _show_selected(self, from_base=False):
         ids = self._selected_ids()
-        self.restore_btn.setEnabled(len(ids) == 1)
+        by_id = {row["id"]: row for row in self.rows}
+        # a deduplication pass or a stop is not a saved file: nothing to restore
+        self.restore_btn.setEnabled(len(ids) == 1 and not gh.is_pass(by_id.get(ids[0])))
         self.base_combo.setEnabled(len(ids) == 1)
         if not ids:
             self.result = {"changes": [], "lines": []}
@@ -447,7 +471,7 @@ class GlossaryHistoryDialog(QDialog):
             self._fill_filters()
             self._apply_filters()
             return
-        labels = {row["id"]: f"{gh.format_time(row['time'])} ({row['label']})" for row in self.rows}
+        labels = {row["id"]: f"{gh.format_time(row['time'])} ({row['full_label']})" for row in self.rows}
         context = {"3": 3, "10": 10}.get(self.context_combo.currentText(), 10 ** 6)
         if len(ids) >= 2:
             newer, older = ids[0], ids[-1]
@@ -464,9 +488,7 @@ class GlossaryHistoryDialog(QDialog):
                 what = f"Everything in {labels[newer]}"
             else:
                 result = self._compare(newer, base, context)
-                older = result.get("older")
-                what = (f"{labels.get(older, older)} → {labels[newer]}" if older
-                        else f"{labels[newer]}: the first version")
+                what = gh.comparison_title(result, labels, newer)
         self.result = result
         counts = gh.change_counts(result["changes"])
         self.compare_label.setText(f"{what}   <b style='color:{ADDED}'>+{counts['added']}</b> "

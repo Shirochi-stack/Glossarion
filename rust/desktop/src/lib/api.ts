@@ -451,6 +451,15 @@ export interface RelationsEdge {
   former_ba: string[];
   changed: boolean;
   since: number | string | null;
+  /** A same-character link: one of the two is another name of the other (`same_main`). */
+  same_character?: boolean;
+  same_main?: string | null;
+}
+
+/** One character under several names (tracker keys). */
+export interface SameCharacterGroup {
+  main: string;
+  aliases: string[];
 }
 
 export interface RelationsGraph {
@@ -458,6 +467,7 @@ export interface RelationsGraph {
   message?: string;
   nodes: RelationsNode[];
   edges: RelationsEdge[];
+  same_character_groups?: SameCharacterGroup[];
   chapters: [number | null, number | null];
   mode?: string;
   has_gender_tracker?: boolean;
@@ -626,14 +636,29 @@ export interface GlossaryHistoryVersion {
   id: string;
   time: number;
   operation: string;
+  /** The list title: the kind tag once, then source + phase ("Dedup · Extraction batch 1/3 (...)"). */
   label: string;
-  sha: string;
-  size: number;
+  /** The full description: the operation and the whole context (diff header). */
+  full_label?: string;
+  /** The operation's name ("Dedup: Extraction"). */
+  operation_label?: string;
+  /** The full description plus a pass's chunk and entry counts (the row's tooltip). */
+  tooltip?: string;
+  /** "dedup" (a deduplication pass) / "stop" (a stop version); absent for a file version. */
+  kind?: string;
+  /** Which run, batch, chunk or phase. */
+  context?: string;
+  sha?: string;
+  size?: number;
   entries: number;
+  /** A pass's entry count before it. */
+  entries_before?: number;
   added: number;
   removed: number;
   modified: number;
   note?: string;
+  /** One chunk's pass of a run: "2/3", numbered by its request. */
+  chunk?: string;
 }
 
 export interface GlossaryHistoryView {
@@ -678,6 +703,10 @@ export interface GlossaryCompareResult {
   counts: { added: number; removed: number; modified: number; [k: string]: number };
   entry_types: string[];
   changed_fields: string[];
+  /** The newer side is a pass compared with its own entries before it. */
+  dedup_before?: boolean;
+  /** That pass's kind ("dedup" / "stop"). */
+  pass_kind?: string | null;
 }
 
 export interface GlossaryProfilesResponse {
@@ -1347,6 +1376,12 @@ export class Api {
     });
   relationsHistory = (body: { folder: string; raw_name: string; up_to_chapter?: number | null }) =>
     this.request<RelationsHistory>("/api/relations/history", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  /** Link `alias` as another name of `main` (tracker keys or raw names), or unlink the two. */
+  setSameCharacter = (body: { folder: string; main: string; alias: string; linked: boolean }) =>
+    this.request<{ ok: boolean; changed: boolean }>("/api/relations/same-character", {
       method: "POST",
       body: JSON.stringify(body),
     });

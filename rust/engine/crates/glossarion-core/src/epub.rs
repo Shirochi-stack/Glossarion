@@ -215,7 +215,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn join_zip_path(dir: &str, href: &str) -> String {
+pub(crate) fn join_zip_path(dir: &str, href: &str) -> String {
     let decoded = percent_decode(href);
     let combined = if dir.is_empty() {
         decoded
@@ -239,7 +239,7 @@ fn join_zip_path(dir: &str, href: &str) -> String {
     parts.join("/")
 }
 
-fn find_opf_path<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Result<String> {
+pub(crate) fn find_opf_path<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Result<String> {
     if let Ok(mut container) = archive.by_name("META-INF/container.xml") {
         let mut xml = String::new();
         container.read_to_string(&mut xml)?;
