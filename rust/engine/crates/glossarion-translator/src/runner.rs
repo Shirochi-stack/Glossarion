@@ -2660,6 +2660,9 @@ impl JobEngine {
                     };
                     // Silent truncation: an answer much shorter than the chunk is retried, keeping the
                     // longest; still short after the attempts -> the chapter fails QA as TRUNCATED.
+                    // A cut-off or still-short chunk is never cached as completed, so a later run
+                    // sends it again (PySide6 records its QA issue on the chunk the same way).
+                    let mut chunk_cut_off = false;
                     let first_check = dispatched.as_ref().ok().and_then(|first| {
                         char_ratio.truncated(&chunk, &first.response.text).map(|counts| {
                             (
@@ -2716,8 +2719,11 @@ impl JobEngine {
                                     }
                                 }
                             }
-                            if still_short && truncated_reason.is_none() {
-                                truncated_reason = Some("TRUNCATED".into());
+                            if still_short {
+                                chunk_cut_off = true;
+                                if truncated_reason.is_none() {
+                                    truncated_reason = Some("TRUNCATED".into());
+                                }
                             }
                         }
                     }
@@ -2730,6 +2736,7 @@ impl JobEngine {
                                 format!("{}/{}", res.provider_id, res.model_id),
                             );
                             if resp.forced_truncated || is_truncated_finish_reason(resp.finish_reason.as_deref()) {
+                                chunk_cut_off = true;
                                 truncated_reason = Some(format!(
                                     "Output truncated (finish_reason={})",
                                     resp.finish_reason.as_deref().unwrap_or("length")
@@ -2796,7 +2803,7 @@ impl JobEngine {
                                 None,
                             );
 
-                            if enable_chunk_progress {
+                            if enable_chunk_progress && !chunk_cut_off {
                                 let _ = engine.progress.save_chunk_v2(
                                     &book_id,
                                     &ch.key,
