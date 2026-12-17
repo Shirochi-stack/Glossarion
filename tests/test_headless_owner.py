@@ -759,6 +759,29 @@ def test_build_functions_leave_the_environment_unchanged(tmp_path, monkeypatch):
     assert glossary.output_path.endswith("Book_glossary.json")
 
 
+def test_glossary_run_sends_the_saved_refinement_prompt_not_a_stale_environment(tmp_path, monkeypatch):
+    """A run that ends restores the environment it started with, which undoes a save made while it ran; the next
+    glossary run must still take the refinement settings from the saved config (Reset to default sent the old
+    prompt, 2026-12-17)."""
+    import app_paths
+    import run_env
+    from headless_owner import HeadlessOwner
+
+    monkeypatch.setattr(app_paths, "CONFIG_FILE", str(tmp_path / "config.json"))
+    monkeypatch.setattr(app_paths, "__file__", str(tmp_path / "app_paths.py"))
+    with _scrubbed_env(tmp_path):
+        owner = HeadlessOwner({"model": "gpt-4o", "glossary_refinement_system_prompt": "NEW prompt {fields}",
+                               "glossary_refinement_user_prompt": "new user", "glossary_refinement_enabled": True},
+                              host=types.SimpleNamespace(log=lambda _m: None))
+        os.environ["GLOSSARY_REFINEMENT_SYSTEM_PROMPT"] = "OLD prompt"
+        os.environ["GLOSSARY_REFINEMENT_USER_PROMPT"] = "old user"
+        os.environ["GLOSSARY_REFINEMENT_ENABLED"] = "0"
+        glossary = run_env.build_glossary_env(owner, str(tmp_path / "Book.epub"), "sk-x")
+    assert glossary.env_updates["GLOSSARY_REFINEMENT_SYSTEM_PROMPT"] == "NEW prompt {fields}"
+    assert glossary.env_updates["GLOSSARY_REFINEMENT_USER_PROMPT"] == "new user"
+    assert glossary.env_updates["GLOSSARY_REFINEMENT_ENABLED"] == "1"
+
+
 # ---------------------------------------------------------------------------
 # DirectTextRunOptions vs the original _InputOutputDialog code
 # ---------------------------------------------------------------------------

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QDialog, QWidget, QLabel, QLineEdit, QPushButton,
                                 QComboBox, QMenu, QInputDialog, QStyledItemDelegate,
                                 QStyleOptionViewItem, QStyle)
 from PySide6.QtCore import (Qt, Signal, Slot, QTimer, Property, QObject,
-                            QEventLoop, QSize, QPoint, QRectF)
+                            QEventLoop, QSize, QPoint, QRectF, QEvent)
 from PySide6.QtGui import (QFont, QColor, QIcon, QKeySequence, QShortcut,
                            QBrush, QPainter, QPainterPath, QPen)
 from glossary_usage import (
@@ -60,6 +60,37 @@ from glossary_document import (
 
 
 _EDITOR_GENDER_STATUS_ROLE = int(Qt.UserRole) + 20
+
+
+class _HeaderResizeCursor(QObject):
+    """Split cursor on a header's column borders, pointing hand elsewhere (a click opens the column filter).
+
+    A fixed pointing-hand cursor on the header hid Qt's resize cursor, so the columns looked not resizable."""
+
+    def __init__(self, header):
+        super().__init__(header)
+        self._header = header
+        header.viewport().setMouseTracking(True)
+        header.viewport().setCursor(Qt.PointingHandCursor)
+        header.viewport().installEventFilter(self)
+
+    def on_border(self, x):
+        header = self._header
+        margin = max(3, header.style().pixelMetric(QStyle.PM_HeaderGripMargin, None, header))
+        logical = header.logicalIndexAt(x)
+        if logical < 0:
+            return False
+        left = header.sectionViewportPosition(logical)
+        if abs(x - (left + header.sectionSize(logical))) <= margin:
+            return True
+        return header.visualIndex(logical) > 0 and abs(x - left) <= margin
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.MouseMove and not event.buttons():
+            shape = Qt.SplitHCursor if self.on_border(int(event.position().x())) else Qt.PointingHandCursor
+            if obj.cursor().shape() != shape:
+                obj.setCursor(shape)
+        return False
 
 
 def _wrapped_tooltip_html(text, width=430):
@@ -8491,7 +8522,7 @@ Do not stop after the glossary."""
         self.glossary_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.glossary_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.glossary_tree.header().setSectionsClickable(True)
-        self.glossary_tree.header().viewport().setCursor(Qt.PointingHandCursor)
+        self._glossary_header_cursor = _HeaderResizeCursor(self.glossary_tree.header())
         content_frame_layout.addWidget(self.glossary_tree)
 
         configured_tree_font_size = self.config.get('glossary_editor_tree_font_size', None)

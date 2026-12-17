@@ -3236,6 +3236,11 @@ class RunEnvMixin:
                 except:
                     pass
 
+        # The glossary refinement settings from the live config: os.environ can hold an older value, because a
+        # run that ends restores the environment it started with and so undoes a save made while it ran (a
+        # Reset to default of the refinement prompt then still sent the old prompt).
+        env_updates.update({key: str(value or '') for key, value in self._glossary_env_mappings()
+                            if key.startswith('GLOSSARY_REFINEMENT_')})
         if self.custom_glossary_fields:
             env_updates['GLOSSARY_CUSTOM_FIELDS'] = json.dumps(self.custom_glossary_fields)
         return env_updates, resolved_glossary_tokens, glossary_token_cfg, cjk_script_filter_enabled

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
@@ -18,6 +19,7 @@ import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
 import { PlaceholderTextModal } from "./PlaceholderTextModal";
 import { GenderDecisionPanel } from "./GenderDecisionPanel";
+import { gridTemplate, resized } from "./columnWidths";
 
 const CATEGORY_PALETTE = [
   "bg-emerald-500/15 text-emerald-500",
@@ -83,6 +85,21 @@ export function GlossaryWorkspace() {
     })),
   );
   const { config, setValue, goTo } = useSettings();
+  const [columnWidths, setColumnWidths] = useState<(number | null)[]>([null, null, null]);
+  const columnsTemplate = gridTemplate(columnWidths);
+  const startColumnResize = (index: number, e: ReactPointerEvent<HTMLSpanElement>) => {
+    e.preventDefault();
+    const cell = e.currentTarget.parentElement as HTMLElement;
+    const startPx = cell.getBoundingClientRect().width;
+    const startX = e.clientX;
+    const move = (ev: PointerEvent) => setColumnWidths((w) => resized(w, index, startPx, ev.clientX - startX));
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
   const [refineOpen, setRefineOpen] = useState(false);
   const [forceRefine, setForceRefine] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
@@ -851,10 +868,25 @@ export function GlossaryWorkspace() {
       <div className="flex min-h-0 flex-1">
         {/* Virtualized Table */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="grid grid-cols-[1.2fr_1.5fr_140px] border-b border-hairline px-6 py-2 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
-            <span>Source</span>
-            <span>Translation</span>
-            <span>Category</span>
+          <div
+            style={{ gridTemplateColumns: columnsTemplate }}
+            className="grid border-b border-hairline px-6 py-2 text-[11.5px] font-semibold uppercase tracking-wider text-muted"
+          >
+            {["Source", "Translation", "Category"].map((label, i) => (
+              <span key={label} className="relative min-w-0 truncate pr-3">
+                {label}
+                {i < 2 && (
+                  <span
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label={`Resize ${label} column`}
+                    title="Drag to resize"
+                    onPointerDown={(e) => startColumnResize(i, e)}
+                    className="absolute -right-1 top-[-8px] bottom-[-8px] w-2 cursor-col-resize hover:bg-accent/40"
+                  />
+                )}
+              </span>
+            ))}
           </div>
 
           <div ref={parentRef} onKeyDown={zoomTreeFont} className="flex-1 overflow-y-auto">
@@ -883,9 +915,10 @@ export function GlossaryWorkspace() {
                         width: "100%",
                         height: `${vRow.size}px`,
                         transform: `translateY(${vRow.start}px)`,
+                        gridTemplateColumns: columnsTemplate,
                         ...(treeFontPx !== null ? { fontSize: `${treeFontPx}px` } : {}),
                       }}
-                      className={`grid grid-cols-[1.2fr_1.5fr_140px] items-center border-b border-hairline px-6 text-left text-[13px] transition-colors ${
+                      className={`grid items-center border-b border-hairline px-6 text-left text-[13px] transition-colors ${
                         isSel ? "bg-accent-soft text-fg" : "hover:bg-card-hover"
                       }`}
                     >
