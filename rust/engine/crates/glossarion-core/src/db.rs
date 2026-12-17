@@ -324,6 +324,14 @@ impl Db {
                     ts REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS book_source_fingerprints (
+                    book_id TEXT PRIMARY KEY,
+                    algorithm TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_job_logs_job
                     ON job_logs(job_id, id);
                 CREATE INDEX IF NOT EXISTS idx_job_logs_book
@@ -571,7 +579,88 @@ impl Db {
                 "DELETE FROM glossary_refinement_progress WHERE book_id = ?1",
                 params![id],
             );
+            let _ = c.execute(
+                "DELETE FROM book_source_fingerprints WHERE book_id = ?1",
+                params![id],
+            );
             Ok(n > 0)
+        })
+    }
+
+    /// A chapter row's place in a (new) source spine; every other column stays.
+    pub fn move_chapter_row(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        spine_index: i64,
+        subtitle: &str,
+        source_href: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE chapters SET spine_index = ?3, subtitle = ?4, source_href = ?5, updated_at = ?6 WHERE book_id = ?1 AND chapter_key = ?2",
+                params![book_id, chapter_key, spine_index, subtitle, source_href, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Remove a chapter row (and its chunk results) whose source document left the book.
+    pub fn delete_chapter_row(&self, book_id: &str, chapter_key: &str) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "DELETE FROM chapters WHERE book_id = ?1 AND chapter_key = ?2",
+                params![book_id, chapter_key],
+            )?;
+            c.execute(
+                "DELETE FROM chapter_chunks WHERE book_id = ?1 AND chapter_key = ?2",
+                params![book_id, chapter_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The source EPUB fingerprint the book was imported (or last refreshed) with.
+    pub fn get_source_fingerprint(
+        &self,
+        book_id: &str,
+    ) -> Result<Option<crate::source_fingerprint::SourceFingerprint>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT algorithm, sha256, size FROM book_source_fingerprints WHERE book_id = ?1",
+            )?;
+            let mut rows = stmt.query_map(params![book_id], |r| {
+                Ok(crate::source_fingerprint::SourceFingerprint {
+                    algorithm: r.get(0)?,
+                    sha256: r.get(1)?,
+                    size: r.get::<_, i64>(2)?.max(0) as u64,
+                })
+            })?;
+            Ok(rows.next().transpose()?)
+        })
+    }
+
+    pub fn set_source_fingerprint(
+        &self,
+        book_id: &str,
+        fp: &crate::source_fingerprint::SourceFingerprint,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.with_conn(|c| {
+            c.execute(
+                r#"
+                INSERT INTO book_source_fingerprints (book_id, algorithm, sha256, size, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(book_id) DO UPDATE SET
+                    algorithm = excluded.algorithm,
+                    sha256 = excluded.sha256,
+                    size = excluded.size,
+                    updated_at = excluded.updated_at
+                "#,
+                params![book_id, fp.algorithm, fp.sha256, fp.size as i64, now],
+            )?;
+            Ok(())
         })
     }
 
