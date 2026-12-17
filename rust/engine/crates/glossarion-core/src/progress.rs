@@ -813,6 +813,15 @@ impl ProgressStore {
                 SELECT chunk_index, result_html, budget_fingerprint
                 FROM chapter_chunks
                 WHERE book_id = ?1 AND chapter_key = ?2 AND total_chunks = ?3 AND status = 'completed'
+                  -- an unsplit chapter's only chunk is the whole translation: never reuse it (as PySide6)
+                  AND total_chunks > 1
+                  -- QA marks the chapter, not its chunks: a QA-failed chapter's chunks may hold the
+                  -- truncated or broken text, so retranslating it must send every chunk again
+                  AND NOT EXISTS (
+                      SELECT 1 FROM chapters
+                      WHERE chapters.book_id = ?1 AND chapters.chapter_key = ?2
+                        AND (chapters.qa_failed != 0 OR chapters.status = 'qa_failed')
+                  )
                 "#,
             )?;
             let rows = stmt.query_map(params![book_id, chapter_key, expected_total as i64], |r| {
@@ -1079,6 +1088,24 @@ mod tests {
 
     fn keys(list: &[&str]) -> Vec<String> {
         list.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn chunk_cache_skips_qa_failed_chapters_and_unsplit_chapters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        // chapter 1 failed QA, chapter 3 is clean; both have a finished 2-chunk plan
+        for k in ["1", "3"] {
+            store.save_chunk_v2("b1", k, 0, 2, "<p>A</p>", "fp", "m", "").unwrap();
+            store.save_chunk_v2("b1", k, 1, 2, "<p>B</p>", "fp", "m", "").unwrap();
+        }
+        // a QA-failed chapter is translated again from scratch: its chunks may be the bad text
+        assert!(store.load_completed_chunks_with_budget("b1", "1", 2, "fp").unwrap().is_empty());
+        // a clean split chapter still resumes from its finished chunks
+        assert_eq!(store.load_completed_chunks_with_budget("b1", "3", 2, "fp").unwrap().len(), 2);
+        // an unsplit chapter's single chunk is never reused
+        store.save_chunk_v2("b1", "3", 0, 1, "<p>Whole</p>", "fp", "m", "").unwrap();
+        assert!(store.load_completed_chunks_with_budget("b1", "3", 1, "fp").unwrap().is_empty());
     }
 
     #[test]
