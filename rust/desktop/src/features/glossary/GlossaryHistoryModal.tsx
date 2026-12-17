@@ -32,7 +32,7 @@ type ChangeKind = "added" | "removed" | "modified";
 function kindTagClass(v: GlossaryHistoryVersion): string {
   if (v.kind === "dedup") return "bg-sky-500/15 text-sky-400";
   if (v.kind === "stop") return "bg-rose-500/15 text-rose-400";
-  if (v.operation.startsWith("unified_")) return "bg-violet-500/15 text-violet-400";
+  if (v.operation === "unified") return "bg-violet-500/15 text-violet-400";
   return "";
 }
 

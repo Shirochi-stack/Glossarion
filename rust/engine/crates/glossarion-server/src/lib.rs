@@ -3016,10 +3016,7 @@ async fn deduplicate_glossary(
     let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
     if let Some(before) = &pass_before {
         let after = st.glossary.list(&book_id).unwrap_or_default();
-        let info = glossary_history::PassInfo::dedup(
-            "dedup_editor",
-            format!("Glossary Editor: Remove Duplicates ({removed} removed)"),
-        );
+        let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
         let _ = glossary_history::record_dedup(&gpath, &info, before, &after, &st.config);
     }
     if let Some(ref dir) = out_dir {

@@ -435,14 +435,14 @@ fn write_unified(cfg: &ConfigStore, json_path: &Path, csv_path: &Path, terms: &[
 }
 
 /// [`write_unified`] with the unified glossary's diff history: the file as it was first (a change
-/// made elsewhere since its newest version), then the written file as a named version
-/// (`unified_merge` / `unified_rebuild` / `unified_book_merge`). History off: only the write.
+/// made elsewhere since its newest version), then the written file as a named `unified` version
+/// whose context says which write ("merge from <book>", "full rebuild (N books)", "this book's merge
+/// (<book>)"), like PySide6. History off: only the write.
 fn write_unified_recorded(
     cfg: &ConfigStore,
     json_path: &Path,
     csv_path: &Path,
     terms: &[GlossaryTerm],
-    operation: &str,
     context: &str,
 ) -> Result<()> {
     let tracking = glossary_history::is_enabled(cfg);
@@ -452,7 +452,15 @@ fn write_unified_recorded(
     write_unified(cfg, json_path, csv_path, terms)?;
     if tracking {
         // the entries as the file holds them, so a later catch-up sees the same file
-        glossary_history::record_with_context(csv_path, operation, context, &load_unified(csv_path), cfg, false, "");
+        glossary_history::record_with_context(
+            csv_path,
+            glossary_history::OPERATION_UNIFIED,
+            context,
+            &load_unified(csv_path),
+            cfg,
+            false,
+            "",
+        );
     }
     Ok(())
 }
@@ -504,14 +512,14 @@ pub fn merge_book(cfg: &ConfigStore, store: &GlossaryStore, shared: &Path, key: 
     if let Some(before) = &pass_before {
         let info = PassInfo::dedup(
             "dedup_unified",
-            format!("Unified [{key}]: merge from {book_name} ({n_book} book entries)"),
+            format!("Unified glossary [{key}] – this book's merge dedup ({book_name}, {n_book} book entries)"),
         );
         glossary_history::record_dedup(&csv_path, &info, before, &merged, cfg);
     }
     if merged.is_empty() {
         return Ok(false);
     }
-    write_unified_recorded(cfg, &json_path, &csv_path, &merged, "unified_book_merge", &format!("merge from {book_name}"))?;
+    write_unified_recorded(cfg, &json_path, &csv_path, &merged, &format!("this book's merge ({book_name})"))?;
     inputs.insert(book_id.to_string(), json!(digest));
     state.insert("signature".into(), sig);
     state.insert("inputs".into(), Value::Object(inputs));
@@ -587,40 +595,46 @@ pub fn rebuild(
             changed.len(),
             books.len()
         ));
-        let mut by_group: BTreeMap<String, Vec<GlossaryTerm>> = BTreeMap::new();
-        let mut names_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // the changed books of each unified glossary, merged one book at a time (PySide6: each book's
+        // merge is its own deduplication pass and its own named version in the diff history)
+        let mut by_group: BTreeMap<String, Vec<(String, Vec<GlossaryTerm>)>> = BTreeMap::new();
         for b in &changed {
             let e = &entries_by_book[*b];
             if e.is_empty() {
                 continue;
             }
-            let gk = group_of(b, e);
-            names_by_group.entry(gk.clone()).or_default().push(store.book_title(b));
-            by_group.entry(gk).or_default().extend(e.iter().cloned());
+            by_group.entry(group_of(b, e)).or_default().push((store.book_title(b), e.clone()));
         }
-        for (gk, entries) in &by_group {
+        for (gk, books_in_group) in &by_group {
             let (_, gj, gc, gs) = unified_paths(shared, gk);
-            let existing = strip_non_shareable(cfg, load_unified(&gc));
+            let mut merged = strip_non_shareable(cfg, load_unified(&gc));
             log(format!(
-                "📚 Unified glossary [{gk}]: merging {} entries from changed books into {} existing unified entries…",
-                entries.len(),
-                existing.len()
+                "📚 Unified glossary [{gk}]: merging {} entries from {} changed book(s) into {} existing unified entries…",
+                books_in_group.iter().map(|(_, e)| e.len()).sum::<usize>(),
+                books_in_group.len(),
+                merged.len()
             ));
-            let names = names_by_group.get(gk).map(|n| n.join(", ")).unwrap_or_default();
-            let pass_before: Option<Vec<GlossaryTerm>> = glossary_history::is_enabled(cfg)
-                .then(|| existing.iter().cloned().chain(entries.iter().cloned()).collect());
-            let merged = incremental_merge(cfg, entries.clone(), existing);
-            if let Some(before) = &pass_before {
-                let info = PassInfo::dedup(
-                    "dedup_unified",
-                    format!("Unified [{gk}]: merge from {names} ({} entries from changed books)", entries.len()),
-                );
-                glossary_history::record_dedup(&gc, &info, before, &merged, cfg);
+            let mut wrote = false;
+            for (book, entries) in books_in_group {
+                let existing = std::mem::take(&mut merged);
+                let pass_before: Option<Vec<GlossaryTerm>> = glossary_history::is_enabled(cfg)
+                    .then(|| existing.iter().cloned().chain(entries.iter().cloned()).collect());
+                merged = incremental_merge(cfg, entries.clone(), existing);
+                if let Some(before) = &pass_before {
+                    let info = PassInfo::dedup(
+                        "dedup_unified",
+                        format!("Unified glossary [{gk}] – merge dedup from {book} ({} entries)", entries.len()),
+                    );
+                    glossary_history::record_dedup(&gc, &info, before, &merged, cfg);
+                }
+                if !merged.is_empty() {
+                    write_unified_recorded(cfg, &gj, &gc, &merged, &format!("merge from {book}"))?;
+                    wrote = true;
+                }
             }
-            if merged.is_empty() {
+            if !wrote {
                 continue;
             }
-            write_unified_recorded(cfg, &gj, &gc, &merged, "unified_merge", &format!("merge from {names}"))?;
             let mut gstate = load_state(&gs);
             gstate.insert("signature".into(), signature(cfg, gk));
             gstate.insert("inputs".into(), Value::Object(inputs.clone()));
@@ -669,21 +683,14 @@ pub fn rebuild(
         if let Some(before) = &pass_before {
             let info = PassInfo::dedup(
                 "dedup_unified",
-                format!("Unified [{gk}]: rebuild from {n_books} book glossaries"),
+                format!("Unified glossary [{gk}] – rebuild dedup ({n_books} book glossaries)"),
             );
             glossary_history::record_dedup(&gc, &info, before, &deduped, cfg);
         }
         if deduped.is_empty() {
             continue;
         }
-        write_unified_recorded(
-            cfg,
-            &gj,
-            &gc,
-            &deduped,
-            "unified_rebuild",
-            &format!("full rebuild from {n_books} book glossaries"),
-        )?;
+        write_unified_recorded(cfg, &gj, &gc, &deduped, &format!("full rebuild ({n_books} books)"))?;
         let mut s = serde_json::Map::new();
         s.insert("signature".into(), signature(cfg, &gk));
         s.insert("inputs".into(), Value::Object(inputs.clone()));
@@ -936,13 +943,13 @@ mod tests {
         let files: Vec<_> = rows.iter().filter(|r| !glossary_history::is_pass(r)).collect();
         let passes: Vec<_> = rows.iter().filter(|r| glossary_history::is_pass(r)).collect();
         assert_eq!(files.len(), 2, "{rows:?}");
-        assert!(files.iter().all(|r| r.operation == "unified_book_merge"));
-        assert_eq!(files[0].label, "Unified · merge from b2");
+        assert!(files.iter().all(|r| r.operation == glossary_history::OPERATION_UNIFIED));
+        assert_eq!(files[0].label, "Unified · this book's merge (b2)");
         assert_eq!(passes.len(), 2);
         assert!(passes.iter().all(|r| r.operation == "dedup_unified"));
         // b2's merge: the unified row and b2's two entries before, two after (one replaced)
         assert_eq!(passes[0].entries_before, Some(3));
         assert_eq!(passes[0].entries, 2);
-        assert!(passes[0].label.starts_with("Dedup · Unified ["), "{}", passes[0].label);
+        assert_eq!(passes[0].label, format!("Dedup · Unified [{key}] this book's merge (b2, 2 book entries)"));
     }
 }

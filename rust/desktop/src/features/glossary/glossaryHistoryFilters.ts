@@ -1,39 +1,73 @@
 import type { GlossaryHistoryVersion } from "../../lib/api";
 
 /**
- * The version list filters of the Glossary Diff History (PySide6's `OPERATION_FILTERS` plus the
- * pass kinds): a kind filter, a live case-insensitive "Filter What…" text and "hide versions
- * without entry changes", all combined.
+ * The version list filters of the Glossary Diff History, PySide6's `OPERATION_FILTERS`,
+ * `in_filter` and `what_matches`: a kind filter, a live case-insensitive "Filter What…" text and
+ * "hide versions without entry changes", all combined.
  */
 
-/** Deduplication sources: PySide6's dedup operations (a PySide6-written history filters too). */
-export const DEDUP_SOURCES: Array<[operation: string, label: string]> = [
-  ["dedup_extraction", "glossary extraction"],
-  ["dedup_minimal", "minimal glossary pass"],
-  ["dedup_auto_glossary", "translation auto-glossary"],
-  ["dedup_single_pass", "Single Pass glossary"],
-  ["dedup_refinement", "glossary refinement"],
-  ["dedup_editor", "Glossary Editor"],
-  ["dedup_unified", "unified glossary"],
-  ["dedup_image_glossary", "image glossary"],
-  ["dedup_vision_ocr", "Vision OCR auto glossary"],
-  ["dedup_manga", "manga glossary"],
+/** The runs that deduplicate entries or can be stopped (PySide6's `RUN_SOURCES`). */
+export const RUN_SOURCES: Array<[suffix: string, source: string]> = [
+  ["extraction", "Extraction"],
+  ["refinement", "Refinement"],
+  ["minimal", "Minimal pass"],
+  ["auto_glossary", "Auto-glossary"],
+  ["single_pass", "Single Pass"],
+  ["image_glossary", "Image glossary"],
+  ["vision_ocr", "Vision OCR"],
+  ["manga", "Manga"],
+  ["editor", "Editor"],
+  ["unified", "Unified"],
 ];
 
-export const KIND_FILTERS: Array<{ value: string; label: string }> = [
+export const DEDUP_OPERATIONS = RUN_SOURCES.map(([suffix]) => `dedup_${suffix}`);
+export const STOP_OPERATIONS = RUN_SOURCES.filter(([suffix]) => suffix !== "editor").map(([suffix]) => `stop_${suffix}`);
+const FILE_OPERATIONS = [
+  "baseline",
+  "editor_save",
+  "outside",
+  "restore_version",
+  "opened",
+  "extraction",
+  "refinement",
+  "minimal_pass",
+  "unified",
+];
+
+interface KindFilter {
+  value: string;
+  label: string;
+  /** The operations kept (none: every operation). */
+  operations?: string[];
+  /** Also keep only (true) or drop (false) chunk versions. */
+  chunk?: boolean;
+}
+
+/** PySide6's `OPERATION_FILTERS`, in its order and with its names. */
+export const KIND_FILTERS: KindFilter[] = [
   { value: "all", label: "All changes" },
-  { value: "file", label: "File versions only" },
-  { value: "op:editor_save", label: "Editor saves" },
-  { value: "op:extraction", label: "Extractions" },
-  { value: "op:refinement", label: "Refinements" },
-  { value: "op:minimal_pass", label: "Minimal glossary pass" },
-  { value: "op:outside", label: "Outside changes" },
-  { value: "op:restore_version", label: "Restores" },
-  { value: "dedup", label: "Dedup: all" },
-  { value: "dedup:chunks", label: "Dedup: chunks only" },
-  ...DEDUP_SOURCES.map(([op, label]) => ({ value: `dedup:${op}`, label: `Dedup: ${label}` })),
-  { value: "stop", label: "Stops: all" },
-  { value: "unified", label: "Unified: all" },
+  { value: "file", label: "File versions only", operations: FILE_OPERATIONS },
+  { value: "op:editor_save", label: "Editor saves", operations: ["editor_save"] },
+  { value: "op:extraction", label: "Extractions", operations: ["extraction"] },
+  { value: "op:refinement", label: "Glossary refinement", operations: ["refinement"] },
+  { value: "op:minimal_pass", label: "Minimal glossary pass", operations: ["minimal_pass"] },
+  { value: "op:outside", label: "Outside changes", operations: ["outside", "opened"] },
+  { value: "op:restore_version", label: "Restores", operations: ["restore_version"] },
+  { value: "unified", label: "Unified: all", operations: ["unified", "dedup_unified", "stop_unified"] },
+  { value: "dedup", label: "Dedup: all", operations: DEDUP_OPERATIONS },
+  { value: "dedup:chunks", label: "Dedup: chunks only", operations: DEDUP_OPERATIONS, chunk: true },
+  { value: "no-chunks", label: "Hide chunk versions", chunk: false },
+  ...RUN_SOURCES.map(([suffix, source]) => ({
+    value: `dedup_${suffix}`,
+    label: `Dedup: ${source}`,
+    operations: [`dedup_${suffix}`],
+  })),
+  { value: "stop", label: "Stops: all", operations: STOP_OPERATIONS },
+  ...RUN_SOURCES.filter(([suffix]) => suffix !== "editor").map(([suffix, source]) => ({
+    value: `stop_${suffix}`,
+    label: `Stop: ${source}`,
+    operations: [`stop_${suffix}`],
+  })),
 ];
 
 /** A deduplication pass or stop version: not a saved file (no Restore, not in the file chain). */
@@ -41,37 +75,22 @@ export function isPassVersion(v: Pick<GlossaryHistoryVersion, "kind"> | undefine
   return Boolean(v) && (v!.kind === "dedup" || v!.kind === "stop");
 }
 
-export function matchesKind(v: GlossaryHistoryVersion, filter: string): boolean {
-  switch (filter) {
-    case "all":
-      return true;
-    case "file":
-      return !isPassVersion(v);
-    case "dedup":
-      return v.kind === "dedup";
-    case "dedup:chunks":
-      return v.kind === "dedup" && v.chunk != null;
-    case "stop":
-      return v.kind === "stop";
-    case "unified":
-      return v.operation.startsWith("unified_") || v.operation === "dedup_unified";
-    case "op:outside":
-      return !isPassVersion(v) && (v.operation === "outside" || v.operation === "opened");
-    default:
-      if (filter.startsWith("dedup:")) return v.kind === "dedup" && v.operation === filter.slice(6);
-      if (filter.startsWith("op:")) return !isPassVersion(v) && v.operation === filter.slice(3);
-      return true;
-  }
+/** Whether the kind filter `value` keeps `v` (PySide6's `in_filter`). */
+export function matchesKind(v: GlossaryHistoryVersion, value: string): boolean {
+  const filter = KIND_FILTERS.find((f) => f.value === value);
+  if (!filter) return true;
+  if (filter.operations && !filter.operations.includes(v.operation)) return false;
+  if (filter.chunk !== undefined && Boolean(v.chunk) !== filter.chunk) return false;
+  return true;
 }
 
-/** The "Filter What…" text: case-insensitive, over the What title, the context and the operation. */
+/** The "Filter What…" text (PySide6's `what_matches`): every word, in any case, is in the
+ * version's title or its full context. */
 export function matchesWhat(v: GlossaryHistoryVersion, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  const hay = [v.label, v.context ?? "", v.operation_label ?? "", v.operation, v.note ?? ""]
-    .join(" ")
-    .toLowerCase();
-  return hay.includes(q);
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const hay = [v.label, v.full_label ?? "", v.context ?? "", v.note ?? ""].join(" ").toLowerCase();
+  return words.every((w) => hay.includes(w));
 }
 
 export function filterVersions(
@@ -86,15 +105,19 @@ export function filterVersions(
   );
 }
 
-/** The detail header of the selected version compared with what came before it. */
+/** The detail header of the selected version compared with what came before it (PySide6's
+ * `comparison_title`, with each version's full description). */
 export function comparisonTitle(
   newer: GlossaryHistoryVersion | undefined,
   older: GlossaryHistoryVersion | undefined,
-  result: { dedup_before?: boolean; older: string | null } | null,
+  result: { dedup_before?: boolean; pass_kind?: string | null; older: string | null } | null,
 ): string {
   if (!newer) return "";
-  const full = newer.tooltip?.split("\n")[0] || newer.label;
-  if (result?.dedup_before) return `Before → after: ${full}`;
+  const full = newer.full_label || newer.label;
+  if (result?.dedup_before) {
+    if (result.pass_kind === "stop") return `The glossary when the run started → at the stop ${full}`;
+    return `Before → after the deduplication pass ${full}`;
+  }
   if (!result?.older) return `${full}: the first version`;
-  return `${older?.label ?? result.older} → ${full}`;
+  return `${older?.full_label || older?.label || result.older} → ${full}`;
 }

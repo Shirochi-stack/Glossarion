@@ -2755,7 +2755,7 @@ impl JobEngine {
                                     // the merge of this chunk's entries is a dedup pass of the diff history
                                     let history = glossarion_core::glossary_history::PassInfo::dedup(
                                         "dedup_single_pass",
-                                        format!("Single Pass {tag}"),
+                                        format!("Single Pass glossary – {tag} dedup"),
                                     )
                                     .chunk(c_idx + 1, total_chunks);
                                     harvest_and_sync_glossary_recorded(

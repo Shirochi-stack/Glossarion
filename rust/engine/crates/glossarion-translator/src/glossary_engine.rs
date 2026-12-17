@@ -209,18 +209,35 @@ impl ExtractionOrigin {
         }
     }
 
-    fn source(self) -> &'static str {
+    fn stop_operation(self) -> &'static str {
         match self {
-            Self::Extraction => "Extraction",
-            Self::Translation => "Auto-glossary",
+            Self::Extraction => "stop_extraction",
+            Self::Translation => "stop_auto_glossary",
+        }
+    }
+
+    /// The run's name at the head of its passes' contexts (PySide6's: "Glossary extraction",
+    /// "Translation auto-glossary (Minimal)").
+    fn run_name(self, mode: &str) -> String {
+        match self {
+            Self::Extraction => "Glossary extraction".into(),
+            Self::Translation => {
+                let mode = mode.trim();
+                let mut chars = mode.chars();
+                match chars.next() {
+                    Some(first) => format!("Translation auto-glossary ({}{})", first.to_uppercase(), chars.as_str()),
+                    None => "Translation auto-glossary".into(),
+                }
+            }
         }
     }
 }
 
-/// How far an extraction run got (its stop version's context): the pass running and its batches.
+/// How far an extraction run got (its stop version): the pass running (its stop operation and run
+/// name) and its batches.
 #[derive(Default)]
 struct RunTrack {
-    source: Mutex<String>,
+    run: Mutex<(&'static str, String)>,
     batches_done: std::sync::atomic::AtomicUsize,
     batches_total: std::sync::atomic::AtomicUsize,
 }
@@ -793,18 +810,21 @@ where
     .await;
     let stopped = cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst);
     if let (true, Some(start)) = (stopped, &run_start) {
-        let source = track.source.lock().map(|s| s.clone()).unwrap_or_default();
-        let source = if source.is_empty() { origin.source().to_string() } else { source };
-        let how = if cancel.is_cancelled() { "immediate" } else { "graceful" };
-        let context = format!(
-            "{source} after batch {}/{} ({how})",
-            track.batches_done.load(Ordering::SeqCst),
-            track.batches_total.load(Ordering::SeqCst)
-        );
+        let (stop_op, run_name) = track.run.lock().map(|r| r.clone()).unwrap_or_default();
+        let (stop_op, run_name) =
+            if stop_op.is_empty() { (origin.stop_operation(), origin.run_name(mode)) } else { (stop_op, run_name) };
+        let done = track.batches_done.load(Ordering::SeqCst);
+        let where_ = if done > 0 {
+            format!("after batch {done}/{}", track.batches_total.load(Ordering::SeqCst))
+        } else {
+            "before the first batch".to_string()
+        };
+        // the first Stop lets the running requests finish (graceful); a second one cancels them
+        let context = glossary_history::stop_context(&run_name, &where_, !cancel.is_cancelled());
         let now = glossary.list(&book.id).unwrap_or_default();
         let before: Vec<glossary_history::SnapshotEntry> = start.iter().map(Into::into).collect();
         let after: Vec<glossary_history::SnapshotEntry> = now.iter().map(Into::into).collect();
-        glossary_history::record_pass(&gpath, &PassInfo::stop("stop_extraction", context), &before, &after, config);
+        glossary_history::record_pass(&gpath, &PassInfo::stop(stop_op, context), &before, &after, config);
     }
     after_glossary_extraction(config, glossary, bus, job_id, book, result.is_ok() && !stopped, stopped);
     sync_unified_glossary(config, glossary, bus, job_id, book, "end");
@@ -975,14 +995,15 @@ where
     let progress_key = |key: &str| format!("{key_prefix}{key}");
     // The diff history's names for this pass: the "Add minimal glossary pass" pre-pass is its own source.
     let is_minimal_prepass = key_prefix == MINIMAL_PASS_KEY_PREFIX;
-    let (dedup_op, history_source) = if is_minimal_prepass {
-        ("dedup_minimal", "Minimal pass")
+    let (dedup_op, stop_op, run_name) = if is_minimal_prepass {
+        ("dedup_minimal", "stop_minimal", "Minimal glossary pass".to_string())
     } else {
-        (origin.dedup_operation(), origin.source())
+        (origin.dedup_operation(), origin.stop_operation(), origin.run_name(mode))
     };
-    if let Ok(mut s) = track.source.lock() {
-        *s = history_source.to_string();
+    if let Ok(mut r) = track.run.lock() {
+        *r = (stop_op, run_name.clone());
     }
+    let history_source = run_name.as_str();
     track.batches_done.store(0, Ordering::SeqCst);
     track.batches_total.store(0, Ordering::SeqCst);
     let mode_lc = mode.trim().to_ascii_lowercase();
@@ -1435,9 +1456,12 @@ where
                     let history = PassInfo::dedup(
                         dedup_op,
                         if total_batches > 1 {
-                            format!("{history_source} filtered text part {}/{total_batches} ({request_mode})", b_idx + 1)
+                            format!(
+                                "{history_source} – filtered text part {}/{total_batches} dedup ({request_mode} requests)",
+                                b_idx + 1
+                            )
                         } else {
-                            format!("{history_source} filtered text")
+                            format!("{history_source} – filtered text dedup (single request)")
                         },
                     )
                     .chunk(b_idx + 1, total_batches);
@@ -1619,12 +1643,12 @@ where
                     let history = PassInfo::dedup(
                         dedup_op,
                         format!(
-                            "{history_source} batch {}/{total_batches}{part} ({n_ch} chapter{}, {request_mode})",
+                            "{history_source} – batch {}/{total_batches}{part} dedup ({n_ch} chapter{}, {request_mode} requests)",
                             b_idx + 1,
                             if n_ch == 1 { "" } else { "s" }
                         ),
                     )
-                    .chunk(c_idx + 1, chunks.len());
+                    .batch_chunk(b_idx + 1, total_batches, c_idx + 1, chunks.len());
                     let (added, merged, _, _, terms) = harvest_terms_for_mode(
                         glossary,
                         bus,
@@ -2269,7 +2293,8 @@ pub async fn run_glossary_refinement(
     let record_stop = |chunks_done: usize, total: usize| {
         if tracking {
             let now = glossary.list(&book.id).unwrap_or_default();
-            let info = PassInfo::stop("stop_refinement", format!("Refinement after chunk {chunks_done}/{total} (stopped)"));
+            let where_ = format!("after chunk {chunks_done}/{total}");
+            let info = PassInfo::stop("stop_refinement", glossary_history::stop_context("Glossary refinement", &where_, false));
             glossary_history::record_dedup(&gpath, &info, &existing, &now, config);
         }
     };
@@ -3087,7 +3112,7 @@ pub async fn run_glossary_refinement(
             let after = glossary.list(&book.id).unwrap_or_default();
             let info = PassInfo::dedup(
                 "dedup_refinement",
-                format!("Refinement: final merge ({active_entries_str})"),
+                format!("Glossary refinement – final merge dedup ({active_entries_str})"),
             );
             glossary_history::record_dedup(&gpath, &info, before, &after, config);
         }
@@ -3438,7 +3463,7 @@ mod diff_history_tests {
             updated_at: 0,
         };
         let bus = EventBus::new(16);
-        let info = PassInfo::dedup("dedup_single_pass", "Single Pass Chapter 1 2/3").chunk(2, 3);
+        let info = PassInfo::dedup("dedup_single_pass", "Single Pass glossary – Chapter 1 2/3 dedup").chunk(2, 3);
         harvest_and_sync_glossary_recorded(
             &store,
             &bus,
@@ -3453,7 +3478,7 @@ mod diff_history_tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].kind, glossary_history::KIND_DEDUP);
         assert_eq!(rows[0].operation, "dedup_single_pass");
-        assert_eq!((rows[0].chunk, rows[0].chunks), (Some(2), Some(3)));
+        assert_eq!(rows[0].chunk, "2/3");
         assert_eq!(rows[0].entries_before, Some(0));
         assert_eq!(rows[0].label, "Dedup · Single Pass Chapter 1 2/3");
 

@@ -21,6 +21,7 @@ use crate::glossary::{GlossaryTerm, NewGlossaryTerm};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -40,7 +41,22 @@ pub const KIND_DEDUP: &str = "dedup";
 /// A stop version (the glossary at the run's start -> when a stop ended it), not a file version.
 pub const KIND_STOP: &str = "stop";
 
-/// Every deduplication operation PySide6 and Rust record (PySide6's `DEDUP_OPERATIONS`).
+/// The runs that deduplicate entries or can be stopped: operation suffix -> short source name
+/// (PySide6's `RUN_SOURCES`). `dedup_<suffix>` is a deduplication pass of that run, `stop_<suffix>`
+/// (every run but the editor) a stop.
+pub const RUN_SOURCES: &[(&str, &str)] = &[
+    ("extraction", "Extraction"),
+    ("refinement", "Refinement"),
+    ("minimal", "Minimal pass"),
+    ("auto_glossary", "Auto-glossary"),
+    ("single_pass", "Single Pass"),
+    ("image_glossary", "Image glossary"),
+    ("vision_ocr", "Vision OCR"),
+    ("manga", "Manga"),
+    ("editor", "Editor"),
+    ("unified", "Unified"),
+];
+/// Every deduplication operation (PySide6's `DEDUP_OPERATIONS`).
 pub const DEDUP_OPERATIONS: &[&str] = &[
     "dedup_extraction",
     "dedup_refinement",
@@ -53,14 +69,29 @@ pub const DEDUP_OPERATIONS: &[&str] = &[
     "dedup_editor",
     "dedup_unified",
 ];
-/// Stop versions of a glossary run.
-pub const STOP_OPERATIONS: &[&str] = &["stop_extraction", "stop_refinement"];
-/// The unified glossary's file versions (one after each unified write).
-pub const UNIFIED_OPERATIONS: &[&str] = &["unified_merge", "unified_rebuild", "unified_book_merge"];
+/// Every stop operation (PySide6's `STOP_OPERATIONS`).
+pub const STOP_OPERATIONS: &[&str] = &[
+    "stop_extraction",
+    "stop_refinement",
+    "stop_minimal",
+    "stop_auto_glossary",
+    "stop_single_pass",
+    "stop_image_glossary",
+    "stop_vision_ocr",
+    "stop_manga",
+    "stop_unified",
+];
+/// A unified glossary write: a file version whose context says which merge or rebuild.
+pub const OPERATION_UNIFIED: &str = "unified";
 
 fn history_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// The short source name of a run's operation suffix ("extraction" -> "Extraction").
+pub fn run_source(suffix: &str) -> Option<&'static str> {
+    RUN_SOURCES.iter().find(|(s, _)| *s == suffix).map(|(_, source)| *source)
 }
 
 pub fn operation_label(operation: &str) -> String {
@@ -73,22 +104,14 @@ pub fn operation_label(operation: &str) -> String {
         "outside" => "Changed outside the editor",
         "restore_version" => "Restored an earlier version",
         "opened" => "Found when the history was opened",
-        "dedup_extraction" => "Deduplication: glossary extraction",
-        "dedup_refinement" => "Deduplication: glossary refinement",
-        "dedup_minimal" => "Deduplication: minimal glossary pass",
-        "dedup_auto_glossary" => "Deduplication: translation auto-glossary",
-        "dedup_single_pass" => "Deduplication: Single Pass glossary",
-        "dedup_image_glossary" => "Deduplication: image glossary",
-        "dedup_vision_ocr" => "Deduplication: Vision OCR auto glossary",
-        "dedup_manga" => "Deduplication: manga glossary",
-        "dedup_editor" => "Deduplication: Glossary Editor",
-        "dedup_unified" => "Deduplication: unified glossary",
-        "stop_extraction" => "Stopped: glossary extraction",
-        "stop_refinement" => "Stopped: glossary refinement",
-        "unified_merge" => "Unified glossary: changed books merged",
-        "unified_rebuild" => "Unified glossary: full rebuild",
-        "unified_book_merge" => "Unified glossary: this book merged",
+        OPERATION_UNIFIED => "Unified",
         other => {
+            if let Some(source) = other.strip_prefix("dedup_").and_then(run_source) {
+                return format!("Dedup: {source}");
+            }
+            if let Some(source) = other.strip_prefix("stop_").filter(|s| *s != "editor").and_then(run_source) {
+                return format!("Stop: {source}");
+            }
             let clean = other.replace('_', " ");
             let mut chars = clean.chars();
             return match chars.next() {
@@ -100,41 +123,84 @@ pub fn operation_label(operation: &str) -> String {
     fixed.into()
 }
 
-/// The short tag a pass / unified version's title starts with.
-fn kind_tag(row: &VersionRow) -> Option<&'static str> {
-    if row.kind == KIND_DEDUP {
-        Some("Dedup")
-    } else if row.kind == KIND_STOP {
-        Some("Stop")
-    } else if row.operation.starts_with("unified_") {
-        Some("Unified")
-    } else {
-        None
-    }
-}
-
-/// What the version list shows: the kind tag once, then the source and phase ("Dedup · Extraction
-/// batch 1/3 (4 chapters, parallel)"); a plain file version shows its operation.
-pub fn version_title(row: &VersionRow) -> String {
+/// A version's full description (tooltips, the comparison header): its operation and its whole
+/// context (PySide6's `version_details`).
+pub fn version_details(row: &VersionRow) -> String {
+    let label = operation_label(&row.operation);
     let context = row.context.trim();
-    match kind_tag(row) {
-        Some(tag) if !context.is_empty() => format!("{tag} · {context}"),
-        Some(tag) => format!("{tag} · {}", operation_label(&row.operation)),
-        None if !context.is_empty() => format!("{} · {context}", operation_label(&row.operation)),
-        None => operation_label(&row.operation),
+    if context.is_empty() {
+        label
+    } else {
+        format!("{label} · {context}")
     }
 }
 
-/// The full context of a version (tooltip and diff header): the operation, the context, a pass's
+/// The context words a short title drops: the tag says them already, or a shorter word says the
+/// same (PySide6's `_SHORTER`, applied in order, any case).
+fn shorter_rules() -> &'static [(Regex, &'static str)] {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        [
+            (r"\s*\b(?:dedup|deduplication)\b", ""),
+            (r"\bstopped(?: by (?:the )?user)?\s*", ""),
+            (r"\bgraceful stop\b", "graceful"),
+            (r"\s*\(stop\)", ""),
+            (r"\bHTML files\b", "files"),
+            (r"\b(parallel|sequential) requests?\b", "${1}"),
+            (r"\bchunk\(s\)", "chunks"),
+            (r"(\d+) pass entries into (\d+) existing", "${1} into ${2}"),
+            (r"\bwith (\d+) of (\d+) entry types done\b", "${1}/${2} types done"),
+            (r"\(\s*\)", ""),
+            (r"\s{2,}", " "),
+        ]
+        .into_iter()
+        .map(|(pattern, repl)| (Regex::new(&format!("(?i){pattern}")).expect("valid title rule"), repl))
+        .collect()
+    })
+}
+
+/// The version lists' one-line title, every fact once (PySide6's `version_title`): a deduplication
+/// pass or a stop is its tag, the run and the phase ("Dedup · Extraction batch 3/12 (4 files,
+/// parallel)", "Stop · Extraction after batch 3/10 (graceful)"); any other version is its
+/// [`version_details`].
+pub fn version_title(row: &VersionRow) -> String {
+    let (tag, prefix) = match row.kind.as_str() {
+        KIND_DEDUP => ("Dedup", "dedup_"),
+        KIND_STOP => ("Stop", "stop_"),
+        _ => return version_details(row),
+    };
+    let operation = row.operation.as_str();
+    let suffix = operation.strip_prefix(prefix).unwrap_or(operation);
+    let context = row.context.trim();
+    let (head, phase) = match context.split_once(" – ") {
+        Some((head, phase)) => (head, phase),
+        None => ("", context),
+    };
+    let mut source = run_source(suffix).map(str::to_string).unwrap_or_else(|| operation_label(operation));
+    static GROUP: OnceLock<Regex> = OnceLock::new();
+    let group = GROUP.get_or_init(|| Regex::new(r"\[[^\]]*\]").expect("valid group pattern"));
+    for part in group.find_iter(head) {
+        source.push(' ');
+        source.push_str(part.as_str());
+    }
+    let mut phase = phase.to_string();
+    for (pattern, repl) in shorter_rules() {
+        phase = pattern.replace_all(&phase, *repl).into_owned();
+    }
+    let phase = phase.trim_matches(|c: char| c == ' ' || c == '–' || c == '-');
+    if phase.is_empty() {
+        format!("{tag} · {source}")
+    } else {
+        format!("{tag} · {source} {phase}")
+    }
+}
+
+/// The tooltip of a version list row: the full description, a chunk version's chunk, a pass's
 /// entry counts and a restore's source version.
 pub fn version_tooltip(row: &VersionRow) -> String {
-    let mut out = operation_label(&row.operation);
-    if !row.context.trim().is_empty() {
-        out.push_str(" — ");
-        out.push_str(row.context.trim());
-    }
-    if let (Some(i), Some(n)) = (row.chunk, row.chunks) {
-        out.push_str(&format!("\nChunk {i} of {n} (by request order)"));
+    let mut out = version_details(row);
+    if !row.chunk.is_empty() {
+        out.push_str(&format!("\nChunk {} (numbered by its request)", row.chunk));
     }
     if is_pass(row) {
         let before = row.entries_before.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
@@ -474,14 +540,16 @@ pub struct VersionRow {
     pub modified: usize,
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient_string")]
     pub note: String,
-    /// A per-chunk pass: its chunk (1-based, the request's order) and the chunk count.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_usize_opt")]
-    pub chunk: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_usize_opt")]
-    pub chunks: Option<usize>,
-    /// Derived for the screens, never stored: the list title, the operation and the full context.
+    /// One chunk's pass of a run: "2/3" (the request's own chunk number, so chunks finishing out of
+    /// order keep theirs), or "batch/batches:part" for a batch split into requests.
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient_string")]
+    pub chunk: String,
+    /// Derived for the screens, never stored: the list title, the full description, the operation
+    /// and the tooltip.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub full_label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub operation_label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -494,6 +562,7 @@ pub struct VersionRow {
 impl VersionRow {
     fn with_labels(mut self) -> Self {
         self.label = version_title(&self);
+        self.full_label = version_details(&self);
         self.operation_label = operation_label(&self.operation);
         self.tooltip = version_tooltip(&self);
         self
@@ -502,6 +571,7 @@ impl VersionRow {
     fn stored(&self) -> Self {
         let mut row = self.clone();
         row.label.clear();
+        row.full_label.clear();
         row.operation_label.clear();
         row.tooltip.clear();
         row
@@ -552,6 +622,9 @@ pub struct CompareResult {
     /// The newer side is a pass compared with its own entries before it.
     #[serde(default)]
     pub dedup_before: bool,
+    /// That pass's kind (`dedup` / `stop`), for the comparison header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_kind: Option<String>,
 }
 
 fn csv_cell(s: &str) -> String {
@@ -730,16 +803,17 @@ fn timestamp(now: DateTime<Local>) -> f64 {
     now.timestamp_millis() as f64 / 1000.0
 }
 
-/// Keep the newest `max_versions` file versions and as many pass versions (a run's many passes
-/// must not push the file versions out).
+/// Keep the newest `max_versions` file versions, as many deduplication passes and as many stops (a
+/// run's many passes must not push the file versions out).
 fn prune(rows: Vec<VersionRow>, folder: &Path, config: &ConfigStore) -> Vec<VersionRow> {
     let limit = max_versions(config);
     if limit == 0 {
         return rows;
     }
     let mut drop: HashSet<String> = HashSet::new();
-    for passes in [false, true] {
-        let group: Vec<&VersionRow> = rows.iter().filter(|r| is_pass(r) == passes).collect();
+    for kind in ["", KIND_DEDUP, KIND_STOP] {
+        let group: Vec<&VersionRow> =
+            rows.iter().filter(|r| if is_pass(r) { r.kind == kind } else { kind.is_empty() }).collect();
         if group.len() > limit {
             drop.extend(group[..group.len() - limit].iter().map(|r| r.id.clone()));
         }
@@ -1242,24 +1316,44 @@ pub struct PassInfo {
     pub kind: String,
     pub operation: String,
     pub context: String,
-    /// `(chunk, chunks)`, 1-based, from the request (not the completion order).
-    pub chunk: Option<(usize, usize)>,
+    /// "2/3": the chunk, 1-based, from the request (not the completion order); empty for a whole run.
+    pub chunk: String,
 }
 
 impl PassInfo {
     pub fn dedup(operation: &str, context: impl Into<String>) -> Self {
-        Self { kind: KIND_DEDUP.into(), operation: operation.into(), context: context.into(), chunk: None }
+        Self { kind: KIND_DEDUP.into(), operation: operation.into(), context: context.into(), chunk: String::new() }
     }
 
     pub fn stop(operation: &str, context: impl Into<String>) -> Self {
-        Self { kind: KIND_STOP.into(), operation: operation.into(), context: context.into(), chunk: None }
+        Self { kind: KIND_STOP.into(), operation: operation.into(), context: context.into(), chunk: String::new() }
     }
 
-    /// The pass covers chunk `chunk` of `chunks` (only kept when there is more than one).
+    /// The pass covers chunk `chunk` of `chunks` ("2/3", like PySide6's chunk passes).
     pub fn chunk(mut self, chunk: usize, chunks: usize) -> Self {
-        self.chunk = (chunks > 1).then_some((chunk, chunks));
+        self.chunk = format!("{chunk}/{chunks}");
         self
     }
+
+    /// The pass covers request `part` of `parts` of batch `batch` of `batches` ("2/5:1"; a batch
+    /// sent as one request is "2/5").
+    pub fn batch_chunk(mut self, batch: usize, batches: usize, part: usize, parts: usize) -> Self {
+        self.chunk = if parts > 1 { format!("{batch}/{batches}:{part}") } else { format!("{batch}/{batches}") };
+        self
+    }
+}
+
+/// A stop's context, PySide6's `stop_context`: "<source> – stopped <where> (graceful stop)", or
+/// "(stop)" for an immediate stop.
+pub fn stop_context(source: &str, where_: &str, graceful: bool) -> String {
+    let where_ = where_.trim();
+    let mut out = format!("{source} – stopped");
+    if !where_.is_empty() {
+        out.push(' ');
+        out.push_str(where_);
+    }
+    out.push_str(if graceful { " (graceful stop)" } else { " (stop)" });
+    out
 }
 
 /// Record one pass (deduplication pass or stop) on `glossary_path`'s entries as a version: its
@@ -1282,7 +1376,7 @@ pub fn record_pass(
         .unwrap_or_else(|_| glossary_path.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    let mut blob = json!({
+    let blob = json!({
         "kind": info.kind,
         "operation": info.operation,
         "context": context,
@@ -1292,10 +1386,6 @@ pub fn record_pass(
         "before_text": entries_text(before),
         "before_entries": entries_to_value(before),
     });
-    if let Some((i, n)) = info.chunk {
-        blob["chunk"] = json!(i);
-        blob["chunks"] = json!(n);
-    }
     let blob = gzip_json(&blob).ok()?;
     let folder = history_dir(glossary_path);
     let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1313,8 +1403,7 @@ pub fn record_pass(
         added,
         removed,
         modified,
-        chunk: info.chunk.map(|(i, _)| i),
-        chunks: info.chunk.map(|(_, n)| n),
+        chunk: info.chunk.clone(),
         ..Default::default()
     };
     write_bytes_atomic(&version_file(&folder, &version_id), &blob).ok()?;
@@ -1397,13 +1486,13 @@ pub fn compare(
     };
 
     let newer_snap = load_side(newer_id);
-    let (older_snap, resolved_older, dedup_before) = if older_id.is_none() && newer_row.is_some_and(is_pass) {
+    let (older_snap, resolved_older, pass_kind) = if older_id.is_none() && newer_row.is_some_and(is_pass) {
         let before = VersionSnapshot {
             text: newer_snap.before_text.clone(),
             entries: newer_snap.before_entries.clone().unwrap_or_default(),
             ..Default::default()
         };
-        (before, String::new(), true)
+        (before, String::new(), Some(newer_row.map(|r| r.kind.clone()).unwrap_or_default()))
     } else {
         let resolved = match older_id {
             Some(o) => o.to_string(),
@@ -1421,7 +1510,7 @@ pub fn compare(
                 }
             }
         };
-        (load_side(&resolved), resolved, false)
+        (load_side(&resolved), resolved, None)
     };
 
     let changes = diff_entries(&older_snap.entries, &newer_snap.entries);
@@ -1462,7 +1551,8 @@ pub fn compare(
         counts,
         entry_types: types_set.into_values().collect(),
         changed_fields,
-        dedup_before,
+        dedup_before: pass_kind.is_some(),
+        pass_kind,
     }
 }
 
@@ -1591,19 +1681,27 @@ mod tests {
 
         // a dedup pass that removed one duplicate, chunk 2 of 3
         let before = vec![mk_term("A", "a", "Character", ""), mk_term("A ", "a", "Character", ""), mk_term("B", "b", "Term", "")];
-        let info = PassInfo::dedup("dedup_extraction", "Extraction batch 1/3 (4 chapters, parallel)").chunk(2, 3);
+        let info = PassInfo::dedup(
+            "dedup_extraction",
+            "Glossary extraction – batch 1/3 part 2/3 dedup (4 chapters, parallel requests)",
+        )
+        .batch_chunk(1, 3, 2, 3);
         let pass = record_dedup(&gpath, &info, &before, &v1, &cfg).unwrap();
         assert_eq!(pass.kind, KIND_DEDUP);
         assert_eq!(pass.entries_before, Some(3));
         assert_eq!(pass.entries, 2);
-        assert_eq!((pass.chunk, pass.chunks), (Some(2), Some(3)));
-        assert_eq!(pass.label, "Dedup · Extraction batch 1/3 (4 chapters, parallel)");
-        assert!(pass.tooltip.contains("Deduplication: glossary extraction"));
-        assert!(pass.tooltip.contains("Chunk 2 of 3"));
+        assert_eq!(pass.chunk, "1/3:2");
+        assert_eq!(pass.label, "Dedup · Extraction batch 1/3 part 2/3 (4 chapters, parallel)");
+        assert_eq!(
+            pass.full_label,
+            "Dedup: Extraction · Glossary extraction – batch 1/3 part 2/3 dedup (4 chapters, parallel requests)"
+        );
+        assert!(pass.tooltip.contains("Chunk 1/3:2"));
 
         // the pass is diffed with its own entries before it
         let cmp = compare(&gpath, &pass.id, None, &v1, 3);
         assert!(cmp.dedup_before);
+        assert_eq!(cmp.pass_kind.as_deref(), Some(KIND_DEDUP));
         assert_eq!(cmp.older, None);
         assert_eq!(cmp.counts["removed"], 1);
 
@@ -1621,13 +1719,14 @@ mod tests {
         // a stop version: the run's start -> the stop
         let stop = record_pass(
             &gpath,
-            &PassInfo::stop("stop_extraction", "Extraction after batch 3/10 (graceful)"),
+            &PassInfo::stop("stop_extraction", stop_context("Glossary extraction", "after batch 3/10", true)),
             &v1.iter().map(SnapshotEntry::from).collect::<Vec<_>>(),
             &v2.iter().map(SnapshotEntry::from).collect::<Vec<_>>(),
             &cfg,
         )
         .unwrap();
         assert_eq!(stop.label, "Stop · Extraction after batch 3/10 (graceful)");
+        assert_eq!(compare(&gpath, &stop.id, None, &v2, 3).pass_kind.as_deref(), Some(KIND_STOP));
 
         // passes cannot be restored
         assert!(load_restore_target(&gpath, &pass.id, &v2, &cfg).is_err());
@@ -1650,7 +1749,8 @@ mod tests {
                 std::thread::spawn(move || {
                     let before = vec![mk_term(&format!("N{i}"), "x", "Term", ""), mk_term(&format!("N{i}"), "x", "Term", "")];
                     let after = vec![mk_term(&format!("N{i}"), "x", "Term", "")];
-                    let info = PassInfo::dedup("dedup_extraction", format!("Extraction batch {}/12", i + 1)).chunk(i + 1, 12);
+                    let info = PassInfo::dedup("dedup_extraction", format!("Glossary extraction – batch {}/12 dedup", i + 1))
+                        .chunk(i + 1, 12);
                     record_dedup(&gpath, &info, &before, &after, &cfg).unwrap()
                 })
             })
@@ -1666,7 +1766,7 @@ mod tests {
     }
 
     #[test]
-    fn versions_to_keep_applies_to_files_and_passes_separately() {
+    fn versions_to_keep_applies_to_files_passes_and_stops_separately() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tracking_config(Some(2));
         let gpath = tmp.path().join("glossary.csv");
@@ -1675,16 +1775,59 @@ mod tests {
             write_terms(&gpath, &terms);
             record(&gpath, "editor_save", &terms, &cfg, false, "").unwrap();
             record_dedup(&gpath, &PassInfo::dedup("dedup_editor", format!("pass {i}")), &terms, &terms, &cfg).unwrap();
+            record_dedup(&gpath, &PassInfo::stop("stop_extraction", format!("stop {i}")), &terms, &terms, &cfg).unwrap();
         }
         let all = versions(&gpath);
         assert_eq!(all.iter().filter(|r| !is_pass(r)).count(), 2);
-        assert_eq!(all.iter().filter(|r| is_pass(r)).count(), 2);
+        assert_eq!(all.iter().filter(|r| r.kind == KIND_DEDUP).count(), 2);
+        assert_eq!(all.iter().filter(|r| r.kind == KIND_STOP).count(), 2);
         let files: Vec<_> = std::fs::read_dir(history_dir(&gpath))
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".json.gz"))
             .collect();
-        assert_eq!(files.len(), 4);
+        assert_eq!(files.len(), 6);
+    }
+
+    /// The titles and full descriptions PySide6's `version_title` / `version_details` give the same
+    /// rows (computed with `glossary_history.py` of PR 420).
+    #[test]
+    fn titles_match_pyside6() {
+        let row = |kind: &str, operation: &str, context: &str| VersionRow {
+            kind: kind.into(),
+            operation: operation.into(),
+            context: context.into(),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                row("dedup", "dedup_extraction", "Glossary extraction – batch 1/3 part 2/3 dedup (4 chapters, parallel requests)"),
+                "Dedup · Extraction batch 1/3 part 2/3 (4 chapters, parallel)",
+            ),
+            (
+                row("stop", "stop_extraction", "Glossary extraction – stopped after batch 3/10 (graceful stop)"),
+                "Stop · Extraction after batch 3/10 (graceful)",
+            ),
+            (row("stop", "stop_refinement", "Glossary refinement – stopped after chunk 2/5 (stop)"), "Stop · Refinement after chunk 2/5"),
+            (
+                row("dedup", "dedup_unified", "Unified glossary [en] – merge dedup from Book A (12 entries)"),
+                "Dedup · Unified [en] merge from Book A (12 entries)",
+            ),
+            (row("dedup", "dedup_editor", "Glossary Editor – Remove Duplicates (3 removed)"), "Dedup · Editor Remove Duplicates (3 removed)"),
+            (row("dedup", "dedup_single_pass", "Single Pass – chapter 4 chunk 2/3 dedup"), "Dedup · Single Pass chapter 4 chunk 2/3"),
+            (row("", "unified", "merge from Book A"), "Unified · merge from Book A"),
+            (row("", "extraction", ""), "Glossary extraction"),
+        ];
+        for (r, title) in &cases {
+            assert_eq!(version_title(r), *title);
+        }
+        assert_eq!(
+            version_details(&cases[1].0),
+            "Stop: Extraction · Glossary extraction – stopped after batch 3/10 (graceful stop)"
+        );
+        assert_eq!(operation_label("stop_minimal"), "Stop: Minimal pass");
+        assert_eq!(operation_label("dedup_auto_glossary"), "Dedup: Auto-glossary");
+        assert_eq!(stop_context("Glossary refinement", "after chunk 2/5", false), "Glossary refinement – stopped after chunk 2/5 (stop)");
     }
 
     /// A history written by PySide6 (`glossary_history.py`): its index rows, gzipped version files
@@ -1753,10 +1896,20 @@ mod tests {
         let rows = versions(&gpath);
         assert!(rows.len() >= 3, "fixture rows: {}", rows.len());
         assert!(rows.iter().any(is_pass));
+        // every title and full description is PySide6's own (titles.json: what `versions()` gave)
+        let titles: Value = serde_json::from_slice(&std::fs::read(dest.join("titles.json")).unwrap()).unwrap();
+        for row in &rows {
+            assert_eq!(titles[row.id.as_str()]["label"].as_str(), Some(row.label.as_str()), "{}", row.id);
+            assert_eq!(titles[row.id.as_str()]["full_label"].as_str(), Some(row.full_label.as_str()), "{}", row.id);
+        }
+        assert!(rows.iter().any(|r| r.kind == KIND_STOP));
+        assert!(rows.iter().any(|r| r.chunk == "2/3"));
+        assert!(rows.iter().any(|r| r.operation == OPERATION_UNIFIED && !r.context.is_empty()));
         for row in &rows {
             let cmp = compare(&gpath, &row.id, None, &[], 3);
             if is_pass(row) {
                 assert!(cmp.dedup_before);
+                assert_eq!(cmp.pass_kind.as_deref(), Some(row.kind.as_str()));
                 assert_eq!(cmp.counts["removed"], row.removed, "{}", row.id);
                 assert_eq!(cmp.counts["added"], row.added, "{}", row.id);
                 assert_eq!(cmp.counts["modified"], row.modified, "{}", row.id);
