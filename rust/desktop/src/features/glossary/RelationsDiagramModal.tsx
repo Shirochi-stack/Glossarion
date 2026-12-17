@@ -81,6 +81,37 @@ export function RelationsDiagramModal({
   const pos = useMemo(() => layout(nodes, size), [nodes]);
   const [low, high] = graph?.chapters ?? [null, null];
 
+  // Same-character links: the selected name's group and the names it can be linked to
+  const [linkTarget, setLinkTarget] = useState("");
+  const [linkError, setLinkError] = useState("");
+  const labelOf = (key: string) => nodes.find((n) => n.id === key)?.label ?? key;
+  const group = useMemo(
+    () =>
+      selected
+        ? (graph?.same_character_groups ?? []).find((g) => g.main === selected.id || g.aliases.includes(selected.id))
+        : undefined,
+    [graph, selected],
+  );
+  const linkOptions = useMemo(() => {
+    if (!selected) return [];
+    const inGroup = new Set(group ? [group.main, ...group.aliases] : [selected.id]);
+    return nodes.filter((n) => !inGroup.has(n.id)).map((n) => ({ value: n.id, label: n.label }));
+  }, [nodes, selected, group]);
+  useEffect(() => {
+    setLinkTarget("");
+    setLinkError("");
+  }, [selected]);
+  const setLink = async (main: string, alias: string, linked: boolean) => {
+    try {
+      await api.setSameCharacter({ folder: bookRef, main, alias, linked });
+      setLinkError("");
+      setLinkTarget("");
+      await load();
+    } catch (e) {
+      setLinkError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 backdrop-blur-sm"
@@ -140,7 +171,10 @@ export function RelationsDiagramModal({
                   if (!p || !q) return null;
                   const mx = (p.x + q.x) / 2;
                   const my = (p.y + q.y) / 2;
-                  const text = [e.label_ab, e.label_ba].filter(Boolean).join(" / ");
+                  // a same-character link: dashed, with a short label of its own
+                  const text = e.same_character
+                    ? "same"
+                    : [e.label_ab, e.label_ba].filter(Boolean).join(" / ");
                   return (
                     <g key={`${e.a}|${e.b}`}>
                       <line
@@ -148,9 +182,10 @@ export function RelationsDiagramModal({
                         y1={p.y}
                         x2={q.x}
                         y2={q.y}
-                        stroke={e.changed ? "#e0a030" : "currentColor"}
-                        strokeOpacity={e.changed ? 0.9 : 0.35}
-                        strokeWidth={e.changed ? 2 : 1.2}
+                        stroke={e.same_character ? "#9b7be0" : e.changed ? "#e0a030" : "currentColor"}
+                        strokeOpacity={e.same_character || e.changed ? 0.9 : 0.35}
+                        strokeWidth={e.same_character || e.changed ? 2 : 1.2}
+                        strokeDasharray={e.same_character ? "6 4" : undefined}
                       />
                       <text x={mx} y={my} fontSize={10} textAnchor="middle" className="fill-current text-fg-muted">
                         {text}
@@ -193,6 +228,59 @@ export function RelationsDiagramModal({
                       Gender: <span className="text-fg">{history.gender.current}</span> ({history.gender.source})
                     </div>
                   )}
+                </div>
+                <div className="space-y-1.5 rounded-[8px] border border-hairline p-2">
+                  <div className="font-medium text-fg">Same character</div>
+                  {group && group.main !== selected.id && (
+                    <div className="flex items-center justify-between gap-2 text-fg-muted">
+                      <span>
+                        Another name of <span className="text-fg">{labelOf(group.main)}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void setLink(group.main, selected.id, false)}
+                        className="rounded-md border border-hairline px-2 py-0.5 text-[11.5px] hover:bg-card-hover"
+                      >
+                        Unlink
+                      </button>
+                    </div>
+                  )}
+                  {group &&
+                    group.main === selected.id &&
+                    group.aliases.map((alias) => (
+                      <div key={alias} className="flex items-center justify-between gap-2 text-fg-muted">
+                        <span>
+                          Also called <span className="text-fg">{labelOf(alias)}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void setLink(selected.id, alias, false)}
+                          className="rounded-md border border-hairline px-2 py-0.5 text-[11.5px] hover:bg-card-hover"
+                        >
+                          Unlink
+                        </button>
+                      </div>
+                    ))}
+                  {linkOptions.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <SelectDropdown
+                        label="Same character as…"
+                        options={[{ value: "", label: "Same character as…" }, ...linkOptions]}
+                        value={linkTarget}
+                        onChange={setLinkTarget}
+                        className="min-w-0 flex-1"
+                      />
+                      <button
+                        type="button"
+                        disabled={!linkTarget}
+                        onClick={() => void setLink(linkTarget, selected.id, true)}
+                        className="rounded-md border border-hairline px-2 py-1 text-[11.5px] hover:bg-card-hover disabled:opacity-50"
+                      >
+                        Link
+                      </button>
+                    </div>
+                  )}
+                  {linkError && <p className="text-danger">{linkError}</p>}
                 </div>
                 {history?.gender?.timeline.map((t, i) => (
                   <div key={i} className="text-fg-muted">
