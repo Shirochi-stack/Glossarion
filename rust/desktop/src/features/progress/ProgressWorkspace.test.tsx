@@ -84,11 +84,11 @@ describe("Progress Manager: ignore QA failure", () => {
     expect(screen.getByText(/1 flagged · 1 QA ignored/)).toBeTruthy();
     expect(screen.getByRole("tab", { name: "QA ignored (1)" })).toBeTruthy();
 
-    // Nothing selected: both actions are disabled
+    // Nothing selected: both actions are hidden
     const ignoreBtn = () => screen.getByRole("button", { name: /Ignore QA failure/ }) as HTMLButtonElement;
     const unignoreBtn = () => screen.getByRole("button", { name: /Unignore/ }) as HTMLButtonElement;
-    expect(ignoreBtn().disabled).toBe(true);
-    expect(unignoreBtn().disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /Ignore QA failure/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Unignore/ })).toBeNull();
 
     // Multi-selection of an ignored, a QA-failed and a completed row
     fireEvent.click(screen.getByText("Chapter 1"));
@@ -100,7 +100,7 @@ describe("Progress Manager: ignore QA failure", () => {
     fireEvent.click(ignoreBtn());
     await waitFor(() => expect(setProgressQaIgnored).toHaveBeenCalledWith("/tmp/out", ["2"], true));
     await waitFor(() => expect(container.querySelectorAll('[data-qa-ignored="true"]').length).toBe(2));
-    expect(ignoreBtn().disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /Ignore QA failure/ })).toBeNull();
     expect(unignoreBtn().textContent).toContain("(2)");
 
     fireEvent.click(unignoreBtn());

@@ -231,6 +231,30 @@ def test_bulk_remove_qa_confirms_and_a_failed_write_says_why(real_env, monkeypat
 
 
 @needs_flet
+def test_ignore_and_unignore_are_left_out_when_they_cannot_apply(real_env):
+    """Owner: the Ignore QA failure / Unignore menu entries are hidden while they cannot be clicked (the
+    desktop row menu hides them too): a completed row offers neither, a QA-failed one offers Ignore only."""
+    _needs_cores()
+
+    async def scenario():
+        _conn, screen, _ctx, _book = await _open_book(real_env)
+        chapters = screen.chapters
+        qa_row = next(r for r in chapters.visible if r.status == "qa_failed")
+        done_row = next(r for r in chapters.visible if r.status == "completed")
+
+        chapters.on_row_long_press(done_row)
+        _primary, more = chapters.bulk_actions(chapters.selected_rows())
+        assert not {"ignore_qa", "unignore_qa"} & {a.id for a in more}
+        chapters.toggle_select(qa_row.key, force=True)
+        _primary, more = chapters.bulk_actions(chapters.selected_rows())
+        ids = {a.id for a in more}
+        assert "ignore_qa" in ids and "unignore_qa" not in ids
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_glossary_progress_action_refreshes_even_with_a_poll_load_in_flight(real_env):
     """Glossary Progress › Mark as completed: the rows refresh (a forced reload waits for a poll load in flight
     instead of being dropped); the refreshed row is the confirmation (no pop-up, owner 2026-11-18)."""

@@ -576,24 +576,29 @@ export function ProgressWorkspace() {
           >
             <Sparkles size={13} className="text-accent" /> Refine Selected ({selected.size})
           </button>
-          <button
-            type="button"
-            disabled={busy || ignoreKeys.length === 0}
-            onClick={() => void setQaIgnored(true)}
-            title="Keep the QA failure and its message, but treat the selected QA-failed chapters as completed (pink)"
-            className="flex items-center gap-1.5 rounded-[8px] border border-qa-ignored/40 bg-qa-ignored/10 px-3 py-1.5 text-[12.5px] font-medium text-qa-ignored hover:bg-qa-ignored/20 disabled:opacity-40"
-          >
-            <EyeOff size={13} /> Ignore QA failure ({ignoreKeys.length})
-          </button>
-          <button
-            type="button"
-            disabled={busy || unignoreKeys.length === 0}
-            onClick={() => void setQaIgnored(false)}
-            title="Turn the selected ignored chapters back into QA failed"
-            className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
-          >
-            <Eye size={13} /> Unignore ({unignoreKeys.length})
-          </button>
+          {/* Ignore QA failure / Unignore show only while they apply to the selection */}
+          {ignoreKeys.length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void setQaIgnored(true)}
+              title="Keep the QA failure and its message, but treat the selected QA-failed chapters as completed (pink)"
+              className="flex items-center gap-1.5 rounded-[8px] border border-qa-ignored/40 bg-qa-ignored/10 px-3 py-1.5 text-[12.5px] font-medium text-qa-ignored hover:bg-qa-ignored/20 disabled:opacity-40"
+            >
+              <EyeOff size={13} /> Ignore QA failure ({ignoreKeys.length})
+            </button>
+          )}
+          {unignoreKeys.length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void setQaIgnored(false)}
+              title="Turn the selected ignored chapters back into QA failed"
+              className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+            >
+              <Eye size={13} /> Unignore ({unignoreKeys.length})
+            </button>
+          )}
           <button
             disabled={busy || selected.size === 0}
             onClick={() => void markForRetranslation()}
