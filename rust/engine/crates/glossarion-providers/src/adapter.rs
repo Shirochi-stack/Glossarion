@@ -1136,13 +1136,6 @@ impl OpenAiCompatibleAdapter {
         }
 
         let text = extract_thinking_and_content(&content_acc).0;
-        // A stream that ends without a finish_reason was cut off (a proxy or the provider closed it
-        // early): report it as truncated so the truncation retry and TRUNCATED QA flag apply, as in PySide6.
-        // An empty answer keeps no finish_reason, so the empty-response and missing-finish checks still see it.
-        let finish_reason = match finish_reason {
-            None if !text.trim().is_empty() => Some("incomplete".to_string()),
-            other => other,
-        };
         Ok(CompletionResponse {
             text,
             thinking_text: thinking_acc,
