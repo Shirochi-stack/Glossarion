@@ -10,6 +10,10 @@ import { useWorkspace } from "../../state/workspace";
 const BTN =
   "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
 const FIELD = "w-full rounded-[7px] border border-hairline bg-field px-2.5 py-1.5 text-[12.5px] text-fg";
+/** The character card's Narrator box tooltip (PySide6 interactive_images_gui.py, verbatim). */
+const NARRATOR_TIP =
+  "Tick when this character tells the story in the first person: its profile also reads the paragraphs " +
+  "where \"I\" describes their own looks or clothes (\"I threw on my lab coat\"). One narrator per book.";
 const IMAGE_FILTERS = [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }];
 
 /** A prompt is customised when its saved text differs from the built-in one. */
@@ -312,8 +316,15 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
         )}
         {refs.characters.map((c) => (
           <div key={c.name} className="rounded-[8px] border border-hairline p-3">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-fg">{c.name}</span>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="flex-1 text-[13px] font-semibold text-fg">{c.name}</span>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[12.5px] text-fg" title={NARRATOR_TIP}>
+                <input type="checkbox" className="accent-[var(--accent)]" aria-label={`Narrator of ${c.name}`} checked={!!c.narrator}
+                  onChange={(e) => void edit(e.target.checked
+                    ? { folder: bookRef, action: "set_narrator", name: c.name }
+                    : { folder: bookRef, action: "set_narrator" })} />
+                Narrator (&quot;I&quot;)
+              </label>
               <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "remove_character", name: c.name })}>
                 <Trash2 size={12} /> Remove
               </button>

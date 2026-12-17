@@ -508,6 +508,8 @@ export interface InteractiveCharacter {
   profile_updated: string;
   user_images: string[];
   drawn_images: string[];
+  /** The book's narrator (the "I" of a first-person story; one per book). */
+  narrator?: boolean;
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
@@ -522,6 +524,8 @@ export interface InteractivePick {
 export interface InteractiveReferences {
   pick: InteractivePick;
   characters: InteractiveCharacter[];
+  /** The book's narrator ("I"), or null. */
+  narrator?: string | null;
   style: string[];
   book_images: string[];
   style_book: string | null;
@@ -1419,7 +1423,7 @@ export class Api {
     folder: string;
     action:
       | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book"
-      | "set_pick" | "clear_pick";
+      | "set_pick" | "clear_pick" | "set_narrator";
     /** set_pick: the ticked names. */
     names?: string[];
     name?: string;
