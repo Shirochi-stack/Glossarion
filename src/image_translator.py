@@ -494,7 +494,8 @@ def is_image_input_unsupported_error(error):
     return any(pattern.search(text) for pattern in _IMAGE_INPUT_UNSUPPORTED_PATTERNS)
 
 
-def send_image_glossary_request(send_fn, messages, image_path, image_base64, log=print, stop_check=None):
+def send_image_glossary_request(send_fn, messages, image_path, image_base64, log=print, stop_check=None,
+                                history_path=None):
     """Send the glossary request for one image, chunking a tall image the way translation does.
 
     ``send_fn(messages, image_base64)`` makes one API call (the glossary pipeline passes its
@@ -507,6 +508,7 @@ def send_image_glossary_request(send_fn, messages, image_path, image_base64, log
     entities (empty answer, header-only CSV, empty list) adds nothing; it is not a failure.
     An immediate stop (``stop_check()``) ends the image before its next chunk request; a graceful
     stop lets the image finish, since glossary progress is kept per image.
+    ``history_path``: the glossary whose diff history records that chunk merge's dedup pass.
     """
     (width, height), chunk_ranges, chunks_base64 = split_tall_image_for_glossary(image_path, log=log)
     if len(chunks_base64) <= 1:
@@ -537,7 +539,10 @@ def send_image_glossary_request(send_fn, messages, image_path, image_base64, log
         if not chunk_entries:
             log(f"      \u2139\ufe0f Chunk {index}/{num_chunks}: no entries")
         entries.extend(chunk_entries)
-    merged = skip_duplicate_entries(entries) if len(entries) > 1 else entries
+    merged = skip_duplicate_entries(
+        entries, history_operation="dedup_image_glossary", history_path=history_path,
+        history_context=(f"Image glossary – {os.path.basename(image_path)} chunk merge dedup "
+                         f"({num_chunks} chunks)")) if len(entries) > 1 else entries
     log(f"      \U0001f517 Merged {len(entries)} chunk entries into {len(merged)} unique entries")
     return json.dumps(merged, ensure_ascii=False)
 
@@ -3616,6 +3621,8 @@ class ImageTranslator(ImageChunkPlanner):
                     existing + valid,
                     output_dir=glossary_dir,
                     glossary_path=json_path,
+                    history_operation="dedup_vision_ocr",
+                    history_context=f"Vision OCR auto glossary – page dedup ({len(valid)} new entries)",
                 )
                 glossary_extractor.save_glossary_json(deduped, json_path)
                 glossary_extractor.save_glossary_csv(deduped, json_path)

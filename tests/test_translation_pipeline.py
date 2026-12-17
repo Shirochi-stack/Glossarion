@@ -123,7 +123,16 @@ EDITS = {
                                             "                        ),\n"
                                             "                        messages, image_path, image_base64, log=self.append_log,\n"
                                             "                        stop_check=lambda: self.stop_requested,\n"
+                                            # 2026-12-17: a chunk merge's dedup goes to the glossary diff history
+                                            '                        history_path=os.path.join(output_dir, f"{folder_name}_glossary.json"),\n'
                                             "                    )\n", 1),
+                                           # 2026-12-17: the final dedup is a glossary diff history version
+                                           ("                        all_glossary_entries,\n"
+                                            "                        glossary_path=output_file,\n",
+                                            "                        all_glossary_entries,\n"
+                                            "                        glossary_path=output_file,\n"
+                                            '                        history_operation="dedup_image_glossary",\n'
+                                            '                        history_context=f"Image glossary – final dedup ({processed} image(s))",\n', 1),
         # 2026-11-06: an image without names (the reply is only the CSV header, or []) is a completed
         # image with 0 entries, and a folder whose images all finished that way is a completed extraction
         ("                                from extract_glossary_from_epub import parse_api_response\n",
@@ -165,6 +174,13 @@ EDITS = {
          '                    self.append_log(f"\\n📝 No glossary entries in {len(image_files)} image(s); extraction is complete")\n'
          "                    return True\n", 1)],
     # 2026-11-02: an OPF href is a URL, decoded when read
+    # 2026-12-17: the intermediate save's dedup is a glossary diff history version
+    "_save_intermediate_glossary_with_skip": [
+        ("                unique_entries = skip_duplicate_entries(entries, glossary_path=output_file)\n",
+         "                unique_entries = skip_duplicate_entries(\n"
+         '                    entries, glossary_path=output_file, history_operation="dedup_image_glossary",\n'
+         '                    history_context=f"Image glossary – intermediate save dedup ({len(entries)} entries)")\n', 1),
+    ],
     "_get_spine_filenames_for_preview": [("href = item.get('href')", "href = unquote(item.get('href') or '')", 1)],
     "_get_opf_file_order": [("href = item.get('href')", "href = unquote(item.get('href') or '')", 1)],
     "_filter_translation_qa_failures_to_current_range": [

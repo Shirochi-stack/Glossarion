@@ -9,9 +9,16 @@ the new file as one version in ``<glossary folder>/Backups/History/<file name>/`
 * ``<id>.json.gz``: the file's text and the entries the Glossary Editor reads from it.
 
 Versions are recorded after every editor save (Save, edits, Delete, Clean, Trim, Filter, Undo / Redo,
-Restore), after a glossary extraction, before any editor change when the file changed elsewhere since the
-last version (a translation's auto-glossary, another program), and when the history is opened. A version
-equal to the newest one is never stored twice.
+Restore), after a glossary extraction, a glossary refinement and a minimal glossary pass, before any editor
+change when the file changed elsewhere since the last version (a translation's auto-glossary, another
+program), and when the history is opened. A version equal to the newest one is never stored twice.
+
+Deduplication passes are versions too (``kind: "dedup"``, :func:`record_dedup` / :func:`run_dedup`): every
+time a run deduplicates the glossary's entries in memory (each extraction batch, each refinement type, the
+minimal pass merge, a Single Pass chapter, ...), even from parallel requests, the entries before and after
+that pass are stored with its ``context`` ("Glossary refinement - character entries dedup (3/3 chunks)"), so
+its diff is exactly what the pass removed, merged or changed. They are not file snapshots: the file versions
+compare with the file version before them, and "never store the same file twice" only looks at those.
 
 The diffs are computed on demand: :func:`diff_entries` (per entry, keyed by the raw name, with the fields
 that changed) and :func:`diff_lines` (the file's lines, in hunks like a GitHub diff). Qt-free: the desktop
@@ -19,6 +26,7 @@ dialog (``glossary_history_dialog``) and the Flet tool (``ui/tools/glossary_hist
 """
 from __future__ import annotations
 
+import copy
 import difflib
 import gzip
 import hashlib
@@ -44,25 +52,120 @@ OPERATION_LABELS = {
     "outside": "Changed outside the editor",
     "restore_version": "Restored an earlier version",
     "opened": "Found when the history was opened",
+    "refinement": "Glossary refinement",
+    "minimal_pass": "Minimal glossary pass",
+    # deduplication passes (kind "dedup"): before -> after of one pass, not a file version
+    "dedup_extraction": "Deduplication: glossary extraction",
+    "dedup_refinement": "Deduplication: glossary refinement",
+    "dedup_minimal": "Deduplication: minimal glossary pass",
+    "dedup_auto_glossary": "Deduplication: translation auto-glossary",
+    "dedup_single_pass": "Deduplication: Single Pass glossary",
+    "dedup_image_glossary": "Deduplication: image glossary",
+    "dedup_vision_ocr": "Deduplication: Vision OCR auto glossary",
+    "dedup_manga": "Deduplication: manga glossary",
+    "dedup_editor": "Deduplication: Glossary Editor",
+    "dedup_unified": "Deduplication: unified glossary",
 }
+DEDUP_KIND = "dedup"
+DEDUP_OPERATIONS = tuple(op for op in OPERATION_LABELS if op.startswith("dedup_"))
+FILE_OPERATIONS = tuple(op for op in OPERATION_LABELS if not op.startswith("dedup_"))
 #: filter groups for the version list: label -> operations
 OPERATION_FILTERS = {
     "All changes": None,
+    "File versions (no deduplication passes)": FILE_OPERATIONS,
     "Editor saves": ("editor_save",),
     "Extractions": ("extraction",),
+    "Glossary refinement": ("refinement",),
+    "Minimal glossary pass": ("minimal_pass",),
     "Outside changes": ("outside", "opened"),
     "Restores": ("restore_version",),
+    "Deduplication: every pass": DEDUP_OPERATIONS,
+    **{OPERATION_LABELS[op]: (op,) for op in DEDUP_OPERATIONS},
 }
 CHANGE_KINDS = ("added", "removed", "modified")
 _NAME_FIELDS = ("raw_name", "original_name", "name", "raw", "key")
 _lock = threading.RLock()
+_saved_settings_cache: dict = {"key": None, "value": {}}
 
 
 def enabled(config: Optional[dict]) -> bool:
     return bool((config or {}).get(SETTING, False))
 
 
+def _saved_settings() -> dict:
+    """The tracker's settings from the saved config.json, for runs that hold no config dict (an extraction
+    batch, a refinement chunk, the translation's auto-glossary). ``CONFIG_PATH`` (what the extraction reads)
+    when it is set, else the app's config file. Re-read only when the file changes; never raises."""
+    try:
+        candidates = [os.environ.get("CONFIG_PATH") or ""]
+        try:
+            import app_paths
+            candidates.append(app_paths.config_file_path())
+        except Exception:
+            pass
+        for path in candidates:
+            if not path:
+                continue
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+            cache = _saved_settings_cache
+            if cache["key"] != key:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                data = data if isinstance(data, dict) else {}
+                cache["value"] = {name: data[name] for name in (SETTING, MAX_SETTING) if name in data}
+                cache["key"] = key
+            return cache["value"]
+    except Exception:
+        pass
+    return {}
+
+
+def _settings(config: Optional[dict]) -> dict:
+    return config if config is not None else _saved_settings()
+
+
+def is_dedup(row: Optional[dict]) -> bool:
+    return bool(row) and row.get("kind") == DEDUP_KIND
+
+
+def version_title(row: dict) -> str:
+    """What the version lists show for a version: its operation, and a deduplication pass's context."""
+    label = operation_label(row.get("operation", ""))
+    context = str(row.get("context") or "").strip()
+    return f"{label} · {context}" if context else label
+
+
+def version_lines(row: dict) -> tuple[str, str]:
+    """A version list row's two lines: the operation, then a deduplication pass's phase (its context without
+    the run name the operation already says: "batch 3/12 dedup (parallel requests)"). Narrow lists show both."""
+    context = str(row.get("context") or "").strip()
+    head, sep, phase = context.partition(" – ")
+    return operation_label(row.get("operation", "")), (phase if sep and phase else context)
+
+
+def glossary_file_for(output_path: str, *, prefer_csv: bool = True) -> str:
+    """The file a run's history is kept for: the ``.csv`` beside a ``.json`` output (what the extraction
+    writes and the Glossary Editor opens) when it exists, else the JSON when that exists; before either is
+    written, the CSV (``prefer_csv``) or ``output_path``."""
+    if not output_path:
+        return output_path
+    stem, ext = os.path.splitext(output_path)
+    if ext.lower() != ".json":
+        return output_path
+    csv_path = stem + ".csv"
+    if os.path.isfile(csv_path):
+        return csv_path
+    if os.path.isfile(output_path) or not prefer_csv:
+        return output_path
+    return csv_path
+
+
 def max_versions(config: Optional[dict]) -> int:
+    """Versions to keep (0 = unlimited): of the file versions, and as many deduplication passes."""
     try:
         return max(0, int((config or {}).get(MAX_SETTING, DEFAULT_MAX)))
     except (TypeError, ValueError):
@@ -89,18 +192,51 @@ def _read_index(folder: str) -> list[dict]:
         return []
 
 
-def _write_json_atomic(path: str, data: Any, *, gz: bool = False) -> None:
+def _write_bytes_atomic(path: str, raw: bytes) -> None:
     folder = os.path.dirname(path)
     os.makedirs(folder, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
     try:
-        raw = json.dumps(data, ensure_ascii=False, indent=None if gz else 1).encode("utf-8")
         with os.fdopen(fd, "wb") as f:
-            f.write(gzip.compress(raw) if gz else raw)
+            f.write(raw)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def _write_json_atomic(path: str, data: Any, *, gz: bool = False) -> None:
+    raw = json.dumps(data, ensure_ascii=False, indent=None if gz else 1).encode("utf-8")
+    _write_bytes_atomic(path, gzip.compress(raw) if gz else raw)
+
+
+def _new_id(rows: list[dict], folder: str, now: float) -> str:
+    """A version id unique in the index and on disk (two versions in one millisecond get ``_2``, ``_3``...)."""
+    base = time.strftime("%Y%m%d_%H%M%S", time.localtime(now)) + f"_{int(now * 1000) % 1000:03d}"
+    taken = {row["id"] for row in rows}
+    version_id, n = base, 1
+    while version_id in taken or os.path.exists(os.path.join(folder, f"{version_id}.json.gz")):
+        n += 1
+        version_id = f"{base}_{n}"
+    return version_id
+
+
+def _prune(rows: list[dict], folder: str, config: dict) -> list[dict]:
+    """Keep the newest ``max_versions`` file versions and as many deduplication passes (a run's many passes
+    must not push the file versions out)."""
+    limit = max_versions(config)
+    if not limit:
+        return rows
+    drop: set = set()
+    for group in ([row for row in rows if not is_dedup(row)], [row for row in rows if is_dedup(row)]):
+        if len(group) > limit:
+            drop.update(row["id"] for row in group[:-limit])
+    for version_id in drop:
+        try:
+            os.unlink(os.path.join(folder, f"{version_id}.json.gz"))
+        except OSError:
+            pass
+    return [row for row in rows if row["id"] not in drop]
 
 
 def _read_text(path: str) -> Optional[str]:
@@ -124,10 +260,12 @@ def _parse_entries(path: str, config: dict) -> Any:
 
 
 def versions(glossary_path: str) -> list[dict]:
-    """The recorded versions, newest first, each with its ``label``."""
+    """The recorded versions, newest first, each with its ``label`` (:func:`version_title`: the operation, and a
+    deduplication pass's context) and ``operation_label``."""
     rows = _read_index(history_dir(glossary_path))
     for row in rows:
-        row["label"] = operation_label(row.get("operation", ""))
+        row["operation_label"] = operation_label(row.get("operation", ""))
+        row["label"] = version_title(row)
     return list(reversed(rows))
 
 
@@ -144,14 +282,22 @@ def record(glossary_path: str, operation: str, config: Optional[dict], *, force:
            note: str = "") -> Optional[dict]:
     """Store the file as a new version when tracking is on (or ``force``) and it differs from the newest one.
 
-    Returns the new index row, or None. Never raises: a failure here must not break a save."""
-    if not glossary_path or not (force or enabled(config)):
+    Returns the new index row, or None. Never raises: a failure here must not break a save. Without a
+    ``config`` (a run that holds none) the saved config.json says whether tracking is on."""
+    if not glossary_path:
         return None
     try:
+        config = _settings(config)
+        if not (force or enabled(config)):
+            return None
         with _lock:
             return _record(glossary_path, operation, config or {}, note)
     except Exception:
         return None
+
+
+def _file_rows(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if not is_dedup(row)]
 
 
 def _record(glossary_path: str, operation: str, config: dict, note: str) -> Optional[dict]:
@@ -160,21 +306,20 @@ def _record(glossary_path: str, operation: str, config: dict, note: str) -> Opti
         return None
     folder = history_dir(glossary_path)
     rows = _read_index(folder)
+    file_rows = _file_rows(rows)  # deduplication passes are not file versions
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    if rows and rows[-1].get("sha") == digest:
+    if file_rows and file_rows[-1].get("sha") == digest:
         return None
     entries = _parse_entries(glossary_path, config)
-    previous = load_version(glossary_path, rows[-1]["id"]).get("entries") if rows else None
+    previous = load_version(glossary_path, file_rows[-1]["id"]).get("entries") if file_rows else None
     counts = {kind: 0 for kind in CHANGE_KINDS}
-    if rows:
+    if file_rows:
         for change in diff_entries(previous, entries):
             counts[change["kind"]] += 1
     else:
         counts["added"] = len(_keyed(entries))
     now = time.time()
-    version_id = time.strftime("%Y%m%d_%H%M%S", time.localtime(now)) + f"_{int(now * 1000) % 1000:03d}"
-    while any(row["id"] == version_id for row in rows):
-        version_id += "_"
+    version_id = _new_id(rows, folder, now)
     row = {"id": version_id, "time": now, "operation": operation, "sha": digest, "size": len(text.encode("utf-8")),
            "entries": len(_keyed(entries)), **counts}
     if note:
@@ -182,25 +327,96 @@ def _record(glossary_path: str, operation: str, config: dict, note: str) -> Opti
     _write_json_atomic(os.path.join(folder, f"{version_id}.json.gz"),
                        {"text": text, "entries": entries, "path": os.path.abspath(glossary_path)}, gz=True)
     rows.append(row)
-    limit = max_versions(config)
-    if limit and len(rows) > limit:
-        for old in rows[:-limit]:
-            try:
-                os.unlink(os.path.join(folder, f"{old['id']}.json.gz"))
-            except OSError:
-                pass
-        rows = rows[-limit:]
+    rows = _prune(rows, folder, config)
     _write_json_atomic(os.path.join(folder, INDEX), rows)
     row = dict(row, label=operation_label(operation))
     return row
 
 
+# ---------------------------------------------------------------------------------------------- dedup passes
+def dedup_tracking(glossary_path: str, config: Optional[dict] = None) -> bool:
+    """Whether a deduplication pass on ``glossary_path``'s entries is recorded (tracking on). Never raises."""
+    try:
+        return bool(glossary_path) and enabled(_settings(config))
+    except Exception:
+        return False
+
+
+def dedup_snapshot(glossary_path: str, entries: Any, config: Optional[dict] = None) -> Optional[list]:
+    """A copy of the entries before a deduplication pass (the pass may change them in place), or None when
+    tracking is off: then nothing is copied."""
+    if not dedup_tracking(glossary_path, config):
+        return None
+    try:
+        return copy.deepcopy(list(entries or ()))
+    except Exception:
+        return None
+
+
+def _entries_text(entries: Any) -> str:
+    """A pass's entries as text for the File diff tab: one JSON object per line."""
+    if isinstance(entries, dict):
+        return json.dumps(entries, ensure_ascii=False, indent=1, default=str)
+    return "\n".join(json.dumps(entry, ensure_ascii=False, default=str) for entry in (entries or ()))
+
+
+def record_dedup(glossary_path: str, before_entries: Any, after_entries: Any, config: Optional[dict] = None, *,
+                 operation: str = "dedup_extraction", context: str = "") -> Optional[dict]:
+    """Record one deduplication pass on ``glossary_path``'s entries as a version (``kind: "dedup"``): its
+    ``before_entries`` and ``after_entries``, so its diff is what that pass removed, merged or changed, with
+    the caller's ``context`` (which run, batch, chunk or phase). Recorded even when it changed nothing.
+
+    Safe from parallel requests: the work is done outside the lock, which only covers the id and the index.
+    Returns the new index row, or None; never raises. Tracking off: nothing is done."""
+    if not glossary_path or before_entries is None:
+        return None
+    try:
+        config = _settings(config)
+        if not enabled(config):
+            return None
+        before = before_entries if isinstance(before_entries, (list, dict)) else list(before_entries)
+        after = after_entries if isinstance(after_entries, (list, dict)) else list(after_entries or ())
+        counts = change_counts(diff_entries(before, after))
+        folder = history_dir(glossary_path)
+        context = str(context or "").strip()
+        blob = gzip.compress(json.dumps({
+            "kind": DEDUP_KIND, "operation": operation, "context": context, "path": os.path.abspath(glossary_path),
+            "text": _entries_text(after), "entries": after,
+            "before_text": _entries_text(before), "before_entries": before,
+        }, ensure_ascii=False, default=str).encode("utf-8"))
+        with _lock:
+            rows = _read_index(folder)
+            now = time.time()
+            version_id = _new_id(rows, folder, now)
+            row = {"id": version_id, "time": now, "operation": operation, "kind": DEDUP_KIND, "context": context,
+                   "entries": len(_keyed(after)), "entries_before": len(_keyed(before)), **counts}
+            _write_bytes_atomic(os.path.join(folder, f"{version_id}.json.gz"), blob)
+            rows.append(row)
+            rows = _prune(rows, folder, config)
+            _write_json_atomic(os.path.join(folder, INDEX), rows)
+        return dict(row, label=version_title(row))
+    except Exception:
+        return None
+
+
+def run_dedup(dedupe_fn, entries: Any, glossary_path: str, *, operation: str, context: str = "",
+              config: Optional[dict] = None) -> Any:
+    """``dedupe_fn(entries)``, recorded as a deduplication pass (:func:`record_dedup`) when tracking is on.
+    With tracking off it is only the call. The pass's own errors reach the caller as before."""
+    before = dedup_snapshot(glossary_path, entries, config)
+    after = dedupe_fn(entries)
+    if before is not None:
+        record_dedup(glossary_path, before, after, config, operation=operation, context=context)
+    return after
+
+
 def catch_up(glossary_path: str, config: Optional[dict], operation: str = "outside") -> Optional[dict]:
-    """Record the file when it changed since the newest version (a change made outside the editor).
-    The first version of a glossary is its ``baseline``."""
+    """Record the file when it changed since the newest file version (a change made outside the editor).
+    The first file version of a glossary is its ``baseline``. Without a ``config`` the saved one decides."""
+    config = _settings(config)
     if not glossary_path or not enabled(config) or not os.path.isfile(glossary_path):
         return None
-    has_history = bool(_read_index(history_dir(glossary_path)))
+    has_history = bool(_file_rows(_read_index(history_dir(glossary_path))))
     return record(glossary_path, operation if has_history else "baseline", config)
 
 
@@ -219,6 +435,9 @@ def restore(glossary_path: str, version_id: str, config: Optional[dict]) -> Opti
     """Write a version's text back over the glossary, then record it as a new version (the current
     file is recorded first, so nothing is lost)."""
     data = load_version(glossary_path, version_id)
+    if data.get("kind") == DEDUP_KIND:
+        raise ValueError("A deduplication pass is not a saved file and cannot be restored; "
+                         "restore a file version instead.")
     if not data.get("text"):
         raise ValueError("That version is no longer in the history.")
     record(glossary_path, "outside", config, force=True)
@@ -375,11 +594,13 @@ def diff_lines(old_text: str, new_text: str, context: int = 3) -> list[dict]:
 
 
 def compare(glossary_path: str, newer_id: str, older_id: Optional[str] = None, context: int = 3) -> dict:
-    """``{'changes', 'lines', 'newer', 'older'}`` between two versions; without ``older_id`` the version
-    before ``newer_id`` (an empty glossary for the first one), with ``""`` an empty glossary. Either id may be
-    ``"current"``: the file now. ``context`` is the unchanged lines kept around each line change."""
+    """``{'changes', 'lines', 'newer', 'older'}`` between two versions; without ``older_id`` the file version
+    before ``newer_id`` (an empty glossary for the first one), or for a deduplication pass the entries before
+    that pass (``dedup_before`` is then True); with ``""`` an empty glossary. Either id may be ``"current"``:
+    the file now. ``context`` is the unchanged lines kept around each line change."""
     rows = list(reversed(versions(glossary_path)))
-    ids = [row["id"] for row in rows]
+    by_id = {row["id"]: row for row in rows}
+    file_ids = [row["id"] for row in rows if not is_dedup(row)]
 
     def side(version_id):
         if not version_id:
@@ -388,15 +609,30 @@ def compare(glossary_path: str, newer_id: str, older_id: Optional[str] = None, c
             return {"text": _read_text(glossary_path) or "", "entries": _parse_entries(glossary_path, {})}
         return load_version(glossary_path, version_id)
 
-    if older_id is None and newer_id in ids:
-        position = ids.index(newer_id)
-        older_id = ids[position - 1] if position else ""
+    if older_id is None and is_dedup(by_id.get(newer_id)):
+        newer = side(newer_id)
+        older = {"text": newer.get("before_text", ""), "entries": newer.get("before_entries")}
+        return {"changes": diff_entries(older["entries"], newer.get("entries")),
+                "lines": diff_lines(older["text"], newer.get("text", ""), context),
+                "newer": newer_id, "older": None, "dedup_before": True}
+    if older_id is None and newer_id in file_ids:
+        position = file_ids.index(newer_id)
+        older_id = file_ids[position - 1] if position else ""
     elif older_id is None:
-        older_id = ids[-1] if newer_id == "current" and ids else ""
+        older_id = file_ids[-1] if newer_id == "current" and file_ids else ""
     older, newer = side(older_id), side(newer_id)
     return {"changes": diff_entries(older.get("entries"), newer.get("entries")),
             "lines": diff_lines(older.get("text", ""), newer.get("text", ""), context),
             "newer": newer_id, "older": older_id or None}
+
+
+def comparison_title(result: dict, labels: dict, newer_id: str) -> str:
+    """The detail header of a version compared with what came before it (both history screens): the
+    previous version, the first version, or a deduplication pass's entries before it."""
+    if result.get("dedup_before"):
+        return f"Before → after the deduplication pass {labels[newer_id]}"
+    older = result.get("older")
+    return f"{labels.get(older, older)} → {labels[newer_id]}" if older else f"{labels[newer_id]}: the first version"
 
 
 def changes_as_text(changes: Iterable[dict]) -> str:

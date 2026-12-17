@@ -3378,6 +3378,9 @@ def run_manual_glossary_refinement(
         return bool(getattr(self, 'stop_requested', False)) or extractor.is_stop_requested()
 
     original_entries = copy.deepcopy(entries)
+    import glossary_history  # the diff history: the glossary before the refinement first
+    history_path = glossary_history.glossary_file_for(glossary_path)
+    glossary_history.catch_up(history_path, config)
     refined = refine_glossary_entries(
         entries,
         client=client,
@@ -3409,6 +3412,7 @@ def run_manual_glossary_refinement(
     save_json = bool(config.get('glossary_output_legacy_json', False)) or os.getenv('GLOSSARY_OUTPUT_LEGACY_JSON', '0') == '1'
     if save_json:
         extractor.save_glossary_json(refined, json_path)
+    glossary_history.record(glossary_history.glossary_file_for(json_path), "refinement", config)
     if hasattr(self, 'append_log'):
         if stopped:
             self.append_log(f"⏹️ Manual glossary refinement stopped; completed entry types saved: {os.path.splitext(json_path)[0] + '.csv'}")

@@ -1527,6 +1527,7 @@ Important rules:
                         ),
                         messages, image_path, image_base64, log=self.append_log,
                         stop_check=lambda: self.stop_requested,
+                        history_path=os.path.join(output_dir, f"{folder_name}_glossary.json"),
                     )
                     
                     # If the user requested stop *after* this API call returned:
@@ -1743,6 +1744,8 @@ Important rules:
                     final_entries = skip_duplicate_entries(
                         all_glossary_entries,
                         glossary_path=output_file,
+                        history_operation="dedup_image_glossary",
+                        history_context=f"Image glossary – final dedup ({processed} image(s))",
                     )
                 except:
                     # Fallback implementation
@@ -1999,7 +2002,9 @@ Important rules:
             # Apply skip logic
             try:
                 from extract_glossary_from_epub import skip_duplicate_entries
-                unique_entries = skip_duplicate_entries(entries, glossary_path=output_file)
+                unique_entries = skip_duplicate_entries(
+                    entries, glossary_path=output_file, history_operation="dedup_image_glossary",
+                    history_context=f"Image glossary – intermediate save dedup ({len(entries)} entries)")
             except:
                 # Fallback
                 seen = set()

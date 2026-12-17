@@ -799,6 +799,19 @@ def _run_dedupe(kind, first, second=None, log=print):
         return _full_dedupe(first)
 
 
+def _recorded_dedupe(kind, first, second, glossary_path, log, context):
+    """``_run_dedupe``, recorded in the unified glossary's diff history as a deduplication pass
+    (glossary_history, when tracking is on): the merge's input (the unified entries, then the
+    new ones) before, the result after."""
+    import glossary_history
+    if not glossary_history.dedup_tracking(glossary_path):
+        return _run_dedupe(kind, first, second, log=log)
+    combined = list(second or []) + list(first or []) if kind == "merge" else list(first or [])
+    return glossary_history.run_dedup(
+        lambda _entries: _run_dedupe(kind, first, second, log=log), combined, glossary_path,
+        operation="dedup_unified", context=context)
+
+
 def _write(entries, json_path):
     extractor = _extractor()
     os.makedirs(os.path.dirname(json_path) or ".", exist_ok=True)
@@ -1229,7 +1242,9 @@ def _rebuild_locked(shared_dir, key, current_entries, current_path, log, force, 
                 f"📚 Unified glossary [{group_key}]: merging {len(entries):,} entries from changed "
                 f"books into {len(existing):,} existing unified entries…"
             )
-            merged = _run_dedupe("merge", entries, existing, log=log)
+            merged = _recorded_dedupe(
+                "merge", entries, existing, g_csv, log,
+                f"Unified glossary [{group_key}] – merge dedup ({len(entries):,} entries from changed books)")
             if not merged:
                 continue
             with _LOCK:
@@ -1279,10 +1294,12 @@ def _rebuild_locked(shared_dir, key, current_entries, current_path, log, force, 
             f"📚 Unified glossary [{group_key}]: deduplicating {len(entries):,} entries "
             f"combined from {book_counts.get(group_key, 0)} book glossaries…"
         )
-        deduped = _run_dedupe("full", entries, log=log)
+        _g_folder, g_json, g_csv, g_state = unified_paths(shared_dir, group_key)
+        deduped = _recorded_dedupe(
+            "full", entries, None, g_csv, log,
+            f"Unified glossary [{group_key}] – rebuild dedup ({book_counts.get(group_key, 0)} book glossaries)")
         if not deduped:
             continue
-        _g_folder, g_json, g_csv, g_state = unified_paths(shared_dir, group_key)
         with _LOCK:
             _write(deduped, g_json)
         _save_state(g_state, {
@@ -1385,7 +1402,9 @@ def _merge_book_locked(shared_dir, key, book_entries, book_path, log):
         f"📚 Unified glossary [{key}]: merging {len(book):,} entries from this book into "
         f"{len(existing):,} existing unified entries…"
     )
-    deduped = _run_dedupe("merge", book, existing, log=log)
+    deduped = _recorded_dedupe(
+        "merge", book, existing, csv_path, log,
+        f"Unified glossary [{key}] – this book's merge dedup ({len(book):,} book entries)")
     if not deduped:
         return False
     with _LOCK:

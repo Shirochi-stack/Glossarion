@@ -306,6 +306,40 @@ def test_the_filters_narrow_the_entry_rows(tmp_path):
 
 
 @needs_flet
+def test_a_dedup_pass_shows_its_context_and_its_own_diff(tmp_path):
+    """A deduplication pass (glossary_history.record_dedup) lists with its context, compares before -> after
+    of that pass, and cannot be restored (it is not a saved file)."""
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools import glossary_history as tool
+
+    path = _with_history(tmp_path)
+    before = [{"type": "character", "raw_name": "김철수", "translated_name": "Kim Chulsoo"},
+              {"type": "character", "raw_name": "김철수", "translated_name": "Kim Cheolsu"}]
+    assert gh.record_dedup(str(path), before, before[:1], {gh.SETTING: True}, operation="dedup_refinement",
+                           context="Glossary refinement – character entries dedup (2/2 chunks)")
+
+    async def scenario():
+        _conn, session = _tb()._fake_session("android")
+        ctx = _ctx(session.page)
+        fid = tool.open_history(ctx, str(path))
+        screen = tool.GlossaryHistoryScreen(parse_route(f"/tools/glossary-history?out={fid}"), ctx)
+        session.page.views[0].controls.append(screen.get_body())
+        session.page.update()
+        await screen.open()
+        newest = screen.rows[0]
+        assert newest["label"].endswith("Glossary refinement – character entries dedup (2/2 chunks)")
+        assert screen.selected == [newest["id"]] and screen.restore_button.disabled is True
+        assert screen.what.startswith("Before → after the deduplication pass")
+        assert [(c["kind"], c["translated"]) for c in screen.result["changes"]] == [("removed", "Kim Cheolsu")]
+        assert await screen.restore() is None
+        screen.operation.value = "Deduplication: glossary refinement"
+        await screen.fill_versions()
+        assert screen.shown_ids == [newest["id"]]
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_tracking_switch_saves_the_setting_the_glossary_editor_reads(tmp_path):
     """The switch writes ``glossary_diff_tracking`` to the config store GlossaryService reads, records the
     baseline, and a document the editor opened before the switch records its next save."""

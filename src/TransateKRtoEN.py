@@ -14705,6 +14705,9 @@ def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, 
                 combined,
                 output_dir=glossary_dir,
                 glossary_path=json_path,
+                history_operation="dedup_single_pass",
+                history_context=(f"Single Pass glossary – chapter {actual_num} dedup "
+                                 f"({len(valid)} new entr{'y' if len(valid) == 1 else 'ies'})"),
             )
 
             completed, failed, merged_indices = _single_pass_progress_lists_for_ref(progress, chapter_idx, chapter_basename)

@@ -45,7 +45,9 @@ def _char_format(colour: str) -> QTextCharFormat:
     fmt.setForeground(QColor(colour))
     return fmt
 TIP = ("Keeps every saved version of this glossary in Backups/History and shows what changed between them, "
-       "like a GitHub diff: editor saves, extractions, restores and changes made outside the editor.")
+       "like a GitHub diff: editor saves, extractions, refinements, minimal passes, restores and changes made "
+       "outside the editor. Every deduplication pass of a run (each batch, chunk or merge) is kept too, with "
+       "what it removed, merged or changed.")
 
 
 def _save_config(gm) -> None:
@@ -396,14 +398,20 @@ class GlossaryHistoryDialog(QDialog):
         for row in self.rows:
             if not self._version_matches(row):
                 continue
-            item = QTreeWidgetItem([gh.format_time(row["time"]), row["label"], str(row.get("added", 0)),
+            # a deduplication pass's phase goes on its own line, so the passes of a run tell apart
+            what = "\n".join(line for line in gh.version_lines(row) if line)
+            item = QTreeWidgetItem([gh.format_time(row["time"]), what, str(row.get("added", 0)),
                                     str(row.get("removed", 0)), str(row.get("modified", 0)),
                                     str(row.get("entries", ""))])
             item.setData(0, Qt.UserRole, row["id"])
             for column, kind in ((2, "added"), (3, "removed"), (4, "modified")):
                 if row.get(kind):
                     item.setForeground(column, QBrush(QColor(KIND_COLOURS[kind])))
-            item.setToolTip(1, row["label"] + (f" (from version {row['note']})" if row.get("note") else ""))
+            tip = row["label"] + (f" (from version {row['note']})" if row.get("note") else "")
+            if gh.is_dedup(row):
+                tip += (f"\n{row.get('entries_before', '?')} → {row.get('entries', '?')} entries in this pass; "
+                        "its diff is what the pass removed, merged or changed")
+            item.setToolTip(1, tip)
             self.version_tree.addTopLevelItem(item)
             if row["id"] in selected:
                 item.setSelected(True)
@@ -438,7 +446,9 @@ class GlossaryHistoryDialog(QDialog):
 
     def _show_selected(self, from_base=False):
         ids = self._selected_ids()
-        self.restore_btn.setEnabled(len(ids) == 1)
+        by_id = {row["id"]: row for row in self.rows}
+        # a deduplication pass is not a saved file: nothing to restore
+        self.restore_btn.setEnabled(len(ids) == 1 and not gh.is_dedup(by_id.get(ids[0])))
         self.base_combo.setEnabled(len(ids) == 1)
         if not ids:
             self.result = {"changes": [], "lines": []}
@@ -464,9 +474,7 @@ class GlossaryHistoryDialog(QDialog):
                 what = f"Everything in {labels[newer]}"
             else:
                 result = self._compare(newer, base, context)
-                older = result.get("older")
-                what = (f"{labels.get(older, older)} → {labels[newer]}" if older
-                        else f"{labels[newer]}: the first version")
+                what = gh.comparison_title(result, labels, newer)
         self.result = result
         counts = gh.change_counts(result["changes"])
         self.compare_label.setText(f"{what}   <b style='color:{ADDED}'>+{counts['added']}</b> "

@@ -419,14 +419,16 @@ class GlossaryHistoryScreen(Screen):
         counts = [ft.TextSpan(f"{KIND_MARKS[kind]}{row.get(kind, 0)}  ", style=ft.TextStyle(
             color=KIND_COLOURS[kind] if row.get(kind) else ft.Colors.ON_SURFACE_VARIANT, weight=ft.FontWeight.W_600))
             for kind in gh.CHANGE_KINDS]
-        what = row["label"] + (f" (from {row['note']})" if row.get("note") else "")
+        title, phase = gh.version_lines(row)  # a deduplication pass's phase on its own line
+        what = title + (f" (from {row['note']})" if row.get("note") else "") + (f"\n{phase}" if phase else "")
         return ft.Container(
             content=ft.Column([
                 ft.Row([ft.Text(gh.format_time(row["time"]), weight=ft.FontWeight.W_600, expand=True, max_lines=1),
                         ft.Text(spans=counts, theme_style=ft.TextThemeStyle.BODY_SMALL)], spacing=6,
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                # two lines: a deduplication pass's label carries its context (which batch, chunk or merge)
                 ft.Text(f"{what} · {row.get('entries', 0)} entries", theme_style=ft.TextThemeStyle.BODY_SMALL,
-                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
             ], spacing=2, tight=True),
             padding=ft.Padding.symmetric(horizontal=10, vertical=6), border_radius=tokens.RADII["chip"],
             bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else None,
@@ -456,7 +458,9 @@ class GlossaryHistoryScreen(Screen):
         gen = self._gen
         order = [row["id"] for row in self.rows]
         ids = sorted((i for i in self.selected if i in order), key=order.index)
-        self.restore_button.disabled = len(ids) != 1
+        by_id = {row["id"]: row for row in self.rows}
+        # a deduplication pass is not a saved file: nothing to restore
+        self.restore_button.disabled = len(ids) != 1 or gh.is_dedup(by_id.get(ids[0]))
         self.base.disabled = len(ids) != 1
         context = next((n for k, _t, n in CONTEXT_CHOICES if k == self.context.value), 3)
         labels = self._labels()
@@ -479,9 +483,7 @@ class GlossaryHistoryScreen(Screen):
                 log.exception("comparing the versions failed")
                 result, what = {"changes": [], "lines": []}, f"Could not compare: {exc}"
             if not what:
-                older = result.get("older")
-                what = (f"{labels.get(older, older)} → {labels[newer]}" if older
-                        else f"{labels[newer]}: the first version")
+                what = gh.comparison_title(result, labels, newer)
         if gen != self._gen:
             return self.result
         self.result, self.what = result, what
@@ -698,7 +700,7 @@ class GlossaryHistoryScreen(Screen):
         if len(self.selected) != 1:
             return None
         row = next((r for r in self.rows if r["id"] == self.selected[0]), None)
-        if row is None:
+        if row is None or gh.is_dedup(row):  # a deduplication pass is not a saved file
             return None
         when = gh.format_time(row["time"])
         answer = await ask(self.ctx, "Restore this version?",

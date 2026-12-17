@@ -6493,7 +6493,8 @@ def _filter_cjk_script_entries(glossary, dedup_log=None):
 
 
 def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_path=None,
-                           gender_tracker=None):
+                           gender_tracker=None, history_operation=None, history_context="",
+                           history_path=None):
     """
     Skip entries with duplicate raw names and translated names using 2-pass deduplication.
     
@@ -6508,7 +6509,12 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
         output_dir: Accepted for caller compatibility; no report file is written.
         glossary_path: Optional glossary path used to load its gender tracker.
         gender_tracker: Optional already-loaded tracker data.
-    
+        history_operation / history_context: record this pass in the glossary's diff history
+            (glossary_history.record_dedup, when tracking is on) with that operation and the
+            caller's context ("Glossary extraction - batch 3/12 dedup").
+        history_path: the glossary file whose history gets the pass (default glossary_path; a
+            .json output means the .csv saved beside it, glossary_history.glossary_file_for).
+
     Returns:
         list: Deduplicated entries (when dry_run=False)
         tuple: (original_entries, dedup_log) when dry_run=True
@@ -6556,6 +6562,14 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
         print(f"[Dedup] Pass 2 (translated name deduplication): DISABLED")
     
     source_entries = glossary
+    history_before = None
+    if history_operation and not dry_run:
+        try:
+            import glossary_history
+            history_path = glossary_history.glossary_file_for(history_path or glossary_path)
+            history_before = glossary_history.dedup_snapshot(history_path, glossary)
+        except Exception:
+            history_before = None
     glossary = _skip_identical_entries(glossary, dedup_log)
     if len(glossary) != original_count:
         print(f"[Dedup] ⏭️ Skip identical entries: {original_count - len(glossary)} removed (translated = raw)")
@@ -6603,7 +6617,11 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
     
     if dry_run:
         return source_entries, dedup_log
-    
+
+    if history_before is not None:
+        import glossary_history
+        glossary_history.record_dedup(history_path, history_before, final_results,
+                                      operation=history_operation, context=history_context)
     return final_results
 
 
@@ -8629,8 +8647,15 @@ def _run_minimal_glossary_pass(chapters, glossary_dir, check_stop=None, context=
         if callable(set_hook):
             set_hook(_stamp_minimal_pass_request_model)
         run_started = time.time()
+        # The pass's dedup passes go into the book glossary's diff history, not minimal_pass/'s.
+        import glossary_history
+        history_target = getattr(GlossaryManager, "dedup_history_target", None)
+        history_scope = (
+            history_target(glossary_history.glossary_file_for(output_file), "dedup_minimal",
+                           "Minimal glossary pass")
+            if output_file and callable(history_target) else contextlib.nullcontext())
         try:
-            with _minimal_pass_environment():
+            with _minimal_pass_environment(), history_scope:
                 GlossaryManager.save_glossary(pass_dir, minimal_chapters, "", **save_kwargs)
         finally:
             if callable(set_hook):
@@ -8750,7 +8775,14 @@ def seed_glossary_with_minimal_pass(
     # Merged into whatever is already there; deduplication resolves the
     # overlap, so running against a populated glossary only adds what the AI
     # pass missed.
-    merged = skip_duplicate_entries(existing + entries, glossary_path=output_file)
+    if output_file:
+        # the diff history: the glossary before the pass first, so the pass's version shows only the pass
+        import glossary_history
+        glossary_history.catch_up(glossary_history.glossary_file_for(output_file), None)
+    merged = skip_duplicate_entries(
+        existing + entries, glossary_path=output_file, history_operation="dedup_minimal",
+        history_context=(f"Minimal glossary pass – merge dedup ({len(entries)} pass entries into "
+                         f"{len(existing)} existing)"))
     print(f"📑 Glossary seeded with {len(merged)} entries from the Minimal pass")
     if output_file:
         try:
@@ -8758,6 +8790,9 @@ def seed_glossary_with_minimal_pass(
             save_glossary_csv(merged, output_file)
         except Exception as exc:
             print(f"⚠️ Could not persist the Minimal pass seed: {exc}")
+        else:
+            import glossary_history
+            glossary_history.record(glossary_history.glossary_file_for(output_file), "minimal_pass", None)
     return merged
 
 
@@ -9818,7 +9853,9 @@ def main(log_callback=None, stop_callback=None):
                 # Apply deduplication before stopping
                 if glossary:
                     print("\U0001F500 Applying deduplication and sorting before exit...")
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – graceful stop dedup (after batch {batch_num}/{total_batches})")
                     save_progress(completed, glossary, merged_indices, failed=failed, context=progress_context)
                     save_glossary_json(glossary, args.output)
                     save_glossary_csv(glossary, args.output)
@@ -9830,7 +9867,9 @@ def main(log_callback=None, stop_callback=None):
                 # Apply deduplication before stopping
                 if glossary:
                     print("\U0001F500 Applying deduplication and sorting before exit...")
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction \u2013 graceful stop dedup (before batch {batch_num + 1}/{total_batches})")
                     
                     custom_types = get_custom_entry_types()
                     type_order = {'book': -1, 'character': 0, 'term': 1}
@@ -9854,7 +9893,9 @@ def main(log_callback=None, stop_callback=None):
                 # Apply deduplication before stopping
                 if glossary:
                     print("🔀 Applying deduplication and sorting before exit...")
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – stop dedup (before batch {batch_num + 1}/{total_batches})")
                     
                     # Sort glossary
                     custom_types = get_custom_entry_types()
@@ -10618,7 +10659,10 @@ def main(log_callback=None, stop_callback=None):
                 original_size = len(glossary)
                 
                 # Apply deduplication to entire glossary
-                glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                glossary[:] = skip_duplicate_entries(
+                    glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                    history_context=(f"Glossary extraction – batch {batch_num + 1}/{total_batches} dedup "
+                                     f"({chapters_in_batch} {source_unit}, parallel requests)"))
                 
                 # Sort glossary by type and name
                 custom_types = get_custom_entry_types()
@@ -10656,7 +10700,9 @@ def main(log_callback=None, stop_callback=None):
                 if glossary:
                     print(f"\n🔀 Deduplicating {len(glossary)} entries before exit...")
                     original_size = len(glossary)
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – stopped during batch {batch_num + 1}/{total_batches} dedup")
                     
                     custom_types = get_custom_entry_types()
                     type_order = {'book': -1, 'character': 0, 'term': 1}
@@ -10693,7 +10739,10 @@ def main(log_callback=None, stop_callback=None):
                     if glossary:
                         print("🔀 Applying deduplication and sorting before exit...")
                         original_size = len(glossary)
-                        glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                        glossary[:] = skip_duplicate_entries(
+                            glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                            history_context=(f"Glossary extraction – stopped in the delay after batch "
+                                             f"{batch_num + 1}/{total_batches} dedup"))
                         
                         # Sort glossary
                         custom_types = get_custom_entry_types()
@@ -11454,7 +11503,9 @@ def main(log_callback=None, stop_callback=None):
                             chapter_file=_chapter_filenames.get(tracker_idx, ""),
                         )
                     glossary.extend(data)
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – chapter {_chap_num} dedup (sequential)")
                     current_extracted_entry_updates.setdefault(int(idx), list(data or []))
                     completed.append(idx)
                     
@@ -11653,6 +11704,9 @@ def main(log_callback=None, stop_callback=None):
             f"(output limit {refinement_output_tokens:,}, margin 500, compression {refinement_compression_factor})"
         )
         before_refinement_count = len(glossary)
+        # the diff history: the extraction's file first, so the refinement version shows only the refinement
+        import glossary_history
+        glossary_history.catch_up(glossary_history.glossary_file_for(args.output), config, "extraction")
         glossary = refine_glossary_entries(
             glossary,
             client=client,
@@ -11674,6 +11728,8 @@ def main(log_callback=None, stop_callback=None):
             save_progress(completed, glossary, merged_indices, failed=failed, in_progress=in_progress, context=progress_context)
             save_glossary_json(glossary, args.output)
             save_glossary_csv(glossary, args.output)
+            import glossary_history
+            glossary_history.record(glossary_history.glossary_file_for(args.output), "refinement", config)
     
     print(f"\nDone. Glossary saved to {args.output}")
     

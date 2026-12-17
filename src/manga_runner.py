@@ -2114,6 +2114,8 @@ class MangaRunMixin:
                         entries,
                         output_dir=os.path.dirname(manga_glossary_path),
                         glossary_path=manga_glossary_path,
+                        history_operation="dedup_manga",
+                        history_context=f"Manga glossary – generation dedup ({len(entries)} entries)",
                     )
                 except Exception as dedupe_err:
                     self._log(f"⚠️ Manga glossary dedupe skipped: {dedupe_err}", "warning")

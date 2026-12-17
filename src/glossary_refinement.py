@@ -1451,7 +1451,12 @@ def refine_glossary_entries(
     log: Callable[[str], None] = print,
     options: Optional[RefinementRunOptions] = None,
     plan: Optional[RefinementPlan] = None,
+    history_path: Optional[str] = None,
 ) -> List[Dict]:
+    # history_path: the glossary file whose diff history gets this run's dedup passes (default: output_path's)
+    if history_path is None and output_path:
+        import glossary_history
+        history_path = glossary_history.glossary_file_for(output_path)
     options = options or RefinementRunOptions()
     if not refinement_enabled() and not options.run_when_disabled:
         return glossary
@@ -2066,7 +2071,12 @@ def refine_glossary_entries(
                     ]
                     original_entries = entries_by_type[selected_type]
                     if not skip_dedupe:
-                        typed_entries = dedupe_fn(typed_entries)
+                        import glossary_history  # the dedup pass goes into the glossary's diff history
+                        typed_entries = glossary_history.run_dedup(
+                            dedupe_fn, typed_entries, history_path, operation="dedup_refinement",
+                            context=(f"Glossary refinement – {selected_type} entries dedup "
+                                     f"({per_type_total_chunks[selected_type]} chunk(s) of "
+                                     f"{len(original_entries)} entries)"))
                     typed_entries = typed_entries or original_entries
                     completed_type_results[selected_type] = typed_entries
                     chunk_update.update({
@@ -2319,6 +2329,9 @@ def refine_glossary_entries(
         rebuilt.extend(refined_by_type.get(entry_type, []))
     rebuilt = _strip_inactive_description(rebuilt)
     if not skip_dedupe:
-        rebuilt = dedupe_fn(rebuilt)
+        import glossary_history  # the dedup pass goes into the glossary's diff history
+        rebuilt = glossary_history.run_dedup(
+            dedupe_fn, rebuilt, history_path, operation="dedup_refinement",
+            context=f"Glossary refinement – final merge dedup ({', '.join(refined_by_type)})")
         rebuilt = _strip_inactive_description(rebuilt)
     return rebuilt
