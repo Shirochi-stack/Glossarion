@@ -82,6 +82,32 @@ export function placeholderStatus(opts: {
   return label;
 }
 
+// Interactive Images placeholder texts (PySide6 interactive_images_core.set_placeholder_text):
+// {name: text} in `interactive_images_placeholder_texts` (known names only, a text equal to the
+// built-in one left out); `reference_line` keeps its own key.
+export const II_PLACEHOLDER_TEXTS_KEY = "interactive_images_placeholder_texts";
+export const II_REFERENCE_LINE_KEY = "interactive_images_reference_line";
+
+/** The [setting key, value] to write when an Interactive Images placeholder's text is saved. */
+export function setInteractivePlaceholderText(
+  stored: unknown,
+  names: string[],
+  item: { name: string; default: string },
+  text: string,
+): [string, unknown] {
+  if (item.name === "reference_line") return [II_REFERENCE_LINE_KEY, text];
+  const known = names.filter((n) => n !== "reference_line");
+  const texts: Record<string, string> = {};
+  if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+    for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
+      if (known.includes(k) && typeof v === "string") texts[k] = v;
+    }
+  }
+  if (text === item.default) delete texts[item.name];
+  else texts[item.name] = text;
+  return [II_PLACEHOLDER_TEXTS_KEY, texts];
+}
+
 /** The first condition not used yet (by itself or its opposite), for "Add condition". */
 export function nextUnusedCondition(options: string[], conditions: string[]): string | null {
   const opposite = (v: string) => (v.startsWith("!") ? v.slice(1) : `!${v}`);

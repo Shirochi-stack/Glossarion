@@ -51,6 +51,8 @@ export interface PlaceholderEditorItem {
   options: Array<{ label: string; value: string }>;
   status: Array<{ label: string; active: boolean; unmet: string[] }>;
   refinement_only: boolean;
+  /** The {tokens} the text may contain (Interactive Images placeholders). */
+  tokens?: string[];
 }
 
 export interface ConfigImportResult {
@@ -510,6 +512,8 @@ export interface InteractiveCharacter {
   drawn_images: string[];
   /** The book's narrator (the "I" of a first-person story; one per book). */
   narrator?: boolean;
+  /** The JSON profile gives no appearance (every detail but the age is "unspecified"). */
+  appearance_unspecified?: boolean;
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
@@ -1443,6 +1447,9 @@ export class Api {
   builtinStylePictureUrl = (value: string): string =>
     this.assetUrl(`/api/interactive-images/picture?builtin=${encodeURIComponent(value)}`) ?? "";
   interactivePrompts = () => this.request<{ prompts: InteractivePrompt[] }>("/api/interactive-images/prompts");
+  /** The Interactive Images placeholder texts (Edit placeholder text…; no conditions). */
+  interactivePlaceholders = () =>
+    this.request<{ items: PlaceholderEditorItem[] }>("/api/interactive-images/placeholders");
   interactiveStyles = () => this.request<InteractiveStyles>("/api/interactive-images/styles");
   saveInteractiveStyle = (name: string, css: string) =>
     this.request<InteractiveStyles>("/api/interactive-images/styles/save", {

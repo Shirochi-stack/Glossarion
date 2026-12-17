@@ -24,6 +24,7 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/references/edit", post(references_edit_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
+        .route("/api/interactive-images/placeholders", get(placeholders_route))
         .route("/api/interactive-images/styles", get(styles_route))
         .route("/api/interactive-images/styles/save", post(styles_save_route))
         .route("/api/interactive-images/styles/delete", post(styles_delete_route))
@@ -132,6 +133,8 @@ fn references_json(
                 "user_images": user,
                 "drawn_images": drawn,
                 "narrator": refs.is_narrator(&name),
+                // the card's "no appearance given" (PySide6 profile_state_text)
+                "appearance_unspecified": ii::appearance_unspecified(&profile.map(|p| p.text.clone()).unwrap_or_default()),
             })
         })
         .collect();
@@ -325,6 +328,42 @@ async fn prompts_route(State(st): State<AppState>, headers: HeaderMap) -> Respon
     Json(json!({"prompts": prompts})).into_response()
 }
 
+/// The editable placeholder texts ("Edit placeholder text…", PySide6 `PlaceholderTextDialog`):
+/// each with its built-in text, the text a run uses now (stored, else built-in), the note and the
+/// tokens. The fields are the glossary placeholder editor's, with no conditions.
+pub(crate) fn placeholders_json(cfg: &Map<String, Value>) -> Value {
+    let s = ii::Settings::from_map(cfg);
+    let items: Vec<Value> = ii::placeholder_text_defs()
+        .into_iter()
+        .map(|d| {
+            let text = s.placeholder_text(d.name);
+            json!({
+                "name": d.name,
+                "default": d.default,
+                "text": text,
+                "stored": text != d.default,
+                "note": d.note,
+                "tokens": d.tokens,
+                "conditions": [],
+                "saved_conditions": [],
+                "default_conditions": [],
+                "locked": [],
+                "options": [],
+                "status": [],
+                "refinement_only": false,
+            })
+        })
+        .collect();
+    json!({"items": items})
+}
+
+async fn placeholders_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(placeholders_json(&st.config.get_all().unwrap_or_default())).into_response()
+}
+
 fn styles_json(cfg: &Map<String, Value>) -> Value {
     let presets: Vec<Value> = css::preset_names(cfg)
         .into_iter()
@@ -433,6 +472,45 @@ mod tests {
         let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &[]);
         assert!(v["narrator"].is_null());
         assert!(v["characters"].as_array().unwrap().iter().all(|c| c["narrator"] == false));
+    }
+
+    #[test]
+    fn references_json_flags_a_profile_with_no_appearance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", "{\"appearance\": {\"age\": \"20s\", \"hair\": \"unspecified\"}, \"comment\": \"\"}");
+        refs.set_profile("Tomas", "{\"appearance\": {\"hair\": \"black\"}, \"comment\": \"\"}");
+        refs.set_profile("Kael", "Tall.");
+        let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &[]);
+        let flag = |n: &str| {
+            v["characters"].as_array().unwrap().iter().find(|c| c["name"] == n).unwrap()["appearance_unspecified"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(flag("Mira"));
+        assert!(!flag("Tomas"));
+        assert!(!flag("Kael"));
+    }
+
+    #[test]
+    fn placeholders_list_the_texts_a_run_uses() {
+        let mut cfg = Map::new();
+        cfg.insert(ii::PLACEHOLDER_TEXTS_KEY.into(), json!({"narrator_line": "{name} is I.", "bogus": "x"}));
+        cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
+        let v = placeholders_json(&cfg);
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 12);
+        assert!(items.iter().all(|i| i["name"] != "bogus"));
+        let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
+        assert_eq!(item("narrator_line")["text"], "{name} is I.");
+        assert_eq!(item("narrator_line")["stored"], true);
+        assert_eq!(item("narrator_line")["tokens"], json!(["name"]));
+        assert_eq!(item("reference_line")["text"], "Ref {n} = {name}");
+        assert_eq!(item("reference_line")["default"], ii::DEFAULT_REFERENCE_LINE);
+        assert_eq!(item("reference_line")["stored"], true);
+        assert_eq!(item("gender_male")["text"], "male");
+        assert_eq!(item("gender_male")["stored"], false);
+        assert_eq!(item("gender_male")["note"], "The word {gender} stands for when the character is male.");
     }
 
     #[test]

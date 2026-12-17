@@ -6,6 +6,7 @@ import type { Api, InteractivePick, InteractivePrompt, InteractiveReferences, In
 import { isTauri, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
+import { PlaceholderTextModal } from "../glossary/PlaceholderTextModal";
 
 const BTN =
   "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
@@ -14,7 +15,11 @@ const FIELD = "w-full rounded-[7px] border border-hairline bg-field px-2.5 py-1.
 const NARRATOR_TIP =
   "Tick when this character tells the story in the first person: its profile also reads the paragraphs " +
   "where \"I\" describes their own looks or clothes (\"I threw on my lab coat\"). One narrator per book.";
-const IMAGE_FILTERS = [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }];
+/** PySide6 interactive_images_gui.PLACEHOLDER_TEXT_MENU_ACTION (verbatim). */
+const PLACEHOLDER_TEXT_MENU_ACTION = "Edit placeholder text…";
+/** The card's profile line suffix (PySide6 interactive_images_core.profile_state_text, verbatim). */
+export const NO_APPEARANCE_NOTE = " · no appearance given";
+const IMAGE_FILTERS =[{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }];
 
 /** A prompt is customised when its saved text differs from the built-in one. */
 export function promptIsCustom(p: InteractivePrompt, saved: unknown): boolean {
@@ -57,11 +62,16 @@ function Thumb({ src, label, onRemove, active, onClick }: {
 export function InteractivePromptsEditor({ api }: { api: Api }) {
   const { config, setValue } = useSettings();
   const [prompts, setPrompts] = useState<InteractivePrompt[]>([]);
+  const [placeholdersOpen, setPlaceholdersOpen] = useState(false);
   useEffect(() => {
     api.interactivePrompts().then((r) => setPrompts(r.prompts)).catch(() => setPrompts([]));
   }, [api]);
   return (
     <Section title="Prompts" hint="The texts sent to the planner, the image model and the profile writer. The {placeholders} are filled in for each request.">
+      <div>
+        <button type="button" className={BTN} onClick={() => setPlaceholdersOpen(true)}>{PLACEHOLDER_TEXT_MENU_ACTION}</button>
+      </div>
+      {placeholdersOpen && <PlaceholderTextModal api={api} kind="interactive" onClose={() => setPlaceholdersOpen(false)} />}
       {prompts.map((p) => {
         const saved = config[p.key];
         const text = typeof saved === "string" ? saved : p.value;
@@ -332,7 +342,10 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
             <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[80px]`} value={drafts[c.name] ?? c.profile}
               onChange={(e) => setDrafts((d) => ({ ...d, [c.name]: e.target.value }))} />
             <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-muted">
-              <span>{c.profile_source ? `Profile: ${c.profile_source}${c.profile_updated ? ` · ${c.profile_updated}` : ""}` : "No profile yet"}</span>
+              <span data-testid={`profile-state-${c.name}`}>
+                {c.profile_source ? `Profile: ${c.profile_source}${c.profile_updated ? ` · ${c.profile_updated}` : ""}` : "No profile yet"}
+                {c.appearance_unspecified ? NO_APPEARANCE_NOTE : ""}
+              </span>
               <button type="button" className={BTN} disabled={drafts[c.name] === undefined || drafts[c.name] === c.profile}
                 onClick={() => {
                   const text = drafts[c.name] ?? "";

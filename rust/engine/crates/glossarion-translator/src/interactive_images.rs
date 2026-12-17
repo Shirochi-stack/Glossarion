@@ -290,6 +290,87 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 12] = [
     ("narrator_line", "{name} tells the story: \"I\" and \"my\" in the passages are {name}."),
 ];
 
+/// The stored placeholder text overrides (`{name: text}`; `reference_line` keeps its own key).
+pub const PLACEHOLDER_TEXTS_KEY: &str = "interactive_images_placeholder_texts";
+/// `reference_line`'s own, older key.
+pub const REFERENCE_LINE_KEY: &str = "interactive_images_reference_line";
+
+/// One editable placeholder text: its name, built-in text, the note the editor shows and the
+/// `{tokens}` it may contain (PySide6 `placeholder_text_defs` / `PLACEHOLDER_TEXT_TOKENS`).
+pub struct PlaceholderTextDef {
+    pub name: &'static str,
+    pub default: &'static str,
+    pub note: &'static str,
+    pub tokens: &'static [&'static str],
+}
+
+/// The editable placeholder texts, in editor order (PySide6 `placeholder_text_defs`, verbatim).
+pub fn placeholder_text_defs() -> Vec<PlaceholderTextDef> {
+    let note = |name: &str| -> &'static str {
+        match name {
+            "character_gender" => concat!(
+                "How a character is written in {character_names} (planner) and {characters} (image prompt) ",
+                "when a gender is confidently known (Include gender on; the glossary and the Relations & ",
+                "Gender Tracker agree). Tokens: {name}, {gender}. Any other character is just the name. ",
+                "An empty text sends no gender."
+            ),
+            "gender_male" => "The word {gender} stands for when the character is male.",
+            "gender_female" => "The word {gender} stands for when the character is female.",
+            "image_subjects_characters" => concat!(
+                "{image_subjects} in the planner prompt when Image subjects is Characters (the line is ",
+                "removed when this text is empty)."
+            ),
+            "image_subjects_backgrounds" => "{image_subjects} in the planner prompt when Image subjects is Backgrounds.",
+            "image_subjects_both" => "{image_subjects} in the planner prompt when Image subjects is Both.",
+            "style_reference" => "{name} in a reference line for an art-style image (a character image uses the character's name).",
+            "reference_line" => concat!(
+                "One line of {reference_list} in the image prompt per attached reference image. ",
+                "Tokens: {n} (1, 2, ...), {name}."
+            ),
+            "glossary_entry_line" => concat!(
+                "One line of {glossary_entries} in the image prompt per glossary entry relevant to the picture, ",
+                "and the {glossary_entry} of the character profile and reference prompts. ",
+                "Tokens: {name}, {description}. An entry without a description is just its name."
+            ),
+            "gender_line" => concat!(
+                "{gender} in the character profile prompt when the character's gender is confidently known ",
+                "(Include gender on; the glossary and the Relations & Gender Tracker agree); otherwise its ",
+                "line is removed. Token: {gender} (the male or female text)."
+            ),
+            "character_profile_line" => concat!(
+                "One line of {character_profiles} in the image prompt per pictured character that has a ",
+                "profile. Tokens: {name}, {profile}."
+            ),
+            "narrator_line" => concat!(
+                "{narrator} in the character profile prompt of the book's narrator (the Narrator box on its ",
+                "card: the story is told in the first person and its \"I\" passages go with the profile); ",
+                "otherwise its line is removed. Token: {name}."
+            ),
+            _ => "",
+        }
+    };
+    let tokens = |name: &str| -> &'static [&'static str] {
+        match name {
+            "character_gender" => &["name", "gender"],
+            "reference_line" => &["n", "name"],
+            "glossary_entry_line" => &["name", "description"],
+            "gender_line" => &["gender"],
+            "character_profile_line" => &["name", "profile"],
+            "narrator_line" => &["name"],
+            _ => &[],
+        }
+    };
+    PLACEHOLDER_DEFAULTS
+        .iter()
+        .map(|(name, default)| PlaceholderTextDef { name, default, note: note(name), tokens: tokens(name) })
+        .collect()
+}
+
+/// A placeholder's built-in text ('' for an unknown name).
+pub fn placeholder_default(name: &str) -> &'static str {
+    PLACEHOLDER_DEFAULTS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d).unwrap_or("")
+}
+
 /// Placeholders whose template line is removed when they expand to nothing.
 pub const LINE_DROP_PLACEHOLDERS: [&str; 9] = [
     "image_subjects",
@@ -376,6 +457,9 @@ pub struct Settings {
     pub per_chapter_auto: bool,
     pub auto_limit: usize,
     pub skip_without_glossary: bool,
+    /// No reference picture of a character whose profile gives no appearance
+    /// (`interactive_images_skip_unspecified_art`, on by default).
+    pub skip_unspecified_art: bool,
     /// Parallel image requests; None = Auto (follows the translation's batch size).
     pub image_workers: Option<usize>,
     pub max_references: usize,
@@ -576,7 +660,7 @@ impl Settings {
             "characters".into()
         };
         let mut placeholder_texts = HashMap::new();
-        if let Some(Value::Object(stored)) = get("interactive_images_placeholder_texts") {
+        if let Some(Value::Object(stored)) = get(PLACEHOLDER_TEXTS_KEY) {
             for (name, _) in PLACEHOLDER_DEFAULTS.iter() {
                 if *name == "reference_line" {
                     continue;
@@ -601,6 +685,7 @@ impl Settings {
             per_chapter_auto,
             auto_limit,
             skip_without_glossary: boolean("interactive_images_skip_without_glossary", true),
+            skip_unspecified_art: boolean("interactive_images_skip_unspecified_art", true),
             image_workers,
             max_references: clamped("interactive_images_max_references", 5, 0, MAX_REFERENCES),
             resolution: text_or("interactive_images_resolution", "1K", "1K"),
@@ -2993,6 +3078,13 @@ pub fn appearance_unspecified(text: &str) -> bool {
         .any(|(k, v)| !NOT_LOOKS.contains(&fold(k.trim()).as_str()) && !detail_text(v).is_empty())
 }
 
+/// "No pictures of characters with no appearance" (`interactive_images_skip_unspecified_art`):
+/// a run draws no reference picture of `name` when it is on and the profile gives no appearance
+/// (PySide6 `_build_references` with no names given).
+pub fn skips_unspecified_art(s: &Settings, refs: &References, name: &str) -> bool {
+    s.skip_unspecified_art && appearance_unspecified(&refs.profile_text(name))
+}
+
 /// A profile as the image prompts get it: a JSON profile as "Hair: ...; Eyes: ..." without the
 /// unspecified details and without `other_outfits` (a picture shows the usual outfit; the comment
 /// is not for the image model); a prose profile as it is (PySide6 `profile_prompt_text`).
@@ -4918,7 +5010,12 @@ impl Ctx<'_> {
         for name in names {
             let (user, drawn) = self.refs.character_images(&name);
             let need_profile = self.refs.profile_text(&name).is_empty();
-            let need_art = user.is_empty() && drawn.is_empty() && self.route.is_some();
+            let mut need_art = user.is_empty() && drawn.is_empty() && self.route.is_some();
+            // a run draws no picture of a character whose profile gives no appearance
+            if need_art && !need_profile && skips_unspecified_art(&self.s, &self.refs, &name) {
+                need_art = false;
+                self.log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
+            }
             if need_profile || need_art {
                 plan.push((name, need_profile, need_art));
             }
@@ -5022,7 +5119,18 @@ impl Ctx<'_> {
         }
 
         // reference pictures: the image model draws each from the reference prompt
-        let art: Vec<String> = plan.iter().filter(|p| p.2).map(|p| p.0.clone()).collect();
+        let mut art: Vec<String> = Vec::new();
+        for (name, need_profile, need_art) in &plan {
+            if !*need_art {
+                continue;
+            }
+            // a profile written just now may give no appearance either
+            if *need_profile && skips_unspecified_art(&self.s, &self.refs, name) {
+                self.log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
+                continue;
+            }
+            art.push(name.clone());
+        }
         if !art.is_empty() {
             let limit = effective_reference_count(&self.image_model, self.s.max_references);
             // the Art style reference setting's picture (None, or a missing own image: nothing is attached)
@@ -6290,6 +6398,46 @@ mod tests {
         );
         assert_eq!(normalize_profile_reply("  Tall.  "), "Tall.");
         assert_eq!(profile_prompt_text("  Tall, silver hair. "), "Tall, silver hair.");
+    }
+
+    #[test]
+    fn a_run_draws_no_picture_of_a_character_with_no_appearance() {
+        // PySide6 _build_references: skip_unspecified_art (on by default) with no names given
+        assert!(Settings::default().skip_unspecified_art);
+        let off = settings(json!({"interactive_images_skip_unspecified_art": false}));
+        assert!(!off.skip_unspecified_art);
+        let mut refs = References::default();
+        refs.set_profile("Mira", "{\"appearance\": {\"age\": \"20s\", \"hair\": \"unspecified\"}, \"comment\": \"\"}");
+        refs.set_profile("Tomas", "{\"appearance\": {\"hair\": \"black\"}, \"comment\": \"\"}");
+        refs.set_profile("Kael", "No looks are described.");
+        let on = Settings::default();
+        assert!(skips_unspecified_art(&on, &refs, "Mira"));
+        assert!(!skips_unspecified_art(&off, &refs, "Mira"));
+        assert!(!skips_unspecified_art(&on, &refs, "Tomas"));
+        // a prose (pre-JSON) profile is never "no appearance"; nor is a character with no profile
+        assert!(!skips_unspecified_art(&on, &refs, "Kael"));
+        assert!(!skips_unspecified_art(&on, &refs, "Nobody"));
+    }
+
+    #[test]
+    fn the_placeholder_text_defs_are_pyside6s() {
+        let defs = placeholder_text_defs();
+        let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            [
+                "character_gender", "gender_male", "gender_female", "image_subjects_characters",
+                "image_subjects_backgrounds", "image_subjects_both", "style_reference", "reference_line",
+                "glossary_entry_line", "gender_line", "character_profile_line", "narrator_line"
+            ]
+        );
+        assert!(defs.iter().all(|d| !d.note.is_empty()));
+        let narrator = defs.iter().find(|d| d.name == "narrator_line").unwrap();
+        assert_eq!(narrator.tokens, ["name"]);
+        assert!(narrator.note.ends_with("otherwise its line is removed. Token: {name}."));
+        assert_eq!(placeholder_default("gender_line"), "Gender: {gender}");
+        assert_eq!(placeholder_default("nope"), "");
+        assert_eq!(defs.iter().find(|d| d.name == "reference_line").unwrap().tokens, ["n", "name"]);
     }
 
     #[test]

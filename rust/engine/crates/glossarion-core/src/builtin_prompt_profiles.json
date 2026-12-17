@@ -340,7 +340,8 @@
     "gender_instruction": "The gender column applies only to {gender_types} entries — determine gender from context clues, leave empty if insufficient.\nFor all other entry types, leave gender empty.",
     "subject_tracking_instruction": "Strictly follow a Subject Tracking & Pronoun Resolution process when extracting character data: track omitted or ambiguous subjects/pronouns from surrounding context, titles, relationships, dialogue, and repeated mentions so gender/person fields and descriptions stay consistent instead of defaulting to \"he\", \"she\", or \"it\".",
     "relations_instruction": "The `{field}` column: for {gender_types} entries only, list this character's relationships to OTHER named characters that are shown or stated in THIS text. Write each as `raw_name: role`, separated by \"; \", where raw_name is the other character's raw_name exactly as in their own entry and role is what THIS row's character is to that other character, in {language}, 1–3 words (Father, Mother, Daughter, Older Sister, Wife, Best Friend, Master, Disciple, Subordinate, Rival, Enemy). Both directions: a father's row has `<his daughter's raw_name>: Father` and the daughter's row has `<her father's raw_name>: Daughter`. List only real, specific relationships; never filler such as Acquaintance, Stranger or Unknown, and never a note such as Surname. Keep the same wording for the same relationship; use a different word only when the relationship itself changed in this text. Do not guess, do not describe events or feelings, never use commas inside this column. Leave it empty for all other entry types, surname-only entries, and when no relationship is shown.\n{column_rule}\nExample rows that mirror each other: `{example_row_1}` and `{example_row_2}`",
-    "surname_tracking_instruction": "Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry."
+    "surname_tracking_instruction": "Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.",
+    "relations_linking_instruction": "Entries that the descriptions show are the same character (nicknames, titles, aliases) get a note in the `{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias), so they are linked."
    },
    "conditions": {
     "description_mandatory": [
@@ -380,10 +381,16 @@
     ],
     "surname_tracking_instruction": [
      "entry_type:surnames"
+    ],
+    "relations_linking_instruction": [
+     "relations"
     ]
    },
    "locked_conditions": {
     "relations_instruction": [
+     "relations"
+    ],
+    "relations_linking_instruction": [
      "relations"
     ]
    },
