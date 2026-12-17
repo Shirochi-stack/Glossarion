@@ -3889,7 +3889,12 @@ impl JobEngine {
             .iter()
             .map(crate::interactive_images::GEntry::from_term)
             .collect();
-        let cancel = self.state.lock().ok().and_then(|g| g.0.as_ref().map(|r| r.cancel.clone())).unwrap_or_default();
+        // same-character links: a linked character's other names come with its glossary line
+        let entries = crate::interactive_images::merge_linked_entries(
+            entries,
+            crate::interactive_images::load_relations_tracker(&cfg_map, &out_dir).as_ref(),
+        );
+        let cancel =self.state.lock().ok().and_then(|g| g.0.as_ref().map(|r| r.cancel.clone())).unwrap_or_default();
         let (mut checked, mut failed_n, mut redone, mut redo_failed) = (0usize, 0usize, 0usize, 0usize);
         let mut stopped = false;
         let fix_log = |level: &str, msg: String| log(level, format!("   {msg}"));

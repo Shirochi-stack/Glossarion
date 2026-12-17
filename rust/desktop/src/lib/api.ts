@@ -449,6 +449,15 @@ export interface RelationsEdge {
   former_ba: string[];
   changed: boolean;
   since: number | string | null;
+  /** A same-character link: one of the two is another name of the other (`same_main`). */
+  same_character?: boolean;
+  same_main?: string | null;
+}
+
+/** One character under several names (tracker keys). */
+export interface SameCharacterGroup {
+  main: string;
+  aliases: string[];
 }
 
 export interface RelationsGraph {
@@ -456,6 +465,7 @@ export interface RelationsGraph {
   message?: string;
   nodes: RelationsNode[];
   edges: RelationsEdge[];
+  same_character_groups?: SameCharacterGroup[];
   chapters: [number | null, number | null];
   mode?: string;
   has_gender_tracker?: boolean;
@@ -1337,6 +1347,12 @@ export class Api {
     });
   relationsHistory = (body: { folder: string; raw_name: string; up_to_chapter?: number | null }) =>
     this.request<RelationsHistory>("/api/relations/history", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  /** Link `alias` as another name of `main` (tracker keys or raw names), or unlink the two. */
+  setSameCharacter = (body: { folder: string; main: string; alias: string; linked: boolean }) =>
+    this.request<{ ok: boolean; changed: boolean }>("/api/relations/same-character", {
       method: "POST",
       body: JSON.stringify(body),
     });

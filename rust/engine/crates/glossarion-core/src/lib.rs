@@ -23,6 +23,7 @@ pub mod pdf_render;
 pub mod pdf_writer;
 pub mod profiles;
 pub mod progress;
+pub mod relations_links;
 pub mod sdlxliff;
 pub mod sdlxliff_book;
 pub mod sidecar;
