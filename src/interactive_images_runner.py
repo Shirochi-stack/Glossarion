@@ -830,6 +830,9 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     full = os.path.join(folder, rel)
                     if os.path.isfile(full):
                         content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+                    else:
+                        log(f"⚠️ Interactive Images: reference picture {full} of {name}'s request is missing; "
+                            f"it is not attached")
 
                 def request():
                     with dispatcher.request('image'), clients.checkout('image') as image_client:

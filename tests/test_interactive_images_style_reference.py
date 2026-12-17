@@ -164,6 +164,20 @@ def test_books_own_image_is_attached_to_the_art_request(book):
     assert _url(str(cover)) in _sent_images(content)
 
 
+def test_books_own_image_is_attached_when_the_book_folder_is_relative(book, monkeypatch):
+    # the desktop app opens a book by a path relative to its working folder: the cover was joined onto the
+    # Interactive_Images folder a second time, missed, and the request went out with the text only
+    (book / 'images').mkdir()
+    cover = book / 'images' / 'cover.png'
+    cover.write_bytes(_png((40, 50, 60)))
+    monkeypatch.chdir(book.parent)
+    fleet = Fleet()
+    _result, logs = _build(os.path.basename(str(book)), fleet, **{core.STYLE_REFERENCE_KEY: 'book'})
+    (content,) = _art_parts(fleet)
+    assert _sent_images(content) == [_url(str(cover))]
+    assert not any('is missing' in line for line in logs)
+
+
 def test_storing_the_own_image_copies_it_and_replaces_the_previous_copy(tmp_path):
     first = tmp_path / 'a.png'
     first.write_bytes(_png((1, 2, 3)))

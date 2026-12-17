@@ -1616,7 +1616,9 @@ def style_reference_file(source, output_dir=None, refs=None):
         value = getattr(source, 'style_reference', STYLE_REFERENCE_DEFAULT)
         own = getattr(source, 'style_reference_path', '')
     path = style_reference_choice_path(value, own, output_dir, refs)
-    return path if path and os.path.isfile(path) and is_reference_image(path) else None
+    # absolute: callers join it onto the Interactive_Images folder, and a relative book folder (the desktop app opens
+    # books relative to its working folder) would point the join at a file that does not exist
+    return os.path.abspath(path) if path and os.path.isfile(path) and is_reference_image(path) else None
 
 
 def store_style_reference_image(source, folder, *, data=None, ext=None):
