@@ -771,7 +771,14 @@ pub fn is_truncated_finish_reason(fr: Option<&str>) -> bool {
     // "continuation": a Gemini 4 decode hop that ended at 65,536 tokens with Long Decode off
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "length" | "max_tokens" | "max_output_tokens" | "continuation"
+        "length"
+            | "max_tokens"
+            | "max_output_tokens"
+            | "max_length"
+            | "incomplete"
+            | "truncated"
+            | "stop_sequence_limit"
+            | "continuation"
     )
 }
 
