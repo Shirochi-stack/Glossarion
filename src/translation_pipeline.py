@@ -340,6 +340,15 @@ class PipelineHooksMixin(JobHooksMixin):
         return None
 
 
+def _image_glossary_run_stop(output_dir, folder_name):
+    """The image glossary run's stop tracker (glossary_history.RunStop) for ``<folder>_glossary``: a stop
+    that ends the run records the glossary when it started -> what it left behind. Tracking off: inert."""
+    import glossary_history
+    return glossary_history.RunStop(
+        glossary_history.glossary_file_for(os.path.join(output_dir, f"{folder_name}_glossary.json")),
+        "stop_image_glossary", "Image glossary")
+
+
 def _is_relations_tracker_file(name):
     """A relations tracker sidecar is never a glossary candidate."""
     try:
@@ -1263,6 +1272,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             self.glossary_progress_manager = self._init_image_glossary_progress_manager(folder_name, output_dir)
             
             all_glossary_entries = []
+            run_stop = _image_glossary_run_stop(output_dir, folder_name)  # the diff history's stop version
             processed = 0
             skipped = 0
             
@@ -1367,6 +1377,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             for i, image_path in enumerate(image_files):
                 if self.stop_requested:
                     self.append_log("⏹️ Glossary extraction stopped by user")
+                    run_stop.where = f"before image {i+1}/{len(image_files)}"
                     break
                 
                 image_name = os.path.basename(image_path)
@@ -1536,6 +1547,7 @@ Important rules:
                     if self.stop_requested and not (bool(getattr(self, 'graceful_stop_active', False)) or (os.environ.get('GRACEFUL_STOP') == '1')):
                         self.append_log("⏹️ Glossary extraction stopped after API call")
                         self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")
+                        run_stop.record(f"after image {i+1}/{len(image_files)}")
                         return False
                     
                     # Get response content
@@ -1860,6 +1872,8 @@ Important rules:
                     self.append_log(f"❌ File was not created!")
                     return False
                 
+                if self.stop_requested:  # a stop ended the run: what it left behind
+                    run_stop.record()
                 return True
                 
             except Exception as e:

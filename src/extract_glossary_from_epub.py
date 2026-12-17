@@ -6,6 +6,7 @@ from urllib.parse import unquote
 import json
 import contextlib
 import contextvars
+import functools
 import hashlib
 import re
 import argparse
@@ -8769,7 +8770,10 @@ def seed_glossary_with_minimal_pass(
         chapters, glossary_dir, check_stop=check_stop, context=context,
         output_file=output_file, chapter_refs=chapter_refs,
     )
+    stopped = _minimal_pass_was_stopped(check_stop)
     if not entries:
+        if stopped:
+            _record_minimal_pass_stop(output_file, existing, existing, "before it found any entries")
         return None
 
     # Merged into whatever is already there; deduplication resolves the
@@ -8793,7 +8797,32 @@ def seed_glossary_with_minimal_pass(
         else:
             import glossary_history
             glossary_history.record(glossary_history.glossary_file_for(output_file), "minimal_pass", None)
+    if stopped:
+        _record_minimal_pass_stop(output_file, existing, merged, f"with {len(entries)} entries found")
     return merged
+
+
+def _minimal_pass_was_stopped(check_stop=None) -> bool:
+    """Whether a stop flag ended the Minimal pass (as _run_minimal_glossary_pass decides it)."""
+    try:
+        if callable(check_stop) and check_stop():
+            return True
+        import GlossaryManager
+        return bool(GlossaryManager.is_stop_requested())
+    except Exception:
+        return False
+
+
+def _record_minimal_pass_stop(output_file, before, after, where) -> None:
+    """A stopped Minimal pass's diff history version: the book glossary before it -> what it merged."""
+    if not output_file:
+        return
+    try:
+        import glossary_history
+        glossary_history.record_stop(glossary_history.glossary_file_for(output_file), before, after,
+                                     operation="stop_minimal", source="Minimal glossary pass", where=where)
+    except Exception:
+        pass
 
 
 def _apply_gemini_thinking_env(config):
@@ -8829,9 +8858,66 @@ def _apply_gemini_thinking_env(config):
         os.environ.pop("THINKING_BUDGET", None)
 
 
+def _record_extraction_chunk(output_path, glossary, data, chapter_num, batch_num, total_batches) -> None:
+    """One request of a parallel extraction batch as a diff history version: the run's entries before its
+    result joined -> with them, named by the request's own chapter (out-of-order results keep theirs).
+    Never raises; tracking off: nothing is copied."""
+    try:
+        import glossary_history
+        path = glossary_history.glossary_file_for(output_path)
+        if not glossary_history.dedup_tracking(path):
+            return
+        before = list(glossary)
+        glossary_history.record_dedup(
+            path, before, before + list(data or []), operation="dedup_extraction",
+            context=(f"Glossary extraction – batch {batch_num + 1}/{total_batches} chapter {chapter_num} "
+                     f"({len(data or [])} entries, parallel requests)"),
+            chunk=f"{batch_num + 1}/{total_batches}:{chapter_num}")
+    except Exception:
+        pass
+
+
+#: the running extraction's stop tracker (glossary_history.RunStop): main() sets it, a stop records it
+_extraction_run_stop = None
+
+
+def _extraction_was_stopped(stop_callback=None) -> bool:
+    """Whether a stop flag ended the extraction: the Stop button (graceful or not) or the stop callback."""
+    try:
+        return bool(
+            is_stop_requested()
+            or os.environ.get('TRANSLATION_CANCELLED') == '1'
+            or os.environ.get('GRACEFUL_STOP') == '1'
+            or (stop_callback and stop_callback())
+        )
+    except Exception:
+        return False
+
+
+def _records_stopped_extraction(main_fn):
+    """A run that a stop flag ended gets a diff history version: the glossary when it started -> the glossary
+    it left behind (glossary_history.RunStop). Every return of main() goes through here; never raises."""
+    @functools.wraps(main_fn)
+    def wrapper(log_callback=None, stop_callback=None):
+        global _extraction_run_stop
+        _extraction_run_stop = None
+        try:
+            return main_fn(log_callback=log_callback, stop_callback=stop_callback)
+        finally:
+            run_stop, _extraction_run_stop = _extraction_run_stop, None
+            try:
+                if run_stop is not None and run_stop.tracking and _extraction_was_stopped(stop_callback):
+                    run_stop.record()
+            except Exception:
+                pass
+    return wrapper
+
+
+@_records_stopped_extraction
 def main(log_callback=None, stop_callback=None):
     # Declare global variables at the very start of the function
     global _skipped_chapters
+    global _extraction_run_stop
     global GLOSSARY_SOURCE_LANGUAGE, GLOSSARY_SOURCE_LANGUAGE_PATH
     global _GLOSSARY_SOURCE_LANGUAGE_LOADED, _GLOSSARY_SOURCE_LANGUAGE_LOGGED
     global GLOSSARY_SOURCE_SCRIPT, GLOSSARY_SOURCE_SCRIPT_IS_CJK
@@ -8903,6 +8989,11 @@ def main(log_callback=None, stop_callback=None):
         args.epub = epub_path
         args.output = os.getenv("OUTPUT_PATH", "glossary.json")
         args.config = os.getenv("CONFIG_PATH", "config.json")
+
+    # the diff history: the glossary as this run starts, for the version a stop records
+    import glossary_history
+    _extraction_run_stop = glossary_history.RunStop(
+        glossary_history.glossary_file_for(args.output), "stop_extraction", "Glossary extraction")
 
     is_text_file = epub_path.lower().endswith('.txt')
     is_pdf_file = epub_path.lower().endswith('.pdf')
@@ -9846,6 +9937,9 @@ def main(log_callback=None, stop_callback=None):
         total_batches = 1 if aggressive_mode else (len(units_to_process) + effective_batch_group_size - 1) // effective_batch_group_size
         
         for batch_num in range(total_batches):
+            if _extraction_run_stop is not None:  # where a stop leaves the run
+                _extraction_run_stop.where = (f"after batch {batch_num}/{total_batches}" if batch_num
+                                              else f"before batch 1/{total_batches}")
             # Check for graceful stop completion at START of each batch iteration
             # This allows the previous batch to fully complete (including save) before stopping
             if os.environ.get('GRACEFUL_STOP_COMPLETED') == '1':
@@ -10177,6 +10271,8 @@ def main(log_callback=None, stop_callback=None):
                                         )
                                     total_ent = len(data)
                                     batch_entry_count += total_ent
+                                    # the diff history: this request's own version (its entries joining the run's)
+                                    _record_extraction_chunk(args.output, glossary, data, display_idx, batch_num, total_batches)
                                     
                                     for eidx, entry in enumerate(data, start=1):
                                         elapsed = time.time() - start
@@ -10276,6 +10372,8 @@ def main(log_callback=None, stop_callback=None):
                                 )
                                 total_ent = len(data)
                                 batch_entry_count += total_ent
+                                # the diff history: this request's own version (its entries joining the run's)
+                                _record_extraction_chunk(args.output, glossary, data, display_idx, batch_num, total_batches)
                                 
                                 for eidx, entry in enumerate(data, start=1):
                                     elapsed = time.time() - start
@@ -10865,6 +10963,9 @@ def main(log_callback=None, stop_callback=None):
                 print(f"   📊 Created {len(merge_groups)} merge groups total ({mode_label})")
         
         for idx, chap in enumerate(chapters):
+            if _extraction_run_stop is not None:  # where a stop leaves the run
+                _extraction_run_stop.where = (f"after chapter {idx}/{len(chapters)}" if idx
+                                              else f"before chapter 1/{len(chapters)}")
             # Check for graceful stop completion at START of each chapter iteration
             # This allows the previous chapter to fully complete (including save) before stopping
             if os.environ.get('GRACEFUL_STOP_COMPLETED') == '1':
@@ -11704,7 +11805,9 @@ def main(log_callback=None, stop_callback=None):
             f"(output limit {refinement_output_tokens:,}, margin 500, compression {refinement_compression_factor})"
         )
         before_refinement_count = len(glossary)
-        # the diff history: the extraction's file first, so the refinement version shows only the refinement
+        # the diff history: the extraction's file first, so the refinement version shows only the refinement;
+        # the extraction finished, so a stop from here on is the refinement's (it records its own)
+        _extraction_run_stop = None
         import glossary_history
         glossary_history.catch_up(glossary_history.glossary_file_for(args.output), config, "extraction")
         glossary = refine_glossary_entries(

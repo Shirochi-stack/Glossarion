@@ -10,6 +10,7 @@ from gender_tracking import (display_gender, is_name_only_header, looks_like_gen
 import sys
 import threading
 import contextlib
+import functools
 import tempfile
 import queue
 import time
@@ -713,6 +714,32 @@ def _atomic_write_file(filepath, content, encoding='utf-8'):
                 print(f"⚠️ Fallback write also failed: {e2}")
                 return False
 
+def _records_stopped_generation(save_fn):
+    """A generation a stop flag ended gets a diff history version: the auto-glossary when it started -> what
+    the run left behind (glossary_history.RunStop). The Minimal glossary pass (a dedup_history_target)
+    records its own stop. Never raises; tracking off: nothing is read."""
+    @functools.wraps(save_fn)
+    def wrapper(output_dir, *args, **kwargs):
+        run_stop = None
+        try:
+            if _dedup_history is None:
+                import glossary_history
+                run_stop = glossary_history.RunStop(_dedup_history_for(output_dir, "")[0], "stop_auto_glossary",
+                                                    "Translation auto-glossary (Minimal)")
+        except Exception:
+            run_stop = None
+        try:
+            return save_fn(output_dir, *args, **kwargs)
+        finally:
+            try:
+                if run_stop is not None and run_stop.tracking and is_stop_requested():
+                    run_stop.record()
+            except Exception:
+                pass
+    return wrapper
+
+
+@_records_stopped_generation
 def save_glossary(output_dir, chapters, instructions, language="korean", log_callback=None,
                   relations_output=None):
     """Targeted glossary generator with true CSV format output and parallel processing
@@ -1357,7 +1384,8 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                     
                     # Incremental update (per chunk file inside incremental_glossary folder)
                     try:
-                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode)
+                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                                     total_chunks=len(chunks_to_process), mode="sequential")
                         print(f"📑 Incremental write: chunk {chunk_idx} (+{len(chunk_lines)} entries)")
                     except Exception as e2:
                         print(f"⚠️ Incremental write failed for chunk {chunk_idx}: {e2}")
@@ -2167,7 +2195,8 @@ def _process_chunks_batch_api(chunks_to_process, custom_prompt, language,
 
                     # Incremental writes (best-effort)
                     try:
-                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode)
+                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                                     total_chunks=total_chunks, mode="parallel")
                         print(f"📑 Incremental write: chunk {chunk_idx} (+{len(chunk_lines)} entries)")
                     except Exception as e2:
                         print(f"⚠️ Incremental write failed: {e2}")
@@ -2242,8 +2271,13 @@ def _process_chunks_batch_api(chunks_to_process, custom_prompt, language,
     )
     return all_csv_lines
 
-def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode):
+def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                 total_chunks=None, mode=""):
     """Incrementally update glossary output.
+
+    With diff tracking on, each chunk is a version of the glossary's history (glossary_history): the entries
+    collected before it -> with its entries, named by the request's own chunk number (``chunk_idx`` of
+    ``total_chunks``, so chunks finishing out of order keep theirs) and ``mode`` ("parallel").
 
     Creates per-chunk CSV snapshots in an "incremental_glossary" subfolder:
     glossary.incremental1.csv, glossary.incremental2.csv, ...
@@ -2292,6 +2326,7 @@ def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honor
     # Append to aggregator (raw append, no merging/deduping to preserve full history)
     # Use lock to prevent concurrent appends - use proper file locking/flushing
     with _file_write_lock:
+        chunk_history = _chunk_history_before(output_dir, agg_path)  # None with tracking off
         try:
             # Force close/reopen to ensure flush
             # Read first to check header
@@ -2311,6 +2346,7 @@ def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honor
                     os.fsync(f.fileno())
         except Exception as e:
             print(f"⚠️ Failed to append to incremental aggregator: {e}")
+        _record_chunk_history(chunk_history, header, chunk_lines, chunk_idx, total_chunks, mode)
 
     # Update visible glossary.csv (merged and deduped)
     # DISABLED: Per user request, we only do this at the very end to save performance
@@ -6366,6 +6402,50 @@ def dedup_history_target(glossary_path, operation, source):
         yield
     finally:
         _dedup_history = previous
+
+
+def _csv_text_entries(text):
+    """Glossary CSV text (a header row first) as entry dicts."""
+    import csv as _csv
+    import io as _io
+    rows = list(_csv.reader(_io.StringIO(text or "")))
+    if not rows:
+        return []
+    header = [str(name).strip() for name in rows[0]]
+    return [dict(zip(header, row)) for row in rows[1:] if row and any(str(c).strip() for c in row)]
+
+
+def _chunk_history_before(output_dir, agg_path):
+    """``(glossary_path, operation, source, entries before this chunk)`` for a chunk's diff history version,
+    or None when tracking is off (then nothing is read). Never raises."""
+    try:
+        import glossary_history
+        path, operation, context = _dedup_history_for(output_dir, "")
+        if not glossary_history.dedup_tracking(path):
+            return None
+        before = []
+        if os.path.exists(agg_path):
+            with open(agg_path, encoding="utf-8") as f:
+                before = _csv_text_entries(f.read())
+        return path, operation, context.rsplit(" – ", 1)[0], before
+    except Exception:
+        return None
+
+
+def _record_chunk_history(chunk_history, header, chunk_lines, chunk_idx, total_chunks, mode):
+    """Record one chunk of a generation: the entries before it -> with its entries. Never raises."""
+    if not chunk_history:
+        return
+    try:
+        import glossary_history
+        path, operation, source, before = chunk_history
+        added = _csv_text_entries("\n".join([header] + list(chunk_lines or [])))
+        chunk = f"{chunk_idx}/{total_chunks}" if total_chunks else str(chunk_idx)
+        context = f"{source} – chunk {chunk} ({len(added)} entries" + (f", {mode})" if mode else ")")
+        glossary_history.record_dedup(path, before, before + added, operation=operation, context=context,
+                                      chunk=chunk)
+    except Exception:
+        pass
 
 
 def _dedup_history_for(output_dir, phase):

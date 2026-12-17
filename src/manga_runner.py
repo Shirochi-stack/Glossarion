@@ -2891,6 +2891,37 @@ class MangaRunMixin:
                 self._log(traceback.format_exc(), "debug")
 
 
+def _records_stopped_manga_glossary(generate):
+    """A manga glossary generation a stop ended gets a diff history version: the manga glossary when it
+    started -> what it left behind (glossary_history.RunStop). Wrapped here, outside MangaRunMixin, so the
+    method stays the moved desktop text. Never raises; tracking off: nothing is read."""
+    import functools
+
+    @functools.wraps(generate)
+    def wrapper(self, ocr_pages):
+        run_stop = None
+        try:
+            import glossary_history
+            run_stop = glossary_history.RunStop(
+                glossary_history.glossary_file_for(self._manga_glossary_output_json_path()),
+                "stop_manga", "Manga glossary")
+        except Exception:
+            run_stop = None
+        try:
+            return generate(self, ocr_pages)
+        finally:
+            try:
+                if run_stop is not None and run_stop.tracking and self.stop_flag.is_set():
+                    run_stop.record(f"while generating from {len(ocr_pages or [])} page(s)")
+            except Exception:
+                pass
+    return wrapper
+
+
+MangaRunMixin._generate_manga_glossary_from_ocr_pages = _records_stopped_manga_glossary(
+    MangaRunMixin._generate_manga_glossary_from_ocr_pages)
+
+
 # ---------------------------------------------------------------------------
 # Headless batch runner (the MANGA job adapter's entry point)
 # ---------------------------------------------------------------------------

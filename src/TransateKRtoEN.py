@@ -14632,6 +14632,7 @@ def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, 
                                   merged_units=None):
     """Parse, dedupe, and save inline glossary output using the glossary pipeline."""
     global _single_pass_glossary_active_indices
+    global _single_pass_run_stop
     if not _single_pass_glossary_mode():
         return 0
 
@@ -14701,6 +14702,11 @@ def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, 
             progress_existing = progress.get("glossary", []) if isinstance(progress, dict) else []
             json_existing = glossary_extractor._load_glossary_file(json_path)
             combined = existing + progress_existing + json_existing + valid
+            if _single_pass_run_stop is None:
+                # the diff history: the glossary before this run's first chapter, for the version a stop records
+                import glossary_history
+                _single_pass_run_stop = glossary_history.RunStop(
+                    glossary_history.glossary_file_for(json_path), "stop_single_pass", "Single Pass glossary")
             deduped = glossary_extractor.skip_duplicate_entries(
                 combined,
                 output_dir=glossary_dir,
@@ -14716,6 +14722,7 @@ def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, 
 
             glossary_extractor.save_glossary_json(deduped, json_path)
             glossary_extractor.save_glossary_csv(deduped, json_path)
+            _single_pass_run_stop.where = f"after chapter {actual_num}"
             try:
                 legacy_json_path = os.path.join(output_dir, "glossary.json")
                 glossary_extractor.save_glossary_csv(deduped, legacy_json_path)
@@ -15253,6 +15260,35 @@ def set_stop_flag(value):
     """Set the global stop flag"""
     global _stop_requested
     _stop_requested = value
+
+
+#: the running translation's Single Pass glossary stop tracker (glossary_history.RunStop), made with its
+#: first chapter's glossary; a stop that ends the translation records it (_records_stopped_single_pass)
+_single_pass_run_stop = None
+
+
+def _records_stopped_single_pass(main_fn):
+    """A translation a stop flag ended gets a Single Pass glossary diff history version: the glossary before
+    the run's first chapter -> what the run left behind. Never raises; tracking off: nothing is read."""
+    import functools
+
+    @functools.wraps(main_fn)
+    def wrapper(log_callback=None, stop_callback=None):
+        global _single_pass_run_stop
+        _single_pass_run_stop = None
+        try:
+            return main_fn(log_callback=log_callback, stop_callback=stop_callback)
+        finally:
+            run_stop, _single_pass_run_stop = _single_pass_run_stop, None
+            try:
+                stopped = (is_stop_requested() or os.environ.get("GRACEFUL_STOP") == "1"
+                           or os.environ.get("TRANSLATION_CANCELLED") == "1"
+                           or bool(stop_callback and stop_callback()))
+                if run_stop is not None and run_stop.tracking and stopped:
+                    run_stop.record()
+            except Exception:
+                pass
+    return wrapper
 
 def is_stop_requested():
     """Check if stop was requested"""
@@ -25586,6 +25622,7 @@ def _report_compiled_output(kind, path):
 # =====================================================
 # MAIN TRANSLATION FUNCTION
 # =====================================================
+@_records_stopped_single_pass
 def main(log_callback=None, stop_callback=None):
     """Main translation function with enhanced duplicate detection and progress tracking"""
     global STOP_LOGGED, _stop_requested

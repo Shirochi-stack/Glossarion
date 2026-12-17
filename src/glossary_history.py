@@ -32,6 +32,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -54,34 +55,74 @@ OPERATION_LABELS = {
     "opened": "Found when the history was opened",
     "refinement": "Glossary refinement",
     "minimal_pass": "Minimal glossary pass",
-    # deduplication passes (kind "dedup"): before -> after of one pass, not a file version
-    "dedup_extraction": "Deduplication: glossary extraction",
-    "dedup_refinement": "Deduplication: glossary refinement",
-    "dedup_minimal": "Deduplication: minimal glossary pass",
-    "dedup_auto_glossary": "Deduplication: translation auto-glossary",
-    "dedup_single_pass": "Deduplication: Single Pass glossary",
-    "dedup_image_glossary": "Deduplication: image glossary",
-    "dedup_vision_ocr": "Deduplication: Vision OCR auto glossary",
-    "dedup_manga": "Deduplication: manga glossary",
-    "dedup_editor": "Deduplication: Glossary Editor",
-    "dedup_unified": "Deduplication: unified glossary",
+    "unified": "Unified",  # a unified glossary write; its context says which merge or rebuild
+}
+#: the runs that deduplicate entries or can be stopped: operation suffix -> short source name
+RUN_SOURCES = {
+    "extraction": "Extraction",
+    "refinement": "Refinement",
+    "minimal": "Minimal pass",
+    "auto_glossary": "Auto-glossary",
+    "single_pass": "Single Pass",
+    "image_glossary": "Image glossary",
+    "vision_ocr": "Vision OCR",
+    "manga": "Manga",
+    "editor": "Editor",
+    "unified": "Unified",
 }
 DEDUP_KIND = "dedup"
+STOP_KIND = "stop"
+#: kinds that are not file versions: kind -> (short tag, operation prefix)
+PASS_KINDS = {DEDUP_KIND: ("Dedup", "dedup_"), STOP_KIND: ("Stop", "stop_")}
+# deduplication passes (kind "dedup"): before -> after of one pass; stops (kind "stop"): the glossary when a
+# run started -> the glossary when a stop flag ended it. Neither is a file version.
+for _suffix, _source in RUN_SOURCES.items():
+    OPERATION_LABELS[f"dedup_{_suffix}"] = f"Dedup: {_source}"
+    if _suffix != "editor":
+        OPERATION_LABELS[f"stop_{_suffix}"] = f"Stop: {_source}"
 DEDUP_OPERATIONS = tuple(op for op in OPERATION_LABELS if op.startswith("dedup_"))
-FILE_OPERATIONS = tuple(op for op in OPERATION_LABELS if not op.startswith("dedup_"))
+STOP_OPERATIONS = tuple(op for op in OPERATION_LABELS if op.startswith("stop_"))
+FILE_OPERATIONS = tuple(op for op in OPERATION_LABELS if op not in DEDUP_OPERATIONS + STOP_OPERATIONS)
 #: filter groups for the version list: label -> operations
 OPERATION_FILTERS = {
     "All changes": None,
-    "File versions (no deduplication passes)": FILE_OPERATIONS,
+    "File versions only": FILE_OPERATIONS,
     "Editor saves": ("editor_save",),
     "Extractions": ("extraction",),
     "Glossary refinement": ("refinement",),
     "Minimal glossary pass": ("minimal_pass",),
     "Outside changes": ("outside", "opened"),
     "Restores": ("restore_version",),
-    "Deduplication: every pass": DEDUP_OPERATIONS,
+    "Unified: all": ("unified", "dedup_unified", "stop_unified"),
+    "Dedup: all": DEDUP_OPERATIONS,
+    "Dedup: chunks only": DEDUP_OPERATIONS,
+    "Hide chunk versions": None,
     **{OPERATION_LABELS[op]: (op,) for op in DEDUP_OPERATIONS},
+    "Stops: all": STOP_OPERATIONS,
+    **{OPERATION_LABELS[op]: (op,) for op in STOP_OPERATIONS},
 }
+#: the filters that also look at a version's ``chunk`` (one chunk of a run): label -> keep chunk versions?
+CHUNK_FILTERS = {"Dedup: chunks only": True, "Hide chunk versions": False}
+
+
+def in_filter(row: dict, label: str) -> bool:
+    """Whether the version list's kind filter ``label`` (an :data:`OPERATION_FILTERS` key) keeps ``row``."""
+    wanted = OPERATION_FILTERS.get(label)
+    if wanted is not None and row.get("operation") not in wanted:
+        return False
+    if label in CHUNK_FILTERS and bool(row.get("chunk")) != CHUNK_FILTERS[label]:
+        return False
+    return True
+
+
+def what_matches(row: dict, text: str) -> bool:
+    """The What filter: every word of ``text`` (any case) is in the version's title or full context."""
+    words = str(text or "").lower().split()
+    if not words:
+        return True
+    haystack = " ".join(str(row.get(key) or "") for key in ("label", "full_label", "context", "note")).lower()
+    haystack = haystack or version_details(row).lower()
+    return all(word in haystack for word in words)
 CHANGE_KINDS = ("added", "removed", "modified")
 _NAME_FIELDS = ("raw_name", "original_name", "name", "raw", "key")
 _lock = threading.RLock()
@@ -132,19 +173,58 @@ def is_dedup(row: Optional[dict]) -> bool:
     return bool(row) and row.get("kind") == DEDUP_KIND
 
 
-def version_title(row: dict) -> str:
-    """What the version lists show for a version: its operation, and a deduplication pass's context."""
+def is_stop(row: Optional[dict]) -> bool:
+    return bool(row) and row.get("kind") == STOP_KIND
+
+
+def is_pass(row: Optional[dict]) -> bool:
+    """A deduplication pass or a stop: a before -> after of a run, not a file version (never restored)."""
+    return bool(row) and row.get("kind") in PASS_KINDS
+
+
+def version_details(row: dict) -> str:
+    """A version's full description (tooltips, the comparison header): its operation and its whole context."""
     label = operation_label(row.get("operation", ""))
     context = str(row.get("context") or "").strip()
     return f"{label} · {context}" if context else label
 
 
-def version_lines(row: dict) -> tuple[str, str]:
-    """A version list row's two lines: the operation, then a deduplication pass's phase (its context without
-    the run name the operation already says: "batch 3/12 dedup (parallel requests)"). Narrow lists show both."""
+#: the context words a short title drops: the tag says them already, or a shorter word says the same
+_SHORTER = (
+    (r"\s*\b(?:dedup|deduplication)\b", ""),
+    (r"\bstopped(?: by (?:the )?user)?\s*", ""),
+    (r"\bgraceful stop\b", "graceful"),
+    (r"\s*\(stop\)", ""),
+    (r"\bHTML files\b", "files"),
+    (r"\b(parallel|sequential) requests?\b", r"\1"),
+    (r"\bchunk\(s\)", "chunks"),
+    (r"(\d+) pass entries into (\d+) existing", r"\1 into \2"),
+    (r"\bwith (\d+) of (\d+) entry types done\b", r"\1/\2 types done"),
+    (r"\(\s*\)", ""),
+    (r"\s{2,}", " "),
+)
+
+
+def version_title(row: dict) -> str:
+    """The version lists' one-line title, every fact once: a deduplication pass or a stop is its tag, the run
+    and the phase ("Dedup · Extraction batch 3/12 (4 files, parallel)", "Stop · Refinement character entries
+    (2 of 5 chunks done)"); any other version is its operation. :func:`version_details` has the full context."""
+    kind = PASS_KINDS.get(row.get("kind"))
+    operation = str(row.get("operation", ""))
     context = str(row.get("context") or "").strip()
+    if not kind:
+        return version_details(row)
+    tag, prefix = kind
+    suffix = operation[len(prefix):] if operation.startswith(prefix) else operation
     head, sep, phase = context.partition(" – ")
-    return operation_label(row.get("operation", "")), (phase if sep and phase else context)
+    if not sep:
+        head, phase = "", context
+    source = RUN_SOURCES.get(suffix, operation_label(operation))
+    source += "".join(f" {part}" for part in re.findall(r"\[[^\]]*\]", head))  # a unified glossary's group
+    for pattern, repl in _SHORTER:
+        phase = re.sub(pattern, repl, phase, flags=re.IGNORECASE)
+    phase = phase.strip(" –-")
+    return f"{tag} · {source} {phase}" if phase else f"{tag} · {source}"
 
 
 def glossary_file_for(output_path: str, *, prefer_csv: bool = True) -> str:
@@ -222,13 +302,14 @@ def _new_id(rows: list[dict], folder: str, now: float) -> str:
 
 
 def _prune(rows: list[dict], folder: str, config: dict) -> list[dict]:
-    """Keep the newest ``max_versions`` file versions and as many deduplication passes (a run's many passes
-    must not push the file versions out)."""
+    """Keep the newest ``max_versions`` file versions, as many deduplication passes and as many stops (a run's
+    many passes must not push the file versions out)."""
     limit = max_versions(config)
     if not limit:
         return rows
     drop: set = set()
-    for group in ([row for row in rows if not is_dedup(row)], [row for row in rows if is_dedup(row)]):
+    for kind in (None, *PASS_KINDS):
+        group = [row for row in rows if (row.get("kind") if is_pass(row) else None) == kind]
         if len(group) > limit:
             drop.update(row["id"] for row in group[:-limit])
     for version_id in drop:
@@ -260,12 +341,13 @@ def _parse_entries(path: str, config: dict) -> Any:
 
 
 def versions(glossary_path: str) -> list[dict]:
-    """The recorded versions, newest first, each with its ``label`` (:func:`version_title`: the operation, and a
-    deduplication pass's context) and ``operation_label``."""
+    """The recorded versions, newest first, each with its one-line ``label`` (:func:`version_title`), its
+    ``full_label`` (:func:`version_details`, the whole context) and ``operation_label``."""
     rows = _read_index(history_dir(glossary_path))
     for row in rows:
         row["operation_label"] = operation_label(row.get("operation", ""))
         row["label"] = version_title(row)
+        row["full_label"] = version_details(row)
     return list(reversed(rows))
 
 
@@ -279,7 +361,7 @@ def load_version(glossary_path: str, version_id: str) -> dict:
 
 
 def record(glossary_path: str, operation: str, config: Optional[dict], *, force: bool = False,
-           note: str = "") -> Optional[dict]:
+           note: str = "", context: str = "") -> Optional[dict]:
     """Store the file as a new version when tracking is on (or ``force``) and it differs from the newest one.
 
     Returns the new index row, or None. Never raises: a failure here must not break a save. Without a
@@ -291,22 +373,22 @@ def record(glossary_path: str, operation: str, config: Optional[dict], *, force:
         if not (force or enabled(config)):
             return None
         with _lock:
-            return _record(glossary_path, operation, config or {}, note)
+            return _record(glossary_path, operation, config or {}, note, context)
     except Exception:
         return None
 
 
 def _file_rows(rows: list[dict]) -> list[dict]:
-    return [row for row in rows if not is_dedup(row)]
+    return [row for row in rows if not is_pass(row)]
 
 
-def _record(glossary_path: str, operation: str, config: dict, note: str) -> Optional[dict]:
+def _record(glossary_path: str, operation: str, config: dict, note: str, context: str = "") -> Optional[dict]:
     text = _read_text(glossary_path)
     if text is None:
         return None
     folder = history_dir(glossary_path)
     rows = _read_index(folder)
-    file_rows = _file_rows(rows)  # deduplication passes are not file versions
+    file_rows = _file_rows(rows)  # deduplication passes and stops are not file versions
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     if file_rows and file_rows[-1].get("sha") == digest:
         return None
@@ -324,13 +406,14 @@ def _record(glossary_path: str, operation: str, config: dict, note: str) -> Opti
            "entries": len(_keyed(entries)), **counts}
     if note:
         row["note"] = note
+    if context:
+        row["context"] = str(context).strip()
     _write_json_atomic(os.path.join(folder, f"{version_id}.json.gz"),
                        {"text": text, "entries": entries, "path": os.path.abspath(glossary_path)}, gz=True)
     rows.append(row)
     rows = _prune(rows, folder, config)
     _write_json_atomic(os.path.join(folder, INDEX), rows)
-    row = dict(row, label=operation_label(operation))
-    return row
+    return dict(row, label=version_title(row))
 
 
 # ---------------------------------------------------------------------------------------------- dedup passes
@@ -361,13 +444,22 @@ def _entries_text(entries: Any) -> str:
 
 
 def record_dedup(glossary_path: str, before_entries: Any, after_entries: Any, config: Optional[dict] = None, *,
-                 operation: str = "dedup_extraction", context: str = "") -> Optional[dict]:
+                 operation: str = "dedup_extraction", context: str = "", chunk: str = "") -> Optional[dict]:
     """Record one deduplication pass on ``glossary_path``'s entries as a version (``kind: "dedup"``): its
     ``before_entries`` and ``after_entries``, so its diff is what that pass removed, merged or changed, with
     the caller's ``context`` (which run, batch, chunk or phase). Recorded even when it changed nothing.
 
     Safe from parallel requests: the work is done outside the lock, which only covers the id and the index.
+    ``chunk`` ("2/3") marks one chunk's pass of a run (the request's own chunk number, so chunks finishing out
+    of order keep theirs); the "chunks" filters show or hide those.
+
     Returns the new index row, or None; never raises. Tracking off: nothing is done."""
+    return _record_pass(DEDUP_KIND, glossary_path, before_entries, after_entries, config, operation, context, chunk)
+
+
+def _record_pass(kind: str, glossary_path: str, before_entries: Any, after_entries: Any, config: Optional[dict],
+                 operation: str, context: str, chunk: str = "") -> Optional[dict]:
+    """A before -> after version of ``kind`` (a deduplication pass or a stop). Never raises."""
     if not glossary_path or before_entries is None:
         return None
     try:
@@ -380,7 +472,7 @@ def record_dedup(glossary_path: str, before_entries: Any, after_entries: Any, co
         folder = history_dir(glossary_path)
         context = str(context or "").strip()
         blob = gzip.compress(json.dumps({
-            "kind": DEDUP_KIND, "operation": operation, "context": context, "path": os.path.abspath(glossary_path),
+            "kind": kind, "operation": operation, "context": context, "path": os.path.abspath(glossary_path),
             "text": _entries_text(after), "entries": after,
             "before_text": _entries_text(before), "before_entries": before,
         }, ensure_ascii=False, default=str).encode("utf-8"))
@@ -388,8 +480,10 @@ def record_dedup(glossary_path: str, before_entries: Any, after_entries: Any, co
             rows = _read_index(folder)
             now = time.time()
             version_id = _new_id(rows, folder, now)
-            row = {"id": version_id, "time": now, "operation": operation, "kind": DEDUP_KIND, "context": context,
+            row = {"id": version_id, "time": now, "operation": operation, "kind": kind, "context": context,
                    "entries": len(_keyed(after)), "entries_before": len(_keyed(before)), **counts}
+            if chunk:
+                row["chunk"] = str(chunk)
             _write_bytes_atomic(os.path.join(folder, f"{version_id}.json.gz"), blob)
             rows.append(row)
             rows = _prune(rows, folder, config)
@@ -400,14 +494,83 @@ def record_dedup(glossary_path: str, before_entries: Any, after_entries: Any, co
 
 
 def run_dedup(dedupe_fn, entries: Any, glossary_path: str, *, operation: str, context: str = "",
-              config: Optional[dict] = None) -> Any:
+              config: Optional[dict] = None, chunk: str = "") -> Any:
     """``dedupe_fn(entries)``, recorded as a deduplication pass (:func:`record_dedup`) when tracking is on.
     With tracking off it is only the call. The pass's own errors reach the caller as before."""
     before = dedup_snapshot(glossary_path, entries, config)
     after = dedupe_fn(entries)
     if before is not None:
-        record_dedup(glossary_path, before, after, config, operation=operation, context=context)
+        record_dedup(glossary_path, before, after, config, operation=operation, context=context, chunk=chunk)
     return after
+
+
+# ---------------------------------------------------------------------------------------------- stops
+def stop_reason() -> str:
+    """How the run was stopped, for a stop's context: "graceful stop" (the first Stop click lets the requests
+    running finish) or "stop"."""
+    return "graceful stop" if os.environ.get("GRACEFUL_STOP") == "1" else "stop"
+
+
+def stop_context(source: str, where: str = "", reason: Optional[str] = None) -> str:
+    """A stop's context: "<source> – stopped <where> (graceful stop)"."""
+    where = str(where or "").strip()
+    return f"{source} – stopped" + (f" {where}" if where else "") + f" ({reason or stop_reason()})"
+
+
+def record_stop(glossary_path: str, before_entries: Any, after_entries: Any, config: Optional[dict] = None, *,
+                operation: str, source: str, where: str = "", reason: Optional[str] = None) -> Optional[dict]:
+    """Record a run a stop flag ended (``kind: "stop"``): the glossary when it started -> what it left behind,
+    for a run that holds both in memory (:class:`RunStop` reads the file instead). Never raises; tracking off:
+    nothing is done."""
+    if before_entries is None or not dedup_tracking(glossary_path, config):
+        return None
+    return _record_pass(STOP_KIND, glossary_path, before_entries, after_entries, config, operation,
+                        stop_context(source, where, reason))
+
+
+class RunStop:
+    """The glossary when a run started, so a stop flag that ends the run records what the run left behind: a
+    version (``kind: "stop"``) of the glossary at the start -> the glossary at the stop, named
+    "<source> – stopped <where> (graceful stop)". The run sets :attr:`where` as it goes ("after batch 3/10").
+
+    With tracking off nothing is read or kept, and :meth:`record` does nothing. Never raises. One stop is
+    recorded per run even when several threads see the flag."""
+
+    def __init__(self, glossary_path: str, operation: str, source: str = "", config: Optional[dict] = None):
+        self.path, self.operation, self.source, self.config = glossary_path, operation, source, config
+        self.where = ""
+        self.start: Any = None
+        self._done = False
+        try:
+            if dedup_tracking(glossary_path, config):
+                self.start = self._entries_now()
+        except Exception:
+            self.start = None
+
+    @property
+    def tracking(self) -> bool:
+        return self.start is not None
+
+    def _entries_now(self) -> Any:
+        if not os.path.isfile(self.path):
+            return []
+        entries = _parse_entries(self.path, _settings(self.config))
+        return [] if entries is None else entries
+
+    def record(self, where: str = "", entries: Any = None, reason: Optional[str] = None) -> Optional[dict]:
+        """Record the stop: the start -> ``entries`` (default: the glossary file now). Once per run."""
+        if self.start is None:
+            return None
+        try:
+            with _lock:
+                if self._done:
+                    return None
+                self._done = True
+            after = self._entries_now() if entries is None else entries
+            return _record_pass(STOP_KIND, self.path, self.start, after, self.config, self.operation,
+                                stop_context(self.source, where or self.where, reason))
+        except Exception:
+            return None
 
 
 def catch_up(glossary_path: str, config: Optional[dict], operation: str = "outside") -> Optional[dict]:
@@ -435,8 +598,8 @@ def restore(glossary_path: str, version_id: str, config: Optional[dict]) -> Opti
     """Write a version's text back over the glossary, then record it as a new version (the current
     file is recorded first, so nothing is lost)."""
     data = load_version(glossary_path, version_id)
-    if data.get("kind") == DEDUP_KIND:
-        raise ValueError("A deduplication pass is not a saved file and cannot be restored; "
+    if data.get("kind") in PASS_KINDS:
+        raise ValueError("A deduplication pass or a stop is not a saved file and cannot be restored; "
                          "restore a file version instead.")
     if not data.get("text"):
         raise ValueError("That version is no longer in the history.")
@@ -600,7 +763,7 @@ def compare(glossary_path: str, newer_id: str, older_id: Optional[str] = None, c
     the file now. ``context`` is the unchanged lines kept around each line change."""
     rows = list(reversed(versions(glossary_path)))
     by_id = {row["id"]: row for row in rows}
-    file_ids = [row["id"] for row in rows if not is_dedup(row)]
+    file_ids = [row["id"] for row in rows if not is_pass(row)]
 
     def side(version_id):
         if not version_id:
@@ -609,12 +772,13 @@ def compare(glossary_path: str, newer_id: str, older_id: Optional[str] = None, c
             return {"text": _read_text(glossary_path) or "", "entries": _parse_entries(glossary_path, {})}
         return load_version(glossary_path, version_id)
 
-    if older_id is None and is_dedup(by_id.get(newer_id)):
+    if older_id is None and is_pass(by_id.get(newer_id)):
         newer = side(newer_id)
         older = {"text": newer.get("before_text", ""), "entries": newer.get("before_entries")}
         return {"changes": diff_entries(older["entries"], newer.get("entries")),
                 "lines": diff_lines(older["text"], newer.get("text", ""), context),
-                "newer": newer_id, "older": None, "dedup_before": True}
+                "newer": newer_id, "older": None, "dedup_before": True,
+                "pass_kind": by_id[newer_id].get("kind")}
     if older_id is None and newer_id in file_ids:
         position = file_ids.index(newer_id)
         older_id = file_ids[position - 1] if position else ""
@@ -630,6 +794,8 @@ def comparison_title(result: dict, labels: dict, newer_id: str) -> str:
     """The detail header of a version compared with what came before it (both history screens): the
     previous version, the first version, or a deduplication pass's entries before it."""
     if result.get("dedup_before"):
+        if result.get("pass_kind") == STOP_KIND:
+            return f"The glossary when the run started → at the stop {labels[newer_id]}"
         return f"Before → after the deduplication pass {labels[newer_id]}"
     older = result.get("older")
     return f"{labels.get(older, older)} → {labels[newer_id]}" if older else f"{labels[newer_id]}: the first version"

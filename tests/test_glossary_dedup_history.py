@@ -70,15 +70,17 @@ def test_a_dedup_pass_is_a_version_with_its_context_and_its_own_diff(tmp_path):
                           context="Glossary refinement – character entries dedup (3/3 chunks)")
     assert row["kind"] == "dedup" and row["removed"] == 1 and row["entries"] == 2 and row["entries_before"] == 3
     newest = _history(path)[0]
-    assert newest["label"] == ("Deduplication: glossary refinement · "
-                               "Glossary refinement – character entries dedup (3/3 chunks)")
-    assert newest["operation_label"] == "Deduplication: glossary refinement"
+    # one line, every fact once; the full context stays in full_label (tooltips, the comparison header)
+    assert newest["label"] == "Dedup · Refinement character entries (3/3 chunks)"
+    assert newest["full_label"] == ("Dedup: Refinement · "
+                                    "Glossary refinement – character entries dedup (3/3 chunks)")
+    assert newest["operation_label"] == "Dedup: Refinement"
     # its diff is before -> after of the pass, not the file version before it
     result = gh.compare(str(path), newest["id"])
     assert result["dedup_before"] is True and result["older"] is None
     assert [(c["kind"], c["raw"], c["translated"]) for c in result["changes"]] == [("removed", "Alice", "Alicia")]
     assert any(line["kind"] == "removed" and "Alicia" in line["text"] for line in result["lines"])
-    labels = {r["id"]: r["label"] for r in _history(path)}
+    labels = {r["id"]: r["full_label"] for r in _history(path)}
     assert gh.comparison_title(result, labels, newest["id"]).startswith("Before → after the deduplication pass")
     # a pass that changed nothing is recorded too (every instance)
     assert gh.record_dedup(str(path), AFTER, AFTER, ON, operation="dedup_extraction", context="batch 2/2")["removed"] == 0
@@ -109,9 +111,9 @@ def test_labels_and_filter_groups_tell_the_sources_apart():
     for op in ("dedup_extraction", "dedup_refinement", "dedup_minimal", "dedup_auto_glossary", "dedup_single_pass",
                "dedup_image_glossary", "dedup_vision_ocr", "dedup_manga", "dedup_editor", "dedup_unified"):
         label = gh.operation_label(op)
-        assert label.startswith("Deduplication: ") and gh.OPERATION_FILTERS[label] == (op,)
-        assert op in gh.OPERATION_FILTERS["Deduplication: every pass"]
-        assert op not in gh.OPERATION_FILTERS["File versions (no deduplication passes)"]
+        assert label.startswith("Dedup: ") and gh.OPERATION_FILTERS[label] == (op,)
+        assert op in gh.OPERATION_FILTERS["Dedup: all"]
+        assert op not in gh.OPERATION_FILTERS["File versions only"]
     assert gh.OPERATION_FILTERS["Glossary refinement"] == ("refinement",)
     assert gh.OPERATION_FILTERS["Minimal glossary pass"] == ("minimal_pass",)
     assert gh.version_title({"operation": "extraction"}) == "Glossary extraction"
@@ -264,10 +266,16 @@ def test_refinement_records_each_parallel_type_dedup_and_the_final_merge(monkeyp
     rows = _history(glossary)
     assert {r["operation"] for r in rows} == {"dedup_refinement"}
     contexts = sorted(r["context"] for r in rows)
-    assert contexts == ["Glossary refinement – character entries dedup (1 chunk(s) of 2 entries)",
+    # each chunk is its own version (its input rows -> what the model returned), then each type's dedup
+    # and the final cross-type merge
+    assert contexts == ["Glossary refinement – character chunk 1/1 (2 entries)",
+                        "Glossary refinement – character entries dedup (1 chunk(s) of 2 entries)",
                         "Glossary refinement – final merge dedup (character, term)",
+                        "Glossary refinement – term chunk 1/1 (2 entries)",
                         "Glossary refinement – term entries dedup (1 chunk(s) of 2 entries)"]
-    type_pass = next(r for r in rows if r["context"].startswith("Glossary refinement – character"))
+    assert sorted(r.get("chunk", "") for r in rows) == ["", "", "", "1/1", "1/1"]
+    assert "Dedup · Refinement character chunk 1/1 (2 entries)" in {r["label"] for r in rows}
+    type_pass = next(r for r in rows if r["context"].startswith("Glossary refinement – character entries"))
     assert (type_pass["entries_before"], type_pass["entries"], type_pass["removed"]) == (3, 2, 1)
 
 
@@ -334,7 +342,7 @@ def test_the_other_runs_pass_their_operation(module, operation):
 
 
 # ---------------------------------------------------------------------------------------------- desktop window
-def test_desktop_window_shows_a_dedup_pass_with_its_context(tmp_path, monkeypatch):
+def test_desktop_window_shows_passes_stops_chunks_and_filters_what(tmp_path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
     import types
@@ -346,6 +354,10 @@ def test_desktop_window_shows_a_dedup_pass_with_its_context(tmp_path, monkeypatc
     path = tmp_path / "book.csv"
     path.write_text(CSV, encoding="utf-8")
     gh.catch_up(str(path), ON)
+    gh.record_dedup(str(path), BEFORE[:1], BEFORE[:2], ON, operation="dedup_refinement",
+                    context="Glossary refinement – character chunk 2/3 (40 entries)", chunk="2/3")
+    gh.record_stop(str(path), BEFORE[:1], BEFORE, ON, operation="stop_extraction", source="Glossary extraction",
+                   where="after batch 3/10", reason="graceful stop")
     gh.record_dedup(str(path), BEFORE, AFTER, ON, operation="dedup_extraction",
                     context="Glossary extraction – batch 2/5 dedup (parallel requests)")
     owner = QWidget()
@@ -354,16 +366,42 @@ def test_desktop_window_shows_a_dedup_pass_with_its_context(tmp_path, monkeypatc
     gm._create_styled_checkbox = types.MethodType(GlossaryManager_GUI.GlossaryManagerMixin._create_styled_checkbox, gm)
     dialog = ghd.GlossaryHistoryDialog(gm, owner, str(path))
     try:
+        def whats():
+            return [dialog.version_tree.topLevelItem(i).text(1) for i in range(dialog.version_tree.topLevelItemCount())]
+
         newest = dialog.version_tree.topLevelItem(0)
-        assert newest.text(1) == ("Deduplication: glossary extraction\n"
-                                  "batch 2/5 dedup (parallel requests)")  # the phase; the full context is in the header
+        # one line, every fact once; the tooltip and the header keep the whole context
+        assert whats() == ["Dedup · Extraction batch 2/5 (parallel)", "Stop · Extraction after batch 3/10 (graceful)",
+                           "Dedup · Refinement character chunk 2/3 (40 entries)", "Tracking started"]
+        assert "Glossary extraction – batch 2/5 dedup (parallel requests)" in newest.toolTip(1)
         assert "3 → 2 entries in this pass" in newest.toolTip(1)
         assert dialog.compare_label.text().startswith("Before → after the deduplication pass")
+        assert "Glossary extraction – batch 2/5 dedup (parallel requests)" in dialog.compare_label.text()
         assert not dialog.restore_btn.isEnabled()  # not a saved file
         assert dialog.entry_tree.topLevelItemCount() == 1 and dialog.entry_tree.topLevelItem(0).text(3) == "Alicia"
-        dialog.operation_combo.setCurrentText("File versions (no deduplication passes)")
-        assert dialog.version_tree.topLevelItemCount() == 1 and dialog.restore_btn.isEnabled()
-        dialog.operation_combo.setCurrentText("Deduplication: glossary extraction")
+        # the stop: the glossary when the run started -> what it left behind; not restorable either
+        dialog.version_tree.clearSelection()
+        dialog.version_tree.topLevelItem(1).setSelected(True)
+        assert dialog.compare_label.text().startswith("The glossary when the run started → at the stop")
+        assert not dialog.restore_btn.isEnabled() and dialog.entry_tree.topLevelItemCount() == 2
+        # the What filter: live, every word, together with the kind filter
+        dialog.what_filter.setText("chunk 2/3")
+        assert whats() == ["Dedup · Refinement character chunk 2/3 (40 entries)"]
+        dialog.what_filter.setText("STOP graceful")
+        assert whats() == ["Stop · Extraction after batch 3/10 (graceful)"]
+        dialog.what_filter.setText("parallel requests")  # the full context matches too
+        assert whats() == ["Dedup · Extraction batch 2/5 (parallel)"]
+        dialog.what_filter.setText("extraction")
+        dialog.operation_combo.setCurrentText("Stops: all")
+        assert whats() == ["Stop · Extraction after batch 3/10 (graceful)"]
+        dialog.what_filter.clear()
+        dialog.operation_combo.setCurrentText("Dedup: chunks only")
+        assert whats() == ["Dedup · Refinement character chunk 2/3 (40 entries)"]
+        dialog.operation_combo.setCurrentText("Hide chunk versions")
+        assert len(whats()) == 3 and not any("chunk" in what for what in whats())
+        dialog.operation_combo.setCurrentText("File versions only")
+        assert whats() == ["Tracking started"] and dialog.restore_btn.isEnabled()
+        dialog.operation_combo.setCurrentText("Dedup: Extraction")
         assert dialog.version_tree.topLevelItemCount() == 1
     finally:
         dialog.close()

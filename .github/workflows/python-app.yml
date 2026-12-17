@@ -151,6 +151,7 @@ jobs:
           tests/test_glossary_dedup_history.py \
           tests/test_glossary_dedup_history_extraction.py \
           tests/test_glossary_dedup_history_minimal.py \
+          tests/test_glossary_stop_chunk_history.py \
           tests/test_glossary_files.py \
           tests/test_glossary_backups.py \
           tests/test_parallel_epub_core.py \

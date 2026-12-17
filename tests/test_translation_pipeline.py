@@ -133,6 +133,23 @@ EDITS = {
                                             "                        glossary_path=output_file,\n"
                                             '                        history_operation="dedup_image_glossary",\n'
                                             '                        history_context=f"Image glossary – final dedup ({processed} image(s))",\n', 1),
+                                           # 2026-12-17: a stop that ends the run is a diff history version
+                                           ("            all_glossary_entries = []\n",
+                                            "            all_glossary_entries = []\n"
+                                            "            run_stop = _image_glossary_run_stop(output_dir, folder_name)  # the diff history's stop version\n", 1),
+                                           ('                    self.append_log("⏹️ Glossary extraction stopped by user")\n',
+                                            '                    self.append_log("⏹️ Glossary extraction stopped by user")\n'
+                                            '                    run_stop.where = f"before image {i+1}/{len(image_files)}"\n', 1),
+                                           ('                        self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")\n'
+                                            "                        return False\n",
+                                            '                        self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")\n'
+                                            '                        run_stop.record(f"after image {i+1}/{len(image_files)}")\n'
+                                            "                        return False\n", 1),
+                                           ("                \n                return True\n",
+                                            "                \n"
+                                            "                if self.stop_requested:  # a stop ended the run: what it left behind\n"
+                                            "                    run_stop.record()\n"
+                                            "                return True\n", 1),
         # 2026-11-06: an image without names (the reply is only the CSV header, or []) is a completed
         # image with 0 entries, and a folder whose images all finished that way is a completed extraction
         ("                                from extract_glossary_from_epub import parse_api_response\n",

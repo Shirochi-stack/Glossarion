@@ -34,6 +34,11 @@ def test_extraction_main_records_every_dedup_pass(monkeypatch, tmp_path, batch):
     if batch:
         assert any(c.startswith("Glossary extraction – batch 1/3 dedup") and "parallel requests" in c for c in contexts)
         assert any(c.startswith("Glossary extraction – batch 3/3 dedup") for c in contexts)
+        # each parallel request is its own version, numbered by its batch and chapter
+        chunks = [row for row in rows if row.get("chunk")]
+        assert chunks and all(" chapter " in row["context"] for row in chunks)
+        assert {row["chunk"].split(":")[0] for row in chunks} == {"1/3", "2/3", "3/3"}
+        assert len({row["chunk"] for row in chunks}) == len(chunks)
     else:
         assert "Glossary extraction – chapter 26 dedup (sequential)" in contexts
         assert "Glossary extraction – chapter 28 dedup (sequential)" in contexts

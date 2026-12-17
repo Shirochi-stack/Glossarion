@@ -812,12 +812,57 @@ def _recorded_dedupe(kind, first, second, glossary_path, log, context):
         operation="dedup_unified", context=context)
 
 
-def _write(entries, json_path):
+def _write(entries, json_path, history_context=""):
+    """Write the unified glossary; with ``history_context`` ("merge from <book>") it is a named version in
+    the unified glossary's diff history (an outside edit since the last version is recorded first, so it
+    stays apart from the merge). Tracking off: no history work."""
     extractor = _extractor()
     os.makedirs(os.path.dirname(json_path) or ".", exist_ok=True)
+    history_path = _history_before_write(json_path) if history_context else None
     with extractor._environment_overrides(_WRITE_OVERRIDES):
         extractor.save_glossary_json(entries, json_path)
         extractor.save_glossary_csv(entries, json_path)
+    if history_path:
+        try:
+            import glossary_history
+            glossary_history.record(history_path, "unified", None, context=history_context)
+        except Exception:
+            pass
+
+
+def _history_before_write(json_path):
+    """The diff history file of a unified glossary about to be written (its outside edits recorded first),
+    or None when tracking is off. Never raises."""
+    try:
+        import glossary_history
+        history_path = glossary_history.glossary_file_for(json_path)
+        if not glossary_history.dedup_tracking(history_path):
+            return None
+        glossary_history.catch_up(history_path, None)
+        return history_path
+    except Exception:
+        return None
+
+
+def _book_name(path):
+    """A book glossary's book: its folder's name (``Glossary/<Book>/<Book>_glossary.csv``)."""
+    if not path:
+        return "this book"
+    folder = os.path.basename(os.path.dirname(os.path.abspath(str(path))))
+    return folder or os.path.splitext(os.path.basename(str(path)))[0]
+
+
+def _record_unified_stop(group_key, csv_path, before, where):
+    """A unified merge or rebuild a stop ended: the unified glossary before it -> what it left behind."""
+    try:
+        import glossary_history
+        if not glossary_history.dedup_tracking(csv_path):
+            return
+        glossary_history.record_stop(csv_path, before, _strip_non_shareable(load_entries(csv_path)),
+                                     operation="stop_unified", source=f"Unified glossary [{group_key}]",
+                                     where=where)
+    except Exception:
+        pass
 
 
 def _remove_quiet(path):
@@ -1234,21 +1279,34 @@ def _rebuild_locked(shared_dir, key, current_entries, current_path, log, force, 
                 group_key = key
             else:
                 group_key = folder_key("all", target) if combine_all else folder_key(language, target)
-            by_group.setdefault(group_key, []).extend(entries)
-        for group_key, entries in by_group.items():
+            by_group.setdefault(group_key, []).append((path, entries))
+        for group_key, books in by_group.items():
             _g_folder, g_json, g_csv, g_state = unified_paths(shared_dir, group_key)
             existing = _strip_non_shareable(load_entries(g_csv))
             log(
-                f"📚 Unified glossary [{group_key}]: merging {len(entries):,} entries from changed "
-                f"books into {len(existing):,} existing unified entries…"
+                f"📚 Unified glossary [{group_key}]: merging {sum(len(e) for _p, e in books):,} entries from "
+                f"{len(books)} changed book(s) into {len(existing):,} existing unified entries…"
             )
-            merged = _recorded_dedupe(
-                "merge", entries, existing, g_csv, log,
-                f"Unified glossary [{group_key}] – merge dedup ({len(entries):,} entries from changed books)")
-            if not merged:
+            # One merge (and one diff history version) per book. Last book first: a book merged later
+            # replaces the rows it matches, so the first book still wins conflicts as in one combined merge.
+            merged = existing
+            group_before = existing
+            for path, entries in reversed(books):
+                book = _book_name(path)
+                try:
+                    result = _recorded_dedupe(
+                        "merge", entries, merged, g_csv, log,
+                        f"Unified glossary [{group_key}] – merge dedup from {book} ({len(entries):,} entries)")
+                except _DedupeStopped:
+                    _record_unified_stop(group_key, g_csv, group_before, f"during the merge from {book}")
+                    raise
+                if not result:
+                    continue
+                merged = result
+                with _LOCK:
+                    _write(merged, g_json, f"merge from {book}")
+            if merged is existing:
                 continue
-            with _LOCK:
-                _write(merged, g_json)
             group_state = _load_state(g_state)
             group_state.update({
                 "signature": _signature(group_key, combine_all),
@@ -1295,13 +1353,18 @@ def _rebuild_locked(shared_dir, key, current_entries, current_path, log, force, 
             f"combined from {book_counts.get(group_key, 0)} book glossaries…"
         )
         _g_folder, g_json, g_csv, g_state = unified_paths(shared_dir, group_key)
-        deduped = _recorded_dedupe(
-            "full", entries, None, g_csv, log,
-            f"Unified glossary [{group_key}] – rebuild dedup ({book_counts.get(group_key, 0)} book glossaries)")
+        try:
+            deduped = _recorded_dedupe(
+                "full", entries, None, g_csv, log,
+                f"Unified glossary [{group_key}] – rebuild dedup ({book_counts.get(group_key, 0)} book glossaries)")
+        except _DedupeStopped:
+            _record_unified_stop(group_key, g_csv, _strip_non_shareable(load_entries(g_csv)),
+                                 f"during the full rebuild ({book_counts.get(group_key, 0)} books)")
+            raise
         if not deduped:
             continue
         with _LOCK:
-            _write(deduped, g_json)
+            _write(deduped, g_json, f"full rebuild ({book_counts.get(group_key, 0)} books)")
         _save_state(g_state, {
             "signature": _signature(group_key, combine_all),
             "inputs": inputs,
@@ -1402,13 +1465,18 @@ def _merge_book_locked(shared_dir, key, book_entries, book_path, log):
         f"📚 Unified glossary [{key}]: merging {len(book):,} entries from this book into "
         f"{len(existing):,} existing unified entries…"
     )
-    deduped = _recorded_dedupe(
-        "merge", book, existing, csv_path, log,
-        f"Unified glossary [{key}] – this book's merge dedup ({len(book):,} book entries)")
+    book_name = _book_name(on_disk or book_path)
+    try:
+        deduped = _recorded_dedupe(
+            "merge", book, existing, csv_path, log,
+            f"Unified glossary [{key}] – this book's merge dedup ({book_name}, {len(book):,} book entries)")
+    except _DedupeStopped:
+        _record_unified_stop(key, csv_path, existing, f"during this book's merge ({book_name})")
+        raise
     if not deduped:
         return False
     with _LOCK:
-        _write(deduped, json_path)
+        _write(deduped, json_path, f"this book's merge ({book_name})")
     if book_key:
         inputs[book_key] = book_fp
     state.update({

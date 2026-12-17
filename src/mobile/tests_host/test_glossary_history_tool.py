@@ -327,14 +327,62 @@ def test_a_dedup_pass_shows_its_context_and_its_own_diff(tmp_path):
         session.page.update()
         await screen.open()
         newest = screen.rows[0]
-        assert newest["label"].endswith("Glossary refinement – character entries dedup (2/2 chunks)")
+        assert newest["label"] == "Dedup · Refinement character entries (2/2 chunks)"  # every fact once
         assert screen.selected == [newest["id"]] and screen.restore_button.disabled is True
         assert screen.what.startswith("Before → after the deduplication pass")
+        assert "Glossary refinement – character entries dedup (2/2 chunks)" in screen.what  # the full context
         assert [(c["kind"], c["translated"]) for c in screen.result["changes"]] == [("removed", "Kim Cheolsu")]
         assert await screen.restore() is None
-        screen.operation.value = "Deduplication: glossary refinement"
+        screen.operation.value = "Dedup: Refinement"
         await screen.fill_versions()
         assert screen.shown_ids == [newest["id"]]
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_the_what_filter_and_a_stop_version(tmp_path):
+    """Filter What… keeps the versions whose title or full context has every typed word, live, together
+    with the kind dropdown; a stop (glossary_history.record_stop) shows run start -> stop, not restorable."""
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools import glossary_history as tool
+
+    path = _with_history(tmp_path)
+    on = {gh.SETTING: True}
+    first = [{"type": "character", "raw_name": "김철수", "translated_name": "Kim Cheolsu"}]
+    gh.record_dedup(str(path), first, first, on, operation="dedup_auto_glossary",
+                    context="Translation auto-glossary (Minimal) – chunk 2/3 (1 entries, parallel)", chunk="2/3")
+    gh.record_stop(str(path), first, first + [{"type": "term", "raw_name": "마나", "translated_name": "Mana"}], on,
+                   operation="stop_extraction", source="Glossary extraction", where="after batch 3/10",
+                   reason="graceful stop")
+
+    async def scenario():
+        _conn, session = _tb()._fake_session("android")
+        ctx = _ctx(session.page)
+        fid = tool.open_history(ctx, str(path))
+        screen = tool.GlossaryHistoryScreen(parse_route(f"/tools/glossary-history?out={fid}"), ctx)
+        session.page.views[0].controls.append(screen.get_body())
+        session.page.update()
+        await screen.open()
+        labels = {row["id"]: row["label"] for row in screen.rows}
+        stop = screen.rows[0]
+        assert stop["label"] == "Stop · Extraction after batch 3/10 (graceful)"
+        assert screen.restore_button.disabled is True and screen.what.startswith("The glossary when the run started")
+        assert [c["kind"] for c in screen.result["changes"]] == ["added"]
+        screen.what_filter.value = "chunk 2/3"
+        await screen.fill_versions()
+        assert [labels[i] for i in screen.shown_ids] == ["Dedup · Auto-glossary chunk 2/3 (1 entries, parallel)"]
+        screen.what_filter.value = "graceful STOP"
+        await screen.fill_versions()
+        assert screen.shown_ids == [stop["id"]]
+        screen.what_filter.value = ""
+        screen.operation.value = "Hide chunk versions"
+        await screen.fill_versions()
+        assert len(screen.shown_ids) == 3 and all("chunk" not in labels[i] for i in screen.shown_ids)
+        screen.operation.value = "Stops: all"
+        screen.what_filter.value = "extraction"
+        await screen.fill_versions()
+        assert screen.shown_ids == [stop["id"]]
 
     asyncio.run(scenario())
 
