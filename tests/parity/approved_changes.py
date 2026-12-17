@@ -9188,6 +9188,19 @@ APPROVED = (
             **{env: ("0", "1") for env in _STREAMING_ENVS},
         },
     },
+    {
+        "date": "2026-12-17",
+        "what": "Glossary Editor header: column borders show the resize cursor (a fixed pointing-hand cursor hid it, so "
+                "the columns looked not resizable). Owner: \"the glossary editor columns are not resizable in pyside6\"",
+        "source": {
+            "src/GlossaryManager_GUI.py": [
+                ("        self.glossary_tree.header().viewport().setCursor(Qt.PointingHandCursor)\n",
+                 "        from qt_widget_helpers import HeaderResizeCursor; "
+                 "self._glossary_header_cursor = HeaderResizeCursor(self.glossary_tree.header())\n"),
+            ],
+        },
+        "values": {},
+    },
 )
 
 

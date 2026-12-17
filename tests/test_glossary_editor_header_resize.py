@@ -1,4 +1,4 @@
-"""Glossary Editor columns: the header shows the resize cursor on column borders and a drag resizes the column.
+﻿"""Glossary Editor columns: the header shows the resize cursor on column borders and a drag resizes the column.
 
 The Qt part runs in its own process: timers other test files leave queued would fire inside this event loop."""
 import os
@@ -16,7 +16,7 @@ CHECK = textwrap.dedent("""
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QTreeWidget
-    import GlossaryManager_GUI as gm
+    from qt_widget_helpers import HeaderResizeCursor
 
     app = QApplication([])
     tree = QTreeWidget()
@@ -24,7 +24,7 @@ CHECK = textwrap.dedent("""
     tree.setHeaderLabels(["#", "Raw Name", "Translated Name", "Description"])
     header = tree.header()
     header.setSectionsClickable(True)
-    gm._HeaderResizeCursor(header)
+    HeaderResizeCursor(header)
     tree.resize(800, 300)
     tree.show()
     QTest.qWaitForWindowExposed(tree)
