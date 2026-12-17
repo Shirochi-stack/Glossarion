@@ -212,11 +212,15 @@ class GlossaryHistoryScreen(Screen):
                                            prefix_icon=ft.Icons.MANAGE_SEARCH, key="gh-version-search", expand=True,
                                            on_submit=lambda e: self.ctx.spawn(self.search_versions()),
                                            on_change=self._on_version_search_change)
+        # the What filter: live as you type, together with the kind dropdown and the name / value search
+        self.what_filter = ft.TextField(hint_text="Filter What…", dense=True, prefix_icon=ft.Icons.FILTER_LIST,
+                                        key="gh-what-filter", expand=True,
+                                        on_change=lambda e: self.ctx.spawn(self.fill_versions()))
         self.version_list = ft.Column(spacing=2, key="gh-versions")
         self.version_count = hint_text("", key="gh-version-count")
         versions = SectionCard(title="Versions", icon="LIST", children=[
             self.operation, switch_row(self.hide_empty, "Hide versions without entry changes", key="gh-hide-row"),
-            ft.Row([self.version_search]), self.version_list, self.version_count,
+            ft.Row([self.what_filter]), ft.Row([self.version_search]), self.version_list, self.version_count,
             hint_text("Tap a version to see what it changed; long-press a second one to compare the two."),
         ], key="gh-versions-card")
         # diff
@@ -364,8 +368,10 @@ class GlossaryHistoryScreen(Screen):
     # ---- versions -------------------------------------------------------------------------------------------
 
     def _version_kept(self, row: dict) -> bool:
-        wanted = _gh().OPERATION_FILTERS.get(self.operation.value or "")
-        if wanted and row.get("operation") not in wanted:
+        gh = _gh()
+        if not gh.in_filter(row, self.operation.value or ""):
+            return False
+        if not gh.what_matches(row, self.what_filter.value or ""):
             return False
         if self.hide_empty.value and not (row.get("added") or row.get("removed") or row.get("modified")):
             return False
@@ -419,6 +425,8 @@ class GlossaryHistoryScreen(Screen):
         counts = [ft.TextSpan(f"{KIND_MARKS[kind]}{row.get(kind, 0)}  ", style=ft.TextStyle(
             color=KIND_COLOURS[kind] if row.get(kind) else ft.Colors.ON_SURFACE_VARIANT, weight=ft.FontWeight.W_600))
             for kind in gh.CHANGE_KINDS]
+        # one line, every fact once ("Dedup · Extraction batch 3/12 (4 files, parallel)"); the comparison
+        # header has the full context
         what = row["label"] + (f" (from {row['note']})" if row.get("note") else "")
         return ft.Container(
             content=ft.Column([
@@ -426,7 +434,7 @@ class GlossaryHistoryScreen(Screen):
                         ft.Text(spans=counts, theme_style=ft.TextThemeStyle.BODY_SMALL)], spacing=6,
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ft.Text(f"{what} · {row.get('entries', 0)} entries", theme_style=ft.TextThemeStyle.BODY_SMALL,
-                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
             ], spacing=2, tight=True),
             padding=ft.Padding.symmetric(horizontal=10, vertical=6), border_radius=tokens.RADII["chip"],
             bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else None,
@@ -447,7 +455,7 @@ class GlossaryHistoryScreen(Screen):
 
     def _labels(self) -> dict:
         gh = _gh()
-        return {row["id"]: f"{gh.format_time(row['time'])} ({row['label']})" for row in self.rows}
+        return {row["id"]: f"{gh.format_time(row['time'])} ({row['full_label']})" for row in self.rows}
 
     async def show_selected(self) -> dict:
         """Compare the selection (on the io pool), then fill the filters and the view."""
@@ -456,7 +464,9 @@ class GlossaryHistoryScreen(Screen):
         gen = self._gen
         order = [row["id"] for row in self.rows]
         ids = sorted((i for i in self.selected if i in order), key=order.index)
-        self.restore_button.disabled = len(ids) != 1
+        by_id = {row["id"]: row for row in self.rows}
+        # a deduplication pass or a stop is not a saved file: nothing to restore
+        self.restore_button.disabled = len(ids) != 1 or gh.is_pass(by_id.get(ids[0]))
         self.base.disabled = len(ids) != 1
         context = next((n for k, _t, n in CONTEXT_CHOICES if k == self.context.value), 3)
         labels = self._labels()
@@ -479,9 +489,7 @@ class GlossaryHistoryScreen(Screen):
                 log.exception("comparing the versions failed")
                 result, what = {"changes": [], "lines": []}, f"Could not compare: {exc}"
             if not what:
-                older = result.get("older")
-                what = (f"{labels.get(older, older)} → {labels[newer]}" if older
-                        else f"{labels[newer]}: the first version")
+                what = gh.comparison_title(result, labels, newer)
         if gen != self._gen:
             return self.result
         self.result, self.what = result, what
@@ -698,7 +706,7 @@ class GlossaryHistoryScreen(Screen):
         if len(self.selected) != 1:
             return None
         row = next((r for r in self.rows if r["id"] == self.selected[0]), None)
-        if row is None:
+        if row is None or gh.is_pass(row):  # a deduplication pass or a stop is not a saved file
             return None
         when = gh.format_time(row["time"])
         answer = await ask(self.ctx, "Restore this version?",

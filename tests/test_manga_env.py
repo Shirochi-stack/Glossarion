@@ -271,9 +271,19 @@ def test_moved_method_is_the_legacy_text(module, class_name, name):
         # multi-instance: the Stop's "end every child process" sweep spares the instance processes
         assert new.count(_INSTANCE_SWEEP[1]) == 1
         assert new.replace(_INSTANCE_SWEEP[1], _INSTANCE_SWEEP[0]) == legacy[name]
+    elif name == "_generate_manga_glossary_from_ocr_pages":
+        # 2026-12-17: the generation dedup is a glossary diff history version, named by its context
+        assert new.count(_MANGA_DEDUP_HISTORY) == 1
+        assert new.replace(_MANGA_DEDUP_HISTORY, "") == legacy[name]
     else:
         assert new == legacy[name]
 
+
+#: The lines the glossary diff history added to the manga glossary's dedup call.
+_MANGA_DEDUP_HISTORY = (
+    '                        history_operation="dedup_manga",\n'
+    '                        history_context=f"Manga glossary – generation dedup ({len(entries)} entries)",\n'
+)
 
 #: The one owner-requested change of MangaRunMixin._stop_translation since the move: (legacy, now).
 _INSTANCE_SWEEP = (

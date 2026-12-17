@@ -494,7 +494,8 @@ def is_image_input_unsupported_error(error):
     return any(pattern.search(text) for pattern in _IMAGE_INPUT_UNSUPPORTED_PATTERNS)
 
 
-def send_image_glossary_request(send_fn, messages, image_path, image_base64, log=print, stop_check=None):
+def send_image_glossary_request(send_fn, messages, image_path, image_base64, log=print, stop_check=None,
+                                history_path=None):
     """Send the glossary request for one image, chunking a tall image the way translation does.
 
     ``send_fn(messages, image_base64)`` makes one API call (the glossary pipeline passes its
@@ -507,6 +508,7 @@ def send_image_glossary_request(send_fn, messages, image_path, image_base64, log
     entities (empty answer, header-only CSV, empty list) adds nothing; it is not a failure.
     An immediate stop (``stop_check()``) ends the image before its next chunk request; a graceful
     stop lets the image finish, since glossary progress is kept per image.
+    ``history_path``: the glossary whose diff history records that chunk merge's dedup pass.
     """
     (width, height), chunk_ranges, chunks_base64 = split_tall_image_for_glossary(image_path, log=log)
     if len(chunks_base64) <= 1:
@@ -524,6 +526,10 @@ def send_image_glossary_request(send_fn, messages, image_path, image_base64, log
     from extract_glossary_from_epub import parse_api_response, skip_duplicate_entries
 
     entries = []
+    import glossary_history  # each chunk is its own diff history version (when tracking is on)
+    chunk_history = glossary_history.glossary_file_for(history_path) if history_path else None
+    if chunk_history and not glossary_history.dedup_tracking(chunk_history):
+        chunk_history = None
     for index, chunk_base64 in enumerate(chunks_base64, start=1):
         if index > 1 and _force_stop_requested(stop_check):
             raise UnifiedClientError("Glossary extraction stopped by user")
@@ -536,8 +542,17 @@ def send_image_glossary_request(send_fn, messages, image_path, image_base64, log
         ]
         if not chunk_entries:
             log(f"      \u2139\ufe0f Chunk {index}/{num_chunks}: no entries")
+        if chunk_history:
+            glossary_history.record_dedup(
+                chunk_history, list(entries), entries + chunk_entries, operation="dedup_image_glossary",
+                context=(f"Image glossary – {os.path.basename(image_path)} chunk {index}/{num_chunks} "
+                         f"({len(chunk_entries)} entries)"),
+                chunk=f"{index}/{num_chunks}")
         entries.extend(chunk_entries)
-    merged = skip_duplicate_entries(entries) if len(entries) > 1 else entries
+    merged = skip_duplicate_entries(
+        entries, history_operation="dedup_image_glossary", history_path=history_path,
+        history_context=(f"Image glossary – {os.path.basename(image_path)} chunk merge dedup "
+                         f"({num_chunks} chunks)")) if len(entries) > 1 else entries
     log(f"      \U0001f517 Merged {len(entries)} chunk entries into {len(merged)} unique entries")
     return json.dumps(merged, ensure_ascii=False)
 
@@ -3553,6 +3568,7 @@ class ImageTranslator(ImageChunkPlanner):
                     "in_progress",
                     progress_path=progress_path,
                 )
+            run_stop = self._vision_glossary_run_stop_for(json_path)  # the diff history's stop version
             response = send_text_with_interrupt(
                 self.client,
                 messages,
@@ -3583,6 +3599,7 @@ class ImageTranslator(ImageChunkPlanner):
                     "failed",
                     progress_path=progress_path,
                 )
+                run_stop.record("during a page's glossary request")
                 return self._find_vision_glossary_file()
 
             parsed = glossary_extractor.parse_api_response(raw or "")
@@ -3616,6 +3633,8 @@ class ImageTranslator(ImageChunkPlanner):
                     existing + valid,
                     output_dir=glossary_dir,
                     glossary_path=json_path,
+                    history_operation="dedup_vision_ocr",
+                    history_context=f"Vision OCR auto glossary – page dedup ({len(valid)} new entries)",
                 )
                 glossary_extractor.save_glossary_json(deduped, json_path)
                 glossary_extractor.save_glossary_csv(deduped, json_path)
@@ -3636,8 +3655,25 @@ class ImageTranslator(ImageChunkPlanner):
                     self._update_vision_ocr_glossary_progress_locked(glossary_extractor, json_path, progress_refs, "failed", progress_path=progress_path)
             except Exception:
                 pass
+            try:
+                if check_stop_fn and check_stop_fn() and getattr(self, "_vision_glossary_run_stop", None):
+                    self._vision_glossary_run_stop.record("during a page's glossary request")
+            except Exception:
+                pass
             print(f"   ⚠️ Vision OCR auto glossary failed: {e}")
             return self._find_vision_glossary_file()
+
+    def _vision_glossary_run_stop_for(self, json_path):
+        """This translator's Vision OCR auto glossary stop tracker (glossary_history.RunStop), made at its first
+        page request: a stop records the glossary then -> what the run left behind. Tracking off: inert."""
+        import glossary_history
+        target = glossary_history.glossary_file_for(json_path)
+        with self.__class__._vision_ocr_glossary_file_lock:
+            run_stop = getattr(self, "_vision_glossary_run_stop", None)
+            if run_stop is None or run_stop.path != target:
+                run_stop = glossary_history.RunStop(target, "stop_vision_ocr", "Vision OCR auto glossary")
+                self._vision_glossary_run_stop = run_stop
+        return run_stop
 
     def _image_to_bytes_with_compression(self, img):
         """Convert PIL Image to bytes with compression settings applied"""
