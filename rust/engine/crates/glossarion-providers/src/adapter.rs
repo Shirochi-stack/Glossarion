@@ -1006,7 +1006,9 @@ impl OpenAiCompatibleAdapter {
             let Some(chunk_res) = chunk_opt else {
                 break;
             };
-            let bytes = chunk_res?;
+            // A reset or body error part way through the stream: the request failed, and the
+            // message names the dropped connection so dispatch retries it.
+            let bytes = chunk_res.map_err(|e| anyhow!("Stream connection dropped part way: {e:#}"))?;
             line_buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(nl) = line_buf.find('\n') {
                 let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
@@ -1134,6 +1136,13 @@ impl OpenAiCompatibleAdapter {
         }
 
         let text = extract_thinking_and_content(&content_acc).0;
+        // PySide6 parity (unified_api_client.py, OpenAI-compatible stream): a stream that ends with
+        // no finish_reason is "incomplete", i.e. truncated. An empty answer keeps no finish_reason,
+        // so the empty-response and "Unknown Finish as Prohibited" checks still see it.
+        let finish_reason = match finish_reason {
+            None if !text.trim().is_empty() => Some("incomplete".to_string()),
+            other => other,
+        };
         Ok(CompletionResponse {
             text,
             thinking_text: thinking_acc,
@@ -1554,7 +1563,9 @@ impl AnthropicNativeAdapter {
             let Some(chunk_res) = chunk_opt else {
                 break;
             };
-            let bytes = chunk_res?;
+            // A reset or body error part way through the stream: the request failed, and the
+            // message names the dropped connection so dispatch retries it.
+            let bytes = chunk_res.map_err(|e| anyhow!("Stream connection dropped part way: {e:#}"))?;
             line_buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(nl) = line_buf.find('\n') {
                 let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
@@ -2113,7 +2124,9 @@ impl GeminiNativeAdapter {
             let Some(chunk_res) = chunk_opt else {
                 break;
             };
-            let bytes = chunk_res?;
+            // A reset or body error part way through the stream: the request failed, and the
+            // message names the dropped connection so dispatch retries it.
+            let bytes = chunk_res.map_err(|e| anyhow!("Stream connection dropped part way: {e:#}"))?;
             line_buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(nl) = line_buf.find('\n') {
                 let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
