@@ -1473,7 +1473,7 @@ class InteractiveImagesScreen(Screen):
         core = _core()
         refs = core.load_references(folder)
         path = self.glossary_in_use()
-        entries = core.load_glossary_entries(folder, path) if path else []
+        entries = core.load_glossary_entries(folder, path, config=self.ctx.config_snapshot()) if path else []
         thumbs = dict(self.thumbs)
         base = core.interactive_dir(folder)
         for rels in (refs.get("characters") or {}).values():

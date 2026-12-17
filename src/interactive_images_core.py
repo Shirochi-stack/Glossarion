@@ -2629,7 +2629,7 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
                 "the book's glossary characters, each with a gender only when it is confident.")
         else:
             glossary = find_book_glossary(output_dir, owner)
-            entries = load_glossary_entries(output_dir, glossary) if glossary else []
+            entries = load_glossary_entries(output_dir, glossary, config=config) if glossary else []
             names = character_names(entries, load_references(output_dir))
             tracker = load_gender_tracker(output_dir, glossary) if settings.include_gender else {}
             genders = character_genders(entries, tracker) if settings.include_gender else {}
@@ -2909,6 +2909,7 @@ def relevant_glossary_entries_text(entries, scene, scene_prompt, settings):
             continue
         seen.add(display.casefold())
         lines.append(glossary_entry_line(display, entry.get('description'), settings))
+        lines += [line for line in folded_entry_lines([entry], settings) if line not in lines]  # its other names
     return '\n'.join(lines)
 
 
@@ -3123,12 +3124,115 @@ def character_entries(entries, name):
 
 def character_entry_text(entries, name, settings):
     """``{glossary_entry}``: the character's glossary line (the entry with a description wins); '' when the
-    glossary has no such entry (or the line text is empty)."""
+    glossary has no such entry (or the line text is empty). A character whose other names were folded into it
+    (:func:`merge_same_character_entries`) gets one more line per other name's glossary entry."""
     found = character_entries(entries, name)
     if not found:
         return ''
     entry = next((e for e in found if _norm_space(e.get('description'))), found[0])
-    return glossary_entry_line(name, entry.get('description'), settings)
+    line = glossary_entry_line(name, entry.get('description'), settings)
+    if not line:
+        return ''
+    lines = [line]
+    for other in folded_entry_lines(found, settings):
+        if other not in lines:
+            lines.append(other)
+    return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# One character under several glossary entries (the relations tracker's same-character links)
+# ---------------------------------------------------------------------------------------------
+
+#: The key a merged main entry keeps its other names' glossary entries under (never written to a file).
+SAME_CHARACTER_ENTRIES = '_same_character_entries'
+
+
+def same_character_tracker(glossary_path, config=None):
+    """The relations tracker beside ``glossary_path`` when the Relations Tracker is on (``config``: an owner config
+    or settings snapshot; None reads the environment) and the tracker links names of one character; None
+    otherwise (the glossary is then used as it is)."""
+    if not glossary_path:
+        return None
+    try:
+        import relations_tracking as rt
+    except Exception:
+        return None
+    if not rt.tracking_enabled(dict(config) if hasattr(config, 'keys') else None):
+        return None
+    path = rt.tracker_path_for_glossary(str(glossary_path))
+    if not path or not os.path.isfile(path):
+        return None
+    tracker = rt.read_tracker(path)
+    return tracker if tracker and rt.same_character_pairs(tracker) else None
+
+
+def merge_same_character_entries(entries, tracker):
+    """``entries`` with each same-character group of the relations ``tracker`` folded into its main name's entry
+    (``relations_tracking.same_character_groups``): the other names' entries leave the list, their translated
+    names, raw names and aliases become aliases of the main entry, and the main entry keeps them under
+    :data:`SAME_CHARACTER_ENTRIES` (their descriptions go into its profile request). An other name the glossary
+    does not list adds the names the tracker knows. A group whose main name is not in the glossary is left as
+    it is. Without a tracker (or links) the entries come back unchanged; the entries given are not changed."""
+    entries = list(entries or ())
+    if not tracker:
+        return entries
+    import relations_tracking as rt
+
+    groups = rt.same_character_groups(tracker)
+    if not groups:
+        return entries
+    index = {}
+    for position, entry in enumerate(entries):
+        key = rt.tracker_key(entry.get('raw_name'))
+        if key:
+            index.setdefault(key, position)
+    known = tracker.get('entries') if isinstance(tracker.get('entries'), dict) else {}
+    out = list(entries)
+    dropped = set()
+    for main, aliases in groups.items():
+        position = index.get(main)
+        if position is None:
+            continue
+        merged = dict(entries[position])
+        own = {_norm_space(s).casefold() for s in (merged.get('translated_name'), merged.get('raw_name')) if s}
+        names = [a for a in (merged.get('aliases') or ()) if _norm_space(a)]
+        folded = list(merged.get(SAME_CHARACTER_ENTRIES) or ())
+
+        def add(spelling):
+            spelling = _norm_space(spelling)
+            if spelling and spelling.casefold() not in own and all(spelling.casefold() != n.casefold() for n in names):
+                names.append(spelling)
+
+        for alias in aliases:
+            spot = index.get(alias)
+            if spot is not None and spot != position:
+                other = entries[spot]
+                for spelling in (other.get('translated_name'), other.get('raw_name'), *(other.get('aliases') or ())):
+                    add(spelling)
+                folded.append(other)
+                dropped.add(spot)
+            elif spot is None:
+                item = known.get(alias) if isinstance(known.get(alias), dict) else {}
+                for spelling in (item.get('translated_name'), item.get('raw_name')):
+                    add(spelling)
+        merged['aliases'] = names
+        if folded:
+            merged[SAME_CHARACTER_ENTRIES] = folded
+        out[position] = merged
+    return [entry for position, entry in enumerate(out) if position not in dropped]
+
+
+def folded_entry_lines(found, settings):
+    """The glossary lines of the other names folded into the entries ``found`` (:data:`SAME_CHARACTER_ENTRIES`)."""
+    lines = []
+    for entry in found or ():
+        for other in entry.get(SAME_CHARACTER_ENTRIES) or ():
+            name = _norm_space(other.get('translated_name') or other.get('raw_name'))
+            line = glossary_entry_line(name, other.get('description'), settings) if name else ''
+            if line and line not in lines:
+                lines.append(line)
+    return lines
 
 
 #: words of a name that are titles, ranks or descriptions, never a name part on their own ("Section Chief Kang"
@@ -3585,15 +3689,25 @@ def glossary_resolver(config):
         return None
 
 
-def load_glossary_entries(output_dir, path=None, owner=None):
+def load_glossary_entries(output_dir, path=None, owner=None, config=None):
+    """The entries of the book's glossary (``path``, else :func:`find_book_glossary`). With the Relations Tracker on
+    (``config``, else the owner's config, else the environment) the names its tracker links as one character are
+    folded into the main name's entry (:func:`merge_same_character_entries`): one character, one profile and one
+    reference sheet."""
     path = path or find_book_glossary(output_dir, owner)
     if not path:
         return []
     try:
         from glossary_usage import parse_glossary_file
-        return list(parse_glossary_file(path) or [])
+        entries = list(parse_glossary_file(path) or [])
     except Exception:
         return []
+    if config is None and owner is not None:
+        config = getattr(owner, 'config', None)
+    try:
+        return merge_same_character_entries(entries, same_character_tracker(path, config))
+    except Exception:
+        return entries
 
 
 __all__ = [name for name in dir() if not name.startswith('_') and name not in (

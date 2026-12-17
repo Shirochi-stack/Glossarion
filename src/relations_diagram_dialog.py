@@ -65,6 +65,7 @@ BACKGROUND = QColor("#1b1d21")
 EDGE_COLOR = QColor("#8b95a5")
 SELECTED_EDGE_COLOR = QColor("#e5e7eb")
 CHANGED_COLOR = QColor("#f59e0b")  # amber: the relation changed
+SAME_CHARACTER_COLOR = QColor("#2dd4bf")  # teal, dashed: two names of the same character
 LABEL_BG = QColor("#1b1d21")
 #: Above this many visible edges, labels are drawn only for the selected character's edges
 #: (the layout makes room for labels up to the same count).
@@ -1424,9 +1425,14 @@ class RelationsDiagramDialog(QDialog):
             mine = selected is not None and selected in (edge['a'], edge['b'])
             if mine:
                 related.update((edge['a'], edge['b']))
-            color = CHANGED_COLOR if edge.get('changed') else (SELECTED_EDGE_COLOR if mine else EDGE_COLOR)
-            width = 2.2 if edge.get('changed') else (2.0 if mine else 1.4)
-            line = self.scene.addLine(pa.x(), pa.y(), pb.x(), pb.y(), QPen(color, width))
+            same = bool(edge.get('same_character'))
+            color = (SAME_CHARACTER_COLOR if same else CHANGED_COLOR if edge.get('changed')
+                     else (SELECTED_EDGE_COLOR if mine else EDGE_COLOR))
+            width = 2.2 if edge.get('changed') or same else (2.0 if mine else 1.4)
+            pen = QPen(color, width)
+            if same:
+                pen.setStyle(Qt.DashLine)
+            line = self.scene.addLine(pa.x(), pa.y(), pb.x(), pb.y(), pen)
             line.setData(0, f"edge{_KEY_SEP}{edge['a']}{_KEY_SEP}{edge['b']}")
             line.setToolTip("\n".join(self._edge_tip_lines(edge)))
             line.setZValue(2 if mine else 1)
@@ -1456,7 +1462,7 @@ class RelationsDiagramDialog(QDialog):
             f"{len(self._node_items)} characters, {len(edges)} relations"
             + (f", {hidden} hidden" if hidden else "")
             + ("" if label_all else f" (labels shown for the Focus character only above {MAX_LABELLED_EDGES})")
-            + " · amber = changed · click a name to show only its relations"
+            + " · amber = changed · dashed = same character · click a name to show only its relations"
             + (" · right-click to edit" if self.can_edit() else "")
             + " · scroll to zoom, drag to pan")
         if focus in self._node_items:
@@ -1520,7 +1526,8 @@ class RelationsDiagramDialog(QDialog):
                 wrapped = narrow
         label = QGraphicsSimpleTextItem(wrapped)
         label.setFont(self._label_font)
-        label.setBrush(QBrush(color.lighter(125) if edge.get('changed') else QColor("#e5e7eb")))
+        label.setBrush(QBrush(color.lighter(125) if edge.get('changed') or edge.get('same_character')
+                              else QColor("#e5e7eb")))
         rect = label.boundingRect()
         width, height = rect.width() + LABEL_PADDING[0], rect.height() + LABEL_PADDING[1]
         cx, cy, _spot = relations_tracking.label_spot(
@@ -1739,6 +1746,12 @@ class RelationsDiagramDialog(QDialog):
         if view['show_gender']:
             parts += self._gender_html(node_id, raw)
         parts += self._description_html(node_id, raw)
+        groups = relations_tracking.same_character_groups(self.tracker)
+        main = relations_tracking.main_of(self.tracker, node_id, groups)
+        if main in groups:
+            others = ", ".join(html.escape(self._name(k)) for k in [main] + list(groups[main]) if k != node_id)
+            what = "Other names" if main == node_id else "Same character as"
+            parts.append(f"<p style='margin:0 0 8px 0;color:#2dd4bf'>{what}: {others}</p>")
         if not view['show_relations']:
             parts.append("<p style='color:#9ca3af'>Relations are switched off (the Relations box).</p>")
             self.history_panel.setHtml("".join(parts))
@@ -1808,6 +1821,7 @@ class RelationsDiagramDialog(QDialog):
         menu = self._menu()
         editable = self.can_edit()
         self._add_action(menu, "Add relation…", lambda: self.add_relation_for(node_id), editable)
+        self._add_action(menu, "Same character as…", lambda: self.same_character_for(node_id), editable)
         self._add_action(menu, "Edit description…", lambda: self.edit_description_for(node_id), editable)
         self._add_action(menu, "Set gender…", lambda: self.set_gender_for(node_id), editable)
         menu.addSeparator()
@@ -1822,6 +1836,19 @@ class RelationsDiagramDialog(QDialog):
         editable = self.can_edit()
         self._add_action(menu, "Edit relation…", lambda: self.edit_relation_between(a, b), editable)
         self._add_action(menu, "Delete relation", lambda: self.delete_relation_between(a, b), editable)
+        menu.addSeparator()
+        main = relations_tracking.same_character_main(self.tracker, a, b)
+        if main is None:
+            choices = menu.addMenu("Mark as same character")
+            choices.setStyleSheet(CONTEXT_MENU_STYLE)
+            choices.setEnabled(editable)
+            for own, other in ((a, b), (b, a)):
+                self._add_action(choices, f"Main name: {self._name(own)}",
+                                 lambda own=own, other=other: self.set_same_character_between(own, other), editable)
+        else:
+            alias = b if main == a else a
+            self._add_action(menu, "Not the same character",
+                             lambda: self.set_same_character_between(main, alias, False), editable)
         return menu
 
     def _on_item_menu(self, key, global_pos):
@@ -2044,16 +2071,21 @@ class RelationsDiagramDialog(QDialog):
         raw, label = str(name['raw_name']), str(name.get('label') or '')
         return raw, (label if label != raw else '')
 
-    def add_relation_for(self, node_id, other=None):
-        """Add a relation between ``node_id`` and a known name (or a new one typed in)."""
-        me = self._node(node_id)
+    def _other_picker(self, dialog, node_id, label, other=None):
+        """The edit dialogs' picker of another name (``other`` preselected): ``(combo, names)``."""
         names = self._name_choices(exclude=(node_id,))
-        dialog = _EditDialog(self, "Add relation", f"New relation for {me['label']}")
-        picker = dialog.combo("Other character:", [(self._choice_text(n), n['raw_name']) for n in names],
+        picker = dialog.combo(label, [(self._choice_text(n), n['raw_name']) for n in names],
                               editable=True, placeholder="Pick a name, or type a new one")
         if other:
             index = picker.findData(self._node(other)['raw_name'])
             picker.setCurrentIndex(index)
+        return picker, names
+
+    def add_relation_for(self, node_id, other=None):
+        """Add a relation between ``node_id`` and a known name (or a new one typed in)."""
+        me = self._node(node_id)
+        dialog = _EditDialog(self, "Add relation", f"New relation for {me['label']}")
+        picker, names = self._other_picker(dialog, node_id, "Other character:", other)
         label = dialog.line(f"What they are to {me['label']}:", placeholder="e.g. Older Brother")
         reverse = dialog.line(f"What {me['label']} is to them:", placeholder="e.g. Younger Sister")
         chapter = dialog.spin("From chapter:", self.edit_chapter() or 1)
@@ -2109,6 +2141,31 @@ class RelationsDiagramDialog(QDialog):
             t, na['raw_name'], nb['raw_name'], label_ab, label_ba, old_ab=old_ab, old_ba=old_ba,
             chapter=number, translated_a=na['translated'], translated_b=nb['translated']),
             f"edit relation {na['label']} – {nb['label']}")
+
+    def same_character_for(self, node_id, other=None):
+        """Link ``node_id`` as another name (an alias) of a name picked here, which becomes the main name."""
+        me = self._node(node_id)
+        dialog = _EditDialog(self, "Same character", f"{me['label']} is another name of…")
+        picker, names = self._other_picker(dialog, node_id, "Main name:", other)
+        dialog.note(f"{me['label']} becomes another name of the name picked here (the main name). "
+                    "Interactive Images makes one profile and one reference sheet for them.")
+        self._last_dialog = dialog
+        if not self._exec(dialog):
+            return None
+        main_raw, main_translated = self._picked_name(picker, names)
+        if not main_raw:
+            self.notify("Nothing linked: pick the main name.")
+            return None
+        return self._edit(lambda t: relations_tracking.set_same_character(
+            t, main_raw, me['raw_name'], True, main_translated=main_translated, alias_translated=me['translated']),
+            f"same character: {me['label']} → {main_translated or main_raw}")
+
+    def set_same_character_between(self, main, alias, on=True):
+        """Mark ``alias`` as another name of ``main`` (two drawn names), or unlink the two (``on`` False)."""
+        nm, na = self._node(main), self._node(alias)
+        return self._edit(lambda t: relations_tracking.set_same_character(
+            t, nm['raw_name'], na['raw_name'], on, main_translated=nm['translated'], alias_translated=na['translated']),
+            f"{'same character' if on else 'not the same character'}: {na['label']} – {nm['label']}")
 
     def delete_relation_between(self, a, b):
         na, nb = self._node(a), self._node(b)

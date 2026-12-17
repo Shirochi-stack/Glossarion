@@ -2636,7 +2636,7 @@ class ReferencesEditor(QWidget):
     def _render(self):
         enabled = bool(self.output_dir)
         path, self._glossary_signature = self._glossary_state() if enabled else (None, None)
-        self._entries = core.load_glossary_entries(self.output_dir, path) if path else []
+        self._entries = core.load_glossary_entries(self.output_dir, path, config=self.config_source()) if path else []
         self.glossary_label.setText(
             "Characters from the glossary translation uses for this book: " + path if path else
             "No glossary in use for this book (translation uses none), so no characters are listed from one."

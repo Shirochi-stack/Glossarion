@@ -9,7 +9,8 @@ the layout needs). The screen opens zoomed out to the whole diagram, centred, an
 layout changes (Focus, Unlisted names), like the desktop ``fit_all`` (``fit_transform``: reset, pan and
 zoom of the viewer, its boundary margin widened so it may zoom that far out); the update check and the
 slider keep the user's own zoom and pan. Labels are ``relations_tracking.edge_label_text``: "Father / Daughter", one side alone
-when only one is known, no label when none is. Lines are amber when the relation changed; nodes are
+when only one is known, no label when none is. Lines are amber when the relation changed, dashed teal
+("same character") between two names of one character (``same_character`` links); nodes are
 rounded name labels tinted by the gender known at the slider's chapter (female pink, male blue, others grey; unlisted names paler). Names tracked
 for gender but without relations are drawn without lines while Gender is shown.
 
@@ -27,8 +28,9 @@ the desktop). Node positions come from the all-chapters graph, so nodes stay put
 filter changes.
 
 Tapping a node makes it the Focus (the picture rebuilt round it, the Focus picker showing it). A long
-press on a node opens its menu: Details and history, Add relation, Edit description, Set gender, Hide
-from view and Remove from tracker. "Details and history" is a sheet with that character's description at
+press on a node opens its menu: Details and history, Add relation, Same character as (link the name as
+another name of a picked main name), Edit description, Set gender, Hide from view and Remove from
+tracker. The sheet lists the character's same-character links with a button that unlinks each. "Details and history" is a sheet with that character's description at
 the slider's chapter, gender history and relation history; the earlier descriptions sit behind a collapsed
 "Earlier descriptions (n)" line (tapping it shows or hides them; the choice holds while the screen is
 open). Tapping a name there opens that character's sheet. The sheet rows edit and delete relations,
@@ -78,6 +80,8 @@ EMPTY_BODY_ON = "A Balanced or Full glossary extraction fills the tracker."
 #: the desktop diagram's tints (female: the editor's tracked-gender pink; male: the dialog accent)
 GENDER_TINTS = {"female": "#ec4899", "male": "#5a9fd4"}
 NEUTRAL_TINT = "#6b7280"
+#: a same-character line (two names of one character): dashed in this colour (the desktop's teal)
+SAME_CHARACTER_COLOR = "#2dd4bf"
 NODE_WIDTH = 120
 NODE_HEIGHT = 30
 #: relation labels: text size, the widest a label grows before it wraps, and at most two lines
@@ -758,10 +762,12 @@ class RelationsDiagram:
             a, b = self.positions.get(edge["a"]), self.positions.get(edge["b"])
             if a is None or b is None:
                 continue
-            color = amber if edge.get("changed") else line
+            same = bool(edge.get("same_character"))  # two names of one character: dashed, tertiary
+            color = SAME_CHARACTER_COLOR if same else amber if edge.get("changed") else line
             shapes.append(cv.Line(a[0], a[1], b[0], b[1],
-                                  paint=ft.Paint(color=color, stroke_width=2 if edge.get("changed") else 1.4,
-                                                 style=ft.PaintingStyle.STROKE)))
+                                  paint=ft.Paint(color=color, stroke_width=2 if edge.get("changed") or same else 1.4,
+                                                 style=ft.PaintingStyle.STROKE,
+                                                 stroke_dash_pattern=[6, 4] if same else None)))
             text = edge_label_text(edge, self.show_former)
             if text:  # neither side known: no label
                 texts[len(self.drawn_edges)] = text
@@ -788,8 +794,10 @@ class RelationsDiagram:
         for index, text in texts.items():
             x, y = spots[index]
             changed = self.drawn_edges[index].get("changed")
+            tint = (SAME_CHARACTER_COLOR if self.drawn_edges[index].get("same_character")
+                    else amber if changed else ft.Colors.ON_SURFACE)
             labels.append(cv.Text(x, y, text,
-                                  style=ft.TextStyle(size=LABEL_TEXT_SIZE, color=amber if changed else ft.Colors.ON_SURFACE),
+                                  style=ft.TextStyle(size=LABEL_TEXT_SIZE, color=tint),
                                   alignment=ft.Alignment.CENTER, text_align=ft.TextAlign.CENTER,
                                   max_width=LABEL_MAX_WIDTH, max_lines=2, ellipsis="…"))
         self.canvas.shapes = shapes + labels  # labels over every line
@@ -1360,6 +1368,30 @@ class RelationsDiagram:
             controls.append(ft.Column(lines, spacing=2, tight=True, key=f"rel-relation-{tkey}"))
         return controls
 
+    def _same_character_controls(self, node_id: str) -> list:
+        """One line per same-character link of the character ("X is another name of Y"), each with a button
+        that unlinks the two."""
+        rows: list = []
+        for main, alias in self.core.same_character_pairs(self.tracker):
+            if node_id not in (main, alias):
+                continue
+            other = alias if main == node_id else main
+            row: list = [ft.Text(f"{self._label(alias)} is another name of {self._label(main)}", expand=True,
+                                 selectable=True, **_SMALL)]
+            if self.tracker_path:
+                row.append(_icon_button(ft.Icons.LINK_OFF, "Not the same character",
+                                        lambda m=main, a=alias: self.unlink_same_character(m, a),
+                                        f"rel-same-unlink-{other}"))
+            rows.append(ft.Row(row, spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                               key=f"rel-same-{other}"))
+        return rows
+
+    def unlink_same_character(self, main: str, alias: str) -> Any:
+        """Unlink two names of one character (Undo takes it back, so no question first)."""
+        raw_main, raw_alias = self._raw(main), self._raw(alias)
+        return self._run(self.edit(lambda t: self.core.set_same_character(t, raw_main, raw_alias, False),
+                                   f"{self._label(alias)} and {self._label(main)} are no longer linked"))
+
     def _history_row(self, text: str, node_id: str, tkey: str, run: dict, key: str, editable: bool,
                      italic: bool = False) -> ft.Control:
         row: list = [ft.Text(text, expand=True, selectable=True, italic=italic, **_SMALL)]
@@ -1379,6 +1411,7 @@ class RelationsDiagram:
         controls: list = self._description_controls(node_id) + self._description_edit_row(node_id)
         controls += self._earlier_controls(node_id)
         controls += self._gender_controls(node_id)
+        controls += self._same_character_controls(node_id)
         if self.view_choice["show_relations"]:
             relations = self._relation_controls(node_id)
             if not relations:
@@ -1546,9 +1579,11 @@ class RelationsDiagram:
         return self._open_form("Edit label", [field, error], self._form_actions(submit, error, "rel-label"),
                                key="rel-label-sheet")
 
-    def add_relation_form(self, node_id: Optional[str]) -> Any:
+    def add_relation_form(self, node_id: Optional[str], same_character: bool = False) -> Any:
         """Add a relation: the two characters (a known name picked from the suggestions, or a new one), the
-        label of one or both directions and the chapter (default: the slider's)."""
+        label of one or both directions and the chapter (default: the slider's). With ``same_character`` the
+        form links the first name as another name of the second (the main name) instead: no labels, no
+        chapter (``relations_tracking.set_same_character``)."""
         preset = self._node_info(node_id) if node_id else None
         names = self._known_names()
         fields: dict = {}
@@ -1584,12 +1619,14 @@ class RelationsDiagram:
 
         fields["a"] = ft.TextField(label="Character", value=str(preset["label"]) if preset else "", dense=True,
                                    on_change=quiet_event(lambda e: suggest("a")), key="rel-add-name-a")
-        fields["b"] = ft.TextField(label="Other character (pick or type a new name)", dense=True,
+        fields["b"] = ft.TextField(label="Main name (pick or type a new name)" if same_character
+                                   else "Other character (pick or type a new name)", dense=True,
                                    on_change=quiet_event(lambda e: suggest("b")), key="rel-add-name-b")
-        fields["ab"] = ft.TextField(dense=True, key="rel-add-label-ab")
-        fields["ba"] = ft.TextField(dense=True, key="rel-add-label-ba")
+        fields["ab"] = ft.TextField(dense=True, visible=not same_character, key="rel-add-label-ab")
+        fields["ba"] = ft.TextField(dense=True, visible=not same_character, key="rel-add-label-ba")
         fields["chapter"] = ft.TextField(label="Chapter", value=_chapter_text(self.chapter) if self.chapter is not None else "",
-                                         dense=True, keyboard_type=ft.KeyboardType.NUMBER, key="rel-add-chapter")
+                                         dense=True, keyboard_type=ft.KeyboardType.NUMBER, visible=not same_character,
+                                         key="rel-add-chapter")
         relabel()
         self.add_fields = fields
 
@@ -1601,6 +1638,11 @@ class RelationsDiagram:
                 return "Pick or type both characters."
             if self.core.tracker_key(raw_a) == self.core.tracker_key(raw_b):
                 return "Pick two different characters."
+            if same_character:
+                return self.edit(lambda t: self.core.set_same_character(t, raw_b, raw_a, True, main_translated=tr_b,
+                                                                        alias_translated=tr_a),
+                                 f"{tr_a or raw_a} is now another name of {tr_b or raw_b}"
+                                 + self._unlisted_note(raw_a, raw_b))
             if not label_ab and not label_ba:
                 return "Type the label of at least one direction."
             ok, chapter = self._chapter_value(fields["chapter"].value)
@@ -1613,6 +1655,11 @@ class RelationsDiagram:
                              f"Relation between {own} and {other} added" + self._unlisted_note(raw_a, raw_b))
 
         controls = [fields["a"], rows["a"], fields["b"], rows["b"], fields["ab"], fields["ba"], fields["chapter"], error]
+        if same_character:
+            controls.insert(-1, ft.Text("The first name becomes another name of the main name. Interactive Images "
+                                        "makes one profile and one reference sheet for them.", **_SMALL))
+            return self._open_form("Same character", controls, self._form_actions(submit, error, "rel-add", "Link"),
+                                   key="rel-same-sheet")
         return self._open_form("Add relation", controls, self._form_actions(submit, error, "rel-add", "Add"),
                                key="rel-add-sheet")
 
@@ -1702,6 +1749,8 @@ class RelationsDiagram:
         editable = bool(self.tracker_path)
         rows = [item(ft.Icons.HISTORY, "Details and history", lambda: self.show_history(node_id), "rel-menu-history"),
                 item(ft.Icons.ADD_LINK, "Add relation…", lambda: self.add_relation_form(node_id), "rel-menu-add", editable),
+                item(ft.Icons.PEOPLE_OUTLINE, "Same character as…", lambda: self.add_relation_form(node_id, True),
+                     "rel-menu-same", editable),
                 item(ft.Icons.NOTES, "Edit description…", lambda: self.description_form(node_id), "rel-menu-description",
                      editable),
                 item(ft.Icons.WC, "Set gender…", lambda: self.gender_form(node_id), "rel-menu-gender", bool(self.path)),
