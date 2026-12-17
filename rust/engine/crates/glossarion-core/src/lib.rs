@@ -27,6 +27,8 @@ pub mod relations_links;
 pub mod sdlxliff;
 pub mod sdlxliff_book;
 pub mod sidecar;
+pub mod source_fingerprint;
+pub mod source_headers;
 pub mod srt;
 pub mod subtitle_formats;
 pub mod text_fixes;
