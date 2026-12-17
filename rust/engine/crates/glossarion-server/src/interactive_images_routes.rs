@@ -131,6 +131,7 @@ fn references_json(
                 "profile_updated": profile.map(|p| p.updated.clone()).unwrap_or_default(),
                 "user_images": user,
                 "drawn_images": drawn,
+                "narrator": refs.is_narrator(&name),
             })
         })
         .collect();
@@ -158,6 +159,7 @@ fn references_json(
             "state": ii::pick_state_text(entries, &s, refs),
         },
         "characters": characters,
+        "narrator": refs.narrator_name(),
         "style": refs.style,
         "book_images": books,
         "style_book": style_book,
@@ -190,7 +192,7 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
 }
 
 /// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
-/// remove_character, set_style_book, set_pick, clear_pick). Answers with the references after the edit.
+/// remove_character, set_style_book, set_pick, clear_pick, set_narrator). Answers with the references after the edit.
 async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -247,6 +249,9 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 refs.picked = Some(ii::updated_pick(&entries, &refs, &ticked));
             }
             "clear_pick" => refs.picked = None,
+            // a card's Narrator ("I") box: this character tells the story (the others' boxes
+            // clear); no name clears it
+            "set_narrator" => refs.set_narrator(character.as_deref()),
             other => return Err(format!("Unknown action '{other}'")),
         }
         refs.save(&out).map_err(|e| e.to_string())?;
@@ -406,6 +411,28 @@ mod tests {
         assert!(planner.3.iter().all(|p| planner.2.contains(&format!("{{{p}}}"))));
         let css_prompt = fields.iter().find(|f| f.0 == "interactive_images_css_prompt").unwrap();
         assert!(css_prompt.2.contains("{user_request}") && css_prompt.2.contains("{css_classes}"));
+    }
+
+    #[test]
+    fn references_json_marks_the_narrator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", "Tall.");
+        refs.set_profile("Tomas", "Short.");
+        refs.set_narrator(Some("mira"));
+        let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &[]);
+        assert_eq!(v["narrator"], "mira");
+        let flags: Vec<(String, bool)> = v["characters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap().to_string(), c["narrator"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(flags, vec![("Mira".to_string(), true), ("Tomas".to_string(), false)]);
+        refs.set_narrator(None);
+        let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &[]);
+        assert!(v["narrator"].is_null());
+        assert!(v["characters"].as_array().unwrap().iter().all(|c| c["narrator"] == false));
     }
 
     #[test]

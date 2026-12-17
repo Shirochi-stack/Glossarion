@@ -8491,7 +8491,7 @@ Do not stop after the glossary."""
         self.glossary_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.glossary_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.glossary_tree.header().setSectionsClickable(True)
-        self.glossary_tree.header().viewport().setCursor(Qt.PointingHandCursor)
+        from qt_widget_helpers import HeaderResizeCursor; self._glossary_header_cursor = HeaderResizeCursor(self.glossary_tree.header())
         content_frame_layout.addWidget(self.glossary_tree)
 
         configured_tree_font_size = self.config.get('glossary_editor_tree_font_size', None)

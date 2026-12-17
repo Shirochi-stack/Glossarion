@@ -178,9 +178,47 @@ pub const DEFAULT_PROFILE_PROMPT: &str = concat!(
     "Describe how {character_name} looks, for an illustrator.\n",
     "{glossary_entry}\n",
     "{gender}\n",
+    "{narrator}\n",
     "Passages from the novel that mention {character_name}:\n",
     "{passages}\n",
-    "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything else that identifies them at a glance. Keep to what the passages and the glossary say."
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"usual_outfit\": \"\", \"other_outfits\": \"\", \"accessories\": \"\", \"other\": \"\"}, \"comment\": \"\"}\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. \"usual_outfit\" is what they wear most often; \"other_outfits\" lists the others and when they wear them. A full-face mask or helmet goes in \"other_outfits\" unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character."
+);
+
+/// The one-paragraph profile default before the JSON one (PySide6 `PROSE_DEFAULT_PROFILE_PROMPT`).
+const PROSE_DEFAULT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n",
+    "Passages from the novel that mention {character_name}:\n{passages}\n",
+    "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything ",
+    "else that identifies them at a glance. Keep to what the passages and the glossary say."
+);
+
+/// The JSON profile default with the outfits and the {narrator} line, before full-face masks went
+/// to other_outfits (PySide6 `OUTFITS_DEFAULT_PROFILE_PROMPT`).
+const OUTFITS_DEFAULT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n{narrator}\n",
+    "Passages from the novel that mention {character_name}:\n{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"usual_outfit\": \"\", ",
+    "\"other_outfits\": \"\", \"accessories\": \"\", \"other\": \"\"}, \"comment\": \"\"}\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. ",
+    "\"usual_outfit\" is what they wear most often; \"other_outfits\" lists the others and when they wear them. ",
+    "\"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the ",
+    "character."
+);
+
+/// The first JSON profile default: one "clothing" detail for every outfit, no {narrator} line
+/// (PySide6 `JSON_V1_DEFAULT_PROFILE_PROMPT`).
+const JSON_V1_DEFAULT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n",
+    "Passages from the novel that mention {character_name}:\n{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"clothing\": \"\", \"accessories\": \"\", ",
+    "\"other\": \"\"}, \"comment\": \"\"}\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. ",
+    "\"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the ",
+    "character."
 );
 
 pub const DEFAULT_REFERENCE_PROMPT: &str = concat!(
@@ -228,7 +266,7 @@ pub fn upgrade_old_art_style(text: String) -> String {
 }
 
 /// The editable placeholder texts and their defaults (PySide6 `placeholder_text_defs`).
-const PLACEHOLDER_DEFAULTS: [(&str, &str); 11] = [
+const PLACEHOLDER_DEFAULTS: [(&str, &str); 12] = [
     ("character_gender", "{name} ({gender})"),
     ("gender_male", "male"),
     ("gender_female", "female"),
@@ -249,10 +287,11 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 11] = [
     ("glossary_entry_line", "{name}: {description}"),
     ("gender_line", "Gender: {gender}"),
     ("character_profile_line", "{name}: {profile}"),
+    ("narrator_line", "{name} tells the story: \"I\" and \"my\" in the passages are {name}."),
 ];
 
 /// Placeholders whose template line is removed when they expand to nothing.
-pub const LINE_DROP_PLACEHOLDERS: [&str; 8] = [
+pub const LINE_DROP_PLACEHOLDERS: [&str; 9] = [
     "image_subjects",
     "characters",
     "glossary_entries",
@@ -261,6 +300,7 @@ pub const LINE_DROP_PLACEHOLDERS: [&str; 8] = [
     "glossary_entry",
     "gender",
     "character_profile",
+    "narrator",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -455,7 +495,12 @@ fn upgrade_prompt(key: &str, text: String) -> String {
         {
             DEFAULT_REFERENCE_PROMPT.to_string()
         }
-        "interactive_images_profile_prompt" if text == PRIOR_DEFAULT_PROFILE_PROMPT => {
+        "interactive_images_profile_prompt"
+            if text == PRIOR_DEFAULT_PROFILE_PROMPT
+                || text == PROSE_DEFAULT_PROFILE_PROMPT
+                || text == JSON_V1_DEFAULT_PROFILE_PROMPT
+                || text == OUTFITS_DEFAULT_PROFILE_PROMPT =>
+        {
             DEFAULT_PROFILE_PROMPT.to_string()
         }
         _ => text,
@@ -2211,50 +2256,205 @@ pub fn auto_image_count(mentioned: &[String], limit: usize) -> usize {
     mentioned.len().min(limit)
 }
 
-/// `{name: [paragraph]}`: each character's first `max_passages` paragraphs (reading order) that
-/// mention one of its spellings; with a token `budget` a character stops taking paragraphs once
-/// their tokens reach it (it keeps at least one).
+/// English words that describe how someone looks: a paragraph with more of them is a better
+/// profile passage (PySide6 `APPEARANCE_WORDS`).
+const APPEARANCE_ALTERNATIVES: &str = concat!(
+    r"hair|haired|eyes?|eyed|eyebrows?|brows?|lashes|face|faced|features|skin|complexion|cheeks?|lips|nose|jaw|",
+    r"chin|forehead|freckles|scars?|tattoos?|beard|mustache|moustache|stubble|bald|ponytail|braids?|bangs|curls?|curly|",
+    r"tall|slender|slim|thin|petite|plump|stout|muscular|build|height|figure|shoulders|",
+    r"wore|wearing|wears|dressed|clothes|clothing|outfit|coat|jacket|hoodie|shirt|blouse|skirt|shorts|pants|trousers|",
+    r"jeans|dress|gown|robes?|cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|",
+    r"earrings?|necklace|choker|collar|scarf|necktie|apron|blond|blonde|brunette|black-haired|white-haired|",
+    r"silver-haired|red-haired|graying|greying|pale|tanned|youthful|elderly|wrinkles?|wrinkled|",
+    r"handsome|beautiful|appearance|looked like|looks like|resembled"
+);
+
+/// Words between "my" and the thing it owns that show it is not owned by "my" ("my office was
+/// wearing") (PySide6 `_NOT_POSSESSED`).
+const NOT_POSSESSED: &str =
+    r"(?!(?:was|were|is|are|had|has|have|did|and|or|but|to|the|a|an|of|in|on|at|with|that|who|which)\b)";
+
+/// What "my" can own that describes the narrator's looks: hair and what they wear (not "my eyes
+/// widened", "I shrugged my shoulders": a body part in a gesture says nothing about looks)
+/// (PySide6 `_NARRATOR_OWN`).
+const NARRATOR_OWN: &str = concat!(
+    r"hair|ponytail|braids?|bangs|complexion|skin|reflection|appearance|figure|",
+    r"clothes|clothing|outfit|coat|jacket|hoodie|shirt|blouse|skirt|shorts|pants|trousers|jeans|dress|gown|robes?|",
+    r"cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|earrings?|necklace|",
+    r"choker|collar|scarf|necktie|apron|sleeves?|helmet|gear|lab coat"
+);
+
+fn appearance_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| Regex::new(&format!(r"(?i)\b(?:{APPEARANCE_ALTERNATIVES})\b")).expect("appearance words"))
+}
+
+/// First-person narration about the narrator's own looks: "my lab coat", "I threw on ...", a
+/// mirror (PySide6 `NARRATOR_LOOKS`; lookarounds, so fancy-regex).
+fn narrator_looks_re() -> &'static fancy_regex::Regex {
+    static CELL: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    CELL.get_or_init(|| {
+        fancy_regex::Regex::new(&format!(
+            concat!(
+                r"(?i)\b(?:my|myself)\b(?:\s+{np}[\w'-]+){{0,2}}?\s+(?:{own})\b",
+                r"|\bI\b(?:\s+[\w'-]+){{0,2}}?\s+(?:wore|wear|was wearing|put on|threw on|pulled on|changed into|dressed|",
+                r"took off|adjusted)\b",
+                r"|\b(?:mirror|reflection)\b(?=.*\b(?:I|my|me)\b)|\b(?:I|my|me)\b(?=.*\b(?:mirror|reflection)\b)"
+            ),
+            np = NOT_POSSESSED,
+            own = NARRATOR_OWN
+        ))
+        .expect("narrator looks")
+    })
+}
+
+/// A paragraph without what its characters say aloud (quoted speech: "I" in a quote is the
+/// speaker, not the narrator) (PySide6 `narration_text`).
+pub fn narration_text(text: &str) -> String {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(&CELL, "\u{201c}[^\u{201d}]*\u{201d}|\"[^\"]*\"|\u{300c}[^\u{300d}]*\u{300d}|\u{300e}[^\u{300f}]*\u{300f}")
+        .replace_all(text, " ")
+        .into_owned()
+}
+
+/// True when a paragraph's narration describes the first-person narrator's own looks or clothes
+/// (PySide6 `narrator_looks`).
+pub fn narrator_looks(text: &str) -> bool {
+    narrator_looks_re().is_match(&narration_text(text)).unwrap_or(false)
+}
+
+/// The different appearance words of a paragraph, lower case (PySide6 `appearance_words`).
+pub fn appearance_words(text: &str) -> HashSet<String> {
+    appearance_re().find_iter(text).map(|m| m.as_str().to_lowercase()).collect()
+}
+
+/// How many different appearance words a paragraph has (PySide6 `appearance_score`).
+pub fn appearance_score(text: &str) -> usize {
+    appearance_words(text).len()
+}
+
+/// `{name: [passage text]}`: for each character up to `max_passages` paragraphs that mention it,
+/// in reading order (PySide6 `find_passages`). Every mention in the book is weighed: the first
+/// one; then for half of the passages the ones with the most appearance words; then each time the
+/// one that adds the most appearance words the picked ones do not have yet (ties: words that more
+/// of its mentions share, then more appearance words, then earlier); then the others by
+/// appearance words and reading order. A mention whose next paragraph describes looks without
+/// naming anyone of the list carries that paragraph along. `narrator` (one of the names: the
+/// character who tells the story as "I") is also mentioned by every paragraph whose narration
+/// describes its own looks ([`narrator_looks`]). With a token `budget` a character takes no
+/// passage that would pass the budget (it keeps at least one).
 pub fn find_passages<I: IntoIterator<Item = String>>(
     chapter_htmls: I,
     spellings_by_name: &[(String, Vec<String>)],
     max_passages: usize,
     budget: usize,
+    narrator: Option<&str>,
 ) -> HashMap<String, Vec<String>> {
-    let patterns: Vec<(String, NamePattern)> = spellings_by_name
+    let patterns: Vec<(usize, NamePattern)> = spellings_by_name
         .iter()
-        .filter_map(|(n, sp)| NamePattern::new(sp).map(|p| (n.clone(), p)))
+        .enumerate()
+        .filter_map(|(i, (_, sp))| NamePattern::new(sp).map(|p| (i, p)))
         .collect();
     let mut found: HashMap<String, Vec<String>> =
         spellings_by_name.iter().map(|(n, _)| (n.clone(), Vec::new())).collect();
-    let mut used: HashMap<String, usize> = HashMap::new();
-    let mut full: HashSet<String> = HashSet::new();
+    let wanted = narrator.map(|n| fold(&norm_space(n))).filter(|n| !n.is_empty());
+    let narrator: Option<usize> = wanted
+        .and_then(|w| spellings_by_name.iter().position(|(name, _)| fold(&norm_space(name)) == w));
+    if patterns.is_empty() && narrator.is_none() {
+        return found;
+    }
     let limit = max_passages.max(1);
-    'chapters: for html in chapter_htmls {
-        if full.len() >= patterns.len() {
-            break;
-        }
-        for block in number_blocks(&strip_injections(&html)) {
-            for (name, pattern) in &patterns {
-                if full.contains(name) || !pattern.is_match(&block.text) {
-                    continue;
-                }
-                let list = found.entry(name.clone()).or_default();
-                let cost = if budget > 0 { crate::chunker::count_tokens(&block.text) } else { 0 };
-                let spent = used.entry(name.clone()).or_insert(0);
-                if !list.is_empty() && budget > 0 && *spent + cost > budget {
-                    full.insert(name.clone());
-                    continue;
-                }
-                list.push(block.text.clone());
-                *spent += cost;
-                if list.len() >= limit {
-                    full.insert(name.clone());
-                }
-            }
-            if full.len() >= patterns.len() {
-                break 'chapters;
+    let mut paragraphs: Vec<String> = Vec::new();
+    for html in chapter_htmls {
+        paragraphs.extend(number_blocks(&strip_injections(&html)).into_iter().map(|b| b.text));
+    }
+    let mut named: Vec<HashSet<usize>> = paragraphs
+        .iter()
+        .map(|text| patterns.iter().filter(|(_, p)| p.is_match(text)).map(|(i, _)| *i).collect())
+        .collect();
+    if let Some(n) = narrator {
+        for (index, text) in paragraphs.iter().enumerate() {
+            if !named[index].contains(&n) && narrator_looks(text) {
+                named[index].insert(n);
             }
         }
+    }
+    let mut order_names: Vec<usize> = patterns.iter().map(|(i, _)| *i).collect();
+    if let Some(n) = narrator {
+        if !order_names.contains(&n) {
+            order_names.push(n);
+        }
+    }
+    // (score, index, passage)
+    type Mention = (usize, usize, String);
+    for who in order_names {
+        let mut mentions: Vec<Mention> = Vec::new();
+        for (index, text) in paragraphs.iter().enumerate() {
+            if !named[index].contains(&who) {
+                continue;
+            }
+            let (mut passage, mut score) = (text.clone(), appearance_score(text));
+            if index + 1 < paragraphs.len() && named[index + 1].is_empty() && appearance_score(&paragraphs[index + 1]) > 0 {
+                passage = format!("{text} {}", paragraphs[index + 1]);
+                score = appearance_score(&passage);
+            }
+            mentions.push((score, index, passage));
+        }
+        if mentions.is_empty() {
+            continue;
+        }
+        let mut rest: Vec<(Mention, HashSet<String>)> =
+            mentions[1..].iter().map(|m| (m.clone(), appearance_words(&m.2))).collect();
+        let mut shared: HashMap<String, usize> = HashMap::new();
+        for (_, words) in &rest {
+            for w in words {
+                *shared.entry(w.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut by_score: Vec<&(Mention, HashSet<String>)> = rest.iter().collect();
+        by_score.sort_by(|a, b| b.0 .0.cmp(&a.0 .0).then(a.0 .1.cmp(&b.0 .1)));
+        let top_n = ((limit + 1) / 2).saturating_sub(1);
+        let top: Vec<usize> = by_score.iter().take(top_n).filter(|r| r.0 .0 > 0).map(|r| r.0 .1).collect();
+        let mut order: Vec<Mention> = vec![mentions[0].clone()];
+        let mut covered = appearance_words(&mentions[0].2);
+        for t in &top {
+            let r = rest.iter().find(|r| r.0 .1 == *t).expect("top mention");
+            order.push(r.0.clone());
+            covered.extend(r.1.iter().cloned());
+        }
+        rest.retain(|r| !top.contains(&r.0 .1));
+        while !rest.is_empty() {
+            let key = |r: &(Mention, HashSet<String>)| {
+                let new: Vec<&String> = r.1.iter().filter(|w| !covered.contains(*w)).collect();
+                let shared_sum: usize = new.iter().map(|w| shared.get(*w).copied().unwrap_or(0)).sum();
+                (new.len(), shared_sum, r.0 .0, std::cmp::Reverse(r.0 .1))
+            };
+            let best = (0..rest.len()).max_by_key(|&i| key(&rest[i])).expect("rest");
+            if key(&rest[best]).0 == 0 {
+                break;
+            }
+            let (m, words) = rest.remove(best);
+            order.push(m);
+            covered.extend(words);
+        }
+        let mut tail: Vec<Mention> = rest.into_iter().map(|(m, _)| m).collect();
+        tail.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        order.extend(tail);
+        let mut picked: Vec<(usize, String)> = Vec::new();
+        let mut used = 0usize;
+        for (_, index, passage) in order {
+            if picked.len() >= limit {
+                break;
+            }
+            let cost = if budget > 0 { crate::chunker::count_tokens(&passage) } else { 0 };
+            if !picked.is_empty() && budget > 0 && used + cost > budget {
+                continue;
+            }
+            picked.push((index, passage));
+            used += cost;
+        }
+        picked.sort_by_key(|(i, _)| *i);
+        found.insert(spellings_by_name[who].0.clone(), picked.into_iter().map(|(_, p)| p).collect());
     }
     found
 }
@@ -2541,17 +2741,287 @@ pub fn gender_line_text(gender: Option<&String>, s: &Settings) -> String {
     fill_placeholders(&template, &[("gender", word)], &[])
 }
 
-pub fn profile_request_text(s: &Settings, name: &str, entry_text: &str, gender_text: &str, passages: &[String]) -> String {
+/// `{narrator}` of the profile prompt for the book's narrator: the `narrator_line` placeholder
+/// text (PySide6 `narrator_line_text`).
+pub fn narrator_line_text(s: &Settings, name: &str) -> String {
+    let template = s.placeholder_text("narrator_line");
+    if template.trim().is_empty() {
+        return String::new();
+    }
+    fill_placeholders(&template, &[("name", norm_space(name))], &[])
+}
+
+/// The profile request: the profile prompt with `{character_name}`, `{glossary_entry}`,
+/// `{gender}`, `{narrator}` ([`narrator_line_text`] for the book's narrator, else '') and
+/// `{passages}` (one paragraph per line); a line whose glossary entry, gender or narrator text is
+/// empty is removed.
+pub fn profile_request_text(
+    s: &Settings,
+    name: &str,
+    entry_text: &str,
+    gender_text: &str,
+    passages: &[String],
+    narrator_text: &str,
+) -> String {
     fill_placeholders(
         &s.profile_prompt,
         &[
             ("character_name", name.to_string()),
             ("glossary_entry", entry_text.to_string()),
             ("gender", gender_text.to_string()),
+            ("narrator", narrator_text.to_string()),
             ("passages", passages.join("\n")),
         ],
         &LINE_DROP_PLACEHOLDERS,
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON profiles (the default profile prompt asks for a JSON object)
+// ---------------------------------------------------------------------------------------------
+
+/// A JSON value with its object keys in the order the reply wrote them (serde_json's own map
+/// sorts them; PySide6's dict keeps them).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProfileValue {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    Str(String),
+    List(Vec<ProfileValue>),
+    Object(Vec<(String, ProfileValue)>),
+}
+
+impl<'de> serde::Deserialize<'de> for ProfileValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProfileValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E>(self) -> std::result::Result<ProfileValue, E> {
+                Ok(ProfileValue::Null)
+            }
+            fn visit_none<E>(self) -> std::result::Result<ProfileValue, E> {
+                Ok(ProfileValue::Null)
+            }
+            fn visit_bool<E>(self, b: bool) -> std::result::Result<ProfileValue, E> {
+                Ok(ProfileValue::Bool(b))
+            }
+            fn visit_i64<E>(self, n: i64) -> std::result::Result<ProfileValue, E> {
+                Ok(ProfileValue::Number(n.into()))
+            }
+            fn visit_u64<E>(self, n: u64) -> std::result::Result<ProfileValue, E> {
+                Ok(ProfileValue::Number(n.into()))
+            }
+            fn visit_f64<E>(self, n: f64) -> std::result::Result<ProfileValue, E> {
+                Ok(serde_json::Number::from_f64(n).map(ProfileValue::Number).unwrap_or(ProfileValue::Null))
+            }
+            fn visit_str<E>(self, s: &str) -> std::result::Result<ProfileValue, E> {
+                Ok(ProfileValue::Str(s.to_string()))
+            }
+            fn visit_string<E>(self, s: String) -> std::result::Result<ProfileValue, E> {
+                Ok(ProfileValue::Str(s))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> std::result::Result<ProfileValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = a.next_element()? {
+                    out.push(v);
+                }
+                Ok(ProfileValue::List(out))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> std::result::Result<ProfileValue, A::Error> {
+                let mut out: Vec<(String, ProfileValue)> = Vec::new();
+                while let Some((k, v)) = a.next_entry::<String, ProfileValue>()? {
+                    // a repeated key keeps its first place and its last value (a Python dict)
+                    match out.iter().position(|(o, _)| *o == k) {
+                        Some(i) => out[i].1 = v,
+                        None => out.push((k, v)),
+                    }
+                }
+                Ok(ProfileValue::Object(out))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl ProfileValue {
+    fn get(&self, key: &str) -> Option<&ProfileValue> {
+        match self {
+            ProfileValue::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// `json.dumps(value, ensure_ascii=False, indent=2)`.
+    fn write_indented(&self, out: &mut String, depth: usize) {
+        let pad = |n: usize| "  ".repeat(n);
+        match self {
+            ProfileValue::Null => out.push_str("null"),
+            ProfileValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            ProfileValue::Number(n) => out.push_str(&n.to_string()),
+            ProfileValue::Str(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+            ProfileValue::List(items) if items.is_empty() => out.push_str("[]"),
+            ProfileValue::Object(items) if items.is_empty() => out.push_str("{}"),
+            ProfileValue::List(items) => {
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    out.push_str(if i == 0 { "\n" } else { ",\n" });
+                    out.push_str(&pad(depth + 1));
+                    v.write_indented(out, depth + 1);
+                }
+                out.push('\n');
+                out.push_str(&pad(depth));
+                out.push(']');
+            }
+            ProfileValue::Object(items) => {
+                out.push('{');
+                for (i, (k, v)) in items.iter().enumerate() {
+                    out.push_str(if i == 0 { "\n" } else { ",\n" });
+                    out.push_str(&pad(depth + 1));
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push_str(": ");
+                    v.write_indented(out, depth + 1);
+                }
+                out.push('\n');
+                out.push_str(&pad(depth));
+                out.push('}');
+            }
+        }
+    }
+}
+
+/// Answers small models give where the passages give no appearance detail (PySide6
+/// `_UNSPECIFIED_WORDS`).
+const UNSPECIFIED_WORDS: [&str; 10] = [
+    "unspecified",
+    "not specified",
+    "unknown",
+    "not mentioned",
+    "not given",
+    "not described",
+    "undescribed",
+    "n/a",
+    "na",
+    "",
+];
+/// Appearance details the reference picture does not draw (the outfits worn now and then).
+const NOT_DRAWN: [&str; 1] = ["other_outfits"];
+/// Appearance details that alone do not tell an illustrator how someone looks.
+const NOT_LOOKS: [&str; 2] = ["age", "other_outfits"];
+
+/// The `{"appearance": {...}, "comment": ...}` object of a JSON profile (a code fence and words
+/// around the object are allowed), or None for a prose profile or broken JSON (PySide6
+/// `parse_profile_json`).
+pub fn parse_profile_json(text: &str) -> Option<ProfileValue> {
+    let text = text.trim();
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let value: ProfileValue = serde_json::from_str(&text[start..=end]).ok()?;
+    matches!(value.get("appearance"), Some(ProfileValue::Object(_))).then_some(value)
+}
+
+/// Python `str(value)` of a JSON scalar.
+fn profile_scalar_text(v: &ProfileValue) -> String {
+    match v {
+        ProfileValue::Null => String::new(),
+        ProfileValue::Bool(b) => if *b { "True" } else { "False" }.into(),
+        ProfileValue::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => i.to_string(),
+            (_, Some(u), _) => u.to_string(),
+            (_, _, Some(f)) if f.fract() == 0.0 && f.abs() < 1e16 => format!("{f:.1}"),
+            _ => n.to_string(),
+        },
+        ProfileValue::Str(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// PySide6 `_detail_text`: a detail as text ('' when it is unspecified).
+fn detail_text(v: &ProfileValue) -> String {
+    match v {
+        ProfileValue::List(items) => {
+            items.iter().map(detail_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+        }
+        ProfileValue::Object(items) => items
+            .iter()
+            .map(|(k, v)| (k, detail_text(v)))
+            .filter(|(_, t)| !t.is_empty())
+            .map(|(k, t)| format!("{k}: {t}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+        scalar => {
+            let text = norm_space(&profile_scalar_text(scalar));
+            let bare = fold(text.trim_matches(|c| c == ' ' || c == '.'));
+            if UNSPECIFIED_WORDS.contains(&bare.as_str()) {
+                String::new()
+            } else {
+                text
+            }
+        }
+    }
+}
+
+/// The profile to store from the text model's reply: a JSON reply indented (one detail per line
+/// on the card), anything else as it came (PySide6 `normalize_profile_reply`).
+pub fn normalize_profile_reply(reply: &str) -> String {
+    match parse_profile_json(reply) {
+        Some(value) => {
+            let mut out = String::new();
+            value.write_indented(&mut out, 0);
+            out
+        }
+        None => reply.trim().to_string(),
+    }
+}
+
+/// True for a JSON profile whose every appearance detail but the age is unspecified (the
+/// passages describe no looks); a prose profile is never counted as one (PySide6
+/// `appearance_unspecified`).
+pub fn appearance_unspecified(text: &str) -> bool {
+    let Some(ProfileValue::Object(appearance)) = parse_profile_json(text).and_then(|v| v.get("appearance").cloned())
+    else {
+        return false;
+    };
+    !appearance
+        .iter()
+        .any(|(k, v)| !NOT_LOOKS.contains(&fold(k.trim()).as_str()) && !detail_text(v).is_empty())
+}
+
+/// A profile as the image prompts get it: a JSON profile as "Hair: ...; Eyes: ..." without the
+/// unspecified details and without `other_outfits` (a picture shows the usual outfit; the comment
+/// is not for the image model); a prose profile as it is (PySide6 `profile_prompt_text`).
+pub fn profile_prompt_text(text: &str) -> String {
+    let Some(value) = parse_profile_json(text) else {
+        return text.trim().to_string();
+    };
+    let Some(ProfileValue::Object(appearance)) = value.get("appearance") else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for (key, detail) in appearance {
+        if NOT_DRAWN.contains(&fold(key.trim()).as_str()) {
+            continue;
+        }
+        let detail = detail_text(detail);
+        if detail.is_empty() {
+            continue;
+        }
+        let label = key.replace('_', " ");
+        let label = label.trim();
+        let mut chars = label.chars();
+        let label: String = match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars.as_str().to_lowercase().chars()).collect(),
+            None => String::new(),
+        };
+        parts.push(format!("{label}: {detail}"));
+    }
+    parts.join("; ")
 }
 
 /// `{reference_list}`: one line per attached reference from the reference line text.
@@ -2585,7 +3055,7 @@ pub fn reference_request_text(
             ("art_style", s.art_style.clone()),
             ("character_name", name.to_string()),
             ("glossary_entry", entry_text.to_string()),
-            ("character_profile", profile.trim().to_string()),
+            ("character_profile", profile_prompt_text(profile)),
             (
                 "reference_list",
                 reference_list_text(picked, &s.reference_line, &s.placeholder_text("style_reference")),
@@ -2605,7 +3075,7 @@ pub fn character_profiles_text(refs: &References, scene: &[String], s: &Settings
     let mut seen = HashSet::new();
     for name in scene {
         let key = fold(&norm_space(name));
-        let text = refs.profile_text(name);
+        let text = profile_prompt_text(&refs.profile_text(name));
         if key.is_empty() || seen.contains(&key) || text.is_empty() {
             continue;
         }
@@ -2695,7 +3165,16 @@ pub struct References {
     /// The glossary entries picked by hand (`picked`, PySide6 Pick characters); None = never picked
     /// (the filter and Max characters choose). An empty list is a pick too.
     pub picked: Option<Vec<String>>,
+    /// The character who tells the story in the first person ("I"; PySide6 `narrator`); None = none.
+    pub narrator: Option<String>,
+    /// Every other top-level key of the file (written by PySide6 / Flet), kept as it was so a save
+    /// from here never drops it.
+    pub extra: Map<String, Value>,
 }
+
+/// The `references.json` keys [`References`] reads itself; any other key goes to `extra`.
+const REFERENCES_KEYS: [&str; 8] =
+    ["version", "characters", "style", "profiles", "generated", "style_book", "picked", "narrator"];
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
     v.and_then(|x| x.as_array())
@@ -2748,7 +3227,26 @@ impl References {
         }
         refs.style_book = data.get("style_book").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
         refs.picked = data.get("picked").filter(|v| v.is_array()).map(|v| clean_picked_names(&string_list(Some(v))));
+        refs.narrator =
+            data.get("narrator").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        refs.extra = data.into_iter().filter(|(k, _)| !REFERENCES_KEYS.contains(&k.as_str())).collect();
         refs
+    }
+
+    /// The book's narrator (the character "I" is in a first-person novel), or None (PySide6
+    /// `narrator_name`).
+    pub fn narrator_name(&self) -> Option<String> {
+        self.narrator.as_deref().map(norm_space).filter(|s| !s.is_empty())
+    }
+
+    pub fn is_narrator(&self, name: &str) -> bool {
+        self.narrator_name().is_some_and(|n| fold(&n) == fold(&norm_space(name)))
+    }
+
+    /// Make `name` the book's narrator (one at a time); None or a blank name clears it (PySide6
+    /// `set_narrator`).
+    pub fn set_narrator(&mut self, name: Option<&str>) {
+        self.narrator = name.map(norm_space).filter(|s| !s.is_empty());
     }
 
     pub fn to_json(&self) -> Value {
@@ -2760,13 +3258,15 @@ impl References {
         for (k, p) in &self.profiles {
             profiles.insert(k.clone(), json!({ "text": p.text, "source": p.source, "updated": p.updated }));
         }
-        let mut out = json!({
-            "version": 1,
-            "characters": chars,
-            "style": self.style,
-            "profiles": profiles,
-            "generated": self.generated,
-        });
+        let mut out = Value::Object(self.extra.clone());
+        out["version"] = json!(1);
+        out["characters"] = json!(chars);
+        out["style"] = json!(self.style);
+        out["profiles"] = json!(profiles);
+        out["generated"] = json!(self.generated);
+        if let Some(n) = &self.narrator {
+            out["narrator"] = json!(n);
+        }
         if let Some(sb) = &self.style_book {
             out["style_book"] = json!(sb);
         }
@@ -4450,17 +4950,22 @@ impl Ctx<'_> {
                 .iter()
                 .filter(|c| c.translation_completed())
                 .filter_map(|c| std::fs::read_to_string(&c.path).ok());
-            let passages = find_passages(texts, &spellings, self.s.profile_max_passages, self.budget / 2);
+            let narrator = self.refs.narrator_name();
+            let passages =
+                find_passages(texts, &spellings, self.s.profile_max_passages, self.budget / 2, narrator.as_deref());
             let requests: Vec<(String, String, Vec<ImageAttachment>)> = wanted
                 .iter()
                 .map(|name| {
                     let entry_text = character_entry_text(&self.entries, name, &self.s);
+                    let narrator_text =
+                        if self.refs.is_narrator(name) { narrator_line_text(&self.s, name) } else { String::new() };
                     let prompt = profile_request_text(
                         &self.s,
                         name,
                         &entry_text,
                         &gender_line_text(genders.get(name), &self.s),
                         passages.get(name).map(|v| v.as_slice()).unwrap_or(&[]),
+                        &narrator_text,
                     );
                     // the user's own pictures of the character go with the same prompt
                     let (user, _) = self.refs.character_images(name);
@@ -4501,7 +5006,7 @@ impl Ctx<'_> {
                 return Err(anyhow!(STOPPED));
             }
             for (name, reply) in replies {
-                match reply.map(|r| r.trim().to_string()) {
+                match reply.map(|r| normalize_profile_reply(&r)) {
                     Ok(text) if !text.is_empty() => {
                         self.refs.set_profile(&name, &text);
                         let n = passages.get(&name).map(|v| v.len()).unwrap_or(0);
@@ -5287,7 +5792,7 @@ mod tests {
         // passages of every name of the group
         let spellings = vec![("Dr. Geum".to_string(), character_spellings(&entries, "Dr. Geum"))];
         let htmls = vec!["<p>Geum Ba-ri ran home.</p><p>H-1124 stirred.</p><p>Ha-rin waited.</p>".to_string()];
-        let found = find_passages(htmls, &spellings, 5, 0);
+        let found = find_passages(htmls, &spellings, 5, 0, None);
         assert_eq!(found["Dr. Geum"], vec!["Geum Ba-ri ran home.", "H-1124 stirred."]);
         // the glossary entry text of every name
         assert_eq!(
@@ -5650,7 +6155,7 @@ mod tests {
             "<p>Mira laughed.</p><p>Mira slept.</p>".to_string(),
         ];
         let spellings = vec![("Mira".to_string(), character_spellings(&entries, "Mira"))];
-        let found = find_passages(htmls, &spellings, 2, 0);
+        let found = find_passages(htmls, &spellings, 2, 0, None);
         assert_eq!(found["Mira"], vec!["Mira drew her sword.", "Mira laughed."]);
         let s = Settings::default();
         let genders = character_genders(&entries, None, None);
@@ -5660,13 +6165,168 @@ mod tests {
             &character_entry_text(&entries, "Mira", &s),
             &gender_line_text(genders.get("Mira"), &s),
             &found["Mira"],
+            "",
         );
-        assert!(text.starts_with("Describe how Mira looks, for an illustrator.\nMira: A knight\nGender: female\n"));
+        // no narrator: the {narrator} line is removed
+        assert!(text.starts_with(
+            "Describe how Mira looks, for an illustrator.\nMira: A knight\nGender: female\nPassages from the novel"
+        ));
         let off = settings(json!({"interactive_images_include_gender": false}));
-        let text = profile_request_text(&off, "Mira", "", &gender_line_text(genders.get("Mira"), &off), &[]);
+        let text = profile_request_text(&off, "Mira", "", &gender_line_text(genders.get("Mira"), &off), &[], "");
         assert!(!text.contains("Gender"));
         assert_eq!(format_character("Mira", genders.get("Mira"), &s), "Mira (female)");
         assert_eq!(format_character("Mira", genders.get("Mira"), &off), "Mira");
+    }
+
+    #[test]
+    fn the_narrators_first_person_looks_are_its_passages() {
+        // PySide6 test_the_narrators_first_person_looks_are_its_passages
+        let chapter = concat!(
+            "<html><body><p>Dr. Geum signed the form.</p><p>I nodded and walked away.</p>",
+            "<p>I shrugged my shoulders and my eyes widened.</p>",
+            "<p>I threw on my lab coat and got up from my seat.</p>",
+            "<p>\"My hair is a mess,\" Kang said.</p>",
+            "<p>I checked my face in the mirror. A pretty brown-haired girl stared back.</p>",
+            "<p>Kang wore a gray suit.</p></body></html>"
+        )
+        .to_string();
+        let spellings = vec![
+            ("Dr. Geum".to_string(), vec!["Dr. Geum".to_string()]),
+            ("Kang".to_string(), vec!["Kang".to_string()]),
+        ];
+        let found = find_passages(vec![chapter.clone()], &spellings, 5, 0, Some("dr. geum"));
+        assert_eq!(
+            found["Dr. Geum"],
+            vec![
+                "Dr. Geum signed the form.",
+                "I threw on my lab coat and got up from my seat.",
+                "I checked my face in the mirror. A pretty brown-haired girl stared back.",
+            ]
+        );
+        // a gesture ("I shrugged my shoulders") says nothing about looks
+        assert!(!narrator_looks("I shrugged my shoulders and my eyes widened."));
+        assert!(!narrator_looks("The geologist who had come to my office was wearing work clothes."));
+        assert_eq!(found["Kang"], vec!["\"My hair is a mess,\" Kang said.", "Kang wore a gray suit."]);
+        // without a narrator only the named paragraph is hers
+        assert_eq!(find_passages(vec![chapter], &spellings, 5, 0, None)["Dr. Geum"], vec!["Dr. Geum signed the form."]);
+        // quoted speech is not narration
+        assert!(!narrator_looks("\"I wore my best coat,\" she said."));
+        assert!(narrator_looks("I pulled my lab coat tighter around myself."));
+        // a narrator with no spelling of its own still gets its first-person passages
+        let only = vec![("Me".to_string(), Vec::new())];
+        let found = find_passages(vec!["<p>I adjusted my silver cloak.</p><p>Rain.</p>".to_string()], &only, 5, 0, Some("me"));
+        assert_eq!(found["Me"], vec!["I adjusted my silver cloak."]);
+    }
+
+    #[test]
+    fn passages_prefer_appearance_and_carry_the_next_description() {
+        let spellings = vec![("Mira".to_string(), vec!["Mira".to_string()])];
+        let html = concat!(
+            "<p>Mira arrived.</p><p>Mira sat down.</p><p>Mira laughed.</p>",
+            "<p>Mira tied her silver hair and wore a cloak.</p><p>Her eyes were pale.</p>"
+        )
+        .to_string();
+        let found = find_passages(vec![html], &spellings, 2, 0, None);
+        // the first mention, then the one with the most appearance words (with the unnamed
+        // description after it), in reading order
+        assert_eq!(
+            found["Mira"],
+            vec!["Mira arrived.", "Mira tied her silver hair and wore a cloak. Her eyes were pale."]
+        );
+    }
+
+    #[test]
+    fn the_narrators_profile_request_says_who_i_is() {
+        let s = Settings::default();
+        assert_eq!(narrator_line_text(&s, " Mira "), "Mira tells the story: \"I\" and \"my\" in the passages are Mira.");
+        let passages = vec!["I adjusted my silver cloak.".to_string()];
+        let text = profile_request_text(&s, "Mira", "", "", &passages, &narrator_line_text(&s, "Mira"));
+        assert!(text.contains("Mira tells the story: \"I\" and \"my\" in the passages are Mira.\n"));
+        assert!(text.contains("I adjusted my silver cloak."));
+        let other = profile_request_text(&s, "Tomas", "", "", &[], "");
+        assert!(!other.contains("tells the story"));
+        // an emptied narrator_line text sends nothing
+        let blank = settings(json!({"interactive_images_placeholder_texts": {"narrator_line": ""}}));
+        assert_eq!(narrator_line_text(&blank, "Mira"), "");
+    }
+
+    #[test]
+    fn the_profile_prompt_is_pyside6s_json_default_and_old_defaults_upgrade() {
+        // PySide6 test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths
+        assert_eq!(DEFAULT_PROFILE_PROMPT.chars().count(), 782);
+        assert!(DEFAULT_PROFILE_PROMPT.contains("{gender}\n{narrator}\nPassages"));
+        let new = DEFAULT_PROFILE_PROMPT;
+        for old in [PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT, OUTFITS_DEFAULT_PROFILE_PROMPT] {
+            assert_eq!(settings(json!({"interactive_images_profile_prompt": old})).profile_prompt, new);
+        }
+        let upgraded = JSON_V1_DEFAULT_PROFILE_PROMPT
+            .replace("{gender}\n", "{gender}\n{narrator}\n")
+            .replace("\"clothing\": \"\"", "\"usual_outfit\": \"\", \"other_outfits\": \"\"")
+            .replace(
+                "give. \"other\"",
+                "give. \"usual_outfit\" is what they wear most often; \"other_outfits\" lists the others and when they wear them. A full-face mask or helmet goes in \"other_outfits\" unless they always wear it. \"other\"",
+            );
+        assert_eq!(upgraded, new);
+        let edited = format!("{JSON_V1_DEFAULT_PROFILE_PROMPT}\nBe brief.");
+        assert_eq!(settings(json!({"interactive_images_profile_prompt": edited.clone()})).profile_prompt, edited);
+    }
+
+    #[test]
+    fn only_the_usual_outfit_is_drawn_from_a_json_profile() {
+        // PySide6 test_only_the_usual_outfit_is_drawn_and_the_first_json_prompt_is_upgraded
+        let profile = concat!(
+            "{\"appearance\": {\"age\": \"20s\", \"hair\": \"brown\", \"usual_outfit\": \"white lab coat\", ",
+            "\"other_outfits\": \"a suit at meetings; MOPP gear in the field\"}, \"comment\": \"\"}"
+        );
+        assert_eq!(profile_prompt_text(profile), "Age: 20s; Hair: brown; Usual outfit: white lab coat");
+        assert!(appearance_unspecified("{\"appearance\": {\"age\": \"20s\", \"other_outfits\": \"a suit\"}, \"comment\": \"\"}"));
+        assert!(!appearance_unspecified("Tall, silver hair."));
+        // the keys keep the reply's order, unspecified details are left out
+        let reply = "```json\n{\"appearance\": {\"hair\": \"silver\", \"eyes\": \"Unspecified.\", \"age\": \"teen\"}, \"comment\": \"x\"}\n```";
+        assert_eq!(profile_prompt_text(reply), "Hair: silver; Age: teen");
+        assert_eq!(
+            normalize_profile_reply(reply),
+            "{\n  \"appearance\": {\n    \"hair\": \"silver\",\n    \"eyes\": \"Unspecified.\",\n    \"age\": \"teen\"\n  },\n  \"comment\": \"x\"\n}"
+        );
+        assert_eq!(normalize_profile_reply("  Tall.  "), "Tall.");
+        assert_eq!(profile_prompt_text("  Tall, silver hair. "), "Tall, silver hair.");
+    }
+
+    #[test]
+    fn references_keep_the_narrator_and_unknown_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = references_path(tmp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "characters": {}, "style": [], "profiles": {}, "generated": [], "narrator": "  Mira ", "future_key": {"a": [1, 2]}, "note": "kept"}"#,
+        )
+        .unwrap();
+        let mut refs = References::load(tmp.path());
+        assert_eq!(refs.narrator.as_deref(), Some("Mira"));
+        assert!(refs.is_narrator("mira") && !refs.is_narrator("Tomas"));
+        refs.set_profile("Tomas", "Tall.");
+        refs.save(tmp.path()).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["narrator"], "Mira");
+        assert_eq!(saved["future_key"], json!({"a": [1, 2]}));
+        assert_eq!(saved["note"], "kept");
+        assert_eq!(saved["profiles"]["Tomas"]["text"], "Tall.");
+        // one narrator at a time; a blank name clears it (the key is gone)
+        let mut refs = References::load(tmp.path());
+        refs.set_narrator(Some("  Mira "));
+        refs.set_narrator(Some("Tomas"));
+        assert_eq!(refs.narrator_name().as_deref(), Some("Tomas"));
+        assert!(refs.is_narrator("tomas") && !refs.is_narrator("Mira"));
+        refs.set_narrator(Some("  "));
+        assert_eq!(refs.narrator_name(), None);
+        refs.save(tmp.path()).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("narrator").is_none());
+        assert_eq!(saved["note"], "kept");
+        // a blank narrator in the file is none
+        std::fs::write(&path, r#"{"narrator": "   "}"#).unwrap();
+        assert_eq!(References::load(tmp.path()).narrator, None);
     }
 
     #[test]
