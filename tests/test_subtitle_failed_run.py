@@ -87,7 +87,9 @@ def _drive(work, shape, empty_for):
     config = {"batch_translation": True, "batch_size": 3, "delay": 0.0, "max_output_tokens": 65536,
               "output_directory": str(work / "outputs"), "use_custom_openai_endpoint": True, "openai_base_url": url,
               "auto_glossary_mode": "off", "enable_auto_glossary": False, "enable_post_translation_scan": False,
-              "contextual": False, "retry_truncated": False}
+              "contextual": False, "retry_truncated": False,
+              # the fake server answers plain JSON only (streaming is on by default since 2026-12-17)
+              "enable_streaming": False}
     owner = HeadlessOwner(config, host=Host(), api_key="sk-test", model="gpt-4o-mini")
     owner.selected_files = [str(source)]
     request = owner._prepare_translation_run([str(source)])
