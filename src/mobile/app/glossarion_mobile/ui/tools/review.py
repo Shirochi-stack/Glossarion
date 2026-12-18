@@ -189,12 +189,17 @@ class ReviewProfileSource:
         self.persist(profiles)  # a migrated custom prompt (or the seeded built-ins) is stored at once
         return profiles
 
+    def persisted_keys(self, profiles: Any) -> tuple:
+        """The config keys ``persist`` writes back: the profile set's own (a subclass adds the ones its class marks
+        in the config, e.g. a one-time prompt migration)."""
+        return tuple(profiles.config_keys)
+
     def persist(self, profiles: Any) -> bool:
         import copy
 
         mine = profiles.owner.config
         fresh = self.ctx.config_snapshot()
-        updates = {key: copy.deepcopy(mine[key]) for key in profiles.config_keys
+        updates = {key: copy.deepcopy(mine[key]) for key in self.persisted_keys(profiles)
                    if key in mine and mine[key] != fresh.get(key)}
         if not updates:
             return True
