@@ -342,3 +342,16 @@ def test_a_big_glossary_picks_without_a_glossary_pass_per_name():
     assert pick[-1] == 'Gone' and len(pick) == 301
     assert lines[7] and '300 of 1200' in text
     assert core.character_entries(entries, ' alias  5 ') == [entries[5]]
+
+def test_a_job_uses_the_model_and_key_the_window_shows_not_the_saved_ones(qapp=None):
+    """Owner 2026-12-18: authgpt/gpt-6.3-astra picked in the main window, Generate art sent the stale saved
+    'authgpt' (AuthGPT then asked for gpt-5.2) until a restart. sync_owner_model copies the live fields."""
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    owner = SimpleNamespace(config={'model': 'authgpt', 'api_key': 'old'}, model_var='authgpt/gpt-6.3-astra',
+                            api_key_entry=SimpleNamespace(text=lambda: ' new '))
+    runner.sync_owner_model(owner)
+    assert owner.config['model'] == 'authgpt/gpt-6.3-astra' and owner.config['api_key'] == 'new'
+    owner.model_var = ''
+    runner.sync_owner_model(owner)   # an empty field leaves the saved model
+    assert owner.config['model'] == 'authgpt/gpt-6.3-astra'

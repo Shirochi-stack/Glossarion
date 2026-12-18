@@ -183,6 +183,39 @@ def _truthy(value):
     return bool(value)
 
 
+def sync_owner_model(owner):
+    """Put the main window's model and API key fields, as they show now, into ``owner.config`` (what every
+    Interactive Images job reads), as translation reads them. The config copy only changed on Save Config or a load,
+    so a model picked after that ran on the old one (owner 2026-12-18: authgpt/gpt-6.3-astra picked, the job sent
+    the stale ``authgpt``, which AuthGPT read as gpt-5.2). The key field is read on the GUI thread only."""
+    config = getattr(owner, 'config', None)
+    if not isinstance(config, dict):
+        return
+    model = getattr(owner, '_current_model_field_text', None)
+    try:
+        model = model() if callable(model) and _on_gui_thread() else getattr(owner, 'model_var', '')
+    except Exception:
+        model = getattr(owner, 'model_var', '')
+    model = str(model or '').strip()
+    if model:
+        config['model'] = model
+    entry = getattr(owner, 'api_key_entry', None)
+    if entry is not None and _on_gui_thread():
+        try:
+            config['api_key'] = str(entry.text() or '').strip()
+        except Exception:
+            pass
+
+
+def _on_gui_thread():
+    try:
+        from PySide6.QtCore import QCoreApplication, QThread
+        app = QCoreApplication.instance()
+        return app is not None and QThread.currentThread() == app.thread()
+    except Exception:
+        return False
+
+
 def batch_settings_from_owner(owner):
     """The translation's batch settings of the app (desktop window or the mobile HeadlessOwner): the live
     ``batch_translation_var`` / ``batch_size_var`` / API call delay / threading delay fields, else the saved config."""
@@ -2022,6 +2055,7 @@ def run_after_translation(owner, completed):
     ``interactive_images_auto_after_translation`` is on. Never raises: a failure is logged."""
     log = getattr(owner, 'append_log', None) or print
     try:
+        sync_owner_model(owner)   # off the GUI thread: the model field only (the key field is a widget)
         config = getattr(owner, 'config', None) or {}
         if not completed or not core.settings_from_config(config).auto_after_translation:
             return []

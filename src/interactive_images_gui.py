@@ -2954,9 +2954,10 @@ class ReferencesEditor(QWidget):
             self.status.setText("Another job is running (translation, glossary, QA scan or EPUB); wait for it or "
                                 "stop it first.")
             return False
-        from interactive_images_runner import batch_settings_from_owner, build_character_references
+        from interactive_images_runner import batch_settings_from_owner, build_character_references, sync_owner_model
 
         self.save()
+        sync_owner_model(self.owner)   # the model and key the main window shows now, not the last saved ones
         config = dict(self.config_source())
         config.update(self.scope_config())
         output_dir = self.output_dir
@@ -4351,11 +4352,12 @@ def start_references(owner, output_dir, steps):
     if refused:
         _log(owner, f"⚠️ {refused}")
         return False
-    from interactive_images_runner import batch_settings_from_owner, build_character_references
+    from interactive_images_runner import batch_settings_from_owner, build_character_references, sync_owner_model
 
     steps = tuple(steps)
     bridge = run_bridge(owner)
     stop = job_stop(owner)
+    sync_owner_model(owner)
     config = dict(_config(owner))
     batch = batch_settings_from_owner(owner)
     find_glossary = core.book_glossary_lookup(output_dir, owner)   # settings read here, the folder scan in work()
@@ -4395,10 +4397,11 @@ def start_fix(owner, output_dir, image, prompt, *, client_factory=None):
     if refused:
         _log(owner, f"⚠️ {refused}")
         return False
-    from interactive_images_runner import fix_image, owner_recompiler
+    from interactive_images_runner import fix_image, owner_recompiler, sync_owner_model
 
     bridge = run_bridge(owner)
     stop = job_stop(owner)
+    sync_owner_model(owner)
     config = dict(_config(owner))
     recompile = owner_recompiler(owner)
     name = getattr(image, 'file', image)
@@ -4432,10 +4435,11 @@ def start_run(owner, output_dir, keys=None, tts_only=False):
         _log(owner, f"⚠️ {refused}")
         return False
     from interactive_images_runner import (batch_settings_from_owner, owner_recompiler, run_interactive_images,
-                                           run_tts_only)
+                                           run_tts_only, sync_owner_model)
 
     bridge = run_bridge(owner)
     stop = job_stop(owner)
+    sync_owner_model(owner)   # the model and key the main window shows now, not the last saved ones
     batch = batch_settings_from_owner(owner)   # the translation's batch fields, read here on the GUI thread
     # the glossary translation uses for this book (the Load Glossary button / auto-load / Glossary Mode), also
     # resolved here: it reads the main window's controls
