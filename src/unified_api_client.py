@@ -204,6 +204,8 @@ except ImportError:
         class RateLimitCache:
             def __init__(self): pass
 import threading
+import socket
+import weakref
 from temperature_compatibility import (
     is_temperature_rejection, model_rejects_temperature,
     remember_temperature_rejection, strip_temperature, omit_claude_sampling_parameters,
@@ -1488,7 +1490,91 @@ def new_gemini_api_client(api_key):
     """Gemini Developer API client of this module's ``genai`` (gemini_policy pins v1beta)."""
     if genai is None:
         raise ImportError("google-genai is not installed")
-    return _new_gemini_api_client(api_key, genai)
+    return track_genai_client(_new_gemini_api_client(api_key, genai))
+
+
+# google-genai keeps its own httpx / httpx2 client inside ``client._api_client``; none of the
+# registries UnifiedClient.hard_cancel_all closes ever saw it, so a force stop left a native
+# Gemini call (streaming or not) blocked in its socket read. Every genai client this module makes
+# is tracked here (weakly: Vertex makes one per request) and a hard cancel cuts its connections.
+_GENAI_API_CLIENTS = weakref.WeakSet()
+_GENAI_API_CLIENTS_LOCK = threading.Lock()
+
+
+def track_genai_client(client):
+    """Let ``hard_cancel_all`` cut the connections of a google-genai ``Client``; returns it."""
+    api_client = getattr(client, '_api_client', None)
+    if api_client is not None:
+        try:
+            with _GENAI_API_CLIENTS_LOCK:
+                _GENAI_API_CLIENTS.add(api_client)
+        except TypeError:
+            pass
+    return client
+
+
+def _shut_down_pool_connection(connection):
+    """Shut down the socket under one httpcore / httpcore2 pool connection, in use or idle.
+
+    A shutdown (not only a close) wakes a thread blocked in ``recv`` on every platform: it
+    returns EOF / an error at once, so the SDK raises instead of waiting for the server.
+    """
+    inner = getattr(connection, '_connection', None) or connection
+    stream = getattr(inner, '_network_stream', None)
+    if stream is None:
+        return
+    try:
+        sock = stream.get_extra_info('socket')
+    except Exception:
+        sock = None
+    if sock is None:
+        return
+    try:
+        # the base method: ssl.SSLSocket.shutdown would drop its SSL object under the reader
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except Exception:
+        pass
+
+
+def sever_http_client_connections(http_client):
+    """Cut every connection of an httpx / httpx2 ``Client`` (in-flight ones too) and keep the
+    client itself open: the pools are emptied, not closed, so the next request reconnects."""
+    if http_client is None:
+        return
+    transports = [getattr(http_client, '_transport', None)]
+    try:
+        transports.extend((getattr(http_client, '_mounts', None) or {}).values())
+    except Exception:
+        pass
+    for transport in transports:
+        pool = getattr(transport, '_pool', None)
+        if pool is None:
+            continue
+        try:
+            connections = list(getattr(pool, 'connections', None) or [])
+        except Exception:
+            connections = []
+        for connection in connections:
+            _shut_down_pool_connection(connection)
+        try:
+            pool.close()
+        except Exception:
+            pass
+
+
+def sever_genai_connections():
+    """Cut the connections of every tracked google-genai client (hard cancel / force stop)."""
+    with _GENAI_API_CLIENTS_LOCK:
+        api_clients = list(_GENAI_API_CLIENTS)
+    for api_client in api_clients:
+        sever_http_client_connections(getattr(api_client, '_httpx_client', None))
+        # Vertex with a client certificate goes through google-auth's requests session
+        session = getattr(api_client, '_authorized_session', None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 # Gemini gRPC client (optional - raw gRPC transport for maximum performance)
 try:
@@ -5153,6 +5239,37 @@ class UnifiedClient:
         _IMAGE_ALIASES = ('nano-banana',)
         return 'image' in m or any(alias in m for alias in _IMAGE_ALIASES)
 
+    _NOT_SUPPORTED_PHRASES = ('not enabled', 'not supported', 'not available', 'unsupported', 'not allowed')
+
+    @classmethod
+    def _gemini_rejected_image_options(cls, error_text: str) -> tuple:
+        """The image_config fields a Gemini 400 rejects, as ``('aspect_ratio', 'image_size')`` names.
+
+        "Aspect ratio is not enabled for this model" names only the aspect ratio; a rejected
+        ``image_config`` as a whole names both. Empty when the error is about something else.
+        """
+        text = str(error_text or '').lower()
+        if not any(phrase in text for phrase in cls._NOT_SUPPORTED_PHRASES):
+            return ()
+        squashed = re.sub(r'[\s_]+', '', text)
+        rejected = []
+        if 'aspectratio' in squashed:
+            rejected.append('aspect_ratio')
+        if 'imagesize' in squashed or 'resolution' in squashed:
+            rejected.append('image_size')
+        if not rejected and 'imageconfig' in squashed:
+            return ('aspect_ratio', 'image_size')
+        return tuple(rejected)
+
+    @classmethod
+    def _gemini_rejects_image_output(cls, error_text: str) -> bool:
+        """True when a Gemini error says the model cannot output images at all."""
+        text = str(error_text or '').lower()
+        if not any(phrase in text for phrase in cls._NOT_SUPPORTED_PHRASES):
+            return False
+        squashed = re.sub(r'[\s_]+', '', text)
+        return 'responsemodalit' in squashed or 'imageoutput' in squashed or 'outputmodalit' in squashed
+
     @staticmethod
     def _is_video_gen_model(model_name: str) -> bool:
         """Return True if *model_name* should be treated as a video-generation model.
@@ -5232,6 +5349,14 @@ class UnifiedClient:
                         stream.close()
                 except Exception:
                     pass
+        except Exception:
+            pass
+
+        # Cut native Gemini (google-genai) connections. The stream registered above is a
+        # generator: close() from this thread raises "generator already executing" while the
+        # worker is blocked inside it, so only cutting the socket ends that read.
+        try:
+            sever_genai_connections()
         except Exception:
             pass
 
@@ -17081,11 +17206,11 @@ class UnifiedClient:
                 from google.genai import types
                 
                 # Create Vertex AI client using google-genai SDK
-                vertex_genai_client = genai.Client(
+                vertex_genai_client = track_genai_client(genai.Client(
                     vertexai=True,
                     project=project_id,
                     location=location
-                )
+                ))
                 
                 # The system prompt goes as a native system_instruction where the model takes one (Gemma < 4,
                 # image models and image output keep it as INSTRUCTIONS text in a user turn, as before)
@@ -23562,6 +23687,10 @@ class UnifiedClient:
         if use_streaming and not self._is_stop_requested():
             print(f"🛰️ [gemini-native] Streaming ON (env={env_stream})")
         
+        # image_config fields the model rejected ("Aspect ratio is not enabled for this model"):
+        # left out of the following attempts, image output itself stays on
+        dropped_image_options = set()
+
         # Main attempt loop - SAME FOR BOTH ENDPOINTS
         while attempt < attempts:
             try:
@@ -24103,23 +24232,20 @@ class UnifiedClient:
                         # Get aspect ratio from environment variable (optional)
                         aspect_ratio = self._get_image_output_aspect_ratio("auto")
                         
-                        # Create image config - only include aspect_ratio if explicitly set
-                        if aspect_ratio != "auto":
-                            image_config = types.ImageConfig(
-                                aspect_ratio=aspect_ratio,
-                                image_size=image_resolution
-                            )
-                            if not self._is_stop_requested():
-                                print(f"   🖼️ Image config: aspect_ratio={aspect_ratio}, resolution={image_resolution}")
-                        else:
-                            # Don't specify aspect ratio - let Gemini auto-detect
-                            image_config = types.ImageConfig(
-                                image_size=image_resolution
-                            )
-                            if not self._is_stop_requested():
-                                print(f"   🖼️ Image config: aspect_ratio=auto, resolution={image_resolution}")
-                        
-                        generation_config.image_config = image_config
+                        # Create image config - only include aspect_ratio if explicitly set,
+                        # and neither field once the model has rejected it
+                        image_config_fields = {}
+                        if aspect_ratio != "auto" and 'aspect_ratio' not in dropped_image_options:
+                            image_config_fields['aspect_ratio'] = aspect_ratio
+                        if 'image_size' not in dropped_image_options:
+                            image_config_fields['image_size'] = image_resolution
+                        if not self._is_stop_requested():
+                            _ar_label = image_config_fields.get('aspect_ratio') or (
+                                "not sent" if 'aspect_ratio' in dropped_image_options else "auto")
+                            _res_label = image_config_fields.get('image_size') or "not sent"
+                            print(f"   🖼️ Image config: aspect_ratio={_ar_label}, resolution={_res_label}")
+                        if image_config_fields:
+                            generation_config.image_config = types.ImageConfig(**image_config_fields)
                     
                     # Add safety settings to config if they exist
                     if safety_settings:
@@ -24620,6 +24746,12 @@ class UnifiedClient:
                 raise
                 
             except Exception as e:
+                # A force / immediate stop cuts the connection under the SDK (hard_cancel_all):
+                # the transport error it raises is the cancellation, not a failed attempt.
+                if self._is_stop_requested():
+                    if not self._is_local_cancel_requested():
+                        self._cancelled = True
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                 raw_err = str(e)
                 # Keep full raw error details for debugging/output files
                 error_details[f'attempt_{attempt+1}'] = raw_err
@@ -24676,8 +24808,20 @@ class UnifiedClient:
                             raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                         continue
                 
-                # Check if aspect ratio/image output is not supported for this model
-                if ("aspect ratio" in error_str or "image_config" in error_str or "response_modalities" in error_str) and "not" in error_str and ("enabled" in error_str or "supported" in error_str):
+                # A rejected image_config field (aspect ratio / image size): leave out only that
+                # field and keep image output on, else an image request can never return an image
+                rejected_image_options = self._gemini_rejected_image_options(error_str) if enable_image_output else ()
+                newly_rejected = [name for name in rejected_image_options if name not in dropped_image_options]
+                if newly_rejected:
+                    dropped_image_options.update(newly_rejected)
+                    _labels = {'aspect_ratio': 'aspect ratio', 'image_size': 'image size'}
+                    print(f"   ⚠️ {request_model} does not accept the "
+                          f"{' and '.join(_labels[name] for name in newly_rejected)} setting - "
+                          f"retrying without it (image output stays on)")
+                    continue
+
+                # Image output itself is not supported for this model
+                if self._gemini_rejects_image_output(error_str):
                     print(f"   ⚠️ Model doesn't support image output mode - disabling for this request")
                     # Disable image output for this attempt and retry
                     enable_image_output = False
