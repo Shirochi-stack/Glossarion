@@ -211,6 +211,75 @@ def test_a_job_drives_the_window_run_buttons_and_stop_translation_stops_it(book,
     panel.deleteLater()
 
 
+def _characters_thread_alive():
+    return any(t.name == 'interactive-images-characters' and t.is_alive() for t in threading.enumerate())
+
+
+def test_closing_the_characters_window_mid_job_gives_stop_translation_back(book, monkeypatch):
+    """Owner 2026-12-18: after Generate profile the log said "the character step was stopped" and Stop Translation
+    stayed red. The settings window was closed while its job ran: closing it set the job's stop (nothing logged it),
+    and the job's end went to the deleted page, so nothing refreshed the main window's run button."""
+    import interactive_images_gui as ixg
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QDialog, QVBoxLayout
+
+    _app()
+    started = threading.Event()
+
+    def fake(config, output_dir, names=None, *, stop_event=None, **kwargs):
+        started.set()
+        while not stop_event.is_set():
+            threading.Event().wait(0.02)
+        return runner.ReferenceBuildResult(stopped=True)
+
+    monkeypatch.setattr(runner, 'build_character_references', fake)
+    owner = _window_owner(book)
+
+    def make():   # the settings window: the Characters page inside a window that is deleted when it closes
+        window = QDialog()
+        window.references = ixg.ReferencesEditor(owner, output_dir=str(book), parent=window)
+        QVBoxLayout(window).addWidget(window.references)
+        return window
+
+    window = ixg.toggle_window(owner, '_interactive_images_dialog', make)
+    window.references._cards['Mira'].profile_btn.click()
+    assert started.wait(10) and ixg.busy(owner) and owner.button_updates[-1] is True   # Stop Translation
+    window.close()
+    for _ in range(3):
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        _app().processEvents()
+    assert owner._interactive_images_dialog is None
+    waited = 0
+    while _characters_thread_alive() and waited < 10000:
+        QTest.qWait(20)
+        waited += 20
+    QTest.qWait(50)
+    assert not _characters_thread_alive()
+    assert not ixg.busy(owner)
+    assert owner.button_updates[-1] is False, "Stop Translation stayed red after the job ended"
+    assert owner.stop_requested is False
+    assert any('window closed' in str(line) for line in owner.logs)       # the stop is not silent
+
+
+def test_stop_translation_reaches_a_characters_job_whose_window_is_gone(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    gate = threading.Event()
+    owner = _window_owner(book)
+    stop = runner.OwnerStop(owner)
+    thread = threading.Thread(target=gate.wait, args=(5,), name='interactive-images-characters')
+    owner._interactive_images_characters_job = {'thread': thread, 'stop': stop, 'done': False, 'editor': None}
+    thread.start()
+    try:
+        assert ixg.busy(owner) and ixg.stop_jobs(owner) and stop.is_set()
+    finally:
+        gate.set()
+        thread.join()
+    assert not ixg.busy(owner)
+
+
 def test_the_window_counts_a_job_as_running_and_keeps_its_stop_latched(book, monkeypatch):
     import interactive_images_gui as ixg
     import translator_gui
