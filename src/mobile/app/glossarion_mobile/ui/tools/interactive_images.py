@@ -49,7 +49,10 @@ import flet as ft
 
 from glossarion_mobile.services import platform_caps
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components import content_width, surface
+from glossarion_mobile.ui.components.content_width import FluidCap
 from glossarion_mobile.ui.components.switch_row import switch_row
+from glossarion_mobile.ui.responsive import is_wide
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
@@ -126,6 +129,9 @@ CARD_OPEN_TIP = "Show the profile, the pictures and the other buttons"
 CARD_FOLD_TIP = "Fold this character"
 #: the Art style reference thumbnail (width, height): the built-in pictures are wide turnarounds
 STYLE_REF_THUMB = (224, 116)
+#: the wide Characters layout's left column (the settings and Art style): 40 % of the main area, at least 380 dp
+#: (the desktop splitter's default and minimum), at most 640 dp
+SETTINGS_COLUMN = FluidCap(380, 0.4, 640)
 #: seconds the preview WebView has to report a loaded page before the native view replaces it
 STYLE_PREVIEW_GRACE = 8.0
 PREVIEW_DEBOUNCE = 0.3
@@ -690,7 +696,10 @@ class _CharacterCard:
         # save is pending the box shows the text being typed (the draft), never the stored one
         if (self.profile.value or "").strip() != text.strip():
             self.profile.value = text
-        self.profile.disabled = self.busy and n in screen.working
+        # read-only, not disabled, while the job writes it: Flutter hands a disabled field's keyboard focus back to
+        # the field focused before (another card's profile), and a field that gains focus scrolls the list to show
+        # its caret (owner 2026-12-18: "why does clicking regenerate art affect my scroll position")
+        self.profile.read_only = self.busy and n in screen.working
         for button in (self.replace_button, self.add_button, self.more_button):
             button.disabled = self.busy
         self._fill_pictures()
@@ -1761,9 +1770,72 @@ class InteractiveImagesScreen(Screen):
                                              key="ix-style-add")], wrap=True),
             ], icon="PALETTE", key="ix-style-card"),
         ]
-        self.characters_page = self._page([], "ix-references")
+        # phones: one list (the settings, the toolbar, the cards, Art style); wide windows (desktop
+        # ``ReferencesEditor``): the settings and Art style in a left column, the toolbar over the cards on the right
+        self.characters_layout = ft.Container(expand=True, key="ix-characters-layout")
+        self.characters_page: Any = None
+        self.characters_settings: Any = None
+        self.characters_left: Any = None
+        self.characters_wide = False
+        self.characters_builds = 0
+        self._arrange_characters(surface.is_wide(getattr(self.ctx, "page", None)))
+        content_width.track(self)   # the left column follows the window (``fit_room``)
+        return self.characters_layout
+
+    def _arrange_characters(self, wide: bool) -> None:
+        """Lay the Characters tab out for the window: one list (phones, tablets) or two columns (wide). Each
+        arrangement gets fresh list keys (Flet freezes a subtree re-rendered under the key of the one it replaces)."""
+        self.characters_wide = bool(wide)
+        self.characters_builds += 1
+        suffix = "" if self.characters_builds == 1 else f"-{self.characters_builds}"
+        self.characters_page = self._page([], f"ix-references{suffix}")
+        if self.characters_wide:
+            filter_card, toolbar = self.characters_top
+            self.characters_settings = self._page([filter_card, *self.characters_bottom],
+                                                  f"ix-characters-settings{suffix}")
+            self.characters_left = ft.Container(content=self.characters_settings, width=self._settings_width(),
+                                                key=f"ix-characters-left{suffix}")
+            right = ft.Column([ft.Container(content=toolbar, padding=ft.Padding.only(left=12, right=12, top=8)),
+                               self.characters_page], spacing=0, expand=True, key=f"ix-characters-right{suffix}")
+            self.characters_layout.content = ft.Row([self.characters_left, right], spacing=0, expand=True,
+                                                    vertical_alignment=ft.CrossAxisAlignment.STRETCH)
+        else:
+            self.characters_settings = self.characters_left = None
+            self.characters_layout.content = self.characters_page
+        # in the one list the toolbar sits above the cards: its status keeps one line there, so a status that
+        # changes during a job does not move the cards (the whole text is the tooltip)
+        self.refs_status.max_lines = None if self.characters_wide else 1
+        self.refs_status.overflow = None if self.characters_wide else ft.TextOverflow.ELLIPSIS
         self._render_refs()
-        return self.characters_page
+
+    def _settings_width(self) -> int:
+        """The wide layout's left column: 40 % of the main area, at least 380 dp (desktop splitter default)."""
+        return int(SETTINGS_COLUMN(surface.main_width(getattr(self.ctx, "page", None))))
+
+    def fit_room(self, main: Optional[float]) -> bool:
+        """``content_width.refit``: the left column takes its share of the resized main area."""
+        left = self.characters_left
+        if not self.characters_wide or left is None or not main:
+            return False
+        width = int(SETTINGS_COLUMN(main))
+        if left.width == width:
+            return False
+        left.width = width
+        self.ctx.push(left)
+        return True
+
+    def apply_size_class(self, size_class: Any) -> None:
+        """Two columns on wide windows, one list below (the cards and what is typed in them are kept)."""
+        wide = is_wide(size_class)
+        if getattr(self, "characters_layout", None) is None or wide == self.characters_wide:
+            return
+        self._arrange_characters(wide)
+        self.ctx.push(self.characters_layout)
+
+    def _show_refs_status(self, text: str) -> None:
+        self.refs_status.value = text
+        self.refs_status.tooltip = text or None
+        self.ctx.push(self.refs_status)
 
     def _follow_tile(self, tile: Any) -> None:
         """A filter tile that stored a value redraws the cards (the filter changed)."""
@@ -1966,7 +2038,8 @@ class InteractiveImagesScreen(Screen):
         self.style_list.controls = styles or [hint_text("No art-style images.", key="ix-style-empty")]
         page = getattr(self, "characters_page", None)
         if page is not None:
-            page.controls = [*self.characters_top, *self.refs_list.controls, *self.characters_bottom]
+            page.controls = (list(self.refs_list.controls) if self.characters_wide
+                             else [*self.characters_top, *self.refs_list.controls, *self.characters_bottom])
             self.ctx.push(page)
         self.ctx.push(self.style_list, self.refs_note, self.glossary_note, self.generate_button, self.redraw_button,
                       self.stop_button)
@@ -2285,8 +2358,7 @@ class InteractiveImagesScreen(Screen):
         self.refs_job = job_id
         self.working = set(names or ())
         self.watch.watch(job_id)
-        self.refs_status.value = "Working…"
-        self.ctx.push(self.refs_status)
+        self._show_refs_status("Working…")
         self._render_refs()
         self._render_book()
         return job_id
@@ -2298,8 +2370,7 @@ class InteractiveImagesScreen(Screen):
         if snap is None or jobs is None:
             return False
         jobs.request_stop(snap.id)
-        self.refs_status.value = "Stopping after the current request…"
-        self.ctx.push(self.refs_status)
+        self._show_refs_status("Stopping after the current request…")
         return True
 
     def _on_job_change(self, snap: Any) -> None:
@@ -2307,24 +2378,23 @@ class InteractiveImagesScreen(Screen):
         if getattr(snap, "id", None) == self.refs_job and not self.refs_loading and self.folder:
             phase = str(getattr(snap, "phase", "") or "")
             if phase:
-                self.refs_status.value = phase
-                self.ctx.push(self.refs_status)
+                self._show_refs_status(phase)
             self.ctx.spawn(self.load_references())
 
     def _references_done(self, snap: Any) -> None:
         result = dict((getattr(snap, "result", None) or {}).get("references") or {})
         error = getattr(snap, "error", None)
         if result:
-            self.refs_status.value = (
+            status = (
                 f"Done: {result.get('profiles', 0)} profile(s), {result.get('images', 0)} picture(s)"
                 + (f", {result['failed']} failed (see the log)" if result.get("failed") else "")
                 + (", stopped" if result.get("stopped") else "")
                 + (f". {result['no_image_model']}" if result.get("no_image_model") else ""))
         else:
-            self.refs_status.value = f"Failed: {error}" if error else "Stopped"
+            status = f"Failed: {error}" if error else "Stopped"
         self.working = set()
         self.refs_job = None
-        self.ctx.push(self.refs_status)
+        self._show_refs_status(status)
         if error and not result:
             self.ctx.say(str(error))
         if self.folder:
