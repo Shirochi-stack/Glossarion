@@ -8,8 +8,9 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   Book page), ▶ Build pending (an ``interactive_images`` job) and the book's Images tab.
 * **Profile**: the profile row (the Glossary settings' ``ProfileBar`` over
   ``InteractiveImagesProfiles``: ＋ New · 💾 Save · 🗑 Delete / ↺ Reset for Default, Illustrated and
-  Styles only), images per chapter 0..10 (default 1; 0 = styles only) and the profile's six prompts as
-  prompt cards (planner, image, image system, CSS, character profile, character art) with their placeholders.
+  Styles only), images per chapter 0..10 (default 1; 0 = styles only) and the profile's prompts as
+  prompt cards (planner, image, image system, CSS, character profile, character art, other sheets) with their
+  placeholders.
 * **Media** (Profile tab; main settings only, never the chat plan card or the progress manager): Images (default) /
   GIFs / Mixed (the last two marked experimental and expensive), the GIF skip range next to the image one, and the GIF
   prompt among the prompt cards. GIFs are clips of a video model (Models tab: video model, 🔑 Video keys, duration and
@@ -22,10 +23,11 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
 * **Characters** (was References): the book's ``Interactive_Images/references.json``. The filter (entry types,
   minimum letters, cap, profile passages, auto switch: the Settings tiles), ✨ Generate references… (Profiles
   only / Art from profiles / Profiles + art; an ``interactive_images`` job with ``params["references"]``, no
-  translation needed) and Stop, then a card per character: reference art (tap = full size, hold = remove), the
-  glossary line, the editable profile (💾 Save keeps it as yours) and Generate / Regenerate profile, Generate /
-  Regenerate art, Replace art (your image instead of the drawn one, then "Rewrite the profile?"), Add own
-  image, Remove; below, the art-style images. Picked images are copied into
+  translation needed) and Stop, then a card per character: reference art (every reference sheet; tap = full size,
+  hold = remove), the glossary line, the Priority slider (0-5), the editable profile (saved as yours a moment after
+  the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Replace art (your image instead of
+  the drawn one, then "Rewrite the profile?"), Add own image, ⋯ › Remove character…; below, the art-style images.
+  Picked images are copied into
   ``Interactive_Images/references/``.
 * **Styles**: the 23 built-in CSS presets and the user's own: Duplicate · ✨ New from prompt (an
   ``interactive_images`` job with ``css_request``) · ✏ Edit CSS · 💾 Save · 🗑 Delete · 📌 Apply to book,
@@ -79,13 +81,15 @@ PROMPT_FIELDS = (
     ("css", "CSS prompt (New from prompt)", "CSS_PLACEHOLDERS", "ix-css-card"),
     ("profile", "Character profile prompt", "PROFILE_PLACEHOLDERS", "ix-char-profile-card"),
     ("reference", "Character art prompt", "REFERENCE_PLACEHOLDERS", "ix-char-art-card"),
+    ("reference_variant", "Other sheets prompt", "REFERENCE_VARIANT_PLACEHOLDERS", "ix-char-art-variant-card"),
     ("gif", "GIF prompt (video model; GIFs / Mixed)", "GIF_PLACEHOLDERS", "ix-gif-card"),
 )
 #: the Characters tab's filter: the Settings pages' tiles of these schema keys (entry types, custom types, minimum
 #: letters, cap, profile passages, the "make missing ones when a run starts" switch)
 FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_reference_custom_types",
                "interactive_images_reference_min_chars", "interactive_images_reference_max_characters",
-               "interactive_images_profile_max_passages", "interactive_images_reference_auto",
+               "interactive_images_profile_max_passages", "interactive_images_reference_sheets",
+               "interactive_images_reference_sheets_sent", "interactive_images_reference_auto",
                "interactive_images_skip_unspecified_art", "interactive_images_skip_without_glossary")
 SKIP_KEY = "interactive_images_skip_without_glossary"
 #: "Run after each translation" (the chat Plan card's Interactive Images ON / OFF button writes it too)
@@ -105,7 +109,17 @@ GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile"
 CHARACTER_THUMB = 192
 THUMB_PX = 72
 FOLDED_PICTURE = (48, 64)   # a folded character card's picture box (width, height)
-PICTURES_SHOWN = 3          # an open card's pictures before "+N"
+#: a card's profile box is saved this long after the typing stops (desktop PROFILE_AUTOSAVE_MS = 800)
+PROFILE_AUTOSAVE_S = 0.8
+PROFILE_BOX_TOOLTIP = ("Saved as your own a moment after you stop typing (the model will not overwrite it unless you "
+                       "regenerate it). Ctrl+Z / Ctrl+Y undo and redo.")
+PRIORITY_TOOLTIP = ("Priority 0-5 (this book): the planner lists higher-priority characters first and is asked to "
+                    "show those above 0 in more pictures; Auto keeps them first when its limit cuts the mentioned "
+                    "characters.")
+ART_TIP_NEW = ("Draw the reference sheets from the profile (one per outfit and accessory variant, up to Reference "
+               "sheets per character)")
+ART_TIP_AGAIN = ("Draw the reference sheets again (one per outfit and accessory variant, up to Reference sheets per "
+                 "character); the pictures Glossarion drew before are replaced, yours stay")
 PICK_GENDER_TEXTS = ("All genders", "Unknown")   # the Pick characters gender dropdown (desktop PICK_GENDER_TEXTS)
 CARD_OPEN_TIP = "Show the profile, the pictures and the other buttons"
 CARD_FOLD_TIP = "Fold this character"
@@ -153,6 +167,12 @@ class InteractiveImagesProfileSource(ReviewProfileSource):
 
     def profiles_class(self) -> Any:
         return _core().InteractiveImagesProfiles
+
+    def persisted_keys(self, profiles: Any) -> tuple:
+        """Also the one-time prompt migration's mark (``PROMPT_MIGRATIONS_KEY``): opening the profiles migrates the
+        saved prompts once (the ``{priority_characters}`` / ``{sheet_outfit}`` lines); without the mark written back
+        a line the user removed would come back at the next open."""
+        return (*super().persisted_keys(profiles), _core().PROMPT_MIGRATIONS_KEY)
 
 
 def interactive_styles_controls(ctx: Any, *, key: str = "ix-styles-row") -> list:
@@ -434,9 +454,11 @@ class StylePreview:
 
 class _CharacterCard:
     """One character of the Characters tab (desktop ``CharacterCard``), folded by default: a row with the chevron,
-    the first picture, the name, the glossary gender, the note, the status, the profile state, the Narrator box,
-    Generate profile / Generate art and the glossary text behind Read more. A tap on the row opens it: the pictures,
-    the profile field with 💾 Save, Replace art, Add own image and Remove, built the first time it opens. The screen
+    the first picture, the name, the glossary gender, the note, the status, the profile state, the Priority slider
+    (0-5), the Narrator box, Generate profile / Generate art and the glossary text behind Read more. A tap on the row
+    opens it: every picture (each reference sheet), the profile field (saved as yours a moment after the typing stops
+    and when the card folds), Replace art, Add own image and the ⋯ menu (Remove character…), built the first time it
+    opens. The screen
     keeps one card per name and refreshes it in place, so a re-render sends only what changed."""
 
     def __init__(self, screen: "InteractiveImagesScreen", name: str) -> None:
@@ -465,14 +487,26 @@ class _CharacterCard:
             tooltip=("This character tells the story in the first person: its profile also reads the paragraphs "
                      "where \"I\" describes their own looks. One narrator per book."),
             on_change=lambda e: ctx.spawn(screen.set_narrator(n, bool(e.control.value))))
+        # Priority 0-5 (desktop QSlider): the number follows the drag, the book's references.json is saved when
+        # the drag ends
+        core = _core()
+        self.priority_label = ft.Text("Priority", theme_style=small, color=muted, tooltip=PRIORITY_TOOLTIP,
+                                      key=f"ix-ref-priority-label-{n}")
+        self.priority = ft.Slider(min=0, max=core.MAX_PRIORITY, divisions=core.MAX_PRIORITY, value=0, width=96,
+                                  tooltip=PRIORITY_TOOLTIP, key=f"ix-ref-priority-{n}",
+                                  on_change=lambda e: self._on_priority_drag(e.control.value),
+                                  on_change_end=lambda e: ctx.spawn(screen.set_priority(n, e.control.value)))
+        self.priority_value = ft.Text("0", theme_style=small, color=muted, key=f"ix-ref-priority-value-{n}")
         self.profile_button = ft.FilledTonalButton(
             content="Generate profile", key=f"ix-ref-profile-{n}",
             on_click=lambda e: ctx.spawn(screen.card_generate(n, "profile")))
         self.art_button = ft.FilledTonalButton(content="Generate art", key=f"ix-ref-art-{n}",
                                                on_click=lambda e: ctx.spawn(screen.card_generate(n, "art")))
         self.entry_text, self.entry_more = screen._entry_controls(n, "")
+        priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
+                          vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      self.narrator, self.profile_button, self.art_button],
+                      priority, self.narrator, self.profile_button, self.art_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.row = ft.Container(
@@ -504,6 +538,8 @@ class _CharacterCard:
         self.state.value = screen._profile_state(n)
         self.narrator.value = core.is_narrator(screen.refs, n)
         self.narrator.disabled = busy
+        self._show_priority_value(core.character_priority(screen.refs, n))
+        self.priority.disabled = busy
         has_profile = core.get_profile(screen.refs, n) is not None
         self.profile_button.content = "Regenerate profile" if has_profile else "Generate profile"
         self.art_button.content = "Regenerate art" if self.drawn else "Generate art"
@@ -511,10 +547,31 @@ class _CharacterCard:
             # the Generate buttons wait for the job service and a free queue
             button.disabled = reason is not None
             button.tooltip = reason
+        if reason is None:
+            self.art_button.tooltip = ART_TIP_AGAIN if self.drawn else ART_TIP_NEW
         screen._set_entry(self.entry_text, self.entry_more, n, entry)
         self.refresh_pictures()
         if self.details is not None:
             self.refresh_details()
+
+    def _show_priority_value(self, value: Any) -> int:
+        """The slider and the number next to it show ``value`` (0-5)."""
+        try:
+            value = _core().coerce_priority(round(float(value or 0)))
+        except (TypeError, ValueError):
+            value = 0
+        if self.priority.value != value:
+            self.priority.value = value
+        self.priority_value.value = str(value)
+        return value
+
+    def _on_priority_drag(self, value: Any) -> None:
+        """The slider moves: the number follows (saved when the drag ends)."""
+        self._show_priority_value(value)
+        try:
+            self.screen.ctx.push(self.priority_value)
+        except RuntimeError:   # a card a later render froze: the next render shows it
+            log.debug("the priority of %s is frozen", self.name)
 
     def pictures_in(self, rels: set) -> bool:
         """Whether this card shows one of ``rels`` (its first picture, or any when open)."""
@@ -555,6 +612,8 @@ class _CharacterCard:
             screen.cards_open.add(self.name)
         else:
             screen.cards_open.discard(self.name)
+            if self.open and push:
+                screen.flush_profile(self.name)   # folding saves what is being typed now
         self.open = value
         if self.details is not None:
             self.details.visible = value
@@ -566,28 +625,35 @@ class _CharacterCard:
                 screen.ctx.spawn(screen.load_thumbs([self.name]))
 
     def ensure_details(self) -> ft.Column:
-        """Build the open part (once): the pictures, the profile field, 💾 Save, Replace art, Add own image and
-        Remove; built during a job it starts disabled."""
+        """Build the open part (once): the pictures, the profile field (saved by itself a moment after the typing
+        stops), Replace art, Add own image and the ⋯ menu (Remove character…); built during a job it starts
+        disabled."""
         if self.details is not None:
             return self.details
         screen, ctx, n = self.screen, self.screen.ctx, self.name
         self.pictures = ft.Row([], spacing=6, wrap=True, run_spacing=6, key=f"ix-ref-pictures-{n}")
         self.no_pictures = ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                    color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{n}")
+        # no Save button: the text is saved as your own once the typing pauses (and when the card folds)
         self.profile = ft.TextField(
             value="", multiline=True, min_lines=3, max_lines=8, dense=True, label="Profile", key=f"ix-ref-text-{n}",
-            on_change=lambda e: screen.profile_changed(n, e.control.value or ""))
-        self.save_button = ft.TextButton(content="💾 Save", key=f"ix-ref-save-{n}",
-                                         on_click=lambda e: ctx.spawn(screen.save_profile(n)))
+            tooltip=PROFILE_BOX_TOOLTIP,
+            hint_text="No profile yet: Generate profile writes one from the translated chapters, or type your own",
+            on_change=lambda e: screen.profile_changed(n, e.control.value or ""),
+            on_blur=lambda e: screen.flush_profile(n))
         self.replace_button = ft.TextButton(content="🖼 Replace art…", key=f"ix-ref-replace-{n}",
                                             on_click=lambda e: ctx.spawn(screen.replace_art(n)))
         self.add_button = ft.TextButton(content="Add own image…", key=f"ix-ref-img-{n}",
                                         on_click=lambda e: ctx.spawn(screen.add_images(n)))
-        self.remove_button = ft.TextButton(content="Remove", key=f"ix-ref-clear-{n}",
-                                           on_click=lambda e: ctx.spawn(screen.remove_character(n)))
+        # the rarely used actions: a ⋯ menu
+        self.remove_item = ft.PopupMenuItem(content="Remove character…", key=f"ix-ref-clear-{n}",
+                                            on_click=lambda e: ctx.spawn(screen.remove_character(n)))
+        self.more_button = ft.PopupMenuButton(content=ft.Text("⋯", size=18), items=[self.remove_item],
+                                              tooltip="More actions for this character", key=f"ix-ref-menu-{n}")
         self.details = ft.Column([
-            self.pictures, self.no_pictures, self.profile, self.save_button,
-            ft.Row([self.replace_button, self.add_button, self.remove_button], wrap=True, spacing=6, run_spacing=2),
+            self.pictures, self.no_pictures, self.profile,
+            ft.Row([self.replace_button, self.add_button, ft.Container(expand=True), self.more_button],
+                   wrap=True, spacing=6, run_spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER),
         ], spacing=tokens.SPACING["xs"], tight=True, visible=self.open, key=f"ix-ref-open-{n}")
         self.column.controls.append(self.details)
         self.refresh_details()
@@ -596,24 +662,31 @@ class _CharacterCard:
     def refresh_details(self) -> None:
         screen, n = self.screen, self.name
         text = screen.drafts.get(n, _core().profile_text(screen.refs, n))
-        if self.profile.value != text:
+        # only a different text replaces the box's: a new value resets its cursor and undo history (Ctrl+Z); while a
+        # save is pending the box shows the text being typed (the draft), never the stored one
+        if (self.profile.value or "").strip() != text.strip():
             self.profile.value = text
         self.profile.disabled = self.busy and n in screen.working
-        for button in (self.replace_button, self.add_button, self.remove_button):
-            button.disabled = self.busy   # 💾 Save always works
+        for button in (self.replace_button, self.add_button, self.more_button):
+            button.disabled = self.busy
         self._fill_pictures()
 
     def _fill_pictures(self) -> None:
-        """The open card's pictures: at most ``PICTURES_SHOWN``, then "+N"; tap: full size, hold or right-click:
-        remove."""
+        """The open card's pictures: every one (yours, then each reference sheet in its plan order); tap: full size,
+        hold or right-click: remove. With more than one drawn sheet, a sheet's tooltip names it."""
+        core = _core()
         screen, n = self.screen, self.name
         pictures = [*self.user, *self.drawn]
-        shown = tuple((rel, screen.thumb_state(rel)[0], screen.thumb_keys.get(rel)) for rel in pictures)
+        multiple = len(self.drawn) > 1
+        sheets = {rel: (core.sheet_info(screen.refs, rel) or {}).get("label") or "" if multiple else ""
+                  for rel in self.drawn}
+        shown = tuple((rel, screen.thumb_state(rel)[0], screen.thumb_keys.get(rel), sheets.get(rel, ""))
+                      for rel in pictures)
         if shown == self.pictures_shown:
             return
         self.pictures_shown = shown
         tiles: list = []
-        for rel in pictures[:PICTURES_SHOWN]:
+        for rel in pictures:
             kind, data, _key = screen.thumb_state(rel)
             image = (ft.Image(src=data, width=THUMB_PX, height=THUMB_PX, fit=ft.BoxFit.COVER,
                               border_radius=tokens.RADII["card"]) if kind == "ok"
@@ -623,13 +696,11 @@ class _CharacterCard:
             tiles.append(ft.Container(
                 content=ft.GestureDetector(content=image,
                                            on_secondary_tap=lambda e, r=rel: screen.ctx.spawn(screen.remove_image(r))),
-                tooltip=("drawn by Glossarion" if rel in self.drawn else "your image")
+                tooltip=(f"Reference sheet: {sheets[rel]}\n" if sheets.get(rel) else "")
+                + ("drawn by Glossarion" if rel in self.drawn else "your image")
                 + " · tap: full size · hold: remove", key=f"ix-ref-thumb-{n}-{os.path.basename(rel)}",
                 on_click=lambda e, r=rel: screen.open_reference_image(r, n),
                 on_long_press=lambda e, r=rel: screen.ctx.spawn(screen.remove_image(r)), ink=True))
-        if len(pictures) > PICTURES_SHOWN:
-            tiles.append(ft.Text(f"+{len(pictures) - PICTURES_SHOWN}", theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
-                                 color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-more-pictures-{n}"))
         self.pictures.controls = tiles
         self.pictures.visible = bool(pictures)
         self.no_pictures.visible = not pictures
@@ -821,6 +892,8 @@ class InteractiveImagesScreen(Screen):
                 self.preview.show(self._css_for(active))
 
     def dispose(self) -> None:
+        if getattr(self, "drafts", None):
+            self.flush_profiles()   # the screen closes: what is being typed is saved now
         self.watch.stop()
         self.preview.dispose()
 
@@ -1003,6 +1076,8 @@ class InteractiveImagesScreen(Screen):
         return picker
 
     def set_target(self, target: tg.ToolTarget, *, remember: bool = True) -> None:
+        if getattr(self, "drafts", None):
+            self.flush_profiles()   # the profile being typed belongs to the book shown until now
         self.target = target
         self.state["target"] = target
         if remember:
@@ -1572,7 +1647,8 @@ class InteractiveImagesScreen(Screen):
         self.glossary_names: tuple = ()
         self.glossary_entries: list = []
         self.glossary_file: Optional[str] = None
-        self.drafts: dict = {}
+        self.drafts: dict = {}   # profile texts typed and not saved yet (saved after a pause: profile_changed)
+        self.autosave_gen: dict = {}   # name -> the pause that may save it (a newer edit or a save ends the older)
         self.entries_open: set = set()   # cards whose glossary text is opened with Read more
         #: the pictures read off the UI thread: ``{(rel, file size, change time, box): JPEG bytes or None}`` and
         #: ``{rel: that key}`` as last seen on disk (None: the file is gone); a rel not in ``thumb_keys`` is loading
@@ -1933,7 +2009,10 @@ class InteractiveImagesScreen(Screen):
                 card.set_open(False, push=False)
         rows = self.card_rows()
         wanted = {name for name, _note in rows}
-        for name in [name for name in self.cards if name not in wanted]:
+        dropped = [name for name in self.cards if name not in wanted]
+        if dropped and folder == self.refs_folder:
+            self.flush_profiles(dropped)   # a card that leaves keeps what was typed in it
+        for name in dropped:
             del self.cards[name]
         settings = self.character_settings()
         self.card_states = {}
@@ -2004,11 +2083,24 @@ class InteractiveImagesScreen(Screen):
         return viewer
 
     def profile_changed(self, name: str, text: str) -> None:
-        """Typing in a profile field: a draft until 💾 Save (the desktop's ``draft_changed``)."""
+        """Typing in a profile field (the desktop's ``draft_changed`` and its autosave timer): a draft, saved once the
+        typing pauses for ``PROFILE_AUTOSAVE_S`` (every change starts the pause again); back to the stored text,
+        nothing is pending."""
         if text.strip() == _core().profile_text(self.refs, name):
             self.drafts.pop(name, None)
         else:
             self.drafts[name] = text
+        generation = self._next_autosave(name)
+        if name in self.drafts:
+            self.ctx.spawn(self._autosave_after_pause(name, generation))
+        self._show_profile_state(name)
+
+    def _next_autosave(self, name: str) -> int:
+        """A new pause for ``name``: the one still waiting (if any) saves nothing."""
+        generation = self.autosave_gen[name] = self.autosave_gen.get(name, 0) + 1
+        return generation
+
+    def _show_profile_state(self, name: str) -> None:
         state = self.card_states.get(name)
         if state is not None:
             try:
@@ -2016,18 +2108,64 @@ class InteractiveImagesScreen(Screen):
                 self.ctx.push(state)
             except RuntimeError:
                 # Flet freezes a keyed card that a later render rebuilt (it is diffed as immutable): the label
-                # catches up at the next render (Save, a job update)
+                # catches up at the next render (a save, a job update)
                 log.debug("the profile state of %s is frozen", name)
 
-    async def save_profile(self, name: str) -> None:
-        """💾 Save: the field's text is the profile, marked as yours (empty removes it)."""
-        if not self._need_book():
+    async def _autosave_after_pause(self, name: str, generation: int) -> None:
+        await asyncio.sleep(PROFILE_AUTOSAVE_S)
+        if self.autosave_gen.get(name) == generation:
+            await self.save_drafts([name])
+
+    def _take_drafts(self, names: Optional[Sequence[str]] = None) -> Optional[tuple]:
+        """Put the pending profile texts of ``names`` (None: every one) into the references now, marked as yours (an
+        empty text removes the profile; a text equal to the stored one changes nothing) and stop their pauses.
+        ``(folder, a copy of the references)`` to write, or None when nothing changed."""
+        core = _core()
+        changed = False
+        for name in [n for n in (self.drafts if names is None else names) if n in self.drafts]:
+            self._next_autosave(name)
+            text = self.drafts.pop(name)
+            if self.folder and text.strip() != core.profile_text(self.refs, name):
+                core.set_profile(self.refs, name, text, "edited")
+                changed = True
+        if not changed:
+            return None
+        self.refs_saves += 1   # a load still reading the file would bring back what this save replaces
+        return self.folder, copy.deepcopy(self.refs)
+
+    async def save_drafts(self, names: Optional[Sequence[str]] = None) -> bool:
+        """Save the pending profile texts of ``names`` (None: every one) now; True when references.json changed."""
+        pending = self._take_drafts(names)
+        if pending is not None:
+            await self.ctx.io(_core().save_references, *pending)
+        if getattr(self, "characters_page", None) is not None:
+            self._render_refs()
+        return pending is not None
+
+    def flush_profiles(self, names: Optional[Sequence[str]] = None) -> None:
+        """Save what is being typed without waiting for the pause (a card folds or leaves, the field loses the
+        focus, the screen closes, another book is chosen): taken now, so it goes to the book it was typed for."""
+        pending = self._take_drafts(names)
+        if pending is not None:
+            self.ctx.spawn(self._write_refs(*pending))
+
+    def flush_profile(self, name: str) -> None:
+        self.flush_profiles([name])
+
+    async def _write_refs(self, folder: str, refs: dict) -> None:
+        await self.ctx.io(_core().save_references, folder, refs)
+        if folder == self.folder and getattr(self, "characters_page", None) is not None:
+            self._render_refs()
+
+    async def set_priority(self, name: str, value: Any) -> None:
+        """A card's Priority slider (0-5): stored in the book's references.json at once (0 removes it)."""
+        core = _core()
+        if not self._need_book() or self.watch.active() is not None:
+            self._render_refs()   # the slider goes back to the stored value
             return
-        text = self.drafts.get(name)
-        if text is None:
-            text = _core().profile_text(self.refs, name)
-        _core().set_profile(self.refs, name, text, "edited")
-        self.drafts.pop(name, None)
+        if core.character_priority(self.refs, name) == core.coerce_priority(round(float(value or 0))):
+            return
+        core.set_character_priority(self.refs, name, round(float(value or 0)))
         await self._save_refs()
 
     async def set_narrator(self, name: str, checked: bool) -> None:
@@ -2053,7 +2191,8 @@ class InteractiveImagesScreen(Screen):
                            [("remove", "Remove", "destructive"), ("cancel", "Cancel", "text")], key="ix-ref-remove")
         if answer != "remove":
             return
-        self.drafts.pop(name, None)
+        self.drafts.pop(name, None)   # the profile being typed goes too
+        self._next_autosave(name)
         await self.clear_character(name)
 
     # ---- manual generation (an interactive_images job with params["references"]) -----------------------
@@ -2083,6 +2222,7 @@ class InteractiveImagesScreen(Screen):
         is your own) and the pictures Glossarion drew are replaced; your own pictures stay."""
         if not self._need_book():
             return None
+        await self.save_drafts()   # what is being typed is yours before anything is replaced
         if step == "profile":
             profile = _core().get_profile(self.refs, name)
             if profile and profile["source"] == "edited":
@@ -2105,6 +2245,7 @@ class InteractiveImagesScreen(Screen):
             return None
         from glossarion_mobile.services.jobs import JobSpec
 
+        await self.save_drafts()   # the job reads the profiles as you typed them
         params = {"references": {"names": list(names) if names is not None else None, "steps": list(steps),
                                  "regenerate": bool(regenerate)}}
         title = f"Characters · {self.target.title}"

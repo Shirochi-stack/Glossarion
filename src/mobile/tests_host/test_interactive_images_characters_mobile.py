@@ -231,8 +231,9 @@ def _ix():
     return ix
 
 
-def test_save_writes_the_profile_as_edited_and_an_empty_text_removes_it(tmp_path):
+def test_the_profile_saves_itself_as_edited_after_a_pause_and_an_empty_text_removes_it(tmp_path, monkeypatch):
     folder = _book_with_references(tmp_path)
+    monkeypatch.setattr(_ix(), "PROFILE_AUTOSAVE_S", 0.05)
 
     async def scenario():
         screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
@@ -240,12 +241,13 @@ def test_save_writes_the_profile_as_edited_and_an_empty_text_removes_it(tmp_path
             await screen.load_references()
             screen.profile_changed("Tomas", "Short, red scarf.")
             assert screen.drafts == {"Tomas": "Short, red scarf."}   # the label follows when its card is not frozen
-            await screen.save_profile("Tomas")
+            assert screen.card_states["Tomas"].value == "profile: unsaved changes"
+            await asyncio.sleep(0.3)   # the pause
             saved = core.get_profile(core.load_references(str(folder)), "Tomas")
             assert saved["text"] == "Short, red scarf." and saved["source"] == "edited"
             assert screen.card_states["Tomas"].value == "profile: edited by you" and not screen.drafts
             screen.profile_changed("Tomas", "")
-            await screen.save_profile("Tomas")
+            await screen.save_drafts(["Tomas"])
             assert core.get_profile(core.load_references(str(folder)), "Tomas") is None
         finally:
             screen.dispose()
@@ -344,7 +346,7 @@ def test_a_load_that_was_overtaken_by_a_save_does_not_bring_back_the_old_referen
             while not reading.is_set():
                 await asyncio.sleep(0.01)
             screen.profile_changed("Tomas", "Short, red scarf.")
-            await screen.save_profile("Tomas")
+            await screen.save_drafts(["Tomas"])
             gate.set()
             await stale
             profile = core.get_profile(screen.refs, "Tomas")
@@ -564,16 +566,17 @@ def test_book_page_images_tab_opens_the_characters_tab_for_the_book(tmp_path):
     asyncio.run(scenario())
 
 
-def test_profile_tab_has_the_two_character_prompt_cards_with_their_placeholders(tmp_path):
+def test_profile_tab_has_the_three_character_prompt_cards_with_their_placeholders(tmp_path):
     folder = _book_with_references(tmp_path)
 
     async def scenario():
         screen, _ctx, store, _jobs = _screen(tmp_path, folder, settings=True)
         try:
             keys = [c.key for c in screen.prompt_cards.controls]
-            assert keys[-3:-1] == ["ix-char-profile-card", "ix-char-art-card"]
-            assert [f[0] for f in _ix().PROMPT_FIELDS][-3:-1] == ["profile", "reference"]
-            for field, placeholders in (("profile", core.PROFILE_PLACEHOLDERS), ("reference", core.REFERENCE_PLACEHOLDERS)):
+            assert keys[-4:-1] == ["ix-char-profile-card", "ix-char-art-card", "ix-char-art-variant-card"]
+            assert [f[0] for f in _ix().PROMPT_FIELDS][-4:-1] == ["profile", "reference", "reference_variant"]
+            for field, placeholders in (("profile", core.PROFILE_PLACEHOLDERS), ("reference", core.REFERENCE_PLACEHOLDERS),
+                                        ("reference_variant", core.REFERENCE_VARIANT_PLACEHOLDERS)):
                 editor = screen.edit_prompt(field)
                 assert editor is not None
                 links = screen._links(placeholders, field)
@@ -589,6 +592,16 @@ def test_profile_tab_has_the_two_character_prompt_cards_with_their_placeholders(
             profile = store.get("interactive_images_prompt_profile_default")
             assert profile["profile"] == "My profile prompt {character_name}"
             assert profile["reference"] == "My art prompt {character_name}"
+            # the other sheets' prompt: its own field, runtime key and built-in text
+            assert screen._stage("reference_variant", "My sheet {sheet_outfit}") is None
+            assert store.get("interactive_images_reference_variant_prompt") == "My sheet {sheet_outfit}"
+            assert store.get("interactive_images_prompt_profile_default")["reference_variant"] == "My sheet {sheet_outfit}"
+            editor = screen.edit_prompt("reference_variant")
+            assert editor is not None
+            import prompt_defaults
+
+            assert screen.profiles.builtin_texts("Default")["reference_variant"] == \
+                prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
         finally:
             screen.dispose()
 
