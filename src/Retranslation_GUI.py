@@ -7432,8 +7432,15 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         except (OSError, TypeError, ValueError):
             return value
 
-    def _progress_manager_current_input_signature(self):
-        """Return the stable input selection represented by the main file field."""
+    def _progress_manager_current_input_paths(self):
+        """The paths the main file field selects (a typed single path wins)."""
+        return self._progress_manager_current_input_signature(paths_only=True)
+
+    def _progress_manager_current_input_signature(self, paths_only=False):
+        """Return the stable input selection represented by the main file field.
+
+        ``paths_only``: the selected paths as they are (not normalized or sorted).
+        """
         selected = [
             str(path).strip()
             for path in user_selection(self)
@@ -7453,6 +7460,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             and (os.path.isfile(entry_text) or os.path.isdir(entry_text))
         ):
             selected = [entry_text]
+        if paths_only:
+            return selected
 
         normalized = {
             self._normalize_progress_manager_input_path(path)
@@ -7460,6 +7469,157 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         }
         normalized.discard('')
         return tuple(sorted(normalized))
+
+    # ------------------------------------------------------------------
+    # Update EPUB: a newer source EPUB (any file name) for an existing book.
+    # The shared logic is source_update (also used by the Flet app).
+    # ------------------------------------------------------------------
+
+    def _create_update_epub_button(self, on_click):
+        """The "🔄 Update EPUB…" button (main input row and Progress Manager)."""
+        import source_update
+        button = QPushButton(source_update.BUTTON_LABEL)
+        button.setToolTip(source_update.TOOLTIP)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setStyleSheet(
+            "QPushButton { background-color: #5a67d8; color: white; "
+            "padding: 4px 10px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #6b77e0; }"
+            "QPushButton:disabled { background-color: #30343b; color: #777d87; }"
+        )
+        button.clicked.connect(lambda _checked=False: on_click())
+        return button
+
+    def _update_epub_book_path(self):
+        """The selected book's source when the main input is exactly one EPUB."""
+        paths = [p for p in self._progress_manager_current_input_paths() if os.path.isfile(p)]
+        if len(paths) == 1 and paths[0].lower().endswith('.epub'):
+            return paths[0]
+        return ''
+
+    def _update_epub_pick_file(self, parent, source_path):
+        import source_update
+        path, _filter = QFileDialog.getOpenFileName(
+            parent,
+            source_update.PICK_TITLE,
+            os.path.dirname(os.path.abspath(source_path)),
+            "EPUB files (*.epub);;All files (*)",
+        )
+        return path or ''
+
+    def _update_epub_confirm(self, parent, plan):
+        """Show the summary; True when the user picks Update."""
+        import source_update
+        msg = QMessageBox(parent)
+        msg.setIcon(QMessageBox.Question)
+        msg.setWindowTitle(source_update.TITLE)
+        msg.setText(plan.text)
+        update_button = msg.addButton(source_update.CONFIRM_BUTTON, QMessageBox.ButtonRole.AcceptRole)
+        cancel_button = msg.addButton(source_update.CANCEL_BUTTON, QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(cancel_button)
+        msg.setEscapeButton(cancel_button)
+        msg.setStyleSheet(
+            "QPushButton { min-width: 80px; min-height: 30px; padding: 6px 20px; font-size: 10pt; }"
+            "QDialogButtonBox { qproperty-centerButtons: true; }"
+        )
+        msg.exec()
+        return msg.clickedButton() is update_button
+
+    def update_source_epub(self, source_path=None, parent=None, output_dir=None):
+        """Update EPUB: pick a newer EPUB for the book, confirm, replace, refresh.
+
+        Returns the ``source_update.UpdateResult`` or None (refused or cancelled).
+        """
+        import source_update
+        from progress_core import ProgressOwner
+        parent = parent or self
+        source_path = source_path or self._update_epub_book_path()
+        owner = ProgressOwner(
+            getattr(self, 'config', {}) or {},
+            job_running=getattr(self, '_is_any_process_running', None),
+        )
+
+        def _refuse(message):
+            self._styled_msgbox(QMessageBox.Warning, parent, source_update.TITLE, message)
+            return None
+
+        refusal = source_update.check_refusal(source_path, owner=owner)
+        if refusal:
+            return _refuse(refusal)
+        new_path = self._update_epub_pick_file(parent, source_path)
+        if not new_path:
+            return None
+        try:
+            plan = source_update.plan_update(
+                source_path, new_path, owner=owner, output_dir=output_dir,
+            )
+        except source_update.UpdateRefused as exc:
+            return _refuse(str(exc))
+        if not self._update_epub_confirm(parent, plan):
+            return None
+        try:
+            result = source_update.apply_update(plan, owner=owner)
+        except source_update.UpdateRefused as exc:
+            return _refuse(str(exc))
+        try:
+            self.append_log(f"🔄 {result.message}")
+        except Exception:
+            pass
+        self._refresh_progress_managers_after_source_update(source_path)
+        self._styled_msgbox(QMessageBox.Information, parent, source_update.TITLE, result.message)
+        return result
+
+    def _refresh_progress_managers_after_source_update(self, source_path):
+        """Rebuild the book's Progress Manager views on its new chapter list.
+
+        A visible view goes through the input-change rebuild (it re-reads the
+        spine); a hidden cached one is dropped so it opens fresh next time.
+        """
+        target = self._normalize_progress_manager_input_path(source_path)
+
+        def _is_book(path):
+            return self._normalize_progress_manager_input_path(path) == target
+
+        def _visible(dialog):
+            try:
+                return bool(dialog is not None and dialog.isVisible())
+            except RuntimeError:
+                return False
+
+        rebuild = False
+        cache = getattr(self, '_retranslation_dialog_cache', None)
+        if isinstance(cache, dict):
+            for key, value in list(cache.items()):
+                if not isinstance(value, dict) or not _is_book(value.get('file_path') or key):
+                    continue
+                dialog = value.get('dialog')
+                if _visible(dialog):
+                    dialog._progress_manager_input_signature = ('source updated',)
+                    rebuild = True
+                else:
+                    cache.pop(key, None)
+                    if dialog is not None:
+                        try:
+                            dialog.deleteLater()
+                        except RuntimeError:
+                            pass
+        multi = getattr(self, '_multi_file_retranslation_dialog', None)
+        if multi is not None and any(
+            isinstance(tab, dict) and _is_book(tab.get('file_path'))
+            for tab in getattr(multi, '_tab_data', ()) or ()
+        ):
+            if _visible(multi):
+                multi._progress_manager_input_signature = ('source updated',)
+                rebuild = True
+            else:
+                self._multi_file_retranslation_dialog = None
+                self._multi_file_selection_key = None
+                try:
+                    multi.deleteLater()
+                except RuntimeError:
+                    pass
+        if rebuild:
+            self._refresh_open_progress_managers_for_input_change()
 
     def _stamp_progress_manager_input_signature(self, dialog):
         if dialog is not None:
@@ -15270,6 +15430,19 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             btn_image_order.clicked.connect(_reopen_image_order)
             button_layout.addWidget(btn_image_order, 1, 5, 1, 1)
+
+        # Update EPUB: a newer source EPUB (any file name) for this book
+        if str(data.get('file_path') or '').lower().endswith('.epub'):
+            btn_update_epub = self._create_update_epub_button(
+                lambda: self.update_source_epub(
+                    source_path=data.get('file_path'),
+                    parent=data.get('dialog') or self,
+                    output_dir=data.get('output_dir') or None,
+                )
+            )
+            btn_update_epub.setMinimumHeight(32)
+            data['update_epub_button'] = btn_update_epub
+            button_layout.addWidget(btn_update_epub, 0, 5, 1, 1)
 
         # The builder has just read and matched this progress snapshot, so an
         # immediate second full refresh only duplicates large-EPUB work.  The

@@ -56,6 +56,7 @@ pub mod runner;
 pub mod runtime_data;
 pub mod script_ban;
 pub mod source_check;
+pub mod source_update;
 pub mod torch_deps;
 pub mod torch_runner;
 pub mod tsettings;

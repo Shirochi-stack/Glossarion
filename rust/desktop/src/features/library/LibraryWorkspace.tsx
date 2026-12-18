@@ -3,10 +3,11 @@ import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
   Activity, BookOpen, FilePlus2, Info, FolderOpen, Languages, MoreVertical, Pause,
-  PictureInPicture2, Play, Trash2, UploadCloud,
+  PictureInPicture2, Play, RefreshCw, Trash2, UploadCloud,
 } from "lucide-react";
 import { ConfirmModal } from "../../components/controls";
 import { BookDetailsModal } from "./BookDetailsModal";
+import { canUpdateEpub, UPDATE_EPUB_LABEL, UPDATE_EPUB_TOOLTIP, useUpdateEpub } from "./UpdateEpub";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import type { BookCard } from "../../lib/api";
 import { libraryCardPreset, libraryCoverAspect, libraryGridStyle, normalizeSort, sortBooks, type LibrarySort } from "../../lib/librarySettings";
@@ -46,6 +47,7 @@ export function LibraryWorkspace() {
   const [confirmDelete, setConfirmDelete] = useState<BookCard | null>(null);
   const [detailsBook, setDetailsBook] = useState<BookCard | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const updateEpub = useUpdateEpub(api);
 
   useEffect(() => {
     if (!menuState) return;
@@ -157,7 +159,7 @@ export function LibraryWorkspace() {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const menuW = 196;
     const x = Math.min(Math.max(8, rect.right - menuW), window.innerWidth - menuW - 8);
-    const y = Math.min(rect.bottom + 6, window.innerHeight - 210);
+    const y = Math.min(rect.bottom + 6, window.innerHeight - 250);
     setMenuState({ book, x, y });
   };
 
@@ -489,6 +491,20 @@ export function LibraryWorkspace() {
               <FolderOpen size={13} className="text-muted" /> Reveal Folder
             </button>
           )}
+          {canUpdateEpub(menuState.book) && (
+            <button
+              type="button"
+              role="menuitem"
+              title={UPDATE_EPUB_TOOLTIP}
+              onClick={() => {
+                updateEpub.start(menuState.book);
+                setMenuState(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-fg hover:bg-[var(--hairline)]"
+            >
+              <RefreshCw size={13} className="text-muted" /> {UPDATE_EPUB_LABEL}
+            </button>
+          )}
           <div className="my-1 border-t border-hairline" />
           <button
             type="button"
@@ -504,6 +520,8 @@ export function LibraryWorkspace() {
         </div>,
         document.body,
       )}
+
+      {updateEpub.dialogs}
 
       {detailsBook && api && (
         <BookDetailsModal api={api} book={detailsBook} onClose={() => setDetailsBook(null)} />

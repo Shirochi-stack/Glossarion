@@ -7091,6 +7091,38 @@ class BookSummary:
         return int(round(100 * self.chapters_completed / self.chapters_total)) if self.chapters_total else 0
 
 
+def read_only_view_data(owner, source_path, output_dir):
+    """The Progress Manager rows of ``source_path`` against ``output_dir``, never writing.
+
+    The read-only refresh the Library card uses: the source's spine matched against
+    the output folder's progress file with the Progress Manager's own rules.
+    ``source_path`` may be another file than the one the folder was made for
+    (Update EPUB matches a newer EPUB against the book's folder this way).
+    """
+    progress_file = os.path.join(output_dir, "translation_progress.json")
+    spine_chapters, opf_chapter_order = read_spine(owner, source_path)
+    data = {
+        'file_path': source_path,
+        'output_dir': output_dir,
+        'progress_file': progress_file,
+        'prog': load_progress(progress_file),
+        'spine_chapters': spine_chapters,
+        'opf_chapter_order': opf_chapter_order,
+        'chapter_display_info': [],
+        'fixed_output_dir': output_dir,
+        'progress_source_is_subtitle': owner._path_is_subtitle_progress_source(source_path),
+        '_prefetched_prog': None,
+    }
+    data['_prefetched_prog'] = data['prog']
+    data['_prefetched_prog_path'] = progress_file
+    data['_refresh_read_only'] = True
+    try:
+        owner._reload_progress_view_data(data)
+    finally:
+        data['_refresh_read_only'] = False
+    return data
+
+
 def compute_book_summary(source_path, config=None, *, owner=None, output_dir=None):
     """Card progress of a source, read-only (never writes, never creates folders).
 
@@ -7121,26 +7153,7 @@ def compute_book_summary(source_path, config=None, *, owner=None, output_dir=Non
     if not os.path.isdir(output_dir):
         summary = BookSummary(None, output_dir, progress_file, False, 0, 0, 0, 0, 0, signature)
     else:
-        spine_chapters, opf_chapter_order = read_spine(owner, source_path)
-        data = {
-            'file_path': source_path,
-            'output_dir': output_dir,
-            'progress_file': progress_file,
-            'prog': load_progress(progress_file),
-            'spine_chapters': spine_chapters,
-            'opf_chapter_order': opf_chapter_order,
-            'chapter_display_info': [],
-            'fixed_output_dir': output_dir,
-            'progress_source_is_subtitle': owner._path_is_subtitle_progress_source(source_path),
-            '_prefetched_prog': None,
-        }
-        data['_prefetched_prog'] = data['prog']
-        data['_prefetched_prog_path'] = progress_file
-        data['_refresh_read_only'] = True
-        try:
-            owner._reload_progress_view_data(data)
-        finally:
-            data['_refresh_read_only'] = False
+        data = read_only_view_data(owner, source_path, output_dir)
         stats = compute_stats(owner, data)
         chunk_failed = 0
         chapters_total = chapters_completed = chapters_failed = chapters_in_progress = 0

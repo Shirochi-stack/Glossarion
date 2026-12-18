@@ -533,10 +533,14 @@ class FileBridge:
         return self._share
 
     async def pick_files(self, *, target: str = "inbox", allowed_extensions: Optional[Sequence[str]] = None,
-                         allow_multiple: bool = True, dialog_title: Optional[str] = None) -> list[ImportedFile]:
-        """FilePicker -> copies in the Inbox / Library (empty list when cancelled)."""
+                         allow_multiple: bool = True, dialog_title: Optional[str] = None,
+                         initial_directory: Optional[str] = None) -> list[ImportedFile]:
+        """FilePicker -> copies in the Inbox / Library (empty list when cancelled). ``initial_directory``: the
+        folder a desktop picker opens in (phones ignore it)."""
         picker = self._get_picker()
         kwargs: dict = {"allow_multiple": allow_multiple, "dialog_title": dialog_title}
+        if initial_directory and self.platform not in ("android", "ios") and os.path.isdir(initial_directory):
+            kwargs["initial_directory"] = initial_directory
         # The desktop filter list on desktop; the mobile pickers map extensions to MIME types / UTIs
         # and reject unknown ones (sdlxliff, lrc, ass...), so they show every file unless a caller
         # asks for specific extensions.

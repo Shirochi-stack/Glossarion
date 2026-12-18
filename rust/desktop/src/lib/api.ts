@@ -119,6 +119,31 @@ export interface BookCard {
   accent: string;
 }
 
+/** The "🔄 Update EPUB…" confirmation summary (engine `source_update::UpdatePlan`). */
+export interface SourceUpdatePlan {
+  source_path: string;
+  new_path: string;
+  output_dir: string;
+  backup_path: string;
+  old_chapters: number;
+  new_chapters: number;
+  kept: number;
+  new: number;
+  missing: number;
+  missing_files: string[];
+  old_name: string;
+  new_name: string;
+  backup_name: string;
+  text: string;
+}
+
+export interface SourceUpdateResult {
+  plan: SourceUpdatePlan;
+  backup_path: string;
+  rows: { kept: number; added: number; removed: number; chunks_cleared: number };
+  message: string;
+}
+
 export interface JobInfo {
   id: string;
   kind: "translate" | "glossary" | "qa" | "compile" | string;
@@ -1601,6 +1626,22 @@ export class Api {
     this.request<{ deleted: string; removed: string[]; books: BookCard[]; library_dir: string }>(
       `/api/library/book/${encodeURIComponent(bookId)}`,
       { method: "DELETE" },
+    );
+  /**
+   * "🔄 Update EPUB…": with no `newPath` only the book-side refusals are checked (before the file
+   * picker); with one, the confirmation summary. Nothing changes. A refusal throws an ApiError
+   * (409) whose message is the text to show.
+   */
+  planSourceUpdate = (book: string, newPath?: string) =>
+    this.request<{ ok: boolean; source_path?: string; plan?: SourceUpdatePlan }>("/api/library/update-source/plan", {
+      method: "POST",
+      body: JSON.stringify({ book, ...(newPath ? { new_path: newPath } : {}) }),
+    });
+  /** "🔄 Update EPUB…" after Update: the old source kept as .bak, the new file copied in under its name. */
+  applySourceUpdate = (book: string, newPath: string) =>
+    this.request<{ ok: boolean; result: SourceUpdateResult; books: BookCard[]; library_dir: string }>(
+      "/api/library/update-source/apply",
+      { method: "POST", body: JSON.stringify({ book, new_path: newPath }) },
     );
   importPaths = (paths: string[], bookId?: string) =>
     this.request<{ imported: string[]; skipped: string[]; errors: string[]; selected_path?: string }>("/api/library/import", {

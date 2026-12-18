@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// How the chapter rows were brought to a new spine.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RowRefresh {
     pub kept: usize,
     pub added: usize,
@@ -238,11 +238,10 @@ fn unique_output_name(name: String, used: &HashSet<String>) -> String {
     (2..).map(|n| format!("{stem}_{n}{ext}")).find(|c| !used.contains(&c.to_lowercase())).unwrap_or(name)
 }
 
-/// Bring the book's chapter rows to its (new) source spine. Matched rows keep their key, status,
-/// output file and every other column; only their place and source path change.
-pub fn refresh_chapter_rows(db: &Db, progress: &ProgressStore, config: &ConfigStore, book: &BookRecord) -> Result<RowRefresh> {
-    let meta = glossarion_core::epub::inspect_epub(Path::new(&book.source_path))?;
-    let (_, rows) = progress.list_chapters(&book.id)?;
+/// The row each spine document takes over: its exact source path first, so a file-name match never
+/// takes a row another document owns, then its file name (case-folded) when that is unique on both
+/// sides. `None`: a new document.
+pub fn match_rows_to_spine(rows: &[ChapterProgress], spine: &[glossarion_core::epub::SpineChapter]) -> Vec<Option<usize>> {
     let mut by_path: HashMap<String, usize> = HashMap::new();
     let mut by_base: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
@@ -250,21 +249,20 @@ pub fn refresh_chapter_rows(db: &Db, progress: &ProgressStore, config: &ConfigSt
         by_base.entry(casefold_basename(&r.source_href)).or_default().push(i);
     }
     let mut new_base_count: HashMap<String, usize> = HashMap::new();
-    for ch in &meta.spine {
+    for ch in spine {
         *new_base_count.entry(casefold_basename(&ch.full_path)).or_default() += 1;
     }
 
     let mut taken: HashSet<usize> = HashSet::new();
-    let mut assignment: Vec<Option<usize>> = Vec::with_capacity(meta.spine.len());
-    // exact source paths first, so a file-name match never takes a row another document owns
-    for ch in &meta.spine {
+    let mut assignment: Vec<Option<usize>> = Vec::with_capacity(spine.len());
+    for ch in spine {
         let hit = by_path.get(&ch.full_path).copied().filter(|i| !taken.contains(i));
         if let Some(i) = hit {
             taken.insert(i);
         }
         assignment.push(hit);
     }
-    for (slot, ch) in assignment.iter_mut().zip(&meta.spine) {
+    for (slot, ch) in assignment.iter_mut().zip(spine) {
         if slot.is_some() {
             continue;
         }
@@ -278,6 +276,16 @@ pub fn refresh_chapter_rows(db: &Db, progress: &ProgressStore, config: &ConfigSt
             *slot = Some(candidates[0]);
         }
     }
+    assignment
+}
+
+/// Bring the book's chapter rows to its (new) source spine. Matched rows keep their key, status,
+/// output file and every other column; only their place and source path change.
+pub fn refresh_chapter_rows(db: &Db, progress: &ProgressStore, config: &ConfigStore, book: &BookRecord) -> Result<RowRefresh> {
+    let meta = glossarion_core::epub::inspect_epub(Path::new(&book.source_path))?;
+    let (_, rows) = progress.list_chapters(&book.id)?;
+    let assignment = match_rows_to_spine(&rows, &meta.spine);
+    let taken: HashSet<usize> = assignment.iter().flatten().copied().collect();
 
     let mut used_keys: HashSet<String> = rows.iter().map(|r| r.key.clone()).collect();
     let mut used_outputs: HashSet<String> = rows.iter().map(|r| r.output_file.to_lowercase()).collect();
