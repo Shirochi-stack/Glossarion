@@ -385,6 +385,43 @@ export function profileStateText(c: InteractiveCharacter, draft?: string): strin
   return `${base}${c.appearance_unspecified ? NO_APPEARANCE_NOTE : ""}`;
 }
 
+/** The card button that draws the planned sheets a character with drawn art has not got yet (PySide6 ADDITIONAL_ART_LABEL). */
+export const ADDITIONAL_ART_LABEL = "Add additional art";
+/** The card's status line while its job runs (PySide6's card status). */
+export const CARD_WORKING_TEXT = "working…";
+/** How often a card's job is checked while it runs. */
+export const JOB_POLL_MS = 1000;
+/** The most Reference sheets per character (PySide6 / Rust MAX_REFERENCE_SHEETS). */
+const MAX_REFERENCE_SHEETS = 12;
+
+/** Reference sheets per character as the setting shows it now (1..12, default 4). */
+export function referenceSheetsSetting(value: unknown): number {
+  const n = typeof value === "number" ? value : typeof value === "string" ? parseInt(value, 10) : NaN;
+  return Number.isFinite(n) ? Math.min(MAX_REFERENCE_SHEETS, Math.max(1, Math.round(n))) : 4;
+}
+
+/** The sheets Add additional art would draw for `c` with Reference sheets per character `cap` (core.additional_sheets). */
+export function additionalArtCount(c: InteractiveCharacter, cap: number): number {
+  if (!c.has_drawn_art) return 0;
+  return c.additional_sheets?.[cap - 1] ?? 0;
+}
+
+/** The Add additional art tooltip (PySide6 core.additional_art_tooltip, verbatim). */
+export function additionalArtTooltip(hasProfile: boolean, count: number): string {
+  if (!hasProfile) return "Generate a profile first: the sheets come from its outfits and accessories.";
+  if (count > 0) {
+    return `Draw the ${count} more reference ${count === 1 ? "sheet" : "sheets"} this profile plans (outfits and accessories), from the first sheet.`;
+  }
+  return "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.";
+}
+
+/** A card's own job: Add additional art (`stopping` once Stop was pressed). */
+export interface CardJob {
+  name: string;
+  id: string;
+  stopping: boolean;
+}
+
 /** The folded card's one 48x64 picture; the webview loads and decodes it off the page's thread. */
 function CardPicture({ src, count }: { src: string; count: number }) {
   // a new picture remounts this (key = src), so the state starts over without an effect racing onLoad
@@ -417,6 +454,16 @@ interface CardProps {
   addPicture: (name: string, path: string) => Promise<void>;
   pic: (rel: string, version?: string) => string;
   onView: (src: string, label: string) => void;
+  /** Reference sheets per character as shown now. */
+  sheets: number;
+  /** This card's job ("working…" and Stop), or undefined. */
+  job: CardJob | undefined;
+  /** A job runs (this card's or any other): the job buttons are off. */
+  busy: boolean;
+  /** The card's status line ('' = none). */
+  status: string;
+  onAdditionalArt: (name: string) => void;
+  onStop: () => void;
 }
 
 /**
@@ -425,7 +472,11 @@ interface CardProps {
  * the profile (saved by itself a moment after the typing stops), Add own image and the ⋯ menu (Remove character…).
  * The unfolded part is only built while it is open.
  */
-const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onView }: CardProps) {
+const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onView,
+  sheets, job, busy, status, onAdditionalArt, onStop }: CardProps) {
+  // Add additional art: shown with drawn art; on while its profile plans sheets not drawn yet and no job runs
+  const hasProfile = !!c.profile.trim();
+  const extra = additionalArtCount(c, sheets);
   // a character with more than one drawn picture: each tooltip names its reference sheet
   const multiple = c.drawn_images.length > 1;
   const pictures = [
@@ -470,7 +521,21 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
                   : { folder: bookRef, action: "set_narrator" })} />
               Narrator (&quot;I&quot;)
             </label>
+            {c.has_drawn_art && (
+              <button type="button" className="rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
+                disabled={!hasProfile || extra === 0 || busy} title={additionalArtTooltip(hasProfile, extra)}
+                data-testid={`additional-art-${c.name}`} onClick={() => onAdditionalArt(c.name)}>
+                {ADDITIONAL_ART_LABEL}
+              </button>
+            )}
+            {job && (
+              <button type="button" className={BTN} disabled={job.stopping} title="Stop this character's job"
+                data-testid={`stop-${c.name}`} onClick={onStop}>
+                Stop
+              </button>
+            )}
           </div>
+          {status && <div className="text-[11.5px] text-accent" data-testid={`card-status-${c.name}`}>{status}</div>}
           <CardEntry name={c.name} text={c.entry ?? ""} />
         </div>
       </div>
@@ -481,6 +546,8 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
 }, (a, b) =>
   a.open === b.open && a.draft === b.draft && a.bookRef === b.bookRef && a.edit === b.edit && a.addPicture === b.addPicture
   && a.pic === b.pic && a.onToggle === b.onToggle && a.onDraft === b.onDraft && a.onView === b.onView
+  && a.sheets === b.sheets && a.job === b.job && a.busy === b.busy && a.status === b.status
+  && a.onAdditionalArt === b.onAdditionalArt && a.onStop === b.onStop
   && JSON.stringify(a.c) === JSON.stringify(b.c));
 
 /**
@@ -488,7 +555,8 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
  * itself PROFILE_AUTOSAVE_MS after the typing stops (and at once when the card folds); the head shows
  * "profile: unsaved changes" only while a save is pending.
  */
-function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, pic, onView }: Omit<CardProps, "open" | "onToggle"> & {
+function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, pic, onView }: Omit<CardProps,
+  "open" | "onToggle" | "sheets" | "job" | "busy" | "status" | "onAdditionalArt" | "onStop"> & {
   pictures: Array<{ rel: string; label: string }>;
 }) {
   const [path, setPath] = useState("");
@@ -623,6 +691,60 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
   const cardPic = useCallback((rel: string, version = "") => api.interactivePictureUrl(bookRef, rel, false, version), [api, bookRef]);
   const view = useCallback((src: string, label: string) => setViewing({ src, label }), []);
 
+  // a card's own job (Add additional art): "working…" and Stop on its card, every job button off meanwhile;
+  // it is a job like any other, so the Stop Translation button stops it too and another job keeps it off
+  const currentJob = useWorkspace((s) => s.currentJob);
+  const [cardJob, setCardJob] = useState<CardJob | null>(null);
+  const [statuses, setStatuses] = useState<Record<string, string>>({});
+  const setStatus = useCallback((name: string, text: string) => setStatuses((m) => ({ ...m, [name]: text })), []);
+  const otherJob = !!currentJob && currentJob.id !== cardJob?.id && ["queued", "running", "waiting", "stopping"].includes(currentJob.state);
+  const busy = !!cardJob || otherJob;
+  const startAdditionalArt = useCallback(async (name: string) => {
+    setStatus(name, CARD_WORKING_TEXT);
+    try {
+      // the job reads Reference sheets per character from the stored settings
+      const flush = useSettings.getState().flushNow;
+      if (typeof flush === "function") await flush();
+      const job = await api.interactiveAdditionalArt(bookRef, name);
+      setCardJob({ name, id: job.id, stopping: false });
+      setError("");
+    } catch (e) {
+      setStatus(name, "");
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [api, bookRef, setStatus]);
+  const cardJobRef = useRef(cardJob);
+  cardJobRef.current = cardJob;
+  const stopCardJob = useCallback(() => {
+    const j = cardJobRef.current;
+    if (!j || j.stopping) return;
+    setCardJob({ ...j, stopping: true });
+    void api.stopJob(j.id).catch(() => undefined);
+  }, [api]);
+  useEffect(() => {
+    if (!cardJob) return;
+    const { id, name } = cardJob;
+    let live = true;
+    const tick = async () => {
+      let job;
+      try {
+        const snap = await api.jobs();
+        job = snap.current?.id === id ? snap.current : snap.history.find((j) => j.id === id);
+      } catch {
+        return;
+      }
+      if (!live || !job || !["done", "failed", "stopped"].includes(job.state)) return;
+      live = false;
+      setCardJob(null);
+      setStatus(name, job.state === "done" ? "done" : job.state === "stopped" ? "stopped" : "failed (see the log)");
+      api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    };
+    const timer = setInterval(() => void tick(), JOB_POLL_MS);
+    return () => { live = false; clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, bookRef, cardJob?.id]);
+  const sheets = referenceSheetsSetting(config.interactive_images_reference_sheets);
+
   if (!bookRef) return <Section title="Character references"><p className="text-[12.5px] text-muted">Open a book in the library first.</p></Section>;
   if (error && !refs) return <Section title="Character references"><p className="text-[12.5px] text-danger">{error}</p></Section>;
   if (!refs) return null;
@@ -689,7 +811,9 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
         <div className="space-y-1.5" data-testid="character-cards">
           {refs.characters.map((c) => (
             <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
-              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic} onView={view} />
+              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic} onView={view}
+              sheets={sheets} job={cardJob?.name === c.name ? cardJob : undefined} busy={busy} status={statuses[c.name] ?? ""}
+              onAdditionalArt={startAdditionalArt} onStop={stopCardJob} />
           ))}
         </div>
         {viewing && (

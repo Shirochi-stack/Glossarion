@@ -37,6 +37,7 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/interactive-images/references", post(references_route))
         .route("/api/interactive-images/references/edit", post(references_edit_route))
+        .route("/api/interactive-images/additional-art", post(additional_art_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
         .route("/api/interactive-images/placeholders", get(placeholders_route))
@@ -171,6 +172,11 @@ fn references_json(
                 // the reference sheet each drawn picture is ("" = not a sheet, a picture drawn before them)
                 "drawn_sheets": drawn.iter().map(|rel| refs.sheet_info(rel).map(|i| i.label.clone()).unwrap_or_default()).collect::<Vec<_>>(),
                 "drawn_images": drawn,
+                // Add additional art: shown with drawn art; the sheets it would draw for each
+                // Reference sheets per character value (index 0 = 1 sheet), so the card follows
+                // the setting as it is changed
+                "has_drawn_art": refs.has_drawn_art(&name),
+                "additional_sheets": (1..=ii::MAX_REFERENCE_SHEETS as usize).map(|cap| refs.additional_sheets(&name, cap).len()).collect::<Vec<_>>(),
                 // the card's Priority slider (0 = none, 5 = most important)
                 "priority": refs.character_priority(&name),
                 "narrator": refs.is_narrator(&name),
@@ -315,6 +321,24 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "References edit failed"),
+    }
+}
+
+/// A card's **Add additional art** (`folder`, `name`): starts the job that draws the planned
+/// reference sheets the character has not got yet. Answers with the job; its progress, the Stop
+/// (`/api/jobs/stop`) and the end are those of any job.
+async fn additional_art_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
+    }
+    match st.jobs.submit_additional_art_job(folder, name) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
     }
 }
 

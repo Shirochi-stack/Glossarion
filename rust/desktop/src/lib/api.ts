@@ -526,6 +526,10 @@ export interface InteractiveCharacter {
   priority?: number;
   /** The reference sheet each of `drawn_images` is ("school uniform + red headband"; '' = not a sheet). */
   drawn_sheets?: string[];
+  /** Glossarion drew a picture of it (a sheet, or one from before sheets): the card shows Add additional art. */
+  has_drawn_art?: boolean;
+  /** The sheets Add additional art would draw for each Reference sheets per character value (index 0 = 1 sheet). */
+  additional_sheets?: number[];
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
@@ -1453,6 +1457,12 @@ export class Api {
     this.request<InteractiveReferences>("/api/interactive-images/references/edit", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  /** A card's Add additional art: starts the job (Stop it with stopJob, follow it with jobs). */
+  interactiveAdditionalArt = (folder: string, name: string) =>
+    this.request<JobInfo>("/api/interactive-images/additional-art", {
+      method: "POST",
+      body: JSON.stringify({ folder, name }),
     });
   /**
    * A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. `version`

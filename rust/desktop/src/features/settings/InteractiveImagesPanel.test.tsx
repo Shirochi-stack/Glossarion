@@ -1,6 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Api, InteractiveReferences, InteractiveStyles } from "../../lib/api";
+import type { Api, InteractiveReferences, InteractiveStyles, JobInfo, JobsSnapshot } from "../../lib/api";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { InteractiveImagesPanel, PRIORITY_TOOLTIP, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
@@ -541,5 +541,84 @@ describe("InteractiveImagesPanel", () => {
     reply({ name: "Pastel", css: ".glx-book { color: pink; }", warnings: [] });
     await new Promise((r) => setTimeout(r, 20));
     expect(api.saveInteractiveStyle).not.toHaveBeenCalled();
+  });
+});
+
+describe("Add additional art", () => {
+  // Mira: sheet 1 drawn, her profile plans 4 sheets (index = Reference sheets per character - 1);
+  // Kael: no drawn art (Generate art's job: no button); Tomas: an old drawn picture and no profile
+  const extraRefs: InteractiveReferences = {
+    ...refs,
+    characters: [
+      { name: "Mira", profile: "{\"outfits\": []}", profile_source: "auto", profile_updated: "", user_images: [],
+        drawn_images: ["references/mira_g1.png"], has_drawn_art: true, additional_sheets: [0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3] },
+      { name: "Kael", profile: "Tall.", profile_source: "auto", profile_updated: "", user_images: ["references/kael.png"],
+        drawn_images: [], has_drawn_art: false, additional_sheets: Array(12).fill(0) },
+      { name: "Tomas", profile: "", profile_source: "", profile_updated: "", user_images: [],
+        drawn_images: ["references/tomas_g1.png"], has_drawn_art: true, additional_sheets: Array(12).fill(0) },
+    ],
+  };
+  const job = (state: JobInfo["state"]): JobInfo => ({ id: "j1", kind: "interactive_images_additional_art", inputs: [], state, phase: "",
+    error: null, outputs: [], progress: {}, created: 0, started: 0, finished: null, question: null });
+
+  function setup() {
+    const api = {
+      ...makeApi(),
+      interactiveReferences: vi.fn(async () => extraRefs),
+      interactiveAdditionalArt: vi.fn(async () => job("running")),
+      stopJob: vi.fn(async () => job("stopping")),
+      jobs: vi.fn(async (): Promise<JobsSnapshot> => ({ current: job("running"), queue: [], history: [] })),
+    };
+    useSettings.setState({ api: api as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    return api;
+  }
+  const button = (name: string) => screen.queryByTestId(`additional-art-${name}`) as HTMLButtonElement | null;
+
+  it("shows with drawn art, follows Reference sheets per character and needs a profile", async () => {
+    setup();
+    const mira = (await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement;
+    expect(mira.textContent).toBe("Add additional art");
+    expect(mira.disabled).toBe(false);
+    expect(mira.title).toBe("Draw the 3 more reference sheets this profile plans (outfits and accessories), from the first sheet.");
+    expect(button("Kael")).toBeNull();
+    expect(button("Tomas")!.disabled).toBe(true);
+    expect(button("Tomas")!.title).toBe("Generate a profile first: the sheets come from its outfits and accessories.");
+    act(() => useSettings.setState({ config: { interactive_images_reference_sheets: 2 } }));
+    expect(button("Mira")!.title).toBe("Draw the 1 more reference sheet this profile plans (outfits and accessories), from the first sheet.");
+    act(() => useSettings.setState({ config: { interactive_images_reference_sheets: 1 } }));
+    expect(button("Mira")!.disabled).toBe(true);
+    expect(button("Mira")!.title).toBe("Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.");
+    // another job (a translation) keeps it off
+    act(() => useSettings.setState({ config: {} }));
+    expect(button("Mira")!.disabled).toBe(false);
+    act(() => useWorkspace.setState({ currentJob: { ...job("running"), id: "other", kind: "translate" } }));
+    expect(button("Mira")!.disabled).toBe(true);
+  });
+
+  it("runs as the card's job: working…, Stop, then the refreshed card", async () => {
+    const api = setup();
+    fireEvent.click((await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement);
+    await waitFor(() => expect(api.interactiveAdditionalArt).toHaveBeenCalledWith("/books/a.epub", "Mira"));
+    expect(screen.getByTestId("card-status-Mira").textContent).toBe("working…");
+    await waitFor(() => expect(button("Mira")!.disabled).toBe(true));
+    const stop = screen.getByTestId("stop-Mira") as HTMLButtonElement;
+    fireEvent.click(stop);
+    expect(api.stopJob).toHaveBeenCalledWith("j1");
+    await waitFor(() => expect((screen.getByTestId("stop-Mira") as HTMLButtonElement).disabled).toBe(true));
+    const loads = api.interactiveReferences.mock.calls.length;
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("stopped")] });
+    await waitFor(() => expect(screen.getByTestId("card-status-Mira").textContent).toBe("stopped"), { timeout: 3000 });
+    expect(screen.queryByTestId("stop-Mira")).toBeNull();
+    expect(api.interactiveReferences.mock.calls.length).toBeGreaterThan(loads);
+    expect(button("Mira")!.disabled).toBe(false);
+  });
+
+  it("a finished job says done", async () => {
+    const api = setup();
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("done")] });
+    fireEvent.click((await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByTestId("card-status-Mira").textContent).toBe("done"), { timeout: 3000 });
   });
 });

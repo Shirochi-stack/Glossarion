@@ -3964,6 +3964,29 @@ pub const MAX_PRIORITY: i64 = 5;
 /// `references.json` key of the drawn reference sheets (PySide6 `SHEETS_KEY`).
 pub const SHEETS_KEY: &str = "sheets";
 
+/// Whether a run draws reference art of a character with these `(user images, drawn images)`
+/// ([`References::character_images`]): only one without any art gets its sheets (the whole plan);
+/// one with drawn art gets more only from **Add additional art**.
+pub fn run_draws_art(user: &[String], drawn: &[String]) -> bool {
+    user.is_empty() && drawn.is_empty()
+}
+
+/// The card button that draws [`References::additional_sheets`] (PySide6 `ADDITIONAL_ART_LABEL`).
+pub const ADDITIONAL_ART_LABEL: &str = "Add additional art";
+
+/// The **Add additional art** tooltip: no profile, `count` sheets to draw, or none left (PySide6
+/// `additional_art_tooltip`).
+pub fn additional_art_tooltip(has_profile: bool, count: usize) -> String {
+    if !has_profile {
+        return "Generate a profile first: the sheets come from its outfits and accessories.".into();
+    }
+    if count > 0 {
+        let noun = if count == 1 { "sheet" } else { "sheets" };
+        return format!("Draw the {count} more reference {noun} this profile plans (outfits and accessories), from the first sheet.");
+    }
+    "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.".into()
+}
+
 /// A priority 0..[`MAX_PRIORITY`] (anything else = 0; PySide6 `coerce_priority`).
 pub fn coerce_priority(v: &Value) -> i64 {
     py_int(v).map(|n| n.clamp(0, MAX_PRIORITY)).unwrap_or(0)
@@ -4180,12 +4203,54 @@ impl References {
         out
     }
 
+    /// Whether Glossarion drew a picture of `name` (any reference sheet, or a picture drawn before
+    /// there were several sheets); the user's own images do not count (PySide6 `has_drawn_art`).
+    pub fn has_drawn_art(&self, name: &str) -> bool {
+        !self.character_images(name).1.is_empty()
+    }
+
+    /// [`References::drawn_sheet_ids`] of `plan`; when the plan's first sheet has no picture but the
+    /// character has a drawn first sheet (its entry's order is 0, or it was drawn before there were
+    /// several sheets), that picture is the first sheet, so a profile edited after the first sheet
+    /// was drawn keeps it (PySide6 `planned_drawn_sheets`).
+    pub fn planned_drawn_sheets(&self, name: &str, plan: &[Sheet]) -> Vec<(String, String)> {
+        let mut have = self.drawn_sheet_ids(name, plan);
+        if let Some(first) = plan.first() {
+            if !have.iter().any(|(id, _)| *id == first.id) {
+                let found = self
+                    .character_images(name)
+                    .1
+                    .into_iter()
+                    .find(|rel| self.sheet_info(rel).map(|i| i.order == 0).unwrap_or(true));
+                if let Some(rel) = found {
+                    have.push((first.id.clone(), rel));
+                }
+            }
+        }
+        have
+    }
+
     /// The planned reference sheets of `name` (its profile, up to Reference sheets per character)
-    /// that have no drawn picture yet (PySide6 runner `_missing_sheets`).
+    /// that have no drawn picture yet, in drawing order (PySide6 `missing_sheets`).
     pub fn missing_sheets(&self, name: &str, s: &Settings) -> Vec<Sheet> {
-        let plan = sheet_plan(&self.profile_text(name), Some(s.reference_sheets));
-        let have = self.drawn_sheet_ids(name, &plan);
+        self.missing_sheets_upto(name, s.reference_sheets)
+    }
+
+    /// [`References::missing_sheets`] with Reference sheets per character `cap` (1..12).
+    pub fn missing_sheets_upto(&self, name: &str, cap: usize) -> Vec<Sheet> {
+        let plan = sheet_plan(&self.profile_text(name), Some(cap.clamp(1, MAX_REFERENCE_SHEETS as usize)));
+        let have = self.planned_drawn_sheets(name, &plan);
         plan.into_iter().filter(|sheet| !have.iter().any(|(id, _)| *id == sheet.id)).collect()
+    }
+
+    /// What **Add additional art** draws for `name`: the planned sheets not drawn yet when it has
+    /// drawn art, else none (PySide6 `additional_sheets`). The run never adds sheets to a character
+    /// with drawn art.
+    pub fn additional_sheets(&self, name: &str, cap: usize) -> Vec<Sheet> {
+        if !self.has_drawn_art(name) {
+            return Vec::new();
+        }
+        self.missing_sheets_upto(name, cap)
     }
 
     pub fn save(&self, output_dir: &Path) -> Result<()> {
@@ -5970,11 +6035,10 @@ impl Ctx<'_> {
         for name in names {
             let (user, drawn) = self.refs.character_images(&name);
             let need_profile = self.refs.profile_text(&name).is_empty();
-            // every reference sheet the profile plans (its outfits and accessories, up to Reference
-            // sheets per character); a character with images of its own gets none
-            let mut need_art = self.route.is_some()
-                && user.is_empty()
-                && (drawn.is_empty() || (!need_profile && !self.refs.missing_sheets(&name, &self.s).is_empty()));
+            // a character without art gets every reference sheet the profile plans (its outfits and
+            // accessories, up to Reference sheets per character); one with any art (yours, or sheets
+            // Glossarion drew) gets none: only Add additional art adds the sheets it has not got yet
+            let mut need_art = self.route.is_some() && run_draws_art(&user, &drawn);
             // a run draws no picture of a character whose profile gives no appearance
             if need_art && !need_profile && skips_unspecified_art(&self.s, &self.refs, &name) {
                 need_art = false;
@@ -6137,7 +6201,7 @@ impl Ctx<'_> {
                 .map(|name| {
                     let profile = self.refs.profile_text(name);
                     let plan = sheet_plan(&profile, Some(self.s.reference_sheets));
-                    let files = self.refs.drawn_sheet_ids(name, &plan);
+                    let files = self.refs.planned_drawn_sheets(name, &plan);
                     let pending = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
                     Todo { name: name.clone(), entry_text: index.entry_text(name, &self.s), profile, plan, files, pending }
                 })
@@ -6598,6 +6662,155 @@ pub fn resolve_video_model(s: &Settings, cfg: &Map<String, Value>) -> String {
     } else {
         String::new()
     }
+}
+
+/// **Add additional art** (a character card's button; PySide6 runner `build_additional_art`): draw
+/// only the planned reference sheets ([`sheet_plan`], up to Reference sheets per character) that
+/// `name`, a character with drawn art, has not got yet ([`References::additional_sheets`]), each from
+/// its parent sheet (the first sheet is never redrawn), a level at a time through the image workers
+/// (in parallel with batch mode). `on_progress(done, total, failed)`: sheets.
+pub async fn build_additional_art(
+    env: &RunEnv<'_>,
+    name: &str,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let mut result = RunResult::default();
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let refs = References::load(&out_dir);
+    let name = lookup(&refs.characters, name)
+        .map(|i| refs.characters[i].0.clone())
+        .or_else(|| lookup(&refs.profiles, name).map(|i| refs.profiles[i].0.clone()))
+        .unwrap_or_else(|| name.to_string());
+    let sheets = refs.additional_sheets(&name, s.reference_sheets);
+    if refs.profile_text(&name).is_empty() || sheets.is_empty() {
+        log("info", format!("👤 Interactive Images: no more reference sheets to draw for {name}"));
+        on_progress(0, 0, 0);
+        return Ok(result);
+    }
+    if skips_unspecified_art(&s, &refs, &name) {
+        log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
+        on_progress(0, 0, 0);
+        return Ok(result);
+    }
+    let main_model = cfg_map
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(glossarion_core::taxonomy::DEFAULT_MODEL)
+        .to_string();
+    let text_model = if s.text_model.is_empty() { main_model } else { s.text_model.clone() };
+    let (image_model, source, probe) = resolve_image_model(&s, &pool_model(env.config, env.providers, &text_model), &text_model);
+    if image_model.is_empty() {
+        result.no_image_model = format!(
+            "no image-capable model found: no Interactive Images image model, no Image Gen / Edit pool model, and the text model {text_model} is text-only"
+        );
+        log("error", format!("❌ Interactive Images: {}", result.no_image_model));
+        result.errors.push("no image model".into());
+        return Ok(result);
+    }
+    let route = match resolve_image_route(env.config, env.providers, &image_model) {
+        Ok(r) => r,
+        Err(e) => {
+            log("error", format!("❌ Interactive Images: {e}"));
+            result.errors.push(e.to_string());
+            return Ok(result);
+        }
+    };
+    log(
+        "info",
+        format!("👤 Interactive Images: {} more reference sheet(s) of {name}, image model {image_model} ({source})", sheets.len()),
+    );
+    draw_additional_art(env, &name, s, refs, text_model, image_model, route, probe, on_progress).await
+}
+
+/// [`build_additional_art`] once the image model and its route are known.
+#[allow(clippy::too_many_arguments)]
+async fn draw_additional_art(
+    env: &RunEnv<'_>,
+    name: &str,
+    s: Settings,
+    refs: References,
+    text_model: String,
+    image_model: String,
+    route: ImageRoute,
+    probe: bool,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let total = refs.additional_sheets(name, s.reference_sheets).len();
+    let name = name.to_string();
+    on_progress(0, total, 0);
+    let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let workers = image_workers(&s, batch_on, batch_size);
+    let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let max_refs = effective_reference_count(&image_model, s.max_references);
+    let mut ctx = Ctx {
+        env,
+        s: s.clone(),
+        out_dir: out_dir.clone(),
+        text_model: text_model.clone(),
+        image_model: image_model.clone(),
+        rotators: build_context_rotators(env.config, env.providers, KeyContext::Translation, &text_model),
+        temperature,
+        max_tokens: 0,
+        http,
+        route: Some(route),
+        probe_pending: probe,
+        workers,
+        matcher: MentionMatcher::new(&entries, &[]),
+        entries,
+        names: Vec::new(),
+        name_map: Vec::new(),
+        refs,
+        tracker: None,
+        skip_unmentioned: false,
+        max_refs,
+        budget: 0,
+        css_classes: Vec::new(),
+        progress: json!({}),
+        result: RunResult::default(),
+        media_plan: HashMap::new(),
+        video_model: String::new(),
+        video_rotators: None,
+        ffmpeg: None,
+    };
+    let source = PathBuf::from(&env.book.source_path);
+    let style_reference =
+        style_reference_file(&s, Some(&out_dir), &ctx.refs, Some(&source)).map(|p| p.to_string_lossy().into_owned());
+    let drawn = ctx.draw_sheets(&[name.clone()], max_refs, style_reference.as_deref()).await;
+    let left = ctx.refs.additional_sheets(&name, s.reference_sheets).len();
+    let mut result = std::mem::take(&mut ctx.result);
+    result.images = total.saturating_sub(left);
+    match drawn {
+        Ok(()) => {}
+        Err(_) if ctx.stopped() || !result.no_image_model.is_empty() => result.stopped = true,
+        Err(e) => return Err(e),
+    }
+    result.failed = if result.stopped { 0 } else { left };
+    on_progress(result.images, total, result.failed);
+    ctx.log(
+        "info",
+        format!(
+            "👤 Interactive Images: {} of {total} more reference sheet(s) of {name} drawn{}",
+            result.images,
+            if result.stopped { " (stopped)" } else { "" }
+        ),
+    );
+    Ok(result)
 }
 
 /// Run Interactive Images on one book's output folder (PySide6 `run_interactive_images`).
@@ -8374,5 +8587,308 @@ mod tests {
         // the image model's reference limit still wins
         let two = select_references(&refs, &scene, 2, Some(4));
         assert_eq!(two.iter().map(|(n, _)| n.clone().unwrap()).collect::<Vec<_>>(), ["Mira (school uniform)", "Tomas"]);
+    }
+
+    #[test]
+    fn a_run_adds_no_sheets_to_drawn_art_and_add_additional_art_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = outfits_profile();
+        let plan = sheet_plan(&profile, Some(4));
+        let ids = |sheets: Vec<Sheet>| sheets.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        // no art at all: a run draws the whole plan; Add additional art has nothing (Generate art's job)
+        let mut fresh = References::default();
+        fresh.set_profile("Mira", &profile);
+        let (user, drawn) = fresh.character_images("Mira");
+        assert!(run_draws_art(&user, &drawn));
+        assert!(!fresh.has_drawn_art("Mira"));
+        assert_eq!(fresh.missing_sheets_upto("Mira", 4).len(), 4);
+        assert!(fresh.additional_sheets("Mira", 4).is_empty());
+        // an old single picture (drawn before there were sheets): the run adds nothing; the button
+        // draws the three others, never sheet 1
+        let mut old = References::default();
+        old.set_profile("Mira", &profile);
+        old.add_generated_image(tmp.path(), "Mira", b"\x89PNG old", "png").unwrap();
+        let (user, drawn) = old.character_images("Mira");
+        assert!(!run_draws_art(&user, &drawn));
+        assert!(old.has_drawn_art("Mira"));
+        assert_eq!(ids(old.additional_sheets("Mira", 4)), ids(plan[1..].to_vec()));
+        assert_eq!(ids(old.additional_sheets("Mira", 2)), vec![plan[1].id.clone()]);
+        assert!(old.additional_sheets("Mira", 1).is_empty());
+        // sheet 1 only, then a profile edited so that sheet 1's recorded id is out of date: still kept
+        let mut one = References::default();
+        one.set_profile("Mira", &profile);
+        let rel = one.add_generated_image(tmp.path(), "Mira", b"\x89PNG one", "png").unwrap();
+        one.record_sheet(&rel, &plan[0], 0);
+        let (user, drawn) = one.character_images("Mira");
+        assert!(!run_draws_art(&user, &drawn));
+        assert_eq!(one.additional_sheets("Mira", 4).len(), 3);
+        let stale = Sheet { id: "stale-id".into(), ..plan[0].clone() };
+        one.record_sheet(&rel, &stale, 0);
+        assert_eq!(one.planned_drawn_sheets("Mira", &plan), vec![("stale-id".to_string(), rel.clone()), (plan[0].id.clone(), rel.clone())]);
+        assert_eq!(ids(one.additional_sheets("Mira", 4)), ids(plan[1..].to_vec()));
+        // the user's own images are not drawn art: no button, and the run draws none either
+        let mut own = References::default();
+        own.set_profile("Mira", &profile);
+        let pic = tmp.path().join("mine.png");
+        std::fs::write(&pic, b"\x89PNG mine").unwrap();
+        own.add_reference_image(tmp.path(), &pic, Some("Mira")).unwrap();
+        let (user, drawn) = own.character_images("Mira");
+        assert!(!run_draws_art(&user, &drawn));
+        assert!(!own.has_drawn_art("Mira"));
+        assert!(own.additional_sheets("Mira", 4).is_empty());
+    }
+
+    #[test]
+    fn the_add_additional_art_tooltips() {
+        assert_eq!(ADDITIONAL_ART_LABEL, "Add additional art");
+        assert_eq!(
+            additional_art_tooltip(false, 3),
+            "Generate a profile first: the sheets come from its outfits and accessories."
+        );
+        assert_eq!(
+            additional_art_tooltip(true, 1),
+            "Draw the 1 more reference sheet this profile plans (outfits and accessories), from the first sheet."
+        );
+        assert_eq!(
+            additional_art_tooltip(true, 3),
+            "Draw the 3 more reference sheets this profile plans (outfits and accessories), from the first sheet."
+        );
+        assert_eq!(
+            additional_art_tooltip(true, 0),
+            "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more."
+        );
+    }
+
+    /// A fake OpenAI-compatible image endpoint: request `i` gets the picture `\x89PNG-<i>` after
+    /// `delay` (None = never answers); it records each request's prompt and attached pictures and
+    /// the most requests it had at once.
+    struct FakeImages {
+        base: String,
+        seen: Arc<Mutex<Vec<(String, Vec<Vec<u8>>)>>>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn fake_images(delay: Option<std::time::Duration>) -> FakeImages {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<(String, Vec<Vec<u8>>)>>> = Arc::default();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (seen2, peak2) = (seen.clone(), peak.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (seen, peak, busy) = (seen2.clone(), peak2.clone(), busy.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 65536];
+                    let body = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break buf[end + 4..end + 4 + len].to_vec();
+                        }
+                    };
+                    let now = busy.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let content = v["messages"].as_array().and_then(|m| m.last()).map(|m| m["content"].clone()).unwrap_or_default();
+                    let prompt = content[0]["text"].as_str().unwrap_or("").to_string();
+                    let images: Vec<Vec<u8>> = content
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|p| p["image_url"]["url"].as_str())
+                                .filter_map(|u| u.split_once("base64,").map(|(_, d)| base64::engine::general_purpose::STANDARD.decode(d).unwrap()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let index = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push((prompt, images));
+                        seen.len() - 1
+                    };
+                    match delay {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                    let picture = [b"\x89PNG-".as_slice(), index.to_string().as_bytes()].concat();
+                    let text = json!({ "b64_json": b64(&picture) }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        FakeImages { base, seen, peak }
+    }
+
+    struct Stores {
+        config: ConfigStore,
+        providers: Arc<Mutex<ProviderRegistry>>,
+        bus: EventBus,
+        glossary: GlossaryStore,
+        progress: ProgressStore,
+        book: BookRecord,
+        _providers_dir: tempfile::TempDir,
+    }
+
+    fn stores(output_folder: &Path) -> Stores {
+        let db = glossarion_core::db::Db::open_in_memory().unwrap();
+        let providers_dir = tempfile::tempdir().unwrap();
+        Stores {
+            config: ConfigStore::new(db.clone()),
+            providers: Arc::new(Mutex::new(ProviderRegistry::load(providers_dir.path()).unwrap())),
+            bus: EventBus::new(256),
+            glossary: GlossaryStore::new(db.clone()),
+            progress: ProgressStore::new(db),
+            book: BookRecord {
+                id: "book".into(),
+                title: "Book".into(),
+                translated_title: None,
+                author: String::new(),
+                source_path: String::new(),
+                output_folder: output_folder.to_string_lossy().into_owned(),
+                cover_href: None,
+                accent: String::new(),
+                total_chapters: 0,
+                completed_chapters: 0,
+                status: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            _providers_dir: providers_dir,
+        }
+    }
+
+    fn mira_with_sheet_one(out: &Path) -> (References, String) {
+        let mut refs = References::default();
+        refs.set_profile_from("Mira", &outfits_profile(), "edited");
+        let plan = sheet_plan(&outfits_profile(), Some(12));
+        let rel = refs.add_generated_image(out, "Mira", b"\x89PNG-sheet-one", "png").unwrap();
+        refs.record_sheet(&rel, &plan[0], 0);
+        refs.save(out).unwrap();
+        (refs, rel)
+    }
+
+    #[tokio::test]
+    async fn add_additional_art_draws_only_the_missing_sheets_from_their_parents_in_parallel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let (refs, first) = mira_with_sheet_one(out);
+        let server = fake_images(Some(std::time::Duration::from_millis(150))).await;
+        let st = stores(out);
+        st.config.patch(json!({"interactive_images_reference_sheets": 12}).as_object().unwrap()).unwrap();
+        let s = Settings::from_map(&st.config.get_all().unwrap());
+        let plan = sheet_plan(&outfits_profile(), Some(12));
+        let wanted = refs.additional_sheets("Mira", 12);
+        assert_eq!(wanted.len(), plan.len() - 1);
+        // some sheets are drawn from a sheet other than the first (a second level)
+        assert!(wanted.iter().any(|w| w.parent.as_deref() != Some(plan[0].id.as_str())));
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ticks = Vec::new();
+        let result = draw_additional_art(&env, "Mira", s, refs, "text".into(), "fake-image".into(), route, false, |d, t, f| {
+            ticks.push((d, t, f))
+        })
+        .await
+        .unwrap();
+        assert!(!result.stopped);
+        assert_eq!((result.images, result.failed), (wanted.len(), 0));
+        assert_eq!(ticks.first(), Some(&(0, wanted.len(), 0)));
+        assert_eq!(ticks.last(), Some(&(wanted.len(), wanted.len(), 0)));
+        // one request per missing sheet; sheet 1 kept as it was
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), wanted.len());
+        assert!(server.peak.load(std::sync::atomic::Ordering::SeqCst) >= 2, "batch mode requests a level together");
+        let refs = References::load(out);
+        let folder = interactive_dir(out);
+        assert_eq!(std::fs::read(folder.join(&first)).unwrap(), b"\x89PNG-sheet-one");
+        let files = refs.planned_drawn_sheets("Mira", &plan);
+        assert_eq!(files.len(), plan.len());
+        assert!(refs.additional_sheets("Mira", 12).is_empty());
+        // each sheet's request carried exactly the picture of its parent sheet, named after it
+        for sheet in &wanted {
+            let rel = &files.iter().find(|(id, _)| *id == sheet.id).unwrap().1;
+            let bytes = std::fs::read(folder.join(rel)).unwrap();
+            let index: usize = String::from_utf8_lossy(&bytes[b"\x89PNG-".len()..]).parse().unwrap();
+            let parent_id = sheet.parent.clone().unwrap();
+            let parent_rel = &files.iter().find(|(id, _)| *id == parent_id).unwrap().1;
+            let parent_bytes = std::fs::read(folder.join(parent_rel)).unwrap();
+            let (prompt, images) = &seen[index];
+            assert_eq!(images, &vec![parent_bytes], "sheet {}", sheet.label);
+            let parent_label = plan.iter().find(|p| p.id == parent_id).unwrap().label.clone();
+            assert!(prompt.contains(&format!("Mira ({parent_label})")), "{prompt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_add_additional_art_keeps_the_sheets_as_they_were() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let (refs, first) = mira_with_sheet_one(out);
+        let server = fake_images(None).await;
+        let st = stores(out);
+        let s = Settings::from_map(&st.config.get_all().unwrap());
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stopper.cancel();
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            draw_additional_art(&env, "Mira", s, refs, "text".into(), "fake-image".into(), route, false, |_, _, _| {}),
+        )
+        .await
+        .expect("Stop ends the job")
+        .unwrap();
+        assert!(result.stopped);
+        assert_eq!((result.images, result.failed), (0, 0));
+        assert!(!server.seen.lock().unwrap().is_empty());
+        let refs = References::load(out);
+        assert_eq!(refs.character_images("Mira").1, vec![first]);
+        assert_eq!(refs.additional_sheets("Mira", 4).len(), 3);
     }
 }

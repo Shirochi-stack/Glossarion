@@ -1632,6 +1632,56 @@ impl JobEngine {
         Ok(info)
     }
 
+    /// **Add additional art** of one character card as its own job (progress: sheets; Stop cancels
+    /// it like any job).
+    pub fn submit_additional_art_job(&self, book_id_or_path: String, name: String) -> Result<JobInfo> {
+        let book = self
+            .db
+            .get_book(&book_id_or_path)?
+            .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        if book.output_folder.trim().is_empty() {
+            return Err(anyhow!("This book has no output folder yet"));
+        }
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "interactive_images_additional_art".into(),
+            state: "running".into(),
+            phase: format!("{}: {name}", crate::interactive_images::ADDITIONAL_ART_LABEL),
+            inputs: vec![book.output_folder.clone()],
+            progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, _soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let env = crate::interactive_images::RunEnv {
+                config: &engine.config,
+                providers: &engine.providers,
+                bus: &engine.bus,
+                glossary: &engine.glossary,
+                progress: &engine.progress,
+                book: &book,
+                job_id: &jid,
+                cancel: &cancel,
+                data_dir: &engine.data_dir,
+            };
+            let res = crate::interactive_images::build_additional_art(&env, &name, |done, total, failed| {
+                let percent = if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 };
+                engine.update_job_progress(&jid, JobProgress { completed: done, total, failed, percent, eta_seconds: None });
+            })
+            .await
+            .and_then(|r| if r.no_image_model.is_empty() { Ok(()) } else { Err(anyhow!(r.no_image_model)) });
+            engine.finish_job(&job_id, res);
+        });
+        Ok(info)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_translation_phase(
         &self,
