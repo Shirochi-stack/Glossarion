@@ -106,7 +106,10 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
     assert mira.entry.text() == 'Mira: a young mage' and not mira.entry.isHidden()
     assert editor._cards['Tomas'].entry.text() == 'Tomas'
     assert mira.profile_btn.text() == 'Generate profile' and mira.art_btn.text() == 'Generate art'
-    assert mira.save_btn.text().startswith('💾')
+    # no Save button (the profile saves itself); Remove is in the ⋯ menu
+    assert not hasattr(mira, 'save_btn') and not hasattr(mira, 'remove_btn')
+    assert mira.more_btn.text() == '⋯' and mira.more_btn.menu().actions() == [mira.remove_action]
+    assert mira.remove_action.text() == 'Remove character…'
     # the entry types row is the Emergency Glossary Compliance one, the dropdown in the house style
     combo = editor.types_row.findChild(QComboBox)
     assert [combo.itemText(i) for i in range(combo.count())] == ['Characters', 'All', 'Custom']
@@ -118,6 +121,7 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
         'interactive_images_reference_mode': 'characters', 'interactive_images_reference_custom_types': [],
         'interactive_images_reference_min_chars': 3, 'interactive_images_reference_max_characters': 12,
         'interactive_images_profile_max_passages': 12, 'interactive_images_reference_auto': True,
+        'interactive_images_reference_sheets': 4, 'interactive_images_reference_sheets_sent': 2,
         'interactive_images_skip_unspecified_art': True,
         'interactive_images_style_reference': 'none', 'interactive_images_style_reference_path': ''}
     # minimum letters (the compliance slider): Tomas has 5 letters, Mira and Hana 4
@@ -176,12 +180,13 @@ def test_saving_the_profile_marks_it_as_yours_and_a_draft_survives_a_refresh(boo
     assert 'unsaved' in mira.state.text() and editor._drafts['Mira'] == 'Silver hair, green coat.'
     editor._render()                                                   # a refresh keeps what is being typed
     assert editor._cards['Mira'].profile.toPlainText() == 'Silver hair, green coat.'
-    editor._cards['Mira'].save_btn.click()
+    assert mira.autosave_timer.isActive()                              # saved once the typing pauses
+    mira.autosave_timer.timeout.emit()
     refs = core.load_references(str(book))
     assert refs['profiles']['Mira']['text'] == 'Silver hair, green coat.' and refs['profiles']['Mira']['source'] == 'edited'
     assert 'Mira' not in editor._drafts and 'edited by you' in editor._cards['Mira'].state.text()
     editor._cards['Mira'].profile.setPlainText('')
-    editor._cards['Mira'].save_btn.click()                             # an empty text removes the profile
+    editor._cards['Mira'].flush_profile()                              # an empty text removes the profile
     assert 'Mira' not in core.load_references(str(book))['profiles']
 
 
@@ -317,10 +322,10 @@ def test_add_own_image_and_remove(book, monkeypatch):
     core.set_profile(editor.refs, 'Mira', 'Tall.', 'auto')
     editor.save()
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: False)
-    editor._cards['Mira'].remove_btn.click()                            # declined: everything stays
+    editor._cards['Mira'].remove_action.trigger()                       # declined: everything stays
     assert core.load_references(str(book))['characters']['Mira']
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: True)
-    editor._cards['Mira'].remove_btn.click()
+    editor._cards['Mira'].remove_action.trigger()
     refs = core.load_references(str(book))
     assert 'Mira' not in refs['characters'] and 'Mira' not in refs['profiles']
     assert not list((book / core.INTERACTIVE_FOLDER / 'references').glob('mira_*'))     # the file is deleted too

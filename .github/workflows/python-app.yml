@@ -232,6 +232,7 @@ jobs:
           tests/test_interactive_images_style_reference.py \
           tests/test_interactive_images_style_reference_gui.py \
           tests/test_interactive_images_pick_characters.py \
+          tests/test_interactive_images_priority_outfits.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \

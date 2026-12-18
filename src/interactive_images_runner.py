@@ -646,16 +646,18 @@ def _planner_budget(config, settings):
 
 
 def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget=0, count_tokens=None,
-                          per_chapter=None):
+                          per_chapter=None, priority=''):
     """``[(prompt, chunk_blocks, images_for_chunk)]``: the whole chapter when it fits ``budget`` tokens,
     else block-aligned chunks (global paragraph numbers, each with its share of the images).
-    ``per_chapter``: this chapter's image count (Auto works it out per chapter); None = the setting."""
+    ``per_chapter``: this chapter's image count (Auto works it out per chapter); None = the setting.
+    ``priority``: ``{priority_characters}`` (:func:`core.priority_characters_text`; '' removes its line)."""
     count_tokens = count_tokens or (lambda text: max(1, len(text) // 4))
     if per_chapter is None:
         per_chapter = settings.per_chapter
     values = {
         'images_per_chapter': per_chapter,
         'character_names': '\n'.join(names),
+        'priority_characters': priority,
         'image_subjects': core.subjects_text(settings),
         'css_classes': '\n'.join(css_classes),
         'chapter_title': title,
@@ -727,6 +729,14 @@ def _profile_image_parts(output_dir, refs, name, settings, log):
     return parts
 
 
+def _missing_sheets(refs, name, settings):
+    """The planned reference sheets of ``name`` (its profile, up to Reference sheets per character) that have no
+    drawn picture yet."""
+    sheets = core.sheet_plan(core.profile_text(refs, name), settings.reference_sheets)
+    have = core.drawn_sheet_ids(refs, name, sheets)
+    return [sheet for sheet in sheets if sheet['id'] not in have]
+
+
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
                       probe, stop_event, log, on_progress, result, batch, skip_rules, text_model):
     """The character step on shared clients (used by :func:`build_character_references` and by the run).
@@ -750,7 +760,10 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     for name in names:
         user_images, drawn = core.character_images(refs, name)
         need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
-        need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+        # every reference sheet the profile plans (its outfits and accessories, up to Reference sheets per
+        # character); a character with images of its own gets none unless you asked again
+        need_art = 'art' in steps and (regenerate or not (user_images or drawn) or (
+            not user_images and not need_profile and bool(_missing_sheets(refs, name, settings))))
         if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
                 core.profile_text(refs, name)):
             need_art = False
@@ -848,42 +861,78 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     _notify(on_progress, name, 'skip', None)
         if need_art:
             _check_stop(stop_event)
-            try:
-                # the user's own art goes with it, listed by {reference_list}: the book's art-style images (else the
-                # Art style reference picture), then the other characters' images (never the pictures Glossarion
-                # drew), up to the image model's limit
+            drew, failed = _draw_sheets(name, entry_text)
+            done = done or drew
+            if failed:
+                _notify(on_progress, name, 'failed', None)
+        if done:
+            _notify(on_progress, name, 'done', None)
+
+    def _draw_sheets(name, entry_text):
+        """The reference sheets of ``name`` (:func:`core.sheet_plan`): the first one from the art-style reference,
+        then each sheet from the sheet it is drawn from, a level at a time; with batch mode (image requests in
+        parallel) the sheets of one level are requested together. Returns (any drawn, any failed)."""
+        with lock:
+            profile = core.profile_text(refs, name)
+            sheets = core.sheet_plan(profile, settings.reference_sheets)
+            have = {} if regenerate else core.drawn_sheet_ids(refs, name, sheets)
+        by_id = {sheet['id']: sheet for sheet in sheets}
+        files = dict(have)   # sheet id -> its picture (the ones on hand, then the ones drawn now)
+        order = {sheet['id']: index for index, sheet in enumerate(sheets)}
+        pending = [sheet for sheet in sheets if sheet['id'] not in have]
+        outcome = {'drew': False, 'failed': False}
+        folder = core.interactive_dir(output_dir)
+        first_id = sheets[0]['id']
+
+        def draw(sheet):
+            _check_stop(stop_event)
+            if sheet['parent'] is None:
+                # the user's own art goes with it, listed by {reference_list}: the book's art-style images (else
+                # the Art style reference picture), then the other characters' images (never the pictures
+                # Glossarion drew), up to the image model's limit
                 with lock:
                     picked = core.own_art_references(
                         refs, name, core.effective_reference_count(clients.model('image'), settings.max_references),
                         style_reference)
-                prompt = core.reference_request_text(settings, name, entry_text, core.profile_text(refs, name), picked)
-                content = [{'type': 'text', 'text': prompt}]
-                folder = core.interactive_dir(output_dir)
-                for _other, rel in picked:
-                    full = os.path.join(folder, rel)
-                    if os.path.isfile(full):
-                        content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
-                    else:
-                        log(f"⚠️ Interactive Images: reference picture {full} of {name}'s request is missing; "
-                            f"it is not attached")
+            else:
+                # only the sheet it is drawn from goes with it
+                parent = by_id[sheet['parent']]
+                picked = [(f"{name} ({parent['label']})" if parent['label'] else name, files[sheet['parent']])]
+            prompt = core.reference_request_text(settings, name, entry_text, profile, picked, sheet)
+            content = [{'type': 'text', 'text': prompt}]
+            for _other, rel in picked:
+                full = os.path.join(folder, rel)
+                if os.path.isfile(full):
+                    content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+                else:
+                    log(f"⚠️ Interactive Images: reference picture {full} of {name}'s request is missing; "
+                        f"it is not attached")
 
-                def request():
-                    with dispatcher.request('image'), clients.checkout('image') as image_client:
-                        _set_image_aspect(image_client, REFERENCE_ASPECT)
-                        reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
-                                      IMAGE_CONTEXT, stop_event=stop_event)
-                        return _image_bytes_from_response(image_client, reply)
+            def request():
+                with dispatcher.request('image'), clients.checkout('image') as image_client:
+                    _set_image_aspect(image_client, REFERENCE_ASPECT)
+                    reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
+                                  IMAGE_CONTEXT, stop_event=stop_event)
+                    return _image_bytes_from_response(image_client, reply)
 
+            shown = f"{name} ({sheet['label']})" if len(sheets) > 1 and sheet['label'] else name
+            try:
                 data, ext = probe.run(request) if probe is not None else request()
                 with lock:
-                    if regenerate:
-                        core.remove_generated_images(output_dir, refs, name)
+                    _user, drawn = core.character_images(refs, name)
+                    # the picture this sheet had before (a redraw replaces it)
+                    old = [rel for rel in drawn if ((core.sheet_info(refs, rel) or {}).get('id') or first_id)
+                           == sheet['id']]
                     key = core.lookup_name(refs.setdefault('characters', {}), name) or name
                     rel = core.add_generated_image(output_dir, refs, key, data, ext)
+                    core.record_sheet(refs, rel, sheet, order[sheet['id']])
+                    for other in old:
+                        core.remove_reference_image(output_dir, refs, other)
+                    files[sheet['id']] = rel
                     save()
                     result.images += 1
-                log(f"🎨 Interactive Images: reference image of {name} saved as {rel}")
-                done = True
+                    outcome['drew'] = True
+                log(f"🎨 Interactive Images: reference image of {shown} saved as {rel}")
             except _Stop:
                 raise
             except Exception as exc:
@@ -891,10 +940,42 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                 with lock:
                     result.failed += 1
                     result.errors.append(f"{name}: image: {exc}")
-                log(f"⚠️ Interactive Images: reference image of {name} failed: {exc}")
-                _notify(on_progress, name, 'failed', None)
-        if done:
-            _notify(on_progress, name, 'done', None)
+                    outcome['failed'] = True
+                log(f"⚠️ Interactive Images: reference image of {shown} failed: {exc}")
+
+        while pending:
+            ready = [sheet for sheet in pending if sheet['parent'] is None or sheet['parent'] in files]
+            if not ready:
+                log(f"⚠️ Interactive Images: {len(pending)} reference sheet(s) of {name} not drawn: the sheet they "
+                    f"are drawn from failed")
+                break
+            pending = [sheet for sheet in pending if sheet not in ready]
+            if dispatcher.image_limit > 1 and len(ready) > 1:
+                with ThreadPoolExecutor(max_workers=min(len(ready), dispatcher.image_limit),
+                                        thread_name_prefix='ii-sheet') as pool:
+                    futures = [pool.submit(draw, sheet) for sheet in ready]
+                    stopped = None
+                    for future in futures:
+                        try:
+                            future.result()
+                        except _Stop as stop:
+                            stopped = stop
+                    if stopped is not None:
+                        raise stopped
+            else:
+                for sheet in ready:
+                    draw(sheet)
+        if regenerate and first_id in files:
+            # a redraw: the drawn pictures of sheets the profile no longer plans go
+            with lock:
+                _user, drawn = core.character_images(refs, name)
+                kept = set(files.values())
+                stale = [rel for rel in drawn if rel not in kept]
+                for rel in stale:
+                    core.remove_reference_image(output_dir, refs, rel)
+                if stale:
+                    save()
+        return outcome['drew'], outcome['failed']
 
     try:
         # a character does a text request then an image request: the pool must reach whichever cap is larger
@@ -1503,6 +1584,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     gif_mode = media == "gif"
 
     names, entries, tracker = characters
+    # highest priority first (the card's slider; one level keeps the glossary order)
+    names = core.by_priority(names, refs)
     # confident genders at this chapter (glossary + gender tracker), written through the editable placeholder text
     genders = core.character_genders(entries, tracker, chapter.number) if settings.include_gender else {}
     planner_names = [core.format_character(name, genders.get(name), settings) for name in names]
@@ -1518,6 +1601,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         return 'skipped'
     matcher, skip_unmentioned = mentions if mentions is not None else (None, False)
     mentioned = matcher.mentioned('\n'.join(block.text for block in blocks)) if matcher is not None else []
+    # when the Auto limit cuts the mentioned characters, the higher priorities are kept
+    mentioned = core.by_priority(mentioned, refs)
     if skip_unmentioned and not mentioned:
         ipc.set_status(path, chapter.key, 'skipped', core.NO_GLOSSARY_SKIP_REASON)
         log(f"⏭️ Interactive Images {chapter.key} skipped: {core.NO_GLOSSARY_SKIP_REASON}")
@@ -1540,7 +1625,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     plans = []
     for prompt, chunk, share in build_planner_prompts(settings, blocks, title, planner_names, css_classes,
                                                       budget=budget, count_tokens=count_tokens,
-                                                      per_chapter=per_chapter):
+                                                      per_chapter=per_chapter,
+                                                      priority=core.priority_characters_text(settings, names, refs)):
         _check_stop(stop_event)
         with dispatcher.request(), clients.checkout('text') as text_client:
             reply = _send(text_client, _messages('', prompt), config, PLAN_CONTEXT, stop_event=stop_event)
@@ -1638,7 +1724,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             scene = list(dict.fromkeys(item.matched.get(name, name) for name in item.characters))
             record['scene'] = scene
             # a video route takes at most one image: the first reference goes along (the image model made it)
-            picked = core.select_references(refs, scene, 1 if gif_mode else max_refs)
+            # each character's own images, then up to "Sheets sent per character" of its sheets in plan order
+            picked = core.select_references(refs, scene, 1 if gif_mode else max_refs, settings.reference_sheets_sent)
             record['refs'] = [rel for _name, rel in picked]
             ratio = core.pick_aspect_ratio(settings, chapter.position, k)
             record['aspect_ratio'] = ratio

@@ -689,8 +689,8 @@ def chunk_image_share(max_images, chunk_len, total_len):
 # Placeholders (by name only; JSON braces in a prompt stay literal)
 # ---------------------------------------------------------------------------------------------
 
-PLANNER_PLACEHOLDERS = ('images_per_chapter', 'character_names', 'image_subjects', 'css_classes', 'chapter_title',
-                        'paragraphs')
+PLANNER_PLACEHOLDERS = ('images_per_chapter', 'character_names', 'priority_characters', 'image_subjects',
+                        'css_classes', 'chapter_title', 'paragraphs')
 IMAGE_PLACEHOLDERS = ('scene_prompt', 'characters', 'art_style', 'glossary_entries', 'character_profiles',
                       'reference_list')
 #: The GIF prompt (the video model's request): the image prompt's placeholders plus the clip length.
@@ -698,13 +698,17 @@ GIF_PLACEHOLDERS = IMAGE_PLACEHOLDERS + ('duration',)
 CSS_PLACEHOLDERS = ('user_request', 'css_classes')
 #: The character profile prompt and the character reference (art) prompt: one character per request.
 PROFILE_PLACEHOLDERS = ('character_name', 'glossary_entry', 'gender', 'passages')
-REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'character_profile', 'reference_list')
+REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'character_profile', 'sheet_outfit',
+                          'reference_list')
+#: The other reference sheets of a character (outfit / accessory variants, each drawn from an earlier sheet).
+REFERENCE_VARIANT_PLACEHOLDERS = REFERENCE_PLACEHOLDERS
 REFERENCE_LINE_PLACEHOLDERS = ('n', 'name')
 #: Placeholders whose template line is removed when they expand to nothing (the glossary placeholders'
 #: rule: an empty text removes the line), so the default "Characters" mode and a scene without characters
 #: leave no empty label behind.
 LINE_DROP_PLACEHOLDERS = ('image_subjects', 'characters', 'glossary_entries', 'character_profiles', 'art_style',
-                          'glossary_entry', 'gender', 'character_profile', 'narrator')
+                          'glossary_entry', 'gender', 'character_profile', 'narrator', 'priority_characters',
+                          'sheet_outfit')
 
 
 def fill_placeholders(template, values, drop_empty=()):
@@ -1023,6 +1027,8 @@ def clear_reference_character(output_dir, refs, name):
         remove_reference_image(output_dir, refs, rel)
     (refs.get('characters') or {}).pop(name, None)
     (refs.get('profiles') or {}).pop(name, None)
+    if character_priority(refs, name):
+        set_character_priority(refs, name, 0)
 
 
 def empty_references():
@@ -1072,6 +1078,24 @@ def load_references(output_dir):
     if isinstance(data.get(PICKED_KEY), list):
         # the glossary characters picked by hand (absent = none picked: the filter and the cap choose)
         refs[PICKED_KEY] = clean_picked_names(data[PICKED_KEY])
+    if isinstance(data.get(PRIORITY_KEY), dict):
+        # the characters' priority (1..5; absent = 0, no priority)
+        priority = {}
+        for name, value in data[PRIORITY_KEY].items():
+            level = coerce_priority(value)
+            if level and _norm_space(name):
+                priority[_norm_space(name)] = level
+        if priority:
+            refs[PRIORITY_KEY] = priority
+    if isinstance(data.get(SHEETS_KEY), dict):
+        # the reference sheets Glossarion drew: {relative path: {'id', 'label', 'order'}}
+        sheets = {}
+        for rel, value in data[SHEETS_KEY].items():
+            if isinstance(rel, str) and isinstance(value, dict) and isinstance(value.get('id'), str):
+                sheets[rel] = {'id': value['id'], 'label': str(value.get('label') or ''),
+                               'order': _int(value.get('order')) or 0}
+        if sheets:
+            refs[SHEETS_KEY] = sheets
     return refs
 
 
@@ -1129,6 +1153,59 @@ def set_narrator(refs, name):
         refs[NARRATOR_KEY] = name
     else:
         refs.pop(NARRATOR_KEY, None)
+
+
+#: ``references.json`` key of the characters' priority: ``{name: 1..5}`` (absent = 0, no priority). The planner
+#: lists the characters highest priority first, Auto keeps the higher ones when its limit cuts the mentioned
+#: characters, and ``{priority_characters}`` names the ones above 0.
+PRIORITY_KEY = 'priority'
+MAX_PRIORITY = 5
+
+
+def coerce_priority(value):
+    """A priority 0..MAX_PRIORITY (anything else = 0)."""
+    try:
+        return max(0, min(MAX_PRIORITY, int(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def character_priority(refs, name):
+    """The priority of ``name`` in this book (0 = none)."""
+    stored = (refs or {}).get(PRIORITY_KEY) or {}
+    key = lookup_name(stored, _norm_space(name))
+    return coerce_priority(stored.get(key)) if key is not None else 0
+
+
+def set_character_priority(refs, name, value):
+    """Store the priority of ``name`` (``refs`` mutated); 0 removes it. Returns the stored value."""
+    name = _norm_space(name or '')
+    value = coerce_priority(value)
+    stored = dict(refs.get(PRIORITY_KEY) or {})
+    key = lookup_name(stored, name)
+    if key is not None:
+        stored.pop(key)
+    if name and value:
+        stored[name] = value
+    if stored:
+        refs[PRIORITY_KEY] = stored
+    else:
+        refs.pop(PRIORITY_KEY, None)
+    return value
+
+
+def by_priority(names, refs):
+    """``names`` highest priority first; names of one level keep their order (the glossary's)."""
+    names = list(names or ())
+    if not (refs or {}).get(PRIORITY_KEY):
+        return names
+    return [name for _k, name in sorted(enumerate(names), key=lambda pair: (-character_priority(refs, pair[1]),
+                                                                              pair[0]))]
+
+
+def priority_names(names, refs):
+    """The ``names`` with a priority above 0, highest first (``{priority_characters}``'s ``{names}``)."""
+    return [name for name in by_priority(names, refs) if character_priority(refs, name) > 0]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1304,25 +1381,255 @@ def appearance_unspecified(text):
     value = parse_profile_json(text)
     if value is None:
         return False
-    return not any(_detail_text(v) for k, v in value['appearance'].items()
-                   if str(k).strip().casefold() not in _NOT_LOOKS)
+    if any(_detail_text(v) for k, v in value['appearance'].items() if str(k).strip().casefold() not in _NOT_LOOKS):
+        return False
+    if _is_outfits_shape(value):
+        # the outfits shape: the usual outfit and the accessories are looks too ("unspecified" counts as nothing)
+        info = profile_outfits(text)
+        usual = info['outfits'][:1]
+        return not (any(_outfit_text(outfit) for outfit in usual) or info['accessories'])
+    return True
 
 
-def profile_prompt_text(text):
+def _label(key):
+    return str(key).replace('_', ' ').strip().capitalize()
+
+
+def profile_prompt_text(text, outfits=True):
     """A profile as the image prompts get it: a JSON profile as "Hair: ...; Eyes: ..." without the unspecified
     details and without ``other_outfits`` (a picture shows one outfit: the usual one; the comment is for you, not
-    the image model; '' when no detail is given); a prose profile as it is."""
+    the image model; '' when no detail is given); a prose profile as it is.
+
+    The outfits shape adds its usual outfit (``Outfits``: the first one) and the accessories worn with it
+    (``Accessories``). ``outfits=False`` leaves every outfit and accessory out (a reference sheet's request: its
+    ``{sheet_outfit}`` says what that sheet wears)."""
     value = parse_profile_json(text)
     if value is None:
         return str(text or '').strip()
     parts = []
     for key, detail in value['appearance'].items():
-        if str(key).strip().casefold() in _NOT_DRAWN:
+        folded = str(key).strip().casefold()
+        if folded in _NOT_DRAWN or (not outfits and folded in _OLD_OUTFIT_KEYS):
             continue
         detail = _detail_text(detail)
         if detail:
-            parts.append(f"{str(key).replace('_', ' ').strip().capitalize()}: {detail}")
+            parts.append(f"{_label(key)}: {detail}")
+    if outfits and _is_outfits_shape(value):
+        info = profile_outfits(text)
+        if info['outfits']:
+            usual = info['outfits'][0]
+            if _outfit_text(usual):
+                parts.append(f"{_label('outfits')}: {_outfit_text(usual)}")
+            worn = _outfit_accessories(info, 0)
+            if worn:
+                parts.append(f"{_label('accessories')}: {', '.join(worn)}")
     return '; '.join(parts)
+
+
+# ---------------------------------------------------------------------------------------------
+# Outfits and reference sheets: one sheet per outfit / accessory variant of a character
+# ---------------------------------------------------------------------------------------------
+
+#: the appearance details of the older profile shape that describe clothes and accessories (a reference sheet's
+#: request leaves them to ``{sheet_outfit}``)
+_OLD_OUTFIT_KEYS = {'usual_outfit', 'clothing', 'other_outfits', 'accessories'}
+
+
+def _is_outfits_shape(value):
+    return isinstance(value, dict) and (isinstance(value.get('outfits'), list)
+                                        or isinstance(value.get('accessories'), list))
+
+
+def _items(value):
+    """A list of accessory names from a list or one string (each once, unspecified ones dropped)."""
+    values = value if isinstance(value, (list, tuple)) else [value]
+    out = []
+    for item in values:
+        text = _detail_text(item.get('item') if isinstance(item, dict) else item)
+        if text and all(_norm_match(text) != _norm_match(o) for o in out):
+            out.append(text)
+    return out
+
+
+def profile_outfits(text):
+    """The outfits and accessories of a profile: ``{'outfits': [{'name', 'clothes', 'shoes', 'accessories',
+    'when'}], 'accessories': [{'item', 'worn_on', 'when'}]}`` ("unspecified" is nothing; an outfit with nothing
+    given is left out). The older shape (``usual_outfit`` or ``clothing``, ``other_outfits`` and ``accessories``
+    strings) reads as one outfit with one accessory (its whole text) worn with it; a prose profile has none."""
+    value = parse_profile_json(text)
+    out = {'outfits': [], 'accessories': []}
+    if value is None:
+        return out
+    if _is_outfits_shape(value):
+        for raw in value.get('accessories') or ():
+            if isinstance(raw, dict):
+                item = _detail_text(raw.get('item'))
+                worn_on, when = _detail_text(raw.get('worn_on')), _detail_text(raw.get('when'))
+            else:
+                item, worn_on, when = _detail_text(raw), '', ''
+            if item and all(_norm_match(item) != _norm_match(a['item']) for a in out['accessories']):
+                out['accessories'].append({'item': item, 'worn_on': worn_on, 'when': when})
+        for raw in value.get('outfits') or ():
+            if not isinstance(raw, dict):
+                raw = {'clothes': raw}
+            outfit = {'name': _detail_text(raw.get('name')), 'clothes': _detail_text(raw.get('clothes')),
+                      'shoes': _detail_text(raw.get('shoes')), 'accessories': _items(raw.get('accessories') or []),
+                      'when': _detail_text(raw.get('when'))}
+            if outfit['clothes'] or outfit['shoes'] or outfit['accessories']:
+                out['outfits'].append(outfit)
+        return out
+    appearance = {str(k).strip().casefold(): v for k, v in value['appearance'].items()}
+    clothes = _detail_text(appearance.get('usual_outfit', appearance.get('clothing')))
+    worn = _items(appearance.get('accessories'))
+    out['accessories'] = [{'item': item, 'worn_on': '', 'when': ''} for item in worn]
+    if clothes or worn:
+        out['outfits'].append({'name': '', 'clothes': clothes, 'shoes': '', 'accessories': list(worn), 'when': ''})
+    return out
+
+
+def _outfit_text(outfit):
+    """``{outfit}``: the outfit's clothes and shoes ("<clothes>, <shoes>", the unspecified parts dropped)."""
+    return ', '.join(part for part in ((outfit or {}).get('clothes'), (outfit or {}).get('shoes')) if part)
+
+
+def _outfit_accessories(info, index):
+    """The accessories worn with outfit ``index`` (the usual one also gets the accessories no outfit names)."""
+    outfits = info['outfits']
+    items = list(outfits[index]['accessories']) if index < len(outfits) else []
+    if index == 0:
+        named = {_norm_match(item) for outfit in outfits for item in outfit['accessories']}
+        items += [acc['item'] for acc in info['accessories'] if _norm_match(acc['item']) not in named]
+    return items
+
+
+def _join_items(items):
+    """``{accessories}``: the items joined with ", " and " and "."""
+    items = list(items)
+    if len(items) <= 1:
+        return ''.join(items)
+    return ', '.join(items[:-1]) + ' and ' + items[-1]
+
+
+def sheet_plan(text, max_sheets=None):
+    """The reference sheets of a character's profile, in drawing order: ``[{'id', 'outfit' (the outfit dict),
+    'outfit_text', 'accessories' (the items worn), 'parent' (the id of the sheet it is drawn from; None = the
+    first sheet, drawn from the Art style reference), 'label', 'any_accessories'}]``.
+
+    1. the usual outfit (the first), no accessories; 2. the usual outfit with all its accessories that do not
+    clash (two clash when they are worn on the same body part) -- from sheet 1; 3. each other outfit, no
+    accessories -- from sheet 1; 4. the outfits that differ from an earlier one only in the shoes -- from that
+    outfit's sheet; 5. the other choices of clashing accessories, then the other outfits with their accessories --
+    from that outfit's sheet. A sheet identical to an earlier one is skipped; a character with one outfit and no
+    accessories (or no outfit at all: a prose profile) has one sheet. ``max_sheets`` cuts the list (the parents
+    come first, so they stay)."""
+    info = profile_outfits(text)
+    outfits = info['outfits'] or [{'name': '', 'clothes': '', 'shoes': '', 'accessories': [], 'when': ''}]
+    worn_on = {_norm_match(acc['item']): _norm_match(acc['worn_on']) for acc in info['accessories']}
+    any_accessories = bool(info['accessories']) or any(outfit['accessories'] for outfit in outfits)
+    sheets, ids = [], {}
+
+    def add(index, items, parent):
+        outfit = outfits[index]
+        outfit_text = _outfit_text(outfit)
+        key = (_norm_match(outfit_text), tuple(sorted(_norm_match(item) for item in items)))
+        if key in ids:
+            return ids[key]
+        sheet_id = (key[0] or '-') + ''.join('+' + part for part in key[1])
+        title = outfit['name'] or outfit_text
+        label = ' + '.join(part for part in (title, ', '.join(items)) if part)
+        sheets.append({'id': sheet_id, 'outfit': dict(outfit), 'outfit_text': outfit_text, 'accessories': list(items),
+                       'parent': parent, 'label': label, 'any_accessories': any_accessories})
+        ids[key] = sheet_id
+        return sheet_id
+
+    def choose(items):
+        """(the items worn together: each body part once, in order; [(an item left out, the one it clashed with)])"""
+        chosen, left, taken = [], [], {}
+        for item in items:
+            part = worn_on.get(_norm_match(item), '')
+            if part and part in taken:
+                left.append((item, taken[part]))
+                continue
+            if part:
+                taken[part] = item
+            chosen.append(item)
+        return chosen, left
+
+    def variants(index, bare):
+        chosen, left = choose(_outfit_accessories(info, index))
+        out = [(chosen, bare)] if chosen else []
+        for item, clashed in left:
+            out.append(([item if worn == clashed else worn for worn in chosen], bare))
+        return out
+
+    bare = {0: add(0, [], None)}
+    first = variants(0, bare[0])
+    if first:
+        add(0, first[0][0], bare[0])
+    base = {}
+    for index in range(1, len(outfits)):
+        clothes = _norm_match(outfits[index]['clothes'])
+        for earlier in range(index):
+            if clothes and _norm_match(outfits[earlier]['clothes']) == clothes and earlier not in base and \
+                    _norm_match(outfits[earlier]['shoes']) != _norm_match(outfits[index]['shoes']):
+                base[index] = earlier
+                break
+    for index in range(1, len(outfits)):
+        if index not in base:
+            bare[index] = add(index, [], bare[0])
+    for index in range(1, len(outfits)):
+        if index in base:
+            bare[index] = add(index, [], bare[base[index]])
+    for items, parent in first[1:]:
+        add(0, items, parent)
+    for index in range(1, len(outfits)):
+        for items, parent in variants(index, bare[index]):
+            add(index, items, parent)
+    if max_sheets is not None:
+        sheets = sheets[:max(1, int(max_sheets))]
+    return sheets
+
+
+def sheet_outfit_text(settings, sheet):
+    """``{sheet_outfit}``: what one sheet wears, from the ``sheet_outfit_bare`` / ``sheet_outfit_with`` placeholder
+    texts (``{outfit}``, ``{accessories}``); '' (its line removed) when the profile gives no outfit and no
+    accessory (a prose profile: the request it sent before)."""
+    if not sheet:
+        return ''
+    outfit, items = sheet.get('outfit_text') or '', list(sheet.get('accessories') or ())
+    if not outfit and not items and not sheet.get('any_accessories'):
+        return ''
+    name = 'sheet_outfit_with' if items else 'sheet_outfit_bare'
+    text = fill_placeholders(placeholder_text(settings, name), {'outfit': outfit, 'accessories': _join_items(items)})
+    return text.strip() if outfit else text.strip().lstrip(',;: ').strip()
+
+
+#: ``references.json`` key of the reference sheets Glossarion drew: ``{relative path: {'id', 'label', 'order'}}``
+#: (``id``: the sheet of :func:`sheet_plan`; ``order``: its place in the plan). A drawn picture without an entry
+#: (drawn before there were several sheets) is the first sheet.
+SHEETS_KEY = 'sheets'
+
+
+def sheet_info(refs, rel):
+    """The stored sheet entry of a drawn picture, or None."""
+    return ((refs or {}).get(SHEETS_KEY) or {}).get(rel)
+
+
+def record_sheet(refs, rel, sheet, order):
+    """Remember that the drawn picture ``rel`` is ``sheet`` (``refs`` mutated)."""
+    refs.setdefault(SHEETS_KEY, {})[rel] = {'id': sheet['id'], 'label': sheet.get('label') or '', 'order': int(order)}
+
+
+def drawn_sheet_ids(refs, name, plan=None):
+    """``{sheet id: relative path}`` of the sheets of ``name`` on hand; a drawn picture without a sheet entry is
+    the plan's first sheet (``plan``, else the id '')."""
+    _user, drawn = character_images(refs, name)
+    first = plan[0]['id'] if plan else ''
+    out = {}
+    for rel in drawn:
+        info = sheet_info(refs, rel)
+        out.setdefault(info['id'] if info else first, rel)
+    return out
 
 
 def profile_state_text(profile):
@@ -1352,12 +1659,15 @@ def set_profile(refs, name, text, source='auto', now=None):
 
 def character_images(refs, name):
     """``(user images, generated images)``: the character's reference images split into the ones the user
-    added and the ones Glossarion drew (``refs['generated']``)."""
+    added and the ones Glossarion drew (``refs['generated']``), the drawn ones in their sheet order."""
     chars = (refs or {}).get('characters') or {}
     key = lookup_name(chars, name)
     paths = list(chars.get(key, [])) if key is not None else []
     drawn = set((refs or {}).get('generated') or ())
-    return [p for p in paths if p not in drawn], [p for p in paths if p in drawn]
+    mine = [p for p in paths if p in drawn]
+    if (refs or {}).get(SHEETS_KEY):
+        mine.sort(key=lambda rel: (sheet_info(refs, rel) or {}).get('order', 0))
+    return [p for p in paths if p not in drawn], mine
 
 
 def remove_generated_images(output_dir, refs, name):
@@ -1440,6 +1750,10 @@ def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
         changed = True
     if rel in refs.get('generated', []):
         refs['generated'].remove(rel)
+    if rel in (refs.get(SHEETS_KEY) or {}):
+        refs[SHEETS_KEY].pop(rel)
+        if not refs[SHEETS_KEY]:
+            refs.pop(SHEETS_KEY)
     if delete_file and changed:
         try:
             os.remove(os.path.join(interactive_dir(output_dir), rel))
@@ -1448,28 +1762,37 @@ def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
     return changed
 
 
-def select_references(refs, scene_characters, max_refs):
+def select_references(refs, scene_characters, max_refs, sheets_sent=None):
     """``[(name, relative path)]`` for one image: the first image of each scene character (plan order), then
     each one's second image, and so on up to ``max_refs``; the remaining slots take the style references in
-    order (name ``None``)."""
+    order (name ``None``).
+
+    A character's images are the user's own, then the reference sheets Glossarion drew in their plan order, at
+    most ``sheets_sent`` of them (None = all). When a character has more than one drawn sheet, each sheet's name
+    is "<name> (<sheet>)" (the sheet's outfit and accessories) for its reference line."""
     max_refs = max(0, int(max_refs or 0))
     chars = (refs or {}).get('characters') or {}
     lists = []
     for name in scene_characters or ():
-        paths = chars.get(name)
-        if paths is None:
-            for key, value in chars.items():
-                if key.casefold() == str(name).casefold():
-                    paths = value
-                    break
-        if paths:
-            lists.append((name, list(paths)))
+        key = name if name in chars else lookup_name(chars, name)
+        if key is None:
+            continue
+        user, drawn = character_images(refs, key)
+        labelled = len(drawn) > 1
+        if sheets_sent is not None:
+            drawn = drawn[:max(0, int(sheets_sent))]
+        entries = [(name, rel) for rel in user]
+        for rel in drawn:
+            label = (sheet_info(refs, rel) or {}).get('label') if labelled else ''
+            entries.append((f"{name} ({label})" if label else name, rel))
+        if entries:
+            lists.append((name, entries))
     picked = []
     depth = 0
     while len(picked) < max_refs and any(depth < len(paths) for _n, paths in lists):
-        for name, paths in lists:
+        for _name, paths in lists:
             if depth < len(paths) and len(picked) < max_refs:
-                picked.append((name, paths[depth]))
+                picked.append(paths[depth])
         depth += 1
     for path in (refs or {}).get('style') or ():
         if len(picked) >= max_refs:
@@ -1709,6 +2032,10 @@ DEFAULTS = {
     # Generate all missing and a run draw no reference picture of a character whose profile describes no
     # appearance (every appearance detail but the age is "unspecified"); a card's own art button still draws one
     'interactive_images_skip_unspecified_art': True,
+    # reference sheets drawn per character (its outfits and accessories; 1 = one sheet) and the most of them a
+    # chapter picture attaches per character (within the image model's reference limit)
+    'interactive_images_reference_sheets': 4,
+    'interactive_images_reference_sheets_sent': 2,
     # Art style reference: the picture attached as the art style to character reference-sheet requests (None, a
     # built-in picture, or 'custom' = the file under ..._path); a book's own art-style images take its place
     'interactive_images_style_reference': 'halgakos_human',
@@ -1765,6 +2092,8 @@ def settings_values(config):
         'interactive_images_reference_auto': s.reference_auto,
         'interactive_images_skip_unspecified_art': s.skip_unspecified_art,
         'interactive_images_profile_max_passages': s.profile_max_passages,
+        'interactive_images_reference_sheets': s.reference_sheets,
+        'interactive_images_reference_sheets_sent': s.reference_sheets_sent,
         'interactive_images_skip_without_glossary': s.skip_without_glossary,
         'interactive_images_image_workers': normalize_image_workers(s.image_workers),
         'interactive_images_media': s.media,
@@ -1790,6 +2119,8 @@ def coerce_aspect_choices(value):
 REFERENCE_MODES = ('characters', 'all', 'custom')
 MAX_REFERENCE_CHARACTERS = 200
 MAX_PROFILE_PASSAGES = 60
+#: Reference sheets per character / sheets sent per character: 1..12
+MAX_REFERENCE_SHEETS = 12
 
 
 def coerce_type_list(value):
@@ -1855,6 +2186,11 @@ def coerce_setting(key, value):
     if key == 'interactive_images_profile_max_passages':
         try:
             return max(1, min(MAX_PROFILE_PASSAGES, int(value)))
+        except (TypeError, ValueError):
+            return DEFAULTS[key]
+    if key in ('interactive_images_reference_sheets', 'interactive_images_reference_sheets_sent'):
+        try:
+            return max(1, min(MAX_REFERENCE_SHEETS, int(value)))
         except (TypeError, ValueError):
             return DEFAULTS[key]
     if key == 'interactive_images_resolution':
@@ -2119,7 +2455,10 @@ class InteractiveImagesSettings:
     aspect_choices: tuple = DEFAULT_ASPECT_CHOICES
     placeholder_texts: dict = field(default_factory=dict)   # the stored expansion texts ({name: text})
     profile_prompt: str = ''       # the character profile prompt (set from the profile / default by settings_from_config)
-    reference_prompt: str = ''     # the character reference-art prompt
+    reference_prompt: str = ''     # the character reference-art prompt (the first sheet)
+    reference_variant_prompt: str = ''   # the prompt of a character's other sheets (outfit / accessory variants)
+    reference_sheets: int = DEFAULTS['interactive_images_reference_sheets']
+    reference_sheets_sent: int = DEFAULTS['interactive_images_reference_sheets_sent']
     reference_mode: str = DEFAULTS['interactive_images_reference_mode']
     reference_custom_types: tuple = ()
     reference_min_chars: int = DEFAULTS['interactive_images_reference_min_chars']
@@ -2245,9 +2584,93 @@ def upgrade_old_profile_prompt(text):
     default; any text the user edited stays as it is."""
     import prompt_defaults as pd
 
-    return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT if str(text) in (
-        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT,
-        OUTFITS_DEFAULT_PROFILE_PROMPT) else text
+    if str(text) in (PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT,
+                     OUTFITS_DEFAULT_PROFILE_PROMPT):
+        return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
+    return upgrade_profile_outfit_lines(text)
+
+
+def upgrade_profile_outfit_lines(text):
+    """A profile prompt's JSON shape line and rules line that are still the defaults from before the outfit
+    reference sheets become the current ones (the rest of the prompt, edited or not, stays)."""
+    import prompt_defaults as pd
+
+    text = str(text)
+    if pd.PRE_SHEETS_PROFILE_JSON_LINE not in text and pd.PRE_SHEETS_PROFILE_RULES_LINE not in text:
+        return text
+    current = pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT.split('\n')
+    new_json = next(line for line in current if line.startswith('{"appearance"'))
+    new_rules = next(line for line in current if line.startswith('Keep to what the passages'))
+    lines = text.split('\n')
+    for index, line in enumerate(lines):
+        ending = '\r' if line.endswith('\r') else ''
+        if line.rstrip('\r').strip() == pd.PRE_SHEETS_PROFILE_JSON_LINE:
+            lines[index] = new_json + ending
+        elif line.rstrip('\r').strip() == pd.PRE_SHEETS_PROFILE_RULES_LINE:
+            lines[index] = new_rules + ending
+    return '\n'.join(lines)
+
+
+def _insert_line(text, line, after=(), before=()):
+    """``text`` with ``line`` added after the first line holding one of ``after``, else before the first line
+    starting with one of ``before``, else at the end."""
+    text = str(text)
+    crlf = '\r\n' in text
+    lines = text.replace('\r\n', '\n').split('\n')
+    for index, item in enumerate(lines):
+        if any(token in item for token in after):
+            lines.insert(index + 1, line)
+            break
+    else:
+        for index, item in enumerate(lines):
+            if any(item.lstrip().startswith(token) for token in before):
+                lines.insert(index, line)
+                break
+        else:
+            while lines and not lines[-1].strip():
+                lines.pop()
+            lines.append(line)
+    out = '\n'.join(lines)
+    return out.replace('\n', '\r\n') if crlf else out
+
+
+def migrate_planner_prompt(text):
+    """A planner prompt without ``{priority_characters}`` gets a ``{priority_characters}`` line right after the
+    ``{character_names}`` line (else before "Reply with JSON only" / the chapter, else at the end). Idempotent."""
+    text = str(text)
+    if '{priority_characters}' in text:
+        return text
+    return _insert_line(text, '{priority_characters}', after=('{character_names}',),
+                        before=('Reply with JSON only', 'Chapter: {chapter_title}', '{paragraphs}'))
+
+
+def migrate_reference_prompt(text):
+    """A reference-art prompt without ``{sheet_outfit}`` gets a "This sheet: {sheet_outfit}" line right above
+    its ``{reference_list}`` line (else at the end). Idempotent."""
+    text = str(text)
+    if '{sheet_outfit}' in text:
+        return text
+    return _insert_line(text, 'This sheet: {sheet_outfit}', before=('{reference_list}',))
+
+
+#: config key of the one-time prompt migrations done (a list of ids): a saved prompt is migrated once, so a line
+#: the user removes afterwards stays removed
+PROMPT_MIGRATIONS_KEY = 'interactive_images_prompt_migrations'
+#: 2026-12: the {priority_characters} planner line and the "This sheet: {sheet_outfit}" reference line
+SHEETS_PRIORITY_MIGRATION = 'sheets_priority'
+
+
+def prompt_migration_pending(config):
+    done = (config or {}).get(PROMPT_MIGRATIONS_KEY)
+    return not (isinstance(done, list) and SHEETS_PRIORITY_MIGRATION in done)
+
+
+def mark_prompt_migration_done(config):
+    done = config.get(PROMPT_MIGRATIONS_KEY)
+    done = list(done) if isinstance(done, list) else []
+    if SHEETS_PRIORITY_MIGRATION not in done:
+        done.append(SHEETS_PRIORITY_MIGRATION)
+    config[PROMPT_MIGRATIONS_KEY] = done
 
 
 #: the art style default before 9.15.33: "clean line art, cel shading" contradicted an attached art-style picture
@@ -2270,14 +2693,20 @@ def settings_from_config(config):
     """The step's settings from an owner config (the active profile's prompts are its runtime keys)."""
     import prompt_defaults as pd
 
+    migrate = prompt_migration_pending(config)
+
     def prompt(key, default):
         value = (config or {}).get(key)
         if value is not None and key == 'interactive_images_planner_prompt':
             value = upgrade_draft_planner(value)
+            if migrate and str(value).strip():
+                value = migrate_planner_prompt(value)
         if value is not None and key == 'interactive_images_image_prompt':
             value = upgrade_old_image_prompt(value)
         if value is not None and key == 'interactive_images_reference_prompt':
             value = upgrade_old_reference_prompt(value)
+            if migrate and str(value).strip():
+                value = migrate_reference_prompt(value)
         if value is not None and key == 'interactive_images_profile_prompt':
             value = upgrade_old_profile_prompt(value)
         return default if value is None else str(value)
@@ -2327,6 +2756,12 @@ def settings_from_config(config):
         profile_prompt=nonblank('interactive_images_profile_prompt', pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT),
         reference_prompt=nonblank('interactive_images_reference_prompt',
                                   pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT),
+        reference_variant_prompt=nonblank('interactive_images_reference_variant_prompt',
+                                          pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT),
+        reference_sheets=coerce_setting('interactive_images_reference_sheets',
+                                        _cfg(config, 'interactive_images_reference_sheets')),
+        reference_sheets_sent=coerce_setting('interactive_images_reference_sheets_sent',
+                                             _cfg(config, 'interactive_images_reference_sheets_sent')),
         reference_mode=coerce_setting('interactive_images_reference_mode', _cfg(config, 'interactive_images_reference_mode')),
         reference_custom_types=tuple(coerce_setting('interactive_images_reference_custom_types',
                                                     _cfg(config, 'interactive_images_reference_custom_types'))),
@@ -2382,6 +2817,10 @@ _GLOSSARY_ENTRY_LINE_TEXT = '{name}: {description}'
 _GENDER_LINE_TEXT = 'Gender: {gender}'
 _PROFILE_LINE_TEXT = '{name}: {profile}'
 _NARRATOR_LINE_TEXT = '{name} tells the story: "I" and "my" in the passages are {name}.'
+# owner-approved wording (2026-12-18)
+_PRIORITY_CHARACTERS_TEXT = 'Show these characters in more of the pictures, most important first: {names}.'
+_SHEET_OUTFIT_BARE_TEXT = '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.'
+_SHEET_OUTFIT_WITH_TEXT = '{outfit}, wearing {accessories}.'
 _SUBJECT_TEXTS = {
     'characters': '',
     'backgrounds': ("Illustrate scenery and places only, with no characters in the picture: leave the "
@@ -2431,13 +2870,24 @@ def placeholder_text_defs():
          'note': ("{narrator} in the character profile prompt of the book's narrator (the Narrator box on its "
                   "card: the story is told in the first person and its \"I\" passages go with the profile); "
                   "otherwise its line is removed. Token: {name}.")},
+        {'name': 'priority_characters', 'default': _PRIORITY_CHARACTERS_TEXT,
+         'note': ("{priority_characters} in the planner prompt: the characters with a priority above 0 (the slider "
+                  "on their card), highest first. Token: {names}. With no priority set its line is removed.")},
+        {'name': 'sheet_outfit_bare', 'default': _SHEET_OUTFIT_BARE_TEXT,
+         'note': ("{sheet_outfit} in the character art prompts for a reference sheet without accessories. "
+                  "Token: {outfit} (the outfit's clothes and shoes).")},
+        {'name': 'sheet_outfit_with', 'default': _SHEET_OUTFIT_WITH_TEXT,
+         'note': ("{sheet_outfit} in the character art prompts for a reference sheet with accessories. "
+                  "Tokens: {outfit}, {accessories} (the accessories worn on that sheet).")},
     ]
 
 
 #: The ``{tokens}`` a placeholder text may contain (the editors list them next to the text).
 PLACEHOLDER_TEXT_TOKENS = {'character_gender': ('name', 'gender'), 'reference_line': ('n', 'name'),
                            'glossary_entry_line': ('name', 'description'), 'gender_line': ('gender',),
-                           'character_profile_line': ('name', 'profile'), 'narrator_line': ('name',)}
+                           'character_profile_line': ('name', 'profile'), 'narrator_line': ('name',),
+                           'priority_characters': ('names',), 'sheet_outfit_bare': ('outfit',),
+                           'sheet_outfit_with': ('outfit', 'accessories')}
 
 
 def placeholder_default(name):
@@ -2488,6 +2938,17 @@ def set_placeholder_text(config, name, text):
 def subjects_text(settings):
     """``{image_subjects}``: the editable text of the chosen Image subjects value."""
     return placeholder_text(settings, 'image_subjects_' + settings.subjects)
+
+
+def priority_characters_text(settings, names, refs):
+    """``{priority_characters}``: the ``priority_characters`` placeholder text with ``{names}`` = the ``names``
+    (the chapter's character list) whose priority is above 0, highest first, joined with ", "; '' (its line
+    removed) when none has one."""
+    shown = priority_names(names, refs)
+    template = placeholder_text(settings, 'priority_characters')
+    if not shown or not template.strip():
+        return ''
+    return fill_placeholders(template, {'names': ', '.join(shown)})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2594,6 +3055,7 @@ PROMPT_FIELD_PLACEHOLDERS = {
     'planner': PLANNER_PLACEHOLDERS, 'image': IMAGE_PLACEHOLDERS, 'image_system': (), 'css': CSS_PLACEHOLDERS,
     'gif': GIF_PLACEHOLDERS,
     'profile': PROFILE_PLACEHOLDERS, 'reference': REFERENCE_PLACEHOLDERS,
+    'reference_variant': REFERENCE_VARIANT_PLACEHOLDERS,
 }
 _CHARACTER_PREVIEW_LIMIT = 12
 
@@ -2631,6 +3093,9 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
             values['css_classes'] = {
                 'text': '\n'.join(presets.assignable_classes(css)),
                 'extra': f"The classes of the active style ({name}) the planner may assign."}
+        values['priority_characters'] = per_request(
+            "the priority characters text naming the characters with a priority above 0 (the slider on their card), "
+            "highest first; with none its line is removed.")
         values['chapter_title'] = per_request("the title of the chapter being planned.")
         values['paragraphs'] = per_request("the chapter's numbered paragraphs (several requests for a long chapter).")
         if not output_dir:
@@ -2639,7 +3104,13 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
         else:
             glossary = find_book_glossary(output_dir, owner)
             entries = load_glossary_entries(output_dir, glossary, config=config) if glossary else []
-            names = character_names(entries, load_references(output_dir))
+            refs = load_references(output_dir)
+            names = by_priority(character_names(entries, refs), refs)
+            priority = priority_characters_text(settings, names, refs)
+            values['priority_characters'] = {
+                'text': priority,
+                'extra': ("The selected book's characters with a priority above 0, highest first." if priority else
+                          "No character of the selected book has a priority: its line is removed.")}
             tracker = load_gender_tracker(output_dir, glossary) if settings.include_gender else {}
             genders = character_genders(entries, tracker) if settings.include_gender else {}
             lines = [format_character(name, genders.get(name), settings) for name in names]
@@ -2679,7 +3150,7 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
         values['passages'] = per_request(
             f"up to {settings.profile_max_passages} paragraphs of the translated chapters that mention the "
             "character, one per line.")
-    elif field == 'reference':
+    elif field in ('reference', 'reference_variant'):
         values['art_style'] = {
             'text': settings.art_style,
             'extra': "The Art style setting (per prompt profile); an empty text removes its line."}
@@ -2687,12 +3158,20 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
         values['glossary_entry'] = per_request(
             "the character's glossary line, written with the glossary entry line text.")
         values['character_profile'] = per_request(
-            "the character's profile text (generated or edited); no profile removes its line.")
-        values['reference_list'] = per_request(
-            "one line per attached image of your own (the art-style images, then the other characters' images "
-            "you added): " + fill_placeholders(
-                settings.reference_line, {'n': 1, 'name': placeholder_text(settings, 'style_reference')})
-            + "; with none, its line is removed.")
+            "the character's profile text (generated or edited), without its outfits when {sheet_outfit} says "
+            "what the sheet wears; no profile removes its line.")
+        values['sheet_outfit'] = per_request(
+            "what this reference sheet wears: the sheet outfit text without or with accessories; a profile that "
+            "gives no outfit removes its line.")
+        if field == 'reference':
+            values['reference_list'] = per_request(
+                "one line per attached image of your own (the art-style images, then the other characters' images "
+                "you added): " + fill_placeholders(
+                    settings.reference_line, {'n': 1, 'name': placeholder_text(settings, 'style_reference')})
+                + "; with none, its line is removed.")
+        else:
+            values['reference_list'] = per_request(
+                "the line of the one attached image: the character's sheet this one is drawn from.")
     elif field == 'css':
         values['user_request'] = per_request("what you type in New from prompt.")
         values['css_classes'] = {'text': '\n'.join(presets.CLASS_VOCABULARY),
@@ -2707,6 +3186,9 @@ PLACEHOLDER_TOKEN_DESCRIPTIONS = {
     'n': "the number of the reference image in the request: 1, 2, ...",
     'description': "the glossary entry's description (its custom description field).",
     'profile': "the character's profile text (generated from the translated chapters, or edited by you).",
+    'names': "the characters with a priority above 0, highest first, joined with \", \".",
+    'outfit': "the sheet's outfit: its clothes and shoes.",
+    'accessories': "the accessories worn on the sheet, joined with \", \" and \" and \".",
 }
 
 
@@ -3595,13 +4077,20 @@ def profile_request_text(settings, name, entry_text, gender_text, passages, narr
         'passages': '\n'.join(passages or ())}, LINE_DROP_PLACEHOLDERS)
 
 
-def reference_request_text(settings, name, entry_text, profile, picked=()):
-    """The reference-art request: the reference prompt with ``{art_style}``, ``{character_name}``,
-    ``{glossary_entry}``, ``{character_profile}`` and ``{reference_list}`` (``picked``: :func:`own_art_references`,
-    written like the chapter image request's list); a line whose placeholder is empty is removed."""
-    return fill_placeholders(settings.reference_prompt, {
+def reference_request_text(settings, name, entry_text, profile, picked=(), sheet=None):
+    """The reference-art request of one sheet (``sheet``: an item of :func:`sheet_plan`; None = the profile's
+    first sheet): the reference prompt (the first sheet) or the other-sheets prompt (a sheet drawn from another
+    one) with ``{art_style}``, ``{character_name}``, ``{glossary_entry}``, ``{character_profile}``,
+    ``{sheet_outfit}`` (:func:`sheet_outfit_text`) and ``{reference_list}`` (``picked``: :func:`own_art_references`,
+    or the parent sheet, written like the chapter image request's list); a line whose placeholder is empty is
+    removed. When ``{sheet_outfit}`` says what the sheet wears, ``{character_profile}`` leaves the outfits out."""
+    if sheet is None:
+        sheet = sheet_plan(profile, 1)[0]
+    outfit = sheet_outfit_text(settings, sheet)
+    template = settings.reference_prompt if sheet.get('parent') is None else settings.reference_variant_prompt
+    return fill_placeholders(template, {
         'art_style': settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
-        'character_profile': profile_prompt_text(profile),
+        'character_profile': profile_prompt_text(profile, outfits=not outfit), 'sheet_outfit': outfit,
         'reference_list': reference_list_text(picked, settings.reference_line,
                                               placeholder_text(settings, 'style_reference')),
     }, LINE_DROP_PLACEHOLDERS + ('reference_list',))
@@ -3664,6 +4153,7 @@ def builtin_profile_texts(per_chapter, auto_limit=None):
         'profile': pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT,
         'reference': pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT,
         'gif': pd.DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT,
+        'reference_variant': pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT,
     }
 
 
@@ -3676,7 +4166,7 @@ class InteractiveImagesProfiles(_profiles_base()):
     (``interactive_images_*_prompt``, ``interactive_images_per_chapter``) into ``owner.config``."""
 
     FIELDS = ('planner', 'image_system', 'image', 'css', 'per_chapter', 'art_style', 'profile', 'reference',
-              'auto_limit', 'gif')
+              'auto_limit', 'gif', 'reference_variant')
     PROFILES_KEY = 'interactive_images_prompt_profiles'
     DEFAULT_KEY = 'interactive_images_prompt_profile_default'
     ACTIVE_KEY = 'active_interactive_images_prompt_profile'
@@ -3691,6 +4181,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         'interactive_images_reference_prompt',
         'interactive_images_auto_limit',
         'interactive_images_gif_prompt',
+        'interactive_images_reference_variant_prompt',
     )
     LABEL = 'interactive images prompt profile'
     DEFAULT_BUILTIN = builtin_profile_texts(1)
@@ -3701,13 +4192,24 @@ class InteractiveImagesProfiles(_profiles_base()):
 
     def __init__(self, owner, *, persist=None, log=None, on_runtime=None):
         self.on_runtime = on_runtime
+        # the one-time prompt migration (the {priority_characters} and {sheet_outfit} lines) runs on the stored
+        # profiles while they are read, then is marked done in the config they are written back to
+        self._migrate = prompt_migration_pending(getattr(owner, 'config', None))
         super().__init__(owner, dict(self.DEFAULT_BUILTIN), persist=persist, log=log)
+        if self._migrate and isinstance(getattr(owner, 'config', None), dict):
+            mark_prompt_migration_done(owner.config)
+        self._migrate = False
 
     def _clean_set(self, value, fallback):
         cleaned = super()._clean_set(value, fallback)
         cleaned['planner'] = upgrade_draft_planner(cleaned.get('planner', ''))
         cleaned['image'] = upgrade_old_image_prompt(cleaned.get('image', ''))
         cleaned['reference'] = upgrade_old_reference_prompt(cleaned.get('reference', ''))
+        if getattr(self, '_migrate', False):
+            if cleaned['planner'].strip():
+                cleaned['planner'] = migrate_planner_prompt(cleaned['planner'])
+            if cleaned['reference'].strip():
+                cleaned['reference'] = migrate_reference_prompt(cleaned['reference'])
         cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
         cleaned['art_style'] = upgrade_old_art_style(cleaned.get('art_style', ''))
         return cleaned
@@ -3738,6 +4240,7 @@ def profile_texts_for_run(config):
         'reference': settings.reference_prompt,
         'auto_limit': str(settings.auto_limit),
         'gif': settings.gif_prompt,
+        'reference_variant': settings.reference_variant_prompt,
     }
 
 
