@@ -704,14 +704,22 @@ class ChecklistEditor(FullScreenEditor):
     hint under the list. Each box's key is ``f"{key_prefix}-{option}"``. ``search``: a search box with that hint
     (it matches a box's text); ``kinds``: ``{option: kind}``, adds a type dropdown ("All types", then each kind with
     its count). Both stay above the list (desktop ``build_checklist_dialog``); only the matching boxes are shown, and
-    Select all / Select none change only those."""
+    Select all / Select none change only those. ``groups``: ``{option: group}`` ('' = none), each box's text gets
+    " (group)" and one more dropdown follows the type one: ``group_texts[0]``, each group with its count (the most
+    used first), then ``group_texts[1]`` for the options without one (Pick characters: genders). The search still
+    matches the box's own text alone."""
+
+    #: the group dropdown's keys for "every option" and "the options without a group"
+    GROUP_ALL = ""
+    GROUP_NONE = "::none"
 
     def __init__(self, ctx: Any, *, title: str, options: Sequence[str], checked: Sequence[str] = (),
                  on_save: Optional[SaveHandler] = None, subtitle: Optional[str] = None, prompt: str = "",
                  label: Optional[Callable[[str], str]] = None, empty_text: str = "", note: str = "",
                  select_buttons: bool = False, key_prefix: str = "check",
                  on_saved: Optional[Callable[[Any], Any]] = None, search: str = "",
-                 kinds: Optional[dict] = None) -> None:
+                 kinds: Optional[dict] = None, groups: Optional[dict] = None,
+                 group_texts: Sequence[str] = ("All", "None")) -> None:
         self.options = [str(o) for o in options]
         ticked = set(checked or ())
         self.checked = {name: name in ticked for name in self.options}
@@ -723,8 +731,11 @@ class ChecklistEditor(FullScreenEditor):
         self.key_prefix = key_prefix
         self.search_hint = search
         self.kinds = {str(k): str(v) for k, v in (kinds or {}).items()}
+        self.groups = {str(k): str(v or "") for k, v in (groups or {}).items()}
+        self.group_texts = tuple(group_texts)
         self.search_field: Optional[ft.TextField] = None
         self.kind_dropdown: Optional[ft.Dropdown] = None
+        self.group_dropdown: Optional[ft.Dropdown] = None
         self.no_match: Optional[ft.Text] = None
         self.boxes: dict = {}
         super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, on_saved=on_saved)
@@ -751,8 +762,33 @@ class ChecklistEditor(FullScreenEditor):
                 + [ft.DropdownOption(key=kind, text=f"{kind.capitalize()} ({count})") for kind, count in counts.items()],
                 on_select=lambda e: self.apply_filter())
             filters.append(self.kind_dropdown)
-        if filters:
-            header.append(ft.Row(filters, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        if self.groups and self.options:
+            counts, missing = {}, 0
+            for name in self.options:
+                group = self.groups.get(name, "")
+                if group:
+                    counts[group] = counts.get(group, 0) + 1
+                else:
+                    missing += 1
+            self.group_dropdown = ft.Dropdown(
+                value=self.GROUP_ALL, dense=True, width=170, key=f"{self.key_prefix}-group",
+                options=[ft.DropdownOption(key=self.GROUP_ALL, text=f"{self.group_texts[0]} ({len(self.options)})")]
+                + [ft.DropdownOption(key=group, text=f"{group} ({count})")
+                   for group, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold()))]
+                + ([ft.DropdownOption(key=self.GROUP_NONE, text=f"{self.group_texts[1]} ({missing})")]
+                   if missing else []),
+                on_select=lambda e: self.apply_filter())
+        if self.group_dropdown is not None and self.search_field is not None:
+            # the search on its own line, the two dropdowns under it (a phone has no room for all three)
+            header.append(self.search_field)
+            filters = [self.kind_dropdown, self.group_dropdown] if self.kind_dropdown is not None \
+                else [self.group_dropdown]
+            header.append(ft.Row(filters, spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        else:
+            if self.group_dropdown is not None:
+                filters.append(self.group_dropdown)
+            if filters:
+                header.append(ft.Row(filters, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER))
         if self.select_buttons and self.options:
             header.append(ft.Row([
                 ft.TextButton(content="Select all", on_click=lambda e: self.set_all(True),
@@ -765,7 +801,9 @@ class ChecklistEditor(FullScreenEditor):
                                     color=ft.Colors.ON_SURFACE_VARIANT, visible=False, key=f"{self.key_prefix}-none-found")
             controls.append(self.no_match)
         for name in self.options:
-            box = ft.Checkbox(label=self.label(name), value=self.checked.get(name, False),
+            text = self.label(name)
+            group = self.groups.get(name, "")
+            box = ft.Checkbox(label=f"{text} ({group})" if group else text, value=self.checked.get(name, False),
                               key=f"{self.key_prefix}-{name}")
             self.boxes[name] = box
             controls.append(box)
@@ -780,13 +818,19 @@ class ChecklistEditor(FullScreenEditor):
         return ft.Column([*header, ft.ListView(controls=controls, expand=True, spacing=2)], expand=True, spacing=4)
 
     def apply_filter(self) -> None:
-        """Show only the boxes that match the search text and the chosen type."""
+        """Show only the boxes that match the search text (a box's own text or tooltip, not its group), the chosen
+        type and the chosen group."""
         query = (self.search_field.value or "").strip().casefold() if self.search_field is not None else ""
         kind = (self.kind_dropdown.value or "") if self.kind_dropdown is not None else ""
+        group = (self.group_dropdown.value or self.GROUP_ALL) if self.group_dropdown is not None else self.GROUP_ALL
+        if group == self.GROUP_NONE:
+            group = None   # the options without a group
         shown = 0
         for name, box in self.boxes.items():
             box.visible = ((not kind or self.kinds.get(name) == kind)
-                           and (not query or query in str(box.label or "").casefold()))
+                           and (group == self.GROUP_ALL or (self.groups.get(name) or None) == group)
+                           and (not query or query in self.label(name).casefold()
+                                or query in str(box.tooltip or "").casefold()))
             shown += bool(box.visible)
         changed = list(self.boxes.values())
         if self.no_match is not None:

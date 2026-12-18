@@ -104,6 +104,11 @@ TTS_KEYS_ROUTE = ("settings.keys.pool", {"pool": "tts"})
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
 THUMB_PX = 72
+FOLDED_PICTURE = (48, 64)   # a folded character card's picture box (width, height)
+PICTURES_SHOWN = 3          # an open card's pictures before "+N"
+PICK_GENDER_TEXTS = ("All genders", "Unknown")   # the Pick characters gender dropdown (desktop PICK_GENDER_TEXTS)
+CARD_OPEN_TIP = "Show the profile, the pictures and the other buttons"
+CARD_FOLD_TIP = "Fold this character"
 #: the Art style reference thumbnail (width, height): the built-in pictures are wide turnarounds
 STYLE_REF_THUMB = (224, 116)
 #: seconds the preview WebView has to report a loaded page before the native view replaces it
@@ -425,6 +430,209 @@ class StylePreview:
             if task is not None and not task.done():
                 task.cancel()
         self._stop_server()
+
+
+class _CharacterCard:
+    """One character of the Characters tab (desktop ``CharacterCard``), folded by default: a row with the chevron,
+    the first picture, the name, the glossary gender, the note, the status, the profile state, the Narrator box,
+    Generate profile / Generate art and the glossary text behind Read more. A tap on the row opens it: the pictures,
+    the profile field with 💾 Save, Replace art, Add own image and Remove, built the first time it opens. The screen
+    keeps one card per name and refreshes it in place, so a re-render sends only what changed."""
+
+    def __init__(self, screen: "InteractiveImagesScreen", name: str) -> None:
+        self.screen = screen
+        self.name = name
+        self.open = False
+        self.note_text = ""
+        self.busy = False
+        self.user: list = []
+        self.drawn: list = []
+        self.face_shown: Any = object()
+        self.pictures_shown: Any = object()
+        self.details: Optional[ft.Column] = None
+        ctx, n = screen.ctx, name
+        muted, small = ft.Colors.ON_SURFACE_VARIANT, ft.TextThemeStyle.LABEL_SMALL
+        self.chevron = ft.Text("▸", tooltip=CARD_OPEN_TIP, key=f"ix-ref-chevron-{n}")
+        self.face = ft.Container(width=FOLDED_PICTURE[0], height=FOLDED_PICTURE[1], alignment=ft.Alignment.CENTER,
+                                 border_radius=tokens.RADII["chip"], bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                                 key=f"ix-ref-face-{n}")
+        self.gender = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-gender-{n}")
+        self.note = ft.Text("", theme_style=small, color=ft.Colors.ORANGE, visible=False, key=f"ix-ref-note-{n}")
+        self.status = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-status-{n}")
+        self.state = ft.Text("", theme_style=small, color=muted, key=f"ix-ref-state-{n}")
+        self.narrator = ft.Checkbox(
+            label='Narrator ("I")', key=f"ix-ref-narrator-{n}",
+            tooltip=("This character tells the story in the first person: its profile also reads the paragraphs "
+                     "where \"I\" describes their own looks. One narrator per book."),
+            on_change=lambda e: ctx.spawn(screen.set_narrator(n, bool(e.control.value))))
+        self.profile_button = ft.FilledTonalButton(
+            content="Generate profile", key=f"ix-ref-profile-{n}",
+            on_click=lambda e: ctx.spawn(screen.card_generate(n, "profile")))
+        self.art_button = ft.FilledTonalButton(content="Generate art", key=f"ix-ref-art-{n}",
+                                               on_click=lambda e: ctx.spawn(screen.card_generate(n, "art")))
+        self.entry_text, self.entry_more = screen._entry_controls(n, "")
+        top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
+                      self.narrator, self.profile_button, self.art_button],
+                     wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
+                     vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        self.row = ft.Container(
+            content=ft.Row([
+                self.chevron, self.face,
+                ft.Column([top, ft.Row([self.entry_text, self.entry_more], wrap=True, spacing=tokens.SPACING["xs"],
+                                       run_spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
+                          spacing=tokens.SPACING["xxs"], tight=True, expand=True),
+            ], spacing=tokens.SPACING["sm"], vertical_alignment=ft.CrossAxisAlignment.START),
+            on_click=lambda e: self.set_open(not self.open), key=f"ix-ref-row-{n}")
+        self.column = ft.Column([self.row], spacing=tokens.SPACING["xs"], tight=True)
+        self.control = ft.Container(content=self.column, padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                                    bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"],
+                                    key=f"ix-ref-{n}")
+
+    # ---- the folded row -----------------------------------------------------------------------------
+
+    def refresh(self, note: str, busy: bool, reason: Optional[str], entry: str, gender: str) -> None:
+        """Show the screen's current references for this name (a value that did not change is not sent again)."""
+        core = _core()
+        screen, n = self.screen, self.name
+        user, drawn = core.character_images(screen.refs, n)
+        self.user, self.drawn = list(user), list(drawn)
+        self.note_text, self.busy = note, busy
+        self.gender.value, self.gender.visible = gender, bool(gender)
+        self.note.value, self.note.visible = note, bool(note)
+        status = "working…" if n in screen.working else ""
+        self.status.value, self.status.visible = status, bool(status)
+        self.state.value = screen._profile_state(n)
+        self.narrator.value = core.is_narrator(screen.refs, n)
+        self.narrator.disabled = busy
+        has_profile = core.get_profile(screen.refs, n) is not None
+        self.profile_button.content = "Regenerate profile" if has_profile else "Generate profile"
+        self.art_button.content = "Regenerate art" if self.drawn else "Generate art"
+        for button in (self.profile_button, self.art_button):
+            # the Generate buttons wait for the job service and a free queue
+            button.disabled = reason is not None
+            button.tooltip = reason
+        screen._set_entry(self.entry_text, self.entry_more, n, entry)
+        self.refresh_pictures()
+        if self.details is not None:
+            self.refresh_details()
+
+    def pictures_in(self, rels: set) -> bool:
+        """Whether this card shows one of ``rels`` (its first picture, or any when open)."""
+        pictures = [*self.user, *self.drawn]
+        return bool(rels.intersection(pictures if self.open else pictures[:1]))
+
+    def refresh_pictures(self) -> None:
+        """The folded picture (the first of your images, else the first Glossarion drew) and, when open, the
+        pictures row."""
+        pictures = [*self.user, *self.drawn]
+        rel = pictures[0] if pictures else None
+        kind, data, key = self.screen.thumb_state(rel)
+        shown = (kind, key, len(pictures))
+        if shown != self.face_shown:
+            self.face_shown = shown
+            width, height = FOLDED_PICTURE
+            small = ft.TextThemeStyle.LABEL_SMALL
+            if kind == "ok":
+                self.face.content = ft.Image(src=data, width=width, height=height, fit=ft.BoxFit.COVER,
+                                             border_radius=tokens.RADII["chip"])
+            else:
+                self.face.content = ft.Text({"none": "No art", "loading": "…", "missing": "missing"}[kind],
+                                            theme_style=small, color=ft.Colors.ON_SURFACE_VARIANT)
+            self.face.border = (ft.Border.all(1, ft.Colors.OUTLINE_VARIANT) if kind == "none" else None)
+            self.face.tooltip = ("Add your art first, or Generate" if kind == "none"
+                                 else f"{len(pictures)} picture(s): unfold the card to see them all")
+        if self.details is not None:
+            self._fill_pictures()
+
+    # ---- the open part --------------------------------------------------------------------------------
+
+    def set_open(self, value: bool, *, push: bool = True) -> None:
+        """Open or fold the card; opening builds the open part the first time and reads its pictures."""
+        value = bool(value)
+        screen = self.screen
+        if value:
+            self.ensure_details()
+            screen.cards_open.add(self.name)
+        else:
+            screen.cards_open.discard(self.name)
+        self.open = value
+        if self.details is not None:
+            self.details.visible = value
+        self.chevron.value = "▾" if value else "▸"
+        self.chevron.tooltip = CARD_FOLD_TIP if value else CARD_OPEN_TIP
+        if push:
+            screen.ctx.push(self.control)
+            if value and screen.folder:
+                screen.ctx.spawn(screen.load_thumbs([self.name]))
+
+    def ensure_details(self) -> ft.Column:
+        """Build the open part (once): the pictures, the profile field, 💾 Save, Replace art, Add own image and
+        Remove; built during a job it starts disabled."""
+        if self.details is not None:
+            return self.details
+        screen, ctx, n = self.screen, self.screen.ctx, self.name
+        self.pictures = ft.Row([], spacing=6, wrap=True, run_spacing=6, key=f"ix-ref-pictures-{n}")
+        self.no_pictures = ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                   color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{n}")
+        self.profile = ft.TextField(
+            value="", multiline=True, min_lines=3, max_lines=8, dense=True, label="Profile", key=f"ix-ref-text-{n}",
+            on_change=lambda e: screen.profile_changed(n, e.control.value or ""))
+        self.save_button = ft.TextButton(content="💾 Save", key=f"ix-ref-save-{n}",
+                                         on_click=lambda e: ctx.spawn(screen.save_profile(n)))
+        self.replace_button = ft.TextButton(content="🖼 Replace art…", key=f"ix-ref-replace-{n}",
+                                            on_click=lambda e: ctx.spawn(screen.replace_art(n)))
+        self.add_button = ft.TextButton(content="Add own image…", key=f"ix-ref-img-{n}",
+                                        on_click=lambda e: ctx.spawn(screen.add_images(n)))
+        self.remove_button = ft.TextButton(content="Remove", key=f"ix-ref-clear-{n}",
+                                           on_click=lambda e: ctx.spawn(screen.remove_character(n)))
+        self.details = ft.Column([
+            self.pictures, self.no_pictures, self.profile, self.save_button,
+            ft.Row([self.replace_button, self.add_button, self.remove_button], wrap=True, spacing=6, run_spacing=2),
+        ], spacing=tokens.SPACING["xs"], tight=True, visible=self.open, key=f"ix-ref-open-{n}")
+        self.column.controls.append(self.details)
+        self.refresh_details()
+        return self.details
+
+    def refresh_details(self) -> None:
+        screen, n = self.screen, self.name
+        text = screen.drafts.get(n, _core().profile_text(screen.refs, n))
+        if self.profile.value != text:
+            self.profile.value = text
+        self.profile.disabled = self.busy and n in screen.working
+        for button in (self.replace_button, self.add_button, self.remove_button):
+            button.disabled = self.busy   # 💾 Save always works
+        self._fill_pictures()
+
+    def _fill_pictures(self) -> None:
+        """The open card's pictures: at most ``PICTURES_SHOWN``, then "+N"; tap: full size, hold or right-click:
+        remove."""
+        screen, n = self.screen, self.name
+        pictures = [*self.user, *self.drawn]
+        shown = tuple((rel, screen.thumb_state(rel)[0], screen.thumb_keys.get(rel)) for rel in pictures)
+        if shown == self.pictures_shown:
+            return
+        self.pictures_shown = shown
+        tiles: list = []
+        for rel in pictures[:PICTURES_SHOWN]:
+            kind, data, _key = screen.thumb_state(rel)
+            image = (ft.Image(src=data, width=THUMB_PX, height=THUMB_PX, fit=ft.BoxFit.COVER,
+                              border_radius=tokens.RADII["card"]) if kind == "ok"
+                     else ft.Container(content=ft.Text("…") if kind == "loading" else ft.Icon(ft.Icons.BROKEN_IMAGE),
+                                       width=THUMB_PX, height=THUMB_PX, alignment=ft.Alignment.CENTER,
+                                       bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH))
+            tiles.append(ft.Container(
+                content=ft.GestureDetector(content=image,
+                                           on_secondary_tap=lambda e, r=rel: screen.ctx.spawn(screen.remove_image(r))),
+                tooltip=("drawn by Glossarion" if rel in self.drawn else "your image")
+                + " · tap: full size · hold: remove", key=f"ix-ref-thumb-{n}-{os.path.basename(rel)}",
+                on_click=lambda e, r=rel: screen.open_reference_image(r, n),
+                on_long_press=lambda e, r=rel: screen.ctx.spawn(screen.remove_image(r)), ink=True))
+        if len(pictures) > PICTURES_SHOWN:
+            tiles.append(ft.Text(f"+{len(pictures) - PICTURES_SHOWN}", theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
+                                 color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-more-pictures-{n}"))
+        self.pictures.controls = tiles
+        self.pictures.visible = bool(pictures)
+        self.no_pictures.visible = not pictures
 
 
 class InteractiveImagesScreen(Screen):
@@ -1366,7 +1574,15 @@ class InteractiveImagesScreen(Screen):
         self.glossary_file: Optional[str] = None
         self.drafts: dict = {}
         self.entries_open: set = set()   # cards whose glossary text is opened with Read more
+        #: the pictures read off the UI thread: ``{(rel, file size, change time, box): JPEG bytes or None}`` and
+        #: ``{rel: that key}`` as last seen on disk (None: the file is gone); a rel not in ``thumb_keys`` is loading
         self.thumbs: dict = {}
+        self.thumb_keys: dict = {}
+        self.thumbs_lock = asyncio.Lock()
+        #: one card per character name, kept across re-renders (refreshed in place); the open ones by name
+        self.cards: dict = {}
+        self.cards_open: set = set()
+        self.cards_folder = ""
         self.working = set()
         self.card_states: dict = {}
         self.refs_job: Optional[str] = None
@@ -1467,26 +1683,71 @@ class InteractiveImagesScreen(Screen):
         return _core().settings_from_config(self.ctx.config_snapshot())
 
     def _read_characters(self, folder: str) -> tuple:
-        """Blocking: references.json, the glossary translation uses with its entries, and the thumbnails of the
-        reference images."""
-        import interactive_images_progress_core as ipc
-
+        """Blocking: references.json and the glossary translation uses with its entries (the pictures come after
+        the cards: :meth:`load_thumbs`)."""
         core = _core()
         refs = core.load_references(folder)
         path = self.glossary_in_use()
         entries = core.load_glossary_entries(folder, path, config=self.ctx.config_snapshot()) if path else []
-        thumbs = dict(self.thumbs)
-        base = core.interactive_dir(folder)
-        for rels in (refs.get("characters") or {}).values():
-            for rel in rels:
-                full = os.path.join(base, rel)
-                try:
-                    stamp = (rel, os.path.getmtime(full))
-                except OSError:
-                    continue
-                if stamp not in thumbs:
-                    thumbs[stamp] = ipc.gallery_thumbnail(full, CHARACTER_THUMB)
-        return refs, path, entries, thumbs
+        return refs, path, entries
+
+    @staticmethod
+    def _read_thumbs(folder: str, rels: Sequence[str], known: Any) -> tuple:
+        """Blocking: ``({rel: key or None}, {key: JPEG bytes or None})`` of ``rels``, the key being
+        ``(rel, file size, change time, box)``; only the keys not in ``known`` are decoded."""
+        import interactive_images_progress_core as ipc
+
+        base = _core().interactive_dir(folder)
+        keys: dict = {}
+        thumbs: dict = {}
+        for rel in rels:
+            full = os.path.join(base, rel)
+            try:
+                stat = os.stat(full)
+            except OSError:
+                keys[rel] = None
+                continue
+            key = keys[rel] = (rel, stat.st_size, stat.st_mtime, CHARACTER_THUMB)
+            if key not in known and key not in thumbs:
+                thumbs[key] = ipc.gallery_thumbnail(full, CHARACTER_THUMB)
+        return keys, thumbs
+
+    def _wanted_pictures(self, names: Optional[Sequence[str]] = None) -> list:
+        """The pictures the cards show: the first one of each folded card, every one of an open card."""
+        core = _core()
+        rels: list = []
+        for name in (self.cards if names is None else names):
+            card = self.cards.get(name)
+            if card is None:
+                continue
+            user, drawn = core.character_images(self.refs, name)
+            pictures = [*user, *drawn]
+            rels.extend(pictures if card.open else pictures[:1])
+        return rels
+
+    async def load_thumbs(self, names: Optional[Sequence[str]] = None) -> None:
+        """Read the cards' pictures off the UI thread (cached by path, size, change time and box), then refresh
+        the cards whose pictures changed."""
+        async with self.thumbs_lock:   # one read at a time: a second one then finds the first one's pictures
+            await self._load_thumbs(names)
+
+    async def _load_thumbs(self, names: Optional[Sequence[str]]) -> None:
+        folder = self.folder
+        rels = self._wanted_pictures(names)
+        if not folder or not rels:
+            return
+        keys, thumbs = await self.ctx.io(self._read_thumbs, folder, rels, frozenset(self.thumbs))
+        if folder != self.folder:
+            return   # another book was chosen meanwhile
+        changed = {rel for rel, key in keys.items() if self.thumb_keys.get(rel, ()) != key}
+        self.thumbs.update(thumbs)
+        self.thumb_keys.update(keys)
+        if not changed:
+            return
+        for card in self.cards.values():
+            if card.pictures_in(changed):
+                card.refresh_pictures()
+                self.ctx.push(card.control)
 
     async def load_references(self) -> dict:
         folder = self.folder
@@ -1498,19 +1759,20 @@ class InteractiveImagesScreen(Screen):
             return self.refs
         self.refs_loading = True
         saves = self.refs_saves
-        shown = (self.refs, self.glossary_file, self.glossary_entries, set(self.thumbs), self.refs_folder)
+        shown = (self.refs, self.glossary_file, self.glossary_entries, self.refs_folder)
         try:
-            refs, self.glossary_file, self.glossary_entries, self.thumbs = \
-                await self.ctx.io(self._read_characters, folder)
+            refs, self.glossary_file, self.glossary_entries = await self.ctx.io(self._read_characters, folder)
         finally:
             self.refs_loading = False
         if saves == self.refs_saves:
             self.refs = refs   # (else a save landed meanwhile: this read is older than what the screen holds)
         self.glossary_names = tuple(core.character_names(self.glossary_entries))
         self.refs_folder = folder
-        if shown == (self.refs, self.glossary_file, self.glossary_entries, set(self.thumbs), folder):
-            return self.refs   # nothing new on disk: the cards (and a profile box being typed in) stay as they are
-        self._render_refs()
+        if shown != (self.refs, self.glossary_file, self.glossary_entries, folder):
+            self._render_refs()
+        # (else nothing new on disk: the cards, and a profile box being typed in, stay as they are; a picture
+        # replaced under the same name still shows through its new size / change time)
+        await self.load_thumbs()
         return self.refs
 
     def card_rows(self) -> list:
@@ -1534,8 +1796,9 @@ class InteractiveImagesScreen(Screen):
         self.ctx.push(self.pick_button, self.unpick_button, self.pick_note)
 
     def open_pick(self) -> Any:
-        """☑ Pick characters…: the shared checklist sheet (the entry-type picker's, with a search box and an
-        entry-type dropdown) with every glossary entry of any type, ticked when it gets a profile and art now."""
+        """☑ Pick characters…: the shared checklist sheet (the entry-type picker's, with a search box, an entry-type
+        dropdown and a gender dropdown) with every glossary entry of any type ("Mira (Female)" when the glossary gives
+        a gender), ticked when it gets a profile and art now."""
         if not self._need_book():
             return None
         from glossarion_mobile.ui.settings.editors import ChecklistEditor
@@ -1543,11 +1806,13 @@ class InteractiveImagesScreen(Screen):
         core = _core()
         settings = self.character_settings()
         pool = core.pick_pool(self.glossary_entries)
+        names = [name for name, _kind in pool]
         current = core.selected_reference_characters(self.glossary_entries, settings, self.refs, hand_added=False)
         self.pick_editor = ChecklistEditor(
-            self.ctx, title="Pick characters", options=[name for name, _kind in pool], checked=current,
+            self.ctx, title="Pick characters", options=names, checked=current,
             select_buttons=True, key_prefix="ix-pick", on_save=self.save_pick,
             search="Search names…", kinds=dict(pool),
+            groups=core.entry_genders(self.glossary_entries, names), group_texts=PICK_GENDER_TEXTS,
             prompt=(f"Tick the glossary entries that get a profile and a reference picture in this book "
                     f"({len(pool)} entries of every type)."),
             empty_text="No glossary entries: this book has no glossary in use.",
@@ -1582,12 +1847,14 @@ class InteractiveImagesScreen(Screen):
                 else "No glossary in use for this book (translation uses none).")
         self.glossary_note.visible = bool(folder)
         busy = self.watch.active() is not None
-        self.generate_button.disabled = self.build_reason() is not None
+        reason = self.build_reason()
+        self.generate_button.disabled = reason is not None
         self.redraw_button.disabled, self.redraw_button.tooltip = self.redraw_state()
-        self.card_states = {}
         self.stop_button.disabled = self.watch.active() is None
         self._render_pick()
-        rows = [self._character_card(name, note, busy) for name, note in self.card_rows()] if folder else []
+        if not folder:
+            self.card_states = {}
+        rows = self._refresh_cards(busy, reason) if folder else []
         self.refs_list.controls = rows or [hint_text(
             "No characters to show: with a glossary in use, widen the entry types or lower the minimum letters."
             if folder else "No characters yet.", key="ix-refs-empty")]
@@ -1642,91 +1909,60 @@ class InteractiveImagesScreen(Screen):
             return "profile: unsaved changes"
         return core.profile_state_text(core.get_profile(self.refs, name))
 
-    def _thumb(self, rel: str) -> Optional[bytes]:
-        full = os.path.join(_core().interactive_dir(self.folder), rel)
-        try:
-            return self.thumbs.get((rel, os.path.getmtime(full)))
-        except OSError:
-            return None
+    def thumb_state(self, rel: Optional[str]) -> tuple:
+        """``("none" | "loading" | "missing" | "ok", JPEG bytes or None, cache key)`` of a card's picture."""
+        if not rel:
+            return "none", None, None
+        if rel not in self.thumb_keys:
+            return "loading", None, None
+        key = self.thumb_keys[rel]
+        data = self.thumbs.get(key) if key is not None else None
+        return ("ok" if data else "missing"), data, key
 
-    def _character_card(self, name: str, note: str, busy: bool) -> ft.Control:
+    def _refresh_cards(self, busy: bool, reason: Optional[str]) -> list:
+        """The cards in ``card_rows`` order (desktop ``ReferencesEditor._render``): the cards of the names that stay
+        are kept and refreshed in place, only new names get a card (a pick that drops one name rebuilt all 235 of
+        them). Which cards are open is kept while the book stays and forgotten when it changes."""
         core = _core()
-        user, drawn = core.character_images(self.refs, name)
-        pictures: list = []
-        for rel in [*user, *drawn]:
-            data = self._thumb(rel)
-            image = (ft.Image(src=data, width=THUMB_PX, height=THUMB_PX, fit=ft.BoxFit.COVER,
-                              border_radius=tokens.RADII["card"]) if data
-                     else ft.Container(content=ft.Icon(ft.Icons.BROKEN_IMAGE), width=THUMB_PX, height=THUMB_PX,
-                                       alignment=ft.Alignment.CENTER, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH))
-            pictures.append(ft.Container(
-                content=image, tooltip=("drawn by Glossarion" if rel in drawn else "your image")
-                + " · tap: full size · hold: remove", key=f"ix-ref-thumb-{name}-{os.path.basename(rel)}",
-                on_click=lambda e, r=rel: self.open_reference_image(r, name),
-                on_long_press=lambda e, r=rel: self.ctx.spawn(self.remove_image(r)), ink=True))
-        entry = core.character_entry_text(self.glossary_entries, name, self.character_settings())
-        profile_field = ft.TextField(
-            value=self.drafts.get(name, core.profile_text(self.refs, name)), multiline=True, min_lines=3, max_lines=8,
-            dense=True, label="Profile", key=f"ix-ref-text-{name}", disabled=busy and name in self.working,
-            on_change=lambda e, n=name: self.profile_changed(n, e.control.value or ""))
-        state = ft.Text(self._profile_state(name), theme_style=ft.TextThemeStyle.LABEL_SMALL,
-                        color=ft.Colors.ON_SURFACE_VARIANT)
-        self.card_states[name] = state
-        has_profile = core.get_profile(self.refs, name) is not None
-        has_art = bool(drawn)
-        reason = self.build_reason()
+        folder = self.folder
+        if folder != self.cards_folder:
+            self.cards_folder = folder
+            self.cards_open = set()
+            self.entries_open = set()
+            for card in self.cards.values():
+                card.set_open(False, push=False)
+        rows = self.card_rows()
+        wanted = {name for name, _note in rows}
+        for name in [name for name in self.cards if name not in wanted]:
+            del self.cards[name]
+        settings = self.character_settings()
+        self.card_states = {}
+        controls = []
+        for name, note in rows:
+            card = self.cards.get(name)
+            if card is None:
+                card = self.cards[name] = _CharacterCard(self, name)
+            card.refresh(note, busy, reason, core.character_entry_text(self.glossary_entries, name, settings),
+                         core.entry_gender(self.glossary_entries, name))
+            if name in self.cards_open and not card.open:
+                card.set_open(True, push=False)
+            self.card_states[name] = card.state
+            controls.append(card.control)
+        return controls
 
-        def button(label: str, key: str, on_click: Callable[[], Any], *, tonal: bool = True,
-                   generate: bool = False, always: bool = False) -> ft.Control:
-            """Generate buttons wait for the job service and a free queue; the others only for a running job."""
-            cls = ft.FilledTonalButton if tonal else ft.TextButton
-            disabled = False if always else ((reason is not None) if generate else busy)
-            return cls(content=label, key=key, on_click=lambda e: on_click(), disabled=disabled,
-                       tooltip=reason if disabled and generate else None)
-
-        status = "working…" if name in self.working else ""
-        return ft.Container(content=ft.Column([
-            ft.Row([ft.Text(name, weight=ft.FontWeight.W_600, expand=True),
-                    ft.Text(note or status, theme_style=ft.TextThemeStyle.LABEL_SMALL,
-                            color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-note-{name}")]),
-            ft.Checkbox(label='Narrator ("I")', value=core.is_narrator(self.refs, name),
-                        key=f"ix-ref-narrator-{name}", disabled=busy,
-                        tooltip=("This character tells the story in the first person: its profile also reads the "
-                                 "paragraphs where \"I\" describes their own looks. One narrator per book."),
-                        on_change=lambda e, n=name: self.ctx.spawn(self.set_narrator(n, bool(e.control.value)))),
-            ft.Row(pictures, scroll=ft.ScrollMode.AUTO, spacing=6, key=f"ix-ref-pictures-{name}")
-            if pictures else ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
-                                     color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{name}"),
-            *self._entry_controls(name, entry),
-            profile_field, state,
-            ft.Row([
-                button("💾 Save", f"ix-ref-save-{name}", lambda n=name: self.ctx.spawn(self.save_profile(n)),
-                       tonal=False, always=True),
-                button("Regenerate profile" if has_profile else "Generate profile", f"ix-ref-profile-{name}",
-                       lambda n=name: self.ctx.spawn(self.card_generate(n, "profile")), generate=True),
-                button("Regenerate art" if has_art else "Generate art", f"ix-ref-art-{name}",
-                       lambda n=name: self.ctx.spawn(self.card_generate(n, "art")), generate=True),
-            ], wrap=True, spacing=6, run_spacing=2),
-            ft.Row([
-                button("🖼 Replace art…", f"ix-ref-replace-{name}",
-                       lambda n=name: self.ctx.spawn(self.replace_art(n)), tonal=False),
-                button("Add own image…", f"ix-ref-img-{name}", lambda n=name: self.ctx.spawn(self.add_images(n)),
-                       tonal=False),
-                button("Remove", f"ix-ref-clear-{name}", lambda n=name: self.ctx.spawn(self.remove_character(n)),
-                       tonal=False),
-            ], wrap=True, spacing=6, run_spacing=2),
-        ], spacing=4, tight=True), padding=ft.Padding.symmetric(horizontal=10, vertical=8),
-            bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{name}")
+    def set_card_open(self, name: str, value: bool) -> Any:
+        """Open (unfold) or fold a character's card (a tap on its row); the open part is built the first time."""
+        card = self.cards.get(name)
+        if card is not None:
+            card.set_open(value)
+        return card
 
     def _entry_controls(self, name: str, entry: str) -> list:
         """The card's glossary text cut to a couple of lines, with **Read more** / **Show less** (a merged
-        character has a line per other name)."""
-        short, cut = _core().entry_preview(entry)
-        opened = name in self.entries_open
-        text = ft.Text(entry if opened else short, theme_style=ft.TextThemeStyle.BODY_SMALL,
-                       color=ft.Colors.ON_SURFACE_VARIANT, visible=bool(entry), key=f"ix-ref-glossary-{name}")
-        more = ft.TextButton(content="Show less" if opened else "Read more", visible=cut,
-                             key=f"ix-ref-glossary-more-{name}",
+        character has a line per other name). :meth:`_set_entry` changes the text later."""
+        text = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                       key=f"ix-ref-glossary-{name}")
+        more = ft.TextButton(content="Read more", key=f"ix-ref-glossary-more-{name}",
                              style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=0, vertical=0)))
 
         def toggle(_e: Any = None) -> None:
@@ -1734,17 +1970,22 @@ class InteractiveImagesScreen(Screen):
                 self.entries_open.discard(name)
             else:
                 self.entries_open.add(name)
-            opened_now = name in self.entries_open
-            text.value = entry if opened_now else short
-            more.content = "Show less" if opened_now else "Read more"
-            try:
-                text.update()
-                more.update()
-            except Exception:  # noqa: BLE001 - not on a page (host tests)
-                pass
+            self._set_entry(text, more, name, text.data or "")
+            self.ctx.push(text, more)
 
         more.on_click = toggle
+        self._set_entry(text, more, name, entry)
         return [text, more]
+
+    def _set_entry(self, text: ft.Text, more: ft.TextButton, name: str, entry: str) -> None:
+        """Show ``entry`` in a card's glossary text (hidden when empty or just the name), cut unless opened."""
+        short, cut = _core().entry_preview(entry)
+        opened = name in self.entries_open
+        text.data = entry
+        text.value = entry if opened else short
+        text.visible = bool(entry) and entry.strip() != name
+        more.content = "Show less" if opened else "Read more"
+        more.visible = bool(cut) and text.visible
 
     def open_reference_image(self, rel: str, name: str = "") -> Any:
         """Tap a thumbnail: the picture at full size (the chapter Gallery's viewer)."""
