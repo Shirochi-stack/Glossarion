@@ -323,3 +323,35 @@ def test_the_entry_types_dialog_is_the_same_checklist(qt_cleanup):
         assert dlg.selected == ['item']
     finally:
         dlg.deleteLater()
+
+
+def test_a_big_glossary_picks_without_a_glossary_pass_per_name():
+    """Owner 2026-12-18: 235 picks of a 1198-entry glossary froze the window for minutes on Pick characters (each
+    name re-read the whole glossary). The spellings are indexed once per glossary."""
+    import time
+    entries = [{'type': 'character', 'raw_name': f'r{i}', 'translated_name': f'Name {i}',
+                'aliases': [f'Alias {i}'], 'description': f'Person {i}'} for i in range(1200)]
+    refs = core.empty_references()
+    core.set_picked_characters(refs, [f'Name {i}' for i in range(0, 1200, 4)] + ['Gone'])
+    settings = _settings()
+    start = time.perf_counter()
+    pick = core.updated_pick(entries, settings, refs, [f'Name {i}' for i in range(0, 600, 2)])
+    lines = [core.character_entry_text(entries, f'Name {i}', settings) for i in range(1200)]
+    text = core.pick_state_text(entries, settings, refs)
+    assert time.perf_counter() - start < 2
+    assert pick[-1] == 'Gone' and len(pick) == 301
+    assert lines[7] and '300 of 1200' in text
+    assert core.character_entries(entries, ' alias  5 ') == [entries[5]]
+
+def test_a_job_uses_the_model_and_key_the_window_shows_not_the_saved_ones(qapp=None):
+    """Owner 2026-12-18: authgpt/gpt-6.3-astra picked in the main window, Generate art sent the stale saved
+    'authgpt' (AuthGPT then asked for gpt-5.2) until a restart. sync_owner_model copies the live fields."""
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    owner = SimpleNamespace(config={'model': 'authgpt', 'api_key': 'old'}, model_var='authgpt/gpt-6.3-astra',
+                            api_key_entry=SimpleNamespace(text=lambda: ' new '))
+    runner.sync_owner_model(owner)
+    assert owner.config['model'] == 'authgpt/gpt-6.3-astra' and owner.config['api_key'] == 'new'
+    owner.model_var = ''
+    runner.sync_owner_model(owner)   # an empty field leaves the saved model
+    assert owner.config['model'] == 'authgpt/gpt-6.3-astra'
