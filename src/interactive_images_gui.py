@@ -2155,9 +2155,9 @@ import weakref as _weakref
 #: the open Characters pages (a change made from the gallery or a viewer refreshes the page of that book)
 _EDITORS = _weakref.WeakSet()
 
-PICTURE_BUSY_NOTE = "Wait for the job that is drawing to finish, or stop it."
-FIRST_SHEET_NOTE = "The first sheet is drawn from the art style, not from another sheet"
-NO_OTHER_SHEET_NOTE = "No other drawn sheet can be its parent (one drawn from it would make a loop)"
+PICTURE_BUSY_NOTE = core.PICTURE_BUSY_NOTE
+FIRST_SHEET_NOTE = core.FIRST_SHEET_NOTE
+NO_OTHER_SHEET_NOTE = core.NO_OTHER_SHEET_NOTE
 
 
 def _same_dir(a, b):
@@ -2232,14 +2232,7 @@ class BookPictures:
     def state(self, name, rel, refs=None):
         """What the picture ``rel`` of ``name`` offers: ``{'drawn', 'first', 'choices' ([(picture, label)]),
         'can_left', 'can_right', 'label', 'busy' (why nothing can change, or '')}``."""
-        refs = refs if refs is not None else self.refs()
-        drawn = rel in set(refs.get('generated') or ())
-        return {'drawn': drawn, 'first': drawn and core.is_first_sheet(refs, name, rel),
-                'choices': core.sheet_parent_choices(refs, name, rel) if drawn else [],
-                'can_left': core.can_move_picture(refs, name, rel, -1),
-                'can_right': core.can_move_picture(refs, name, rel, 1),
-                'label': core.picture_display_label(refs, rel), 'name': core.picture_name(refs, rel),
-                'busy': self.busy()}
+        return core.picture_state(refs if refs is not None else self.refs(), name, rel, self.busy())
 
     def change(self, name, label, change):
         """Make ``change(refs)`` as one art undo step of ``name``, save, and refresh the book's pages. Returns what
@@ -2262,12 +2255,8 @@ class BookPictures:
             return None
         if text is None:
             refs = self.refs()
-            noun = "sheet" if rel in set(refs.get('generated') or ()) else "image"
-            text, ok = QInputDialog.getText(
-                self.parent, f"Rename {noun}",
-                f"Name of {name}'s {noun} (sent as \"{name} (name)\" with the chapter pictures; empty = "
-                f"{(refs.get(core.SHEETS_KEY) or {}).get(rel, {}).get('label') or 'no name'}):",
-                text=core.picture_label(refs, rel))
+            title, label = core.rename_prompt(refs, name, rel)
+            text, ok = QInputDialog.getText(self.parent, title, label, text=core.picture_label(refs, rel))
             if not ok:
                 return None
         return self.change(name, core.ART_STEP_RENAME, lambda refs: core.rename_picture(refs, rel, text))
@@ -2348,10 +2337,8 @@ def build_picture_menu(parent, state, *, open_text="🔍 Open"):
         menu.addSeparator()
     if state['drawn']:
         regenerate = menu.addAction(f"🔄 {core.REGENERATE_SHEET_LABEL}")
-        regenerate.setToolTip(busy or ("Draw this sheet again from the art style (as Generate art draws it); it keeps "
-                                       "its name and place" if state['first'] else
-                                       "Draw this sheet again from the sheet it is drawn from; it keeps its name and "
-                                       "place"))
+        regenerate.setToolTip(busy or (core.REGENERATE_FIRST_SHEET_TIP if state['first'] else
+                                       core.REGENERATE_SHEET_TIP))
         regenerate.setEnabled(not busy)
         actions[regenerate] = ('regenerate', None)
         sub = menu.addMenu(core.REGENERATE_SHEET_FROM_LABEL)
@@ -2365,8 +2352,7 @@ def build_picture_menu(parent, state, *, open_text="🔍 Open"):
         sub.menuAction().setToolTip(busy or (FIRST_SHEET_NOTE if state['first'] else "" if state['choices']
                                              else NO_OTHER_SHEET_NOTE))
     rename = menu.addAction(f"✏ Rename {noun}…")
-    rename.setToolTip("Your name for it, used in tooltips, the viewer, the gallery and the reference lines sent "
-                      "with the chapter pictures (empty = the generated label)")
+    rename.setToolTip(core.RENAME_PICTURE_TIP)
     rename.setEnabled(not busy)
     actions[rename] = ('rename', None)
     left = menu.addAction(f"◀ {core.MOVE_LEFT_LABEL}")
@@ -2377,7 +2363,7 @@ def build_picture_menu(parent, state, *, open_text="🔍 Open"):
     actions[right] = ('right', None)
     menu.addSeparator()
     delete = menu.addAction(f"🗑 Delete {noun}…")
-    delete.setToolTip(busy or "Delete it (↶ Undo art brings it back)")
+    delete.setToolTip(busy or core.DELETE_PICTURE_TIP)
     delete.setEnabled(not busy)
     actions[delete] = ('delete', None)
     return menu, actions
@@ -4650,9 +4636,9 @@ class _CardDelegate(QStyledItemDelegate):
 #: the viewer's keys (its hint line and the buttons' tooltips)
 VIEWER_HINT = ("Ctrl+wheel or + / − zoom (the wheel alone zooms while the picture fits) · drag to pan · 0 or "
                "double-click fits · 1 = 100% · ← / → pictures · ↑ / ↓ characters · Esc closes")
-VIEWER_ZOOM_STEP = 1.25
-VIEWER_MIN_ZOOM = 0.05
-VIEWER_MAX_ZOOM = 8.0
+VIEWER_ZOOM_STEP = core.VIEWER_ZOOM_STEP
+VIEWER_MIN_ZOOM = core.VIEWER_MIN_ZOOM
+VIEWER_MAX_ZOOM = core.VIEWER_MAX_ZOOM
 
 
 class ImageViewerDialog(QDialog):
@@ -4888,7 +4874,7 @@ class ImageViewerDialog(QDialog):
         if self._source.isNull():
             return
         # a small picture fitted above 800% can still be zoomed in a few steps
-        scale = max(VIEWER_MIN_ZOOM, min(max(VIEWER_MAX_ZOOM, self.fit_scale() * VIEWER_ZOOM_STEP ** 4), float(scale)))
+        scale = core.clamp_viewer_zoom(scale, self.fit_scale())
         viewport = self.scroll.viewport()
         anchor = anchor if anchor is not None else QPoint(viewport.width() // 2, viewport.height() // 2)
         hbar, vbar = self.scroll.horizontalScrollBar(), self.scroll.verticalScrollBar()
@@ -5024,9 +5010,7 @@ class ImageViewerDialog(QDialog):
             action = self.regenerate_from_menu.addAction(label)
             action.setData(rel)
         self.regenerate_from_btn.setEnabled(bool(state['choices']) and not busy)
-        self.regenerate_from_btn.setToolTip(busy or (FIRST_SHEET_NOTE if state['first'] else
-                                                     "Draw this sheet from another of its sheets (kept as the one it "
-                                                     "is drawn from)" if state['choices'] else NO_OTHER_SHEET_NOTE))
+        self.regenerate_from_btn.setToolTip(core.regenerate_from_tooltip(state))
         self.rename_btn.setText(f"✏ Rename {noun}…")
         self.rename_btn.setEnabled(not busy)
         self.move_left_btn.setEnabled(state['can_left'] and not busy)

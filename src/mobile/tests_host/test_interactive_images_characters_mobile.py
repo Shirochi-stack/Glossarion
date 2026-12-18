@@ -177,7 +177,7 @@ def test_character_cards_show_art_glossary_line_and_profile_from_the_book(tmp_pa
             mira = screen.refs_list.controls[0]
             thumbs = [c for c in _find(mira, "ix-ref-pictures-Mira").controls]
             assert len(thumbs) == 1 and thumbs[0].key.startswith("ix-ref-thumb-Mira-")
-            assert thumbs[0].content.content.src  # the thumbnail bytes
+            assert thumbs[0].content.controls[0].src  # the thumbnail bytes (over the tile's ⋯ menu)
             assert "brass lamp" in _find(mira, "ix-ref-glossary-Mira").value
             assert _find(mira, "ix-ref-text-Mira").value == "Tall, brass lamp, grey cloak."
             assert screen.card_states["Mira"].value == "profile: written from the chapters"
@@ -488,9 +488,10 @@ def test_the_job_kind_calls_build_character_references_with_names_steps_and_rege
     seen: dict = {}
 
     def fake_build(config, output_dir, names=None, *, regenerate=False, steps=("profile", "art"), stop_event=None,
-                   log=None, on_progress=None, client_factory=None, glossary_path=None, batch=None, skip_rules=None):
+                   log=None, on_progress=None, client_factory=None, glossary_path=None, batch=None, skip_rules=None,
+                   sheets=None):
         seen.update(config=config, output_dir=output_dir, names=names, regenerate=regenerate, steps=steps,
-                    glossary_path=glossary_path, stopped=stop_event.is_set())
+                    glossary_path=glossary_path, stopped=stop_event.is_set(), sheets=sheets)
         for name in names or ["Mira", "Tomas"]:
             on_progress(name, "start")
             on_progress(name, "done")

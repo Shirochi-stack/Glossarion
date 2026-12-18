@@ -506,16 +506,24 @@ class ImagesTab:
 
     def open_gallery(self) -> Any:
         """⋯ › 🖼 Gallery: the book's images as cards (``images_gallery.ImagesGallery``); deleting reloads the rows."""
+        from glossarion_mobile.ui.library.book_pictures import BookPictures
         from glossarion_mobile.ui.library.images_gallery import ImagesGallery
+        from glossarion_mobile.ui.tools.interactive_images import regenerate_sheet_submitter
 
         folder = str(getattr(self.view, "output_dir", "") or "")
         if not folder:
             self.ctx.say("No images yet: this book has no output folder.")
             return None
+        service = getattr(self.page, "service", None)
+        submit = getattr(service, "submit", None)
+        # the Reference sheets' Regenerate sheet starts the Characters job on this book (its own references.json)
+        pictures = BookPictures(self.ctx, folder, regenerate=regenerate_sheet_submitter(
+            self.ctx, folder, str(getattr(self.page, "title", "") or "Book"), getattr(self.page, "bid", ""),
+            submit=submit) if callable(submit) else None)
         gallery = ImagesGallery(
             self.ctx, folder,
             open_chapter=lambda image: self.page.open_reader(chapter_filename=image.key, mode="translated"),
-            on_changed=lambda: self.ctx.spawn(self.page.reload_images(force=True)))
+            on_changed=lambda: self.ctx.spawn(self.page.reload_images(force=True)), pictures=pictures)
         self.gallery = gallery
         gallery.show(self.ctx.page)
         return gallery

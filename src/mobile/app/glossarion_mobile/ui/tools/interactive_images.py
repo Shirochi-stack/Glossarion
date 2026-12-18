@@ -23,11 +23,14 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
 * **Characters** (was References): the book's ``Interactive_Images/references.json``. The filter (entry types,
   minimum letters, cap, profile passages, auto switch: the Settings tiles), ✨ Generate references… (Profiles
   only / Art from profiles / Profiles + art; an ``interactive_images`` job with ``params["references"]``, no
-  translation needed) and Stop, then a card per character: reference art (every reference sheet; tap = full size,
-  hold = remove), the glossary line, the Priority slider (0-5), the editable profile (saved as yours a moment after
+  translation needed) and Stop, then a card per character: reference art (every reference sheet in card order, the
+  order Sheets sent per character uses: drag to reorder, tap = the picture viewer, ⋯ = Regenerate sheet, Regenerate
+  sheet from…, Rename, Move left / right, Delete sheet…; ``ui.library.book_pictures``), the glossary line, the
+  Priority slider (0-5), the editable profile (saved as yours a moment after
   the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Add additional art (the planned sheets
-  not drawn yet, shown once there is drawn art), Replace art (your image instead of
-  the drawn one, then "Rewrite the profile?"), Add own image, ⋯ › Remove character…; below, the art-style images.
+  not drawn yet, shown once there is drawn art), ↶ Undo art / ↷ Redo art (every art change one step), Replace art
+  (your image instead of the drawn one, then "Rewrite the profile?"), Add own image, ⋯ › Remove character…; below,
+  the art-style images.
   Picked images are copied into
   ``Interactive_Images/references/``.
 * **Styles**: the 23 built-in CSS presets and the user's own: Duplicate · ✨ New from prompt (an
@@ -63,8 +66,8 @@ from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
 __all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", "InteractiveImagesScreen",
            "PROMPT_FIELDS", "STYLE_PREVIEW_GRACE", "StylePreview", "TABS", "TAB_ALIASES", "generated_style_name",
-           "interactive_styles_controls", "request_css_job", "save_css_preset",
-           "confirm_existing_images"]
+           "interactive_styles_controls", "regenerate_sheet_submitter", "request_css_job", "save_css_preset",
+           "submit_references_job", "confirm_existing_images"]
 
 log = logging.getLogger("glossarion.tools.interactive_images")
 
@@ -112,6 +115,8 @@ TTS_KEYS_ROUTE = ("settings.keys.pool", {"pool": "tts"})
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
 THUMB_PX = 72
+#: an open card's picture strip: the thumbnail and its ⋯ menu below it
+STRIP_HEIGHT = THUMB_PX + 34
 FOLDED_PICTURE = (48, 64)   # a folded character card's picture box (width, height)
 #: a card's profile box is saved this long after the typing stops (desktop PROFILE_AUTOSAVE_MS = 800)
 PROFILE_AUTOSAVE_S = 0.8
@@ -460,6 +465,52 @@ class StylePreview:
         self._stop_server()
 
 
+async def submit_references_job(ctx: Any, folder: str, title: str, bid: Any, names: Optional[Sequence[str]],
+                                steps: Sequence[str], regenerate: bool = False,
+                                sheets: Optional[dict] = None,
+                                submit: Optional[Callable[[Any], Any]] = None) -> Optional[str]:
+    """Submit the Characters job (``job_kinds.interactive_images`` with ``params["references"]`` = ``{"names",
+    "steps", "regenerate"}``, and for **Regenerate sheet** ``"sheets"``: ``{character: {picture: parent picture or
+    None}}``); the Characters screen and the Book page's gallery (its viewer's Regenerate sheet; ``submit``: the
+    Library's job service) use it."""
+    from glossarion_mobile.services.jobs import JobSpec
+
+    references: dict = {"names": list(names) if names is not None else None, "steps": list(steps),
+                        "regenerate": bool(regenerate)}
+    if sheets:
+        references["sheets"] = {str(name): {str(rel): (str(parent) if parent else None)
+                                            for rel, parent in dict(pictures).items()}
+                                for name, pictures in dict(sheets).items()}
+    spec = JobSpec(kind=KIND, title=f"Characters · {title}", inputs=(folder,), params={"references": references},
+                   origin={"type": "tool", "label": "Tools · Interactive Images", "bid": bid})
+    return await (submit or ctx.submit)(spec)
+
+
+def reordered(items: Sequence[Any], old: int, new: int) -> list:
+    """``items`` with the one at ``old`` moved to ``new`` (a ReorderableListView's ``on_reorder``: Flet gives the
+    place after the removal)."""
+    items = list(items)
+    if not 0 <= old < len(items):
+        return items
+    moved = items.pop(old)
+    items.insert(max(0, min(int(new), len(items))), moved)
+    return items
+
+
+def regenerate_sheet_submitter(ctx: Any, folder: str, title: str, bid: Any,
+                               submit: Optional[Callable[[Any], Any]] = None) -> Callable:
+    """``regenerate(name, rel, parent_rel)`` for a ``BookPictures`` outside the Characters screen (the Book page's
+    gallery): the same job, without the cards' working… state."""
+    async def regenerate(name: str, rel: str, parent_rel: Optional[str] = None) -> Optional[str]:
+        try:
+            return await submit_references_job(ctx, folder, title, bid, [name], (_core().REGENERATE_SHEET_STEP,),
+                                               False, {name: {rel: parent_rel}}, submit=submit)
+        except Exception as exc:
+            ctx.say(f"Could not start: {exc}")
+            return None
+    return regenerate
+
+
 class _CharacterCard:
     """One character of the Characters tab (desktop ``CharacterCard``), folded by default: a row with the chevron,
     the first picture, the name, the glossary gender, the note, the status, the profile state, the Priority slider
@@ -477,6 +528,7 @@ class _CharacterCard:
         self.busy = False
         self.user: list = []
         self.drawn: list = []
+        self.order: list = []   # every picture in card order
         self.face_shown: Any = object()
         self.pictures_shown: Any = object()
         self.details: Optional[ft.Column] = None
@@ -514,11 +566,17 @@ class _CharacterCard:
         self.more_art_button = ft.FilledTonalButton(
             content=core.ADDITIONAL_ART_LABEL, key=f"ix-ref-more-art-{n}", visible=False,
             on_click=lambda e: ctx.spawn(screen.card_generate(n, core.ADDITIONAL_ART_STEP)))
+        # ↶ Undo art / ↷ Redo art: this character's art changes (10 steps; the tooltips name what they restore)
+        self.undo_art_button = ft.TextButton(content=core.UNDO_ART_LABEL, key=f"ix-ref-undo-art-{n}", disabled=True,
+                                             on_click=lambda e: ctx.spawn(screen.undo_art(n)))
+        self.redo_art_button = ft.TextButton(content=core.REDO_ART_LABEL, key=f"ix-ref-redo-art-{n}", disabled=True,
+                                             on_click=lambda e: ctx.spawn(screen.redo_art(n)))
         self.entry_text, self.entry_more = screen._entry_controls(n, "")
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      priority, self.narrator, self.profile_button, self.art_button, self.more_art_button],
+                      priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
+                      self.undo_art_button, self.redo_art_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.row = ft.Container(
@@ -542,8 +600,10 @@ class _CharacterCard:
         ``settings``: the character settings (Reference sheets per character), read from the config when absent."""
         core = _core()
         screen, n = self.screen, self.name
-        user, drawn = core.character_images(screen.refs, n)
-        self.user, self.drawn = list(user), list(drawn)
+        pictures = core.character_pictures(screen.refs, n)   # card order: the one you set (drag, Move left / right)
+        self.order = [rel for rel, _drawn in pictures]
+        self.user = [rel for rel, drawn in pictures if not drawn]
+        self.drawn = [rel for rel, drawn in pictures if drawn]
         self.note_text, self.busy = note, busy
         self.gender.value, self.gender.visible = gender, bool(gender)
         self.note.value, self.note.visible = note, bool(note)
@@ -564,6 +624,7 @@ class _CharacterCard:
         if reason is None:
             self.art_button.tooltip = ART_TIP_AGAIN if self.drawn else ART_TIP_NEW
         self._refresh_more_art(reason, settings)
+        self._refresh_undo(busy)
         screen._set_entry(self.entry_text, self.entry_more, n, entry)
         self.refresh_pictures()
         if self.details is not None:
@@ -584,6 +645,17 @@ class _CharacterCard:
         count = len(core.additional_sheets(screen.refs, n, settings)) if has_profile else 0
         button.disabled = reason is not None or not has_profile or count <= 0
         button.tooltip = reason if reason is not None else core.additional_art_tooltip(has_profile, count)
+
+    def _refresh_undo(self, busy: bool) -> None:
+        """**↶ Undo art** / **↷ Redo art** (desktop ``CharacterCard``): on when the character has an art change to
+        undo / redo and no job runs; the tooltips name the step and what it restores."""
+        core = _core()
+        refs, n = self.screen.refs, self.name
+        can_undo, can_redo = core.can_undo_art(refs, n), core.can_redo_art(refs, n)
+        for button, can, tip in ((self.undo_art_button, can_undo, core.art_undo_tooltip(refs, n)),
+                                 (self.redo_art_button, can_redo, core.art_redo_tooltip(refs, n))):
+            button.disabled = busy or not can
+            button.tooltip = core.PICTURE_BUSY_NOTE if busy and can else tip
 
     def _show_priority_value(self, value: Any) -> int:
         """The slider and the number next to it show ``value`` (0-5)."""
@@ -606,13 +678,12 @@ class _CharacterCard:
 
     def pictures_in(self, rels: set) -> bool:
         """Whether this card shows one of ``rels`` (its first picture, or any when open)."""
-        pictures = [*self.user, *self.drawn]
+        pictures = self.order
         return bool(rels.intersection(pictures if self.open else pictures[:1]))
 
     def refresh_pictures(self) -> None:
-        """The folded picture (the first of your images, else the first Glossarion drew) and, when open, the
-        pictures row."""
-        pictures = [*self.user, *self.drawn]
+        """The folded picture (the first in card order) and, when open, the pictures strip."""
+        pictures = self.order
         rel = pictures[0] if pictures else None
         kind, data, key = self.screen.thumb_state(rel)
         shown = (kind, key, len(pictures))
@@ -662,7 +733,10 @@ class _CharacterCard:
         if self.details is not None:
             return self.details
         screen, ctx, n = self.screen, self.screen.ctx, self.name
-        self.pictures = ft.Row([], spacing=6, wrap=True, run_spacing=6, key=f"ix-ref-pictures-{n}")
+        # the pictures in card order (the order Sheets sent per character uses): drag one to reorder (a long press on
+        # a phone, the handle on a desktop), tap to open the viewer, ⋯ for the picture menu
+        self.pictures = ft.ReorderableListView(controls=[], horizontal=True, height=STRIP_HEIGHT, spacing=6,
+                                               on_reorder=self._on_reorder, key=f"ix-ref-pictures-{n}")
         self.no_pictures = ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                    color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{n}")
         # no Save button: the text is saved as your own once the typing pauses (and when the card folds)
@@ -706,38 +780,59 @@ class _CharacterCard:
         self._fill_pictures()
 
     def _fill_pictures(self) -> None:
-        """The open card's pictures: every one (yours, then each reference sheet in its plan order); tap: full size,
-        hold or right-click: remove. With more than one drawn sheet, a sheet's tooltip names it."""
+        """The open card's pictures in card order: tap opens the viewer, ⋯ the picture menu (🔍 Open, Regenerate sheet,
+        Regenerate sheet from…, Rename, Move left / right, Delete sheet…), drag reorders. A picture's tooltip names
+        it (your name for it, else its sheet's label)."""
+        from glossarion_mobile.ui.library.book_pictures import picture_menu_items
+
         core = _core()
         screen, n = self.screen, self.name
-        pictures = [*self.user, *self.drawn]
+        pictures = list(self.order)
         multiple = len(self.drawn) > 1
-        sheets = {rel: (core.sheet_info(screen.refs, rel) or {}).get("label") or "" if multiple else ""
-                  for rel in self.drawn}
-        shown = tuple((rel, screen.thumb_state(rel)[0], screen.thumb_keys.get(rel), sheets.get(rel, ""))
-                      for rel in pictures)
+        busy = self.busy or bool(screen.picture_busy())
+        states = {rel: screen.pictures.state(n, rel) for rel in pictures}
+        shown = tuple((rel, screen.thumb_state(rel)[0], screen.thumb_keys.get(rel), states[rel]["label"],
+                       states[rel]["can_left"], states[rel]["can_right"], tuple(states[rel]["choices"]),
+                       states[rel]["first"]) for rel in pictures) + (busy,)
         if shown == self.pictures_shown:
             return
         self.pictures_shown = shown
         tiles: list = []
         for rel in pictures:
             kind, data, _key = screen.thumb_state(rel)
+            state = states[rel]
+            base = os.path.basename(rel)
             image = (ft.Image(src=data, width=THUMB_PX, height=THUMB_PX, fit=ft.BoxFit.COVER,
                               border_radius=tokens.RADII["card"]) if kind == "ok"
                      else ft.Container(content=ft.Text("…") if kind == "loading" else ft.Icon(ft.Icons.BROKEN_IMAGE),
                                        width=THUMB_PX, height=THUMB_PX, alignment=ft.Alignment.CENTER,
                                        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH))
+            menu = ft.PopupMenuButton(
+                content=ft.Text("⋯", size=16), tooltip="Picture actions", key=f"ix-ref-thumb-menu-{n}-{base}",
+                items=picture_menu_items(state, lambda what, r=rel: screen.ctx.spawn(screen.picture_action(n, r, what)),
+                                         key=f"ix-ref-thumb-{n}-{base}"))
+            # the name line: your name for it, else (with more than one drawn sheet) the sheet's label
+            name_line = (f"Reference sheet: {state['label']}\n" if state["drawn"] and (multiple or state["name"])
+                         else f"{state['name']}\n" if state["name"] else "")
             tiles.append(ft.Container(
-                content=ft.GestureDetector(content=image,
-                                           on_secondary_tap=lambda e, r=rel: screen.ctx.spawn(screen.remove_image(r))),
-                tooltip=(f"Reference sheet: {sheets[rel]}\n" if sheets.get(rel) else "")
-                + ("drawn by Glossarion" if rel in self.drawn else "your image")
-                + " · tap: full size · hold: remove", key=f"ix-ref-thumb-{n}-{os.path.basename(rel)}",
-                on_click=lambda e, r=rel: screen.open_reference_image(r, n),
-                on_long_press=lambda e, r=rel: screen.ctx.spawn(screen.remove_image(r)), ink=True))
+                content=ft.Column([
+                    image,
+                    ft.Container(content=menu, width=THUMB_PX, height=STRIP_HEIGHT - THUMB_PX - 4,
+                                 alignment=ft.Alignment.CENTER),
+                ], spacing=2, tight=True),
+                tooltip=name_line + ("drawn by Glossarion" if state["drawn"] else "your image")
+                + " · tap: open · ⋯: actions · drag: reorder",
+                key=f"ix-ref-thumb-{n}-{base}", ink=True,
+                on_click=lambda e, r=rel: screen.open_reference_image(r, n)))
         self.pictures.controls = tiles
         self.pictures.visible = bool(pictures)
         self.no_pictures.visible = not pictures
+
+    def _on_reorder(self, e: Any) -> Any:
+        """A picture was dragged to another place: that order is saved (one art undo step, ``Reorder pictures``).
+        Flet does not move ``controls`` itself (1.0.3); the strip is redrawn from the saved order."""
+        old, new = int(getattr(e, "old_index", 0) or 0), int(getattr(e, "new_index", 0) or 0)
+        return self.screen.ctx.spawn(self.screen.set_picture_order(self.name, reordered(self.order, old, new)))
 
 
 class InteractiveImagesScreen(Screen):
@@ -766,6 +861,14 @@ class InteractiveImagesScreen(Screen):
         #: the restore of the last book (``open_running_or_last``) while it runs
         self.restore_task: Any = None
         self._restoring = False
+        from glossarion_mobile.ui.library.book_pictures import BookPictures
+
+        #: the cards' pictures (and this screen's gallery and viewers): every change one art undo step, saved with
+        #: ``_save_refs`` so the cards show it
+        self.pictures = BookPictures(ctx, lambda: self.folder, refs=lambda: self.refs, save=self._save_pictures,
+                                     busy=self.picture_busy, regenerate=self.regenerate_sheet,
+                                     begin=self._begin_refs_edit)
+        self.viewer: Any = None
 
     # ---- layout -----------------------------------------------------------------------------------
 
@@ -1165,7 +1268,8 @@ class InteractiveImagesScreen(Screen):
         bid = getattr(self.target, "bid", "")
         gallery = ImagesGallery(
             self.ctx, self.folder,
-            open_chapter=(lambda image: self.ctx.go("library.book", {"bid": bid}, {"tab": "images"})) if bid else None)
+            open_chapter=(lambda image: self.ctx.go("library.book", {"bid": bid}, {"tab": "images"})) if bid else None,
+            pictures=self.pictures)
         self.gallery = gallery
         gallery.show(self.ctx.page)
         return gallery
@@ -1893,8 +1997,7 @@ class InteractiveImagesScreen(Screen):
             card = self.cards.get(name)
             if card is None:
                 continue
-            user, drawn = core.character_images(self.refs, name)
-            pictures = [*user, *drawn]
+            pictures = [rel for rel, _drawn in core.character_pictures(self.refs, name)]
             rels.extend(pictures if card.open else pictures[:1])
         return rels
 
@@ -2165,20 +2268,78 @@ class InteractiveImagesScreen(Screen):
         more.visible = bool(cut) and text.visible
 
     def open_reference_image(self, rel: str, name: str = "") -> Any:
-        """Tap a thumbnail: the picture at full size (the chapter Gallery's viewer)."""
+        """Tap a thumbnail: the picture viewer (the gallery's ``ImageViewer``) on it; its set is the character's
+        pictures in card order, ↑ / ↓ go to the other characters with pictures, and it offers the sheet actions."""
         from types import SimpleNamespace
 
         from glossarion_mobile.ui.library.images_gallery import ImageViewer
 
-        user, drawn = _core().character_images(self.refs, name) if name else ((), ())
-        image = SimpleNamespace(path=os.path.join(_core().interactive_dir(self.folder), rel), prompt="",
-                                aspect_ratio="", caption=(f"{name} - " if name else "")
-                                + ("drawn by Glossarion" if rel in drawn else "your image"))
-        viewer = ImageViewer(self.ctx, image, key="ix-ref")
-        self.sheet = viewer
+        core = _core()
+        if not name:
+            name = core._picture_owner(self.refs, rel) or ""
+        image = next((item for item in self.pictures.items(name) if item.file == rel), None) if name else None
+        if image is None:   # a file that is not on disk (or no character): the plain viewer
+            image = SimpleNamespace(path=os.path.join(core.interactive_dir(self.folder), rel), prompt="",
+                                    aspect_ratio="", caption=(f"{name} - " if name else "")
+                                    + core.picture_display_label(self.refs, rel))
+        viewer = ImageViewer(self.ctx, image, key="ix-ref", items=lambda item: self.pictures.items(item.character),
+                             characters=self.viewer_characters, pictures=self.pictures)
+        self.sheet = self.viewer = viewer
         if self.ctx.page is not None:
             viewer.show(self.ctx.page)
         return viewer
+
+    def viewer_characters(self) -> list:
+        """↑ / ↓ in the viewer: the cards' characters that have pictures, in card order."""
+        core = _core()
+        return [name for name in self.cards if core.character_pictures(self.refs, name)]
+
+    # ---- one picture: the menu and the viewer's sheet actions (BookPictures; each one art undo step) ----------
+
+    def picture_busy(self) -> str:
+        """Why the pictures cannot change now ('' = they can): this screen's job, or any Interactive Images job on the
+        book."""
+        from glossarion_mobile.ui.library.book_pictures import interactive_job_running
+
+        if self.watch.active() is not None or interactive_job_running(self.ctx, self.folder):
+            return _core().PICTURE_BUSY_NOTE
+        return ""
+
+    def _begin_refs_edit(self) -> None:
+        """``self.refs`` is edited from here on: a load still reading the file must not put the older copy back."""
+        self.refs_saves += 1
+
+    async def _save_pictures(self, _refs: dict) -> None:
+        await self._save_refs()
+        viewer = self.viewer
+        if viewer is not None and viewer.sheet.open:
+            viewer.refresh_items()
+        await self.load_thumbs()
+
+    async def picture_action(self, name: str, rel: str, what: str, argument: Any = None) -> Any:
+        """The ⋯ menu of a card's picture (``BookPictures.run_action``; 🔍 Open opens the viewer)."""
+        return await self.pictures.run_action(name, rel, what, argument,
+                                              opener=lambda n, r: self.open_reference_image(r, n))
+
+    async def set_picture_order(self, name: str, rels: Sequence[str]) -> bool:
+        """The order a card's picture strip was dragged to (the order Sheets sent per character uses)."""
+        return await self.pictures.set_order(name, rels)
+
+    async def regenerate_sheet(self, name: str, rel: str, parent_rel: Optional[str] = None) -> Optional[str]:
+        """**Regenerate sheet** (from…): the card's job path (working…, Stop) for one drawn sheet; it keeps its name
+        and place, and the old picture goes to the art history (↶ Undo art)."""
+        if not self._need_book() or self.watch.active() is not None:
+            return None
+        return await self.generate_references([name], (_core().REGENERATE_SHEET_STEP,), False,
+                                              {name: {rel: parent_rel}})
+
+    async def undo_art(self, name: str) -> Optional[str]:
+        """**↶ Undo art**: the character's last art change undone (its step label, or None)."""
+        return await self.pictures.undo(name)
+
+    async def redo_art(self, name: str) -> Optional[str]:
+        """**↷ Redo art**."""
+        return await self.pictures.redo(name)
 
     def profile_changed(self, name: str, text: str) -> None:
         """Typing in a profile field (the desktop's ``draft_changed`` and its autosave timer): a draft, saved once the
@@ -2275,11 +2436,14 @@ class InteractiveImagesScreen(Screen):
         _core().set_narrator(self.refs, name if checked else None)
         await self._save_refs()
 
-    async def remove_image(self, rel: str) -> None:
+    async def remove_image(self, rel: str, name: Optional[str] = None) -> int:
+        """**Delete sheet…** of one card picture (one question; ↶ Undo art brings it back)."""
         if self.watch.active() is not None:
-            return
-        await self.ctx.io(_core().remove_reference_image, self.folder, self.refs, rel)
-        await self._save_refs()
+            return 0
+        name = name or _core()._picture_owner(self.refs, rel)
+        if not name:
+            return 0
+        return await self.pictures.delete([(name, rel)])
 
     async def remove_character(self, name: str) -> None:
         """Remove: the character's images and profile (asked first, as the desktop does)."""
@@ -2340,22 +2504,17 @@ class InteractiveImagesScreen(Screen):
         return await self.generate_references([name], (step,), True)
 
     async def generate_references(self, names: Optional[Sequence[str]], steps: Sequence[str],
-                                  regenerate: bool = False) -> Optional[str]:
+                                  regenerate: bool = False, sheets: Optional[dict] = None) -> Optional[str]:
         """Submit the job that writes the profiles / draws the reference art without a translation
-        (``params["references"]`` = ``{"names", "steps", "regenerate"}``, ``job_kinds.interactive_images``)."""
+        (``params["references"]`` = ``{"names", "steps", "regenerate", "sheets"}``, ``job_kinds.interactive_images``;
+        :func:`submit_references_job`)."""
         reason = self.build_reason()
         if reason is not None:
             self.ctx.say(reason)
             return None
-        from glossarion_mobile.services.jobs import JobSpec
-
         await self.save_drafts()   # the job reads the profiles as you typed them
-        params = {"references": {"names": list(names) if names is not None else None, "steps": list(steps),
-                                 "regenerate": bool(regenerate)}}
-        title = f"Characters · {self.target.title}"
-        spec = JobSpec(kind=KIND, title=title, inputs=(self.folder,), params=params,
-                       origin={"type": "tool", "label": "Tools · Interactive Images", "bid": self.target.bid})
-        job_id = await self.ctx.submit(spec)
+        job_id = await submit_references_job(self.ctx, self.folder, self.target.title, self.target.bid, names, steps,
+                                             regenerate, sheets)
         self.refs_job = job_id
         self.working = set(names or ())
         self.watch.watch(job_id)
@@ -2474,6 +2633,9 @@ class InteractiveImagesScreen(Screen):
         # self.refs is edited from here on: a load still reading the file (opening the book starts one) must
         # not put the older copy back before the save below, or the added images would be dropped
         self.refs_saves += 1
+        # Add own image / Replace art: one art undo step of the character (the drawn pictures Replace art takes off
+        # go to the art history; ↶ Undo art brings them back)
+        before = core.art_state(self.refs, name) if name else None
         for path in paths:
             ok = await self.ctx.io(core.is_reference_image, path)
             if not ok:
@@ -2487,6 +2649,9 @@ class InteractiveImagesScreen(Screen):
             self.ctx.say("Not a PNG, JPEG or WebP image: " + ", ".join(refused[:3]))
         if replace_drawn and added and name:
             await self.ctx.io(core.remove_generated_images, self.folder, self.refs, name)
+        if before is not None:
+            await self.ctx.io(core.push_art_step, self.folder, self.refs, name,
+                              core.ART_STEP_REPLACE if replace_drawn else core.ART_STEP_ADD_OWN, before)
         await self.load_after_save()
         return added
 

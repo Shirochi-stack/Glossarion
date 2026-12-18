@@ -164,13 +164,15 @@ async def ask(ctx: Any, *, title: str, body: str = "", confirm: str = "Yes", can
     return bool(await answer)
 
 
-async def prompt_text(ctx: Any, *, title: str, label: str, value: str = "", ok: str = "OK") -> Optional[str]:
-    """A one-field text dialog (the desktop QInputDialog); None when cancelled, dismissed or empty."""
+async def prompt_text(ctx: Any, *, title: str, label: str, value: str = "", ok: str = "OK",
+                      allow_empty: bool = False) -> Optional[str]:
+    """A one-field text dialog (the desktop QInputDialog); None when cancelled, dismissed or empty (with
+    ``allow_empty`` an empty OK answers "": Rename sheet… brings the generated label back)."""
     scripted = _scripted(ctx, "prompt", title, value)
     if scripted is not None:
         return str(scripted) if scripted is not False else None
     if getattr(ctx, "page", None) is None:
-        return value or None
+        return value if allow_empty else (value or None)
     loop = asyncio.get_running_loop()
     answer: asyncio.Future = loop.create_future()
     dismissed: list = []
@@ -193,8 +195,10 @@ async def prompt_text(ctx: Any, *, title: str, label: str, value: str = "", ok: 
     finally:
         if not dismissed:  # by identity: never close a dialog or snackbar opened since
             close_dialog(ctx.page, dialog)
-    text = str(result or "").strip()
-    return text or None
+    if result is None:
+        return None
+    text = str(result).strip()
+    return text if allow_empty else (text or None)
 
 
 def basename(path: str) -> str:
