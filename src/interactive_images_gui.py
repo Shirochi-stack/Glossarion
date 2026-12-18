@@ -856,12 +856,21 @@ class InteractiveStylesDialog(QDialog):
         name = self.current_name()
         if presets.is_builtin_preset(name):
             return
-        self._store(name, self.editor.toPlainText())
+        css = self.editor.toPlainText()
+        # the click shows at once (green Saved! and the sound); storing, the config save and the preview rebuild run
+        # right after it has painted (owner 2026-12-18: "the save button ... seems to have a slow response time")
         try:
             from qt_widget_helpers import flash_saved
             flash_saved(self.save_btn)
         except Exception:
             pass
+        QTimer.singleShot(0, lambda: self._store_if_open(name, css))
+
+    def _store_if_open(self, name, css):
+        try:
+            self._store(name, css)
+        except RuntimeError:   # the window closed before the save ran: store without it
+            store_style(self.owner, name, css)
 
     def _delete(self):
         name = self.current_name()
@@ -903,9 +912,10 @@ class InteractiveStylesDialog(QDialog):
 
     def _on_style_written(self, name, warnings):
         self._end_style_request()
+        # the new style shows in the preview; the CSS editor stays as it was (owner 2026-12-18: a written style
+        # switched the window to Edit CSS instead of the preview)
         self._fill(name)
         self._show_warnings(warnings)
-        self.editor.show()
 
     def _on_style_failed(self, message):
         self._end_style_request()
@@ -3221,9 +3231,10 @@ class ReferencesEditor(QWidget):
             self.status.setText("Another job is running (translation, glossary, QA scan or EPUB); wait for it or "
                                 "stop it first.")
             return False
-        from interactive_images_runner import batch_settings_from_owner, build_character_references
+        from interactive_images_runner import batch_settings_from_owner, build_character_references, sync_owner_model
 
         self.save()
+        sync_owner_model(self.owner)   # the model and key the main window shows now, not the last saved ones
         config = dict(self.config_source())
         config.update(self.scope_config())
         output_dir = self.output_dir
@@ -4632,11 +4643,12 @@ def start_references(owner, output_dir, steps):
     if refused:
         _log(owner, f"⚠️ {refused}")
         return False
-    from interactive_images_runner import batch_settings_from_owner, build_character_references
+    from interactive_images_runner import batch_settings_from_owner, build_character_references, sync_owner_model
 
     steps = tuple(steps)
     bridge = run_bridge(owner)
     stop = job_stop(owner)
+    sync_owner_model(owner)
     config = dict(_config(owner))
     batch = batch_settings_from_owner(owner)
     find_glossary = core.book_glossary_lookup(output_dir, owner)   # settings read here, the folder scan in work()
@@ -4676,10 +4688,11 @@ def start_fix(owner, output_dir, image, prompt, *, client_factory=None):
     if refused:
         _log(owner, f"⚠️ {refused}")
         return False
-    from interactive_images_runner import fix_image, owner_recompiler
+    from interactive_images_runner import fix_image, owner_recompiler, sync_owner_model
 
     bridge = run_bridge(owner)
     stop = job_stop(owner)
+    sync_owner_model(owner)
     config = dict(_config(owner))
     recompile = owner_recompiler(owner)
     name = getattr(image, 'file', image)
@@ -4713,10 +4726,11 @@ def start_run(owner, output_dir, keys=None, tts_only=False):
         _log(owner, f"⚠️ {refused}")
         return False
     from interactive_images_runner import (batch_settings_from_owner, owner_recompiler, run_interactive_images,
-                                           run_tts_only)
+                                           run_tts_only, sync_owner_model)
 
     bridge = run_bridge(owner)
     stop = job_stop(owner)
+    sync_owner_model(owner)   # the model and key the main window shows now, not the last saved ones
     batch = batch_settings_from_owner(owner)   # the translation's batch fields, read here on the GUI thread
     # the glossary translation uses for this book (the Load Glossary button / auto-load / Glossary Mode), also
     # resolved here: it reads the main window's controls

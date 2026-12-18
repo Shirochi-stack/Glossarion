@@ -2478,10 +2478,8 @@ class InteractiveImagesScreen(Screen):
     def store_generated(self, result: dict) -> str:
         """The finished New-from-prompt job's stylesheet as a user preset (named from the request)."""
         stored = self._store(generated_style_name(self.ctx, result), str(result.get("css") or ""))
-        if stored:
+        if stored:   # shown in the preview; the CSS editor stays as it was (desktop parity)
             self._show_warnings(result.get("warnings") or ())
-            if not self.css_field.visible:
-                self.toggle_editor()
         return stored
 
     async def apply_to_book(self) -> Optional[str]:

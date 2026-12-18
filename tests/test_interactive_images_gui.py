@@ -121,7 +121,25 @@ def test_styles_dialog_preview_fallback_and_presets():
     assert not dialog.editor.isReadOnly() and 'Retro Terminal copy' in owner.config['interactive_css_user_presets']
     dialog.editor.setPlainText('.glx-book { color: red; }')
     dialog._save()
+    assert dialog.save_btn.text() == "💾 Saved!"   # the click shows at once; the store runs on the next turn
+    _app().processEvents()
     assert owner.config['interactive_css_user_presets']['Retro Terminal copy'].startswith('.glx-book {')
+
+
+def test_a_style_written_from_a_prompt_opens_in_the_preview_not_the_css_editor():
+    """Owner 2026-12-18: New from prompt switched the window to Edit CSS instead of the preview."""
+    import interactive_images_gui as ixg
+
+    _app()
+    owner = _owner()
+    dialog = ixg.InteractiveStylesDialog(owner, None, force_fallback=True)
+    try:
+        name, _warnings = ixg.store_style(owner, 'Scp Themed', '.glx-book { color: #821d21; }')
+        dialog._on_style_written(name, [])
+        assert dialog.current_name() == name and dialog.editor.isHidden()
+        assert '#821d21' in dialog.preview._css
+    finally:
+        dialog.deleteLater()
 
 
 def test_styles_dialog_webengine_preview():
