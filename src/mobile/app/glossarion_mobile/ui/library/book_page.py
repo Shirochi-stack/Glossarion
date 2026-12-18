@@ -48,6 +48,8 @@ from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.master_detail import MASTER_WIDTH
 from glossarion_mobile.ui.library import progress_model as pm
 from glossarion_mobile.ui.library.common import LibraryContext, icon_button, mode_badge
+from glossarion_mobile.ui.library.update_epub import (LABEL as UPDATE_EPUB_LABEL, TOOLTIP as UPDATE_EPUB_TOOLTIP,
+                                                      update_epub_flow, update_epub_reason)
 from glossarion_mobile.ui.screens.base import Screen
 
 __all__ = ["BOOK_TABS", "BookPageScreen", "GLOSSARY_RUN_KINDS", "TRANSLATION_RUN_KINDS", "job_for_book",
@@ -235,6 +237,9 @@ class BookPageScreen(Screen):
             # U9 (UI_SPEC §3.12): reload every tab from disk (the Chapters ⋯ and the Glossary tab have it too)
             item("⟳ Refresh", lambda: self.ctx.spawn(self.full_refresh()), ft.Icons.REFRESH),
             item("Clear saved raw link", lambda: self.ctx.spawn(self.clear_raw_link()), ft.Icons.LINK_OFF),
+            ft.PopupMenuItem(content=ft.Text(UPDATE_EPUB_LABEL, tooltip=UPDATE_EPUB_TOOLTIP), icon=ft.Icons.SYNC,
+                             on_click=lambda e: self.ctx.spawn(self.update_epub()), key="book-update-epub",
+                             disabled=update_epub_reason(self.book) is not None),
             item("Add to Series", self.add_to_series, ft.Icons.COLLECTIONS_BOOKMARK, self._series() is None),
             item("Delete", lambda: self.ctx.spawn(self.delete()), ft.Icons.DELETE_OUTLINE),
         ]
@@ -793,6 +798,16 @@ class BookPageScreen(Screen):
         if not self.service.has_job_kind("metadata"):
             return "Metadata translation is not available in this session"
         return None
+
+    async def update_epub(self) -> Any:
+        """⋯ › 🔄 Update EPUB…: a newer source EPUB (any name) for this book (``update_epub_flow``), then this
+        page's views are rebuilt from the new file (a fresh Progress Manager view, not a refresh of the old one's
+        spine) and the Library rescans."""
+        async def rebuilt(_result: Any) -> None:
+            self.progress = None
+            await self.full_refresh()
+
+        return await update_epub_flow(self.ctx, self.book, output_dir=self.workspace or None, on_updated=rebuilt)
 
     async def share(self) -> bool:
         """⋯ › ↗ Share: the book's file to another app (``LibraryContext.share_books``, as the card ⋯)."""

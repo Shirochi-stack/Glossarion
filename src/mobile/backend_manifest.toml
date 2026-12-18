@@ -63,6 +63,8 @@ modules = [
   # the Reader load them through services/library.SharedCore (importlib), hence listed here.
   "library_covers", "reader_doc", "live_stream", "progress_core", "progress_actions",
   "glossary_progress_core", "reader_overlay",
+  # Update EPUB (Library card ⋯ / Book ⋯): a newer source EPUB for a book, shared with the desktop buttons.
+  "source_update",
   # Interactive Images (the step after translation, its progress file and the CSS presets / preview the
   # desktop Progress Manager tab and the mobile Images tab share).
   "interactive_css_presets", "interactive_images_core", "interactive_images_media", "interactive_images_progress_core", "tts_core",
