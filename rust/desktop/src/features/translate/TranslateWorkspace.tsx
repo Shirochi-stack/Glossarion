@@ -17,6 +17,7 @@ import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { Modal } from "../../components/Modal";
 import { ReviewModal } from "../review/ReviewModal";
+import { canUpdateEpub, UPDATE_EPUB_LABEL, UPDATE_EPUB_TOOLTIP, useUpdateEpub } from "../library/UpdateEpub";
 
 type PillKey = "lang" | "chunk" | "context" | "glossary" | "temp" | "multipass" | "batch" | "run_menu" | "run_opts" | "log_menu" | null;
 
@@ -319,6 +320,7 @@ export function TranslateWorkspace() {
     );
   }, [books, activeBookPath]);
   const activeCoverUrl = api && activeBook?.cover_url ? api.assetUrl(activeBook.cover_url) : null;
+  const updateEpub = useUpdateEpub(api);
 
   const model = configModel(config);
   // "Lock Mouse Wheel" off: the wheel over the Model cell steps through the model list (model_mousewheel_locked)
@@ -618,6 +620,16 @@ export function TranslateWorkspace() {
                 >
                   <FolderOpen size={12} /> {activeBookPath ? "Change File…" : "Select File…"}
                 </button>
+                {canUpdateEpub(activeBook) && (
+                  <button
+                    type="button"
+                    onClick={() => updateEpub.start(activeBook)}
+                    title={UPDATE_EPUB_TOOLTIP}
+                    className="inline-flex items-center gap-1.5 rounded-[6px] border border-hairline bg-field px-2.5 py-1 font-medium text-fg/85 transition-colors hover:bg-card-hover"
+                  >
+                    <RefreshCw size={12} /> {UPDATE_EPUB_LABEL}
+                  </button>
+                )}
                 {activeBook?.output_folder && (
                   <button
                     type="button"
@@ -1869,6 +1881,8 @@ export function TranslateWorkspace() {
       </div>
 
       {reviewOpen && <ReviewModal onClose={() => setReviewOpen(false)} />}
+
+      {updateEpub.dialogs}
 
       {/* Full Model Selector & Provider Polling Modal */}
       {modelModalOpen && (

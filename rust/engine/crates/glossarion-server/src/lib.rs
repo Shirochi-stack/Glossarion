@@ -316,6 +316,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/library", get(list_library))
         .route("/api/library/import", post(import_library))
         .route("/api/library/book/{id}", delete(delete_book))
+        .route("/api/library/update-source/plan", post(plan_source_update))
+        .route("/api/library/update-source/apply", post(apply_source_update))
         .route("/api/epub/preview", get(epub_preview))
         .route("/api/epub/asset", get(epub_asset))
         .route("/api/glossary", get(get_glossary))
@@ -2250,6 +2252,71 @@ async fn delete_book(
         "library_dir": st.paths.library_dir,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateSourceBody {
+    /// The book's id, source path or output folder.
+    #[serde(default)]
+    book: String,
+    /// The newer EPUB (any name); absent: only the book-side refusals are checked (before the
+    /// file picker opens).
+    #[serde(default)]
+    new_path: Option<String>,
+}
+
+/// "🔄 Update EPUB…" (`source_update`): the refusal check (no `new_path`) or the confirmation
+/// summary. Nothing changes. A refusal answers 409 with the text to show.
+async fn plan_source_update(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<UpdateSourceBody>) -> Response {
+    use glossarion_translator::source_update as su;
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let book = match st.db.get_book(&body.book) {
+        Ok(Some(b)) => b,
+        _ => return err_resp(StatusCode::CONFLICT, su::REFUSE_NO_BOOK),
+    };
+    let jobs = st.jobs.clone();
+    let res = tokio::task::spawn_blocking(move || match body.new_path.filter(|p| !p.trim().is_empty()) {
+        None => match su::check_refusal(&book.source_path, None, !jobs.is_idle()) {
+            Some(msg) => Err(su::UpdateRefused(msg)),
+            None => Ok(json!({ "ok": true, "source_path": book.source_path })),
+        },
+        Some(new_path) => jobs.plan_source_update(&book, &new_path).map(|plan| json!({ "ok": true, "plan": plan })),
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(refused)) => err_resp(StatusCode::CONFLICT, refused.0),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// "🔄 Update EPUB…" after Update in the confirmation: the old source kept as `.bak`, the new file
+/// copied in under its name, the chapter rows following it. Answers the result and the new cards.
+async fn apply_source_update(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<UpdateSourceBody>) -> Response {
+    use glossarion_translator::source_update as su;
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let book = match st.db.get_book(&body.book) {
+        Ok(Some(b)) => b,
+        _ => return err_resp(StatusCode::CONFLICT, su::REFUSE_NO_BOOK),
+    };
+    let new_path = body.new_path.unwrap_or_default();
+    let st_bg = st.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        st_bg.jobs.apply_source_update(&book, &new_path).map(|result| {
+            let books = list_book_cards(&st_bg).unwrap_or_default();
+            json!({ "ok": true, "result": result, "books": books, "library_dir": st_bg.paths.library_dir })
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(refused)) => err_resp(StatusCode::CONFLICT, refused.0),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 fn read_translated_heading_cached(path: &Path) -> Option<String> {

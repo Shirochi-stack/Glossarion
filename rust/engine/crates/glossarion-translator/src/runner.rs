@@ -623,10 +623,34 @@ impl JobEngine {
         self.check_book_source_idle(book, crate::source_check::Hashing::Cached)
     }
 
+    /// No job runs (none current).
+    pub fn is_idle(&self) -> bool {
+        self.state.lock().map(|g| g.0.is_none()).unwrap_or(false)
+    }
+
+    /// "🔄 Update EPUB…" (`source_update`): the confirmation summary, after the chapter rows were
+    /// brought to the current source.
+    pub fn plan_source_update(&self, book: &BookRecord, new_path: &str) -> Result<crate::source_update::UpdatePlan, crate::source_update::UpdateRefused> {
+        self.check_book_source_idle(book, crate::source_check::Hashing::Cached);
+        crate::source_update::plan_update(&self.progress, book, new_path, !self.is_idle())
+    }
+
+    /// "🔄 Update EPUB…": the old source kept as `.bak`, the new file copied in under its name, the
+    /// chapter rows following its spine. Logged.
+    pub fn apply_source_update(&self, book: &BookRecord, new_path: &str) -> Result<crate::source_update::UpdateResult, crate::source_update::UpdateRefused> {
+        let res = crate::source_update::apply_update(&self.db, &self.progress, &self.config, book, new_path, !self.is_idle())?;
+        let r = &res.rows;
+        self.bus.log_stage("", &book.id, "source", "info", "source_update",
+            format!("🔄 Updated {} from {} (the old file is kept as {})", res.plan.old_name, res.plan.new_name, res.plan.backup_name), None);
+        self.bus.log_stage("", &book.id, "source", "info", "source_update",
+            format!("📚 Chapters matched to the new source: {} kept with their progress, {} new, {} no longer in the book", r.kept, r.added, r.removed), None);
+        Ok(res)
+    }
+
     /// The source check outside a run (the library list, the chapter list, the EPUB preview,
     /// re-adding the file): a changed source's chapters are read again only while no job runs.
     pub fn check_book_source_idle(&self, book: &BookRecord, hashing: crate::source_check::Hashing) -> Option<crate::source_check::SourceCheck> {
-        let idle = self.state.lock().map(|g| g.0.is_none()).unwrap_or(false);
+        let idle = self.is_idle();
         let check = crate::source_check::check_book_source_with(&self.db, &self.progress, &self.config, book, idle, hashing).ok()?;
         // (the preview asks on every page: only a refresh is worth a line)
         if check.rows.is_some() {

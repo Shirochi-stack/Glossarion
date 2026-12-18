@@ -822,6 +822,137 @@ async fn a_source_epub_replaced_under_the_same_name_shows_its_new_chapters_on_re
     mock_task.abort();
 }
 
+/// "🔄 Update EPUB…": chapters 1-3 of "novel 1-3.epub" translated, then "novel 1-5.epub" (another
+/// name) picked for the same book: the summary counts 3 kept and 2 new, Update keeps the old file as
+/// `.bak`, copies the new one in under the old name and the same book shows 5 chapters, the
+/// translated ones with their progress.
+#[tokio::test]
+async fn update_epub_gives_a_book_a_renamed_newer_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|_call, _idx| {
+        (StatusCode::OK, vec![], json_chat_reply("<p>Lin Feng walked on through the mist, step after step.</p>"), false)
+    });
+    let (mock_url, _calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-update-epub".to_string();
+    let (addr, server_task) = start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone()).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "delay": 0,
+            "api_key": "sk-update",
+            "multipass_mode": true,
+            "auto_glossary_mode": "no_glossary",
+            "enable_streaming": false,
+            "batch_translation": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let chapters = |n: usize| -> Vec<(String, String)> {
+        (1..=n).map(|i| (format!("第{i}章"), format!("<p>林风走了第{i}步。</p>"))).collect()
+    };
+    fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+        v.iter().map(|(t, b)| (t.as_str(), b.as_str())).collect()
+    }
+    let books_dir = tmp.path().join("books");
+    std::fs::create_dir_all(&books_dir).unwrap();
+    let epub = build_sample_epub(&books_dir, "novel 1-3.epub", as_refs(&chapters(3)));
+    let original = std::fs::read(&epub).unwrap();
+    client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+    let job: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "translate", "inputs": [epub.to_string_lossy()], "params": { "mode": "translate_only" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_for_job_state(&client, &base, &token, job["id"].as_str().unwrap(), &["done", "failed"]).await;
+    assert_eq!(done["state"], "done");
+
+    let get = |path: String| {
+        let (client, token) = (client.clone(), token.clone());
+        async move { client.get(path).bearer_auth(&token).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let post = |path: String, body: Value| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            let r = client.post(path).bearer_auth(&token).json(&body).send().await.unwrap();
+            (r.status(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let lib = get(format!("{base}/api/library")).await;
+    let book = lib["books"][0].clone();
+    let book_id = book["id"].as_str().unwrap().to_string();
+    let out_folder = PathBuf::from(book["output_folder"].as_str().unwrap());
+    let progress_url = format!("{base}/api/progress?folder={}", out_folder.to_string_lossy());
+    let before = get(progress_url.clone()).await;
+    let translated: Vec<(String, String, Value)> = before["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["key"] != "metadata.json")
+        .map(|c| (c["key"].as_str().unwrap().to_string(), c["output_file"].as_str().unwrap().to_string(), c["status"].clone()))
+        .collect();
+    assert_eq!(translated.len(), 3);
+
+    let plan_url = format!("{base}/api/library/update-source/plan");
+    // before the picker: the book can be updated
+    let (status, pre) = post(plan_url.clone(), json!({ "book": book_id })).await;
+    assert_eq!(status, StatusCode::OK, "{pre}");
+    // the current source itself is refused
+    let (status, same) = post(plan_url.clone(), json!({ "book": book_id, "new_path": epub.to_string_lossy() })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(same["error"], "The picked file is this book's current source EPUB. Pick the newer EPUB.");
+
+    let newer = build_sample_epub(&books_dir, "novel 1-5.epub", as_refs(&chapters(5)));
+    let (status, planned) = post(plan_url, json!({ "book": book_id, "new_path": newer.to_string_lossy() })).await;
+    assert_eq!(status, StatusCode::OK, "{planned}");
+    let plan = &planned["plan"];
+    assert_eq!((plan["old_chapters"].as_u64(), plan["new_chapters"].as_u64()), (Some(3), Some(5)), "{plan}");
+    assert_eq!((plan["kept"].as_u64(), plan["new"].as_u64(), plan["missing"].as_u64()), (Some(3), Some(2), Some(0)), "{plan}");
+    assert!(plan["text"].as_str().unwrap().contains("Current file: novel 1-3.epub (3 chapters)\nNew file: novel 1-5.epub (5 chapters)"));
+    assert!(!books_dir.join("novel 1-3.epub.bak").exists(), "the plan changed a file");
+
+    let (status, applied) =
+        post(format!("{base}/api/library/update-source/apply"), json!({ "book": book_id, "new_path": newer.to_string_lossy() })).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["result"]["message"], "Updated novel 1-3.epub from novel 1-5.epub.\nThe old file is kept as novel 1-3.epub.bak.");
+    assert_eq!(std::fs::read(books_dir.join("novel 1-3.epub.bak")).unwrap(), original);
+    assert_eq!(std::fs::read(&epub).unwrap(), std::fs::read(&newer).unwrap());
+    let cards = applied["books"].as_array().unwrap();
+    assert_eq!(cards.len(), 1, "a second book appeared");
+    assert_eq!(cards[0]["total_chapters"], 5);
+    assert_eq!(cards[0]["output_folder"], book["output_folder"]);
+
+    let after = get(progress_url).await;
+    let rows: Vec<&Value> = after["chapters"].as_array().unwrap().iter().filter(|c| c["key"] != "metadata.json").collect();
+    assert_eq!(rows.len(), 5);
+    for (key, output_file, status) in &translated {
+        let row = rows.iter().find(|r| r["key"] == key.as_str()).expect("a translated chapter lost its row");
+        assert_eq!(&row["status"], status);
+        assert_eq!(row["output_file"], output_file.as_str());
+        assert!(out_folder.join(output_file).is_file());
+    }
+    assert_eq!(rows.iter().filter(|r| r["status"] == "pending").count(), 2);
+
+    server_task.abort();
+    mock_task.abort();
+}
+
 #[tokio::test]
 async fn flow3_single_pass_inline_glossary_updates_realtime_between_chapters() {
     let tmp = tempfile::tempdir().unwrap();

@@ -105,6 +105,8 @@ export async function pickPaths(options: {
   multiple?: boolean;
   title?: string;
   filters?: Array<{ name: string; extensions: string[] }>;
+  /** The folder the dialog starts in. */
+  defaultPath?: string;
 }): Promise<string[]> {
   if (!isTauri()) return [];
   try {
@@ -114,6 +116,7 @@ export async function pickPaths(options: {
       multiple: options.multiple ?? false,
       title: options.title,
       filters: options.directory ? undefined : options.filters,
+      ...(options.defaultPath ? { defaultPath: options.defaultPath } : {}),
     });
     return picked ? ([] as string[]).concat(picked) : [];
   } catch {
