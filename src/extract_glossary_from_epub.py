@@ -4253,8 +4253,9 @@ def trim_context_history(history: List[Dict], limit: int, rolling_window: bool =
     api_type = os.getenv("API_TYPE", "gemini").lower()
     
     # Check for models that support thought signatures
+    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
     is_thought_signature_model = (
-        "gemini-3" in model or 
+        "gemini-3" in model or uses_gemini_thinking_level(model) or
         "gemini-exp-1206" in model or
         "gemini-2.0-flash-thinking" in model or
         (api_type == "vertex" and "thinking" in model)  # Vertex AI thinking models
@@ -11087,7 +11088,8 @@ def main(log_callback=None, stop_callback=None):
                     
                     # Check if we're using Gemini 3 (natural conversation format)
                     model = os.getenv("MODEL", "gemini-2.0-flash").lower()
-                    is_gemini_3 = "gemini-3" in model or "gemini-exp-1206" in model
+                    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                    is_gemini_3 = "gemini-3" in model or "gemini-exp-1206" in model or uses_gemini_thinking_level(model)
                     
                     if is_gemini_3:
                         # For Gemini 3, context_msgs is the natural conversation history
@@ -11200,7 +11202,9 @@ def main(log_callback=None, stop_callback=None):
                             
                             # Check if we're using Gemini 3 (natural conversation format)
                             model = os.getenv("MODEL", "gemini-2.0-flash").lower()
-                            is_gemini_3 = "gemini-3" in model or "gemini-exp-1206" in model
+                            from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                            is_gemini_3 = ("gemini-3" in model or "gemini-exp-1206" in model
+                                           or uses_gemini_thinking_level(model))
                             
                             if is_gemini_3:
                                 # For Gemini 3, context_msgs is the natural conversation history

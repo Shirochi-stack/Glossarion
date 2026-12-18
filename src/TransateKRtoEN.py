@@ -10824,7 +10824,9 @@ class BatchTranslationProcessor:
                         include_source = os.getenv("INCLUDE_SOURCE_IN_HISTORY", "0") == "1"
 
                         model_lower = getattr(self.config, 'MODEL', '').lower()
-                        is_gemini_3 = ('gemini-3' in model_lower) or ('gemini-exp-' in model_lower)
+                        from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                        is_gemini_3 = (('gemini-3' in model_lower) or ('gemini-exp-' in model_lower)
+                                       or uses_gemini_thinking_level(model_lower))
 
                         if is_gemini_3:
                             # Preserve raw content (thought signatures) and reconstruct text when missing
@@ -32449,7 +32451,9 @@ def main(log_callback=None, stop_callback=None):
 
                     include_source = os.getenv("INCLUDE_SOURCE_IN_HISTORY", "0") == "1"
                     model_name = getattr(config, 'MODEL', '').lower()
-                    is_gemini_3 = ('gemini-3' in model_name) or ('gemini-exp-' in model_name)
+                    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                    is_gemini_3 = (('gemini-3' in model_name) or ('gemini-exp-' in model_name)
+                                   or uses_gemini_thinking_level(model_name))
 
                     memory_msgs = []
                     if is_gemini_3:

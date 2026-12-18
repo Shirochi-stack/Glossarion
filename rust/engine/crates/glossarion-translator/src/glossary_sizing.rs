@@ -228,6 +228,8 @@ pub fn save_history(path: &Path, history: &[ChatMessage]) -> std::io::Result<()>
 pub fn is_thought_signature_model(model_spec: &str) -> bool {
     let m = model_spec.to_lowercase();
     m.contains("gemini-3")
+        // Gemini 4, unnumbered ids (gemini-helium) and the rest of the level-based models
+        || glossarion_providers::long_decode::uses_thinking_level(&m)
         || m.contains("gemini-exp-1206")
         || m.contains("gemini-2.0-flash-thinking")
         || (m.starts_with("vertex/") && m.contains("thinking"))
@@ -276,6 +278,17 @@ pub fn context_messages(history: &[ChatMessage], limit: i64, model_spec: &str) -
 mod tests {
     use super::*;
     use glossarion_core::db::Db;
+
+    #[test]
+    fn thought_signature_models_include_gemini_4_and_unnumbered_ids() {
+        for model in ["gemini-3-flash", "antigravity-gemini-3-flash", "gemini-4-argon", "vertex/gemini-4-neon",
+                      "gemini-helium", "gemini-exp-1206"] {
+            assert!(is_thought_signature_model(model), "{model}");
+        }
+        for model in ["gemini-2.5-pro", "gemini-pro", "gpt-4o"] {
+            assert!(!is_thought_signature_model(model), "{model}");
+        }
+    }
 
     fn cfg(pairs: &[(&str, Value)]) -> ConfigStore {
         let c = ConfigStore::new(Db::open_in_memory().unwrap());
