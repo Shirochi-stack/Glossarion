@@ -621,4 +621,84 @@ describe("Add additional art", () => {
     fireEvent.click((await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement);
     await waitFor(() => expect(screen.getByTestId("card-status-Mira").textContent).toBe("done"), { timeout: 3000 });
   });
+
+  it("keeps the scroll position: card buttons park the focus, the visible card stays when heights above change", async () => {
+    // a fake layout: the cards list scrolls itself (300 px tall), cards stacked by their heights
+    const heights: Record<string, number> = { Mira: 300, Kael: 200, Tomas: 200 };
+    let scrollTop = 0;
+    const rect = (top: number, height: number) => ({ top, bottom: top + height, left: 0, right: 400, width: 400, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === "character-cards") return rect(0, 300);
+      const name = this.dataset.card;
+      if (!name) return rect(0, 0);
+      let top = -scrollTop;
+      for (const n of ["Mira", "Kael", "Tomas"]) {
+        if (n === name) break;
+        top += heights[n];
+      }
+      return rect(top, heights[name]);
+    });
+    try {
+      const api = setup();
+      await screen.findByTestId("additional-art-Mira");
+      const list = screen.getByTestId("character-cards");
+      list.style.overflowY = "auto";
+      Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => 2000 });
+      Object.defineProperty(list, "clientHeight", { configurable: true, get: () => 300 });
+      Object.defineProperty(list, "scrollTop", { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v; } });
+
+      // Mira under the pointer: clicking her button keeps everything where it is and parks the focus on the list
+      scrollTop = 100;
+      fireEvent.scroll(list);
+      fireEvent.mouseMove(screen.getByTestId("card-row-Mira"), { clientX: 50, clientY: 150 });
+      const mira = button("Mira")!;
+      mira.focus();
+      heights.Mira = 320; // her status line appears under her head
+      fireEvent.click(mira);
+      expect(document.activeElement).toBe(list);
+      await waitFor(() => expect(mira.disabled).toBe(true));
+      expect(api.interactiveAdditionalArt).toHaveBeenCalled();
+      expect(scrollTop).toBe(100);
+
+      // no pointer: Tomas (the first card whose top shows) stays put when Mira, above the view, grows by 100
+      fireEvent.mouseLeave(list);
+      scrollTop = 350;
+      fireEvent.scroll(list);
+      expect(screen.getByTestId("card-Tomas").getBoundingClientRect().top).toBe(170);
+      heights.Mira = 420;
+      act(() => useSettings.setState({ config: { interactive_images_reference_sheets: 2 } }));
+      expect(scrollTop).toBe(450);
+      expect(screen.getByTestId("card-Tomas").getBoundingClientRect().top).toBe(170);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("Characters layout", () => {
+  it("puts Which Characters, Pick characters and the art style left, the cards and Add character right", async () => {
+    useSettings.setState({ api: makeApi() as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel whichCharacters={{ title: "Which Characters", rows: <div data-testid="which-row">Max Characters</div> }} />);
+    const cards = await screen.findByTestId("characters-cards-column");
+    const settings = screen.getByTestId("characters-settings-column");
+    const which = screen.getByTestId("which-characters");
+    expect(settings.contains(which)).toBe(true);
+    expect(which.textContent).toContain("Which Characters");
+    expect(which.contains(screen.getByTestId("which-row"))).toBe(true);
+    expect(which.contains(screen.getByRole("button", { name: "☑ Pick characters…" }))).toBe(true);
+    expect(which.contains(screen.getByTestId("pick-state"))).toBe(true);
+    expect(settings.contains(screen.getByLabelText("Art style reference"))).toBe(true);
+    expect(cards.contains(screen.getByTestId("card-Mira"))).toBe(true);
+    expect(cards.contains(screen.getByLabelText("New character"))).toBe(true);
+    expect(settings.contains(screen.getByTestId("card-Mira"))).toBe(false);
+  });
+
+  it("shows the Which Characters settings before a book is open", () => {
+    useSettings.setState({ api: makeApi() as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "", currentJob: null });
+    render(<InteractiveImagesPanel whichCharacters={{ title: "Which Characters", rows: <div data-testid="which-row">Max Characters</div> }} />);
+    expect(screen.getByTestId("which-row")).toBeTruthy();
+    expect(screen.getByText("Open a book in the library first.")).toBeTruthy();
+  });
 });
