@@ -21,17 +21,19 @@
 * ``BackupBrowserDialog`` - Other Settings' Config Backup Manager window (a newest-first list with
   Restore Selected / Create New Backup / Open Folder / Delete Selected / Close) for any set of backups;
   also the Glossary Editor's Restore Backup.
+* ``FlowLayout`` / ``FlowRow`` - a wrapping row (the EPUB Library's tag chips and Book Details rows, the
+  Interactive Images character cards' controls).
 """
 
 import html
 import os
 import time
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QRect, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QInputMethodEvent, QPainter, QPen, QPixmap,
                            QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTransform)
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QLabel,
-                               QLineEdit, QMessageBox, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
+                               QLayout, QLineEdit, QMessageBox, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 # Context menus without the empty icon gutter (Progress Manager rows, the QA scanner's glossary
@@ -1302,3 +1304,116 @@ def open_qa_prompt_editor(parent, title, label, text, default, on_save, *, role=
     playout.addLayout(btn_row)
     prompt_dlg.show()
     return prompt_dlg
+
+
+class FlowLayout(QLayout):
+    """Compact wrapping layout used by metadata tag chips and the Book Details action / chapter header rows
+    (EPUB Library) and the Interactive Images character cards (hidden widgets take no room)."""
+
+    def __init__(self, parent=None, horizontal_spacing=8, vertical_spacing=8):
+        super().__init__(parent)
+        self._items = []
+        self._horizontal_spacing = int(horizontal_spacing)
+        self._vertical_spacing = int(vertical_spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, max(0, int(width)), 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
+        left, top, right, bottom = self.getContentsMargins()
+        return size + QSize(left + right, top + bottom)
+
+    def _do_layout(self, rect, test_only):
+        left, top, right, bottom = self.getContentsMargins()
+        available = rect.adjusted(left, top, -right, -bottom)
+        x = available.x()
+        y = available.y()
+        line_height = 0
+        line = []   # (item, x, hint) of the current line: placed centred on the line's height
+
+        def place_line():
+            if not test_only:
+                for line_item, line_x, line_hint in line:
+                    offset = (line_height - line_hint.height()) // 2
+                    line_item.setGeometry(QRect(QPoint(line_x, y + offset), line_hint))
+            line.clear()
+
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            hint = item.sizeHint().expandedTo(item.minimumSize())
+            next_x = x + hint.width()
+            if (line_height > 0
+                    and next_x > available.right() + 1):
+                place_line()
+                x = available.x()
+                y += line_height + self._vertical_spacing
+                next_x = x + hint.width()
+                line_height = 0
+
+            line.append((item, x, hint))
+            x = next_x + self._horizontal_spacing
+            line_height = max(line_height, hint.height())
+        place_line()
+
+        return max(0, y + line_height - rect.y() + bottom)
+
+
+class FlowRow(QWidget):
+    """A row of buttons in a :class:`FlowLayout` that asks for the height of its lines at its current width.
+    (A box layout inside a box layout uses the size hint, which Qt computes for the narrowest wrap: empty
+    space under the row.)"""
+
+    def __init__(self, horizontal_spacing=8, vertical_spacing=8, parent=None):
+        super().__init__(parent)
+        self.flow = FlowLayout(self, horizontal_spacing=horizontal_spacing, vertical_spacing=vertical_spacing)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)   # exactly the lines' height, no spare room
+        self._last_height = -1
+
+    def _height(self):
+        width = self.width()
+        return self.flow.heightForWidth(width) if width > 0 else self.flow.minimumSize().height()
+
+    def sizeHint(self):
+        return QSize(self.flow.minimumSize().width(), self._height())
+
+    def minimumSizeHint(self):
+        return QSize(self.flow.minimumSize().width(), self._height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = self._height()
+        if height != self._last_height:
+            self._last_height = height
+            self.updateGeometry()
