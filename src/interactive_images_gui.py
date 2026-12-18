@@ -2405,9 +2405,12 @@ class _PictureStrip(QListWidget):
         self.setSelectionMode(QAbstractItemView.SingleSelection)
         self.setFocusPolicy(Qt.NoFocus)   # a click never moves the keyboard focus (the list keeps its scroll place)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setFrameShape(QFrame.NoFrame)
-        self.setFixedHeight(PORTRAIT[1] + 16)
+        # room for a sideways scroll bar under the pictures when they do not fit the card
+        self.setFixedHeight(PORTRAIT[1] + 16 + self.horizontalScrollBar().sizeHint().height())
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.setStyleSheet("QListWidget { background: transparent; } "
                            "QListWidget::item { background-color: #2a2d33; border: 1px solid #3a4555; "
                            "border-radius: 3px; padding: 1px; color: #9aa0a6; } "
@@ -2419,8 +2422,9 @@ class _PictureStrip(QListWidget):
         return [self.item(i).data(Qt.UserRole) for i in range(self.count())]
 
     def fit_width(self):
-        """As wide as its pictures (the profile box takes the rest)."""
-        self.setFixedWidth(max(1, self.count()) * (PORTRAIT[0] + 14) + 4)
+        """At most as wide as its pictures; narrower cards scroll it sideways (the profile box sits below)."""
+        self.setMinimumWidth(PORTRAIT[0] + 18)
+        self.setMaximumWidth(max(1, self.count()) * (PORTRAIT[0] + 14) + 4)
 
 
 _CARD_STYLE = ("QFrame#character_card { background-color: #252526; border: 1px solid #3a4555; "
@@ -2644,28 +2648,33 @@ class CharacterCard(QFrame):
         layout = QVBoxLayout(details)
         layout.setContentsMargins(22, 2, 0, 0)
         layout.setSpacing(4)
-        body = QHBoxLayout()
-        body.setSpacing(10)
+        # the pictures get their own row (it scrolls sideways when they do not fit), the profile the full width below
+        body = QVBoxLayout()
+        body.setSpacing(6)
+        pictures = QHBoxLayout()
+        pictures.setSpacing(10)
         # every picture in the card's order: click opens the viewer, drag reorders, right-click for the sheet actions
         self._thumbs = _PictureStrip()
         self._thumbs.itemClicked.connect(lambda item: editor.open_picture(self.name, item.data(Qt.UserRole)))
         self._thumbs.customContextMenuRequested.connect(self._picture_menu)
         self._thumbs.reordered.connect(lambda rels: editor.pictures.set_order(self.name, rels))
-        body.addWidget(self._thumbs, 0, Qt.AlignTop)
+        pictures.addWidget(self._thumbs, 1, Qt.AlignTop)
         self._no_art = QLabel(NO_IMAGE_HINT)
         self._no_art.setWordWrap(True)
         self._no_art.setFixedSize(PORTRAIT[0], PORTRAIT[1])
         self._no_art.setAlignment(Qt.AlignCenter)
         self._no_art.setStyleSheet("color: #6b7280; background-color: #1e1e1e; border: 1px dashed #3a4555; "
                                    "border-radius: 3px;")
-        body.addWidget(self._no_art, 0, Qt.AlignTop)
+        pictures.addWidget(self._no_art, 0, Qt.AlignTop)
+        pictures.addStretch(0)
+        body.addLayout(pictures)
         self._profile = QPlainTextEdit()
         self._profile.setPlaceholderText("No profile yet: Generate profile writes one from the translated chapters, "
                                          "or type your own")
         self._profile.setToolTip(PROFILE_BOX_TOOLTIP)
-        self._profile.setMinimumHeight(74)
-        self._profile.setMaximumHeight(120)
-        body.addWidget(self._profile, 1)
+        self._profile.setMinimumHeight(110)
+        self._profile.setMaximumHeight(240)
+        body.addWidget(self._profile)
         # no Save button: the text is saved as your own once the typing pauses (and when the card folds)
         self._autosave_timer = QTimer(details)
         self._autosave_timer.setSingleShot(True)
