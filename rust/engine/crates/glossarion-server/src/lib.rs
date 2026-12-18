@@ -1664,7 +1664,20 @@ async fn list_library(State(st): State<AppState>, headers: HeaderMap) -> Respons
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    match list_book_cards(&st) {
+    // a source EPUB replaced under the same name: its chapter list follows it before the cards are
+    // made (a reload, Ctrl+R, shows the new chapters; translated ones keep their progress)
+    let st_bg = st.clone();
+    let cards = tokio::task::spawn_blocking(move || {
+        if let Ok(books) = st_bg.db.list_books() {
+            for b in &books {
+                st_bg.jobs.check_book_source_idle(b, glossarion_translator::source_check::Hashing::Quick);
+            }
+        }
+        list_book_cards(&st_bg)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!(e.to_string())));
+    match cards {
         Ok(books) => Json(json!({
             "books": books,
             "library_dir": st.paths.library_dir,
@@ -1901,6 +1914,15 @@ async fn import_library(
             .unwrap_or_default();
         if ext == "epub" {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
+                // the file added again (replaced under the same name): every byte is checked and a
+                // changed source's chapter list follows it, keeping the translated chapters
+                {
+                    let (jobs, b) = (st.jobs.clone(), existing.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        jobs.check_book_source_idle(&b, glossarion_translator::source_check::Hashing::Fresh)
+                    })
+                    .await;
+                }
                 selected_path = Some(existing.source_path);
                 skipped.push(raw_path);
                 continue;
@@ -3148,6 +3170,8 @@ async fn get_progress(
         let Some(book) = st_bg.db.get_book(&book_ref)? else {
             return Ok(None);
         };
+        // a replaced source EPUB: the chapter list follows its spine (not while a job runs)
+        st_bg.jobs.check_book_source_idle(&book, glossarion_translator::source_check::Hashing::Cached);
         let (mut summary, chapters) = st_bg.progress.list_chapters(&book.id)?;
         let g_prog = st_bg
             .glossary

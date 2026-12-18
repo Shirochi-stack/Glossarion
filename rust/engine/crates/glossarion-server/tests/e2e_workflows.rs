@@ -709,6 +709,119 @@ async fn flow2_translate_only_no_glossary_skips_extract_and_refine() {
     mock_task.abort();
 }
 
+/// The source EPUB replaced under the same name and path with a longer one (chapters 1-3 translated,
+/// then the 1-5 edition): reloading the app (Ctrl+R re-reads the library and the chapter list) shows
+/// the new chapters, and the translated ones keep their progress and output files.
+#[tokio::test]
+async fn a_source_epub_replaced_under_the_same_name_shows_its_new_chapters_on_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|_call, _idx| {
+        (StatusCode::OK, vec![], json_chat_reply("<p>Lin Feng walked on through the mist, step after step.</p>"), false)
+    });
+    let (mock_url, _calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-replaced-source".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "delay": 0,
+            "api_key": "sk-replaced",
+            "multipass_mode": true,
+            "auto_glossary_mode": "no_glossary",
+            "enable_streaming": false,
+            "batch_translation": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let chapters = |n: usize| -> Vec<(String, String)> {
+        (1..=n).map(|i| (format!("第{i}章"), format!("<p>林风走了第{i}步。</p>"))).collect()
+    };
+    fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+        v.iter().map(|(t, b)| (t.as_str(), b.as_str())).collect()
+    }
+    let first = chapters(3);
+    let epub = build_sample_epub(tmp.path(), "novel.epub", as_refs(&first));
+    client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+    let job: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "kind": "translate",
+            "inputs": [epub.to_string_lossy()],
+            "params": { "mode": "translate_only" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_for_job_state(&client, &base, &token, job["id"].as_str().unwrap(), &["done", "failed"]).await;
+    assert_eq!(done["state"], "done");
+
+    let get = |path: String| {
+        let (client, token) = (client.clone(), token.clone());
+        async move { client.get(path).bearer_auth(&token).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let lib = get(format!("{base}/api/library")).await;
+    let book = lib["books"][0].clone();
+    assert_eq!(book["total_chapters"], 3, "{book}");
+    let out_folder = PathBuf::from(book["output_folder"].as_str().unwrap());
+    let progress_url = format!("{base}/api/progress?folder={}", out_folder.to_string_lossy());
+    let before = get(progress_url.clone()).await;
+    // (the mock's replies are flagged by QA: what counts is that nothing about them changes)
+    let translated: Vec<(String, String, Value, Value)> = before["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["key"] != "metadata.json")
+        .map(|c| (c["key"].as_str().unwrap().to_string(), c["output_file"].as_str().unwrap().to_string(), c["status"].clone(), c["qa_failed"].clone()))
+        .collect();
+    assert_eq!(translated.len(), 3);
+    assert!(translated.iter().all(|(_, _, status, _)| status != "pending"));
+
+    // the 1-5 edition replaces the file under the same name and path
+    let longer = chapters(5);
+    build_sample_epub(tmp.path(), "novel.epub", as_refs(&longer));
+
+    // the reload: the library cards first, then the chapter list
+    let lib = get(format!("{base}/api/library")).await;
+    assert_eq!(lib["books"].as_array().unwrap().len(), 1);
+    assert_eq!(lib["books"][0]["total_chapters"], 5, "the library card still shows the old chapter count");
+    assert_eq!(lib["books"][0]["completed_chapters"], book["completed_chapters"]);
+    assert_eq!(lib["books"][0]["failed_chapters"], book["failed_chapters"]);
+    let after = get(progress_url).await;
+    let rows: Vec<&Value> = after["chapters"].as_array().unwrap().iter().filter(|c| c["key"] != "metadata.json").collect();
+    assert_eq!(rows.len(), 5, "the chapter list does not show the new chapters");
+    for (key, output_file, status, qa_failed) in &translated {
+        let row = rows.iter().find(|r| r["key"] == key.as_str()).expect("a translated chapter lost its row");
+        assert_eq!(&row["status"], status);
+        assert_eq!(&row["qa_failed"], qa_failed);
+        assert_eq!(row["output_file"], output_file.as_str());
+        assert!(out_folder.join(output_file).is_file(), "{output_file} is gone");
+    }
+    assert_eq!(rows.iter().filter(|r| r["status"] == "pending").count(), 2);
+
+    server_task.abort();
+    mock_task.abort();
+}
+
 #[tokio::test]
 async fn flow3_single_pass_inline_glossary_updates_realtime_between_chapters() {
     let tmp = tempfile::tempdir().unwrap();

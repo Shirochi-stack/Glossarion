@@ -597,7 +597,8 @@ impl JobEngine {
     async fn check_source_inline(&self, job_id: &str, book: &BookRecord) -> Option<crate::source_check::SourceCheck> {
         let (db, progress, config, b) = (self.db.clone(), self.progress.clone(), self.config.clone(), book.clone());
         let res = tokio::task::spawn_blocking(move || {
-            crate::source_check::check_book_source(&db, &progress, &config, &b, true)
+            // every byte, as PySide6 hashes the source on every run
+            crate::source_check::check_book_source_with(&db, &progress, &config, &b, true, crate::source_check::Hashing::Fresh)
         })
         .await;
         match res {
@@ -619,8 +620,14 @@ impl JobEngine {
     /// The EPUB preview's check (no job of its own): the same as [`Self::check_source_inline`], but
     /// while a job runs a changed source is only reported, never refreshed under it.
     pub fn check_book_source_for_preview(&self, book: &BookRecord) -> Option<crate::source_check::SourceCheck> {
+        self.check_book_source_idle(book, crate::source_check::Hashing::Cached)
+    }
+
+    /// The source check outside a run (the library list, the chapter list, the EPUB preview,
+    /// re-adding the file): a changed source's chapters are read again only while no job runs.
+    pub fn check_book_source_idle(&self, book: &BookRecord, hashing: crate::source_check::Hashing) -> Option<crate::source_check::SourceCheck> {
         let idle = self.state.lock().map(|g| g.0.is_none()).unwrap_or(false);
-        let check = crate::source_check::check_book_source(&self.db, &self.progress, &self.config, book, idle).ok()?;
+        let check = crate::source_check::check_book_source_with(&self.db, &self.progress, &self.config, book, idle, hashing).ok()?;
         // (the preview asks on every page: only a refresh is worth a line)
         if check.rows.is_some() {
             for (level, line) in check.log_lines() {

@@ -55,26 +55,22 @@ pub fn source_epub_content_fingerprint(path: &Path) -> Option<SourceFingerprint>
     Some(SourceFingerprint { algorithm: "sha256".into(), sha256: format!("{:x}", hasher.finalize()), size: total })
 }
 
-type CacheKey = (PathBuf, Option<SystemTime>, u64);
+/// A file version: path, modification time, creation time and size.
+type CacheKey = (PathBuf, Option<SystemTime>, Option<SystemTime>, u64);
+type Cache = Mutex<Option<HashMap<PathBuf, (CacheKey, SourceFingerprint)>>>;
 
-/// [`source_epub_content_fingerprint`], hashed once per file version (path, modification time and
-/// size, as PySide6 caches the source's chapter titles): the EPUB preview asks on every page.
-pub fn cached_source_fingerprint(path: &Path) -> Option<SourceFingerprint> {
-    static CACHE: Mutex<Option<HashMap<PathBuf, (CacheKey, SourceFingerprint)>>> = Mutex::new(None);
+static CACHE: Cache = Mutex::new(None);
+
+fn cache_key(path: &Path) -> Option<(PathBuf, CacheKey)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let key: CacheKey = (abs.clone(), meta.modified().ok(), meta.len());
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((k, fp)) = guard.as_ref().and_then(|m| m.get(&abs)) {
-            if *k == key {
-                return Some(fp.clone());
-            }
-        }
-    }
-    let fp = source_epub_content_fingerprint(path)?;
+    Some((abs.clone(), (abs, meta.modified().ok(), meta.created().ok(), meta.len())))
+}
+
+fn remember(abs: PathBuf, key: CacheKey, fp: &SourceFingerprint) {
     if let Ok(mut guard) = CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if map.len() > 64 {
@@ -82,6 +78,33 @@ pub fn cached_source_fingerprint(path: &Path) -> Option<SourceFingerprint> {
         }
         map.insert(abs, (key, fp.clone()));
     }
+}
+
+/// The fingerprint already hashed for this version of the file, without reading it.
+pub fn peek_cached_source_fingerprint(path: &Path) -> Option<SourceFingerprint> {
+    let (abs, key) = cache_key(path)?;
+    let guard = CACHE.lock().ok()?;
+    let (k, fp) = guard.as_ref()?.get(&abs)?;
+    (*k == key).then(|| fp.clone())
+}
+
+/// [`source_epub_content_fingerprint`], hashed once per file version (path, modification time,
+/// creation time and size, as PySide6 caches the source's chapter titles): the EPUB preview and the
+/// chapter list ask often.
+pub fn cached_source_fingerprint(path: &Path) -> Option<SourceFingerprint> {
+    if let Some(fp) = peek_cached_source_fingerprint(path) {
+        return Some(fp);
+    }
+    fresh_source_fingerprint(path)
+}
+
+/// [`source_epub_content_fingerprint`] read from every byte now, whatever the cache holds (PySide6
+/// hashes the source on every run: a file replaced with one of the same size and modification time
+/// is noticed too). The cache takes the new value.
+pub fn fresh_source_fingerprint(path: &Path) -> Option<SourceFingerprint> {
+    let (abs, key) = cache_key(path)?;
+    let fp = source_epub_content_fingerprint(path)?;
+    remember(abs, key, &fp);
     Some(fp)
 }
 
@@ -134,6 +157,24 @@ mod tests {
             r#"{"algorithm":"sha256","sha256":"357b488fc026b2742b8c1d92a797b4f5d0bbf4e56137500da34524f63324e881","size":803}"#
         );
         assert!(source_epub_content_fingerprint(&tmp.path().join("missing.epub")).is_none());
+    }
+
+    #[test]
+    fn a_fresh_fingerprint_sees_a_same_size_replacement_with_the_old_modification_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("same.epub");
+        std::fs::write(&path, b"PK\x03\x04 version one").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let first = cached_source_fingerprint(&path).unwrap();
+        assert_eq!(peek_cached_source_fingerprint(&path), Some(first.clone()));
+        // replaced in place: same size, its modification time put back (as an unzip or copy keeps it)
+        std::fs::write(&path, b"PK\x03\x04 version two").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        let fresh = fresh_source_fingerprint(&path).unwrap();
+        assert!(!fresh.same_as(&first));
+        assert_eq!(fresh, source_epub_content_fingerprint(&path).unwrap());
+        // the cache took the new value
+        assert_eq!(cached_source_fingerprint(&path), Some(fresh));
     }
 
     #[test]
