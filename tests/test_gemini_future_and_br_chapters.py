@@ -15,9 +15,22 @@ import grpc_gemini_client as grpc_client
     ("gemini-3-flash", True), ("gemini-4-pro", True),
     ("or/google/gemini-10-flash", True), ("models/gemini-3.6-flash", True),
     ("gemini-2.5-pro", False), ("gemma-4", False), ("notgemini-4-pro", False),
+    # named by a word instead of a number (owner 2026-12-19: handled like Gemini 3+)
+    ("gemini-helium", True), ("models/gemini-helium-preview", True), ("vertex/gemini-helium@001", True),
+    # the older unnumbered names are not a new generation
+    ("gemini-pro", False), ("gemini-pro-vision", False), ("gemini-flash-latest", False),
+    ("gemini-exp-1206", False), ("gemini-embedding-001", False),
 ])
 def test_generation_detection(model, expected):
     assert uses_gemini_thinking_level(model) is expected
+
+
+def test_unnumbered_gemini_levels_and_sampling():
+    from gemini_policy import gemini_supported_thinking_levels, gemini_thinking_level
+    assert gemini_supported_thinking_levels("gemini-helium") == ("low", "medium", "high")
+    assert gemini_thinking_level("gemini-helium", "xhigh") == "high"
+    assert gemini_ignores_sampling("gemini-helium") is True
+    assert gemini_ignores_sampling("gemini-pro") is False
 
 
 def test_nested_sampling_fields_are_omitted():

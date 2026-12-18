@@ -76,10 +76,27 @@ def _gemini_model_id(model) -> str:
     return text.strip()
 
 
+#: First words of Gemini ids that carry no version number but are not a new generation: the 1.0 names, the
+#: ``-latest`` aliases (gemini-flash-latest, …), experimental, embedding, Live, Nano and robotics ids.
+_GEMINI_UNNUMBERED_OLD_WORDS = frozenset((
+    "pro", "flash", "ultra", "nano", "exp", "experimental", "embedding", "live", "robotics", "diffusion"))
+
+
+def is_unnumbered_gemini(model) -> bool:
+    """A Gemini id named by a word instead of a version number (``gemini-helium``), not one of the older
+    unnumbered families (:data:`_GEMINI_UNNUMBERED_OLD_WORDS`). These are handled like Gemini 3 and later:
+    thinking levels, and no temperature / top_p / top_k."""
+    import re
+    match = re.fullmatch(r"gemini-([a-z]+)(?:-[a-z0-9.-]*)?", _gemini_model_id(model))
+    return bool(match) and match.group(1) not in _GEMINI_UNNUMBERED_OLD_WORDS
+
+
 def uses_gemini_thinking_level(model) -> bool:
-    """Gemini 3 and all later numbered generations, and the gemini-robotics-er models, use levels, not budgets."""
+    """Gemini 3 and all later numbered generations, Gemini ids named by a word (``gemini-helium``) and the
+    gemini-robotics-er models use levels, not budgets."""
     version = _gemini_version(model)
-    return bool(version and version[0] >= 3) or _gemini_model_id(model).startswith("gemini-robotics-er-")
+    return (bool(version and version[0] >= 3) or is_unnumbered_gemini(model)
+            or _gemini_model_id(model).startswith("gemini-robotics-er-"))
 
 
 GEMINI_THINKING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh')
@@ -306,7 +323,7 @@ def gemini_supported_thinking_levels(model) -> tuple:
     # not in the table: the family rules the table follows
     if name.startswith("gemini-robotics-er-"):
         return ("minimal", "low", "medium", "high")
-    version = _gemini_version(name)
+    version = _gemini_version(name) or (4, 0)   # an unnumbered id (gemini-helium) follows the newest family
     if version[0] >= 4:
         return ("low", "medium", "high", "xhigh") if ("neon" in name or "hydrogen" in name) else ("low", "medium", "high")
     if "image" in name and "flash-lite" in name:
@@ -377,9 +394,10 @@ def split_system_messages(messages):
 
 def gemini_ignores_sampling(model) -> bool:
     """Gemini 3.5 and later ignore temperature, top_p and top_k (deprecated 2026-07-21; Gemini 4
-    Argon: "If provided, they are ignored"). Gemini 3 and 3.1 still use them."""
+    Argon: "If provided, they are ignored"), and so do Gemini ids named by a word (``gemini-helium``).
+    Gemini 3 and 3.1 still use them."""
     version = _gemini_version(model)
-    return bool(version and version >= (3, 5))
+    return bool(version and version >= (3, 5)) or is_unnumbered_gemini(model)
 
 
 #: google-genai 3.0 moved the Gemini Developer API default from v1beta to v1. The -latest

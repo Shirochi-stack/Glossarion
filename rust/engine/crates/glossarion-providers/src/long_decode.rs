@@ -51,6 +51,48 @@ pub fn gemini_version(model: &str) -> Option<(u32, u32)> {
     None
 }
 
+/// First words of Gemini ids with no version number that are not a new generation (the 1.0 names,
+/// the `-latest` aliases, experimental, embedding, Live, Nano and robotics ids), as
+/// `gemini_policy._GEMINI_UNNUMBERED_OLD_WORDS`.
+const UNNUMBERED_OLD_WORDS: [&str; 10] =
+    ["pro", "flash", "ultra", "nano", "exp", "experimental", "embedding", "live", "robotics", "diffusion"];
+
+/// The bare model id: no provider prefix (`…/`), version tag (`@…`) or `:suffix`.
+fn gemini_model_id(model: &str) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    let id = lower.rsplit('/').next().unwrap_or("");
+    id.split(['@', ':']).next().unwrap_or("").trim().to_string()
+}
+
+/// `is_unnumbered_gemini`: a Gemini id named by a word instead of a version number
+/// (`gemini-helium`), handled like Gemini 3 and later (thinking levels, no sampling parameters).
+pub fn is_unnumbered_gemini(model: &str) -> bool {
+    let id = gemini_model_id(model);
+    let Some(rest) = id.strip_prefix("gemini-") else {
+        return false;
+    };
+    let word: String = rest.chars().take_while(|c| c.is_ascii_lowercase()).collect();
+    let tail = &rest[word.len()..];
+    !word.is_empty()
+        && (tail.is_empty() || tail.starts_with('-'))
+        && tail.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'))
+        && !UNNUMBERED_OLD_WORDS.contains(&word.as_str())
+}
+
+/// `uses_gemini_thinking_level`: Gemini 3 and later, unnumbered ids and gemini-robotics-er send a
+/// thinking level, not a budget.
+pub fn uses_thinking_level(model: &str) -> bool {
+    gemini_version(model).is_some_and(|(major, _)| major >= 3)
+        || is_unnumbered_gemini(model)
+        || gemini_model_id(model).starts_with("gemini-robotics-er-")
+}
+
+/// `gemini_ignores_sampling`: Gemini 3.5 and later and unnumbered ids ignore temperature, top_p
+/// and top_k; Gemini 3 and 3.1 still use them.
+pub fn ignores_sampling(model: &str) -> bool {
+    gemini_version(model).is_some_and(|v| v >= (3, 5)) || is_unnumbered_gemini(model)
+}
+
 /// `uses_gemini_long_decode`: Gemini 4 and later continue past one hop.
 pub fn uses_long_decode(model: &str) -> bool {
     gemini_version(model).is_some_and(|(major, _)| major >= 4)
@@ -169,6 +211,25 @@ mod tests {
         extra.insert("automatic_continuation".into(), Value::Bool(false));
         req.extra_params = Some(extra);
         assert!(!for_request(&req).0);
+    }
+
+    #[test]
+    fn unnumbered_gemini_ids_are_handled_like_gemini_3_and_later() {
+        for model in ["gemini-helium", "models/gemini-helium-preview", "vertex/gemini-helium@001"] {
+            assert!(is_unnumbered_gemini(model), "{model}");
+            assert!(uses_thinking_level(model), "{model}");
+            assert!(ignores_sampling(model), "{model}");
+            assert!(!uses_long_decode(model), "{model}");
+        }
+        for model in ["gemini-pro", "gemini-pro-vision", "gemini-flash-latest", "gemini-exp-1206",
+                      "gemini-embedding-001", "gemini-2.5-pro", "gemma-4", "gpt-4o"] {
+            assert!(!is_unnumbered_gemini(model), "{model}");
+            assert!(!uses_thinking_level(model), "{model}");
+            assert!(!ignores_sampling(model), "{model}");
+        }
+        assert!(uses_thinking_level("gemini-4-argon") && ignores_sampling("gemini-4-argon"));
+        assert!(uses_thinking_level("gemini-3.1-pro-preview") && !ignores_sampling("gemini-3.1-pro-preview"));
+        assert!(uses_thinking_level("gemini-robotics-er-2-preview"));
     }
 
     #[test]

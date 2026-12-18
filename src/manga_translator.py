@@ -7613,7 +7613,8 @@ class MangaTranslator:
                 is_gemini_3 = False
                 if hasattr(self.client, 'model'):
                     model_name = str(self.client.model).lower()
-                    if 'gemini-3' in model_name or 'gemini-exp-' in model_name:
+                    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                    if 'gemini-3' in model_name or 'gemini-exp-' in model_name or uses_gemini_thinking_level(model_name):
                         is_gemini_3 = True
                 
                 if is_gemini_3:

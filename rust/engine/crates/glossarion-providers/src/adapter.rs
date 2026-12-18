@@ -1800,14 +1800,17 @@ impl GeminiNativeAdapter {
             body["systemInstruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
         }
         let mut gen_cfg = json!({});
-        if let Some(t) = req.temperature {
-            gen_cfg["temperature"] = json!(t);
-        }
-        if let Some(tp) = req.top_p {
-            gen_cfg["topP"] = json!(tp);
-        }
-        if let Some(tk) = req.top_k {
-            gen_cfg["topK"] = json!(tk);
+        // Gemini 3.5+ and unnumbered ids (gemini-helium) ignore sampling (gemini_ignores_sampling)
+        if !crate::long_decode::ignores_sampling(&req.model) {
+            if let Some(t) = req.temperature {
+                gen_cfg["temperature"] = json!(t);
+            }
+            if let Some(tp) = req.top_p {
+                gen_cfg["topP"] = json!(tp);
+            }
+            if let Some(tk) = req.top_k {
+                gen_cfg["topK"] = json!(tk);
+            }
         }
         if let Some(max) = req.max_tokens {
             gen_cfg["maxOutputTokens"] = json!(max);
@@ -1818,8 +1821,8 @@ impl GeminiNativeAdapter {
             }
         }
         let mut think_cfg = Map::new();
-        let model_lc = req.model.to_ascii_lowercase();
-        let is_gemini_3 = model_lc.contains("gemini-3");
+        // Gemini 3 and later, unnumbered ids (gemini-helium) and robotics-er (uses_gemini_thinking_level)
+        let is_gemini_3 = crate::long_decode::uses_thinking_level(&req.model);
         let level_opt = req
             .reasoning_effort
             .as_deref()
