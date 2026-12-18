@@ -96,6 +96,13 @@ def _screen(tmp_path, folder, settings=False):
     return screen, ctx, store, jobs
 
 
+async def _opened(screen, *names):
+    """Open (unfold) the cards of ``names`` and read their pictures, as a tap on each row does."""
+    for name in names:
+        screen.set_card_open(name, True)
+    await screen.load_thumbs()
+
+
 def _keys(screen):
     return [c.key for c in screen.refs_list.controls]
 
@@ -166,10 +173,11 @@ def test_character_cards_show_art_glossary_line_and_profile_from_the_book(tmp_pa
             await screen.load_references()
             # the default filter: Characters only (Greyhaven is a location), min 3 letters
             assert _keys(screen) == ["ix-ref-Mira", "ix-ref-Tomas"]
+            await _opened(screen, "Mira", "Tomas")
             mira = screen.refs_list.controls[0]
             thumbs = [c for c in _find(mira, "ix-ref-pictures-Mira").controls]
             assert len(thumbs) == 1 and thumbs[0].key.startswith("ix-ref-thumb-Mira-")
-            assert thumbs[0].content.src  # the thumbnail bytes
+            assert thumbs[0].content.content.src  # the thumbnail bytes
             assert "brass lamp" in _find(mira, "ix-ref-glossary-Mira").value
             assert _find(mira, "ix-ref-text-Mira").value == "Tall, brass lamp, grey cloak."
             assert screen.card_states["Mira"].value == "profile: written from the chapters"
@@ -421,6 +429,7 @@ def test_replace_art_swaps_the_drawn_picture_for_yours_and_offers_to_rewrite_the
         ix = _ix()
         try:
             await screen.load_references()
+            await _opened(screen, "Mira")
             card = screen.refs_list.controls[0]
             assert _find(card, "ix-ref-replace-Mira").content == "🖼 Replace art…"
             assert _find(card, "ix-ref-img-Mira").content == "Add own image…"   # still there, adds alongside
@@ -602,6 +611,7 @@ def test_a_card_without_images_asks_for_your_art_first(tmp_path):
         screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
         try:
             await screen.load_references()
+            await _opened(screen, "Tomas")
             tomas = screen.refs_list.controls[1]
             assert _find(tomas, "ix-ref-none-Tomas").value == "Add your art first, or Generate"
         finally:
@@ -708,6 +718,7 @@ def test_tapping_a_thumbnail_opens_the_chapter_gallery_viewer(tmp_path):
             await screen.load_references()
             shown: list = []
             ctx.page = types.SimpleNamespace(show_dialog=shown.append, pop_dialog=lambda: None, update=lambda: None)
+            await _opened(screen, "Mira")
             mira = screen.refs_list.controls[0]
             thumb = _find(mira, "ix-ref-pictures-Mira").controls[0]
             thumb.on_click(None)   # what a tap does
@@ -735,6 +746,7 @@ def test_characters_appear_after_a_run_finishes_and_when_the_tab_is_shown_and_ke
         try:
             await screen.load_references()
             assert [k for k in _keys(screen)] == ["ix-ref-Mira", "ix-ref-Tomas"]
+            await _opened(screen, "Mira", "Tomas")
             assert core.get_profile(screen.refs, "Mira") is None
             # the user starts typing a profile ...
             screen.profile_changed("Mira", "My own draft")

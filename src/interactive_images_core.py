@@ -2981,6 +2981,30 @@ def pick_pool_names(entries):
     return [name for name, _kind in pick_pool(entries)]
 
 
+#: Glossary gender cells that say nothing (shown as no gender; the Pick characters filter calls them Unknown).
+_NO_GENDER = frozenset(('', 'unknown', 'n/a', 'na', 'none', 'null', '-', '?'))
+
+
+def gender_label(value):
+    """A glossary ``gender`` cell as the lists show it ("Male", "Female", "Non-binary"...), '' when it says nothing."""
+    text = _norm_space(value)
+    if text.casefold() in _NO_GENDER:
+        return ''
+    return text[:1].upper() + text[1:].lower()
+
+
+def entry_gender(entries, name):
+    """The gender the glossary gives ``name`` (the ``gender`` cells of its entries, :func:`gender_label`); '' when
+    none gives one or they disagree."""
+    found = {gender_label(entry.get('gender')) for entry in character_entries(entries, name)} - {''}
+    return found.pop() if len(found) == 1 else ''
+
+
+def entry_genders(entries, names):
+    """``{name: gender}`` (:func:`entry_gender`, '' = unknown) of ``names``, e.g. :func:`pick_pool_names`."""
+    return {name: entry_gender(entries, name) for name in names}
+
+
 def selected_characters(entries, source, refs=None):
     """The characters a chapter can mention for Auto / Skip chapters with no glossary: the filter's glossary
     characters (:func:`filtered_glossary_characters`), the picked entries the filter leaves out (any type), then the

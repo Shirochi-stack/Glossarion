@@ -437,13 +437,16 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
 
 
 def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, select_buttons=False, note=None,
-                           search=None, kinds=None):
+                           search=None, kinds=None, groups=None, group_texts=("All", "None")):
     """The checkbox dialog of :func:`open_glossary_entry_types_dialog` (also Interactive Images' Pick characters):
     ``prompt``, one styled checkbox per ``(value, label)`` or ``(value, label, tooltip)`` of ``items`` (ticked when
     the value is in ``checked``), optionally Select all / Select none, and Save / Cancel. ``note``: a grey line under
     the list. ``search``: a search box with that placeholder above the list (it matches a box's label or tooltip).
     ``kinds``: ``{value: kind}``, adds a dropdown ("All types", then each kind with its count) beside the search.
-    With either, only the boxes that match stay shown, and Select all / Select none change only those. Not shown:
+    ``groups``: ``{value: group}`` ('' = none), shown after each label in brackets ("Mira (Female)"; the search
+    still matches the label alone), adds one more dropdown after it: ``group_texts[0]``, each group with its count
+    (the most used first), then ``group_texts[1]`` for the values without one (Pick characters: genders).
+    With any of them, only the boxes that match all stay shown, and Select all / Select none change only those. Not shown:
     ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order, hidden ones included),
     else None. ``dlg.checkboxes`` maps each value to its checkbox."""
     from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget,
@@ -456,8 +459,8 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     prompt_label = QLabel(prompt)
     prompt_label.setWordWrap(True)
     dlg_layout.addWidget(prompt_label)
-    dlg.search = dlg.kind_combo = None
-    if search or kinds:
+    dlg.search = dlg.kind_combo = dlg.group_combo = None
+    if search or kinds or groups:
         filter_row = QHBoxLayout()
         if search:
             dlg.search = QLineEdit()
@@ -475,6 +478,23 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
                 dlg.kind_combo.addItem(f"{kind.capitalize()} ({count})", kind)
             style_combo(dlg.kind_combo)
             filter_row.addWidget(dlg.kind_combo)
+        if groups:
+            from qt_widget_helpers import style_combo
+            counts, missing = {}, 0
+            for value, _label, *_tip in items:
+                group = groups.get(value) or ''
+                if group:
+                    counts[group] = counts.get(group, 0) + 1
+                else:
+                    missing += 1
+            dlg.group_combo = QComboBox()
+            dlg.group_combo.addItem(f"{group_texts[0]} ({len(items)})", None)
+            for group, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold())):
+                dlg.group_combo.addItem(f"{group} ({count})", group)
+            if missing:
+                dlg.group_combo.addItem(f"{group_texts[1]} ({missing})", '')
+            style_combo(dlg.group_combo)
+            filter_row.addWidget(dlg.group_combo)
         dlg_layout.addLayout(filter_row)
 
     scroll = QScrollArea()
@@ -483,9 +503,12 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     scroll_layout = QVBoxLayout(scroll_widget)
     ticked = set(checked or ())
     dlg.checkboxes = {}
+    labels = {}
     for item in items:
         value, label = item[0], item[1]
-        cb = self._create_styled_checkbox(label)
+        labels[value] = str(label).casefold()
+        group = (groups or {}).get(value) or ''
+        cb = self._create_styled_checkbox(f"{label} ({group})" if group else label)
         cb.setChecked(value in ticked)
         if len(item) > 2 and item[2]:
             cb.setToolTip(item[2])
@@ -494,7 +517,7 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     scroll_layout.addStretch()
     scroll.setWidget(scroll_widget)
     dlg_layout.addWidget(scroll)
-    if dlg.search is not None or dlg.kind_combo is not None:
+    if dlg.search is not None or dlg.kind_combo is not None or dlg.group_combo is not None:
         no_match = QLabel("No matches")
         no_match.setStyleSheet("color: gray;")
         no_match.hide()
@@ -503,10 +526,12 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
         def _filter(*_args):
             query = dlg.search.text().strip().casefold() if dlg.search is not None else ''
             kind = dlg.kind_combo.currentData() if dlg.kind_combo is not None else None
+            group = dlg.group_combo.currentData() if dlg.group_combo is not None else None
             shown = 0
             for value, cb in dlg.checkboxes.items():
                 match = ((kind is None or kinds.get(value) == kind)
-                         and (not query or query in cb.text().casefold() or query in cb.toolTip().casefold()))
+                         and (group is None or (groups.get(value) or '') == group)
+                         and (not query or query in labels[value] or query in cb.toolTip().casefold()))
                 cb.setVisible(match)
                 shown += match
             no_match.setVisible(bool(dlg.checkboxes) and not shown)
@@ -514,6 +539,8 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
             dlg.search.textChanged.connect(_filter)
         if dlg.kind_combo is not None:
             dlg.kind_combo.currentIndexChanged.connect(_filter)
+        if dlg.group_combo is not None:
+            dlg.group_combo.currentIndexChanged.connect(_filter)
     if note:
         note_label = QLabel(note)
         note_label.setWordWrap(True)

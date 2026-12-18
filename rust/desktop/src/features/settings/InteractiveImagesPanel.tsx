@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ImagePlus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
 import { SelectDropdown, Toggle } from "../../components/controls";
-import type { Api, InteractivePick, InteractivePrompt, InteractiveReferences, InteractiveStyles } from "../../lib/api";
+import type { Api, InteractiveCharacter, InteractivePick, InteractivePrompt, InteractiveReferences, InteractiveStyles } from "../../lib/api";
 import { isTauri, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
@@ -35,10 +35,10 @@ function CardEntry({ name, text }: { name: string; text: string }) {
   if (!text || text === name) return null;
   const [short, cut] = entryPreview(text);
   return (
-    <div className="mb-2 text-[12px] text-muted">
+    <div className="mt-0.5 text-[11.5px] leading-snug text-muted">
       <p className="whitespace-pre-wrap" data-testid={`entry-${name}`}>{open ? text : short}</p>
       {cut && (
-        <button type="button" className="text-[12px] text-accent hover:underline" onClick={() => setOpen((o) => !o)}>
+        <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => setOpen((o) => !o)}>
           {open ? "Show less" : "Read more"}
         </button>
       )}
@@ -184,8 +184,35 @@ export function InteractiveStylesEditor({ api }: { api: Api }) {
   );
 }
 
+type PoolEntry = InteractivePick["pool"][number];
+/** The gender dropdown's first and last items (PySide6 interactive_images_gui.PICK_GENDER_TEXTS). */
+export const PICK_GENDER_TEXTS = ["All genders", "Unknown"] as const;
+const UNKNOWN_GENDER = "\u0000unknown";
+const genderValue = (g?: string) => g || UNKNOWN_GENDER;
+
+/** A Pick characters row: "Name (Gender)" when the glossary gives one, else the name. */
+export function pickLabel(p: PoolEntry): string {
+  return p.gender ? `${p.name} (${p.gender})` : p.name;
+}
+
+/** The gender dropdown: all, each gender with its count (most used first, ties A-Z), then Unknown when some have none. */
+export function pickGenderOptions(pool: PoolEntry[]): Array<{ value: string; label: string }> {
+  const counts = new Map<string, number>();
+  let unknown = 0;
+  for (const p of pool) {
+    if (p.gender) counts.set(p.gender, (counts.get(p.gender) ?? 0) + 1);
+    else unknown += 1;
+  }
+  const genders = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return [
+    { value: "", label: `${PICK_GENDER_TEXTS[0]} (${pool.length})` },
+    ...genders.map(([g, n]) => ({ value: g, label: `${g} (${n})` })),
+    ...(unknown ? [{ value: UNKNOWN_GENDER, label: `${PICK_GENDER_TEXTS[1]} (${unknown})` }] : []),
+  ];
+}
+
 /**
- * ☑ Pick characters… (PySide6 / Flet): every glossary entry of any type, with a search box and an entry-type
+ * ☑ Pick characters… (PySide6 / Flet): every glossary entry of any type, with a search box, an entry-type and a gender
  * dropdown above the list. Select all / Select none change only the entries shown; ticks on hidden ones are kept.
  */
 export function PickCharactersModal({ pool, onSave, onClose }: {
@@ -196,6 +223,7 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
   const [ticked, setTicked] = useState<Set<string>>(() => new Set(pool.filter((p) => p.ticked).map((p) => p.name)));
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("");
+  const [gender, setGender] = useState("");
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
@@ -207,8 +235,11 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
     { value: "", label: `All types (${pool.length})` },
     ...[...counts].map(([k, n]) => ({ value: k, label: `${k.charAt(0).toUpperCase()}${k.slice(1)} (${n})` })),
   ];
+  const genderOptions = useMemo(() => pickGenderOptions(pool), [pool]);
   const q = query.trim().toLowerCase();
-  const shown = pool.filter((p) => (!kind || p.kind === kind) && (!q || p.name.toLowerCase().includes(q)));
+  // the search reads the name only, never the "(Female)" after it
+  const shown = pool.filter((p) => (!kind || p.kind === kind) && (!gender || genderValue(p.gender) === gender)
+    && (!q || p.name.toLowerCase().includes(q)));
   const setShown = (on: boolean) =>
     setTicked((t) => {
       const n = new Set(t);
@@ -228,7 +259,8 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
           <input aria-label="Search names" className={`${FIELD} pl-7`} placeholder="Search names…" value={query}
             onChange={(e) => setQuery(e.target.value)} />
         </div>
-        <SelectDropdown label="Entry type" value={kind} onChange={setKind} options={kindOptions} className="w-44" />
+        <SelectDropdown label="Entry type" value={kind} onChange={setKind} options={kindOptions} className="w-40" />
+        <SelectDropdown label="Gender" value={gender} onChange={setGender} options={genderOptions} className="w-40" />
       </div>
       <div className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-[8px] border border-hairline p-2" data-testid="pick-list">
         {shown.length === 0 && <p className="px-1 py-1 text-[12.5px] text-muted">{pool.length ? "No matches" : "No glossary entries: this book has no glossary in use."}</p>}
@@ -236,7 +268,7 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
           <label key={p.name} className="flex cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-1 text-[13px] text-fg hover:bg-card-hover">
             <input type="checkbox" className="accent-[var(--accent)]" checked={ticked.has(p.name)}
               onChange={(e) => setTicked((t) => { const n = new Set(t); if (e.target.checked) n.add(p.name); else n.delete(p.name); return n; })} />
-            <span className="flex-1">{p.name}</span>
+            <span className="flex-1">{pickLabel(p)}</span>
             {!kind && p.kind !== "character" && <span className="text-[11px] text-muted">{p.kind}</span>}
           </label>
         ))}
@@ -258,6 +290,145 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
   );
 }
 
+const CHEVRON_TIPS = { folded: "Show the profile, the pictures and the other buttons", open: "Fold this character" };
+/** How many pictures an unfolded card shows before "+N". */
+const CARD_PICTURES = 3;
+
+/** The card's profile line (PySide6 core.profile_state_text, or "profile: unsaved changes"). */
+export function profileStateText(c: InteractiveCharacter, draft?: string): string {
+  if (draft !== undefined && draft !== c.profile) return "profile: unsaved changes";
+  const base = c.profile_source ? `Profile: ${c.profile_source}${c.profile_updated ? ` · ${c.profile_updated}` : ""}` : "No profile yet";
+  return `${base}${c.appearance_unspecified ? NO_APPEARANCE_NOTE : ""}`;
+}
+
+/** The folded card's one 48x64 picture; the webview loads and decodes it off the page's thread. */
+function CardPicture({ src, count }: { src: string; count: number }) {
+  // a new picture remounts this (key = src), so the state starts over without an effect racing onLoad
+  const [state, setState] = useState<"loading" | "shown" | "missing">("loading");
+  const box = "flex h-16 w-12 shrink-0 items-center justify-center overflow-hidden rounded-[6px] text-[10.5px] text-muted";
+  if (!src) {
+    return <div className={`${box} border border-dashed border-hairline`} title="Add your own image, or let a run draw one">No art</div>;
+  }
+  return (
+    <div className={`${box} relative border border-hairline`} title={`${count} picture${count === 1 ? "" : "s"}: unfold the card to see them all`}>
+      {state !== "shown" && <span className="absolute">{state === "missing" ? "missing" : "…"}</span>}
+      {state !== "missing" && (
+        <img src={src} alt="" loading="lazy" decoding="async" className={`h-full w-full object-cover ${state === "shown" ? "" : "opacity-0"}`}
+          onLoad={() => setState("shown")} onError={() => setState("missing")} />
+      )}
+    </div>
+  );
+}
+
+interface CardProps {
+  c: InteractiveCharacter;
+  open: boolean;
+  draft: string | undefined;
+  bookRef: string;
+  onToggle: (name: string) => void;
+  onDraft: (name: string, text: string | undefined) => void;
+  edit: (body: Parameters<Api["editInteractiveReferences"]>[0]) => Promise<void>;
+  addPicture: (name: string, path: string) => Promise<void>;
+  pic: (rel: string, version?: string) => string;
+  onView: (src: string, label: string) => void;
+}
+
+/**
+ * One character (PySide6 CharacterCard): a folded row with the first picture, the name, the glossary gender and
+ * text, the profile state and the Narrator box. A click on the row unfolds it: every picture, the profile, 💾 Save,
+ * Add own image and Remove. The unfolded part is only built while it is open.
+ */
+const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onView }: CardProps) {
+  const pictures = [...c.user_images.map((rel) => ({ rel, label: rel })), ...c.drawn_images.map((rel) => ({ rel, label: `${rel} (drawn)` }))];
+  const thumbSrc = c.thumb ? pic(c.thumb, c.thumb_version ?? "") : "";
+  const toggle = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest("button, input, label, a, textarea")) return;
+    onToggle(c.name);
+  };
+  return (
+    <div className="rounded-[8px] border border-hairline px-2.5 py-2" data-testid={`card-${c.name}`}>
+      <div className="flex cursor-pointer items-start gap-2" onClick={toggle} data-testid={`card-row-${c.name}`}>
+        <button type="button" className="mt-0.5 w-4 shrink-0 text-[12px] text-muted hover:text-fg" aria-expanded={open}
+          aria-label={`${open ? "Fold" : "Unfold"} ${c.name}`} title={open ? CHEVRON_TIPS.open : CHEVRON_TIPS.folded}
+          onClick={() => onToggle(c.name)}>
+          {open ? "▾" : "▸"}
+        </button>
+        <CardPicture key={thumbSrc} src={thumbSrc} count={pictures.length} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="text-[13px] font-semibold text-fg">{c.name}</span>
+            {c.gender && <span className="text-[12px] text-muted" data-testid={`gender-${c.name}`}>{c.gender}</span>}
+            <span className="flex-1" />
+            <span className="text-[11.5px] text-muted" data-testid={`profile-state-${c.name}`}>{profileStateText(c, draft)}</span>
+            <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-fg" title={NARRATOR_TIP}>
+              <input type="checkbox" className="accent-[var(--accent)]" aria-label={`Narrator of ${c.name}`} checked={!!c.narrator}
+                onChange={(e) => void edit(e.target.checked
+                  ? { folder: bookRef, action: "set_narrator", name: c.name }
+                  : { folder: bookRef, action: "set_narrator" })} />
+              Narrator (&quot;I&quot;)
+            </label>
+          </div>
+          <CardEntry name={c.name} text={c.entry ?? ""} />
+        </div>
+      </div>
+      {open && <CardDetails c={c} draft={draft} bookRef={bookRef} pictures={pictures} onDraft={onDraft} edit={edit}
+        addPicture={addPicture} pic={pic} onView={onView} />}
+    </div>
+  );
+}, (a, b) =>
+  a.open === b.open && a.draft === b.draft && a.bookRef === b.bookRef && a.edit === b.edit && a.addPicture === b.addPicture
+  && a.pic === b.pic && a.onToggle === b.onToggle && a.onDraft === b.onDraft && a.onView === b.onView
+  && JSON.stringify(a.c) === JSON.stringify(b.c));
+
+/** The unfolded part of a card: the pictures, the profile with 💾 Save, Add own image and Remove. */
+function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, pic, onView }: Omit<CardProps, "open" | "onToggle"> & {
+  pictures: Array<{ rel: string; label: string }>;
+}) {
+  const [all, setAll] = useState(false);
+  const [path, setPath] = useState("");
+  const shown = all ? pictures : pictures.slice(0, CARD_PICTURES);
+  const text = draft ?? c.profile;
+  return (
+    <div className="mt-2 space-y-2 pl-6">
+      <div className="flex flex-wrap items-center gap-2">
+        {pictures.length === 0 && (
+          <div className="flex h-24 w-20 items-center justify-center rounded-[7px] border border-dashed border-hairline text-center text-[11px] text-muted">
+            No art yet
+          </div>
+        )}
+        {shown.map(({ rel, label }) => (
+          <Thumb key={rel} src={pic(rel)} label={label} onClick={() => onView(pic(rel), label)}
+            onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
+        ))}
+        {!all && pictures.length > CARD_PICTURES && (
+          <button type="button" className={BTN} onClick={() => setAll(true)}>+{pictures.length - CARD_PICTURES}</button>
+        )}
+      </div>
+      <div className="flex items-start gap-2">
+        <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[64px] flex-1`} value={text}
+          placeholder="No profile yet: a run writes one from the translated chapters, or type your own"
+          onChange={(e) => onDraft(c.name, e.target.value)} />
+        <button type="button" className={BTN} aria-label={`Save profile of ${c.name}`} disabled={draft === undefined || draft === c.profile}
+          onClick={() => {
+            onDraft(c.name, undefined);
+            void edit({ folder: bookRef, action: "set_profile", name: c.name, text: draft ?? "" });
+          }}>💾 Save</button>
+      </div>
+      <div className="flex items-center gap-2">
+        <input aria-label={`Picture path ${c.name}`} className={`${FIELD} flex-1`} placeholder={isTauri() ? "Browse… or paste a file path" : "Paste a file path"}
+          value={path} onChange={(e) => setPath(e.target.value)} />
+        <button type="button" className={BTN} onClick={() => { const p = path; setPath(""); void addPicture(c.name, p); }}>
+          <ImagePlus size={12} /> Add own image…
+        </button>
+        <span className="flex-1" />
+        <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "remove_character", name: c.name })}>
+          <Trash2 size={12} /> Remove
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Character references of the active book: profiles, the user's own pictures, drawn sheets, the book's art-style picture. */
 export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRef: string }) {
   const { config, setValue } = useSettings();
@@ -267,28 +438,45 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
   const [newName, setNewName] = useState("");
   const [pathInput, setPathInput] = useState<Record<string, string>>({});
   const [picking, setPicking] = useState(false);
+  // the unfolded cards, by name: kept while the book stays, forgotten when it changes
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [viewing, setViewing] = useState<{ src: string; label: string } | null>(null);
 
   useEffect(() => {
     if (!bookRef) return;
     setError("");
+    setExpanded(new Set());
+    setDrafts({});
     api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, [api, bookRef]);
 
-  const edit = async (body: Parameters<Api["editInteractiveReferences"]>[0]) => {
+  const edit = useCallback(async (body: Parameters<Api["editInteractiveReferences"]>[0]) => {
     try {
       setRefs(await api.editInteractiveReferences(body));
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
-  };
-  const addPicture = async (name: string) => {
-    let path = (pathInput[name] ?? "").trim();
+  }, [api]);
+  const addPicture = useCallback(async (name: string, typed: string) => {
+    let path = typed.trim();
     if (!path && isTauri()) path = (await pickPaths({ title: "Add a reference picture", filters: IMAGE_FILTERS }))[0] ?? "";
     if (!path) return;
-    setPathInput((m) => ({ ...m, [name]: "" }));
     await edit({ folder: bookRef, action: "add_image", name: name || undefined, path });
-  };
+  }, [bookRef, edit]);
+  const toggleCard = useCallback((name: string) => setExpanded((s) => {
+    const n = new Set(s);
+    if (!n.delete(name)) n.add(name);
+    return n;
+  }), []);
+  const setDraft = useCallback((name: string, text: string | undefined) => setDrafts((d) => {
+    const n = { ...d };
+    if (text === undefined) delete n[name];
+    else n[name] = text;
+    return n;
+  }), []);
+  const cardPic = useCallback((rel: string, version = "") => api.interactivePictureUrl(bookRef, rel, false, version), [api, bookRef]);
+  const view = useCallback((src: string, label: string) => setViewing({ src, label }), []);
 
   if (!bookRef) return <Section title="Character references"><p className="text-[12.5px] text-muted">Open a book in the library first.</p></Section>;
   if (error && !refs) return <Section title="Character references"><p className="text-[12.5px] text-danger">{error}</p></Section>;
@@ -299,7 +487,10 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
     <div className="flex items-center gap-2">
       <input aria-label={`Picture path ${key || "art style"}`} className={`${FIELD} flex-1`} placeholder={isTauri() ? "Browse… or paste a file path" : "Paste a file path"}
         value={pathInput[key] ?? ""} onChange={(e) => setPathInput((m) => ({ ...m, [key]: e.target.value }))} />
-      <button type="button" className={BTN} onClick={() => void addPicture(key)}><ImagePlus size={12} /> Add picture</button>
+      <button type="button" className={BTN}
+        onClick={() => { const typed = pathInput[key] ?? ""; setPathInput((m) => ({ ...m, [key]: "" })); void addPicture(key, typed); }}>
+        <ImagePlus size={12} /> Add picture
+      </button>
     </div>
   );
   return (
@@ -350,47 +541,19 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
           <PickCharactersModal pool={refs.pick.pool} onClose={() => setPicking(false)}
             onSave={(names) => { setPicking(false); void edit({ folder: bookRef, action: "set_pick", names }); }} />
         )}
-        {refs.characters.map((c) => (
-          <div key={c.name} className="rounded-[8px] border border-hairline p-3">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="flex-1 text-[13px] font-semibold text-fg">{c.name}</span>
-              <label className="flex cursor-pointer items-center gap-1.5 text-[12.5px] text-fg" title={NARRATOR_TIP}>
-                <input type="checkbox" className="accent-[var(--accent)]" aria-label={`Narrator of ${c.name}`} checked={!!c.narrator}
-                  onChange={(e) => void edit(e.target.checked
-                    ? { folder: bookRef, action: "set_narrator", name: c.name }
-                    : { folder: bookRef, action: "set_narrator" })} />
-                Narrator (&quot;I&quot;)
-              </label>
-              <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "remove_character", name: c.name })}>
-                <Trash2 size={12} /> Remove
-              </button>
-            </div>
-            <CardEntry name={c.name} text={c.entry ?? ""} />
-            <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[80px]`} value={drafts[c.name] ?? c.profile}
-              onChange={(e) => setDrafts((d) => ({ ...d, [c.name]: e.target.value }))} />
-            <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-muted">
-              <span data-testid={`profile-state-${c.name}`}>
-                {c.profile_source ? `Profile: ${c.profile_source}${c.profile_updated ? ` · ${c.profile_updated}` : ""}` : "No profile yet"}
-                {c.appearance_unspecified ? NO_APPEARANCE_NOTE : ""}
-              </span>
-              <button type="button" className={BTN} disabled={drafts[c.name] === undefined || drafts[c.name] === c.profile}
-                onClick={() => {
-                  const text = drafts[c.name] ?? "";
-                  setDrafts((d) => { const n = { ...d }; delete n[c.name]; return n; });
-                  void edit({ folder: bookRef, action: "set_profile", name: c.name, text });
-                }}>Save profile</button>
-            </div>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {c.user_images.map((rel) => (
-                <Thumb key={rel} src={pic(rel)} label={rel} onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
-              ))}
-              {c.drawn_images.map((rel) => (
-                <Thumb key={rel} src={pic(rel)} label={`${rel} (drawn)`} onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
-              ))}
-            </div>
-            <div className="mt-2">{pictureRow(c.name)}</div>
-          </div>
-        ))}
+        <div className="space-y-1.5" data-testid="character-cards">
+          {refs.characters.map((c) => (
+            <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
+              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic} onView={view} />
+          ))}
+        </div>
+        {viewing && (
+          <Modal onClose={() => setViewing(null)} label={viewing.label} maxWidth={900} maxHeight={900}
+            className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-3 shadow-[var(--shadow)]">
+            <img src={viewing.src} alt={viewing.label} className="max-h-[80vh] w-full object-contain" />
+            <div className="mt-2 flex justify-end"><button type="button" className={BTN} onClick={() => setViewing(null)}>Close</button></div>
+          </Modal>
+        )}
         <div className="flex items-center gap-2">
           <input aria-label="New character" className={`${FIELD} w-60`} placeholder="Character name" value={newName} onChange={(e) => setNewName(e.target.value)} />
           <button type="button" className={BTN} disabled={!newName.trim()}

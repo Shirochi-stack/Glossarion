@@ -2022,13 +2022,40 @@ NO_IMAGE_HINT = "Add your art first, or Generate"
 REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
 #: The pictures a card shows at most (the rest are counted).
 CARD_THUMBS = 3
+#: A folded card's picture (width, height): the first of its pictures.
+COMPACT_THUMB = (48, 64)
+#: The Pick characters gender dropdown: every entry, and the entries whose glossary gives no gender.
+PICK_GENDER_TEXTS = ("All genders", "Unknown")
+EXPAND_TOOLTIP = "Show the profile, the pictures and the other buttons"
+COLLAPSE_TOOLTIP = "Fold this character"
+
+_PORTRAIT_CACHE = {}   # {_portrait_key: QPixmap or None}
 
 
-def _portrait(path, size=PORTRAIT):
-    """A pixmap of an image file fitted into ``size`` (read scaled, sharp on a scaled screen); None when the file
-    cannot be read."""
+def _screen_ratio():
     screen = QApplication.primaryScreen()
-    ratio = screen.devicePixelRatio() if screen else 1.0
+    return screen.devicePixelRatio() if screen else 1.0
+
+
+def _portrait_key(path, size, ratio=None):
+    """What a fitted picture depends on: the file (path, size, change time), the box and the screen scale; None
+    when the file is missing."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (path, tuple(size), stat.st_mtime_ns, stat.st_size, ratio or _screen_ratio())
+
+
+def _remember_portrait(key, pixmap):
+    if len(_PORTRAIT_CACHE) > 600:
+        _PORTRAIT_CACHE.clear()
+    _PORTRAIT_CACHE[key] = pixmap
+
+
+def _scaled_image(path, size, ratio):
+    """A QImage of an image file fitted into ``size`` at ``ratio`` (read scaled); None when the file cannot be
+    read. Any thread may call it (a QPixmap is made on the GUI thread only)."""
     reader = QImageReader(path)
     reader.setAutoTransform(True)
     original = reader.size()
@@ -2038,11 +2065,34 @@ def _portrait(path, size=PORTRAIT):
     image = reader.read()
     if image.isNull():
         return None
+    if image.width() > size[0] * ratio or image.height() > size[1] * ratio:
+        image = image.scaled(int(size[0] * ratio), int(size[1] * ratio), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return image
+
+
+def _pixmap_of(image, ratio):
     pixmap = QPixmap.fromImage(image)
-    if pixmap.width() > size[0] * ratio or pixmap.height() > size[1] * ratio:
-        pixmap = pixmap.scaled(int(size[0] * ratio), int(size[1] * ratio), Qt.KeepAspectRatio, Qt.SmoothTransformation)
     pixmap.setDevicePixelRatio(ratio)
     return pixmap
+
+
+def _portrait(path, size=PORTRAIT):
+    """A pixmap of an image file fitted into ``size`` (read scaled, sharp on a scaled screen); None when the file
+    cannot be read."""
+    ratio = _screen_ratio()
+    image = _scaled_image(path, size, ratio)
+    return None if image is None else _pixmap_of(image, ratio)
+
+
+def _cached_portrait(path, size):
+    """:func:`_portrait`, kept per file (its path, size and change time) and size: refreshing the cards re-reads
+    no picture."""
+    key = _portrait_key(path, size)
+    if key is None:
+        return None
+    if key not in _PORTRAIT_CACHE:
+        _remember_portrait(key, _portrait(path, size))
+    return _PORTRAIT_CACHE[key]
 
 
 def _ask(parent, title, text):
@@ -2056,108 +2106,212 @@ def _ask(parent, title, text):
 
 _CARD_STYLE = ("QFrame#character_card { background-color: #252526; border: 1px solid #3a4555; "
                "border-radius: 6px; }")
+#: The cards' look, set once on the list (a sheet per card cost more than the card)
+_CARDS_HOST_STYLE = ("QWidget#characters_host { background-color: #1e1e1e; } " + _CARD_STYLE +
+                     " QLabel#card_chevron { color: #9aa0a6; font-size: 11pt; background: transparent; }"
+                     " QLabel#card_title { font-size: 11pt; font-weight: bold; color: #ffffff; background: transparent; }"
+                     " QLabel#card_quiet { color: #9aa0a6; font-size: 9pt; background: transparent; }"
+                     " QLabel#card_note { color: #f6ad55; font-size: 9pt; background: transparent; }"
+                     " QLabel#card_status { color: #5a9fd4; font-size: 9pt; background: transparent; }"
+                     " QLabel#card_link { font-size: 9pt; background: transparent; }"
+                     " QLabel#card_thumb { background-color: #2a2d33; border: 1px solid #3a4555; border-radius: 3px; }"
+                     " QLabel#card_thumb_empty { color: #6b7280; background-color: #1e1e1e; font-size: 8pt;"
+                     " border: 1px dashed #3a4555; border-radius: 3px; }")
+
+
+def _card_detail(attr):
+    """A part of the unfolded card (built the first time anything asks for it)."""
+    def get(self):
+        self.ensure_details()
+        return getattr(self, '_' + attr)
+    return property(get)
 
 
 class CharacterCard(QFrame):
-    """One character of the Characters menu: its reference pictures, name, glossary line, the profile (editable;
-    the model's text until you save your own) and the buttons that make, replace or remove them. The editor
+    """One character of the Characters menu. Folded (the default) it is one row: the first picture, the name, the
+    gender the glossary gives, the glossary line (cut behind **Read more**), the profile state, the Narrator box and
+    the Generate buttons. Unfolded (a click on the row or its ▸) it also shows every picture, the profile (editable;
+    the model's text until you save your own), 💾 Save, Replace art, Add own image and Remove. The unfolded part is
+    built the first time it is opened, so a book with hundreds of characters opens at once. The editor
     (:class:`ReferencesEditor`) does the work; the card only shows."""
+
+    profile = _card_detail('profile')
+    save_btn = _card_detail('save_btn')
+    replace_btn = _card_detail('replace_btn')
+    add_btn = _card_detail('add_btn')
+    remove_btn = _card_detail('remove_btn')
+    thumbs = _card_detail('thumbs')
+    thumbs_layout = _card_detail('thumbs_layout')
 
     def __init__(self, editor, name, parent=None):
         super().__init__(parent)
         self.editor = editor
         self.name = name
         self.setObjectName('character_card')
-        self.setStyleSheet(_CARD_STYLE)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(10, 10, 10, 10)
-        row.setSpacing(12)
-        self.thumbs = QWidget()
-        self.thumbs.setStyleSheet("background: transparent;")
-        self.thumbs_layout = QHBoxLayout(self.thumbs)
-        self.thumbs_layout.setContentsMargins(0, 0, 0, 0)
-        self.thumbs_layout.setSpacing(6)
-        self.thumbs.setMinimumSize(PORTRAIT[0] + 4, PORTRAIT[1] + 4)
-        row.addWidget(self.thumbs, 0, Qt.AlignTop)
+        self._details = None
+        self._expanded = False
+        self._busy = False
+        self._shown = None   # the last refresh: (refs, entry text, note, draft, gender)
+        self._thumb_key, self._thumb_count = None, 0
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 6, 8, 6)
+        outer.setSpacing(4)
+        self.head = QWidget()
+        row = QHBoxLayout(self.head)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.chevron = QLabel("▸")
+        self.chevron.setObjectName('card_chevron')
+        self.chevron.setFixedWidth(14)
+        self.chevron.setToolTip(EXPAND_TOOLTIP)
+        self.chevron.setCursor(Qt.PointingHandCursor)
+        row.addWidget(self.chevron, 0, Qt.AlignVCenter)
+        self.thumb = QLabel()
+        self.thumb.setFixedSize(*COMPACT_THUMB)
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setWordWrap(True)
+        row.addWidget(self.thumb, 0, Qt.AlignTop)
         column = QVBoxLayout()
-        column.setSpacing(4)
+        column.setSpacing(2)
         row.addLayout(column, 1)
 
         head = QHBoxLayout()
-        self.title = QLabel(name)
-        self.title.setStyleSheet("font-size: 12pt; font-weight: bold; color: #ffffff; background: transparent;")
+        head.setSpacing(8)
+        self.title = self._label(name, 'card_title')
         head.addWidget(self.title)
-        self.note = QLabel("")
-        self.note.setStyleSheet("color: #f6ad55; font-size: 9pt; background: transparent;")
+        self.gender = self._label("", 'card_quiet')
+        self.gender.hide()
+        head.addWidget(self.gender)
+        self.note = self._label("", 'card_note')
         head.addWidget(self.note)
         head.addStretch(1)
+        self.status = self._label("", 'card_status')
+        head.addWidget(self.status)
+        self.state = self._label("", 'card_quiet')
+        head.addWidget(self.state)
         self.narrator_cb = _create_styled_checkbox(editor.owner, 'Narrator ("I")')
         self.narrator_cb.setToolTip(
             "Tick when this character tells the story in the first person: its profile also reads the paragraphs "
             "where \"I\" describes their own looks or clothes (\"I threw on my lab coat\"). One narrator per book.")
         head.addWidget(self.narrator_cb)
-        head.addSpacing(10)
-        self.state = QLabel("")
-        self.state.setStyleSheet("color: #9aa0a6; font-size: 9pt; background: transparent;")
-        head.addWidget(self.state)
-        column.addLayout(head)
-        self.entry = QLabel("")
-        self.entry.setWordWrap(True)
-        self.entry.setStyleSheet("color: #9aa0a6; font-size: 9pt; background: transparent;")
-        column.addWidget(self.entry)
-        self.entry_more = QLabel("")
-        self.entry_more.setStyleSheet("font-size: 9pt; background: transparent;")
-        self.entry_more.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
-        self.entry_more.linkActivated.connect(self._toggle_entry)
-        column.addWidget(self.entry_more)
-        self._entry_text = ""
-        self._entry_open = False
-
-        body = QHBoxLayout()
-        self.profile = QPlainTextEdit()
-        self.profile.setPlaceholderText("No profile yet: Generate profile writes one from the translated chapters, "
-                                        "or type your own")
-        self.profile.setMinimumHeight(74)
-        self.profile.setMaximumHeight(120)
-        body.addWidget(self.profile, 1)
-        self.save_btn = _button("💾 Save", 'primary', "Save this profile as your own (the model will not overwrite it "
-                                                      "unless you regenerate it)")
-        body.addWidget(self.save_btn, 0, Qt.AlignTop)
-        column.addLayout(body)
-
-        buttons = QHBoxLayout()
         self.profile_btn = _button("Generate profile", 'accent')
         self.art_btn = _button("Generate art", 'accent')
-        self.add_btn = _button("Add own image…", 'default', "Add a picture of your own as a reference of this character")
-        self.replace_btn = ReferenceSplitButton(
+        head.addWidget(self.profile_btn)
+        head.addWidget(self.art_btn)
+        column.addLayout(head)
+        entry_row = QHBoxLayout()
+        entry_row.setSpacing(6)
+        self.entry = self._label("", 'card_quiet')
+        self.entry.setWordWrap(True)
+        entry_row.addWidget(self.entry, 1)
+        self.entry_more = self._label("", 'card_link')
+        self.entry_more.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.entry_more.linkActivated.connect(self._toggle_entry)
+        entry_row.addWidget(self.entry_more, 0, Qt.AlignBottom)
+        column.addLayout(entry_row)
+        self._entry_text = ""
+        self._entry_open = False
+        outer.addWidget(self.head)
+
+        self.narrator_cb.toggled.connect(lambda checked: editor.set_narrator(self.name, checked))
+        self.profile_btn.clicked.connect(lambda: editor.generate(self.name, 'profile'))
+        self.art_btn.clicked.connect(lambda: editor.generate(self.name, 'art'))
+
+    @staticmethod
+    def _label(text, name):
+        label = QLabel(text)
+        label.setObjectName(name)   # its look: the list's sheet (_CARDS_HOST_STYLE)
+        return label
+
+    # ---- folding ----------------------------------------------------------------------------------
+    def mouseReleaseEvent(self, event):
+        """A click on the row (not on a button or link) folds or unfolds the card."""
+        if event.button() == Qt.LeftButton and event.position().y() <= self.head.geometry().bottom():
+            self.set_expanded(not self._expanded)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def is_expanded(self):
+        return self._expanded
+
+    def set_expanded(self, expanded):
+        expanded = bool(expanded)
+        if expanded:
+            self.ensure_details()
+        if self._details is not None:
+            self._details.setVisible(expanded)
+        self._expanded = expanded
+        self.chevron.setText("▾" if expanded else "▸")
+        self.chevron.setToolTip(COLLAPSE_TOOLTIP if expanded else EXPAND_TOOLTIP)
+        self.editor.card_expanded(self.name, expanded)
+
+    def ensure_details(self):
+        """Build the unfolded part (all pictures, the profile editor and the other buttons) once."""
+        if self._details is not None:
+            return self._details
+        editor = self.editor
+        details = QWidget()
+        layout = QVBoxLayout(details)
+        layout.setContentsMargins(22, 2, 0, 0)
+        layout.setSpacing(4)
+        body = QHBoxLayout()
+        body.setSpacing(10)
+        self._thumbs = QWidget()
+        self._thumbs_layout = QHBoxLayout(self._thumbs)
+        self._thumbs_layout.setContentsMargins(0, 0, 0, 0)
+        self._thumbs_layout.setSpacing(6)
+        self._thumbs.setMinimumSize(PORTRAIT[0] + 4, PORTRAIT[1] + 4)
+        body.addWidget(self._thumbs, 0, Qt.AlignTop)
+        self._profile = QPlainTextEdit()
+        self._profile.setPlaceholderText("No profile yet: Generate profile writes one from the translated chapters, "
+                                         "or type your own")
+        self._profile.setMinimumHeight(74)
+        self._profile.setMaximumHeight(120)
+        body.addWidget(self._profile, 1)
+        self._save_btn = _button("💾 Save", 'primary', "Save this profile as your own (the model will not overwrite "
+                                                       "it unless you regenerate it)")
+        body.addWidget(self._save_btn, 0, Qt.AlignTop)
+        layout.addLayout(body)
+        buttons = QHBoxLayout()
+        self._add_btn = _button("Add own image…", 'default', "Add a picture of your own as a reference of this character")
+        self._replace_btn = ReferenceSplitButton(
             "🖼 Replace art", 'default', "Use your own picture or one of the book's own pictures instead of the one "
             "Glossarion drew: the drawn pictures of this character are removed, the picked ones are added",
             default=None, choices=REPLACE_ART_CHOICES, arrow_tip="Choose where the picture comes from")
-        self.replace_btn.enabled_provider = lambda choice: choice != 'book' or bool(editor.book_images())
-        self.replace_btn.note_provider = lambda: "" if editor.book_images() else "This book has no pictures of its own"
-        self.remove_btn = _button("Remove", 'danger', "Remove this character's images and profile from the list")
-        for button in (self.profile_btn, self.art_btn, self.replace_btn, self.add_btn):
-            buttons.addWidget(button)
+        self._replace_btn.enabled_provider = lambda choice: choice != 'book' or bool(editor.book_images())
+        self._replace_btn.note_provider = lambda: "" if editor.book_images() else "This book has no pictures of its own"
+        self._remove_btn = _button("Remove", 'danger', "Remove this character's images and profile from the list")
+        buttons.addWidget(self._replace_btn)
+        buttons.addWidget(self._add_btn)
         buttons.addStretch(1)
-        self.status = QLabel("")
-        self.status.setStyleSheet("color: #5a9fd4; font-size: 9pt; background: transparent;")
-        buttons.addWidget(self.status)
-        buttons.addWidget(self.remove_btn)
-        column.addLayout(buttons)
+        buttons.addWidget(self._remove_btn)
+        layout.addLayout(buttons)
+        details.setVisible(self._expanded)
+        self.layout().addWidget(details)
+        self._details = details
 
-        self.profile.textChanged.connect(lambda: editor.draft_changed(self.name, self.profile.toPlainText()))
-        self.narrator_cb.toggled.connect(lambda checked: editor.set_narrator(self.name, checked))
-        self.save_btn.clicked.connect(lambda: editor.save_profile(self.name, self.profile.toPlainText(), self))
-        self.profile_btn.clicked.connect(lambda: editor.generate(self.name, 'profile'))
-        self.art_btn.clicked.connect(lambda: editor.generate(self.name, 'art'))
-        self.add_btn.clicked.connect(lambda: editor.add_images(self.name))
-        self.replace_btn.triggered.connect(lambda choice: editor.replace_art(self.name, choice))
-        self.remove_btn.clicked.connect(lambda: editor.remove_character(self.name))
+        self._profile.textChanged.connect(lambda: editor.draft_changed(self.name, self._profile.toPlainText()))
+        self._save_btn.clicked.connect(lambda: editor.save_profile(self.name, self._profile.toPlainText(), self))
+        self._add_btn.clicked.connect(lambda: editor.add_images(self.name))
+        self._replace_btn.triggered.connect(lambda choice: editor.replace_art(self.name, choice))
+        self._remove_btn.clicked.connect(lambda: editor.remove_character(self.name))
+        self._set_details_busy(self._busy)
+        if self._shown is not None:
+            self._refresh_details(*self._shown[:4])
+        return details
+
+    # ---- state ------------------------------------------------------------------------------------
+    def _set_details_busy(self, busy):
+        if self._details is not None:
+            for button in (self._replace_btn, self._add_btn, self._remove_btn, self._save_btn):
+                button.setEnabled(not busy)
 
     def set_busy(self, busy):
-        for button in (self.profile_btn, self.art_btn, self.replace_btn, self.add_btn, self.remove_btn,
-                       self.save_btn, self.narrator_cb):
+        self._busy = bool(busy)
+        for button in (self.profile_btn, self.art_btn, self.narrator_cb):
             button.setEnabled(not busy)
+        self._set_details_busy(busy)
 
     def set_status(self, text):
         self.status.setText(text)
@@ -2178,21 +2332,23 @@ class CharacterCard(QFrame):
         self._entry_open = not self._entry_open
         self._show_entry()
 
-    def refresh(self, refs, entry_text, note, draft):
+    def refresh(self, refs, entry_text, note, draft, gender=None):
         """Show ``refs`` (the book's references) for this character; ``draft`` is the unsaved profile text the
-        user typed (None = none)."""
+        user typed (None = none); ``gender``: what the glossary gives (None = keep the shown one)."""
+        if gender is None:
+            gender = self._shown[4] if self._shown is not None else ''
+        self._shown = (refs, entry_text, note, draft, gender)
         user_images, drawn = core.character_images(refs, self.name)
         profile = core.get_profile(refs, self.name)
         self.note.setText(note)
+        self.gender.setText(gender)
+        self.gender.setVisible(bool(gender))
         self.narrator_cb.blockSignals(True)
         self.narrator_cb.setChecked(core.is_narrator(refs, self.name))
         self.narrator_cb.blockSignals(False)
         if entry_text != self._entry_text:
             self._entry_text, self._entry_open = entry_text, False
         self._show_entry()
-        self.profile.blockSignals(True)
-        self.profile.setPlainText(draft if draft is not None else (profile['text'] if profile else ''))
-        self.profile.blockSignals(False)
         if draft is not None:
             self.state.setText("profile: unsaved changes")
         else:
@@ -2201,19 +2357,62 @@ class CharacterCard(QFrame):
         self.art_btn.setText("Regenerate art" if drawn else "Generate art")
         self.art_btn.setToolTip("Draw a new reference picture; the pictures Glossarion drew before are replaced, "
                                 "yours stay" if drawn else "Draw a reference picture from the profile")
+        # folded: the first picture (yours first), the others counted in its tooltip
+        paths = [(rel, False) for rel in user_images] + [(rel, True) for rel in drawn]
+        look = 'card_thumb' if paths else 'card_thumb_empty'
+        if self.thumb.objectName() != look:
+            self.thumb.setObjectName(look)
+            self.thumb.style().unpolish(self.thumb)
+            self.thumb.style().polish(self.thumb)
+        self._thumb_count = len(paths)
+        self._thumb_key = _portrait_key(self._full_path(paths[0][0]), COMPACT_THUMB) if paths else None
+        if self._thumb_key is not None and self._thumb_key not in _PORTRAIT_CACHE:
+            # read on the editor's picture thread (a few hundred pictures took seconds on the GUI thread)
+            self.thumb.setPixmap(QPixmap())
+            self.thumb.setText("…")
+            self.thumb.setToolTip(paths[0][0])
+            self.editor.load_thumb(self._thumb_key, self.name)
+        else:
+            self.show_thumb()
+        if self._details is not None:
+            self._refresh_details(refs, entry_text, note, draft)
+
+    def show_thumb(self, key=None):
+        """The folded card's picture, once it is read (``key``: the picture just read; another one is ignored)."""
+        if key is not None and key != self._thumb_key:
+            return
+        pixmap = _PORTRAIT_CACHE.get(self._thumb_key) if self._thumb_key is not None else None
+        if pixmap is not None:
+            self.thumb.setPixmap(pixmap)
+            self.thumb.setToolTip(f"{self._thumb_count} picture(s): unfold the card to see them all")
+        else:
+            self.thumb.setPixmap(QPixmap())
+            self.thumb.setText("No art" if not self._thumb_count else "missing")
+            self.thumb.setToolTip(NO_IMAGE_HINT if not self._thumb_count else "The picture cannot be read")
+
+    def _full_path(self, rel):
+        return os.path.join(core.interactive_dir(self.editor.output_dir), rel) if self.editor.output_dir else rel
+
+    def _refresh_details(self, refs, entry_text, note, draft):
+        user_images, drawn = core.character_images(refs, self.name)
+        profile = core.get_profile(refs, self.name)
+        self._profile.blockSignals(True)
+        self._profile.setPlainText(draft if draft is not None else (profile['text'] if profile else ''))
+        self._profile.blockSignals(False)
         # the pictures: the first few, the rest counted
-        while self.thumbs_layout.count():
-            item = self.thumbs_layout.takeAt(0)
+        layout = self._thumbs_layout
+        while layout.count():
+            item = layout.takeAt(0)
             if item.widget() is not None:
                 item.widget().deleteLater()
         paths = [(rel, False) for rel in user_images] + [(rel, True) for rel in drawn]
         for rel, generated in paths[:CARD_THUMBS]:
-            full = os.path.join(core.interactive_dir(self.editor.output_dir), rel) if self.editor.output_dir else rel
+            full = self._full_path(rel)
             label = QLabel()
             label.setFixedSize(PORTRAIT[0], PORTRAIT[1])
             label.setAlignment(Qt.AlignCenter)
             label.setStyleSheet("background-color: #2a2d33; border: 1px solid #3a4555; border-radius: 3px;")
-            pixmap = _portrait(full)
+            pixmap = _cached_portrait(full, PORTRAIT)
             if pixmap is not None:
                 label.setPixmap(pixmap)
             else:
@@ -2224,7 +2423,7 @@ class CharacterCard(QFrame):
             label.mouseReleaseEvent = lambda event, p=full: open_path(p) if event.button() == Qt.LeftButton else None
             label.setContextMenuPolicy(Qt.CustomContextMenu)
             label.customContextMenuRequested.connect(lambda _pos, r=rel: self.editor.remove_image(self.name, r))
-            self.thumbs_layout.addWidget(label)
+            layout.addWidget(label)
         if not paths:
             empty = QLabel(NO_IMAGE_HINT)
             empty.setWordWrap(True)
@@ -2232,17 +2431,28 @@ class CharacterCard(QFrame):
             empty.setAlignment(Qt.AlignCenter)
             empty.setStyleSheet("color: #6b7280; background-color: #1e1e1e; border: 1px dashed #3a4555; "
                                 "border-radius: 3px;")
-            self.thumbs_layout.addWidget(empty)
+            layout.addWidget(empty)
         if len(paths) > CARD_THUMBS:
             more = QLabel(f"+{len(paths) - CARD_THUMBS}")
             more.setStyleSheet("color: #9aa0a6; background: transparent;")
-            self.thumbs_layout.addWidget(more)
-        self.thumbs_layout.addStretch(1)
+            layout.addWidget(more)
+        layout.addStretch(1)
+
+
+def _characters_window_closed(owner, job):
+    """The Characters page was deleted (its window closed) while its job ran: the job stops after the request in
+    flight, and says so; its end still reaches the main window (``run_bridge(owner).characters_ended``)."""
+    if job.get('done') or job.get('stopping'):
+        return
+    job['stopping'] = True
+    job['stop'].set()
+    _log(owner, "⏹ Interactive Images: the window closed, so its character job stops after the current request")
 
 
 class _CharacterBridge(QObject):
     progress = Signal(str, str)   # character name, status (start / done / failed / skip)
     finished = Signal(object)     # ReferenceBuildResult or the exception
+    thumb_ready = Signal(object, object)   # a folded card's picture: its _portrait_key, the QImage (None: unreadable)
 
 
 class ReferencesEditor(QWidget):
@@ -2268,9 +2478,15 @@ class ReferencesEditor(QWidget):
         self._drafts = {}
         self._cards = {}
         self._card_names = None
+        self._expanded = set()   # the unfolded cards, by name (forgotten when the book changes)
         self._bridge = _CharacterBridge(self)
         self._bridge.progress.connect(self._on_progress)
         self._bridge.finished.connect(self._on_finished)
+        # the folded cards' pictures, read on a thread in card order ({key: None}) and the cards waiting for each
+        self._thumb_queue, self._thumb_waiters = {}, {}
+        self._thumb_lock = threading.Lock()
+        self._thumb_reading = False
+        self._bridge.thumb_ready.connect(self._on_thumb)
         self._running = None
         # a translation / glossary / QA job or a Progress Manager run starting or ending: the Generate buttons
         run_bridge(owner).state_changed.connect(self._sync_idle)
@@ -2424,7 +2640,7 @@ class ReferencesEditor(QWidget):
         self.scroll.setStyleSheet("QScrollArea { border: 1px solid #3a4555; background-color: #1e1e1e; }")
         self.cards_host = QWidget()
         self.cards_host.setObjectName('characters_host')
-        self.cards_host.setStyleSheet("QWidget#characters_host { background-color: #1e1e1e; }")
+        self.cards_host.setStyleSheet(_CARDS_HOST_STYLE)
         self.cards_layout = QVBoxLayout(self.cards_host)
         self.cards_layout.setContentsMargins(8, 8, 8, 8)
         self.cards_layout.setSpacing(8)
@@ -2637,6 +2853,11 @@ class ReferencesEditor(QWidget):
         self.refs = core.load_references(folder) if folder else core.empty_references()
         self._glossary_signature = None
         self._drafts.clear()
+        self._expanded.clear()
+        for card in self._cards.values():   # another book: new cards, all folded
+            card.setParent(None)
+            card.deleteLater()
+        self._cards = {}
         self._card_names = None
         self._render()
         if self.style_reference_value() == core.STYLE_REFERENCE_BOOK:
@@ -2667,6 +2888,47 @@ class ReferencesEditor(QWidget):
         selected = core.selected_reference_characters(self._entries, settings, self.refs, hand_added=False)
         return core.reference_card_rows(self._entries, settings, self.refs, selected)
 
+    def load_thumb(self, key, name):
+        """Read the folded picture ``key`` (:func:`_portrait_key`) of card ``name`` on the picture thread; the card
+        shows it when it is read (``_on_thumb``)."""
+        self._thumb_waiters.setdefault(key, set()).add(name)
+        bridge = self._bridge
+        with self._thumb_lock:
+            self._thumb_queue[key] = None
+            if self._thumb_reading:
+                return
+            self._thumb_reading = True
+
+        def read():
+            while True:
+                with self._thumb_lock:
+                    if not self._thumb_queue:
+                        self._thumb_reading = False
+                        return
+                    key = next(iter(self._thumb_queue))
+                    del self._thumb_queue[key]
+                image = _scaled_image(key[0], key[1], key[4])
+                try:
+                    bridge.thumb_ready.emit(key, image)
+                except RuntimeError:   # the window is gone
+                    return
+
+        threading.Thread(target=read, name='interactive-images-thumbs', daemon=True).start()
+
+    def _on_thumb(self, key, image):
+        _remember_portrait(key, None if image is None else _pixmap_of(image, key[4]))
+        for name in self._thumb_waiters.pop(key, ()):
+            card = self._cards.get(name)
+            if card is not None:
+                card.show_thumb(key)
+
+    def card_expanded(self, name, expanded):
+        """A card was folded or unfolded: remembered while the book stays (a card made again opens the same way)."""
+        if expanded:
+            self._expanded.add(name)
+        else:
+            self._expanded.discard(name)
+
     def _render(self):
         enabled = bool(self.output_dir)
         path, self._glossary_signature = self._glossary_state() if enabled else (None, None)
@@ -2684,26 +2946,30 @@ class ReferencesEditor(QWidget):
             if keep is not None:
                 # the new cards' layout settles after this event; put the view back where it was then
                 QTimer.singleShot(0, lambda b=bar, v=keep: b.setValue(min(v, b.maximum())))
-            for card in self._cards.values():
+            # the cards of the names that stay are kept (a pick that drops one name rebuilt all 235 of them)
+            wanted = set(names)
+            for name in [name for name in self._cards if name not in wanted]:
+                card = self._cards.pop(name)
                 card.setParent(None)
                 card.deleteLater()
-            self._cards = {}
             while self.cards_layout.count():
-                item = self.cards_layout.takeAt(0)
-                widget = item.widget()
-                if widget is not None and widget is not self.empty_label:
-                    widget.deleteLater()
+                self.cards_layout.takeAt(0)   # the cards and the empty label stay; the stretch goes
             for name in names:
-                card = CharacterCard(self, name)
-                self._cards[name] = card
+                card = self._cards.get(name)
+                if card is None:
+                    card = self._cards[name] = CharacterCard(self, name, self.cards_host)
+                    if name in self._expanded:
+                        card.set_expanded(True)
                 self.cards_layout.addWidget(card)
             self.cards_layout.addWidget(self.empty_label)
             self.cards_layout.addStretch(1)
             self._card_names = names
+        busy = bool(self._running)
         for name, note in rows:
-            self._cards[name].refresh(self.refs, core.character_entry_text(self._entries, name, settings), note,
-                                      self._drafts.get(name))
-            self._cards[name].set_busy(bool(self._running))
+            card = self._cards[name]
+            card.refresh(self.refs, core.character_entry_text(self._entries, name, settings), note,
+                         self._drafts.get(name), core.entry_gender(self._entries, name))
+            card.set_busy(busy)
         if names:
             self.empty_label.hide()
         else:
@@ -2778,6 +3044,7 @@ class ReferencesEditor(QWidget):
         settings = self._settings()
         pool = core.pick_pool(self._entries)
         current = core.selected_reference_characters(self._entries, settings, self.refs, hand_added=False)
+        genders = core.entry_genders(self._entries, [name for name, _kind in pool])
         items = []
         for name, _kind in pool:
             line = core.character_entry_text(self._entries, name, settings)
@@ -2786,7 +3053,7 @@ class ReferencesEditor(QWidget):
             self._row_host, self.window(), "Pick characters",
             f"Tick the glossary entries that get a profile and a reference picture in this book ({len(pool)} "
             f"entries of every type).", items, current, select_buttons=True,
-            search="Search names…", kinds=dict(pool),
+            search="Search names…", kinds=dict(pool), groups=genders, group_texts=PICK_GENDER_TEXTS,
             note="Characters added with + Character are always included. Unticking a character keeps the profile and "
                  "pictures it already has.")
 
@@ -2979,6 +3246,7 @@ class ReferencesEditor(QWidget):
         stop = job_stop(self.owner)
         bridge = self._bridge
         owner = self.owner
+        owner_bridge = run_bridge(owner)
         factory = self.client_factory
 
         def work():
@@ -2991,15 +3259,19 @@ class ReferencesEditor(QWidget):
             except Exception as exc:
                 _log(owner, f"❌ Interactive Images characters failed: {exc}\n{traceback.format_exc()}")
                 result = exc
+            job['done'] = True   # before the signals: their slots see the job as ended
             try:
                 bridge.finished.emit(result)
             except RuntimeError:   # the window is gone
                 pass
+            owner_bridge.characters_ended.emit()   # the main window's buttons, whether the window is there or not
 
         thread = threading.Thread(target=work, name='interactive-images-characters', daemon=True)
         begin_job(owner)
-        self._running = {'thread': thread, 'stop': stop}
-        self.destroyed.connect(lambda *_a: stop.set())
+        job = {'thread': thread, 'stop': stop, 'done': False, 'editor': self}
+        self._running = job
+        owner._interactive_images_characters_job = job
+        self.destroyed.connect(lambda *_a: _characters_window_closed(owner, job))
         self.status.setText("Working…")
         self._set_busy(True)
         thread.start()
@@ -3098,7 +3370,7 @@ class ReferencesEditor(QWidget):
         # position away (owner 2026-12-06: "regenerate art scroll my down to the bottom when it received a result")
         self._render()
         self._set_busy(False)
-        job_finished(self.owner)
+        # the main window's buttons and the stop reset: run_bridge(owner).characters_ended, sent right after this
         if isinstance(result, Exception):
             self.status.setText(f"Failed: {result}")
         else:
@@ -4201,6 +4473,7 @@ class _RunBridge(QObject):
     references_finished = Signal(str, object, object)   # output_dir, ReferenceBuildResult or exception, steps
     fix_finished = Signal(str, object)     # output_dir, FixResult or exception (Fix this image)
     state_changed = Signal()           # a job started / ended, or the main window's run buttons changed
+    characters_ended = Signal()        # the Characters page's job ended (its window may be gone by then)
 
 
 def run_bridge(owner):
@@ -4210,6 +4483,9 @@ def run_bridge(owner):
         owner._interactive_images_bridge = bridge
         # a run of the Progress Manager ended (queued to the GUI thread): the window's buttons and stop state
         bridge.finished.connect(lambda *_a: job_finished(owner))
+        # the same for the Characters page's job: told here, not by the page, which closing the window deletes
+        # (owner 2026-12-18: "character step stopped" and Stop Translation stayed red)
+        bridge.characters_ended.connect(lambda: job_finished(owner))
     return bridge
 
 
@@ -4220,13 +4496,18 @@ def current_run(owner):
     return None
 
 
+def characters_job(owner):
+    """The Characters page's job while it runs (``{'thread', 'stop', 'done', 'editor'}``), else None. Kept on the
+    owner: the job outlives its window when that closes (closing stops it; it ends after the request in flight)."""
+    job = getattr(owner, '_interactive_images_characters_job', None)
+    if job and not job.get('done') and job['thread'].is_alive():
+        return job
+    return None
+
+
 def references_busy(owner):
     """True while the Characters page of the settings window is generating (its own worker thread)."""
-    try:
-        dialog = getattr(owner, '_interactive_images_dialog', None)
-        return bool(dialog is not None and dialog.references._running)
-    except RuntimeError:   # the window is gone
-        return False
+    return characters_job(owner) is not None
 
 
 def busy(owner):
@@ -4322,13 +4603,13 @@ def stop_jobs(owner):
     """Set the stop of every running Interactive Images job (the Progress Manager run and the Characters page).
     True when one was running."""
     stopped = stop_run(owner)
-    try:
-        dialog = getattr(owner, '_interactive_images_dialog', None)
-        if dialog is not None and dialog.references._running:
-            dialog.references.stop(log_it=not stopped)
-            stopped = True
-    except RuntimeError:   # the window is gone
-        pass
+    job = characters_job(owner)
+    if job is not None:
+        try:
+            job['editor'].stop(log_it=not stopped)   # its page shows "Stopping…"
+        except (AttributeError, RuntimeError):   # the window is gone
+            job['stop'].set()
+        stopped = True
     return stopped
 
 
@@ -5169,7 +5450,8 @@ def build_images_page(owner, window, host):
 __all__ = [
     'DIALOG_STYLE', 'FALLBACK_NOTE', 'ImageViewerDialog', 'ImagesFilePanel', 'InteractiveImagesDialog',
     'InteractiveImagesGalleryDialog', 'InteractiveStylesDialog', 'PlaceholderTextDialog', 'RatioPopup',
-    'ReferencesEditor', 'StylePreview', 'add_interactive_styles_rows', 'build_images_page', 'current_run',
+    'ReferencesEditor', 'StylePreview', 'add_interactive_styles_rows', 'build_images_page', 'characters_job',
+    'current_run',
     'open_gallery_dialog', 'open_path', 'open_placeholder_dialog', 'open_settings_dialog', 'open_styles_dialog',
     'REFERENCE_CHOICES', 'REFERENCE_STEPS', 'ReferenceChoicePopup', 'ReferenceSplitButton', 'references_busy',
     'run_bridge', 'start_references', 'start_run', 'stop_run', 'toggle_window',

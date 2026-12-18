@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Api, InteractiveReferences, InteractiveStyles } from "../../lib/api";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
-import { InteractiveImagesPanel, promptIsCustom } from "./InteractiveImagesPanel";
+import { InteractiveImagesPanel, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
   pick: {
@@ -76,10 +76,12 @@ describe("InteractiveImagesPanel", () => {
     useWorkspace.setState({ activeBookPath: "/books/a.epub" });
     render(<InteractiveImagesPanel />);
 
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
     const profile = (await screen.findByLabelText("Profile of Mira")) as HTMLTextAreaElement;
     expect(profile.value).toBe("Silver hair.");
     fireEvent.change(profile, { target: { value: "Silver hair, blue eyes." } });
-    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+    expect(screen.getByTestId("profile-state-Mira").textContent).toBe("profile: unsaved changes");
+    fireEvent.click(screen.getByRole("button", { name: "Save profile of Mira" }));
     await waitFor(() =>
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_profile", name: "Mira", text: "Silver hair, blue eyes." }),
     );
@@ -179,7 +181,7 @@ describe("InteractiveImagesPanel", () => {
     render(<InteractiveImagesPanel />);
 
     const box = (name: string) => screen.getByRole("checkbox", { name: `Narrator of ${name}` }) as HTMLInputElement;
-    await screen.findByLabelText("Profile of Kael");
+    await screen.findByLabelText("Narrator of Kael");
     expect(box("Mira").checked).toBe(false);
     expect(box("Mira").closest("label")?.textContent).toBe('Narrator ("I")');
     expect(box("Mira").closest("label")?.getAttribute("title")).toContain("One narrator per book.");
@@ -217,7 +219,7 @@ describe("InteractiveImagesPanel", () => {
     useSettings.setState({ api: api as unknown as Api });
     useWorkspace.setState({ activeBookPath: "/books/a.epub" });
     render(<InteractiveImagesPanel />);
-    await screen.findByLabelText("Profile of Kael");
+    await screen.findByTestId("profile-state-Kael");
     expect(screen.getByTestId("profile-state-Mira").textContent).toBe("Profile: generated · 2026-12-01 · no appearance given");
     expect(screen.getByTestId("profile-state-Kael").textContent).toBe("Profile: auto");
   });
@@ -235,7 +237,7 @@ describe("InteractiveImagesPanel", () => {
     useSettings.setState({ api: api as unknown as Api });
     useWorkspace.setState({ activeBookPath: "/books/a.epub" });
     render(<InteractiveImagesPanel />);
-    await screen.findByLabelText("Profile of Kael");
+    await screen.findByTestId("entry-Kael");
     expect(screen.getByTestId("entry-Mira").textContent).toBe("Mira: A lantern keeper\nLamp Girl: her nickname…");
     expect(screen.getByTestId("entry-Kael").textContent).toBe("Kael: a guard");
     expect(screen.getAllByRole("button", { name: "Read more" })).toHaveLength(1);   // Kael's fits
@@ -243,6 +245,125 @@ describe("InteractiveImagesPanel", () => {
     expect(screen.getByTestId("entry-Mira").textContent).toBe(long);
     fireEvent.click(screen.getByRole("button", { name: "Show less" }));
     expect(screen.getByTestId("entry-Mira").textContent).toContain("…");
+  });
+
+  it("folds every card into one row and keeps the open ones across a new list", async () => {
+    const api = makeApi();
+    const card = (name: string, extra: Partial<InteractiveReferences["characters"][number]> = {}) => ({
+      name, profile: "", profile_source: "", profile_updated: "", user_images: [] as string[], drawn_images: [] as string[], ...extra,
+    });
+    const three: InteractiveReferences = {
+      ...refs,
+      characters: [
+        card("Mira", { gender: "Female", thumb: "references/mira_1.png", thumb_version: "12-34", user_images: ["references/mira_1.png"],
+          drawn_images: ["references/mira_d1.png", "references/mira_d2.png", "references/mira_d3.png"] }),
+        card("Tomas", { gender: "Male" }),
+        card("Hana"),
+      ],
+    };
+    api.interactiveReferences.mockImplementation(async () => three);
+    api.editInteractiveReferences.mockImplementation(async () => three);
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+
+    // folded: name, gender, first picture (versioned URL), no profile editor
+    const chevron = await screen.findByRole("button", { name: "Unfold Mira" });
+    expect(chevron.getAttribute("title")).toBe("Show the profile, the pictures and the other buttons");
+    expect(screen.queryByLabelText("Profile of Mira")).toBeNull();
+    expect(screen.getByTestId("gender-Mira").textContent).toBe("Female");
+    expect(screen.queryByTestId("gender-Hana")).toBeNull();
+    expect(api.interactivePictureUrl).toHaveBeenCalledWith("/books/a.epub", "references/mira_1.png", false, "12-34");
+    const thumb = screen.getByTestId("card-row-Mira").querySelector("img")!;
+    expect(thumb.getAttribute("loading")).toBe("lazy");
+    expect(thumb.parentElement?.getAttribute("title")).toBe("4 pictures: unfold the card to see them all");
+    expect(screen.getByTestId("card-row-Mira").textContent).toContain("…");
+    fireEvent.load(thumb);
+    expect(screen.getByTestId("card-row-Mira").textContent).not.toContain("…");
+    expect(screen.getByTestId("card-row-Tomas").textContent).toContain("No art");
+
+    // a click on the row unfolds it; a click on the Narrator box does not
+    fireEvent.click(screen.getByLabelText("Narrator of Tomas"));
+    expect(screen.queryByLabelText("Profile of Tomas")).toBeNull();
+    fireEvent.click(screen.getByTestId("card-row-Mira"));
+    expect(screen.getByLabelText("Profile of Mira")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Fold Mira" }).getAttribute("title")).toBe("Fold this character");
+    // three pictures, then +1
+    expect(screen.getAllByRole("button", { name: /^Remove references\/mira/ })).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: "+1" }));
+    expect(screen.getAllByRole("button", { name: /^Remove references\/mira/ })).toHaveLength(4);
+    // several open at once
+    fireEvent.click(screen.getByRole("button", { name: "Unfold Hana" }));
+    expect(screen.getByLabelText("Profile of Hana")).toBeTruthy();
+
+    // a pick that drops Tomas keeps the other cards and which ones are open
+    const miraCard = screen.getByTestId("card-Mira");
+    api.editInteractiveReferences.mockImplementation(async () => ({ ...three, characters: [three.characters[0], three.characters[2]] }));
+    fireEvent.click(screen.getByRole("button", { name: "☑ Pick characters…" }));
+    fireEvent.click(screen.getByRole("button", { name: "💾 Save" }));
+    await waitFor(() => expect(screen.queryByTestId("card-Tomas")).toBeNull());
+    expect(screen.getByTestId("card-Mira")).toBe(miraCard);
+    expect(screen.getByLabelText("Profile of Mira")).toBeTruthy();
+    expect(screen.getByLabelText("Profile of Hana")).toBeTruthy();
+
+    // folding again
+    fireEvent.click(screen.getByRole("button", { name: "Fold Hana" }));
+    expect(screen.queryByLabelText("Profile of Hana")).toBeNull();
+
+    // another book forgets which cards were open
+    useWorkspace.setState({ activeBookPath: "/books/b.epub" });
+    await waitFor(() => expect(api.interactiveReferences).toHaveBeenCalledWith("/books/b.epub"));
+    await waitFor(() => expect(screen.queryByLabelText("Profile of Mira")).toBeNull());
+  });
+
+  it("shows the glossary gender in Pick characters and filters by it", async () => {
+    const api = makeApi();
+    api.interactiveReferences.mockImplementation(async () => ({
+      ...refs,
+      pick: {
+        ...refs.pick,
+        pool: [
+          { name: "Mira", kind: "character", ticked: true, gender: "Female" },
+          { name: "Tomas", kind: "character", ticked: false, gender: "Male" },
+          { name: "Hana", kind: "character", ticked: false, gender: "Female" },
+        ],
+      },
+    }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "☑ Pick characters…" }));
+    const list = screen.getByTestId("pick-list");
+    const labels = () => [...list.querySelectorAll("label")].map((l) => l.textContent);
+    expect(labels()).toEqual(["Mira (Female)", "Tomas (Male)", "Hana (Female)"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Gender" }));
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["All genders (3)", "Female (2)", "Male (1)"]);
+    fireEvent.click(screen.getByRole("option", { name: "Male (1)" }));
+    expect(labels()).toEqual(["Tomas (Male)"]);
+    // Select all changes the shown rows only; Save keeps the hidden ticks
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    fireEvent.click(screen.getByRole("button", { name: "Gender" }));
+    fireEvent.click(screen.getByRole("option", { name: "All genders (3)" }));
+    // the search reads the name, never the gender after it
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "male" } });
+    expect(screen.getByText("No matches")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "💾 Save" }));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_pick", names: ["Mira", "Tomas"] }),
+    );
+  });
+
+  it("lists Unknown last in the gender dropdown", () => {
+    const opts = pickGenderOptions([
+      { name: "A", kind: "character", ticked: false, gender: "Male" },
+      { name: "B", kind: "character", ticked: false, gender: "Female" },
+      { name: "C", kind: "character", ticked: false, gender: "" },
+      { name: "D", kind: "character", ticked: false },
+    ]);
+    expect(opts.map((o) => o.label)).toEqual(["All genders (4)", "Female (1)", "Male (1)", "Unknown (2)"]);
+    expect(pickLabel({ name: "D", kind: "character", ticked: false })).toBe("D");
   });
 
   it("edits the placeholder texts and stores them where PySide6 does", async () => {
