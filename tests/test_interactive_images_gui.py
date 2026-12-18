@@ -121,6 +121,8 @@ def test_styles_dialog_preview_fallback_and_presets():
     assert not dialog.editor.isReadOnly() and 'Retro Terminal copy' in owner.config['interactive_css_user_presets']
     dialog.editor.setPlainText('.glx-book { color: red; }')
     dialog._save()
+    assert dialog.save_btn.text() == "💾 Saved!"   # the click shows at once; the store runs on the next turn
+    _app().processEvents()
     assert owner.config['interactive_css_user_presets']['Retro Terminal copy'].startswith('.glx-book {')
 
 

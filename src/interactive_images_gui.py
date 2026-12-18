@@ -856,12 +856,21 @@ class InteractiveStylesDialog(QDialog):
         name = self.current_name()
         if presets.is_builtin_preset(name):
             return
-        self._store(name, self.editor.toPlainText())
+        css = self.editor.toPlainText()
+        # the click shows at once (green Saved! and the sound); storing, the config save and the preview rebuild run
+        # right after it has painted (owner 2026-12-18: "the save button ... seems to have a slow response time")
         try:
             from qt_widget_helpers import flash_saved
             flash_saved(self.save_btn)
         except Exception:
             pass
+        QTimer.singleShot(0, lambda: self._store_if_open(name, css))
+
+    def _store_if_open(self, name, css):
+        try:
+            self._store(name, css)
+        except RuntimeError:   # the window closed before the save ran: store without it
+            store_style(self.owner, name, css)
 
     def _delete(self):
         name = self.current_name()
