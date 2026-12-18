@@ -323,3 +323,22 @@ def test_the_entry_types_dialog_is_the_same_checklist(qt_cleanup):
         assert dlg.selected == ['item']
     finally:
         dlg.deleteLater()
+
+
+def test_a_big_glossary_picks_without_a_glossary_pass_per_name():
+    """Owner 2026-12-18: 235 picks of a 1198-entry glossary froze the window for minutes on Pick characters (each
+    name re-read the whole glossary). The spellings are indexed once per glossary."""
+    import time
+    entries = [{'type': 'character', 'raw_name': f'r{i}', 'translated_name': f'Name {i}',
+                'aliases': [f'Alias {i}'], 'description': f'Person {i}'} for i in range(1200)]
+    refs = core.empty_references()
+    core.set_picked_characters(refs, [f'Name {i}' for i in range(0, 1200, 4)] + ['Gone'])
+    settings = _settings()
+    start = time.perf_counter()
+    pick = core.updated_pick(entries, settings, refs, [f'Name {i}' for i in range(0, 600, 2)])
+    lines = [core.character_entry_text(entries, f'Name {i}', settings) for i in range(1200)]
+    text = core.pick_state_text(entries, settings, refs)
+    assert time.perf_counter() - start < 2
+    assert pick[-1] == 'Gone' and len(pick) == 301
+    assert lines[7] and '300 of 1200' in text
+    assert core.character_entries(entries, ' alias  5 ') == [entries[5]]

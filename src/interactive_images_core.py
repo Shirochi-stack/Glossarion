@@ -1518,7 +1518,16 @@ def has_own_art(refs):
 
 def characters_with_own_art(refs, names):
     """The ``names`` that have an image of the user's own (a drawn picture does not count)."""
-    return [name for name in names if character_images(refs, name)[0]]
+    chars = (refs or {}).get('characters') or {}
+    drawn = set((refs or {}).get('generated') or ())
+    first = {}   # lookup_name's case-insensitive match: the first key of that spelling
+    for key in chars:
+        first.setdefault(key.casefold(), key)
+
+    def own(name):
+        key = name if name in chars else first.get(str(name or '').casefold())
+        return key is not None and any(p not in drawn for p in chars.get(key) or ())
+    return [name for name in names if own(name)]
 
 
 def own_art_note(refs, names):
@@ -3015,15 +3024,17 @@ def picked_among(entries, names, picked):
     """The ones of ``names`` (glossary display names) that ``picked`` names: by the display name, or by the raw name
     or an alias of its glossary entry (a pick survives a translated name that changed), in the order of ``names``."""
     wanted = {_norm_space(name).casefold() for name in picked or ()} - {''}
-    out = []
-    for name in names:
-        spellings = {name.casefold()}
-        for entry in character_entries(entries, name):
-            spellings.update(_norm_space(s).casefold() for s in (entry.get('translated_name'), entry.get('raw_name'),
-                                                                 *(entry.get('aliases') or ())) if _norm_space(s))
-        if spellings & wanted:
-            out.append(name)
-    return out
+    if not wanted:
+        return []
+    return [name for name in names if _name_spellings(entries, name) & wanted]
+
+
+def _name_spellings(entries, name):
+    """Every spelling of ``name``'s glossary entries (its own included), folded."""
+    spellings = {name.casefold()}
+    for entry in character_entries(entries, name):
+        spellings.update(_entry_spellings(entry))
+    return spellings
 
 
 def reference_card_rows(entries, source, refs, selected):
@@ -3050,8 +3061,11 @@ def updated_pick(entries, source, refs, ticked):
     """The pick to store after the Pick characters list was saved with ``ticked``: those names, plus the earlier
     picks the list did not offer (no longer in the glossary under any spelling), so a glossary edit for a while
     does not lose them."""
-    pool = pick_pool_names(entries)
-    kept = [name for name in picked_characters(refs) or () if not picked_among(entries, pool, [name])]
+    offered = set()   # every spelling the list offered: one pass, not one glossary pass per earlier pick
+    for name in pick_pool_names(entries):
+        offered |= _name_spellings(entries, name)
+    kept = [name for name in picked_characters(refs) or ()
+            if (_norm_space(name).casefold() or None) not in offered]
     return clean_picked_names([*ticked, *kept])
 
 
@@ -3138,15 +3152,44 @@ def entry_types_of(entries):
     return sorted(types, key=lambda t: (0 if t.rstrip('s') == 'character' else 1, t))
 
 
+def _entry_spellings(entry):
+    """An entry's translated name, raw name and aliases, space-normalised and case-folded (no empty ones)."""
+    out = []
+    for s in (entry.get('translated_name'), entry.get('raw_name'), *(entry.get('aliases') or ())):
+        s = _norm_space(s).casefold()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+# The spelling index of the last few entry lists: a book with a thousand glossary entries asked character_entries
+# once per name, and each call re-read the whole glossary (the Pick characters click froze the window for minutes).
+_SPELLING_INDEX = []
+
+
+def _spelling_index(entries):
+    """``{folded spelling: [entries in glossary order]}`` of ``entries``, built once per list (and its length)."""
+    for cached, size, index in _SPELLING_INDEX:
+        if cached is entries and size == len(entries):
+            return index
+    index = {}
+    for entry in entries:
+        for s in _entry_spellings(entry):
+            index.setdefault(s, []).append(entry)
+    if isinstance(entries, list):   # a generator is read once; only a list can be asked again
+        _SPELLING_INDEX.insert(0, (entries, len(entries), index))
+        del _SPELLING_INDEX[4:]
+    return index
+
+
 def character_entries(entries, name):
     """The glossary entries whose translated name, raw name or alias is ``name`` (case-insensitive)."""
     folded = _norm_space(name).casefold()
-    found = []
-    for entry in entries or ():
-        spellings = [entry.get('translated_name'), entry.get('raw_name'), *(entry.get('aliases') or ())]
-        if any(_norm_space(s).casefold() == folded for s in spellings if _norm_space(s)):
-            found.append(entry)
-    return found
+    if not folded or not entries:
+        return []
+    if not isinstance(entries, list):
+        entries = list(entries)
+    return list(_spelling_index(entries).get(folded, ()))
 
 
 def character_entry_text(entries, name, settings):
