@@ -12,7 +12,7 @@ inputs: the book's output folder. params: ``keys`` (output file names; absent = 
 a build). With ``css_request`` instead (Styles › New from prompt): the profile's CSS prompt is sent to the
 text model (``interactive_images_runner.generate_stylesheet``) and the scoped stylesheet is the job's result
 (``interactive_css``); no book is needed. With ``references`` (Tools › Interactive Images › Characters:
-``{"names": [...] | None, "steps": ["profile", "art"], "regenerate": bool}``) the book's character profiles and
+``{"names": [...] | None, "steps": ["profile", "art"] | ["additional_art"], "regenerate": bool}``) the book's character profiles and
 reference art are made without a translation (``interactive_images_runner.build_character_references``); the
 counts are the job's ``references`` result.
 """
@@ -134,11 +134,12 @@ def _run_tts(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any
 def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any, folder: str,
                     references: dict) -> dict:
     """Tools > Interactive Images > Characters: ``params["references"]`` = ``{"names": [...] | None, "steps":
-    ["profile", "art"], "regenerate": bool}`` runs ``interactive_images_runner.build_character_references`` (the
+    ["profile", "art"] | ["additional_art"], "regenerate": bool}`` runs ``interactive_images_runner.build_character_references`` (the
     desktop Characters menu's worker) without a translation; the counts are the job's ``references`` result."""
     names = references.get("names")
     names = [str(n) for n in names if str(n or "").strip()] if names is not None else None
-    steps = tuple(s for s in (references.get("steps") or ("profile", "art")) if s in ("profile", "art"))
+    steps = tuple(s for s in (references.get("steps") or ("profile", "art"))
+                  if s in ("profile", "art", runner.ADDITIONAL_ART_STEP))
     regenerate = bool(references.get("regenerate"))
     rules = ipc.glossary_skip_rules(config, owner)
     glossary = core.find_book_glossary(folder, owner) or ""

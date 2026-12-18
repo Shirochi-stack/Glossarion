@@ -25,7 +25,8 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   only / Art from profiles / Profiles + art; an ``interactive_images`` job with ``params["references"]``, no
   translation needed) and Stop, then a card per character: reference art (every reference sheet; tap = full size,
   hold = remove), the glossary line, the Priority slider (0-5), the editable profile (saved as yours a moment after
-  the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Replace art (your image instead of
+  the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Add additional art (the planned sheets
+  not drawn yet, shown once there is drawn art), Replace art (your image instead of
   the drawn one, then "Rewrite the profile?"), Add own image, ⋯ › Remove character…; below, the art-style images.
   Picked images are copied into
   ``Interactive_Images/references/``.
@@ -502,11 +503,15 @@ class _CharacterCard:
             on_click=lambda e: ctx.spawn(screen.card_generate(n, "profile")))
         self.art_button = ft.FilledTonalButton(content="Generate art", key=f"ix-ref-art-{n}",
                                                on_click=lambda e: ctx.spawn(screen.card_generate(n, "art")))
+        # Add additional art: only on a card with drawn art; draws the planned sheets not drawn yet
+        self.more_art_button = ft.FilledTonalButton(
+            content=core.ADDITIONAL_ART_LABEL, key=f"ix-ref-more-art-{n}", visible=False,
+            on_click=lambda e: ctx.spawn(screen.card_generate(n, core.ADDITIONAL_ART_STEP)))
         self.entry_text, self.entry_more = screen._entry_controls(n, "")
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      priority, self.narrator, self.profile_button, self.art_button],
+                      priority, self.narrator, self.profile_button, self.art_button, self.more_art_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.row = ft.Container(
@@ -524,8 +529,10 @@ class _CharacterCard:
 
     # ---- the folded row -----------------------------------------------------------------------------
 
-    def refresh(self, note: str, busy: bool, reason: Optional[str], entry: str, gender: str) -> None:
-        """Show the screen's current references for this name (a value that did not change is not sent again)."""
+    def refresh(self, note: str, busy: bool, reason: Optional[str], entry: str, gender: str,
+                settings: Any = None) -> None:
+        """Show the screen's current references for this name (a value that did not change is not sent again);
+        ``settings``: the character settings (Reference sheets per character), read from the config when absent."""
         core = _core()
         screen, n = self.screen, self.name
         user, drawn = core.character_images(screen.refs, n)
@@ -549,10 +556,27 @@ class _CharacterCard:
             button.tooltip = reason
         if reason is None:
             self.art_button.tooltip = ART_TIP_AGAIN if self.drawn else ART_TIP_NEW
+        self._refresh_more_art(reason, settings)
         screen._set_entry(self.entry_text, self.entry_more, n, entry)
         self.refresh_pictures()
         if self.details is not None:
             self.refresh_details()
+
+    def _refresh_more_art(self, reason: Optional[str], settings: Any) -> None:
+        """**Add additional art** (desktop ``CharacterCard``): shown when Glossarion drew art of this character, on
+        when its profile plans sheets (up to Reference sheets per character) not drawn yet and no job runs."""
+        core = _core()
+        screen, n, button = self.screen, self.name, self.more_art_button
+        button.visible = core.has_drawn_art(screen.refs, n)
+        if not button.visible:
+            button.disabled = True
+            return
+        if settings is None:
+            settings = screen.character_settings()
+        has_profile = bool(core.profile_text(screen.refs, n))
+        count = len(core.additional_sheets(screen.refs, n, settings)) if has_profile else 0
+        button.disabled = reason is not None or not has_profile or count <= 0
+        button.tooltip = reason if reason is not None else core.additional_art_tooltip(has_profile, count)
 
     def _show_priority_value(self, value: Any) -> int:
         """The slider and the number next to it show ``value`` (0-5)."""
@@ -2022,7 +2046,7 @@ class InteractiveImagesScreen(Screen):
             if card is None:
                 card = self.cards[name] = _CharacterCard(self, name)
             card.refresh(note, busy, reason, core.character_entry_text(self.glossary_entries, name, settings),
-                         core.entry_gender(self.glossary_entries, name))
+                         core.entry_gender(self.glossary_entries, name), settings)
             if name in self.cards_open and not card.open:
                 card.set_open(True, push=False)
             self.card_states[name] = card.state
@@ -2219,9 +2243,15 @@ class InteractiveImagesScreen(Screen):
 
     async def card_generate(self, name: str, step: str) -> Optional[str]:
         """A card's Generate / Regenerate: you asked, so an existing profile is replaced (after a question when it
-        is your own) and the pictures Glossarion drew are replaced; your own pictures stay."""
+        is your own) and the pictures Glossarion drew are replaced; your own pictures stay. **Add additional art**
+        (``step`` ``additional_art``) draws only the planned sheets not drawn yet, from the first sheet."""
         if not self._need_book():
             return None
+        if step == _core().ADDITIONAL_ART_STEP:
+            card = self.cards.get(name)
+            if card is not None and card.more_art_button.disabled:
+                return None
+            return await self.generate_references([name], (step,), False)
         await self.save_drafts()   # what is being typed is yours before anything is replaced
         if step == "profile":
             profile = _core().get_profile(self.refs, name)
