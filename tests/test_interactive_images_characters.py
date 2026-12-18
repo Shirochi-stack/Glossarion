@@ -40,14 +40,16 @@ def _png(color=(200, 20, 20)):
 
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
     # the JSON reply with the usual and other outfits and the {narrator} line (was 564: one clothing detail; 345: one paragraph)
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 782   # + full-face masks go to other_outfits (79)
+    # the outfits / accessories lists of the outfit reference sheets (was 782 with usual_outfit / other_outfits)
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 1232
     assert core.placeholder_default('narrator_line') == '{name} tells the story: "I" and "my" in the passages are {name}.'
     assert core.placeholder_default('style_reference') == "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours"
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 722   # turnaround sheet + the face-visible / skirt line
-    assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 749   # 722 + the "This sheet" line (27)
+    assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith(
+        'Appearance: {character_profile}\nThis sheet: {sheet_outfit}\n{reference_list}')
     assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT) == 268      # + the simple-pose line (148)
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT) == 832    # + the simple-moments line (167)
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT) == 854    # 832 + the {priority_characters} line (22)
     assert core.placeholder_default('gender_line') == 'Gender: {gender}' and len(core.placeholder_default('gender_line')) == 16
     assert core.placeholder_default('character_profile_line') == '{name}: {profile}'
     assert len(core.placeholder_default('character_profile_line')) == 17
@@ -267,7 +269,11 @@ def test_the_previous_reference_prompt_becomes_the_new_one_but_an_edited_one_sta
     assert core.upgrade_old_reference_prompt(core.POSE_DEFAULT_REFERENCE_PROMPT) == new
     assert core.settings_from_config({'interactive_images_reference_prompt': previous}).reference_prompt == new
     edited = previous + '\nNo text.'
-    assert core.settings_from_config({'interactive_images_reference_prompt': edited}).reference_prompt == edited
+    # (an edited prompt only gets the one-time "This sheet: {sheet_outfit}" line: no {reference_list}, so at the end)
+    assert core.settings_from_config({'interactive_images_reference_prompt': edited}).reference_prompt == (
+        edited + '\nThis sheet: {sheet_outfit}')
+    migrated = {core.PROMPT_MIGRATIONS_KEY: [core.SHEETS_PRIORITY_MIGRATION]}
+    assert core.settings_from_config(dict(migrated, interactive_images_reference_prompt=edited)).reference_prompt == edited
     assert core.settings_from_config({'interactive_images_reference_prompt': new}).reference_prompt == new
     # a stored profile set (the Characters / prompt profiles) is upgraded the same way
     assert core.upgrade_old_reference_prompt(previous) == new and core.upgrade_old_reference_prompt(edited) == edited
@@ -352,12 +358,8 @@ PLAN = ('{"images":[{"after_paragraph":2,"quote":"Mira walked","characters":["Mi
 PROFILE_REPLY = 'A tall mage with silver hair.'
 #: the default profile prompt's last lines (the JSON reply it asks for)
 PROFILE_TAIL = ("Reply with only this JSON object, filled in:\n"
-            '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", "other_outfits": "", '
-            '"accessories": "", "other": ""}, "comment": ""}\n'
-            'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do '
-            'not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they '
-            'wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything '
-            'else about the character.')
+            '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "other": ""}, "outfits": [{"name": "", "clothes": "", "shoes": "", "accessories": [""], "when": ""}], "accessories": [{"item": "", "worn_on": "", "when": ""}], "comment": ""}\n'
+            'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. List every outfit they are known to wear in "outfits", the one they wear most often first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character.')
 
 
 def _tracker_entry(*occurrences):
@@ -756,7 +758,9 @@ def test_a_profile_with_only_an_age_gives_no_appearance():
 def test_generate_all_missing_draws_no_picture_of_a_character_with_no_appearance(book):
     fleet, events = Fleet(profile_replies={'Tomas': NO_LOOKS_REPLY, 'Mira': LOOKS_REPLY}), []
     logs = []
-    result = _build(book, fleet, on_progress=lambda name, status: events.append((name, status)), log_to=logs)
+    # (one reference sheet per character: Mira's mask would give her a second one)
+    result = _build(book, fleet, dict(CONFIG, interactive_images_reference_sheets=1),
+                    on_progress=lambda name, status: events.append((name, status)), log_to=logs)
     assert (result.profiles, result.images, result.skipped, result.failed) == (3, 2, 1, 0)
     refs = core.load_references(str(book))
     assert 'Tomas' not in refs['characters'] and len(refs['characters']['Mira']) == 1
@@ -767,10 +771,11 @@ def test_generate_all_missing_draws_no_picture_of_a_character_with_no_appearance
     assert 'Appearance: Age: young adult; Hair: black, tied up neatly;' in art['Mira'] and 'unspecified' not in art['Mira']
     # the next Generate all missing asks for nothing: Tomas keeps his profile and still gets no picture
     fleet.sent.clear()
-    again = _build(book, fleet)
+    one_sheet = dict(CONFIG, interactive_images_reference_sheets=1)
+    again = _build(book, fleet, one_sheet)
     assert fleet.sent == [] and (again.images, again.skipped) == (0, 3)
     # the card's own art button names him: it draws one anyway
-    named = _build(book, fleet, names=['Tomas'], steps=('art',))
+    named = _build(book, fleet, one_sheet, names=['Tomas'], steps=('art',))
     assert named.images == 1 and len(core.load_references(str(book))['characters']['Tomas']) == 1
 
 
@@ -883,10 +888,12 @@ def test_only_the_usual_outfit_is_drawn_and_the_first_json_prompt_is_upgraded():
     new = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
     assert core.settings_from_config(
         {'interactive_images_profile_prompt': core.JSON_V1_DEFAULT_PROFILE_PROMPT}).profile_prompt == new
-    assert core.JSON_V1_DEFAULT_PROFILE_PROMPT.replace('{gender}\n', '{gender}\n{narrator}\n').replace(
+    # the default before the outfit reference sheets, then its JSON and rules lines upgraded
+    pre_sheets = core.JSON_V1_DEFAULT_PROFILE_PROMPT.replace('{gender}\n', '{gender}\n{narrator}\n').replace(
         '"clothing": ""', '"usual_outfit": "", "other_outfits": ""').replace(
         'give. "other"', 'give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and '
-        'when they wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other"') == new
+        'when they wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other"')
+    assert pre_sheets != new and core.upgrade_profile_outfit_lines(pre_sheets) == new
     assert core.settings_from_config(
         {'interactive_images_profile_prompt': core.OUTFITS_DEFAULT_PROFILE_PROMPT}).profile_prompt == new
     edited = core.JSON_V1_DEFAULT_PROFILE_PROMPT + '\nBe brief.'

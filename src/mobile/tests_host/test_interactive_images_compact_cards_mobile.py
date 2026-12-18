@@ -95,8 +95,8 @@ def test_cards_start_folded_and_a_tap_builds_the_open_part_once(tmp_path):
             assert find(row, "ix-ref-narrator-Mira") is not None
             assert "brass lamp" in find(row, "ix-ref-glossary-Mira").value
             # ... and nothing of the open part
-            for key in ("ix-ref-text-Mira", "ix-ref-pictures-Mira", "ix-ref-save-Mira", "ix-ref-replace-Mira",
-                        "ix-ref-img-Mira", "ix-ref-clear-Mira"):
+            for key in ("ix-ref-text-Mira", "ix-ref-pictures-Mira", "ix-ref-menu-Mira", "ix-ref-replace-Mira",
+                        "ix-ref-img-Mira"):
                 assert find(row, key) is None, key
             # Tomas: no picture yet, a box that says so
             tomas = _card(screen, "Tomas")
@@ -109,8 +109,10 @@ def test_cards_start_folded_and_a_tap_builds_the_open_part_once(tmp_path):
             details = mira.details
             assert details is not None and details.visible
             assert find(row, "ix-ref-text-Mira").value == "Tall, brass lamp, grey cloak."
-            for key in ("ix-ref-save-Mira", "ix-ref-replace-Mira", "ix-ref-img-Mira", "ix-ref-clear-Mira"):
+            for key in ("ix-ref-replace-Mira", "ix-ref-img-Mira", "ix-ref-menu-Mira"):
                 assert find(row, key) is not None, key
+            assert find(row, "ix-ref-save-Mira") is None   # no Save button: the profile saves itself
+            assert [i.key for i in mira.more_button.items] == ["ix-ref-clear-Mira"]
             assert len(find(row, "ix-ref-pictures-Mira").controls) == 1
             # folding hides it; opening again reuses it
             mira.row.on_click(None)
@@ -147,7 +149,7 @@ def test_a_re_render_keeps_the_cards_that_stay_and_which_are_open(tmp_path):
             # a profile saved elsewhere shows in the kept card
             screen.profile_changed("Mira", "Short, red scarf.")
             assert mira.state.value == "profile: unsaved changes"
-            await screen.save_profile("Mira")
+            await screen.save_drafts(["Mira"])
             assert mira.state.value == "profile: edited by you" and mira.profile.value == "Short, red scarf."
             # another book forgets which cards are open
             other = tmp_path / "Other"
@@ -205,7 +207,7 @@ def test_folded_pictures_load_off_the_ui_thread_and_are_cached_by_size_time_and_
     asyncio.run(scenario())
 
 
-def test_the_open_part_shows_three_pictures_then_a_count_and_starts_disabled_during_a_job(tmp_path):
+def test_the_open_part_shows_every_picture_and_starts_disabled_during_a_job(tmp_path):
     folder = _book(tmp_path)
     find = _chars()._find
     refs = core.load_references(str(folder))
@@ -224,21 +226,22 @@ def test_the_open_part_shows_three_pictures_then_a_count_and_starts_disabled_dur
             screen.set_card_open("Mira", True)
             await screen.load_thumbs()
             tiles = find(mira.control, "ix-ref-pictures-Mira").controls
-            assert [t.key for t in tiles[:3]] == [f"ix-ref-thumb-Mira-{Path(r).name}" for r in own[:3]]
-            assert len(tiles) == 4 and tiles[3].value == "+2"
-            assert all(t.content.content.src for t in tiles[:3])
-            # a job runs: a card opened now starts with its buttons off (Save still works)
+            drawn = core.character_images(screen.refs, "Mira")[1]
+            assert [t.key for t in tiles] == [f"ix-ref-thumb-Mira-{Path(r).name}" for r in [*own, *drawn]]
+            assert len(tiles) == 5 and all(t.content.content.src for t in tiles)   # every picture, no "+N"
+            # a job runs: a card opened now starts with its buttons off
             job_id = await screen.card_generate("Tomas", "art")
             screen.set_card_open("Tomas", True)
             tomas = _card(screen, "Tomas")
-            assert tomas.replace_button.disabled and tomas.add_button.disabled and tomas.remove_button.disabled
-            assert tomas.profile.disabled and not tomas.save_button.disabled
+            assert tomas.replace_button.disabled and tomas.add_button.disabled and tomas.more_button.disabled
+            assert tomas.profile.disabled and tomas.priority.disabled and mira.priority.disabled
             assert tomas.status.value == "working…" and tomas.status.visible
-            assert mira.remove_button.disabled and not mira.profile.disabled   # Mira is not being worked on
+            assert mira.more_button.disabled and not mira.profile.disabled   # Mira is not being worked on
             assert tomas.profile_button.disabled and tomas.profile_button.tooltip == "Interactive Images is running"
             jobs.finish(job_id, result={"references": {}})
             await asyncio.sleep(0.2)
-            assert not tomas.remove_button.disabled and not tomas.profile.disabled and not tomas.status.visible
+            assert not tomas.more_button.disabled and not tomas.profile.disabled and not tomas.status.visible
+            assert not tomas.priority.disabled
         finally:
             screen.dispose()
 

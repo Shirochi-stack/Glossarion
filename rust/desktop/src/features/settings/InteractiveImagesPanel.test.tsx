@@ -1,9 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Api, InteractiveReferences, InteractiveStyles } from "../../lib/api";
+import type { Api, InteractiveReferences, InteractiveStyles, JobInfo, JobsSnapshot } from "../../lib/api";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
-import { InteractiveImagesPanel, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
+import { InteractiveImagesPanel, PRIORITY_TOOLTIP, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
   pick: {
@@ -53,6 +53,8 @@ function makeApi() {
     interactiveStyles: vi.fn(async () => styles),
     saveInteractiveStyle: vi.fn(async () => ({ ...styles, active: "Mine" })),
     deleteInteractiveStyle: vi.fn(async () => styles),
+    interactiveStylePreview: vi.fn(async (css: string) => ({ html: `<html><style>${css}</style></html>` })),
+    generateInteractiveStyle: vi.fn(async (_request: string) => ({ name: "Dark Neon", css: ".glx-book { color: cyan; }", warnings: [] as string[] })),
     patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
   };
 }
@@ -81,10 +83,12 @@ describe("InteractiveImagesPanel", () => {
     expect(profile.value).toBe("Silver hair.");
     fireEvent.change(profile, { target: { value: "Silver hair, blue eyes." } });
     expect(screen.getByTestId("profile-state-Mira").textContent).toBe("profile: unsaved changes");
-    fireEvent.click(screen.getByRole("button", { name: "Save profile of Mira" }));
+    // no Save button: the box saves itself a moment after the typing stops
+    expect(screen.queryByRole("button", { name: /Save profile/ })).toBeNull();
+    expect(api.editInteractiveReferences).not.toHaveBeenCalled();
     await waitFor(() =>
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_profile", name: "Mira", text: "Silver hair, blue eyes." }),
-    );
+    { timeout: 3000 });
 
     fireEvent.click(screen.getByRole("button", { name: "Remove references/mira_1.png" }));
     await waitFor(() =>
@@ -288,10 +292,9 @@ describe("InteractiveImagesPanel", () => {
     fireEvent.click(screen.getByTestId("card-row-Mira"));
     expect(screen.getByLabelText("Profile of Mira")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Fold Mira" }).getAttribute("title")).toBe("Fold this character");
-    // three pictures, then +1
-    expect(screen.getAllByRole("button", { name: /^Remove references\/mira/ })).toHaveLength(3);
-    fireEvent.click(screen.getByRole("button", { name: "+1" }));
+    // every picture shows (no "+N")
     expect(screen.getAllByRole("button", { name: /^Remove references\/mira/ })).toHaveLength(4);
+    expect(screen.queryByRole("button", { name: "+1" })).toBeNull();
     // several open at once
     fireEvent.click(screen.getByRole("button", { name: "Unfold Hana" }));
     expect(screen.getByLabelText("Profile of Hana")).toBeTruthy();
@@ -416,5 +419,206 @@ describe("InteractiveImagesPanel", () => {
     fireEvent.click(confirmButtons[confirmButtons.length - 1]);
     await waitFor(() => expect(useSettings.getState().config.interactive_images_placeholder_texts).toEqual({}));
     expect(useSettings.getState().config.interactive_images_reference_line).toBe("Image {n}: {name}");
+  });
+  it("saves the priority from the card's slider", async () => {
+    const api = makeApi();
+    api.interactiveReferences.mockImplementation(async () => ({ ...refs, characters: [{ ...refs.characters[0], priority: 2 }] }));
+    api.editInteractiveReferences.mockImplementation(async () => ({ ...refs, characters: [{ ...refs.characters[0], priority: 4 }] }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    const slider = (await screen.findByLabelText("Priority of Mira")) as HTMLInputElement;
+    expect(slider.value).toBe("2");
+    expect(slider.max).toBe("5");
+    expect(slider.closest("label")?.getAttribute("title")).toBe(PRIORITY_TOOLTIP);
+    expect(screen.getByTestId("priority-Mira").textContent).toBe("2");
+    fireEvent.change(slider, { target: { value: "4" } });
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_priority", name: "Mira", value: 4 }),
+    );
+    await waitFor(() => expect(screen.getByTestId("priority-Mira").textContent).toBe("4"));
+    // the slider does not unfold the card
+    expect(screen.queryByLabelText("Profile of Mira")).toBeNull();
+  });
+
+  it("saves a typed profile when the card folds and removes a character from the ⋯ menu after asking", async () => {
+    const api = makeApi();
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    fireEvent.change(screen.getByLabelText("Profile of Mira"), { target: { value: "Green eyes." } });
+    fireEvent.click(screen.getByRole("button", { name: "Fold Mira" }));
+    // saved at once, not after the pause
+    expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_profile", name: "Mira", text: "Green eyes." });
+    await waitFor(() => expect(screen.getByTestId("profile-state-Mira").textContent).toBe("Profile: generated · 2026-12-01"));
+
+    // typing back to the stored text leaves nothing to save
+    fireEvent.click(screen.getByRole("button", { name: "Unfold Mira" }));
+    api.editInteractiveReferences.mockClear();
+    fireEvent.change(screen.getByLabelText("Profile of Mira"), { target: { value: "Silver hair!" } });
+    fireEvent.change(screen.getByLabelText("Profile of Mira"), { target: { value: "Silver hair." } });
+    fireEvent.click(screen.getByRole("button", { name: "Fold Mira" }));
+    expect(api.editInteractiveReferences).not.toHaveBeenCalled();
+
+    // Remove is in the ⋯ menu and asks first
+    fireEvent.click(screen.getByRole("button", { name: "Unfold Mira" }));
+    expect(screen.queryByRole("button", { name: /^Remove$/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More actions for Mira" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove character…" }));
+    expect(screen.getByText("Remove Mira's reference images and profile from this book?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(api.editInteractiveReferences).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "More actions for Mira" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove character…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "remove_character", name: "Mira" }),
+    );
+  });
+
+  it("names the reference sheet of each drawn picture when there are several", async () => {
+    const api = makeApi();
+    api.interactiveReferences.mockImplementation(async () => ({
+      ...refs,
+      characters: [{
+        ...refs.characters[0], user_images: [],
+        drawn_images: ["references/mira_1.png", "references/mira_2.png"],
+        drawn_sheets: ["school uniform", "school uniform + red headband"],
+      }, {
+        name: "Kael", profile: "", profile_source: "", profile_updated: "", user_images: [],
+        drawn_images: ["references/kael_1.png"], drawn_sheets: ["armour"],
+      }],
+    }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unfold Kael" }));
+    const titles = [...screen.getByTestId("card-Mira").querySelectorAll("img[title]")].map((i) => i.getAttribute("title"));
+    expect(titles).toEqual([
+      "Reference sheet: school uniform\nreferences/mira_1.png (drawn)",
+      "Reference sheet: school uniform + red headband\nreferences/mira_2.png (drawn)",
+    ]);
+    // one drawn picture: no sheet name
+    expect(screen.getByTestId("card-Kael").querySelector("img[title]")?.getAttribute("title")).toBe("references/kael_1.png (drawn)");
+  });
+
+  it("writes a new style from a prompt, shows it in the preview and keeps the CSS box", async () => {
+    const api = makeApi();
+    const written = { ...styles, active: "Dark Neon", presets: [...styles.presets, { name: "Dark Neon", builtin: false, css: ".glx-book { color: cyan; }", classes: [] }] };
+    api.saveInteractiveStyle.mockImplementation(async () => written);
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    const css = (await screen.findByLabelText("Style CSS")) as HTMLTextAreaElement;
+    const preview = await screen.findByTitle("Style preview");
+    expect(preview.getAttribute("srcdoc")).toContain(".glx-book { color: #222; }");
+    expect(preview.getAttribute("sandbox")).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "✨ New from prompt…" }));
+    fireEvent.change(screen.getByLabelText("Describe the style"), { target: { value: "  dark neon  " } });
+    let reply: (v: { name: string; css: string; warnings: string[] }) => void = () => {};
+    api.generateInteractiveStyle.mockImplementation(() => new Promise((r) => { reply = r; }));
+    fireEvent.click(screen.getByRole("button", { name: "Write the style" }));
+    expect(api.generateInteractiveStyle).toHaveBeenCalledWith("dark neon");
+    expect(screen.getByTestId("style-writing").textContent).toContain(STYLE_WRITING_TEXT);
+    expect((screen.getByRole("button", { name: "✨ New from prompt…" }) as HTMLButtonElement).disabled).toBe(true);
+    reply({ name: "Dark Neon", css: ".glx-book { color: cyan; }", warnings: [] });
+    await waitFor(() => expect(api.saveInteractiveStyle).toHaveBeenCalledWith("Dark Neon", ".glx-book { color: cyan; }"));
+    expect(useSettings.getState().config.interactive_css_preset).toBe("Dark Neon");
+    await waitFor(() => expect(screen.getByTitle("Style preview").getAttribute("srcdoc")).toContain("color: cyan"));
+    expect(css.value).toBe(".glx-book { color: #222; }");   // the CSS box stays as it was
+    expect(screen.queryByTestId("style-writing")).toBeNull();
+
+    // Cancel drops the reply: nothing is stored
+    api.saveInteractiveStyle.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "✨ New from prompt…" }));
+    fireEvent.change(screen.getByLabelText("Describe the style"), { target: { value: "pastel" } });
+    fireEvent.click(screen.getByRole("button", { name: "Write the style" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByTestId("style-writing")).toBeNull();
+    reply({ name: "Pastel", css: ".glx-book { color: pink; }", warnings: [] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.saveInteractiveStyle).not.toHaveBeenCalled();
+  });
+});
+
+describe("Add additional art", () => {
+  // Mira: sheet 1 drawn, her profile plans 4 sheets (index = Reference sheets per character - 1);
+  // Kael: no drawn art (Generate art's job: no button); Tomas: an old drawn picture and no profile
+  const extraRefs: InteractiveReferences = {
+    ...refs,
+    characters: [
+      { name: "Mira", profile: "{\"outfits\": []}", profile_source: "auto", profile_updated: "", user_images: [],
+        drawn_images: ["references/mira_g1.png"], has_drawn_art: true, additional_sheets: [0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3] },
+      { name: "Kael", profile: "Tall.", profile_source: "auto", profile_updated: "", user_images: ["references/kael.png"],
+        drawn_images: [], has_drawn_art: false, additional_sheets: Array(12).fill(0) },
+      { name: "Tomas", profile: "", profile_source: "", profile_updated: "", user_images: [],
+        drawn_images: ["references/tomas_g1.png"], has_drawn_art: true, additional_sheets: Array(12).fill(0) },
+    ],
+  };
+  const job = (state: JobInfo["state"]): JobInfo => ({ id: "j1", kind: "interactive_images_additional_art", inputs: [], state, phase: "",
+    error: null, outputs: [], progress: {}, created: 0, started: 0, finished: null, question: null });
+
+  function setup() {
+    const api = {
+      ...makeApi(),
+      interactiveReferences: vi.fn(async () => extraRefs),
+      interactiveAdditionalArt: vi.fn(async () => job("running")),
+      stopJob: vi.fn(async () => job("stopping")),
+      jobs: vi.fn(async (): Promise<JobsSnapshot> => ({ current: job("running"), queue: [], history: [] })),
+    };
+    useSettings.setState({ api: api as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    return api;
+  }
+  const button = (name: string) => screen.queryByTestId(`additional-art-${name}`) as HTMLButtonElement | null;
+
+  it("shows with drawn art, follows Reference sheets per character and needs a profile", async () => {
+    setup();
+    const mira = (await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement;
+    expect(mira.textContent).toBe("Add additional art");
+    expect(mira.disabled).toBe(false);
+    expect(mira.title).toBe("Draw the 3 more reference sheets this profile plans (outfits and accessories), from the first sheet.");
+    expect(button("Kael")).toBeNull();
+    expect(button("Tomas")!.disabled).toBe(true);
+    expect(button("Tomas")!.title).toBe("Generate a profile first: the sheets come from its outfits and accessories.");
+    act(() => useSettings.setState({ config: { interactive_images_reference_sheets: 2 } }));
+    expect(button("Mira")!.title).toBe("Draw the 1 more reference sheet this profile plans (outfits and accessories), from the first sheet.");
+    act(() => useSettings.setState({ config: { interactive_images_reference_sheets: 1 } }));
+    expect(button("Mira")!.disabled).toBe(true);
+    expect(button("Mira")!.title).toBe("Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.");
+    // another job (a translation) keeps it off
+    act(() => useSettings.setState({ config: {} }));
+    expect(button("Mira")!.disabled).toBe(false);
+    act(() => useWorkspace.setState({ currentJob: { ...job("running"), id: "other", kind: "translate" } }));
+    expect(button("Mira")!.disabled).toBe(true);
+  });
+
+  it("runs as the card's job: working…, Stop, then the refreshed card", async () => {
+    const api = setup();
+    fireEvent.click((await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement);
+    await waitFor(() => expect(api.interactiveAdditionalArt).toHaveBeenCalledWith("/books/a.epub", "Mira"));
+    expect(screen.getByTestId("card-status-Mira").textContent).toBe("working…");
+    await waitFor(() => expect(button("Mira")!.disabled).toBe(true));
+    const stop = screen.getByTestId("stop-Mira") as HTMLButtonElement;
+    fireEvent.click(stop);
+    expect(api.stopJob).toHaveBeenCalledWith("j1");
+    await waitFor(() => expect((screen.getByTestId("stop-Mira") as HTMLButtonElement).disabled).toBe(true));
+    const loads = api.interactiveReferences.mock.calls.length;
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("stopped")] });
+    await waitFor(() => expect(screen.getByTestId("card-status-Mira").textContent).toBe("stopped"), { timeout: 3000 });
+    expect(screen.queryByTestId("stop-Mira")).toBeNull();
+    expect(api.interactiveReferences.mock.calls.length).toBeGreaterThan(loads);
+    expect(button("Mira")!.disabled).toBe(false);
+  });
+
+  it("a finished job says done", async () => {
+    const api = setup();
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("done")] });
+    fireEvent.click((await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByTestId("card-status-Mira").textContent).toBe("done"), { timeout: 3000 });
   });
 });

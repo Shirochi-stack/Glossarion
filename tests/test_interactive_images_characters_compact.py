@@ -93,14 +93,14 @@ def test_a_card_is_a_folded_row_until_it_is_unfolded(book):
     assert mira.profile_btn.isVisible() and mira.art_btn.isVisible() and mira.narrator_cb.isVisible()
     assert mira.thumb.text() == 'No art' and mira.thumb.toolTip() == "Add your art first, or Generate"
     assert mira.height() < 110, mira.height()                     # was ~290 px with the editor open
-    # a click on the row unfolds it: the editor, Save, Replace art, Add own image and Remove are built then
+    # a click on the row unfolds it: the editor, Replace art, Add own image and the ⋯ menu are built then
     point = QPointF(mira.title.mapTo(mira, mira.title.rect().center()))   # on the name
     for kind in (QMouseEvent.MouseButtonPress, QMouseEvent.MouseButtonRelease):
         _app().sendEvent(mira, QMouseEvent(kind, point, point, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
     assert mira.is_expanded() and mira._details is not None and mira.chevron.text() == '▾'
     _app().processEvents()
-    assert mira.profile.isVisible() and mira.save_btn.isVisible() and mira.replace_btn.isVisible()
-    assert mira.add_btn.isVisible() and mira.remove_btn.isVisible()
+    assert mira.profile.isVisible() and mira.replace_btn.isVisible()
+    assert mira.add_btn.isVisible() and mira.more_btn.isVisible()
     assert editor._expanded == {'Mira'}
     mira.set_expanded(False)
     assert not mira._details.isVisible() and editor._expanded == set()
@@ -116,9 +116,9 @@ def test_a_folded_cards_buttons_follow_a_job_and_the_details_built_later_too(boo
     mira.set_busy(True)
     assert not mira.profile_btn.isEnabled() and not mira.narrator_cb.isEnabled()
     mira.set_expanded(True)                          # built while busy: born disabled
-    assert not mira.save_btn.isEnabled() and not mira.remove_btn.isEnabled() and not mira.replace_btn.isEnabled()
+    assert not mira.more_btn.isEnabled() and not mira.replace_btn.isEnabled() and not mira.priority_slider.isEnabled()
     mira.set_busy(False)
-    assert mira.save_btn.isEnabled() and mira.profile_btn.isEnabled()
+    assert mira.more_btn.isEnabled() and mira.profile_btn.isEnabled() and mira.priority_slider.isEnabled()
 
 
 def test_the_unfolded_part_shows_the_profile_and_a_draft_typed_before_a_refresh(book):

@@ -1,7 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { ImagePlus, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ImagePlus, MoreHorizontal, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
-import { SelectDropdown, Toggle } from "../../components/controls";
+import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
 import type { Api, InteractiveCharacter, InteractivePick, InteractivePrompt, InteractiveReferences, InteractiveStyles } from "../../lib/api";
 import { isTauri, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
@@ -121,13 +121,25 @@ export function InteractivePromptsEditor({ api }: { api: Api }) {
   );
 }
 
-/** The interactive styles (CSS presets): pick, view, save as your own, delete your own. */
+/** PySide6 InteractiveStylesDialog's status line while "New from prompt" waits (verbatim). */
+export const STYLE_WRITING_TEXT = "✨ Writing the style: asking the text model for a stylesheet…";
+
+/**
+ * The interactive styles (CSS presets): pick, preview, write one from a prompt, view the CSS, save as your own,
+ * delete your own.
+ */
 export function InteractiveStylesEditor({ api }: { api: Api }) {
   const { setValue } = useSettings();
   const [styles, setStyles] = useState<InteractiveStyles | null>(null);
   const [draft, setDraft] = useState("");
   const [name, setName] = useState("");
   const [msg, setMsg] = useState("");
+  const [preview, setPreview] = useState("");
+  // "New from prompt": the description box, then (while the text model writes) the status line with Cancel
+  const [asking, setAsking] = useState(false);
+  const [request, setRequest] = useState("");
+  const [writing, setWriting] = useState(false);
+  const requestId = useRef(0);
   const show = useCallback((s: InteractiveStyles) => {
     setStyles(s);
     const active = s.presets.find((p) => p.name === s.active);
@@ -137,8 +149,42 @@ export function InteractiveStylesEditor({ api }: { api: Api }) {
   useEffect(() => {
     api.interactiveStyles().then(show).catch((e) => setMsg(String(e)));
   }, [api, show]);
+  const activeCss = styles?.presets.find((p) => p.name === styles.active)?.css;
+  useEffect(() => {
+    if (activeCss === undefined) return;
+    let live = true;
+    api.interactiveStylePreview(activeCss).then((r) => live && setPreview(r.html)).catch(() => live && setPreview(""));
+    return () => { live = false; };
+  }, [api, activeCss]);
   if (!styles) return null;
   const active = styles.presets.find((p) => p.name === styles.active);
+  const writeStyle = async () => {
+    const text = request.trim();
+    if (!text) return;
+    const id = ++requestId.current;
+    setAsking(false);
+    setRequest("");
+    setWriting(true);
+    setMsg("");
+    try {
+      const written = await api.generateInteractiveStyle(text);
+      if (id !== requestId.current) return; // cancelled: the reply is dropped
+      const s = await api.saveInteractiveStyle(written.name, written.css);
+      setValue("interactive_css_preset", written.name);
+      // the new style shows in the preview; the CSS box stays as it was (PySide6 _on_style_written)
+      setStyles(s);
+      const warnings = [...(written.warnings ?? []), ...(s.warnings ?? [])];
+      setMsg(warnings.length ? warnings.join("\n") : `Wrote "${written.name}".`);
+    } catch (e) {
+      if (id === requestId.current) setMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (id === requestId.current) setWriting(false);
+    }
+  };
+  const cancelWriting = () => {
+    requestId.current += 1;
+    setWriting(false);
+  };
   const pick = (v: string) => {
     setValue("interactive_css_preset", v);
     show({ ...styles, active: v });
@@ -170,9 +216,37 @@ export function InteractiveStylesEditor({ api }: { api: Api }) {
         <button type="button" className={BTN} disabled={!active || active.builtin} onClick={() => void remove()}>
           <Trash2 size={12} /> Delete
         </button>
+        <button type="button" className={BTN} disabled={writing} title="Describe a style; the text model writes the CSS"
+          onClick={() => setAsking((a) => !a)}>
+          ✨ New from prompt…
+        </button>
       </div>
+      {asking && (
+        <div className="space-y-2" data-testid="style-request">
+          <textarea aria-label="Describe the style" className={`${FIELD} min-h-[64px]`} value={request} autoFocus
+            placeholder="Describe the style you want (it becomes {user_request} in the CSS prompt)"
+            onChange={(e) => setRequest(e.target.value)} />
+          <div className="flex items-center gap-2">
+            <button type="button" className={BTN} disabled={!request.trim()} onClick={() => void writeStyle()}>Write the style</button>
+            <button type="button" className={BTN} onClick={() => { setAsking(false); setRequest(""); }}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {writing && (
+        <div className="flex items-center gap-2" data-testid="style-writing">
+          <span className="text-[12px] text-accent">{STYLE_WRITING_TEXT}</span>
+          <span className="flex-1" />
+          <button type="button" className={BTN} title="Stop waiting for this style (the reply is dropped)" onClick={cancelWriting}>
+            Cancel
+          </button>
+        </div>
+      )}
       {active && active.classes.length > 0 && (
         <div className="text-[11.5px] text-muted">Classes: {active.classes.join(", ")}</div>
+      )}
+      {preview && (
+        <iframe title="Style preview" sandbox="" srcDoc={preview}
+          className="h-[320px] w-full rounded-[7px] border border-hairline bg-white" />
       )}
       <textarea aria-label="Style CSS" className={`${FIELD} min-h-[160px] font-mono`} value={draft} onChange={(e) => setDraft(e.target.value)} />
       <div className="flex flex-wrap items-center gap-2">
@@ -291,14 +365,61 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
 }
 
 const CHEVRON_TIPS = { folded: "Show the profile, the pictures and the other buttons", open: "Fold this character" };
-/** How many pictures an unfolded card shows before "+N". */
-const CARD_PICTURES = 3;
+/** A card's profile box is saved this long after the typing stops (PySide6 PROFILE_AUTOSAVE_MS). */
+export const PROFILE_AUTOSAVE_MS = 800;
+/** The profile box tooltip (PySide6 PROFILE_BOX_TOOLTIP, without the Qt-only undo note). */
+const PROFILE_BOX_TIP =
+  "Saved as your own a moment after you stop typing (the model will not overwrite it unless you regenerate it).";
+/** The card's Priority slider tooltip (PySide6 PRIORITY_TOOLTIP, verbatim). */
+export const PRIORITY_TOOLTIP =
+  "Priority 0-5 (this book): the planner lists higher-priority characters first and is asked to " +
+  "show those above 0 in more pictures; Auto keeps them first when its limit cuts the mentioned " +
+  "characters.";
+/** The most a Priority slider goes to (PySide6 core.MAX_PRIORITY). */
+const MAX_PRIORITY = 5;
 
 /** The card's profile line (PySide6 core.profile_state_text, or "profile: unsaved changes"). */
 export function profileStateText(c: InteractiveCharacter, draft?: string): string {
   if (draft !== undefined && draft !== c.profile) return "profile: unsaved changes";
   const base = c.profile_source ? `Profile: ${c.profile_source}${c.profile_updated ? ` · ${c.profile_updated}` : ""}` : "No profile yet";
   return `${base}${c.appearance_unspecified ? NO_APPEARANCE_NOTE : ""}`;
+}
+
+/** The card button that draws the planned sheets a character with drawn art has not got yet (PySide6 ADDITIONAL_ART_LABEL). */
+export const ADDITIONAL_ART_LABEL = "Add additional art";
+/** The card's status line while its job runs (PySide6's card status). */
+export const CARD_WORKING_TEXT = "working…";
+/** How often a card's job is checked while it runs. */
+export const JOB_POLL_MS = 1000;
+/** The most Reference sheets per character (PySide6 / Rust MAX_REFERENCE_SHEETS). */
+const MAX_REFERENCE_SHEETS = 12;
+
+/** Reference sheets per character as the setting shows it now (1..12, default 4). */
+export function referenceSheetsSetting(value: unknown): number {
+  const n = typeof value === "number" ? value : typeof value === "string" ? parseInt(value, 10) : NaN;
+  return Number.isFinite(n) ? Math.min(MAX_REFERENCE_SHEETS, Math.max(1, Math.round(n))) : 4;
+}
+
+/** The sheets Add additional art would draw for `c` with Reference sheets per character `cap` (core.additional_sheets). */
+export function additionalArtCount(c: InteractiveCharacter, cap: number): number {
+  if (!c.has_drawn_art) return 0;
+  return c.additional_sheets?.[cap - 1] ?? 0;
+}
+
+/** The Add additional art tooltip (PySide6 core.additional_art_tooltip, verbatim). */
+export function additionalArtTooltip(hasProfile: boolean, count: number): string {
+  if (!hasProfile) return "Generate a profile first: the sheets come from its outfits and accessories.";
+  if (count > 0) {
+    return `Draw the ${count} more reference ${count === 1 ? "sheet" : "sheets"} this profile plans (outfits and accessories), from the first sheet.`;
+  }
+  return "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.";
+}
+
+/** A card's own job: Add additional art (`stopping` once Stop was pressed). */
+export interface CardJob {
+  name: string;
+  id: string;
+  stopping: boolean;
 }
 
 /** The folded card's one 48x64 picture; the webview loads and decodes it off the page's thread. */
@@ -326,20 +447,46 @@ interface CardProps {
   draft: string | undefined;
   bookRef: string;
   onToggle: (name: string) => void;
-  onDraft: (name: string, text: string | undefined) => void;
-  edit: (body: Parameters<Api["editInteractiveReferences"]>[0]) => Promise<void>;
+  /** `text` undefined drops the draft; with `ifText`, only while the draft is still that text. */
+  onDraft: (name: string, text: string | undefined, ifText?: string) => void;
+  /** One references edit; true once stored (an error shows above the cards). */
+  edit: (body: Parameters<Api["editInteractiveReferences"]>[0]) => Promise<boolean>;
   addPicture: (name: string, path: string) => Promise<void>;
   pic: (rel: string, version?: string) => string;
   onView: (src: string, label: string) => void;
+  /** Reference sheets per character as shown now. */
+  sheets: number;
+  /** This card's job ("working…" and Stop), or undefined. */
+  job: CardJob | undefined;
+  /** A job runs (this card's or any other): the job buttons are off. */
+  busy: boolean;
+  /** The card's status line ('' = none). */
+  status: string;
+  onAdditionalArt: (name: string) => void;
+  onStop: () => void;
 }
 
 /**
  * One character (PySide6 CharacterCard): a folded row with the first picture, the name, the glossary gender and
- * text, the profile state and the Narrator box. A click on the row unfolds it: every picture, the profile, 💾 Save,
- * Add own image and Remove. The unfolded part is only built while it is open.
+ * text, the profile state, the Priority slider and the Narrator box. A click on the row unfolds it: every picture,
+ * the profile (saved by itself a moment after the typing stops), Add own image and the ⋯ menu (Remove character…).
+ * The unfolded part is only built while it is open.
  */
-const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onView }: CardProps) {
-  const pictures = [...c.user_images.map((rel) => ({ rel, label: rel })), ...c.drawn_images.map((rel) => ({ rel, label: `${rel} (drawn)` }))];
+const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onView,
+  sheets, job, busy, status, onAdditionalArt, onStop }: CardProps) {
+  // Add additional art: shown with drawn art; on while its profile plans sheets not drawn yet and no job runs
+  const hasProfile = !!c.profile.trim();
+  const extra = additionalArtCount(c, sheets);
+  // a character with more than one drawn picture: each tooltip names its reference sheet
+  const multiple = c.drawn_images.length > 1;
+  const pictures = [
+    ...c.user_images.map((rel) => ({ rel, label: rel })),
+    ...c.drawn_images.map((rel, i) => {
+      const sheet = multiple ? (c.drawn_sheets?.[i] ?? "") : "";
+      return { rel, label: `${sheet ? `Reference sheet: ${sheet}\n` : ""}${rel} (drawn)` };
+    }),
+  ];
+  const priority = c.priority ?? 0;
   const thumbSrc = c.thumb ? pic(c.thumb, c.thumb_version ?? "") : "";
   const toggle = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest("button, input, label, a, textarea")) return;
@@ -360,6 +507,13 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
             {c.gender && <span className="text-[12px] text-muted" data-testid={`gender-${c.name}`}>{c.gender}</span>}
             <span className="flex-1" />
             <span className="text-[11.5px] text-muted" data-testid={`profile-state-${c.name}`}>{profileStateText(c, draft)}</span>
+            <label className="flex items-center gap-1.5 text-[11.5px] text-muted" title={PRIORITY_TOOLTIP}>
+              Priority
+              <input type="range" min={0} max={MAX_PRIORITY} step={1} className="w-[72px] accent-[var(--accent)]"
+                aria-label={`Priority of ${c.name}`} value={priority}
+                onChange={(e) => void edit({ folder: bookRef, action: "set_priority", name: c.name, value: Number(e.target.value) })} />
+              <span className="w-2.5 text-fg" data-testid={`priority-${c.name}`}>{priority}</span>
+            </label>
             <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-fg" title={NARRATOR_TIP}>
               <input type="checkbox" className="accent-[var(--accent)]" aria-label={`Narrator of ${c.name}`} checked={!!c.narrator}
                 onChange={(e) => void edit(e.target.checked
@@ -367,7 +521,21 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
                   : { folder: bookRef, action: "set_narrator" })} />
               Narrator (&quot;I&quot;)
             </label>
+            {c.has_drawn_art && (
+              <button type="button" className="rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
+                disabled={!hasProfile || extra === 0 || busy} title={additionalArtTooltip(hasProfile, extra)}
+                data-testid={`additional-art-${c.name}`} onClick={() => onAdditionalArt(c.name)}>
+                {ADDITIONAL_ART_LABEL}
+              </button>
+            )}
+            {job && (
+              <button type="button" className={BTN} disabled={job.stopping} title="Stop this character's job"
+                data-testid={`stop-${c.name}`} onClick={onStop}>
+                Stop
+              </button>
+            )}
           </div>
+          {status && <div className="text-[11.5px] text-accent" data-testid={`card-status-${c.name}`}>{status}</div>}
           <CardEntry name={c.name} text={c.entry ?? ""} />
         </div>
       </div>
@@ -378,16 +546,54 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
 }, (a, b) =>
   a.open === b.open && a.draft === b.draft && a.bookRef === b.bookRef && a.edit === b.edit && a.addPicture === b.addPicture
   && a.pic === b.pic && a.onToggle === b.onToggle && a.onDraft === b.onDraft && a.onView === b.onView
+  && a.sheets === b.sheets && a.job === b.job && a.busy === b.busy && a.status === b.status
+  && a.onAdditionalArt === b.onAdditionalArt && a.onStop === b.onStop
   && JSON.stringify(a.c) === JSON.stringify(b.c));
 
-/** The unfolded part of a card: the pictures, the profile with 💾 Save, Add own image and Remove. */
-function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, pic, onView }: Omit<CardProps, "open" | "onToggle"> & {
+/**
+ * The unfolded part of a card: every picture, the profile box, Add own image and the ⋯ menu. The profile saves
+ * itself PROFILE_AUTOSAVE_MS after the typing stops (and at once when the card folds); the head shows
+ * "profile: unsaved changes" only while a save is pending.
+ */
+function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, pic, onView }: Omit<CardProps,
+  "open" | "onToggle" | "sheets" | "job" | "busy" | "status" | "onAdditionalArt" | "onStop"> & {
   pictures: Array<{ rel: string; label: string }>;
 }) {
-  const [all, setAll] = useState(false);
   const [path, setPath] = useState("");
-  const shown = all ? pictures : pictures.slice(0, CARD_PICTURES);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // the latest text and the save, for the timer and the fold (unmount) flush
+  const latest = useRef({ draft, name: c.name, bookRef, edit, onDraft });
+  latest.current = { draft, name: c.name, bookRef, edit, onDraft };
+  const flush = useCallback(() => {
+    if (timer.current === null) return;
+    clearTimeout(timer.current);
+    timer.current = null;
+    const { draft: text, name, bookRef: folder, edit: save, onDraft: drop } = latest.current;
+    if (text === undefined) return;
+    // the draft goes once this text is stored, unless the user typed on meanwhile
+    void save({ folder, action: "set_profile", name, text }).then((ok) => { if (ok) drop(name, undefined, text); });
+  }, []);
+  useEffect(() => flush, [flush]);
   const text = draft ?? c.profile;
+  const type = (value: string) => {
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+    if (value === c.profile) {
+      onDraft(c.name, undefined); // back to the stored text: nothing to save
+      return;
+    }
+    onDraft(c.name, value);
+    timer.current = setTimeout(flush, PROFILE_AUTOSAVE_MS);
+  };
+  const remove = () => {
+    setConfirmRemove(false);
+    if (timer.current !== null) clearTimeout(timer.current); // the profile being typed goes too
+    timer.current = null;
+    onDraft(c.name, undefined);
+    void edit({ folder: bookRef, action: "remove_character", name: c.name });
+  };
   return (
     <div className="mt-2 space-y-2 pl-6">
       <div className="flex flex-wrap items-center gap-2">
@@ -396,35 +602,39 @@ function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, p
             No art yet
           </div>
         )}
-        {shown.map(({ rel, label }) => (
+        {pictures.map(({ rel, label }) => (
           <Thumb key={rel} src={pic(rel)} label={label} onClick={() => onView(pic(rel), label)}
             onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
         ))}
-        {!all && pictures.length > CARD_PICTURES && (
-          <button type="button" className={BTN} onClick={() => setAll(true)}>+{pictures.length - CARD_PICTURES}</button>
-        )}
       </div>
-      <div className="flex items-start gap-2">
-        <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[64px] flex-1`} value={text}
-          placeholder="No profile yet: a run writes one from the translated chapters, or type your own"
-          onChange={(e) => onDraft(c.name, e.target.value)} />
-        <button type="button" className={BTN} aria-label={`Save profile of ${c.name}`} disabled={draft === undefined || draft === c.profile}
-          onClick={() => {
-            onDraft(c.name, undefined);
-            void edit({ folder: bookRef, action: "set_profile", name: c.name, text: draft ?? "" });
-          }}>💾 Save</button>
-      </div>
+      <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[64px]`} value={text} title={PROFILE_BOX_TIP}
+        placeholder="No profile yet: a run writes one from the translated chapters, or type your own"
+        onChange={(e) => type(e.target.value)} />
       <div className="flex items-center gap-2">
         <input aria-label={`Picture path ${c.name}`} className={`${FIELD} flex-1`} placeholder={isTauri() ? "Browse… or paste a file path" : "Paste a file path"}
           value={path} onChange={(e) => setPath(e.target.value)} />
         <button type="button" className={BTN} onClick={() => { const p = path; setPath(""); void addPicture(c.name, p); }}>
           <ImagePlus size={12} /> Add own image…
         </button>
-        <span className="flex-1" />
-        <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "remove_character", name: c.name })}>
-          <Trash2 size={12} /> Remove
-        </button>
+        <div className="relative">
+          <button type="button" className={BTN} aria-label={`More actions for ${c.name}`} title="More actions for this character"
+            aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((o) => !o)}>
+            <MoreHorizontal size={14} />
+          </button>
+          {menuOpen && (
+            <div role="menu" className="absolute right-0 bottom-full z-20 mb-1 w-48 rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]">
+              <button type="button" role="menuitem"
+                className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-danger hover:bg-card-hover"
+                onClick={() => { setMenuOpen(false); setConfirmRemove(true); }}>
+                <Trash2 size={12} /> Remove character…
+              </button>
+            </div>
+          )}
+        </div>
       </div>
+      <ConfirmModal open={confirmRemove} title="Remove character" danger confirmLabel="Remove"
+        message={`Remove ${c.name}'s reference images and profile from this book?`}
+        onConfirm={remove} onCancel={() => setConfirmRemove(false)} />
     </div>
   );
 }
@@ -454,8 +664,10 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
     try {
       setRefs(await api.editInteractiveReferences(body));
       setError("");
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      return false;
     }
   }, [api]);
   const addPicture = useCallback(async (name: string, typed: string) => {
@@ -469,7 +681,8 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
     if (!n.delete(name)) n.add(name);
     return n;
   }), []);
-  const setDraft = useCallback((name: string, text: string | undefined) => setDrafts((d) => {
+  const setDraft = useCallback((name: string, text: string | undefined, ifText?: string) => setDrafts((d) => {
+    if (text === undefined && ifText !== undefined && d[name] !== ifText) return d; // typed on since that save
     const n = { ...d };
     if (text === undefined) delete n[name];
     else n[name] = text;
@@ -477,6 +690,60 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
   }), []);
   const cardPic = useCallback((rel: string, version = "") => api.interactivePictureUrl(bookRef, rel, false, version), [api, bookRef]);
   const view = useCallback((src: string, label: string) => setViewing({ src, label }), []);
+
+  // a card's own job (Add additional art): "working…" and Stop on its card, every job button off meanwhile;
+  // it is a job like any other, so the Stop Translation button stops it too and another job keeps it off
+  const currentJob = useWorkspace((s) => s.currentJob);
+  const [cardJob, setCardJob] = useState<CardJob | null>(null);
+  const [statuses, setStatuses] = useState<Record<string, string>>({});
+  const setStatus = useCallback((name: string, text: string) => setStatuses((m) => ({ ...m, [name]: text })), []);
+  const otherJob = !!currentJob && currentJob.id !== cardJob?.id && ["queued", "running", "waiting", "stopping"].includes(currentJob.state);
+  const busy = !!cardJob || otherJob;
+  const startAdditionalArt = useCallback(async (name: string) => {
+    setStatus(name, CARD_WORKING_TEXT);
+    try {
+      // the job reads Reference sheets per character from the stored settings
+      const flush = useSettings.getState().flushNow;
+      if (typeof flush === "function") await flush();
+      const job = await api.interactiveAdditionalArt(bookRef, name);
+      setCardJob({ name, id: job.id, stopping: false });
+      setError("");
+    } catch (e) {
+      setStatus(name, "");
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [api, bookRef, setStatus]);
+  const cardJobRef = useRef(cardJob);
+  cardJobRef.current = cardJob;
+  const stopCardJob = useCallback(() => {
+    const j = cardJobRef.current;
+    if (!j || j.stopping) return;
+    setCardJob({ ...j, stopping: true });
+    void api.stopJob(j.id).catch(() => undefined);
+  }, [api]);
+  useEffect(() => {
+    if (!cardJob) return;
+    const { id, name } = cardJob;
+    let live = true;
+    const tick = async () => {
+      let job;
+      try {
+        const snap = await api.jobs();
+        job = snap.current?.id === id ? snap.current : snap.history.find((j) => j.id === id);
+      } catch {
+        return;
+      }
+      if (!live || !job || !["done", "failed", "stopped"].includes(job.state)) return;
+      live = false;
+      setCardJob(null);
+      setStatus(name, job.state === "done" ? "done" : job.state === "stopped" ? "stopped" : "failed (see the log)");
+      api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    };
+    const timer = setInterval(() => void tick(), JOB_POLL_MS);
+    return () => { live = false; clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, bookRef, cardJob?.id]);
+  const sheets = referenceSheetsSetting(config.interactive_images_reference_sheets);
 
   if (!bookRef) return <Section title="Character references"><p className="text-[12.5px] text-muted">Open a book in the library first.</p></Section>;
   if (error && !refs) return <Section title="Character references"><p className="text-[12.5px] text-danger">{error}</p></Section>;
@@ -544,7 +811,9 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
         <div className="space-y-1.5" data-testid="character-cards">
           {refs.characters.map((c) => (
             <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
-              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic} onView={view} />
+              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic} onView={view}
+              sheets={sheets} job={cardJob?.name === c.name ? cardJob : undefined} busy={busy} status={statuses[c.name] ?? ""}
+              onAdditionalArt={startAdditionalArt} onStop={stopCardJob} />
           ))}
         </div>
         {viewing && (

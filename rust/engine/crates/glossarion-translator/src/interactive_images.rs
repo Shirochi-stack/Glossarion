@@ -53,6 +53,8 @@ pub const MAX_REFERENCES: i64 = 14;
 pub const MAX_IMAGE_WORKERS: usize = 16;
 pub const MAX_REFERENCE_CHARACTERS: i64 = 200;
 pub const MAX_PROFILE_PASSAGES: i64 = 60;
+/// Reference sheets per character / sheets sent per character: 1..12.
+pub const MAX_REFERENCE_SHEETS: i64 = 12;
 pub const RESOLUTIONS: [&str; 3] = ["1K", "2K", "4K"];
 /// The ratios a picture can have; `auto` picks one of the ticked `interactive_images_aspect_choices`.
 pub const ASPECT_CHOICES: [&str; 8] = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"];
@@ -141,6 +143,7 @@ pub const DEFAULT_PLANNER_PROMPT: &str = concat!(
     "{image_subjects}\n",
     "Characters in this book:\n",
     "{character_names}\n",
+    "{priority_characters}\n",
     "Style classes you may assign to paragraphs:\n",
     "{css_classes}\n",
     "Reply with JSON only, in this shape:\n",
@@ -182,9 +185,15 @@ pub const DEFAULT_PROFILE_PROMPT: &str = concat!(
     "Passages from the novel that mention {character_name}:\n",
     "{passages}\n",
     "Reply with only this JSON object, filled in:\n",
-    "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"usual_outfit\": \"\", \"other_outfits\": \"\", \"accessories\": \"\", \"other\": \"\"}, \"comment\": \"\"}\n",
-    "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. \"usual_outfit\" is what they wear most often; \"other_outfits\" lists the others and when they wear them. A full-face mask or helmet goes in \"other_outfits\" unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character."
+    "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. List every outfit they are known to wear in \"outfits\", the one they wear most often first: \"clothes\" and \"shoes\" describe it in full (an outfit that differs only in its shoes is an entry of its own), \"accessories\" names the accessories they wear with it, \"when\" says when they wear it. List each accessory once in \"accessories\" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with \"worn_on\" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character."
 );
+
+/// The JSON shape line and the rules line of the profile default before the outfit reference
+/// sheets: a saved profile prompt that still holds them gets the current ones
+/// ([`upgrade_profile_outfit_lines`]; PySide6 `PRE_SHEETS_PROFILE_*_LINE`).
+pub const PRE_SHEETS_PROFILE_JSON_LINE: &str = "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"usual_outfit\": \"\", \"other_outfits\": \"\", \"accessories\": \"\", \"other\": \"\"}, \"comment\": \"\"}";
+pub const PRE_SHEETS_PROFILE_RULES_LINE: &str = "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. \"usual_outfit\" is what they wear most often; \"other_outfits\" lists the others and when they wear them. A full-face mask or helmet goes in \"other_outfits\" unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character.";
 
 /// The one-paragraph profile default before the JSON one (PySide6 `PROSE_DEFAULT_PROFILE_PROMPT`).
 const PROSE_DEFAULT_PROFILE_PROMPT: &str = concat!(
@@ -228,6 +237,18 @@ pub const DEFAULT_REFERENCE_PROMPT: &str = concat!(
     "Face visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\n",
     "{glossary_entry}\n",
     "Appearance: {character_profile}\n",
+    "This sheet: {sheet_outfit}\n",
+    "{reference_list}"
+);
+
+/// The other reference sheets of a character (one per outfit / accessory variant): drawn from the
+/// sheet named in `{reference_list}`, the only image attached (PySide6
+/// `DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT`, verbatim).
+pub const DEFAULT_REFERENCE_VARIANT_PROMPT: &str = concat!(
+    "Art style: the attached first reference sheet of {character_name}\n",
+    "Another reference sheet of {character_name}: the same character as the attached sheet, with the same face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\n",
+    "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
+    "Change only what this sheet wears: {sheet_outfit}\n",
     "{reference_list}"
 );
 
@@ -266,7 +287,7 @@ pub fn upgrade_old_art_style(text: String) -> String {
 }
 
 /// The editable placeholder texts and their defaults (PySide6 `placeholder_text_defs`).
-const PLACEHOLDER_DEFAULTS: [(&str, &str); 12] = [
+const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
     ("character_gender", "{name} ({gender})"),
     ("gender_male", "male"),
     ("gender_female", "female"),
@@ -288,6 +309,10 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 12] = [
     ("gender_line", "Gender: {gender}"),
     ("character_profile_line", "{name}: {profile}"),
     ("narrator_line", "{name} tells the story: \"I\" and \"my\" in the passages are {name}."),
+    // owner-approved wording (2026-12-18)
+    ("priority_characters", "Show these characters in more of the pictures, most important first: {names}."),
+    ("sheet_outfit_bare", "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."),
+    ("sheet_outfit_with", "{outfit}, wearing {accessories}."),
 ];
 
 /// The stored placeholder text overrides (`{name: text}`; `reference_line` keeps its own key).
@@ -346,6 +371,18 @@ pub fn placeholder_text_defs() -> Vec<PlaceholderTextDef> {
                 "card: the story is told in the first person and its \"I\" passages go with the profile); ",
                 "otherwise its line is removed. Token: {name}."
             ),
+            "priority_characters" => concat!(
+                "{priority_characters} in the planner prompt: the characters with a priority above 0 (the slider ",
+                "on their card), highest first. Token: {names}. With no priority set its line is removed."
+            ),
+            "sheet_outfit_bare" => concat!(
+                "{sheet_outfit} in the character art prompts for a reference sheet without accessories. ",
+                "Token: {outfit} (the outfit's clothes and shoes)."
+            ),
+            "sheet_outfit_with" => concat!(
+                "{sheet_outfit} in the character art prompts for a reference sheet with accessories. ",
+                "Tokens: {outfit}, {accessories} (the accessories worn on that sheet)."
+            ),
             _ => "",
         }
     };
@@ -357,6 +394,9 @@ pub fn placeholder_text_defs() -> Vec<PlaceholderTextDef> {
             "gender_line" => &["gender"],
             "character_profile_line" => &["name", "profile"],
             "narrator_line" => &["name"],
+            "priority_characters" => &["names"],
+            "sheet_outfit_bare" => &["outfit"],
+            "sheet_outfit_with" => &["outfit", "accessories"],
             _ => &[],
         }
     };
@@ -372,7 +412,7 @@ pub fn placeholder_default(name: &str) -> &'static str {
 }
 
 /// Placeholders whose template line is removed when they expand to nothing.
-pub const LINE_DROP_PLACEHOLDERS: [&str; 9] = [
+pub const LINE_DROP_PLACEHOLDERS: [&str; 11] = [
     "image_subjects",
     "characters",
     "glossary_entries",
@@ -382,6 +422,8 @@ pub const LINE_DROP_PLACEHOLDERS: [&str; 9] = [
     "gender",
     "character_profile",
     "narrator",
+    "priority_characters",
+    "sheet_outfit",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -471,7 +513,16 @@ pub struct Settings {
     pub image_system_prompt: String,
     pub image_prompt: String,
     pub profile_prompt: String,
+    /// The character reference-art prompt (the first sheet).
     pub reference_prompt: String,
+    /// The prompt of a character's other sheets (outfit / accessory variants,
+    /// `interactive_images_reference_variant_prompt`).
+    pub reference_variant_prompt: String,
+    /// Reference sheets drawn per character (`interactive_images_reference_sheets`, 1..12; 1 = one sheet).
+    pub reference_sheets: usize,
+    /// At most this many of a character's sheets go with a chapter picture
+    /// (`interactive_images_reference_sheets_sent`, 1..12).
+    pub reference_sheets_sent: usize,
     pub auto_after_translation: bool,
     pub recompile_after: bool,
     pub css_enabled: bool,
@@ -587,8 +638,127 @@ fn upgrade_prompt(key: &str, text: String) -> String {
         {
             DEFAULT_PROFILE_PROMPT.to_string()
         }
+        "interactive_images_profile_prompt" => upgrade_profile_outfit_lines(&text),
         _ => text,
     }
+}
+
+/// A profile prompt's JSON shape line and rules line that are still the defaults from before the
+/// outfit reference sheets become the current ones; the rest of the prompt, edited or not, stays
+/// (PySide6 `upgrade_profile_outfit_lines`).
+pub fn upgrade_profile_outfit_lines(text: &str) -> String {
+    if !text.contains(PRE_SHEETS_PROFILE_JSON_LINE) && !text.contains(PRE_SHEETS_PROFILE_RULES_LINE) {
+        return text.to_string();
+    }
+    let current: Vec<&str> = DEFAULT_PROFILE_PROMPT.split('\n').collect();
+    let new_json = current.iter().find(|l| l.starts_with("{\"appearance\"")).copied().unwrap_or_default();
+    let new_rules = current.iter().find(|l| l.starts_with("Keep to what the passages")).copied().unwrap_or_default();
+    text.split('\n')
+        .map(|line| {
+            let ending = if line.ends_with('\r') { "\r" } else { "" };
+            let bare = line.trim_end_matches('\r').trim();
+            if bare == PRE_SHEETS_PROFILE_JSON_LINE {
+                format!("{new_json}{ending}")
+            } else if bare == PRE_SHEETS_PROFILE_RULES_LINE {
+                format!("{new_rules}{ending}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `text` with `line` added after the first line holding one of `after`, else before the first
+/// line starting with one of `before`, else at the end (CRLF text stays CRLF; PySide6 `_insert_line`).
+fn insert_line(text: &str, line: &str, after: &[&str], before: &[&str]) -> String {
+    let crlf = text.contains("\r\n");
+    let flat = text.replace("\r\n", "\n");
+    let mut lines: Vec<String> = flat.split('\n').map(String::from).collect();
+    if let Some(i) = lines.iter().position(|l| after.iter().any(|t| l.contains(t))) {
+        lines.insert(i + 1, line.to_string());
+    } else if let Some(i) = lines.iter().position(|l| before.iter().any(|t| l.trim_start().starts_with(t))) {
+        lines.insert(i, line.to_string());
+    } else {
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.push(line.to_string());
+    }
+    let out = lines.join("\n");
+    if crlf {
+        out.replace('\n', "\r\n")
+    } else {
+        out
+    }
+}
+
+/// A planner prompt without `{priority_characters}` gets a `{priority_characters}` line right after
+/// the `{character_names}` line (else before "Reply with JSON only" / the chapter, else at the end).
+/// Idempotent (PySide6 `migrate_planner_prompt`).
+pub fn migrate_planner_prompt(text: &str) -> String {
+    if text.contains("{priority_characters}") {
+        return text.to_string();
+    }
+    insert_line(
+        text,
+        "{priority_characters}",
+        &["{character_names}"],
+        &["Reply with JSON only", "Chapter: {chapter_title}", "{paragraphs}"],
+    )
+}
+
+/// A reference-art prompt without `{sheet_outfit}` gets a "This sheet: {sheet_outfit}" line right
+/// above its `{reference_list}` line (else at the end). Idempotent (PySide6 `migrate_reference_prompt`).
+pub fn migrate_reference_prompt(text: &str) -> String {
+    if text.contains("{sheet_outfit}") {
+        return text.to_string();
+    }
+    insert_line(text, "This sheet: {sheet_outfit}", &[], &["{reference_list}"])
+}
+
+/// Config key of the one-time prompt migrations done (a list of ids): a saved prompt is migrated
+/// once, so a line the user removes afterwards stays removed (PySide6 `PROMPT_MIGRATIONS_KEY`).
+pub const PROMPT_MIGRATIONS_KEY: &str = "interactive_images_prompt_migrations";
+/// 2026-12: the `{priority_characters}` planner line and the "This sheet: {sheet_outfit}" reference line.
+pub const SHEETS_PRIORITY_MIGRATION: &str = "sheets_priority";
+
+pub fn prompt_migration_pending(cfg: &Map<String, Value>) -> bool {
+    !cfg.get(PROMPT_MIGRATIONS_KEY)
+        .and_then(Value::as_array)
+        .is_some_and(|done| done.iter().any(|v| v.as_str() == Some(SHEETS_PRIORITY_MIGRATION)))
+}
+
+/// The config writes of the one-time prompt migration (PySide6 runs it on the stored prompt profiles,
+/// then marks it done): the saved planner and reference prompts get their new line, a saved profile
+/// prompt its new outfit lines, and the migration is marked done. Empty when there is nothing to do.
+pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
+    let mut updates = Map::new();
+    let pending = prompt_migration_pending(cfg);
+    let stored = |k: &str| cfg.get(k).and_then(Value::as_str).map(String::from);
+    if pending {
+        for (key, migrate) in [
+            ("interactive_images_planner_prompt", migrate_planner_prompt as fn(&str) -> String),
+            ("interactive_images_reference_prompt", migrate_reference_prompt),
+        ] {
+            if let Some(text) = stored(key).filter(|t| !t.trim().is_empty()) {
+                let new = migrate(&upgrade_prompt(key, text.clone()));
+                if new != text {
+                    updates.insert(key.into(), Value::String(new));
+                }
+            }
+        }
+        let mut done: Vec<Value> = cfg.get(PROMPT_MIGRATIONS_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
+        done.push(Value::String(SHEETS_PRIORITY_MIGRATION.into()));
+        updates.insert(PROMPT_MIGRATIONS_KEY.into(), Value::Array(done));
+    }
+    if let Some(text) = stored("interactive_images_profile_prompt") {
+        let new = upgrade_prompt("interactive_images_profile_prompt", text.clone());
+        if new != text {
+            updates.insert("interactive_images_profile_prompt".into(), Value::String(new));
+        }
+    }
+    updates
 }
 
 impl Settings {
@@ -612,8 +782,21 @@ impl Settings {
         let clamped = |k: &str, d: i64, lo: i64, hi: i64| -> usize {
             get(k).map(|v| py_int(v).map(|n| n.clamp(lo, hi)).unwrap_or(d)).unwrap_or(d) as usize
         };
+        // the one-time prompt migration, in memory until the stored prompts are migrated
+        let migrate = prompt_migration_pending(m);
         let prompt = |k: &str, d: &str| match get(k) {
-            Some(v) => upgrade_prompt(k, py_str(v)),
+            Some(v) => {
+                let text = upgrade_prompt(k, py_str(v));
+                match k {
+                    "interactive_images_planner_prompt" if migrate && !text.trim().is_empty() => {
+                        migrate_planner_prompt(&text)
+                    }
+                    "interactive_images_reference_prompt" if migrate && !text.trim().is_empty() => {
+                        migrate_reference_prompt(&text)
+                    }
+                    _ => text,
+                }
+            }
             None => d.to_string(),
         };
         let nonblank = |k: &str, d: &str| {
@@ -697,6 +880,12 @@ impl Settings {
             image_prompt: prompt("interactive_images_image_prompt", DEFAULT_IMAGE_PROMPT),
             profile_prompt: nonblank("interactive_images_profile_prompt", DEFAULT_PROFILE_PROMPT),
             reference_prompt: nonblank("interactive_images_reference_prompt", DEFAULT_REFERENCE_PROMPT),
+            reference_variant_prompt: nonblank(
+                "interactive_images_reference_variant_prompt",
+                DEFAULT_REFERENCE_VARIANT_PROMPT,
+            ),
+            reference_sheets: clamped("interactive_images_reference_sheets", 4, 1, MAX_REFERENCE_SHEETS),
+            reference_sheets_sent: clamped("interactive_images_reference_sheets_sent", 2, 1, MAX_REFERENCE_SHEETS),
             auto_after_translation: boolean("interactive_images_auto_after_translation", false),
             recompile_after: boolean("interactive_images_recompile_after", true),
             css_enabled: boolean("interactive_css_enabled", false),
@@ -1714,6 +1903,8 @@ pub fn chunk_image_share(max_images: usize, chunk_len: usize, total_len: usize) 
 
 /// `[(prompt, chunk, images for the chunk)]`: the whole chapter when it fits `budget` tokens, else
 /// block-aligned chunks (global paragraph numbers, each with its share of the pictures).
+/// `priority`: `{priority_characters}` ([`priority_characters_text`]; '' removes its line).
+#[allow(clippy::too_many_arguments)]
 pub fn build_planner_prompts(
     s: &Settings,
     blocks: &[Block],
@@ -1722,6 +1913,7 @@ pub fn build_planner_prompts(
     css_classes: &[String],
     budget: usize,
     per_chapter: usize,
+    priority: &str,
 ) -> Vec<(String, Vec<Block>, usize)> {
     let fill = |count: usize, paragraphs: String| {
         fill_placeholders(
@@ -1729,6 +1921,7 @@ pub fn build_planner_prompts(
             &[
                 ("images_per_chapter", count.to_string()),
                 ("character_names", names.join("\n")),
+                ("priority_characters", priority.to_string()),
                 ("image_subjects", s.subjects_text()),
                 ("css_classes", css_classes.join("\n")),
                 ("chapter_title", title.to_string()),
@@ -2945,6 +3138,18 @@ pub fn gender_line_text(gender: Option<&String>, s: &Settings) -> String {
     fill_placeholders(&template, &[("gender", word)], &[])
 }
 
+/// `{priority_characters}`: the `priority_characters` placeholder text with `{names}` = the `names`
+/// (the chapter's character list) whose priority is above 0, highest first, joined with ", "; ''
+/// (its line removed) when none has one (PySide6 `priority_characters_text`).
+pub fn priority_characters_text(s: &Settings, names: &[String], refs: &References) -> String {
+    let shown = refs.priority_names(names);
+    let template = s.placeholder_text("priority_characters");
+    if shown.is_empty() || template.trim().is_empty() {
+        return String::new();
+    }
+    fill_placeholders(&template, &[("names", shown.join(", "))], &[])
+}
+
 /// `{narrator}` of the profile prompt for the book's narrator: the `narrator_line` placeholder
 /// text (PySide6 `narrator_line_text`).
 pub fn narrator_line_text(s: &Settings, name: &str) -> String {
@@ -3192,9 +3397,15 @@ pub fn appearance_unspecified(text: &str) -> bool {
     else {
         return false;
     };
-    !appearance
-        .iter()
-        .any(|(k, v)| !NOT_LOOKS.contains(&fold(k.trim()).as_str()) && !detail_text(v).is_empty())
+    if appearance.iter().any(|(k, v)| !NOT_LOOKS.contains(&fold(k.trim()).as_str()) && !detail_text(v).is_empty()) {
+        return false;
+    }
+    if profile_is_outfits_shape(text) {
+        // the outfits shape: the usual outfit and the accessories are looks too ("unspecified" counts as nothing)
+        let info = profile_outfits(text);
+        return !(info.outfits.first().is_some_and(|o| !o.text().is_empty()) || !info.accessories.is_empty());
+    }
+    true
 }
 
 /// "No pictures of characters with no appearance" (`interactive_images_skip_unspecified_art`):
@@ -3207,7 +3418,11 @@ pub fn skips_unspecified_art(s: &Settings, refs: &References, name: &str) -> boo
 /// A profile as the image prompts get it: a JSON profile as "Hair: ...; Eyes: ..." without the
 /// unspecified details and without `other_outfits` (a picture shows the usual outfit; the comment
 /// is not for the image model); a prose profile as it is (PySide6 `profile_prompt_text`).
-pub fn profile_prompt_text(text: &str) -> String {
+///
+/// The outfits shape adds its usual outfit (`Outfits`: the first one) and the accessories worn with
+/// it (`Accessories`). `outfits = false` leaves every outfit and accessory out (a reference sheet's
+/// request: its `{sheet_outfit}` says what that sheet wears).
+pub fn profile_prompt_text(text: &str, outfits: bool) -> String {
     let Some(value) = parse_profile_json(text) else {
         return text.trim().to_string();
     };
@@ -3216,23 +3431,352 @@ pub fn profile_prompt_text(text: &str) -> String {
     };
     let mut parts = Vec::new();
     for (key, detail) in appearance {
-        if NOT_DRAWN.contains(&fold(key.trim()).as_str()) {
+        let folded = fold(key.trim());
+        if NOT_DRAWN.contains(&folded.as_str()) || (!outfits && OLD_OUTFIT_KEYS.contains(&folded.as_str())) {
             continue;
         }
         let detail = detail_text(detail);
         if detail.is_empty() {
             continue;
         }
-        let label = key.replace('_', " ");
-        let label = label.trim();
-        let mut chars = label.chars();
-        let label: String = match chars.next() {
-            Some(first) => first.to_uppercase().chain(chars.as_str().to_lowercase().chars()).collect(),
-            None => String::new(),
-        };
-        parts.push(format!("{label}: {detail}"));
+        parts.push(format!("{}: {detail}", detail_label(key)));
+    }
+    if outfits && is_outfits_shape(&value) {
+        let info = profile_outfits(text);
+        if let Some(usual) = info.outfits.first() {
+            if !usual.text().is_empty() {
+                parts.push(format!("{}: {}", detail_label("outfits"), usual.text()));
+            }
+            let worn = info.outfit_accessories(0);
+            if !worn.is_empty() {
+                parts.push(format!("{}: {}", detail_label("accessories"), worn.join(", ")));
+            }
+        }
     }
     parts.join("; ")
+}
+
+/// Python `str(key).replace('_', ' ').strip().capitalize()`.
+fn detail_label(key: &str) -> String {
+    let label = key.replace('_', " ");
+    let mut chars = label.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.as_str().to_lowercase().chars()).collect(),
+        None => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outfits and reference sheets: one sheet per outfit / accessory variant of a character
+// ---------------------------------------------------------------------------------------------
+
+/// The appearance details of the older profile shape that describe clothes and accessories (a
+/// reference sheet's request leaves them to `{sheet_outfit}`).
+const OLD_OUTFIT_KEYS: [&str; 4] = ["usual_outfit", "clothing", "other_outfits", "accessories"];
+
+/// One outfit of a profile ("unspecified" parts are '').
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Outfit {
+    pub name: String,
+    pub clothes: String,
+    pub shoes: String,
+    pub accessories: Vec<String>,
+    pub when: String,
+}
+
+impl Outfit {
+    /// `{outfit}`: the outfit's clothes and shoes ("<clothes>, <shoes>", the unspecified parts dropped).
+    pub fn text(&self) -> String {
+        [self.clothes.as_str(), self.shoes.as_str()].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// One accessory of a profile: the item, the body part it is worn on and when.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Accessory {
+    pub item: String,
+    pub worn_on: String,
+    pub when: String,
+}
+
+/// The outfits and accessories of a profile (PySide6 `profile_outfits`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProfileOutfits {
+    pub outfits: Vec<Outfit>,
+    pub accessories: Vec<Accessory>,
+}
+
+impl ProfileOutfits {
+    /// The accessories worn with outfit `index` (the usual one also gets the accessories no outfit names).
+    pub fn outfit_accessories(&self, index: usize) -> Vec<String> {
+        let mut items: Vec<String> = self.outfits.get(index).map(|o| o.accessories.clone()).unwrap_or_default();
+        if index == 0 {
+            let named: HashSet<String> =
+                self.outfits.iter().flat_map(|o| o.accessories.iter().map(|i| norm_match(i))).collect();
+            items.extend(self.accessories.iter().filter(|a| !named.contains(&norm_match(&a.item))).map(|a| a.item.clone()));
+        }
+        items
+    }
+}
+
+fn is_outfits_shape(value: &ProfileValue) -> bool {
+    matches!(value.get("outfits"), Some(ProfileValue::List(_))) || matches!(value.get("accessories"), Some(ProfileValue::List(_)))
+}
+
+fn profile_is_outfits_shape(text: &str) -> bool {
+    parse_profile_json(text).is_some_and(|v| is_outfits_shape(&v))
+}
+
+/// A list of accessory names from a list or one value (each once, unspecified ones dropped).
+fn accessory_items(value: Option<&ProfileValue>) -> Vec<String> {
+    let values: Vec<&ProfileValue> = match value {
+        Some(ProfileValue::List(items)) => items.iter().collect(),
+        Some(v) => vec![v],
+        None => vec![&ProfileValue::Null],
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in values {
+        let text = match item {
+            ProfileValue::Object(_) => item.get("item").map(detail_text).unwrap_or_default(),
+            other => detail_text(other),
+        };
+        if !text.is_empty() && out.iter().all(|o| norm_match(o) != norm_match(&text)) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// The outfits and accessories of a profile ("unspecified" is nothing; an outfit with nothing given
+/// is left out). The older shape (`usual_outfit` or `clothing`, `other_outfits` and `accessories`
+/// strings) reads as one outfit with one accessory (its whole text) worn with it; a prose profile
+/// has none (PySide6 `profile_outfits`).
+pub fn profile_outfits(text: &str) -> ProfileOutfits {
+    let mut out = ProfileOutfits::default();
+    let Some(value) = parse_profile_json(text) else {
+        return out;
+    };
+    let field = |v: &ProfileValue, k: &str| v.get(k).map(detail_text).unwrap_or_default();
+    if is_outfits_shape(&value) {
+        if let Some(ProfileValue::List(raw)) = value.get("accessories") {
+            for item in raw {
+                let (name, worn_on, when) = match item {
+                    ProfileValue::Object(_) => (field(item, "item"), field(item, "worn_on"), field(item, "when")),
+                    other => (detail_text(other), String::new(), String::new()),
+                };
+                if !name.is_empty() && out.accessories.iter().all(|a| norm_match(&a.item) != norm_match(&name)) {
+                    out.accessories.push(Accessory { item: name, worn_on, when });
+                }
+            }
+        }
+        if let Some(ProfileValue::List(raw)) = value.get("outfits") {
+            for item in raw {
+                let outfit = match item {
+                    ProfileValue::Object(_) => Outfit {
+                        name: field(item, "name"),
+                        clothes: field(item, "clothes"),
+                        shoes: field(item, "shoes"),
+                        accessories: match item.get("accessories") {
+                            Some(v) if !matches!(v, ProfileValue::Null) && profile_truthy(v) => accessory_items(Some(v)),
+                            _ => Vec::new(),
+                        },
+                        when: field(item, "when"),
+                    },
+                    other => Outfit { clothes: detail_text(other), ..Default::default() },
+                };
+                if !outfit.clothes.is_empty() || !outfit.shoes.is_empty() || !outfit.accessories.is_empty() {
+                    out.outfits.push(outfit);
+                }
+            }
+        }
+        return out;
+    }
+    let Some(ProfileValue::Object(appearance)) = value.get("appearance") else {
+        return out;
+    };
+    let get = |k: &str| appearance.iter().find(|(key, _)| fold(key.trim()) == k).map(|(_, v)| v);
+    let clothes = get("usual_outfit").or_else(|| get("clothing")).map(detail_text).unwrap_or_default();
+    let worn = accessory_items(get("accessories"));
+    out.accessories = worn.iter().map(|i| Accessory { item: i.clone(), ..Default::default() }).collect();
+    if !clothes.is_empty() || !worn.is_empty() {
+        out.outfits.push(Outfit { clothes, accessories: worn, ..Default::default() });
+    }
+    out
+}
+
+/// Python truthiness of a JSON value (`raw.get('accessories') or []`).
+fn profile_truthy(v: &ProfileValue) -> bool {
+    match v {
+        ProfileValue::Null => false,
+        ProfileValue::Bool(b) => *b,
+        ProfileValue::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        ProfileValue::Str(s) => !s.is_empty(),
+        ProfileValue::List(l) => !l.is_empty(),
+        ProfileValue::Object(o) => !o.is_empty(),
+    }
+}
+
+/// `{accessories}`: the items joined with ", " and " and ".
+pub fn join_items(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// One reference sheet of a character (PySide6 `sheet_plan` items).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sheet {
+    pub id: String,
+    pub outfit: Outfit,
+    pub outfit_text: String,
+    /// The accessories worn on this sheet.
+    pub accessories: Vec<String>,
+    /// The id of the sheet it is drawn from; None = the first sheet, drawn from the Art style reference.
+    pub parent: Option<String>,
+    pub label: String,
+    /// The profile names any accessory at all.
+    pub any_accessories: bool,
+}
+
+/// The reference sheets of a character's profile, in drawing order (PySide6 `sheet_plan`):
+/// 1. the usual outfit (the first), no accessories; 2. the usual outfit with all its accessories
+/// that do not clash (two clash when they are worn on the same body part) -- from sheet 1; 3. each
+/// other outfit, no accessories -- from sheet 1; 4. the outfits that differ from an earlier one only
+/// in the shoes -- from that outfit's sheet; 5. the other choices of clashing accessories, then the
+/// other outfits with their accessories -- from that outfit's sheet. A sheet identical to an earlier
+/// one is skipped; one outfit and no accessories (or a prose profile) is one sheet. `max_sheets`
+/// cuts the list (the parents come first, so they stay).
+pub fn sheet_plan(text: &str, max_sheets: Option<usize>) -> Vec<Sheet> {
+    let info = profile_outfits(text);
+    let outfits: Vec<Outfit> = if info.outfits.is_empty() { vec![Outfit::default()] } else { info.outfits.clone() };
+    let worn_on: HashMap<String, String> =
+        info.accessories.iter().map(|a| (norm_match(&a.item), norm_match(&a.worn_on))).collect();
+    let any_accessories = !info.accessories.is_empty() || outfits.iter().any(|o| !o.accessories.is_empty());
+    let mut sheets: Vec<Sheet> = Vec::new();
+    let mut ids: Vec<((String, Vec<String>), String)> = Vec::new();
+
+    let mut add = |sheets: &mut Vec<Sheet>, index: usize, items: &[String], parent: Option<String>| -> String {
+        let outfit = &outfits[index];
+        let outfit_text = outfit.text();
+        let mut parts: Vec<String> = items.iter().map(|i| norm_match(i)).collect();
+        parts.sort();
+        let key = (norm_match(&outfit_text), parts);
+        if let Some((_, id)) = ids.iter().find(|(k, _)| *k == key) {
+            return id.clone();
+        }
+        let head = if key.0.is_empty() { "-".to_string() } else { key.0.clone() };
+        let id = head + &key.1.iter().map(|p| format!("+{p}")).collect::<String>();
+        let title = if outfit.name.is_empty() { outfit_text.clone() } else { outfit.name.clone() };
+        let label = [title, items.join(", ")].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" + ");
+        sheets.push(Sheet {
+            id: id.clone(),
+            outfit: outfit.clone(),
+            outfit_text,
+            accessories: items.to_vec(),
+            parent,
+            label,
+            any_accessories,
+        });
+        ids.push((key, id.clone()));
+        id
+    };
+    // (the items worn together: each body part once, in order; [(an item left out, the one it clashed with)])
+    let choose = |items: Vec<String>| -> (Vec<String>, Vec<(String, String)>) {
+        let mut chosen = Vec::new();
+        let mut left = Vec::new();
+        let mut taken: HashMap<String, String> = HashMap::new();
+        for item in items {
+            let part = worn_on.get(&norm_match(&item)).cloned().unwrap_or_default();
+            if !part.is_empty() {
+                if let Some(kept) = taken.get(&part) {
+                    left.push((item, kept.clone()));
+                    continue;
+                }
+                taken.insert(part, item.clone());
+            }
+            chosen.push(item);
+        }
+        (chosen, left)
+    };
+    let variants = |index: usize, bare: &str| -> Vec<(Vec<String>, String)> {
+        let (chosen, left) = choose(info.outfit_accessories(index));
+        let mut out = Vec::new();
+        if !chosen.is_empty() {
+            out.push((chosen.clone(), bare.to_string()));
+        }
+        for (item, clashed) in left {
+            out.push((chosen.iter().map(|w| if *w == clashed { item.clone() } else { w.clone() }).collect(), bare.to_string()));
+        }
+        out
+    };
+
+    let mut bare: HashMap<usize, String> = HashMap::new();
+    bare.insert(0, add(&mut sheets, 0, &[], None));
+    let first = variants(0, &bare[&0]);
+    if let Some((items, _)) = first.first() {
+        add(&mut sheets, 0, items, Some(bare[&0].clone()));
+    }
+    let mut base: HashMap<usize, usize> = HashMap::new();
+    for index in 1..outfits.len() {
+        let clothes = norm_match(&outfits[index].clothes);
+        for earlier in 0..index {
+            if !clothes.is_empty()
+                && norm_match(&outfits[earlier].clothes) == clothes
+                && !base.contains_key(&earlier)
+                && norm_match(&outfits[earlier].shoes) != norm_match(&outfits[index].shoes)
+            {
+                base.insert(index, earlier);
+                break;
+            }
+        }
+    }
+    for index in 1..outfits.len() {
+        if !base.contains_key(&index) {
+            let id = add(&mut sheets, index, &[], Some(bare[&0].clone()));
+            bare.insert(index, id);
+        }
+    }
+    for index in 1..outfits.len() {
+        if let Some(earlier) = base.get(&index) {
+            let parent = bare[earlier].clone();
+            let id = add(&mut sheets, index, &[], Some(parent));
+            bare.insert(index, id);
+        }
+    }
+    for (items, parent) in first.iter().skip(1) {
+        add(&mut sheets, 0, items, Some(parent.clone()));
+    }
+    for index in 1..outfits.len() {
+        for (items, parent) in variants(index, &bare[&index]) {
+            add(&mut sheets, index, &items, Some(parent));
+        }
+    }
+    if let Some(max) = max_sheets {
+        sheets.truncate(max.max(1));
+    }
+    sheets
+}
+
+/// `{sheet_outfit}`: what one sheet wears, from the `sheet_outfit_bare` / `sheet_outfit_with`
+/// placeholder texts (`{outfit}`, `{accessories}`); '' (its line removed) when the profile gives no
+/// outfit and no accessory (a prose profile: the request it sent before; PySide6 `sheet_outfit_text`).
+pub fn sheet_outfit_text(s: &Settings, sheet: &Sheet) -> String {
+    if sheet.outfit_text.is_empty() && sheet.accessories.is_empty() && !sheet.any_accessories {
+        return String::new();
+    }
+    let name = if sheet.accessories.is_empty() { "sheet_outfit_bare" } else { "sheet_outfit_with" };
+    let text = fill_placeholders(
+        &s.placeholder_text(name),
+        &[("outfit", sheet.outfit_text.clone()), ("accessories", join_items(&sheet.accessories))],
+        &[],
+    );
+    if sheet.outfit_text.is_empty() {
+        text.trim().trim_start_matches(|c: char| ",;: ".contains(c)).trim().to_string()
+    } else {
+        text.trim().to_string()
+    }
 }
 
 /// `{reference_list}`: one line per attached reference from the reference line text.
@@ -3251,22 +3795,40 @@ pub fn reference_list_text(picked: &[(Option<String>, String)], line_template: &
         .join("\n")
 }
 
+/// The reference-art request of one sheet (`sheet`: an item of [`sheet_plan`]; None = the
+/// profile's first sheet): the reference prompt (the first sheet) or the other-sheets prompt (a
+/// sheet drawn from another one) with `{art_style}`, `{character_name}`, `{glossary_entry}`,
+/// `{character_profile}`, `{sheet_outfit}` and `{reference_list}`; a line whose placeholder is empty
+/// is removed. When `{sheet_outfit}` says what the sheet wears, `{character_profile}` leaves the
+/// outfits out (PySide6 `reference_request_text`).
 pub fn reference_request_text(
     s: &Settings,
     name: &str,
     entry_text: &str,
     profile: &str,
     picked: &[(Option<String>, String)],
+    sheet: Option<&Sheet>,
 ) -> String {
+    let first;
+    let sheet = match sheet {
+        Some(sheet) => sheet,
+        None => {
+            first = sheet_plan(profile, Some(1)).remove(0);
+            &first
+        }
+    };
+    let outfit = sheet_outfit_text(s, sheet);
+    let template = if sheet.parent.is_none() { &s.reference_prompt } else { &s.reference_variant_prompt };
     let mut drop: Vec<&str> = LINE_DROP_PLACEHOLDERS.to_vec();
     drop.push("reference_list");
     fill_placeholders(
-        &s.reference_prompt,
+        template,
         &[
             ("art_style", s.art_style.clone()),
             ("character_name", name.to_string()),
             ("glossary_entry", entry_text.to_string()),
-            ("character_profile", profile_prompt_text(profile)),
+            ("character_profile", profile_prompt_text(profile, outfit.is_empty())),
+            ("sheet_outfit", outfit),
             (
                 "reference_list",
                 reference_list_text(picked, &s.reference_line, &s.placeholder_text("style_reference")),
@@ -3286,7 +3848,7 @@ pub fn character_profiles_text(refs: &References, scene: &[String], s: &Settings
     let mut seen = HashSet::new();
     for name in scene {
         let key = fold(&norm_space(name));
-        let text = profile_prompt_text(&refs.profile_text(name));
+        let text = profile_prompt_text(&refs.profile_text(name), true);
         if key.is_empty() || seen.contains(&key) || text.is_empty() {
             continue;
         }
@@ -3378,14 +3940,71 @@ pub struct References {
     pub picked: Option<Vec<String>>,
     /// The character who tells the story in the first person ("I"; PySide6 `narrator`); None = none.
     pub narrator: Option<String>,
+    /// The characters' priority (`priority`: `{name: 1..5}`; absent = 0, no priority).
+    pub priority: Vec<(String, i64)>,
+    /// The reference sheets Glossarion drew (`sheets`: `{relative path: {id, label, order}}`).
+    pub sheets: Vec<(String, SheetInfo)>,
     /// Every other top-level key of the file (written by PySide6 / Flet), kept as it was so a save
     /// from here never drops it.
     pub extra: Map<String, Value>,
 }
 
+/// The stored entry of a drawn reference sheet: the sheet id of [`sheet_plan`], its label and its
+/// place in the plan. A drawn picture without an entry is the first sheet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SheetInfo {
+    pub id: String,
+    pub label: String,
+    pub order: i64,
+}
+
+/// `references.json` key of the characters' priority (PySide6 `PRIORITY_KEY`).
+pub const PRIORITY_KEY: &str = "priority";
+pub const MAX_PRIORITY: i64 = 5;
+/// `references.json` key of the drawn reference sheets (PySide6 `SHEETS_KEY`).
+pub const SHEETS_KEY: &str = "sheets";
+
+/// Whether a run draws reference art of a character with these `(user images, drawn images)`
+/// ([`References::character_images`]): only one without any art gets its sheets (the whole plan);
+/// one with drawn art gets more only from **Add additional art**.
+pub fn run_draws_art(user: &[String], drawn: &[String]) -> bool {
+    user.is_empty() && drawn.is_empty()
+}
+
+/// The card button that draws [`References::additional_sheets`] (PySide6 `ADDITIONAL_ART_LABEL`).
+pub const ADDITIONAL_ART_LABEL: &str = "Add additional art";
+
+/// The **Add additional art** tooltip: no profile, `count` sheets to draw, or none left (PySide6
+/// `additional_art_tooltip`).
+pub fn additional_art_tooltip(has_profile: bool, count: usize) -> String {
+    if !has_profile {
+        return "Generate a profile first: the sheets come from its outfits and accessories.".into();
+    }
+    if count > 0 {
+        let noun = if count == 1 { "sheet" } else { "sheets" };
+        return format!("Draw the {count} more reference {noun} this profile plans (outfits and accessories), from the first sheet.");
+    }
+    "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.".into()
+}
+
+/// A priority 0..[`MAX_PRIORITY`] (anything else = 0; PySide6 `coerce_priority`).
+pub fn coerce_priority(v: &Value) -> i64 {
+    py_int(v).map(|n| n.clamp(0, MAX_PRIORITY)).unwrap_or(0)
+}
+
 /// The `references.json` keys [`References`] reads itself; any other key goes to `extra`.
-const REFERENCES_KEYS: [&str; 8] =
-    ["version", "characters", "style", "profiles", "generated", "style_book", "picked", "narrator"];
+const REFERENCES_KEYS: [&str; 10] = [
+    "version",
+    "characters",
+    "style",
+    "profiles",
+    "generated",
+    "style_book",
+    "picked",
+    "narrator",
+    PRIORITY_KEY,
+    SHEETS_KEY,
+];
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
     v.and_then(|x| x.as_array())
@@ -3440,6 +4059,28 @@ impl References {
         refs.picked = data.get("picked").filter(|v| v.is_array()).map(|v| clean_picked_names(&string_list(Some(v))));
         refs.narrator =
             data.get("narrator").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(Value::Object(priority)) = data.get(PRIORITY_KEY) {
+            // the characters' priority (1..5; absent = 0, no priority)
+            for (name, value) in priority {
+                let (name, level) = (norm_space(name), coerce_priority(value));
+                if level > 0 && !name.is_empty() {
+                    match refs.priority.iter().position(|(k, _)| *k == name) {
+                        Some(i) => refs.priority[i].1 = level,
+                        None => refs.priority.push((name, level)),
+                    }
+                }
+            }
+        }
+        if let Some(Value::Object(sheets)) = data.get(SHEETS_KEY) {
+            // the reference sheets Glossarion drew: {relative path: {id, label, order}}
+            for (rel, value) in sheets {
+                if let Some(id) = value.get("id").and_then(Value::as_str) {
+                    let label = value.get("label").filter(|v| truthy(v)).map(py_str).unwrap_or_default();
+                    let order = value.get("order").and_then(py_int).unwrap_or(0);
+                    refs.sheets.push((rel.clone(), SheetInfo { id: id.to_string(), label, order }));
+                }
+            }
+        }
         refs.extra = data.into_iter().filter(|(k, _)| !REFERENCES_KEYS.contains(&k.as_str())).collect();
         refs
     }
@@ -3484,7 +4125,132 @@ impl References {
         if let Some(picked) = &self.picked {
             out["picked"] = json!(picked);
         }
+        if !self.priority.is_empty() {
+            let mut priority = Map::new();
+            for (k, v) in &self.priority {
+                priority.insert(k.clone(), json!(v));
+            }
+            out[PRIORITY_KEY] = Value::Object(priority);
+        }
+        if !self.sheets.is_empty() {
+            let mut sheets = Map::new();
+            for (rel, info) in &self.sheets {
+                sheets.insert(rel.clone(), json!({"id": info.id, "label": info.label, "order": info.order}));
+            }
+            out[SHEETS_KEY] = Value::Object(sheets);
+        }
         out
+    }
+
+    /// The priority of `name` in this book (0 = none; PySide6 `character_priority`).
+    pub fn character_priority(&self, name: &str) -> i64 {
+        lookup(&self.priority, &norm_space(name)).map(|i| self.priority[i].1.clamp(0, MAX_PRIORITY)).unwrap_or(0)
+    }
+
+    /// Store the priority of `name`; 0 removes it. Returns the stored value (PySide6 `set_character_priority`).
+    pub fn set_character_priority(&mut self, name: &str, value: i64) -> i64 {
+        let name = norm_space(name);
+        let value = value.clamp(0, MAX_PRIORITY);
+        if let Some(i) = lookup(&self.priority, &name) {
+            self.priority.remove(i);
+        }
+        if !name.is_empty() && value > 0 {
+            self.priority.push((name, value));
+        }
+        value
+    }
+
+    /// `names` highest priority first; names of one level keep their order (PySide6 `by_priority`).
+    pub fn by_priority(&self, names: &[String]) -> Vec<String> {
+        let mut out = names.to_vec();
+        if !self.priority.is_empty() {
+            // a stable sort: one level keeps the glossary order
+            out.sort_by_key(|n| -self.character_priority(n));
+        }
+        out
+    }
+
+    /// The `names` with a priority above 0, highest first (`{priority_characters}`'s `{names}`).
+    pub fn priority_names(&self, names: &[String]) -> Vec<String> {
+        self.by_priority(names).into_iter().filter(|n| self.character_priority(n) > 0).collect()
+    }
+
+    /// The stored sheet entry of a drawn picture, or None.
+    pub fn sheet_info(&self, rel: &str) -> Option<&SheetInfo> {
+        self.sheets.iter().find(|(r, _)| r == rel).map(|(_, info)| info)
+    }
+
+    /// Remember that the drawn picture `rel` is `sheet` (its place in the plan: `order`).
+    pub fn record_sheet(&mut self, rel: &str, sheet: &Sheet, order: usize) {
+        let info = SheetInfo { id: sheet.id.clone(), label: sheet.label.clone(), order: order as i64 };
+        match self.sheets.iter().position(|(r, _)| r == rel) {
+            Some(i) => self.sheets[i].1 = info,
+            None => self.sheets.push((rel.to_string(), info)),
+        }
+    }
+
+    /// `[(sheet id, relative path)]` of the sheets of `name` on hand; a drawn picture without a sheet
+    /// entry is the plan's first sheet (`plan`, else the id ''; PySide6 `drawn_sheet_ids`).
+    pub fn drawn_sheet_ids(&self, name: &str, plan: &[Sheet]) -> Vec<(String, String)> {
+        let first = plan.first().map(|s| s.id.clone()).unwrap_or_default();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for rel in self.character_images(name).1 {
+            let id = self.sheet_info(&rel).map(|i| i.id.clone()).unwrap_or_else(|| first.clone());
+            if !out.iter().any(|(k, _)| *k == id) {
+                out.push((id, rel));
+            }
+        }
+        out
+    }
+
+    /// Whether Glossarion drew a picture of `name` (any reference sheet, or a picture drawn before
+    /// there were several sheets); the user's own images do not count (PySide6 `has_drawn_art`).
+    pub fn has_drawn_art(&self, name: &str) -> bool {
+        !self.character_images(name).1.is_empty()
+    }
+
+    /// [`References::drawn_sheet_ids`] of `plan`; when the plan's first sheet has no picture but the
+    /// character has a drawn first sheet (its entry's order is 0, or it was drawn before there were
+    /// several sheets), that picture is the first sheet, so a profile edited after the first sheet
+    /// was drawn keeps it (PySide6 `planned_drawn_sheets`).
+    pub fn planned_drawn_sheets(&self, name: &str, plan: &[Sheet]) -> Vec<(String, String)> {
+        let mut have = self.drawn_sheet_ids(name, plan);
+        if let Some(first) = plan.first() {
+            if !have.iter().any(|(id, _)| *id == first.id) {
+                let found = self
+                    .character_images(name)
+                    .1
+                    .into_iter()
+                    .find(|rel| self.sheet_info(rel).map(|i| i.order == 0).unwrap_or(true));
+                if let Some(rel) = found {
+                    have.push((first.id.clone(), rel));
+                }
+            }
+        }
+        have
+    }
+
+    /// The planned reference sheets of `name` (its profile, up to Reference sheets per character)
+    /// that have no drawn picture yet, in drawing order (PySide6 `missing_sheets`).
+    pub fn missing_sheets(&self, name: &str, s: &Settings) -> Vec<Sheet> {
+        self.missing_sheets_upto(name, s.reference_sheets)
+    }
+
+    /// [`References::missing_sheets`] with Reference sheets per character `cap` (1..12).
+    pub fn missing_sheets_upto(&self, name: &str, cap: usize) -> Vec<Sheet> {
+        let plan = sheet_plan(&self.profile_text(name), Some(cap.clamp(1, MAX_REFERENCE_SHEETS as usize)));
+        let have = self.planned_drawn_sheets(name, &plan);
+        plan.into_iter().filter(|sheet| !have.iter().any(|(id, _)| *id == sheet.id)).collect()
+    }
+
+    /// What **Add additional art** draws for `name`: the planned sheets not drawn yet when it has
+    /// drawn art, else none (PySide6 `additional_sheets`). The run never adds sheets to a character
+    /// with drawn art.
+    pub fn additional_sheets(&self, name: &str, cap: usize) -> Vec<Sheet> {
+        if !self.has_drawn_art(name) {
+            return Vec::new();
+        }
+        self.missing_sheets_upto(name, cap)
     }
 
     pub fn save(&self, output_dir: &Path) -> Result<()> {
@@ -3516,10 +4282,13 @@ impl References {
         }
     }
 
-    /// `(user images, drawn images)` of a character.
+    /// `(user images, drawn images)` of a character, the drawn ones in their sheet order.
     pub fn character_images(&self, name: &str) -> (Vec<String>, Vec<String>) {
         let paths = lookup(&self.characters, name).map(|i| self.characters[i].1.clone()).unwrap_or_default();
-        let (drawn, user): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| self.generated.contains(p));
+        let (mut drawn, user): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| self.generated.contains(p));
+        if !self.sheets.is_empty() {
+            drawn.sort_by_key(|rel| self.sheet_info(rel).map(|i| i.order).unwrap_or(0));
+        }
         (user, drawn)
     }
 
@@ -3574,6 +4343,7 @@ impl References {
         self.style.retain(|p| p != rel);
         changed |= self.style.len() != before;
         self.generated.retain(|p| p != rel);
+        self.sheets.retain(|(r, _)| r != rel);
         if changed && !rel.contains("..") {
             let _ = std::fs::remove_file(interactive_dir(output_dir).join(rel));
         }
@@ -3597,6 +4367,7 @@ impl References {
             let (_, paths) = self.characters.remove(i);
             for rel in paths {
                 self.generated.retain(|p| *p != rel);
+                self.sheets.retain(|(r, _)| *r != rel);
                 if !rel.contains("..") {
                     let _ = std::fs::remove_file(interactive_dir(output_dir).join(&rel));
                 }
@@ -3605,6 +4376,10 @@ impl References {
         }
         if let Some(i) = lookup(&self.profiles, name) {
             self.profiles.remove(i);
+            changed = true;
+        }
+        if self.character_priority(name) > 0 {
+            self.set_character_priority(name, 0);
             changed = true;
         }
         changed
@@ -3659,18 +4434,41 @@ fn safe_stem(text: &str) -> String {
 
 /// `[(name, relative path)]` for one picture: the first image of each scene character, then each
 /// one's second image, and so on up to `max_refs`; the remaining slots take the style references.
-pub fn select_references(refs: &References, scene: &[String], max_refs: usize) -> Vec<(Option<String>, String)> {
-    let lists: Vec<(String, Vec<String>)> = scene
-        .iter()
-        .filter_map(|n| lookup(&refs.characters, n).map(|i| (n.clone(), refs.characters[i].1.clone())))
-        .filter(|(_, p)| !p.is_empty())
-        .collect();
+///
+/// A character's images are the user's own, then the reference sheets Glossarion drew in their plan
+/// order, at most `sheets_sent` of them (None = all). When a character has more than one drawn
+/// sheet, each sheet's name is "<name> (<sheet>)" for its reference line (PySide6 `select_references`).
+pub fn select_references(
+    refs: &References,
+    scene: &[String],
+    max_refs: usize,
+    sheets_sent: Option<usize>,
+) -> Vec<(Option<String>, String)> {
+    let mut lists: Vec<Vec<(String, String)>> = Vec::new();
+    for name in scene {
+        let Some(i) = lookup(&refs.characters, name) else {
+            continue;
+        };
+        let (user, mut drawn) = refs.character_images(&refs.characters[i].0);
+        let labelled = drawn.len() > 1;
+        if let Some(sent) = sheets_sent {
+            drawn.truncate(sent);
+        }
+        let mut entries: Vec<(String, String)> = user.into_iter().map(|rel| (name.clone(), rel)).collect();
+        for rel in drawn {
+            let label = if labelled { refs.sheet_info(&rel).map(|i| i.label.clone()).unwrap_or_default() } else { String::new() };
+            entries.push((if label.is_empty() { name.clone() } else { format!("{name} ({label})") }, rel));
+        }
+        if !entries.is_empty() {
+            lists.push(entries);
+        }
+    }
     let mut picked: Vec<(Option<String>, String)> = Vec::new();
     let mut depth = 0;
-    while picked.len() < max_refs && lists.iter().any(|(_, p)| depth < p.len()) {
-        for (n, p) in &lists {
+    while picked.len() < max_refs && lists.iter().any(|p| depth < p.len()) {
+        for p in &lists {
             if depth < p.len() && picked.len() < max_refs {
-                picked.push((Some(n.clone()), p[depth].clone()));
+                picked.push((Some(p[depth].0.clone()), p[depth].1.clone()));
             }
         }
         depth += 1;
@@ -3682,6 +4480,39 @@ pub fn select_references(refs: &References, scene: &[String], max_refs: usize) -
         picked.push((None, p.clone()));
     }
     picked
+}
+
+/// One drawing level: `(ready, rest)` of the `pending` sheets (indexes into `plan`): a sheet is ready
+/// when it is the first one or the sheet it is drawn from is on hand (`files`: sheet id -> picture).
+pub fn ready_sheets(plan: &[Sheet], pending: &[usize], files: &[(String, String)]) -> (Vec<usize>, Vec<usize>) {
+    pending.iter().partition(|i| match &plan[**i].parent {
+        None => true,
+        Some(parent) => files.iter().any(|(id, _)| id == parent),
+    })
+}
+
+/// The images attached to the request of one reference sheet of `name`: the first sheet gets
+/// [`own_art_references`] (the book's art-style images, else the Art style reference picture, then
+/// the other characters' own images); every other sheet gets only the sheet it is drawn from
+/// (`files`: sheet id -> its picture), named "<name> (<that sheet>)".
+pub fn sheet_references(
+    refs: &References,
+    name: &str,
+    plan: &[Sheet],
+    sheet: &Sheet,
+    files: &[(String, String)],
+    max_refs: usize,
+    style_reference: Option<&str>,
+) -> Vec<(Option<String>, String)> {
+    let Some(parent) = &sheet.parent else {
+        return own_art_references(refs, name, max_refs, style_reference);
+    };
+    let label = plan.iter().find(|s| s.id == *parent).map(|s| s.label.clone()).unwrap_or_default();
+    let Some(rel) = files.iter().find(|(id, _)| id == parent).map(|(_, r)| r.clone()) else {
+        return Vec::new();
+    };
+    let shown = if label.is_empty() { name.to_string() } else { format!("{name} ({label})") };
+    vec![(Some(shown), rel)]
 }
 
 /// `[(name, relative path)]` attached to the reference-art request of `name`: the art-style images
@@ -4557,6 +5388,81 @@ pub async fn fix_image(
 }
 
 // ---------------------------------------------------------------------------------------------
+// A stylesheet from the user's request (becomes a user preset)
+// ---------------------------------------------------------------------------------------------
+
+/// The request of "New from prompt": the CSS prompt (the config's, else the default) with
+/// `{user_request}` (trimmed) and `{css_classes}` (the class vocabulary, one per line).
+pub fn css_request_text(config: &Map<String, Value>, user_request: &str) -> String {
+    let template = config
+        .get("interactive_images_css_prompt")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| crate::interactive_css::default_css_prompt().to_string());
+    fill_placeholders(
+        &template,
+        &[
+            ("user_request", user_request.trim().to_string()),
+            ("css_classes", crate::interactive_css::class_vocabulary().join("\n")),
+        ],
+        &[],
+    )
+}
+
+/// `generate_stylesheet`: `(css, warnings)` from the CSS prompt sent to the text model (the
+/// Interactive Images text model, else the main model); the first css code block, scoped. Nothing
+/// is stored: the caller saves it as a user preset unless the user cancelled.
+pub async fn generate_stylesheet(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    user_request: &str,
+    cancel: &CancellationToken,
+) -> Result<(String, Vec<String>)> {
+    if user_request.trim().is_empty() {
+        return Err(anyhow!("describe the style first"));
+    }
+    let cfg_map = cfg.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let model = if s.text_model.is_empty() { cfg.get_str("model").unwrap_or_default() } else { s.text_model.clone() };
+    if model.is_empty() {
+        return Err(anyhow!("no text model"));
+    }
+    let req = CompletionRequest {
+        model: model.clone(),
+        messages: vec![ChatMessage { role: "user".into(), content: css_request_text(&cfg_map, user_request) }],
+        temperature: Some(cfg.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32),
+        max_tokens: Some(crate::tsettings::Settings::new(cfg).int("max_output_tokens", 128_000).clamp(1, u32::MAX as i64) as u32),
+        ..Default::default()
+    };
+    let rotators = build_context_rotators(cfg, providers, KeyContext::Translation, &model);
+    let res = dispatch_completion(DispatchContext {
+        config: cfg,
+        providers,
+        rotators: &rotators,
+        default_model_spec: &model,
+        base_req: &req,
+        max_retries: 3,
+        cancel,
+        bus: None,
+        job_id: "",
+        book_id: "",
+        stage: "interactive_images",
+        tag: "css",
+        chapter_key: "css",
+        allow_streaming: false,
+        check_refusals: false,
+        retry_truncated: false,
+    })
+    .await?;
+    let (css, warnings) = crate::interactive_css::scope_css(&crate::interactive_css::extract_css_block(&res.response.text));
+    if css.trim().is_empty() {
+        return Err(anyhow!("the text model returned no CSS"));
+    }
+    Ok((css, warnings))
+}
+
+// ---------------------------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------------------------
 
@@ -5129,7 +6035,10 @@ impl Ctx<'_> {
         for name in names {
             let (user, drawn) = self.refs.character_images(&name);
             let need_profile = self.refs.profile_text(&name).is_empty();
-            let mut need_art = user.is_empty() && drawn.is_empty() && self.route.is_some();
+            // a character without art gets every reference sheet the profile plans (its outfits and
+            // accessories, up to Reference sheets per character); one with any art (yours, or sheets
+            // Glossarion drew) gets none: only Add additional art adds the sheets it has not got yet
+            let mut need_art = self.route.is_some() && run_draws_art(&user, &drawn);
             // a run draws no picture of a character whose profile gives no appearance
             if need_art && !need_profile && skips_unspecified_art(&self.s, &self.refs, &name) {
                 need_art = false;
@@ -5265,33 +6174,109 @@ impl Ctx<'_> {
                     ),
                 );
             }
+            self.draw_sheets(&art, limit, style_reference.as_deref()).await?;
+        }
+        Ok(())
+    }
+
+    /// The reference sheets of `names` ([`sheet_plan`], up to Reference sheets per character): the
+    /// first one of each from the art-style reference, then each sheet from the sheet it is drawn
+    /// from, a level at a time. The sheets of one level (of every character) are requested together
+    /// through the image workers (in parallel with batch mode, else one at a time); a sheet already
+    /// drawn is kept (PySide6 runner `_draw_sheets`).
+    async fn draw_sheets(&mut self, names: &[String], limit: usize, style_reference: Option<&str>) -> Result<()> {
+        struct Todo {
+            name: String,
+            entry_text: String,
+            profile: String,
+            plan: Vec<Sheet>,
+            /// sheet id -> its picture (the ones on hand, then the ones drawn now)
+            files: Vec<(String, String)>,
+            pending: Vec<usize>,
+        }
+        let mut todo: Vec<Todo> = {
             let index = SpellingIndex::new(&self.entries);
-            let jobs: Vec<ImageJob> = art
+            names
                 .iter()
                 .map(|name| {
-                    let picked = own_art_references(&self.refs, name, limit, style_reference.as_deref());
-                    let prompt = reference_request_text(
-                        &self.s,
-                        name,
-                        &index.entry_text(name, &self.s),
-                        &self.refs.profile_text(name),
-                        &picked,
-                    );
-                    ImageJob { prompt, images: self.read_images(&picked), aspect: REFERENCE_ASPECT.into() }
+                    let profile = self.refs.profile_text(name);
+                    let plan = sheet_plan(&profile, Some(self.s.reference_sheets));
+                    let files = self.refs.planned_drawn_sheets(name, &plan);
+                    let pending = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
+                    Todo { name: name.clone(), entry_text: index.entry_text(name, &self.s), profile, plan, files, pending }
                 })
-                .collect();
+                .collect()
+        };
+        loop {
+            // this level: every pending sheet whose parent is on hand
+            let mut level: Vec<(usize, usize)> = Vec::new();
+            let mut jobs: Vec<ImageJob> = Vec::new();
+            for (t, item) in todo.iter_mut().enumerate() {
+                let (ready, rest) = ready_sheets(&item.plan, &item.pending, &item.files);
+                item.pending = rest;
+                for i in ready {
+                    let sheet = &item.plan[i];
+                    let picked =
+                        sheet_references(&self.refs, &item.name, &item.plan, sheet, &item.files, limit, style_reference);
+                    let prompt = reference_request_text(&self.s, &item.name, &item.entry_text, &item.profile, &picked, Some(sheet));
+                    jobs.push(ImageJob { prompt, images: self.read_images(&picked), aspect: REFERENCE_ASPECT.into() });
+                    level.push((t, i));
+                }
+            }
+            if jobs.is_empty() {
+                break;
+            }
             let results = self.draw(&jobs).await?;
-            for (name, r) in art.iter().zip(results) {
-                match r {
-                    Ok((data, ext)) => match self.refs.add_generated_image(&self.out_dir, name, &data, ext) {
-                        Ok(rel) => self.log("info", format!("🎨 Interactive Images: reference image of {name} saved as {rel}")),
-                        Err(e) => self.log("warn", format!("⚠️ Interactive Images: reference image of {name} failed: {e}")),
-                    },
-                    Err(e) => self.log("warn", format!("⚠️ Interactive Images: reference image of {name} failed: {e}")),
+            for ((t, i), r) in level.into_iter().zip(results) {
+                let item = &mut todo[t];
+                let sheet = item.plan[i].clone();
+                let shown = if item.plan.len() > 1 && !sheet.label.is_empty() {
+                    format!("{} ({})", item.name, sheet.label)
+                } else {
+                    item.name.clone()
+                };
+                let first_id = item.plan[0].id.clone();
+                let saved = r.and_then(|(data, ext)| {
+                    // the picture this sheet had before (a redraw replaces it)
+                    let old: Vec<String> = self
+                        .refs
+                        .character_images(&item.name)
+                        .1
+                        .into_iter()
+                        .filter(|rel| self.refs.sheet_info(rel).map(|s| s.id.clone()).unwrap_or_else(|| first_id.clone()) == sheet.id)
+                        .collect();
+                    let key = lookup(&self.refs.characters, &item.name)
+                        .map(|k| self.refs.characters[k].0.clone())
+                        .unwrap_or_else(|| item.name.clone());
+                    let rel = self.refs.add_generated_image(&self.out_dir, &key, &data, ext)?;
+                    self.refs.record_sheet(&rel, &sheet, i);
+                    for other in old {
+                        self.refs.remove_reference_image(&self.out_dir, &other);
+                    }
+                    Ok(rel)
+                });
+                match saved {
+                    Ok(rel) => {
+                        item.files.push((sheet.id.clone(), rel.clone()));
+                        self.log("info", format!("🎨 Interactive Images: reference image of {shown} saved as {rel}"));
+                    }
+                    Err(e) => self.log("warn", format!("⚠️ Interactive Images: reference image of {shown} failed: {e}")),
                 }
             }
             if let Err(e) = self.refs.save(&self.out_dir) {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
+        for item in &todo {
+            if !item.pending.is_empty() {
+                self.log(
+                    "warn",
+                    format!(
+                        "⚠️ Interactive Images: {} reference sheet(s) of {} not drawn: the sheet they are drawn from failed",
+                        item.pending.len(),
+                        item.name
+                    ),
+                );
             }
         }
         Ok(())
@@ -5311,7 +6296,8 @@ impl Ctx<'_> {
             return Ok("skipped".into());
         }
         let joined = blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n");
-        let mentioned = self.matcher.mentioned(&joined);
+        // when the Auto limit cuts the mentioned characters, the higher priorities are kept
+        let mentioned = self.refs.by_priority(&self.matcher.mentioned(&joined));
         if self.skip_unmentioned && mentioned.is_empty() {
             self.set_status(&ch.key, "skipped", NO_GLOSSARY_SKIP_REASON);
             self.log("info", format!("⏭️ Interactive Images {} skipped: {NO_GLOSSARY_SKIP_REASON}", ch.key));
@@ -5341,13 +6327,22 @@ impl Ctx<'_> {
         } else {
             HashMap::new()
         };
-        let planner_names: Vec<String> =
-            self.names.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect();
+        // highest priority first (the card's slider; one level keeps the glossary order)
+        let names = self.refs.by_priority(&self.names);
+        let planner_names: Vec<String> = names.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect();
+        let priority = priority_characters_text(&self.s, &names, &self.refs);
         let title = chapter_title(&base, if ch.title.is_empty() { &ch.key } else { &ch.title });
         let mut plans = Vec::new();
-        for (prompt, _chunk, share) in
-            build_planner_prompts(&self.s, &blocks, &title, &planner_names, &self.css_classes, self.budget, per_chapter)
-        {
+        for (prompt, _chunk, share) in build_planner_prompts(
+            &self.s,
+            &blocks,
+            &title,
+            &planner_names,
+            &self.css_classes,
+            self.budget,
+            per_chapter,
+            &priority,
+        ) {
             if self.stopped() {
                 return Err(anyhow!(STOPPED));
             }
@@ -5417,7 +6412,13 @@ impl Ctx<'_> {
                 }
             }
             // a video route takes at most one image: the first reference goes along
-            let picked = select_references(&self.refs, &scene, if gif_mode { 1 } else { self.max_refs });
+            // each character's own images, then up to "Sheets sent per character" of its sheets in plan order
+            let picked = select_references(
+                &self.refs,
+                &scene,
+                if gif_mode { 1 } else { self.max_refs },
+                Some(self.s.reference_sheets_sent),
+            );
             let ratio = pick_aspect_ratio(&self.s, ch.position, k);
             let characters = scene.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect::<Vec<_>>().join(", ");
             let mut values: Vec<(&str, String)> = Vec::new();
@@ -5661,6 +6662,155 @@ pub fn resolve_video_model(s: &Settings, cfg: &Map<String, Value>) -> String {
     } else {
         String::new()
     }
+}
+
+/// **Add additional art** (a character card's button; PySide6 runner `build_additional_art`): draw
+/// only the planned reference sheets ([`sheet_plan`], up to Reference sheets per character) that
+/// `name`, a character with drawn art, has not got yet ([`References::additional_sheets`]), each from
+/// its parent sheet (the first sheet is never redrawn), a level at a time through the image workers
+/// (in parallel with batch mode). `on_progress(done, total, failed)`: sheets.
+pub async fn build_additional_art(
+    env: &RunEnv<'_>,
+    name: &str,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let mut result = RunResult::default();
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let refs = References::load(&out_dir);
+    let name = lookup(&refs.characters, name)
+        .map(|i| refs.characters[i].0.clone())
+        .or_else(|| lookup(&refs.profiles, name).map(|i| refs.profiles[i].0.clone()))
+        .unwrap_or_else(|| name.to_string());
+    let sheets = refs.additional_sheets(&name, s.reference_sheets);
+    if refs.profile_text(&name).is_empty() || sheets.is_empty() {
+        log("info", format!("👤 Interactive Images: no more reference sheets to draw for {name}"));
+        on_progress(0, 0, 0);
+        return Ok(result);
+    }
+    if skips_unspecified_art(&s, &refs, &name) {
+        log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
+        on_progress(0, 0, 0);
+        return Ok(result);
+    }
+    let main_model = cfg_map
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(glossarion_core::taxonomy::DEFAULT_MODEL)
+        .to_string();
+    let text_model = if s.text_model.is_empty() { main_model } else { s.text_model.clone() };
+    let (image_model, source, probe) = resolve_image_model(&s, &pool_model(env.config, env.providers, &text_model), &text_model);
+    if image_model.is_empty() {
+        result.no_image_model = format!(
+            "no image-capable model found: no Interactive Images image model, no Image Gen / Edit pool model, and the text model {text_model} is text-only"
+        );
+        log("error", format!("❌ Interactive Images: {}", result.no_image_model));
+        result.errors.push("no image model".into());
+        return Ok(result);
+    }
+    let route = match resolve_image_route(env.config, env.providers, &image_model) {
+        Ok(r) => r,
+        Err(e) => {
+            log("error", format!("❌ Interactive Images: {e}"));
+            result.errors.push(e.to_string());
+            return Ok(result);
+        }
+    };
+    log(
+        "info",
+        format!("👤 Interactive Images: {} more reference sheet(s) of {name}, image model {image_model} ({source})", sheets.len()),
+    );
+    draw_additional_art(env, &name, s, refs, text_model, image_model, route, probe, on_progress).await
+}
+
+/// [`build_additional_art`] once the image model and its route are known.
+#[allow(clippy::too_many_arguments)]
+async fn draw_additional_art(
+    env: &RunEnv<'_>,
+    name: &str,
+    s: Settings,
+    refs: References,
+    text_model: String,
+    image_model: String,
+    route: ImageRoute,
+    probe: bool,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let total = refs.additional_sheets(name, s.reference_sheets).len();
+    let name = name.to_string();
+    on_progress(0, total, 0);
+    let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let workers = image_workers(&s, batch_on, batch_size);
+    let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let max_refs = effective_reference_count(&image_model, s.max_references);
+    let mut ctx = Ctx {
+        env,
+        s: s.clone(),
+        out_dir: out_dir.clone(),
+        text_model: text_model.clone(),
+        image_model: image_model.clone(),
+        rotators: build_context_rotators(env.config, env.providers, KeyContext::Translation, &text_model),
+        temperature,
+        max_tokens: 0,
+        http,
+        route: Some(route),
+        probe_pending: probe,
+        workers,
+        matcher: MentionMatcher::new(&entries, &[]),
+        entries,
+        names: Vec::new(),
+        name_map: Vec::new(),
+        refs,
+        tracker: None,
+        skip_unmentioned: false,
+        max_refs,
+        budget: 0,
+        css_classes: Vec::new(),
+        progress: json!({}),
+        result: RunResult::default(),
+        media_plan: HashMap::new(),
+        video_model: String::new(),
+        video_rotators: None,
+        ffmpeg: None,
+    };
+    let source = PathBuf::from(&env.book.source_path);
+    let style_reference =
+        style_reference_file(&s, Some(&out_dir), &ctx.refs, Some(&source)).map(|p| p.to_string_lossy().into_owned());
+    let drawn = ctx.draw_sheets(&[name.clone()], max_refs, style_reference.as_deref()).await;
+    let left = ctx.refs.additional_sheets(&name, s.reference_sheets).len();
+    let mut result = std::mem::take(&mut ctx.result);
+    result.images = total.saturating_sub(left);
+    match drawn {
+        Ok(()) => {}
+        Err(_) if ctx.stopped() || !result.no_image_model.is_empty() => result.stopped = true,
+        Err(e) => return Err(e),
+    }
+    result.failed = if result.stopped { 0 } else { left };
+    on_progress(result.images, total, result.failed);
+    ctx.log(
+        "info",
+        format!(
+            "👤 Interactive Images: {} of {total} more reference sheet(s) of {name} drawn{}",
+            result.images,
+            if result.stopped { " (stopped)" } else { "" }
+        ),
+    );
+    Ok(result)
 }
 
 /// Run Interactive Images on one book's output folder (PySide6 `run_interactive_images`).
@@ -6164,27 +7314,27 @@ mod tests {
 
     #[test]
     fn the_reference_sheet_is_a_turnaround_with_the_face_and_skirt_line() {
-        // PySide6 prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT: 722 characters
-        assert_eq!(DEFAULT_REFERENCE_PROMPT.chars().count(), 722);
-        assert!(DEFAULT_REFERENCE_PROMPT.ends_with("Appearance: {character_profile}\n{reference_list}"));
+        // PySide6 prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT: 749 characters
+        assert_eq!(DEFAULT_REFERENCE_PROMPT.chars().count(), 749);
+        assert!(DEFAULT_REFERENCE_PROMPT.ends_with("Appearance: {character_profile}\nThis sheet: {sheet_outfit}\n{reference_list}"));
         assert_eq!(REFERENCE_ASPECT, "3:2");
         let s = Settings::default();
         assert_eq!(s.art_style, "Anime illustration");
         assert_eq!(DEFAULT_ART_STYLE.len(), 18);
         assert_eq!(
-            reference_request_text(&s, "Mira", "Mira: a young mage", "Tall, silver hair.", &[]),
+            reference_request_text(&s, "Mira", "Mira: a young mage", "Tall, silver hair.", &[], None),
             format!(
                 "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}\nMira: a young mage\nAppearance: Tall, silver hair."
             )
         );
         assert_eq!(
-            reference_request_text(&s, "Mira", "", "", &[]),
+            reference_request_text(&s, "Mira", "", "", &[], None),
             format!(
                 "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}"
             )
         );
         let picked = vec![(None, "references/style_1.png".to_string()), (Some("Hana".to_string()), "references/hana_1.png".to_string())];
-        assert!(reference_request_text(&s, "Mira", "Mira: a young mage", "Tall.", &picked).ends_with(
+        assert!(reference_request_text(&s, "Mira", "Mira: a young mage", "Tall.", &picked, None).ends_with(
             "Appearance: Tall.\nImage 1: art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours\nImage 2: Hana"
         ));
         assert_eq!(
@@ -6205,7 +7355,16 @@ mod tests {
             assert_eq!(settings(json!({"interactive_images_reference_prompt": old})).reference_prompt, DEFAULT_REFERENCE_PROMPT);
         }
         let edited = format!("{POSE_DEFAULT_REFERENCE_PROMPT}\nNo text.");
-        assert_eq!(settings(json!({"interactive_images_reference_prompt": edited})).reference_prompt, edited);
+        let done = json!([SHEETS_PRIORITY_MIGRATION]);
+        assert_eq!(
+            settings(json!({"interactive_images_reference_prompt": edited, PROMPT_MIGRATIONS_KEY: done})).reference_prompt,
+            edited
+        );
+        // before the one-time migration ran, the edited prompt gets its "This sheet" line in memory
+        assert_eq!(
+            settings(json!({"interactive_images_reference_prompt": edited})).reference_prompt,
+            edited.replace("{reference_list}", "This sheet: {sheet_outfit}\n{reference_list}")
+        );
     }
 
     #[test]
@@ -6568,12 +7727,31 @@ mod tests {
     #[test]
     fn the_profile_prompt_is_pyside6s_json_default_and_old_defaults_upgrade() {
         // PySide6 test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths
-        assert_eq!(DEFAULT_PROFILE_PROMPT.chars().count(), 782);
+        assert_eq!(DEFAULT_PROFILE_PROMPT.chars().count(), 1232);
         assert!(DEFAULT_PROFILE_PROMPT.contains("{gender}\n{narrator}\nPassages"));
         let new = DEFAULT_PROFILE_PROMPT;
-        for old in [PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT, OUTFITS_DEFAULT_PROFILE_PROMPT] {
+        // the default before the outfit reference sheets: its JSON and rules lines are replaced
+        let pre_sheets = new
+            .split('\n')
+            .map(|l| {
+                if l.starts_with("{\"appearance\"") {
+                    PRE_SHEETS_PROFILE_JSON_LINE
+                } else if l.starts_with("Keep to what") {
+                    PRE_SHEETS_PROFILE_RULES_LINE
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for old in [PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT, OUTFITS_DEFAULT_PROFILE_PROMPT, &pre_sheets] {
             assert_eq!(settings(json!({"interactive_images_profile_prompt": old})).profile_prompt, new);
         }
+        // an edited prompt keeps its own text; only the old lines change (CRLF kept)
+        let edited = format!("Be brief.\r\n{}\r\nNo more.", pre_sheets.replace('\n', "\r\n"));
+        let up = upgrade_profile_outfit_lines(&edited);
+        assert_eq!(up, format!("Be brief.\r\n{}\r\nNo more.", new.replace('\n', "\r\n")));
+        assert_eq!(upgrade_profile_outfit_lines(&up), up);
         let upgraded = JSON_V1_DEFAULT_PROFILE_PROMPT
             .replace("{gender}\n", "{gender}\n{narrator}\n")
             .replace("\"clothing\": \"\"", "\"usual_outfit\": \"\", \"other_outfits\": \"\"")
@@ -6581,7 +7759,7 @@ mod tests {
                 "give. \"other\"",
                 "give. \"usual_outfit\" is what they wear most often; \"other_outfits\" lists the others and when they wear them. A full-face mask or helmet goes in \"other_outfits\" unless they always wear it. \"other\"",
             );
-        assert_eq!(upgraded, new);
+        assert_eq!(upgraded, pre_sheets);
         let edited = format!("{JSON_V1_DEFAULT_PROFILE_PROMPT}\nBe brief.");
         assert_eq!(settings(json!({"interactive_images_profile_prompt": edited.clone()})).profile_prompt, edited);
     }
@@ -6593,18 +7771,19 @@ mod tests {
             "{\"appearance\": {\"age\": \"20s\", \"hair\": \"brown\", \"usual_outfit\": \"white lab coat\", ",
             "\"other_outfits\": \"a suit at meetings; MOPP gear in the field\"}, \"comment\": \"\"}"
         );
-        assert_eq!(profile_prompt_text(profile), "Age: 20s; Hair: brown; Usual outfit: white lab coat");
+        assert_eq!(profile_prompt_text(profile, true), "Age: 20s; Hair: brown; Usual outfit: white lab coat");
+        assert_eq!(profile_prompt_text(profile, false), "Age: 20s; Hair: brown");
         assert!(appearance_unspecified("{\"appearance\": {\"age\": \"20s\", \"other_outfits\": \"a suit\"}, \"comment\": \"\"}"));
         assert!(!appearance_unspecified("Tall, silver hair."));
         // the keys keep the reply's order, unspecified details are left out
         let reply = "```json\n{\"appearance\": {\"hair\": \"silver\", \"eyes\": \"Unspecified.\", \"age\": \"teen\"}, \"comment\": \"x\"}\n```";
-        assert_eq!(profile_prompt_text(reply), "Hair: silver; Age: teen");
+        assert_eq!(profile_prompt_text(reply, true), "Hair: silver; Age: teen");
         assert_eq!(
             normalize_profile_reply(reply),
             "{\n  \"appearance\": {\n    \"hair\": \"silver\",\n    \"eyes\": \"Unspecified.\",\n    \"age\": \"teen\"\n  },\n  \"comment\": \"x\"\n}"
         );
         assert_eq!(normalize_profile_reply("  Tall.  "), "Tall.");
-        assert_eq!(profile_prompt_text("  Tall, silver hair. "), "Tall, silver hair.");
+        assert_eq!(profile_prompt_text("  Tall, silver hair. ", true), "Tall, silver hair.");
     }
 
     #[test]
@@ -6635,9 +7814,24 @@ mod tests {
             [
                 "character_gender", "gender_male", "gender_female", "image_subjects_characters",
                 "image_subjects_backgrounds", "image_subjects_both", "style_reference", "reference_line",
-                "glossary_entry_line", "gender_line", "character_profile_line", "narrator_line"
+                "glossary_entry_line", "gender_line", "character_profile_line", "narrator_line",
+                "priority_characters", "sheet_outfit_bare", "sheet_outfit_with"
             ]
         );
+        // owner-approved wording (2026-12-18)
+        assert_eq!(
+            placeholder_default("priority_characters"),
+            "Show these characters in more of the pictures, most important first: {names}."
+        );
+        assert_eq!(
+            placeholder_default("sheet_outfit_bare"),
+            "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."
+        );
+        assert_eq!(placeholder_default("sheet_outfit_with"), "{outfit}, wearing {accessories}.");
+        let tokens = |n: &str| defs.iter().find(|d| d.name == n).unwrap().tokens.to_vec();
+        assert_eq!(tokens("priority_characters"), ["names"]);
+        assert_eq!(tokens("sheet_outfit_bare"), ["outfit"]);
+        assert_eq!(tokens("sheet_outfit_with"), ["outfit", "accessories"]);
         assert!(defs.iter().all(|d| !d.note.is_empty()));
         let narrator = defs.iter().find(|d| d.name == "narrator_line").unwrap();
         assert_eq!(narrator.tokens, ["name"]);
@@ -6790,7 +7984,7 @@ mod tests {
             generated: vec!["references/bob_1.png".into()],
             ..Default::default()
         };
-        let picked = select_references(&refs, &["Bob".into(), "mira".into()], 3);
+        let picked = select_references(&refs, &["Bob".into(), "mira".into()], 3, None);
         assert_eq!(
             picked,
             vec![
@@ -6880,14 +8074,14 @@ mod tests {
     fn planner_prompt_lists_characters_and_paragraphs() {
         let s = Settings::default();
         let blocks = number_blocks("<p>One.</p><p>Two.</p>");
-        let prompts = build_planner_prompts(&s, &blocks, "Ch 1", &["Mira (female)".into()], &[], 0, 2);
+        let prompts = build_planner_prompts(&s, &blocks, "Ch 1", &["Mira (female)".into()], &[], 0, 2, "");
         assert_eq!(prompts.len(), 1);
         let p = &prompts[0].0;
         assert!(p.contains("Pick up to 2 moments worth illustrating.\nPick moments"));
         assert!(p.contains("Characters in this book:\nMira (female)\n"));
         assert!(p.ends_with("Chapter: Ch 1\n[1] One.\n[2] Two."));
         let bg = settings(json!({"interactive_images_subjects": "backgrounds"}));
-        let p = &build_planner_prompts(&bg, &blocks, "Ch 1", &[], &[], 0, 1)[0].0;
+        let p = &build_planner_prompts(&bg, &blocks, "Ch 1", &[], &[], 0, 1, "")[0].0;
         assert!(p.contains("Illustrate scenery and places only"));
         assert_eq!(chunk_image_share(3, 1, 4), 1);
         assert_eq!(chunk_image_share(3, 3, 4), 3);
@@ -6898,7 +8092,7 @@ mod tests {
         let s = Settings::default();
         let blocks = number_blocks("<p>One.</p><p>Two.</p>");
         let classes = vec!["glx-dialogue".to_string(), "glx-thought".to_string()];
-        let p = &build_planner_prompts(&s, &blocks, "Ch 1", &[], &classes, 0, 1)[0].0;
+        let p = &build_planner_prompts(&s, &blocks, "Ch 1", &[], &classes, 0, 1, "")[0].0;
         assert!(p.contains("glx-dialogue\nglx-thought"));
         let html = "<html><body><p class=\"mine\">Hello.</p><p>World.</p></body></html>";
         let blocks = number_blocks(html);
@@ -6918,6 +8112,18 @@ mod tests {
             add_classes_to_start_tag("<p class=\"a glx-x\" data-glx-cls=\"glx-x\">", &["glx-y".into()]),
             "<p class=\"a glx-x glx-y\" data-glx-cls=\"glx-x glx-y\">"
         );
+    }
+
+    #[test]
+    fn new_from_prompt_fills_the_css_prompt() {
+        // PySide6 generate_stylesheet: {user_request} trimmed, {css_classes} the vocabulary
+        let text = css_request_text(&Map::new(), "  dark sci-fi  ");
+        assert!(text.starts_with("Write a CSS stylesheet for an EPUB novel: dark sci-fi\nStyle these classes: "));
+        assert!(text.contains(&crate::interactive_css::class_vocabulary().join("\n")));
+        let own = json!({"interactive_images_css_prompt": "Make {user_request}."});
+        assert_eq!(css_request_text(own.as_object().unwrap(), "it pink"), "Make it pink.");
+        let blank = json!({"interactive_images_css_prompt": "  "});
+        assert_eq!(css_request_text(blank.as_object().unwrap(), "x"), css_request_text(&Map::new(), "x"));
     }
 
     #[test]
@@ -7032,5 +8238,657 @@ mod tests {
         assert_eq!(sniff_ext(b"\xff\xd8\xff").unwrap(), "jpg");
         assert_eq!(sniff_ext(b"RIFF\0\0\0\0WEBPVP8 ").unwrap(), "webp");
         assert!(sniff_ext(b"GIF89a").is_err());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Character priority, outfit reference sheets, the prompt migrations (PySide6
+    // tests/test_interactive_images_priority_outfits.py)
+    // -----------------------------------------------------------------------------------------
+
+    fn outfits_profile() -> String {
+        // a literal (json! would sort the keys; the reply's key order is kept)
+        r#"{
+  "appearance": {"age": "17", "hair": "silver", "eyes": "green", "face": "unspecified", "build": "slim", "other": ""},
+  "outfits": [
+    {"name": "school uniform", "clothes": "navy blazer, pleated skirt", "shoes": "loafers",
+     "accessories": ["red headband", "gold earrings", "silver earrings"], "when": "at school"},
+    {"name": "battle gear", "clothes": "black bodysuit", "shoes": "combat boots", "accessories": ["gas mask"],
+     "when": "in a fight"},
+    {"name": "gym day", "clothes": "navy blazer, pleated skirt", "shoes": "white sneakers", "accessories": [],
+     "when": "PE"}
+  ],
+  "accessories": [
+    {"item": "red headband", "worn_on": "head", "when": ""},
+    {"item": "gold earrings", "worn_on": "ears", "when": ""},
+    {"item": "silver earrings", "worn_on": "ears", "when": "at parties"},
+    {"item": "gas mask", "worn_on": "face", "when": "in a fight"}
+  ],
+  "comment": "unspecified"
+}"#
+        .to_string()
+    }
+
+    const UNIFORM: &str = "navy blazer, pleated skirt, loafers";
+
+    fn plan_rows(sheets: &[Sheet]) -> Vec<(String, String, Vec<String>, Option<String>)> {
+        sheets
+            .iter()
+            .map(|s| {
+                let parent = s.parent.as_ref().and_then(|p| sheets.iter().find(|x| x.id == *p)).map(|x| x.label.clone());
+                (s.label.clone(), s.outfit_text.clone(), s.accessories.clone(), parent)
+            })
+            .collect()
+    }
+
+    fn row(label: &str, outfit: &str, items: &[&str], parent: Option<&str>) -> (String, String, Vec<String>, Option<String>) {
+        (label.into(), outfit.into(), items.iter().map(|i| i.to_string()).collect(), parent.map(String::from))
+    }
+
+    #[test]
+    fn the_owner_approved_texts_and_the_new_settings() {
+        assert!(DEFAULT_PLANNER_PROMPT.contains("{character_names}\n{priority_characters}\nStyle classes"));
+        assert_eq!(DEFAULT_PLANNER_PROMPT.chars().count(), 854);
+        assert_eq!(placeholder_default("priority_characters").chars().count(), 77);
+        assert!(DEFAULT_REFERENCE_PROMPT.contains("Appearance: {character_profile}\nThis sheet: {sheet_outfit}\n{reference_list}"));
+        assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.starts_with("Art style: the attached first reference sheet of {character_name}\n"));
+        assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.ends_with("Change only what this sheet wears: {sheet_outfit}\n{reference_list}"));
+        let lines: Vec<&str> = DEFAULT_PROFILE_PROMPT.split('\n').collect();
+        assert!(lines.contains(&"{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}"));
+        assert!(lines.iter().any(|l| l.starts_with("Keep to what the passages and the glossary say. Write \"unspecified\"")
+            && l.ends_with("\"comment\" is anything else about the character.")));
+        let s = Settings::default();
+        assert_eq!((s.reference_sheets, s.reference_sheets_sent), (4, 2));
+        assert_eq!(s.reference_variant_prompt, DEFAULT_REFERENCE_VARIANT_PROMPT);
+        assert_eq!(settings(json!({"interactive_images_reference_sheets": 40})).reference_sheets, 12);
+        assert_eq!(settings(json!({"interactive_images_reference_sheets_sent": 0})).reference_sheets_sent, 1);
+        assert_eq!(settings(json!({"interactive_images_reference_sheets": "x"})).reference_sheets, 4);
+        assert!(LINE_DROP_PLACEHOLDERS.contains(&"priority_characters") && LINE_DROP_PLACEHOLDERS.contains(&"sheet_outfit"));
+    }
+
+    #[test]
+    fn priority_is_stored_per_book_and_orders_the_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names: Vec<String> = ["Mira", "Tomas", "Hana"].map(String::from).to_vec();
+        let mut refs = References::default();
+        assert_eq!(refs.by_priority(&names), names);
+        refs.set_character_priority("Tomas", 3);
+        refs.set_character_priority("hana", 3); // one level keeps the glossary order
+        refs.set_character_priority("Mira", 9); // clamped to 5
+        refs.set_character_priority("Mira", 0); // 0 removes it
+        assert_eq!(refs.priority, vec![("Tomas".to_string(), 3), ("hana".to_string(), 3)]);
+        assert_eq!(refs.by_priority(&names), ["Tomas", "Hana", "Mira"]);
+        refs.set_character_priority("Hana", 5);
+        assert_eq!(refs.by_priority(&names), ["Hana", "Tomas", "Mira"]);
+        assert_eq!(refs.priority_names(&names), ["Hana", "Tomas"]);
+        refs.save(tmp.path()).unwrap();
+        let loaded = References::load(tmp.path());
+        assert_eq!(loaded.character_priority("hana"), 5);
+        assert_eq!(loaded.character_priority("Tomas"), 3);
+        // a bad stored value is dropped; removing the character removes its priority
+        let path = references_path(tmp.path());
+        let mut data: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        data[PRIORITY_KEY]["Bad"] = json!("high");
+        std::fs::write(&path, data.to_string()).unwrap();
+        let mut loaded = References::load(tmp.path());
+        assert!(!loaded.priority.iter().any(|(n, _)| n == "Bad"));
+        loaded.add_character("Tomas");
+        loaded.remove_character(tmp.path(), "Tomas");
+        assert_eq!(loaded.character_priority("Tomas"), 0);
+        assert_eq!(loaded.to_json()[PRIORITY_KEY], json!({"Hana": 5}));
+    }
+
+    #[test]
+    fn priority_characters_expands_or_removes_its_line() {
+        let s = Settings::default();
+        let mut refs = References::default();
+        let blocks = number_blocks("<p>Hello there.</p>");
+        let names: Vec<String> = ["Mira", "Tomas", "Hana"].map(String::from).to_vec();
+        assert_eq!(priority_characters_text(&s, &names, &refs), "");
+        let plain = build_planner_prompts(&s, &blocks, "Ch", &names, &[], 0, 1, "").remove(0).0;
+        // without priorities the request is exactly the one sent before the line existed
+        let before = DEFAULT_PLANNER_PROMPT.replace("{priority_characters}\n", "");
+        let old = Settings { planner_prompt: before, ..s.clone() };
+        assert_eq!(plain, build_planner_prompts(&old, &blocks, "Ch", &names, &[], 0, 1, "").remove(0).0);
+        assert!(!plain.contains("{priority_characters}") && !plain.contains("more of the pictures"));
+        refs.set_character_priority("Hana", 2);
+        refs.set_character_priority("Tomas", 4);
+        let text = priority_characters_text(&s, &names, &refs);
+        assert_eq!(text, "Show these characters in more of the pictures, most important first: Tomas, Hana.");
+        let prompt = build_planner_prompts(&s, &blocks, "Ch", &names, &[], 0, 1, &text).remove(0).0;
+        assert!(prompt.contains(&format!("Mira\nTomas\nHana\n{text}\nStyle classes")));
+        // an emptied placeholder text removes the line too
+        let empty = settings(json!({PLACEHOLDER_TEXTS_KEY: {"priority_characters": ""}}));
+        assert_eq!(priority_characters_text(&empty, &names, &refs), "");
+    }
+
+    #[test]
+    fn one_outfit_without_accessories_is_one_sheet() {
+        let profile = json!({"appearance": {"hair": "brown"}, "outfits": [
+            {"name": "", "clothes": "white lab coat", "shoes": "unspecified", "accessories": [""], "when": ""}],
+            "accessories": [{"item": "", "worn_on": "", "when": ""}], "comment": ""})
+        .to_string();
+        let plan = sheet_plan(&profile, Some(12));
+        assert_eq!(plan.len(), 1);
+        assert_eq!((plan[0].outfit_text.as_str(), plan[0].accessories.len(), plan[0].parent.is_none()), ("white lab coat", 0, true));
+        let s = Settings::default();
+        assert_eq!(
+            sheet_outfit_text(&s, &plan[0]),
+            "white lab coat, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."
+        );
+        // a prose profile: one sheet with no outfit, and its "This sheet" line is removed (the request sent before)
+        let prose = sheet_plan("A tall mage with silver hair.", None);
+        assert_eq!(prose.len(), 1);
+        assert_eq!(sheet_outfit_text(&s, &prose[0]), "");
+        let request = reference_request_text(&s, "Mira", "Mira", "A tall mage with silver hair.", &[], None);
+        assert!(!request.contains("This sheet") && request.ends_with("Appearance: A tall mage with silver hair."));
+    }
+
+    #[test]
+    fn the_sheet_plan_of_outfits_shoes_and_clashing_accessories() {
+        let profile = outfits_profile();
+        let sheets = sheet_plan(&profile, Some(12));
+        assert_eq!(
+            plan_rows(&sheets),
+            vec![
+                row("school uniform", UNIFORM, &[], None),
+                row("school uniform + red headband, gold earrings", UNIFORM, &["red headband", "gold earrings"], Some("school uniform")),
+                row("battle gear", "black bodysuit, combat boots", &[], Some("school uniform")),
+                row("gym day", "navy blazer, pleated skirt, white sneakers", &[], Some("school uniform")),
+                row("school uniform + red headband, silver earrings", UNIFORM, &["red headband", "silver earrings"], Some("school uniform")),
+                row("battle gear + gas mask", "black bodysuit, combat boots", &["gas mask"], Some("battle gear")),
+            ]
+        );
+        assert_eq!(sheets.iter().map(|s| s.id.as_str()).collect::<HashSet<_>>().len(), 6);
+        assert_eq!(sheets[1].id, "navy blazer pleated skirt loafers+gold earrings+red headband");
+        let four: Vec<String> = sheet_plan(&profile, Some(4)).into_iter().map(|s| s.label).collect();
+        assert_eq!(four, sheets[..4].iter().map(|s| s.label.clone()).collect::<Vec<_>>());
+        assert_eq!(sheet_plan(&profile, Some(1)).len(), 1);
+        assert_eq!(sheet_plan(&profile, Some(0)).len(), 1);
+        let s = Settings::default();
+        assert_eq!(sheet_outfit_text(&s, &sheets[1]), "navy blazer, pleated skirt, loafers, wearing red headband and gold earrings.");
+        assert_eq!(sheet_outfit_text(&s, &sheets[5]), "black bodysuit, combat boots, wearing gas mask.");
+        assert_eq!(join_items(&["a".into(), "b".into(), "c".into()]), "a, b and c");
+        // the image prompts get the appearance and the usual outfit; a sheet's request leaves the outfits to its line
+        assert_eq!(
+            profile_prompt_text(&profile, true),
+            "Age: 17; Hair: silver; Eyes: green; Build: slim; Outfits: navy blazer, pleated skirt, loafers; Accessories: red headband, gold earrings, silver earrings"
+        );
+        assert_eq!(profile_prompt_text(&profile, false), "Age: 17; Hair: silver; Eyes: green; Build: slim");
+        let first = reference_request_text(&s, "Mira", "Mira: a young mage", &profile, &[], Some(&sheets[0]));
+        assert!(first.starts_with("Art style: Anime illustration\nCharacter reference sheet of Mira"));
+        assert!(first.ends_with("Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, pleated skirt, loafers, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."));
+        let other = reference_request_text(
+            &s,
+            "Mira",
+            "Mira: a young mage",
+            &profile,
+            &[(Some("Mira (school uniform)".into()), "x".into())],
+            Some(&sheets[1]),
+        );
+        assert_eq!(
+            other,
+            DEFAULT_REFERENCE_VARIANT_PROMPT
+                .replace("{character_name}", "Mira")
+                .replace("{sheet_outfit}", "navy blazer, pleated skirt, loafers, wearing red headband and gold earrings.")
+                .replace("{reference_list}", "Image 1: Mira (school uniform)")
+        );
+        // the outfits shape still says "no appearance" when everything is unspecified
+        let nothing = json!({"appearance": {"age": "30", "hair": "unspecified"}, "outfits": [
+            {"name": "", "clothes": "unspecified", "shoes": "unspecified", "accessories": [""], "when": ""}],
+            "accessories": [{"item": "unspecified", "worn_on": "", "when": ""}], "comment": ""})
+        .to_string();
+        assert!(appearance_unspecified(&nothing) && !appearance_unspecified(&profile));
+        assert_eq!(sheet_plan(&nothing, Some(12)).len(), 1);
+    }
+
+    #[test]
+    fn an_old_shape_profile_still_works() {
+        let old = r#"{"appearance": {"age": "20s", "hair": "brown", "usual_outfit": "white lab coat",
+            "other_outfits": "a suit at meetings", "accessories": "round glasses", "other": ""}, "comment": ""}"#
+            .to_string();
+        let info = profile_outfits(&old);
+        assert_eq!(
+            info.outfits,
+            vec![Outfit { clothes: "white lab coat".into(), accessories: vec!["round glasses".into()], ..Default::default() }]
+        );
+        assert_eq!(info.accessories, vec![Accessory { item: "round glasses".into(), ..Default::default() }]);
+        assert_eq!(
+            plan_rows(&sheet_plan(&old, Some(4))),
+            vec![
+                row("white lab coat", "white lab coat", &[], None),
+                row("white lab coat + round glasses", "white lab coat", &["round glasses"], Some("white lab coat")),
+            ]
+        );
+        assert_eq!(profile_prompt_text(&old, true), "Age: 20s; Hair: brown; Usual outfit: white lab coat; Accessories: round glasses");
+        assert_eq!(profile_prompt_text(&old, false), "Age: 20s; Hair: brown");
+        assert!(!appearance_unspecified(&old));
+        assert!(appearance_unspecified("{\"appearance\": {\"age\": \"20s\", \"other_outfits\": \"a suit\"}, \"comment\": \"\"}"));
+    }
+
+    #[test]
+    fn the_prompt_migrations_insert_the_new_lines_once() {
+        let old_planner = DEFAULT_PLANNER_PROMPT.replace("{priority_characters}\n", "");
+        let old_reference = DEFAULT_REFERENCE_PROMPT.replace("This sheet: {sheet_outfit}\n", "");
+        assert_eq!(migrate_planner_prompt(&old_planner), DEFAULT_PLANNER_PROMPT);
+        assert_eq!(migrate_planner_prompt(DEFAULT_PLANNER_PROMPT), DEFAULT_PLANNER_PROMPT);
+        assert_eq!(
+            migrate_planner_prompt("Plan it.\nReply with JSON only.\n{paragraphs}"),
+            "Plan it.\n{priority_characters}\nReply with JSON only.\n{paragraphs}"
+        );
+        assert_eq!(migrate_planner_prompt("Plan it."), "Plan it.\n{priority_characters}");
+        assert_eq!(
+            migrate_planner_prompt("A\r\n{character_names}\r\nB"),
+            "A\r\n{character_names}\r\n{priority_characters}\r\nB"
+        );
+        assert_eq!(migrate_reference_prompt(&old_reference), DEFAULT_REFERENCE_PROMPT);
+        assert_eq!(migrate_reference_prompt("Draw {character_name}."), "Draw {character_name}.\nThis sheet: {sheet_outfit}");
+        assert_eq!(migrate_reference_prompt(DEFAULT_REFERENCE_PROMPT), DEFAULT_REFERENCE_PROMPT);
+        // the run's settings: migrated in memory until the migration is marked done
+        let s = settings(json!({"interactive_images_planner_prompt": old_planner,
+            "interactive_images_reference_prompt": old_reference}));
+        assert_eq!(s.planner_prompt, DEFAULT_PLANNER_PROMPT);
+        assert_eq!(s.reference_prompt, DEFAULT_REFERENCE_PROMPT);
+        let done = settings(json!({PROMPT_MIGRATIONS_KEY: [SHEETS_PRIORITY_MIGRATION],
+            "interactive_images_planner_prompt": old_planner}));
+        assert_eq!(done.planner_prompt, old_planner);
+        // the stored prompts: migrated once, then marked done; a line removed afterwards stays removed
+        let cfg = json!({"interactive_images_planner_prompt": old_planner,
+            "interactive_images_reference_prompt": old_reference,
+            "interactive_images_profile_prompt": OUTFITS_DEFAULT_PROFILE_PROMPT,
+            PROMPT_MIGRATIONS_KEY: ["earlier"]});
+        let updates = stored_prompt_migration(cfg.as_object().unwrap());
+        assert_eq!(updates["interactive_images_planner_prompt"], DEFAULT_PLANNER_PROMPT);
+        assert_eq!(updates["interactive_images_reference_prompt"], DEFAULT_REFERENCE_PROMPT);
+        assert_eq!(updates["interactive_images_profile_prompt"], DEFAULT_PROFILE_PROMPT);
+        assert_eq!(updates[PROMPT_MIGRATIONS_KEY], json!(["earlier", SHEETS_PRIORITY_MIGRATION]));
+        let mut after = cfg.as_object().unwrap().clone();
+        after.extend(updates);
+        after.insert("interactive_images_planner_prompt".into(), json!(old_planner));
+        assert!(stored_prompt_migration(&after).is_empty());
+        assert_eq!(Settings::from_map(&after).planner_prompt, old_planner);
+        // a fresh config only gets the mark
+        let fresh = stored_prompt_migration(&Map::new());
+        assert_eq!(fresh.len(), 1);
+        assert!(!prompt_migration_pending(&fresh));
+    }
+
+    #[test]
+    fn sheets_are_drawn_a_level_at_a_time_from_their_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = outfits_profile();
+        let mut refs = References::default();
+        refs.set_profile_from("Mira", &profile, "edited");
+        refs.style.push("references/style_1.png".into());
+        let s = Settings::default();
+        let plan = sheet_plan(&profile, Some(s.reference_sheets));
+        assert_eq!(refs.missing_sheets("Mira", &s).len(), 4);
+        // sheet 1 first (the art-style reference), then the three drawn from it together
+        let (level1, rest) = ready_sheets(&plan, &[0, 1, 2, 3], &[]);
+        assert_eq!((level1.clone(), rest.clone()), (vec![0], vec![1, 2, 3]));
+        assert_eq!(sheet_references(&refs, "Mira", &plan, &plan[0], &[], 5, None), vec![(None, "references/style_1.png".to_string())]);
+        let rel = refs.add_generated_image(tmp.path(), "Mira", b"\x89PNG one", "png").unwrap();
+        refs.record_sheet(&rel, &plan[0], 0);
+        let files = refs.drawn_sheet_ids("Mira", &plan);
+        assert_eq!(files, vec![(plan[0].id.clone(), rel.clone())]);
+        let (level2, rest) = ready_sheets(&plan, &rest, &files);
+        assert_eq!((level2, rest), (vec![1, 2, 3], vec![]));
+        assert_eq!(
+            sheet_references(&refs, "Mira", &plan, &plan[2], &files, 5, None),
+            vec![(Some("Mira (school uniform)".to_string()), rel.clone())]
+        );
+        assert_eq!(refs.missing_sheets("Mira", &s).len(), 3);
+        // a picture drawn before there were sheets counts as the first sheet
+        let mut legacy = References::default();
+        legacy.set_profile("Mira", &profile);
+        let old = legacy.add_generated_image(tmp.path(), "Mira", b"\x89PNG old", "png").unwrap();
+        assert_eq!(legacy.drawn_sheet_ids("Mira", &plan), vec![(plan[0].id.clone(), old)]);
+        let two = settings(json!({"interactive_images_reference_sheets": 2}));
+        assert_eq!(legacy.missing_sheets("Mira", &two).iter().map(|s| s.id.clone()).collect::<Vec<_>>(), vec![plan[1].id.clone()]);
+        // a removed picture drops its sheet entry
+        assert!(refs.remove_reference_image(tmp.path(), &rel));
+        assert!(refs.sheets.is_empty());
+    }
+
+    #[test]
+    fn chapter_pictures_attach_up_to_n_sheets_per_character_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = outfits_profile();
+        let mut refs = References::default();
+        refs.set_profile("Mira", &profile);
+        refs.set_profile("Tomas", "A tall man.");
+        let plan = sheet_plan(&profile, Some(4));
+        let mut by_order = HashMap::new();
+        for order in [2usize, 0, 3, 1] {
+            // filed out of order: the plan order counts
+            let rel = refs.add_generated_image(tmp.path(), "Mira", format!("{order}").as_bytes(), "png").unwrap();
+            refs.record_sheet(&rel, &plan[order], order);
+            by_order.insert(order, rel);
+        }
+        let tomas = refs.add_generated_image(tmp.path(), "Tomas", b"t", "png").unwrap();
+        refs.save(tmp.path()).unwrap();
+        let refs = References::load(tmp.path());
+        assert_eq!(refs.character_images("Mira").1, (0..4).map(|o| by_order[&o].clone()).collect::<Vec<_>>());
+        let scene = vec!["Mira".to_string(), "Tomas".to_string()];
+        let picked = select_references(&refs, &scene, 5, Some(2));
+        assert_eq!(
+            picked,
+            vec![
+                (Some("Mira (school uniform)".to_string()), by_order[&0].clone()),
+                (Some("Tomas".to_string()), tomas.clone()),
+                (Some("Mira (school uniform + red headband, gold earrings)".to_string()), by_order[&1].clone()),
+            ]
+        );
+        assert_eq!(
+            reference_list_text(&picked, DEFAULT_REFERENCE_LINE, "style"),
+            "Image 1: Mira (school uniform)\nImage 2: Tomas\nImage 3: Mira (school uniform + red headband, gold earrings)"
+        );
+        let one = select_references(&refs, &scene, 5, Some(1));
+        assert_eq!(one.iter().map(|(n, _)| n.clone().unwrap()).collect::<Vec<_>>(), ["Mira (school uniform)", "Tomas"]);
+        // the image model's reference limit still wins
+        let two = select_references(&refs, &scene, 2, Some(4));
+        assert_eq!(two.iter().map(|(n, _)| n.clone().unwrap()).collect::<Vec<_>>(), ["Mira (school uniform)", "Tomas"]);
+    }
+
+    #[test]
+    fn a_run_adds_no_sheets_to_drawn_art_and_add_additional_art_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = outfits_profile();
+        let plan = sheet_plan(&profile, Some(4));
+        let ids = |sheets: Vec<Sheet>| sheets.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        // no art at all: a run draws the whole plan; Add additional art has nothing (Generate art's job)
+        let mut fresh = References::default();
+        fresh.set_profile("Mira", &profile);
+        let (user, drawn) = fresh.character_images("Mira");
+        assert!(run_draws_art(&user, &drawn));
+        assert!(!fresh.has_drawn_art("Mira"));
+        assert_eq!(fresh.missing_sheets_upto("Mira", 4).len(), 4);
+        assert!(fresh.additional_sheets("Mira", 4).is_empty());
+        // an old single picture (drawn before there were sheets): the run adds nothing; the button
+        // draws the three others, never sheet 1
+        let mut old = References::default();
+        old.set_profile("Mira", &profile);
+        old.add_generated_image(tmp.path(), "Mira", b"\x89PNG old", "png").unwrap();
+        let (user, drawn) = old.character_images("Mira");
+        assert!(!run_draws_art(&user, &drawn));
+        assert!(old.has_drawn_art("Mira"));
+        assert_eq!(ids(old.additional_sheets("Mira", 4)), ids(plan[1..].to_vec()));
+        assert_eq!(ids(old.additional_sheets("Mira", 2)), vec![plan[1].id.clone()]);
+        assert!(old.additional_sheets("Mira", 1).is_empty());
+        // sheet 1 only, then a profile edited so that sheet 1's recorded id is out of date: still kept
+        let mut one = References::default();
+        one.set_profile("Mira", &profile);
+        let rel = one.add_generated_image(tmp.path(), "Mira", b"\x89PNG one", "png").unwrap();
+        one.record_sheet(&rel, &plan[0], 0);
+        let (user, drawn) = one.character_images("Mira");
+        assert!(!run_draws_art(&user, &drawn));
+        assert_eq!(one.additional_sheets("Mira", 4).len(), 3);
+        let stale = Sheet { id: "stale-id".into(), ..plan[0].clone() };
+        one.record_sheet(&rel, &stale, 0);
+        assert_eq!(one.planned_drawn_sheets("Mira", &plan), vec![("stale-id".to_string(), rel.clone()), (plan[0].id.clone(), rel.clone())]);
+        assert_eq!(ids(one.additional_sheets("Mira", 4)), ids(plan[1..].to_vec()));
+        // the user's own images are not drawn art: no button, and the run draws none either
+        let mut own = References::default();
+        own.set_profile("Mira", &profile);
+        let pic = tmp.path().join("mine.png");
+        std::fs::write(&pic, b"\x89PNG mine").unwrap();
+        own.add_reference_image(tmp.path(), &pic, Some("Mira")).unwrap();
+        let (user, drawn) = own.character_images("Mira");
+        assert!(!run_draws_art(&user, &drawn));
+        assert!(!own.has_drawn_art("Mira"));
+        assert!(own.additional_sheets("Mira", 4).is_empty());
+    }
+
+    #[test]
+    fn the_add_additional_art_tooltips() {
+        assert_eq!(ADDITIONAL_ART_LABEL, "Add additional art");
+        assert_eq!(
+            additional_art_tooltip(false, 3),
+            "Generate a profile first: the sheets come from its outfits and accessories."
+        );
+        assert_eq!(
+            additional_art_tooltip(true, 1),
+            "Draw the 1 more reference sheet this profile plans (outfits and accessories), from the first sheet."
+        );
+        assert_eq!(
+            additional_art_tooltip(true, 3),
+            "Draw the 3 more reference sheets this profile plans (outfits and accessories), from the first sheet."
+        );
+        assert_eq!(
+            additional_art_tooltip(true, 0),
+            "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more."
+        );
+    }
+
+    /// A fake OpenAI-compatible image endpoint: request `i` gets the picture `\x89PNG-<i>` after
+    /// `delay` (None = never answers); it records each request's prompt and attached pictures and
+    /// the most requests it had at once.
+    struct FakeImages {
+        base: String,
+        seen: Arc<Mutex<Vec<(String, Vec<Vec<u8>>)>>>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn fake_images(delay: Option<std::time::Duration>) -> FakeImages {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<(String, Vec<Vec<u8>>)>>> = Arc::default();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (seen2, peak2) = (seen.clone(), peak.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (seen, peak, busy) = (seen2.clone(), peak2.clone(), busy.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 65536];
+                    let body = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break buf[end + 4..end + 4 + len].to_vec();
+                        }
+                    };
+                    let now = busy.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let content = v["messages"].as_array().and_then(|m| m.last()).map(|m| m["content"].clone()).unwrap_or_default();
+                    let prompt = content[0]["text"].as_str().unwrap_or("").to_string();
+                    let images: Vec<Vec<u8>> = content
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|p| p["image_url"]["url"].as_str())
+                                .filter_map(|u| u.split_once("base64,").map(|(_, d)| base64::engine::general_purpose::STANDARD.decode(d).unwrap()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let index = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push((prompt, images));
+                        seen.len() - 1
+                    };
+                    match delay {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                    let picture = [b"\x89PNG-".as_slice(), index.to_string().as_bytes()].concat();
+                    let text = json!({ "b64_json": b64(&picture) }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        FakeImages { base, seen, peak }
+    }
+
+    struct Stores {
+        config: ConfigStore,
+        providers: Arc<Mutex<ProviderRegistry>>,
+        bus: EventBus,
+        glossary: GlossaryStore,
+        progress: ProgressStore,
+        book: BookRecord,
+        _providers_dir: tempfile::TempDir,
+    }
+
+    fn stores(output_folder: &Path) -> Stores {
+        let db = glossarion_core::db::Db::open_in_memory().unwrap();
+        let providers_dir = tempfile::tempdir().unwrap();
+        Stores {
+            config: ConfigStore::new(db.clone()),
+            providers: Arc::new(Mutex::new(ProviderRegistry::load(providers_dir.path()).unwrap())),
+            bus: EventBus::new(256),
+            glossary: GlossaryStore::new(db.clone()),
+            progress: ProgressStore::new(db),
+            book: BookRecord {
+                id: "book".into(),
+                title: "Book".into(),
+                translated_title: None,
+                author: String::new(),
+                source_path: String::new(),
+                output_folder: output_folder.to_string_lossy().into_owned(),
+                cover_href: None,
+                accent: String::new(),
+                total_chapters: 0,
+                completed_chapters: 0,
+                status: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            _providers_dir: providers_dir,
+        }
+    }
+
+    fn mira_with_sheet_one(out: &Path) -> (References, String) {
+        let mut refs = References::default();
+        refs.set_profile_from("Mira", &outfits_profile(), "edited");
+        let plan = sheet_plan(&outfits_profile(), Some(12));
+        let rel = refs.add_generated_image(out, "Mira", b"\x89PNG-sheet-one", "png").unwrap();
+        refs.record_sheet(&rel, &plan[0], 0);
+        refs.save(out).unwrap();
+        (refs, rel)
+    }
+
+    #[tokio::test]
+    async fn add_additional_art_draws_only_the_missing_sheets_from_their_parents_in_parallel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let (refs, first) = mira_with_sheet_one(out);
+        let server = fake_images(Some(std::time::Duration::from_millis(150))).await;
+        let st = stores(out);
+        st.config.patch(json!({"interactive_images_reference_sheets": 12}).as_object().unwrap()).unwrap();
+        let s = Settings::from_map(&st.config.get_all().unwrap());
+        let plan = sheet_plan(&outfits_profile(), Some(12));
+        let wanted = refs.additional_sheets("Mira", 12);
+        assert_eq!(wanted.len(), plan.len() - 1);
+        // some sheets are drawn from a sheet other than the first (a second level)
+        assert!(wanted.iter().any(|w| w.parent.as_deref() != Some(plan[0].id.as_str())));
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ticks = Vec::new();
+        let result = draw_additional_art(&env, "Mira", s, refs, "text".into(), "fake-image".into(), route, false, |d, t, f| {
+            ticks.push((d, t, f))
+        })
+        .await
+        .unwrap();
+        assert!(!result.stopped);
+        assert_eq!((result.images, result.failed), (wanted.len(), 0));
+        assert_eq!(ticks.first(), Some(&(0, wanted.len(), 0)));
+        assert_eq!(ticks.last(), Some(&(wanted.len(), wanted.len(), 0)));
+        // one request per missing sheet; sheet 1 kept as it was
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), wanted.len());
+        assert!(server.peak.load(std::sync::atomic::Ordering::SeqCst) >= 2, "batch mode requests a level together");
+        let refs = References::load(out);
+        let folder = interactive_dir(out);
+        assert_eq!(std::fs::read(folder.join(&first)).unwrap(), b"\x89PNG-sheet-one");
+        let files = refs.planned_drawn_sheets("Mira", &plan);
+        assert_eq!(files.len(), plan.len());
+        assert!(refs.additional_sheets("Mira", 12).is_empty());
+        // each sheet's request carried exactly the picture of its parent sheet, named after it
+        for sheet in &wanted {
+            let rel = &files.iter().find(|(id, _)| *id == sheet.id).unwrap().1;
+            let bytes = std::fs::read(folder.join(rel)).unwrap();
+            let index: usize = String::from_utf8_lossy(&bytes[b"\x89PNG-".len()..]).parse().unwrap();
+            let parent_id = sheet.parent.clone().unwrap();
+            let parent_rel = &files.iter().find(|(id, _)| *id == parent_id).unwrap().1;
+            let parent_bytes = std::fs::read(folder.join(parent_rel)).unwrap();
+            let (prompt, images) = &seen[index];
+            assert_eq!(images, &vec![parent_bytes], "sheet {}", sheet.label);
+            let parent_label = plan.iter().find(|p| p.id == parent_id).unwrap().label.clone();
+            assert!(prompt.contains(&format!("Mira ({parent_label})")), "{prompt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_add_additional_art_keeps_the_sheets_as_they_were() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let (refs, first) = mira_with_sheet_one(out);
+        let server = fake_images(None).await;
+        let st = stores(out);
+        let s = Settings::from_map(&st.config.get_all().unwrap());
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stopper.cancel();
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            draw_additional_art(&env, "Mira", s, refs, "text".into(), "fake-image".into(), route, false, |_, _, _| {}),
+        )
+        .await
+        .expect("Stop ends the job")
+        .unwrap();
+        assert!(result.stopped);
+        assert_eq!((result.images, result.failed), (0, 0));
+        assert!(!server.seen.lock().unwrap().is_empty());
+        let refs = References::load(out);
+        assert_eq!(refs.character_images("Mira").1, vec![first]);
+        assert_eq!(refs.additional_sheets("Mira", 4).len(), 3);
     }
 }

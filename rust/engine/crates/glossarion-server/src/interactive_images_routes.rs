@@ -37,12 +37,15 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/interactive-images/references", post(references_route))
         .route("/api/interactive-images/references/edit", post(references_edit_route))
+        .route("/api/interactive-images/additional-art", post(additional_art_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
         .route("/api/interactive-images/placeholders", get(placeholders_route))
         .route("/api/interactive-images/styles", get(styles_route))
         .route("/api/interactive-images/styles/save", post(styles_save_route))
         .route("/api/interactive-images/styles/delete", post(styles_delete_route))
+        .route("/api/interactive-images/styles/generate", post(styles_generate_route))
+        .route("/api/interactive-images/styles/preview", post(styles_preview_route))
 }
 
 /// The prompt texts the editor offers: `(setting key, label, built-in text, placeholders)`.
@@ -53,7 +56,7 @@ pub(crate) fn prompt_fields() -> Vec<(&'static str, &'static str, String, &'stat
             "interactive_images_planner_prompt",
             "Planner prompt",
             ii::DEFAULT_PLANNER_PROMPT.to_string(),
-            &["images_per_chapter", "character_names", "image_subjects", "css_classes", "chapter_title", "paragraphs"],
+            &["images_per_chapter", "character_names", "priority_characters", "image_subjects", "css_classes", "chapter_title", "paragraphs"],
         ),
         (
             "interactive_images_image_system_prompt",
@@ -77,7 +80,15 @@ pub(crate) fn prompt_fields() -> Vec<(&'static str, &'static str, String, &'stat
             "interactive_images_reference_prompt",
             "Reference picture prompt",
             ii::DEFAULT_REFERENCE_PROMPT.to_string(),
-            &["art_style", "character_name", "glossary_entry", "character_profile", "reference_list"],
+            &["art_style", "character_name", "glossary_entry", "character_profile", "sheet_outfit", "reference_list"],
+        ),
+        (
+            // PySide6's "Other sheets" tab: a character's other outfits and accessories, each drawn
+            // from an earlier sheet (the only image attached)
+            "interactive_images_reference_variant_prompt",
+            "Other reference sheets prompt",
+            ii::DEFAULT_REFERENCE_VARIANT_PROMPT.to_string(),
+            &["art_style", "character_name", "glossary_entry", "character_profile", "sheet_outfit", "reference_list"],
         ),
         (
             "interactive_images_css_prompt",
@@ -158,7 +169,16 @@ fn references_json(
                 "profile_source": profile.map(|p| p.source.clone()).unwrap_or_default(),
                 "profile_updated": profile.map(|p| p.updated.clone()).unwrap_or_default(),
                 "user_images": user,
+                // the reference sheet each drawn picture is ("" = not a sheet, a picture drawn before them)
+                "drawn_sheets": drawn.iter().map(|rel| refs.sheet_info(rel).map(|i| i.label.clone()).unwrap_or_default()).collect::<Vec<_>>(),
                 "drawn_images": drawn,
+                // Add additional art: shown with drawn art; the sheets it would draw for each
+                // Reference sheets per character value (index 0 = 1 sheet), so the card follows
+                // the setting as it is changed
+                "has_drawn_art": refs.has_drawn_art(&name),
+                "additional_sheets": (1..=ii::MAX_REFERENCE_SHEETS as usize).map(|cap| refs.additional_sheets(&name, cap).len()).collect::<Vec<_>>(),
+                // the card's Priority slider (0 = none, 5 = most important)
+                "priority": refs.character_priority(&name),
                 "narrator": refs.is_narrator(&name),
                 // the card's "no appearance given" (PySide6 profile_state_text)
                 "appearance_unspecified": ii::appearance_unspecified(&profile.map(|p| p.text.clone()).unwrap_or_default()),
@@ -225,7 +245,7 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
 }
 
 /// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
-/// remove_character, set_style_book, set_pick, clear_pick, set_narrator). Answers with the references after the edit.
+/// remove_character, set_style_book, set_pick, clear_pick, set_narrator, set_priority). Answers with the references after the edit.
 async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -285,6 +305,12 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
             // a card's Narrator ("I") box: this character tells the story (the others' boxes
             // clear); no name clears it
             "set_narrator" => refs.set_narrator(character.as_deref()),
+            // a card's Priority slider: 0 removes it, at most 5
+            "set_priority" => {
+                let who = character.ok_or("A character name is needed")?;
+                let value = body.get("value").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
+                refs.set_character_priority(&who, value);
+            }
             other => return Err(format!("Unknown action '{other}'")),
         }
         refs.save(&out).map_err(|e| e.to_string())?;
@@ -295,6 +321,24 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "References edit failed"),
+    }
+}
+
+/// A card's **Add additional art** (`folder`, `name`): starts the job that draws the planned
+/// reference sheets the character has not got yet. Answers with the job; its progress, the Stop
+/// (`/api/jobs/stop`) and the end are those of any job.
+async fn additional_art_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
+    }
+    match st.jobs.submit_additional_art_job(folder, name) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
     }
 }
 
@@ -463,6 +507,37 @@ async fn styles_delete_route(State(st): State<AppState>, headers: HeaderMap, Jso
     Json(styles_json(&st.config.get_all().unwrap_or_default())).into_response()
 }
 
+/// "New from prompt" (PySide6 `generate_stylesheet`): the text model writes a stylesheet for the
+/// user's `request`. Nothing is stored here: the answer carries the CSS and the name the new style
+/// gets, and the editor saves it (styles/save) unless the user cancelled meanwhile.
+async fn styles_generate_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let request = body.get("request").and_then(Value::as_str).unwrap_or("").to_string();
+    if request.trim().is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Describe the style first");
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    match ii::generate_stylesheet(&st.config, &st.providers, &request, &cancel).await {
+        Ok((text, warnings)) => {
+            let cfg = st.config.get_all().unwrap_or_default();
+            let name = css::preset_name_for_request(&cfg, &request);
+            Json(json!({"name": name, "css": text, "warnings": warnings})).into_response()
+        }
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("The text model did not return a stylesheet: {e}")),
+    }
+}
+
+/// The styles editor's preview (PySide6 `StylePreview`): the sample chapter under `css`.
+async fn styles_preview_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let text = body.get("css").and_then(Value::as_str).unwrap_or("");
+    Json(json!({"html": css::preview_document(text)})).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,7 +545,7 @@ mod tests {
     #[test]
     fn prompt_defaults_are_the_engine_texts() {
         let fields = prompt_fields();
-        assert_eq!(fields.len(), 7);
+        assert_eq!(fields.len(), 8);
         let gif = fields.iter().find(|f| f.0 == "interactive_images_gif_prompt").unwrap();
         assert_eq!(gif.2, ii::DEFAULT_GIF_PROMPT);
         assert!(gif.3.iter().all(|p| gif.2.contains(&format!("{{{p}}}"))));
@@ -570,7 +645,7 @@ mod tests {
         cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
         let v = placeholders_json(&cfg);
         let items = v["items"].as_array().unwrap();
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 15);
         assert!(items.iter().all(|i| i["name"] != "bogus"));
         let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
         assert_eq!(item("narrator_line")["text"], "{name} is I.");
@@ -582,6 +657,28 @@ mod tests {
         assert_eq!(item("gender_male")["text"], "male");
         assert_eq!(item("gender_male")["stored"], false);
         assert_eq!(item("gender_male")["note"], "The word {gender} stands for when the character is male.");
+    }
+
+    #[test]
+    fn references_json_gives_the_priority_and_the_sheet_of_each_drawn_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = r#"{"appearance": {"hair": "silver"}, "outfits": [{"name": "uniform", "clothes": "blazer", "shoes": "", "accessories": ["headband"], "when": ""}], "accessories": [{"item": "headband", "worn_on": "head", "when": ""}], "comment": ""}"#;
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", profile);
+        refs.set_profile("Tomas", "Tall.");
+        refs.set_character_priority("Mira", 4);
+        let plan = ii::sheet_plan(profile, Some(4));
+        assert_eq!(plan.len(), 2);
+        for (order, sheet) in plan.iter().enumerate() {
+            let rel = refs.add_generated_image(tmp.path(), "Mira", format!("{order}").as_bytes(), "png").unwrap();
+            refs.record_sheet(&rel, sheet, order);
+        }
+        let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &[]);
+        let card = |n: &str| v["characters"].as_array().unwrap().iter().find(|c| c["name"] == n).unwrap().clone();
+        assert_eq!(card("Mira")["priority"], 4);
+        assert_eq!(card("Tomas")["priority"], 0);
+        assert_eq!(card("Mira")["drawn_sheets"], json!(["uniform", "uniform + headband"]));
+        assert_eq!(card("Mira")["drawn_images"].as_array().unwrap().len(), 2);
     }
 
     #[test]

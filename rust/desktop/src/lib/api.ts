@@ -522,6 +522,14 @@ export interface InteractiveCharacter {
   thumb?: string | null;
   /** `<size>-<change time>` of that picture ('' when it cannot be read), for the picture URL's cache. */
   thumb_version?: string | null;
+  /** The card's Priority slider (this book): 0 = none, 5 = most important. */
+  priority?: number;
+  /** The reference sheet each of `drawn_images` is ("school uniform + red headband"; '' = not a sheet). */
+  drawn_sheets?: string[];
+  /** Glossarion drew a picture of it (a sheet, or one from before sheets): the card shows Add additional art. */
+  has_drawn_art?: boolean;
+  /** The sheets Add additional art would draw for each Reference sheets per character value (index 0 = 1 sheet). */
+  additional_sheets?: number[];
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
@@ -1436,9 +1444,11 @@ export class Api {
     folder: string;
     action:
       | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book"
-      | "set_pick" | "clear_pick" | "set_narrator";
+      | "set_pick" | "clear_pick" | "set_narrator" | "set_priority";
     /** set_pick: the ticked names. */
     names?: string[];
+    /** set_priority: 0-5 (0 removes it). */
+    value?: number;
     name?: string;
     text?: string;
     path?: string;
@@ -1447,6 +1457,12 @@ export class Api {
     this.request<InteractiveReferences>("/api/interactive-images/references/edit", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  /** A card's Add additional art: starts the job (Stop it with stopJob, follow it with jobs). */
+  interactiveAdditionalArt = (folder: string, name: string) =>
+    this.request<JobInfo>("/api/interactive-images/additional-art", {
+      method: "POST",
+      body: JSON.stringify({ folder, name }),
     });
   /**
    * A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. `version`
@@ -1467,6 +1483,18 @@ export class Api {
     this.request<InteractiveStyles>("/api/interactive-images/styles/save", {
       method: "POST",
       body: JSON.stringify({ name, css }),
+    });
+  /** "New from prompt": the text model writes a stylesheet for `request`; nothing is stored (save it with saveInteractiveStyle). */
+  generateInteractiveStyle = (request: string) =>
+    this.request<{ name: string; css: string; warnings: string[] }>("/api/interactive-images/styles/generate", {
+      method: "POST",
+      body: JSON.stringify({ request }),
+    });
+  /** The styles editor's preview: a page of the sample chapter under `css` (no scripts). */
+  interactiveStylePreview = (css: string) =>
+    this.request<{ html: string }>("/api/interactive-images/styles/preview", {
+      method: "POST",
+      body: JSON.stringify({ css }),
     });
   deleteInteractiveStyle = (name: string) =>
     this.request<InteractiveStyles>("/api/interactive-images/styles/delete", {

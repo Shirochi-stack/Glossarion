@@ -857,6 +857,65 @@ pub fn preview_classes() -> Vec<String> {
     class_vocabulary()
 }
 
+/// The preview's placeholder picture (PySide6 `_PLACEHOLDER_SVG`).
+const PLACEHOLDER_SVG: &str = concat!(
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"270\" viewBox=\"0 0 480 270\">",
+    "<rect width=\"480\" height=\"270\" fill=\"#8795a8\"/>",
+    "<path d=\"M0 270 L150 120 L250 210 L330 150 L480 270 Z\" fill=\"#5f6d82\"/>",
+    "<circle cx=\"380\" cy=\"70\" r=\"30\" fill=\"#c9d3df\"/>",
+    "<text x=\"240\" y=\"150\" font-family=\"Arial\" font-size=\"22\" fill=\"#ffffff\" text-anchor=\"middle\">",
+    "Illustration</text></svg>"
+);
+
+/// PySide6 `SAMPLE_CHAPTER_HTML` (original placeholder text, no real-book quotes); `{IMAGE}` is
+/// the placeholder picture's data URI.
+const SAMPLE_CHAPTER_HTML: &str = r#"<body class="glx-book">
+<h1>Chapter 7: The Lantern Gate</h1>
+<p>Rain had followed Mira all the way from the river market, and it showed no sign of stopping when she reached the old gate.</p>
+<p class="glx-dialogue">"You're late," said Tomas, without looking up from the map spread across the stone bench.</p>
+<p class="glx-dialogue">"The bridge was closed. I had to go around." She shook the water from her hood.</p>
+<p class="glx-thought">He's worried, she thought. He only studies maps that closely when he's worried.</p>
+<p class="glx-system-message">[System] A new quest has been unlocked: The Lantern Gate.</p>
+<p class="glx-system-message glx-glow">[Level Up!] Mira has reached level 13. All stats increased.</p>
+<table class="glx-status-window">
+<tr><th>Status</th><th>Mira</th></tr>
+<tr><td>Level</td><td>12</td></tr>
+<tr><td>Class</td><td>Lantern Keeper</td></tr>
+<tr><td>Health</td><td>340 / 340</td></tr>
+<tr><td>Mana</td><td>95 / 120</td></tr>
+<tr><td>Strength</td><td>18</td></tr>
+<tr><td>Skill</td><td>Steady Flame (Lv. 3)</td></tr>
+</table>
+<h2>What they carried</h2>
+<ul>
+<li>A brass lantern with a cracked glass panel</li>
+<li>Two days of bread and dried apples</li>
+<li>A letter neither of them had opened</li>
+</ul>
+<blockquote>Every gate remembers the last hand that opened it.</blockquote>
+<p class="glx-reveal">The lantern flickered once, then burned a steady, impossible blue.</p>
+<p class="glx-sfx">Clang!</p>
+<figure class="glx-figure"><img class="glx-illustration" src="{IMAGE}" alt=""/></figure>
+<details><summary>Notes on the gate</summary><p>The carvings on the left pillar are older than the town itself.</p></details>
+<p class="glx-scene-break">* * *</p>
+<p class="glx-flashback">Years ago, their grandmother had stood in the same place and told them never to knock.</p>
+<p class="glx-letter">Dear Mira, if you are reading this, the gate has already chosen you. Be kind to it. - G.</p>
+<p class="glx-glow">The gate opened.</p>
+</body>"#;
+
+/// `preview_document`: a complete HTML page of the sample chapter styled by `css` (no scripts):
+/// the styles editor's preview.
+pub fn preview_document(css: &str) -> String {
+    use base64::Engine as _;
+    let (styled, _warnings) = stylesheet_text(css);
+    let image = format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(PLACEHOLDER_SVG));
+    // the raw string keeps this file's line ends; the page uses \n like PySide6's
+    let body = SAMPLE_CHAPTER_HTML.replace("\r\n", "\n").replace("{IMAGE}", &image);
+    format!(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>Style preview</title><style>html, body {{ margin: 0; padding: 0; }} body.glx-book {{ padding: 18px 22px; }}</style><style>\n{styled}</style></head>\n{body}\n</html>"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,5 +1013,16 @@ mod tests {
         assert_eq!(read_book_stylesheet(tmp.path()), stylesheet_text(builtin_css("Classic Book").unwrap()).0);
         assert!(remove_book_stylesheet(tmp.path()));
         assert_eq!(read_book_stylesheet(tmp.path()), "");
+    }
+
+    #[test]
+    fn the_preview_is_the_sample_chapter_under_the_style() {
+        let page = preview_document(".glx-dialogue { color: red; }\np { margin: 0 }");
+        assert!(page.starts_with("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/>"));
+        assert!(page.contains(&stylesheet_text(".glx-dialogue { color: red; }\np { margin: 0 }").0));
+        assert!(page.contains("<p class=\"glx-dialogue\">\"You're late,\" said Tomas"));
+        assert!(page.contains("src=\"data:image/svg+xml;base64,") && !page.contains("{IMAGE}") && !page.contains('\r'));
+        assert!(!page.contains("<script"));
+        assert!(page.trim_end().ends_with("</body>\n</html>"));
     }
 }

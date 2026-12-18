@@ -86,6 +86,7 @@ Pick moments that are simple to draw: one or two characters, standing or sitting
 {image_subjects}
 Characters in this book:
 {character_names}
+{priority_characters}
 Style classes you may assign to paragraphs:
 {css_classes}
 Reply with JSON only, in this shape:
@@ -122,8 +123,13 @@ DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT = """Describe how {character_name} loo
 Passages from the novel that mention {character_name}:
 {passages}
 Reply with only this JSON object, filled in:
-{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", "other_outfits": "", "accessories": "", "other": ""}, "comment": ""}
-Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
+{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "other": ""}, "outfits": [{"name": "", "clothes": "", "shoes": "", "accessories": [""], "when": ""}], "accessories": [{"item": "", "worn_on": "", "when": ""}], "comment": ""}
+Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. List every outfit they are known to wear in "outfits", the one they wear most often first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
+
+#: The JSON shape line and the rules line of the profile default before the outfit reference sheets (a saved
+#: profile prompt that still holds them gets the current ones: interactive_images_core.upgrade_profile_outfit_lines)
+PRE_SHEETS_PROFILE_JSON_LINE = '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", "other_outfits": "", "accessories": "", "other": ""}, "comment": ""}'
+PRE_SHEETS_PROFILE_RULES_LINE = 'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character.'
 
 DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT = """Art style: {art_style}
 Character reference sheet of {character_name}: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.
@@ -131,6 +137,15 @@ Arms relaxed at the sides, legs straight, simple hands with five fingers each.
 Face visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.
 {glossary_entry}
 Appearance: {character_profile}
+This sheet: {sheet_outfit}
+{reference_list}"""
+
+# The other reference sheets of a character (one per outfit / accessory variant): drawn from the sheet named in
+# {reference_list} (the first sheet, or the sheet of the outfit it varies), which is the only image attached.
+DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT = """Art style: the attached first reference sheet of {character_name}
+Another reference sheet of {character_name}: the same character as the attached sheet, with the same face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.
+Arms relaxed at the sides, legs straight, simple hands with five fingers each.
+Change only what this sheet wears: {sheet_outfit}
 {reference_list}"""
 
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}

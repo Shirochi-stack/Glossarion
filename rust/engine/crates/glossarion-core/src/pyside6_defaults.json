@@ -447,6 +447,8 @@
     "interactive_images_reference_max_characters": 12,
     "interactive_images_reference_min_chars": 3,
     "interactive_images_reference_mode": "characters",
+    "interactive_images_reference_sheets": 4,
+    "interactive_images_reference_sheets_sent": 2,
     "interactive_images_resolution": "1K",
     "interactive_images_skip_range": "",
     "interactive_images_skip_unspecified_art": true,

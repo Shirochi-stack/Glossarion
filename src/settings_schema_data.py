@@ -6423,8 +6423,9 @@ SETTINGS = {
      'dialog_default': True,
      'origins': ('dialog',),
      'tooltip': 'A run first writes the profile and draws the reference picture of every selected '
-                "character that has none, so that run's pictures already use them. Characters that "
-                'have a profile or a picture are left alone.',
+                "character that has none, so that run's pictures already use them. A profile is "
+                'never rewritten; only the missing reference sheets are drawn, and a character '
+                'with pictures of your own gets none.',
      'type': 'bool',
      'ui_group': 'Which characters',
      'ui_sites': ('other.meta_data',)},
@@ -6461,6 +6462,27 @@ SETTINGS = {
      'ui_group': 'Which characters',
      'ui_sites': ('other.meta_data',),
      'var_names': ('interactive_images_reference_mode_var',)},
+    'interactive_images_reference_sheets': {'default': 4,
+     'default_source': 'dialog',
+     'dialog_default': 4,
+     'label': 'Reference sheets per character:',
+     'origins': ('dialog',),
+     'tooltip': 'At most this many reference sheets per character: one per outfit and accessory '
+                'variant of its profile, the first from the art style, the others from it. 1 = one '
+                'sheet.',
+     'type': 'int',
+     'ui_group': 'Which characters',
+     'ui_sites': ('other.meta_data',)},
+    'interactive_images_reference_sheets_sent': {'default': 2,
+     'default_source': 'dialog',
+     'dialog_default': 2,
+     'label': 'Sheets sent per character:',
+     'origins': ('dialog',),
+     'tooltip': "A chapter picture attaches at most this many of a character's sheets, in their "
+                "order, within the image model's reference limit.",
+     'type': 'int',
+     'ui_group': 'Which characters',
+     'ui_sites': ('other.meta_data',)},
     'interactive_images_resolution': {'default': '1K',
      'default_source': 'dialog',
      'dialog_default': '1K',

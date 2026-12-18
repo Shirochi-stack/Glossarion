@@ -146,7 +146,9 @@ def test_the_default_planner_request_reads_as_before_the_image_subjects_line():
     settings = core.settings_from_config({})
     blocks = [core.Block(1, 'p', 'Hello there.', 0, 0, 0, 0)]
     (prompt, _chunk, _share), = runner.build_planner_prompts(settings, blocks, 'Ch', ['Mira'], ['glx-dialogue'])
-    old = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT.replace('{image_subjects}\n', '')
+    # (no character has a priority: the {priority_characters} line is removed too)
+    old = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT.replace('{image_subjects}\n', '').replace(
+        '{priority_characters}\n', '')
     expected = core.fill_placeholders(old, {'images_per_chapter': 1, 'character_names': 'Mira',
                                             'css_classes': 'glx-dialogue', 'chapter_title': 'Ch',
                                             'paragraphs': '[1] Hello there.'})
@@ -197,7 +199,7 @@ def test_placeholder_text_store_round_trip():
     assert [item['name'] for item in core.placeholder_text_defs()] == [
         'character_gender', 'gender_male', 'gender_female', 'image_subjects_characters', 'image_subjects_backgrounds',
         'image_subjects_both', 'style_reference', 'reference_line', 'glossary_entry_line', 'gender_line',
-        'character_profile_line', 'narrator_line']
+        'character_profile_line', 'narrator_line', 'priority_characters', 'sheet_outfit_bare', 'sheet_outfit_with']
 
 
 # ---------------------------------------------------------------------------------------------
