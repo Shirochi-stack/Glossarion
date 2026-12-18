@@ -222,6 +222,29 @@ describe("InteractiveImagesPanel", () => {
     expect(screen.getByTestId("profile-state-Kael").textContent).toBe("Profile: auto");
   });
 
+  it("cuts a long glossary text to two lines behind Read more", async () => {
+    const api = makeApi();
+    const long = ["Mira: A lantern keeper", "Lamp Girl: her nickname", "The Keeper: her title", "Brass: a callsign"].join("\n");
+    api.interactiveReferences.mockImplementation(async () => ({
+      ...refs,
+      characters: [
+        { ...refs.characters[0], entry: long },
+        { name: "Kael", profile: "Tall.", profile_source: "auto", profile_updated: "", user_images: [], drawn_images: [], entry: "Kael: a guard" },
+      ],
+    }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    await screen.findByLabelText("Profile of Kael");
+    expect(screen.getByTestId("entry-Mira").textContent).toBe("Mira: A lantern keeper\nLamp Girl: her nickname…");
+    expect(screen.getByTestId("entry-Kael").textContent).toBe("Kael: a guard");
+    expect(screen.getAllByRole("button", { name: "Read more" })).toHaveLength(1);   // Kael's fits
+    fireEvent.click(screen.getByRole("button", { name: "Read more" }));
+    expect(screen.getByTestId("entry-Mira").textContent).toBe(long);
+    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+    expect(screen.getByTestId("entry-Mira").textContent).toContain("…");
+  });
+
   it("edits the placeholder texts and stores them where PySide6 does", async () => {
     const api = makeApi();
     const item = (name: string, def: string, text = def) => ({

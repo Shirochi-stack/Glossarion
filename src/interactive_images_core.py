@@ -3167,6 +3167,23 @@ def character_entry_text(entries, name, settings):
     return '\n'.join(lines)
 
 
+ENTRY_PREVIEW_LINES = 2
+ENTRY_PREVIEW_CHARS = 240
+
+
+def entry_preview(text, lines=ENTRY_PREVIEW_LINES, chars=ENTRY_PREVIEW_CHARS):
+    """A character card's glossary text cut to its first ``lines`` lines and ``chars`` characters (with "…"), and
+    whether anything was cut, for the card's **Read more**. A merged character's text has a line per other name
+    and can run to dozens of lines."""
+    text = text or ''
+    short = '\n'.join(text.split('\n')[:lines])
+    if len(short) > chars:
+        short = short[:chars].rstrip()
+    if short == text:
+        return text, False
+    return short.rstrip() + '…', True
+
+
 # ---------------------------------------------------------------------------------------------
 # One character under several glossary entries (the relations tracker's same-character links)
 # ---------------------------------------------------------------------------------------------

@@ -19,6 +19,32 @@ const NARRATOR_TIP =
 const PLACEHOLDER_TEXT_MENU_ACTION = "Edit placeholder text…";
 /** The card's profile line suffix (PySide6 interactive_images_core.profile_state_text, verbatim). */
 export const NO_APPEARANCE_NOTE = " · no appearance given";
+
+/** PySide6 interactive_images_core.entry_preview: the first 2 lines, at most 240 characters, "…" when cut. */
+export function entryPreview(text: string, lines = 2, chars = 240): [string, boolean] {
+  let short = text.split("\n").slice(0, lines).join("\n");
+  if (short.length > chars) short = short.slice(0, chars).trimEnd();
+  if (short === text) return [text, false];
+  return [`${short.trimEnd()}…`, true];
+}
+
+/** A card's glossary text, cut to a couple of lines behind Read more (a merged character has a line per name). */
+function CardEntry({ name, text }: { name: string; text: string }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => setOpen(false), [text]);
+  if (!text || text === name) return null;
+  const [short, cut] = entryPreview(text);
+  return (
+    <div className="mb-2 text-[12px] text-muted">
+      <p className="whitespace-pre-wrap" data-testid={`entry-${name}`}>{open ? text : short}</p>
+      {cut && (
+        <button type="button" className="text-[12px] text-accent hover:underline" onClick={() => setOpen((o) => !o)}>
+          {open ? "Show less" : "Read more"}
+        </button>
+      )}
+    </div>
+  );
+}
 const IMAGE_FILTERS =[{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }];
 
 /** A prompt is customised when its saved text differs from the built-in one. */
@@ -339,6 +365,7 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
                 <Trash2 size={12} /> Remove
               </button>
             </div>
+            <CardEntry name={c.name} text={c.entry ?? ""} />
             <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[80px]`} value={drafts[c.name] ?? c.profile}
               onChange={(e) => setDrafts((d) => ({ ...d, [c.name]: e.target.value }))} />
             <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-muted">

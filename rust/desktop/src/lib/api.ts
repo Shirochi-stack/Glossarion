@@ -514,6 +514,8 @@ export interface InteractiveCharacter {
   narrator?: boolean;
   /** The JSON profile gives no appearance (every detail but the age is "unspecified"). */
   appearance_unspecified?: boolean;
+  /** The glossary text the requests get: the character's line plus one per same-character linked name. */
+  entry?: string;
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
