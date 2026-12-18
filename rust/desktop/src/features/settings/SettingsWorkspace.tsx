@@ -24,7 +24,8 @@ function isWide(meta: SettingMeta, value: unknown): boolean {
   return /prompt|template|pattern/i.test(meta.key) || (typeof value === "string" && (value.length > 72 || value.includes("\n")));
 }
 
-const SettingRow = memo(function SettingRow({ meta, crumb }: { meta: SettingMeta; crumb?: string }) {
+/** `stacked`: the control goes under its label (a narrow column, such as Interactive Images' settings column). */
+const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false }: { meta: SettingMeta; crumb?: string; stacked?: boolean }) {
   const value = useSettings((s) => s.valueOf(meta));
   const info = useSettings((s) => s.state[meta.key]);
   const focused = useSettings((s) => s.focusKey === meta.key);
@@ -40,7 +41,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb }: { meta: SettingMeta
 
   if (info && info.visible === false) return null;
   const locked = !!info?.locked;
-  const wide = isWide(meta, value);
+  const wide = stacked || isWide(meta, value);
   return (
     <div
       ref={ref}
@@ -429,6 +430,9 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
   const showPayloadsPanel = !results && ((cat.id === "network" && sub?.title === "Payloads & Debug") || (cat.id === "output" && sub?.title === "EPUB & Diagnostics"));
   const showContextModePanel = !results && cat.id === "context" && sub?.title === "Rolling Summary";
   const showInteractivePanel = !results && cat.id === "output" && sub?.title === "Interactive Images";
+  // Interactive Images: the Which Characters settings sit in the panel's settings column, left of the cards
+  const whichCharacters = showInteractivePanel ? groups.find((g) => g.title === "Which Characters") : undefined;
+  const shownGroups = whichCharacters ? groups.filter((g) => g !== whichCharacters) : groups;
   const currentContextMode =
     typeof config.context_mode === "string" && config.context_mode
       ? config.context_mode
@@ -556,7 +560,12 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
               </section>
             )}
             {showPayloadsPanel && <PayloadsActionsPanel />}
-            {showInteractivePanel && <InteractiveImagesPanel />}
+            {showInteractivePanel && (
+              <InteractiveImagesPanel whichCharacters={whichCharacters && {
+                title: whichCharacters.title,
+                rows: whichCharacters.items.map((m) => <SettingRow key={m.key} meta={m} stacked />),
+              }} />
+            )}
             {showContextModePanel && (
               <section className="surface-card mb-5 rounded-[12px] px-5 py-4">
                 <div className="flex flex-wrap items-center justify-between gap-4 sm:flex-nowrap">
@@ -587,14 +596,14 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
               <SearchResults results={results} />
             ) : (
               <div className="2xl:columns-2 2xl:gap-4 [&>section]:break-inside-avoid">
-              {groups.map((g, idx) => {
+              {shownGroups.map((g, idx) => {
                 const hasFocused = !!focusKey && g.items.some((m) => m.key === focusKey);
                 return (
                   <Card
                     key={`${category}:${sub?.title ?? ""}:${g.title || "_"}`}
-                    title={groups.length > 1 ? g.title : undefined}
+                    title={shownGroups.length > 1 ? g.title : undefined}
                     count={g.items.length}
-                    collapsible={groups.length > 1 && Boolean(g.title)}
+                    collapsible={shownGroups.length > 1 && Boolean(g.title)}
                     defaultOpen={idx < 2 || g.items.length <= 6}
                     forceOpen={hasFocused}
                   >
