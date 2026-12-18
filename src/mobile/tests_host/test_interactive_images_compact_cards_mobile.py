@@ -234,13 +234,16 @@ def test_the_open_part_shows_every_picture_and_starts_disabled_during_a_job(tmp_
             screen.set_card_open("Tomas", True)
             tomas = _card(screen, "Tomas")
             assert tomas.replace_button.disabled and tomas.add_button.disabled and tomas.more_button.disabled
-            assert tomas.profile.disabled and tomas.priority.disabled and mira.priority.disabled
+            # the profile box is read-only, never disabled: a disabled field hands its focus to another card's
+            # field, which scrolls the list to it
+            assert tomas.profile.read_only and not tomas.profile.disabled
+            assert tomas.priority.disabled and mira.priority.disabled
             assert tomas.status.value == "working…" and tomas.status.visible
-            assert mira.more_button.disabled and not mira.profile.disabled   # Mira is not being worked on
+            assert mira.more_button.disabled and not mira.profile.read_only   # Mira is not being worked on
             assert tomas.profile_button.disabled and tomas.profile_button.tooltip == "Interactive Images is running"
             jobs.finish(job_id, result={"references": {}})
             await asyncio.sleep(0.2)
-            assert not tomas.more_button.disabled and not tomas.profile.disabled and not tomas.status.visible
+            assert not tomas.more_button.disabled and not tomas.profile.read_only and not tomas.status.visible
             assert not tomas.priority.disabled
         finally:
             screen.dispose()

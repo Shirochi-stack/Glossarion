@@ -24,15 +24,16 @@ import traceback
 
 from PySide6.QtCore import (QEvent, QFileSystemWatcher, QPoint, QItemSelectionModel, QObject, QRect, QSize, Qt, QTimer,
                             Signal)
-from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGroupBox,
-                               QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
+from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QImageReader, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+                               QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
                                QVBoxLayout, QWidget)
 
 import interactive_css_presets as presets
+from qt_widget_helpers import FlowRow
 import interactive_images_core as core
 import interactive_images_media as iim
 import interactive_images_progress_core as ipc
@@ -2041,6 +2042,26 @@ CARD_MENU_STYLE = ("QMenu { background-color: #2b2b2b; color: white; } "
                    "QMenu::item:selected { background-color: #17a2b8; }")
 #: A folded card's picture (width, height): the first of its pictures.
 COMPACT_THUMB = (48, 64)
+#: The Characters page's two columns: the settings column's narrowest width, its first width (about 40% of the
+#: window) and the config key that remembers the widths [settings, cards] the splitter was dragged to.
+SETTINGS_COLUMN_MIN = 380
+CHARACTERS_SPLITTER_DEFAULT = [460, 690]
+CHARACTERS_SPLITTER_KEY = 'interactive_images_characters_splitter'
+
+
+def _remembered_splitter_sizes(config):
+    """The Characters page's column widths: the remembered ones when they are two positive numbers, else the
+    default."""
+    sizes = config.get(CHARACTERS_SPLITTER_KEY)
+    try:
+        sizes = [int(size) for size in sizes]
+    except (TypeError, ValueError):
+        return list(CHARACTERS_SPLITTER_DEFAULT)
+    if len(sizes) != 2 or min(sizes) <= 0:
+        return list(CHARACTERS_SPLITTER_DEFAULT)
+    return [max(sizes[0], SETTINGS_COLUMN_MIN), sizes[1]]
+
+
 #: The Pick characters gender dropdown: every entry, and the entries whose glossary gives no gender.
 PICK_GENDER_TEXTS = ("All genders", "Unknown")
 EXPAND_TOOLTIP = "Show the profile, the pictures and the other buttons"
@@ -2195,8 +2216,9 @@ class CharacterCard(QFrame):
         column.setSpacing(2)
         row.addLayout(column, 1)
 
-        head = QHBoxLayout()
-        head.setSpacing(8)
+        # the name and the controls wrap onto more lines when the cards column is narrow (one line when it is wide)
+        self.head_row = FlowRow(horizontal_spacing=8, vertical_spacing=4)
+        head = self.head_row.flow
         self.title = self._label(name, 'card_title')
         head.addWidget(self.title)
         self.gender = self._label("", 'card_quiet')
@@ -2204,13 +2226,17 @@ class CharacterCard(QFrame):
         head.addWidget(self.gender)
         self.note = self._label("", 'card_note')
         head.addWidget(self.note)
-        head.addStretch(1)
         self.status = self._label("", 'card_status')
         head.addWidget(self.status)
         self.state = self._label("", 'card_quiet')
         head.addWidget(self.state)
+        # Priority, its slider and its value stay together on a line
+        priority = QWidget()
+        priority_row = QHBoxLayout(priority)
+        priority_row.setContentsMargins(0, 0, 0, 0)
+        priority_row.setSpacing(8)
         self.priority_label = self._label("Priority", 'card_quiet')
-        head.addWidget(self.priority_label)
+        priority_row.addWidget(self.priority_label)
         self.priority_slider = QSlider(Qt.Horizontal)
         self.priority_slider.setRange(0, core.MAX_PRIORITY)
         self.priority_slider.setSingleStep(1)
@@ -2221,10 +2247,11 @@ class CharacterCard(QFrame):
         self.priority_slider.wheelEvent = lambda event: event.ignore()   # the list scrolls, the slider stays
         self.priority_slider.setToolTip(PRIORITY_TOOLTIP)
         self.priority_label.setToolTip(PRIORITY_TOOLTIP)
-        head.addWidget(self.priority_slider)
+        priority_row.addWidget(self.priority_slider)
         self.priority_value = self._label("0", 'card_quiet')
         self.priority_value.setFixedWidth(10)
-        head.addWidget(self.priority_value)
+        priority_row.addWidget(self.priority_value)
+        head.addWidget(priority)
         self.narrator_cb = _create_styled_checkbox(editor.owner, 'Narrator ("I")')
         self.narrator_cb.setToolTip(
             "Tick when this character tells the story in the first person: its profile also reads the paragraphs "
@@ -2239,7 +2266,7 @@ class CharacterCard(QFrame):
         head.addWidget(self.profile_btn)
         head.addWidget(self.art_btn)
         head.addWidget(self.more_art_btn)
-        column.addLayout(head)
+        column.addWidget(self.head_row)
         entry_row = QHBoxLayout()
         entry_row.setSpacing(6)
         self.entry = self._label("", 'card_quiet')
@@ -2390,6 +2417,8 @@ class CharacterCard(QFrame):
 
     def set_busy(self, busy):
         self._busy = bool(busy)
+        if self._busy:
+            self.editor.park_focus(self)   # a disabled button's focus must not scroll the list to another widget
         for button in (self.profile_btn, self.art_btn, self.narrator_cb, self.priority_slider):
             button.setEnabled(not busy)
         self._show_more_art()
@@ -2409,8 +2438,11 @@ class CharacterCard(QFrame):
 
     def _show_more_art(self):
         shown, has_profile, count = self._more_art
+        enabled = shown and has_profile and count > 0 and not self._busy
+        if not enabled:
+            self.editor.park_focus(self.more_art_btn)
         self.more_art_btn.setVisible(shown)
-        self.more_art_btn.setEnabled(shown and has_profile and count > 0 and not self._busy)
+        self.more_art_btn.setEnabled(enabled)
         self.more_art_btn.setToolTip(core.additional_art_tooltip(has_profile, count))
 
     def set_status(self, text):
@@ -2628,6 +2660,15 @@ class ReferencesEditor(QWidget):
         self.glossary_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.glossary_label)
 
+        # ---- two columns: the settings and the art style on the left (scrolled), the cards on the right --------
+        # (owner 2026-12-18: "move the settings and reference image to the left, and the profiles to the right")
+        settings_host = QWidget()
+        settings_layout = QVBoxLayout(settings_host)
+        settings_layout.setContentsMargins(0, 0, 6, 0)
+        cards_column = QWidget()
+        cards_column_layout = QVBoxLayout(cards_column)
+        cards_column_layout.setContentsMargins(6, 0, 0, 0)
+
         # ---- which characters ------------------------------------------------------------------
         filter_box = QGroupBox("Which characters")
         filter_layout = QVBoxLayout(filter_box)
@@ -2656,16 +2697,21 @@ class ReferencesEditor(QWidget):
         self.pick_btn.clicked.connect(self.pick_characters)
         pick_row.addWidget(self.pick_btn)
         self.pick_label = QLabel("")
+        self.pick_label.setWordWrap(True)
         self.pick_label.setStyleSheet("color: gray; font-size: 9pt;")
-        pick_row.addWidget(self.pick_label, 1)
         self.unpick_btn = _button("↺ Use Max characters again", 'default',
                                   "Forget the pick: the first Max characters of the glossary characters get a profile "
                                   "and a picture again. Profiles and pictures already made stay.")
         self.unpick_btn.clicked.connect(self.clear_pick)
         pick_row.addWidget(self.unpick_btn)
+        pick_row.addStretch(1)
         filter_layout.addLayout(pick_row)
-        limits = QHBoxLayout()
-        limits.addWidget(QLabel("Max characters:"))
+        filter_layout.addWidget(self.pick_label)   # its own line: the narrow column wraps it
+        # the four numbers: a two-column grid (label, box), one per line
+        limits = QGridLayout()
+        limits.setHorizontalSpacing(8)
+        limits.setColumnStretch(2, 1)
+        limits.addWidget(QLabel("Max characters:"), 0, 0)
         self.max_chars_spin = QSpinBox()   # native: no stylesheet rule reaches it
         self.max_chars_spin.setRange(0, core.MAX_REFERENCE_CHARACTERS)
         self.max_chars_spin.setValue(core.coerce_setting('interactive_images_reference_max_characters',
@@ -2674,9 +2720,8 @@ class ReferencesEditor(QWidget):
         self.max_chars_spin.wheelEvent = lambda event: event.ignore()
         self.max_chars_spin.setToolTip("At most this many characters (in glossary order) get a profile and a picture; "
                                        "each costs one text and one image request. 0 = no cap.")
-        limits.addWidget(self.max_chars_spin)
-        limits.addSpacing(12)
-        limits.addWidget(QLabel("Profile passages:"))
+        limits.addWidget(self.max_chars_spin, 0, 1)
+        limits.addWidget(QLabel("Profile passages:"), 1, 0)
         self.passages_spin = QSpinBox()
         self.passages_spin.setRange(1, core.MAX_PROFILE_PASSAGES)
         self.passages_spin.setValue(core.coerce_setting('interactive_images_profile_max_passages',
@@ -2685,9 +2730,8 @@ class ReferencesEditor(QWidget):
         self.passages_spin.wheelEvent = lambda event: event.ignore()
         self.passages_spin.setToolTip("How many paragraphs that mention a character (reading the translated chapters "
                                       "in order) go into its profile request as {passages}.")
-        limits.addWidget(self.passages_spin)
-        limits.addSpacing(12)
-        limits.addWidget(QLabel("Reference sheets per character:"))
+        limits.addWidget(self.passages_spin, 1, 1)
+        limits.addWidget(QLabel("Reference sheets per character:"), 2, 0)
         self.sheets_spin = QSpinBox()
         self.sheets_spin.setRange(1, core.MAX_REFERENCE_SHEETS)
         self.sheets_spin.setValue(core.coerce_setting('interactive_images_reference_sheets',
@@ -2697,10 +2741,9 @@ class ReferencesEditor(QWidget):
         self.sheets_spin.setToolTip("At most this many reference sheets per character: one per outfit and accessory "
                                     "variant of its profile, the first from the art style, the others from it. "
                                     "1 = one sheet.")
-        limits.addWidget(self.sheets_spin)
+        limits.addWidget(self.sheets_spin, 2, 1)
         self.sheets_spin.valueChanged.connect(self._sheets_cap_changed)
-        limits.addSpacing(12)
-        limits.addWidget(QLabel("Sheets sent per character:"))
+        limits.addWidget(QLabel("Sheets sent per character:"), 3, 0)
         self.sheets_sent_spin = QSpinBox()
         self.sheets_sent_spin.setRange(1, core.MAX_REFERENCE_SHEETS)
         self.sheets_sent_spin.setValue(core.coerce_setting('interactive_images_reference_sheets_sent',
@@ -2709,36 +2752,29 @@ class ReferencesEditor(QWidget):
         self.sheets_sent_spin.wheelEvent = lambda event: event.ignore()
         self.sheets_sent_spin.setToolTip("A chapter picture attaches at most this many of a character's sheets, in "
                                          "their order, within the image model's reference limit.")
-        limits.addWidget(self.sheets_sent_spin)
-        limits.addStretch(1)
+        limits.addWidget(self.sheets_sent_spin, 3, 1)
         filter_layout.addLayout(limits)
-        limits = QHBoxLayout()
+        # the checkboxes: one per line
         self.auto_cb = _create_styled_checkbox(owner, "Make missing profiles and pictures when a run starts")
         self.auto_cb.setChecked(bool(config.get('interactive_images_reference_auto', True)))
         self.auto_cb.setToolTip("A run first writes the profile and draws the reference picture of every selected "
                                 "character that has none, so that run's pictures already use them. A profile is "
                                 "never rewritten; only the missing reference sheets are drawn, and a character with "
                                 "pictures of your own gets none.")
-        limits.addWidget(self.auto_cb)
-        limits.addStretch(1)
-        filter_layout.addLayout(limits)
-        skip_row = QHBoxLayout()
+        filter_layout.addWidget(self.auto_cb)
         self.skip_cb = _create_styled_checkbox(owner, "Skip chapters with no glossary")
         self.skip_cb.setChecked(bool(config.get('interactive_images_skip_without_glossary', True)))
         self.skip_cb.setToolTip(SKIP_TOOLTIP)
         # the same key as the Settings page's checkbox: ticking either writes + saves + refreshes both
         self.skip_cb.toggled.connect(lambda checked: set_skip_without_glossary(owner, checked))
-        skip_row.addWidget(self.skip_cb)
-        skip_row.addSpacing(12)
+        filter_layout.addWidget(self.skip_cb)
         self.skip_unspecified_cb = _create_styled_checkbox(owner, "No pictures of characters with no appearance")
         self.skip_unspecified_cb.setChecked(bool(config.get('interactive_images_skip_unspecified_art', True)))
         self.skip_unspecified_cb.setToolTip(
             "Generate all missing and a run draw no reference picture of a character whose profile gives no "
             "appearance (every detail but the age is \"unspecified\"). The card's own art button still draws one.")
-        skip_row.addWidget(self.skip_unspecified_cb)
-        skip_row.addStretch(1)
-        filter_layout.addLayout(skip_row)
-        layout.addWidget(filter_box)
+        filter_layout.addWidget(self.skip_unspecified_cb)
+        settings_layout.addWidget(filter_box)
 
         # ---- actions ---------------------------------------------------------------------------
         actions = QHBoxLayout()
@@ -2759,6 +2795,8 @@ class ReferencesEditor(QWidget):
         actions.addWidget(self.redraw_btn)
         self.status = QLabel("")
         self.status.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
+        # wraps: a long "Done: …" line must not widen the cards column (and the window) past its size
+        self.status.setWordWrap(True)
         actions.addWidget(self.status, 1)
         self.name_edit = _line(placeholder="Character name")
         self.name_edit.setMaximumWidth(220)
@@ -2766,7 +2804,7 @@ class ReferencesEditor(QWidget):
         self.add_char_btn.clicked.connect(self._add_character)
         actions.addWidget(self.name_edit)
         actions.addWidget(self.add_char_btn)
-        layout.addLayout(actions)
+        cards_column_layout.addLayout(actions)
 
         # ---- the cards -------------------------------------------------------------------------
         self.scroll = QScrollArea()
@@ -2782,7 +2820,7 @@ class ReferencesEditor(QWidget):
         self.empty_label.setWordWrap(True)
         self.empty_label.setStyleSheet("color: #9aa0a6; background: transparent;")
         self.scroll.setWidget(self.cards_host)
-        layout.addWidget(self.scroll, 1)
+        cards_column_layout.addWidget(self.scroll, 1)
 
         # ---- art style: the Art style reference picture (every book) and the book's own art-style images ---------
         style_box = QGroupBox("Art style")
@@ -2792,15 +2830,19 @@ class ReferencesEditor(QWidget):
         self.style_ref_combo = _house_combo(QComboBox())
         for value, label in core.STYLE_REFERENCE_OPTIONS:
             self.style_ref_combo.addItem(label, value)
-        self.style_ref_combo.setFixedWidth(210)
+        self.style_ref_combo.setMinimumWidth(160)   # the narrow column: it shares the line with its label
         self.style_ref_combo.setToolTip(core.STYLE_REFERENCE_HINT)
         self.style_ref_path = str(config.get('interactive_images_style_reference_path', '') or '')
         self.style_ref_combo.setCurrentIndex(max(0, self.style_ref_combo.findData(core.coerce_style_reference(
             config.get('interactive_images_style_reference', 'halgakos_human')))))
-        preset_row.addWidget(self.style_ref_combo)
+        preset_row.addWidget(self.style_ref_combo, 1)
         self.style_ref_pick = _button("📁 Choose image…", 'default', "Pick your own art style picture (PNG, JPEG or WebP)")
         self.style_ref_pick.clicked.connect(self._pick_style_reference)
         preset_row.addWidget(self.style_ref_pick)
+        preset_row.addStretch(1)
+        style_layout.addLayout(preset_row)
+        # the picture and its explanation on the line below (the column is narrow)
+        preset_row = QHBoxLayout()
         self.style_ref_thumb = QLabel()
         self.style_ref_thumb.setFixedSize(*STYLE_REFERENCE_THUMB)
         self.style_ref_thumb.setAlignment(Qt.AlignCenter)
@@ -2809,14 +2851,14 @@ class ReferencesEditor(QWidget):
         # a click opens the picture at full size, like a character card's pictures
         self._style_ref_shown = None
         self.style_ref_thumb.mouseReleaseEvent = self._open_style_reference
-        preset_row.addWidget(self.style_ref_thumb)
+        preset_row.addWidget(self.style_ref_thumb, 0, Qt.AlignTop)
         preset_hint = QLabel(core.STYLE_REFERENCE_HINT)
         preset_hint.setWordWrap(True)
         preset_hint.setStyleSheet("color: gray; font-size: 9pt;")
         preset_row.addWidget(preset_hint, 1)
         style_layout.addLayout(preset_row)
+        style_layout.addWidget(QLabel("This book's art-style images:"))
         style_row = QHBoxLayout()
-        style_row.addWidget(QLabel("This book's art-style images:"))
         self.style_list = QListWidget()
         self.style_list.setMaximumHeight(64)
         self.style_list.setFlow(QListWidget.LeftToRight)
@@ -2828,7 +2870,29 @@ class ReferencesEditor(QWidget):
         style_row.addWidget(add_style)
         style_row.addWidget(remove_style)
         style_layout.addLayout(style_row)
-        layout.addWidget(style_box)
+        settings_layout.addWidget(style_box)
+        settings_layout.addStretch(1)
+        # the left column scrolls by itself (no frame, the window's background); the cards fill the right one
+        self.settings_scroll = QScrollArea()
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setFrameShape(QFrame.NoFrame)
+        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.settings_scroll.setWidget(settings_host)
+        # never narrower than its rows (no sideways scrolling: a wider row would be cut off)
+        self.settings_scroll.setMinimumWidth(max(
+            SETTINGS_COLUMN_MIN,
+            settings_host.minimumSizeHint().width() + self.settings_scroll.verticalScrollBar().sizeHint().width()))
+        self.settings_scroll.viewport().setAutoFillBackground(False)
+        settings_host.setAutoFillBackground(False)
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.settings_scroll)
+        self.splitter.addWidget(cards_column)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes(_remembered_splitter_sizes(config))
+        self.splitter.splitterMoved.connect(lambda *_a: self._remember_splitter())
+        layout.addWidget(self.splitter, 1)
         self.style_ref_combo.currentIndexChanged.connect(lambda _i: self._sync_style_reference())
         # "Your own image" picked by hand with no file yet: ask for the file right away
         self.style_ref_combo.activated.connect(lambda _i: self._style_reference_activated())
@@ -3075,6 +3139,11 @@ class ReferencesEditor(QWidget):
             self._expanded.discard(name)
 
     def _render(self):
+        anchor = self._view_anchor()   # cards changing height above the view do not move the one you look at
+        self._render_cards()
+        self._restore_view(anchor)
+
+    def _render_cards(self):
         enabled = bool(self.output_dir)
         path, self._glossary_signature = self._glossary_state() if enabled else (None, None)
         self._entries = core.load_glossary_entries(self.output_dir, path, config=self.config_source()) if path else []
@@ -3098,8 +3167,14 @@ class ReferencesEditor(QWidget):
                 card = self._cards.pop(name)
                 card.setParent(None)
                 card.deleteLater()
-            while self.cards_layout.count():
-                self.cards_layout.takeAt(0)   # the cards and the empty label stay; the stretch goes
+            while self.cards_layout.count():   # the cards and the empty label stay; the stretch goes
+                widget = self.cards_layout.itemAt(0).widget()
+                if widget is not None:
+                    # removeWidget deletes the layout's item: a taken item left alive kept the widget's size cache,
+                    # so a kept card that unfolded later kept its old height and overlapped the next ones
+                    self.cards_layout.removeWidget(widget)
+                else:
+                    self.cards_layout.takeAt(0)
             for name in names:
                 card = self._cards.get(name)
                 if card is None:
@@ -3193,7 +3268,75 @@ class ReferencesEditor(QWidget):
     def hideEvent(self, event):
         # the window closes (or the page is left): what is being typed is saved now
         self.flush_profiles()
+        if getattr(self, '_splitter_moved', False):   # the column widths dragged to are kept for the next time
+            self._splitter_moved = False
+            _persist(self.owner)
         super().hideEvent(event)
+
+    def _remember_splitter(self):
+        """The splitter between the settings and the cards was dragged: its widths go in the config (saved when
+        the page closes, or with Save)."""
+        _config(self.owner)[CHARACTERS_SPLITTER_KEY] = [int(size) for size in self.splitter.sizes()]
+        self._splitter_moved = True
+
+    # ---- the cards list stays where it is -------------------------------------------------------------
+    def park_focus(self, widget):
+        """``widget`` (a card) is about to disable or hide its buttons: when the keyboard focus is in it, the focus
+        goes to the cards list itself. Qt would hand it to the next focusable widget of the list (a profile box
+        further down) and QScrollArea scrolls to show that one (owner 2026-12-18: "why does clicking regenerate
+        art affect my scroll position")."""
+        focused = self.window().focusWidget()
+        if focused is not None and (focused is widget or widget.isAncestorOf(focused)):
+            self.scroll.setFocus(Qt.OtherFocusReason)
+
+    def _view_anchor(self):
+        """The card the view is held by while cards change height: the one under the pointer, else the first one
+        whose top is in view (a card cut at the top may change height itself), else the one cut at the top;
+        ``(name, its top in the viewport)`` or None."""
+        if not self._card_names or not self.scroll.isVisible():
+            return None
+        viewport = self.scroll.viewport()
+        pointer = viewport.mapFromGlobal(QCursor.pos())
+        inside = viewport.rect().contains(pointer)
+        first = None
+        for name in self._card_names:
+            card = self._cards.get(name)
+            if card is None or card.isHidden():
+                continue
+            top = card.mapTo(viewport, QPoint(0, 0)).y()
+            bottom = top + card.height()
+            if bottom <= 0:
+                continue
+            if top >= viewport.height():
+                break
+            if inside and top <= pointer.y() < bottom:
+                return name, top
+            if first is None or (first[1] < 0 <= top):
+                first = (name, top)
+                if top >= 0 and not inside:
+                    break
+        return first
+
+    def _restore_view(self, anchor):
+        """Scroll so the ``anchor`` card (:meth:`_view_anchor`) is back where it was, now and once the layout has
+        settled (a card above it that grew or shrank moved it)."""
+        if anchor is None:
+            return
+
+        def put_back():
+            try:
+                card = self._cards.get(anchor[0])
+                if card is None or card.isHidden():
+                    return
+                QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+                bar = self.scroll.verticalScrollBar()
+                moved = card.mapTo(self.scroll.viewport(), QPoint(0, 0)).y() - anchor[1]
+                if moved:
+                    bar.setValue(bar.value() + moved)
+            except RuntimeError:   # the page is gone
+                pass
+        put_back()
+        QTimer.singleShot(0, put_back)
 
     def set_priority(self, name, value):
         """A card's Priority slider: stored in the book's references.json at once."""
@@ -3548,10 +3691,12 @@ class ReferencesEditor(QWidget):
         elif status in ('done', 'failed'):
             self.refs = core.load_references(self.output_dir)
             if card is not None:
+                anchor = self._view_anchor()   # the new pictures may change the card's height
                 card.set_status("done" if status == 'done' else "failed (see the log)")
                 card.refresh(self.refs, core.character_entry_text(self._entries, name, self._settings()),
                              '', self._drafts.get(name))
                 card.set_busy(True)
+                self._restore_view(anchor)
 
     def _on_finished(self, result):
         self._running = None

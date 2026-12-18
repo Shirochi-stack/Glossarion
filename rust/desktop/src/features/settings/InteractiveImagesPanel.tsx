@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ImagePlus, MoreHorizontal, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
@@ -493,7 +493,7 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
     onToggle(c.name);
   };
   return (
-    <div className="rounded-[8px] border border-hairline px-2.5 py-2" data-testid={`card-${c.name}`}>
+    <div className="rounded-[8px] border border-hairline px-2.5 py-2" data-testid={`card-${c.name}`} data-card={c.name}>
       <div className="flex cursor-pointer items-start gap-2" onClick={toggle} data-testid={`card-row-${c.name}`}>
         <button type="button" className="mt-0.5 w-4 shrink-0 text-[12px] text-muted hover:text-fg" aria-expanded={open}
           aria-label={`${open ? "Fold" : "Unfold"} ${c.name}`} title={open ? CHEVRON_TIPS.open : CHEVRON_TIPS.folded}
@@ -639,8 +639,96 @@ function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, p
   );
 }
 
+/** The Which Characters settings rows (rendered by the settings page) for the settings column. */
+export interface WhichCharacters {
+  title: string;
+  rows: React.ReactNode;
+}
+
+/** The box that scrolls `el`: itself or the nearest ancestor whose content overflows a scrolling overflow-y. */
+function scrollBox(el: HTMLElement): HTMLElement | null {
+  for (let p: HTMLElement | null = el; p; p = p.parentElement) {
+    const o = getComputedStyle(p).overflowY;
+    if ((o === "auto" || o === "scroll") && p.scrollHeight > p.clientHeight) return p;
+  }
+  return null;
+}
+
+/**
+ * Keeps the visible card where it is while cards change height (PySide6 ReferencesEditor's scroll anchor): the card
+ * under the pointer, else the first card whose top is in view, keeps its top on screen when a status line, a
+ * picture or a refreshed list changes the heights above it. The browser's own scroll anchoring is off for the list
+ * (WebKit has none, so every platform behaves the same).
+ */
+function useCardScrollAnchor(list: React.RefObject<HTMLDivElement | null>, shown: boolean) {
+  const anchor = useRef<{ name: string; top: number } | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const cards = useCallback(() => Array.from(list.current?.querySelectorAll<HTMLElement>(":scope > [data-card]") ?? []), [list]);
+  const pick = useCallback(() => {
+    const el = list.current;
+    if (!el) return;
+    const box = scrollBox(el);
+    const view = box ? box.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    const all = cards();
+    const p = pointer.current;
+    let chosen = p ? all.find((c) => {
+      const r = c.getBoundingClientRect();
+      return r.top <= p.y && p.y < r.bottom && r.left <= p.x && p.x < r.right;
+    }) : undefined;
+    chosen ??= all.find((c) => {
+      const top = c.getBoundingClientRect().top;
+      return top >= view.top && top < view.bottom;
+    });
+    anchor.current = chosen ? { name: chosen.dataset.card ?? "", top: chosen.getBoundingClientRect().top } : null;
+  }, [list, cards]);
+  const restore = useCallback(() => {
+    const el = list.current;
+    const a = anchor.current;
+    if (el && a) {
+      const card = cards().find((c) => c.dataset.card === a.name);
+      const shift = card ? card.getBoundingClientRect().top - a.top : 0;
+      const box = shift ? scrollBox(el) : null;
+      if (box) box.scrollTop += shift;
+    }
+    pick();
+  }, [list, cards, pick]);
+  // after every render of the list (statuses, a refreshed list, an unfolded card)
+  useLayoutEffect(restore);
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const onScroll = () => pick();
+    const onMove = (e: MouseEvent) => {
+      pointer.current = { x: e.clientX, y: e.clientY };
+      // the pointer went onto another card: that card is the anchor now
+      const over = (e.target as HTMLElement | null)?.closest?.<HTMLElement>("[data-card]");
+      if (over && over.parentElement === el && over.dataset.card !== anchor.current?.name) pick();
+    };
+    const onLeave = () => { pointer.current = null; };
+    // scroll does not bubble: listen in the capture phase for the list's own box and the page around it
+    document.addEventListener("scroll", onScroll, true);
+    el.addEventListener("mousemove", onMove);
+    el.addEventListener("mouseleave", onLeave);
+    // a card's own change (a picture loading, Read more) does not render the list: watch the card sizes too
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => restore());
+    const watch = () => { observer?.disconnect(); for (const c of cards()) observer?.observe(c); };
+    watch();
+    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(watch);
+    mutations?.observe(el, { childList: true });
+    return () => {
+      document.removeEventListener("scroll", onScroll, true);
+      el.removeEventListener("mousemove", onMove);
+      el.removeEventListener("mouseleave", onLeave);
+      observer?.disconnect();
+      mutations?.disconnect();
+    };
+  }, [list, cards, pick, restore, shown]);
+}
+
 /** Character references of the active book: profiles, the user's own pictures, drawn sheets, the book's art-style picture. */
-export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRef: string }) {
+export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
+  api: Api; bookRef: string; whichCharacters?: WhichCharacters;
+}) {
   const { config, setValue } = useSettings();
   const [refs, setRefs] = useState<InteractiveReferences | null>(null);
   const [error, setError] = useState("");
@@ -699,7 +787,12 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
   const setStatus = useCallback((name: string, text: string) => setStatuses((m) => ({ ...m, [name]: text })), []);
   const otherJob = !!currentJob && currentJob.id !== cardJob?.id && ["queued", "running", "waiting", "stopping"].includes(currentJob.state);
   const busy = !!cardJob || otherJob;
+  const cardsRef = useRef<HTMLDivElement>(null);
+  useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
   const startAdditionalArt = useCallback(async (name: string) => {
+    // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
+    // wherever the focus would go next (PySide6 ReferencesEditor.park_focus)
+    cardsRef.current?.focus({ preventScroll: true });
     setStatus(name, CARD_WORKING_TEXT);
     try {
       // the job reads Reference sheets per character from the stored settings
@@ -745,9 +838,31 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
   }, [api, bookRef, cardJob?.id]);
   const sheets = referenceSheetsSetting(config.interactive_images_reference_sheets);
 
-  if (!bookRef) return <Section title="Character references"><p className="text-[12.5px] text-muted">Open a book in the library first.</p></Section>;
-  if (error && !refs) return <Section title="Character references"><p className="text-[12.5px] text-danger">{error}</p></Section>;
-  if (!refs) return null;
+  // the settings column's first box: Pick characters (once the book's references are loaded), then the settings
+  const whichBox = (pickRow?: React.ReactNode) => (pickRow || whichCharacters) && (
+    <section className="surface-card mb-5 overflow-hidden rounded-[12px]" data-testid="which-characters">
+      {whichCharacters && (
+        <h3 className="border-b border-hairline px-5 py-2.5 text-[12.5px] font-semibold tracking-[-0.01em] text-fg/85">
+          {whichCharacters.title}
+        </h3>
+      )}
+      <div className="divide-y divide-[var(--hairline)]">
+        {pickRow && <div className="px-5 py-3.5">{pickRow}</div>}
+        {whichCharacters?.rows}
+      </div>
+    </section>
+  );
+  if (!bookRef || (error && !refs)) {
+    return (
+      <>
+        {whichBox()}
+        <Section title="Character references">
+          {bookRef ? <p className="text-[12.5px] text-danger">{error}</p> : <p className="text-[12.5px] text-muted">Open a book in the library first.</p>}
+        </Section>
+      </>
+    );
+  }
+  if (!refs) return <>{whichBox()}</>;
   const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs.style_reference;
   const pic = (rel: string) => api.interactivePictureUrl(bookRef, rel);
   const pictureRow = (key: string) => (
@@ -760,8 +875,26 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
       </button>
     </div>
   );
+  const pickRow = (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={BTN} onClick={() => setPicking(true)}>☑ Pick characters…</button>
+        {refs.pick.picked && (
+          <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "clear_pick" })}>
+            ↺ Use Max characters again
+          </button>
+        )}
+      </div>
+      <div className="text-[12px] text-muted" data-testid="pick-state">{refs.pick.state}</div>
+    </div>
+  );
+  // Wide (the panel at least 56rem): the settings and the art style on the left, the cards on the right with
+  // their own scroll filling the window's height (PySide6's Characters splitter); narrow: one column.
   return (
-    <>
+    <div className="@container" data-testid="characters-layout">
+    <div className="grid grid-cols-1 gap-x-5 @4xl:grid-cols-[minmax(380px,2fr)_minmax(0,3fr)] @4xl:items-start">
+    <div className="min-w-0" data-testid="characters-settings-column">
+      {whichBox(pickRow)}
       <Section title="Art style" hint={refs.style_reference_hint}>
         <div className="flex flex-wrap items-center gap-3">
           <SelectDropdown label="Art style reference" value={choice} className="w-64"
@@ -793,22 +926,28 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
           {pictureRow("")}
         </div>
       </Section>
-      <Section title="Character references" hint="Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.">
-        {error && <p className="text-[12.5px] text-danger">{error}</p>}
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="button" className={BTN} onClick={() => setPicking(true)}>☑ Pick characters…</button>
-          {refs.pick.picked && (
-            <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "clear_pick" })}>
-              ↺ Use Max characters again
-            </button>
-          )}
-          <span className="text-[12px] text-muted" data-testid="pick-state">{refs.pick.state}</span>
+    </div>
+    <section className="surface-card mb-5 flex min-w-0 flex-col rounded-[12px] p-5 @4xl:sticky @4xl:top-0 @4xl:h-[calc(100vh-170px)] @4xl:min-h-[420px]"
+      data-testid="characters-cards-column">
+        <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">Character references</div>
+        <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">
+          Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.
         </div>
         {picking && (
           <PickCharactersModal pool={refs.pick.pool} onClose={() => setPicking(false)}
             onSave={(names) => { setPicking(false); void edit({ folder: bookRef, action: "set_pick", names }); }} />
         )}
-        <div className="space-y-1.5" data-testid="character-cards">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <input aria-label="New character" className={`${FIELD} w-60`} placeholder="Character name" value={newName} onChange={(e) => setNewName(e.target.value)} />
+          <button type="button" className={BTN} disabled={!newName.trim()}
+            onClick={() => { const n = newName.trim(); setNewName(""); void edit({ folder: bookRef, action: "add_character", name: n }); }}>
+            Add character
+          </button>
+        </div>
+        {error && <p className="mt-2 text-[12.5px] text-danger">{error}</p>}
+        {/* the cards' own scroll on wide windows; focusable only so a card button that turns off can park the focus */}
+        <div ref={cardsRef} tabIndex={-1} className="mt-3 min-h-0 flex-1 space-y-1.5 outline-none [overflow-anchor:none] @4xl:overflow-y-auto @4xl:pr-1"
+          data-testid="character-cards">
           {refs.characters.map((c) => (
             <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
               onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic} onView={view}
@@ -823,20 +962,14 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
             <div className="mt-2 flex justify-end"><button type="button" className={BTN} onClick={() => setViewing(null)}>Close</button></div>
           </Modal>
         )}
-        <div className="flex items-center gap-2">
-          <input aria-label="New character" className={`${FIELD} w-60`} placeholder="Character name" value={newName} onChange={(e) => setNewName(e.target.value)} />
-          <button type="button" className={BTN} disabled={!newName.trim()}
-            onClick={() => { const n = newName.trim(); setNewName(""); void edit({ folder: bookRef, action: "add_character", name: n }); }}>
-            Add character
-          </button>
-        </div>
-      </Section>
-    </>
+    </section>
+    </div>
+    </div>
   );
 }
 
 /** The Interactive Images editors (PySide6 interactive_images_dialogs.py) for the settings sub-section. */
-export function InteractiveImagesPanel() {
+export function InteractiveImagesPanel({ whichCharacters }: { whichCharacters?: WhichCharacters } = {}) {
   const api = useSettings((s) => s.api);
   const { config, setValue } = useSettings();
   const bookRef = useBookRef();
@@ -850,7 +983,7 @@ export function InteractiveImagesPanel() {
             onChange={(v) => setValue("interactive_images_tts", v)} />
         </div>
       </Section>
-      <InteractiveReferencesEditor api={api} bookRef={bookRef} />
+      <InteractiveReferencesEditor api={api} bookRef={bookRef} whichCharacters={whichCharacters} />
       <InteractiveStylesEditor api={api} />
       <InteractivePromptsEditor api={api} />
     </div>

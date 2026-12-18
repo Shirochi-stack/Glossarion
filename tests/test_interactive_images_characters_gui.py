@@ -757,7 +757,8 @@ def test_a_finished_job_keeps_the_scroll_position(book):
     editor.setAttribute(Qt.WA_DontShowOnScreen, True)
     editor.resize(900, 420)
     editor.show()
-    _app().processEvents()
+    for _ in range(3):   # the cards' wrapping rows settle their height after their first resize
+        _app().processEvents()
     bar = editor.scroll.verticalScrollBar()
     assert bar.maximum() > 0, "the cards should not all fit"
     cards = dict(editor._cards)
