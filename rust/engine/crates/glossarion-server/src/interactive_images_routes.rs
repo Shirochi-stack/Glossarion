@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use glossarion_translator::interactive_css as css;
 use glossarion_translator::interactive_images as ii;
+use glossarion_translator::interactive_images_art as art;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,8 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/references", post(references_route))
         .route("/api/interactive-images/references/edit", post(references_edit_route))
         .route("/api/interactive-images/additional-art", post(additional_art_route))
+        .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
+        .route("/api/interactive-images/gallery", post(gallery_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
         .route("/api/interactive-images/placeholders", get(placeholders_route))
@@ -131,6 +134,77 @@ fn book_entries(st: &AppState, folder: &str, out: &Path, cfg: &Map<String, Value
     ii::merge_linked_entries(entries, ii::load_relations_tracker(cfg, out).as_ref())
 }
 
+/// A card's pictures in its order, each with its label and what its menu offers.
+fn card_pictures(refs: &ii::References, name: &str) -> Vec<Value> {
+    let pictures = refs.character_pictures(name);
+    let count = pictures.len();
+    pictures
+        .iter()
+        .enumerate()
+        .map(|(i, (rel, drawn))| {
+            let first = *drawn && refs.is_first_sheet(name, rel);
+            let choices: Vec<Value> = if *drawn {
+                refs.sheet_parent_choices(name, rel).into_iter().map(|(r, l)| json!({"rel": r, "label": l})).collect()
+            } else {
+                Vec::new()
+            };
+            json!({
+                "rel": rel,
+                "drawn": drawn,
+                "label": refs.picture_display_label(rel),
+                "name": refs.picture_name(rel),
+                "title": refs.picture_title(name, rel, Some((i + 1, count))),
+                "first_sheet": first,
+                "parent": if *drawn { refs.sheet_parent_picture(name, rel) } else { None },
+                "parent_choices": choices,
+                "can_left": i > 0,
+                "can_right": i + 1 < count,
+            })
+        })
+        .collect()
+}
+
+/// The gallery (PySide6 InteractiveImagesGalleryDialog): the book's chapter pictures, then the
+/// characters' pictures (the Chapter filter's "Reference sheets"), with the filters' choices.
+fn gallery_json(out: &Path, refs: &ii::References) -> Value {
+    let mut items = art::gallery_images(out);
+    items.extend(art::gallery_reference_sheets(out, refs));
+    let mut chapters: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items.iter().filter(|i| !i.is_sheet()) {
+        if seen.insert(item.key.clone()) {
+            chapters.push(json!({"key": item.key, "label": format!("Ch. {}", item.chapter_number)}));
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut folded = HashSet::new();
+    for n in items.iter().flat_map(|i| i.characters.iter()) {
+        let n = ii::norm_space(n);
+        if !n.is_empty() && folded.insert(n.to_lowercase()) {
+            names.push(n);
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    json!({
+        "items": items.iter().map(|i| json!({
+            "id": i.id,
+            "key": i.key,
+            "chapter": i.chapter_number,
+            "index": i.index,
+            "file": i.file,
+            "characters": i.characters,
+            "caption": i.caption(),
+            "kind": i.kind,
+            "label": i.label,
+            "prompt": i.prompt,
+        })).collect::<Vec<_>>(),
+        "chapters": chapters,
+        "characters": names,
+        "sheets_key": art::GALLERY_SHEETS_KEY,
+        "sheets_label": art::GALLERY_SHEETS_LABEL,
+    })
+}
+
 fn references_json(
     out: &Path,
     source: &Path,
@@ -172,6 +246,15 @@ fn references_json(
                 // the reference sheet each drawn picture is ("" = not a sheet, a picture drawn before them)
                 "drawn_sheets": drawn.iter().map(|rel| refs.sheet_info(rel).map(|i| i.label.clone()).unwrap_or_default()).collect::<Vec<_>>(),
                 "drawn_images": drawn,
+                // every picture in the card's order (the order you set) with what its menu and the
+                // viewer offer: the label (your name, else the sheet's), Regenerate sheet from…'s
+                // choices (never a cycle; none for the first sheet), Move left / right
+                "pictures": card_pictures(refs, &name),
+                // ↶ Undo art / ↷ Redo art and their tooltips
+                "can_undo": refs.can_undo_art(&name),
+                "can_redo": refs.can_redo_art(&name),
+                "undo_tip": refs.art_undo_tooltip(&name, None),
+                "redo_tip": refs.art_redo_tooltip(&name, None),
                 // Add additional art: shown with drawn art; the sheets it would draw for each
                 // Reference sheets per character value (index 0 = 1 sheet), so the card follows
                 // the setting as it is changed
@@ -245,7 +328,8 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
 }
 
 /// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
-/// remove_character, set_style_book, set_pick, clear_pick, set_narrator, set_priority). Answers with the references after the edit.
+/// remove_character, set_style_book, set_pick, clear_pick, set_narrator, set_priority, and the art
+/// edits of [`art_edit`]). Answers with the references after the edit.
 async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -266,7 +350,17 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
             }
             "add_image" => {
                 let path = PathBuf::from(text("path"));
-                refs.add_reference_image(&out, &path, character.as_deref()).map_err(|e| e.to_string())?;
+                match character.as_deref() {
+                    // a character's own image is one art undo step
+                    Some(who) => {
+                        let out2 = out.clone();
+                        refs.art_change(&out, who, art::ART_STEP_ADD_OWN, |r| r.add_reference_image(&out2, &path, Some(who)))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    None => {
+                        refs.add_reference_image(&out, &path, None).map_err(|e| e.to_string())?;
+                    }
+                }
             }
             "remove_image" => {
                 let rel = text("rel");
@@ -311,7 +405,7 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 let value = body.get("value").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
                 refs.set_character_priority(&who, value);
             }
-            other => return Err(format!("Unknown action '{other}'")),
+            other => art_edit(&out, &mut refs, other, &body)?,
         }
         refs.save(&out).map_err(|e| e.to_string())?;
         Ok(references_json(&out, &source, &refs, &cfg, &entries))
@@ -321,6 +415,127 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "References edit failed"),
+    }
+}
+
+/// The picture `rel` of the character `name` (`body`), checked: a safe path on that card.
+fn card_picture(refs: &ii::References, body: &Value, name_key: &str, rel_key: &str) -> Result<(String, String), String> {
+    let name = body.get(name_key).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let rel = body.get(rel_key).and_then(Value::as_str).unwrap_or("").to_string();
+    if name.is_empty() {
+        return Err("A character name is needed".into());
+    }
+    safe_rel(&rel).ok_or("Invalid picture")?;
+    if !refs.character_pictures(&name).iter().any(|(r, _)| *r == rel) {
+        return Err(format!("That picture is not one of {name}'s pictures"));
+    }
+    Ok((refs.char_key(&name), rel))
+}
+
+/// The art edits of a card, the viewer and the gallery, each one art undo step (PySide6 card
+/// picture menu): delete_picture (`name`, `rel`, or `pictures`: `[{name, rel}]` from the gallery),
+/// rename_picture (`text`; '' restores the label), move_picture (`delta` -1 / +1), set_picture_order
+/// (`rels`, a drag), undo_art and redo_art.
+fn art_edit(out: &Path, refs: &mut ii::References, action: &str, body: &Value) -> Result<(), String> {
+    match action {
+        "delete_picture" => {
+            let list: Vec<Value> = match body.get("pictures").and_then(Value::as_array) {
+                Some(items) => items.clone(),
+                None => vec![body.clone()],
+            };
+            let checked: Vec<(String, String)> =
+                list.iter().map(|item| card_picture(refs, item, "name", "rel")).collect::<Result<_, _>>()?;
+            for (name, rel) in checked {
+                refs.delete_picture(out, &name, &rel);
+            }
+        }
+        "rename_picture" => {
+            let (name, rel) = card_picture(refs, body, "name", "rel")?;
+            let text = body.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            refs.art_change(out, &name, art::ART_STEP_RENAME, |r| r.rename_picture(&rel, &text));
+        }
+        "move_picture" => {
+            let (name, rel) = card_picture(refs, body, "name", "rel")?;
+            let delta = body.get("delta").and_then(Value::as_i64).unwrap_or(0).signum();
+            refs.art_change(out, &name, art::ART_STEP_REORDER, |r| r.move_picture(&name, &rel, delta));
+        }
+        "set_picture_order" => {
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Err("A character name is needed".into());
+            }
+            let rels: Vec<String> = body
+                .get("rels")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            let key = refs.char_key(&name);
+            refs.art_change(out, &key, art::ART_STEP_REORDER, |r| r.set_picture_order(&key, &rels));
+        }
+        "undo_art" | "redo_art" => {
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Err("A character name is needed".into());
+            }
+            let done = if action == "undo_art" { refs.undo_art(out, &name) } else { refs.redo_art(out, &name) };
+            if done.is_none() {
+                return Err(if action == "undo_art" { "Nothing to undo" } else { "Nothing to redo" }.into());
+            }
+        }
+        other => return Err(format!("Unknown action '{other}'")),
+    }
+    Ok(())
+}
+
+/// A card picture's **Regenerate sheet** (`folder`, `name`, `rel`) or **Regenerate sheet from…**
+/// (`parent`: the drawn sheet to draw it from, stored as its parent): the card's job (working…, Stop).
+async fn regenerate_sheet_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let (folder, name, rel) = (text("folder"), text("name"), text("rel"));
+    let parent = Some(text("parent")).filter(|p| !p.is_empty());
+    if name.is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
+    }
+    if safe_rel(&rel).is_none() || parent.as_deref().is_some_and(|p| safe_rel(p).is_none()) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid picture");
+    }
+    // checked before the job starts: a drawn sheet of the card, and a parent that is offered
+    if let Ok((out, _)) = book_output(&st, &folder) {
+        let refs = ii::References::load(&out);
+        if !refs.character_images(&name).1.contains(&rel) {
+            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("That picture is not a reference sheet of {name}"));
+        }
+        if let Some(p) = &parent {
+            if !refs.sheet_parent_choices(&name, &rel).iter().any(|(r, _)| r == p) {
+                return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "That sheet cannot be the one it is drawn from");
+            }
+        }
+    }
+    match st.jobs.submit_regenerate_sheet_job(folder, name, rel, parent) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// The gallery's pictures (`folder`): the chapter pictures and the characters' pictures.
+async fn gallery_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (out, _) = book_output(&st2, &folder)?;
+        Ok(gallery_json(&out, &ii::References::load(&out)))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Gallery failed"),
     }
 }
 
@@ -679,6 +894,58 @@ mod tests {
         assert_eq!(card("Tomas")["priority"], 0);
         assert_eq!(card("Mira")["drawn_sheets"], json!(["uniform", "uniform + headband"]));
         assert_eq!(card("Mira")["drawn_images"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_art_edits_are_undoable_steps_and_the_card_lists_its_pictures_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let profile = r#"{"appearance": {"hair": "silver"}, "outfits": [{"name": "uniform", "clothes": "blazer", "shoes": "", "accessories": ["headband"], "when": ""}, {"name": "armour", "clothes": "plate", "shoes": "", "accessories": [], "when": ""}], "accessories": [{"item": "headband", "worn_on": "head", "when": ""}], "comment": ""}"#;
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", profile);
+        let plan = ii::sheet_plan(profile, None);
+        let mut rels = Vec::new();
+        for (order, sheet) in plan.iter().enumerate() {
+            let rel = refs.add_generated_image(out, "Mira", format!("{order}").as_bytes(), "png").unwrap();
+            refs.record_sheet(&rel, sheet, order);
+            rels.push(rel);
+        }
+        art_edit(out, &mut refs, "rename_picture", &json!({"name": "mira", "rel": rels[2], "text": "Plate"})).unwrap();
+        art_edit(out, &mut refs, "move_picture", &json!({"name": "Mira", "rel": rels[2], "delta": -1})).unwrap();
+        let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
+        let card = v["characters"][0].clone();
+        let pics = card["pictures"].as_array().unwrap();
+        assert_eq!(pics[1]["rel"], rels[2].as_str());
+        assert_eq!(pics[1]["label"], "Plate");
+        assert_eq!(pics[1]["title"], "Mira — Plate (2 / 3)");
+        assert_eq!(pics[0]["first_sheet"], true);
+        assert_eq!(pics[0]["parent_choices"], json!([]));
+        assert_eq!(pics[0]["can_left"], false);
+        assert_eq!(pics[2]["can_right"], false);
+        assert_eq!(pics[1]["parent"], rels[0].as_str());
+        // the dragged order, then a delete from the gallery: every edit one undo step
+        art_edit(out, &mut refs, "set_picture_order", &json!({"name": "Mira", "rels": [rels[1], rels[0]]})).unwrap();
+        art_edit(out, &mut refs, "delete_picture", &json!({"pictures": [{"name": "Mira", "rel": rels[0]}]})).unwrap();
+        assert_eq!(refs.character_pictures("Mira").len(), 2);
+        assert!(card["undo_tip"].as_str().unwrap().starts_with("Undo Reorder pictures: restore the 3 sheets from "));
+        for _ in 0..4 {
+            art_edit(out, &mut refs, "undo_art", &json!({"name": "Mira"})).unwrap();
+        }
+        assert_eq!(refs.character_pictures("Mira").into_iter().map(|(r, _)| r).collect::<Vec<_>>(), rels);
+        assert!(refs.picture_name(&rels[2]).is_empty());
+        assert_eq!(art_edit(out, &mut refs, "undo_art", &json!({"name": "Mira"})), Err("Nothing to undo".into()));
+        art_edit(out, &mut refs, "redo_art", &json!({"name": "Mira"})).unwrap();
+        assert_eq!(refs.picture_name(&rels[2]), "Plate");
+        // a picture of another card, or outside the folder, is refused
+        assert!(art_edit(out, &mut refs, "delete_picture", &json!({"name": "Tomas", "rel": rels[1]})).is_err());
+        assert!(art_edit(out, &mut refs, "rename_picture", &json!({"name": "Mira", "rel": "../x.png", "text": "x"})).is_err());
+        // the gallery lists the sheets under "Reference sheets"
+        let g = gallery_json(out, &refs);
+        assert_eq!(g["items"].as_array().unwrap().len(), 3);
+        assert!(g["items"].as_array().unwrap().iter().all(|i| i["kind"] == "sheet" && i["key"] == art::GALLERY_SHEETS_KEY));
+        assert_eq!(g["items"][2]["caption"], "Mira (Plate)");
+        assert_eq!(g["characters"], json!(["Mira"]));
+        assert_eq!(g["chapters"], json!([]));
     }
 
     #[test]
