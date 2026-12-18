@@ -1022,9 +1022,16 @@ def add_reference_names(refs, names):
 
 
 def clear_reference_character(output_dir, refs, name):
-    """Delete a character's reference images, its profile and its row."""
+    """Delete a character's reference images, its profile and its row (with its art history: names, order, chosen
+    parents, the undo / redo steps and their kept files)."""
     for rel in list((refs.get('characters') or {}).get(name, [])):
         remove_reference_image(output_dir, refs, rel)
+    for tool in (PICTURE_ORDER_KEY, SHEET_PARENTS_KEY, ART_HISTORY_KEY):
+        if name in (refs.get(tool) or {}):
+            refs[tool].pop(name)
+            if not refs[tool]:
+                refs.pop(tool)
+    prune_art_history(output_dir, refs)
     (refs.get('characters') or {}).pop(name, None)
     (refs.get('profiles') or {}).pop(name, None)
     if character_priority(refs, name):
@@ -1094,9 +1101,56 @@ def load_references(output_dir):
             if isinstance(rel, str) and isinstance(value, dict) and isinstance(value.get('id'), str):
                 sheets[rel] = {'id': value['id'], 'label': str(value.get('label') or ''),
                                'order': _int(value.get('order')) or 0}
+                if 'parent' in value and (value['parent'] is None or isinstance(value['parent'], str)):
+                    sheets[rel]['parent'] = value['parent']   # the sheet it was drawn from (None = the art style)
         if sheets:
             refs[SHEETS_KEY] = sheets
+    _load_picture_tools(data, refs)
     return refs
+
+
+def _load_picture_tools(data, refs):
+    """The pictures' names, user order, chosen parents and art undo / redo history of ``references.json`` (see
+    :data:`PICTURE_NAMES_KEY`); malformed entries are dropped."""
+    names = data.get(PICTURE_NAMES_KEY)
+    if isinstance(names, dict):
+        clean = {str(rel): ' '.join(str(text).split()) for rel, text in names.items()
+                 if isinstance(rel, str) and isinstance(text, str) and text.strip()}
+        if clean:
+            refs[PICTURE_NAMES_KEY] = clean
+    order = data.get(PICTURE_ORDER_KEY)
+    if isinstance(order, dict):
+        clean = {str(name): [str(rel) for rel in rels if isinstance(rel, str)]
+                 for name, rels in order.items() if isinstance(rels, list)}
+        clean = {name: rels for name, rels in clean.items() if rels}
+        if clean:
+            refs[PICTURE_ORDER_KEY] = clean
+    parents = data.get(SHEET_PARENTS_KEY)
+    if isinstance(parents, dict):
+        clean = {}
+        for name, chosen in parents.items():
+            if isinstance(chosen, dict):
+                chosen = {str(k): str(v) for k, v in chosen.items() if isinstance(k, str) and isinstance(v, str)}
+                if chosen:
+                    clean[str(name)] = chosen
+        if clean:
+            refs[SHEET_PARENTS_KEY] = clean
+    history = data.get(ART_HISTORY_KEY)
+    if isinstance(history, dict):
+        clean = {}
+        for name, stacks in history.items():
+            if not isinstance(stacks, dict):
+                continue
+            entry = {}
+            for side in ('undo', 'redo'):
+                steps = [step for step in stacks.get(side) or () if isinstance(step, dict)
+                         and isinstance(step.get('state'), dict)]
+                entry[side] = [{'label': str(step.get('label') or ''), 'time': str(step.get('time') or ''),
+                                'state': _clean_art_state(step['state'])} for step in steps][-ART_HISTORY_LIMIT:]
+            if entry['undo'] or entry['redo']:
+                clean[str(name)] = entry
+        if clean:
+            refs[ART_HISTORY_KEY] = clean
 
 
 #: ``references.json`` key of the glossary characters picked by hand for a profile and reference art (a list of
@@ -1615,9 +1669,11 @@ def sheet_info(refs, rel):
     return ((refs or {}).get(SHEETS_KEY) or {}).get(rel)
 
 
-def record_sheet(refs, rel, sheet, order):
-    """Remember that the drawn picture ``rel`` is ``sheet`` (``refs`` mutated)."""
-    refs.setdefault(SHEETS_KEY, {})[rel] = {'id': sheet['id'], 'label': sheet.get('label') or '', 'order': int(order)}
+def record_sheet(refs, rel, sheet, order, parent=None):
+    """Remember that the drawn picture ``rel`` is ``sheet`` (``refs`` mutated), drawn from the sheet ``parent`` (an id;
+    None = the plan's parent of ``sheet``)."""
+    refs.setdefault(SHEETS_KEY, {})[rel] = {'id': sheet['id'], 'label': sheet.get('label') or '', 'order': int(order),
+                                            'parent': parent if parent is not None else sheet.get('parent')}
 
 
 def drawn_sheet_ids(refs, name, plan=None):
@@ -1719,9 +1775,10 @@ def set_profile(refs, name, text, source='auto', now=None):
     return dict(entry)
 
 
-def character_images(refs, name):
-    """``(user images, generated images)``: the character's reference images split into the ones the user
-    added and the ones Glossarion drew (``refs['generated']``), the drawn ones in their sheet order."""
+def character_pictures(refs, name):
+    """``[(relative path, drawn)]``: every picture of ``name`` in the order its card shows them -- the order you set
+    (:data:`PICTURE_ORDER_KEY`, by dragging or Move left / right), else your own images then the sheets Glossarion
+    drew in their plan order; a picture added after you set an order comes last."""
     chars = (refs or {}).get('characters') or {}
     key = lookup_name(chars, name)
     paths = list(chars.get(key, [])) if key is not None else []
@@ -1729,14 +1786,28 @@ def character_images(refs, name):
     mine = [p for p in paths if p in drawn]
     if (refs or {}).get(SHEETS_KEY):
         mine.sort(key=lambda rel: (sheet_info(refs, rel) or {}).get('order', 0))
-    return [p for p in paths if p not in drawn], mine
+    ordered = [p for p in paths if p not in drawn] + mine
+    stored = ((refs or {}).get(PICTURE_ORDER_KEY) or {}).get(key) if key is not None else None
+    if stored:
+        listed = [p for p in dict.fromkeys(stored) if p in paths]
+        ordered = listed + [p for p in ordered if p not in listed]
+    return [(p, p in drawn) for p in ordered]
+
+
+def character_images(refs, name):
+    """``(user images, generated images)``: the character's reference images split into the ones the user
+    added and the ones Glossarion drew (``refs['generated']``), each in the card's order (:func:`character_pictures`:
+    the order you set, else the drawn ones in their sheet order)."""
+    pictures = character_pictures(refs, name)
+    return [p for p, drawn in pictures if not drawn], [p for p, drawn in pictures if drawn]
 
 
 def remove_generated_images(output_dir, refs, name):
-    """Delete the images Glossarion drew for ``name`` (the user's own stay); returns how many."""
+    """Take away the images Glossarion drew for ``name`` (the user's own stay; the files go to the art history
+    folder, :func:`retire_picture`); returns how many."""
     _user, drawn = character_images(refs, name)
     for rel in drawn:
-        remove_reference_image(output_dir, refs, rel)
+        retire_picture(output_dir, refs, rel)
     return len(drawn)
 
 
@@ -1775,8 +1846,10 @@ def add_reference_image(output_dir, refs, source, character=None, *, data=None, 
     if ext not in IMAGE_EXTENSIONS:
         ext = '.png'
     stem = _safe_stem(character) if character else 'style'
+    kept = os.path.join(folder, HISTORY_SUBFOLDER, stem)   # a name in the art history is never used again
     k = 1
-    while os.path.exists(os.path.join(folder, f"{stem}_{k}{ext}")):
+    while os.path.exists(os.path.join(folder, f"{stem}_{k}{ext}")) or os.path.exists(
+            os.path.join(kept, f"{stem}_{k}{ext}")):
         k += 1
     target = os.path.join(folder, f"{stem}_{k}{ext}")
     if data is not None:
@@ -1816,6 +1889,17 @@ def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
         refs[SHEETS_KEY].pop(rel)
         if not refs[SHEETS_KEY]:
             refs.pop(SHEETS_KEY)
+    if rel in (refs.get(PICTURE_NAMES_KEY) or {}):
+        refs[PICTURE_NAMES_KEY].pop(rel)
+        if not refs[PICTURE_NAMES_KEY]:
+            refs.pop(PICTURE_NAMES_KEY)
+    for key, rels in list((refs.get(PICTURE_ORDER_KEY) or {}).items()):
+        if rel in rels:
+            rels[:] = [p for p in rels if p != rel]
+            if not rels:
+                refs[PICTURE_ORDER_KEY].pop(key)
+    if PICTURE_ORDER_KEY in refs and not refs[PICTURE_ORDER_KEY]:
+        refs.pop(PICTURE_ORDER_KEY)
     if delete_file and changed:
         try:
             os.remove(os.path.join(interactive_dir(output_dir), rel))
@@ -1824,14 +1908,530 @@ def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
     return changed
 
 
+# ---------------------------------------------------------------------------------------------
+# A character's pictures: names, order, sheet parents, delete, and the art undo / redo history
+# ---------------------------------------------------------------------------------------------
+
+#: ``references.json``: ``{relative path: the name you gave the picture}`` (Rename sheet…). It replaces the sheet's
+#: generated label in the tooltips, the viewer, the gallery and the "Name (label)" reference lines; it stays with the
+#: sheet when it is redrawn, and an empty name brings the generated label back
+PICTURE_NAMES_KEY = 'picture_names'
+#: ``{character: [relative paths]}``: the order you set (drag in the card's picture strip, Move left / right); absent
+#: = your own images, then the drawn sheets in their plan order. Sheets sent per character takes the first ones
+PICTURE_ORDER_KEY = 'picture_order'
+#: ``{character: {sheet id: the sheet id it is drawn from}}``: the parent chosen with Regenerate sheet from… (every
+#: later Regenerate sheet and Add additional art of that sheet draws it from there)
+SHEET_PARENTS_KEY = 'sheet_parents'
+#: ``{character: {'undo': [step], 'redo': [step]}}``; a step is ``{'label', 'time' (ISO), 'state'}``, ``state`` the
+#: character's art before the change (:func:`art_state`)
+ART_HISTORY_KEY = 'art_history'
+#: the art steps kept per character (an older one, and the files only it kept, are removed)
+ART_HISTORY_LIMIT = 10
+#: ``Interactive_Images/references/history/<character>/``: the pictures an art change replaced or deleted
+HISTORY_SUBFOLDER = 'history'
+
+#: the ``steps`` item of a card's **Regenerate sheet** (one drawn sheet redrawn from its parent)
+REGENERATE_SHEET_STEP = 'sheet'
+REGENERATE_SHEET_LABEL = "Regenerate sheet"
+REGENERATE_SHEET_FROM_LABEL = "Regenerate sheet from…"
+RENAME_SHEET_LABEL = "Rename sheet…"
+DELETE_SHEET_LABEL = "Delete sheet…"
+MOVE_LEFT_LABEL = "Move left"
+MOVE_RIGHT_LABEL = "Move right"
+UNDO_ART_LABEL = "↶ Undo art"
+REDO_ART_LABEL = "↷ Redo art"
+#: the undo step names of the art changes (the card buttons' tooltips say which one they undo / redo)
+ART_STEP_GENERATE = "Generate art"
+ART_STEP_REGENERATE = "Regenerate art"
+ART_STEP_ADDITIONAL = ADDITIONAL_ART_LABEL
+ART_STEP_REPLACE = "Replace art"
+ART_STEP_SHEET = "Regenerate sheet"
+ART_STEP_DELETE = "Delete sheet"
+ART_STEP_REORDER = "Reorder pictures"
+ART_STEP_RENAME = "Rename sheet"
+ART_STEP_ADD_OWN = "Add own image"
+#: the longest picture name kept
+MAX_PICTURE_NAME = 120
+
+
+def _char_key(refs, name):
+    """The ``characters`` key of ``name`` (its spelling there), else the name as typed."""
+    key = lookup_name((refs or {}).get('characters') or {}, name)
+    return key if key is not None else _norm_space(name)
+
+
+def picture_name(refs, rel):
+    """The name you gave the picture ``rel`` ('' = none)."""
+    return ((refs or {}).get(PICTURE_NAMES_KEY) or {}).get(rel, '')
+
+
+def picture_label(refs, rel):
+    """The picture's label: the name you gave it, else its sheet's generated label (outfit and accessories); ''
+    for your own image or a picture drawn before there were sheets."""
+    return picture_name(refs, rel) or (sheet_info(refs, rel) or {}).get('label') or ''
+
+
+def picture_display_label(refs, rel):
+    """:func:`picture_label`, else "reference sheet" (a drawn picture) or "your image" (the viewer and gallery)."""
+    label = picture_label(refs, rel)
+    if label:
+        return label
+    return "reference sheet" if rel in set((refs or {}).get('generated') or ()) else "your image"
+
+
+def picture_caption(refs, name, rel):
+    """A gallery tile: ``<character> (<label>)``."""
+    return f"{name} ({picture_display_label(refs, rel)})"
+
+
+def picture_title(refs, name, rel, index=None, count=None):
+    """The viewer's title: ``<character> — <label> (n / m)``."""
+    text = f"{name} — {picture_display_label(refs, rel)}"
+    return text + (f" ({index} / {count})" if index is not None and count else '')
+
+
+def rename_picture(refs, rel, text):
+    """Give the picture ``rel`` your own name (``text``; spaces collapsed, at most :data:`MAX_PICTURE_NAME`
+    characters); an empty text removes it (the generated label is back). Returns the label now shown."""
+    text = ' '.join(str(text or '').split())[:MAX_PICTURE_NAME]
+    names = refs.setdefault(PICTURE_NAMES_KEY, {})
+    if text:
+        names[rel] = text
+    else:
+        names.pop(rel, None)
+    if not names:
+        refs.pop(PICTURE_NAMES_KEY, None)
+    return picture_label(refs, rel)
+
+
+def set_picture_order(refs, name, rels):
+    """Store the card order of ``name``'s pictures (``rels``; a picture left out keeps its place after them).
+    Returns True when the order changed. Parents and sheet entries are untouched."""
+    current = [rel for rel, _drawn in character_pictures(refs, name)]
+    wanted = [rel for rel in dict.fromkeys(rels or ()) if rel in current]
+    wanted += [rel for rel in current if rel not in wanted]
+    if wanted == current:
+        return False
+    refs.setdefault(PICTURE_ORDER_KEY, {})[_char_key(refs, name)] = wanted
+    return True
+
+
+def replace_picture(refs, name, old, new):
+    """The picture ``new`` (a redraw of ``old``) takes ``old``'s place in the order you set and its name."""
+    key = _char_key(refs, name)
+    order = (refs.get(PICTURE_ORDER_KEY) or {}).get(key)
+    if order and old in order:
+        order[:] = [p for p in order if p != new]
+        order[order.index(old)] = new
+    names = refs.get(PICTURE_NAMES_KEY) or {}
+    if old in names:
+        names[new] = names.pop(old)
+
+
+def can_move_picture(refs, name, rel, delta):
+    """Whether Move left (``delta`` -1) / Move right (+1) moves ``rel``."""
+    order = [p for p, _drawn in character_pictures(refs, name)]
+    if rel not in order:
+        return False
+    return 0 <= order.index(rel) + int(delta) < len(order)
+
+
+def move_picture(refs, name, rel, delta):
+    """Move ``rel`` ``delta`` places in its card's order (Move left -1 / right +1). Returns True when it moved."""
+    order = [p for p, _drawn in character_pictures(refs, name)]
+    if not can_move_picture(refs, name, rel, delta):
+        return False
+    index = order.index(rel)
+    order.insert(index + int(delta), order.pop(index))
+    return set_picture_order(refs, name, order)
+
+
+def _sheet_graph(refs, name):
+    """``(plan, {drawn picture: sheet id}, {sheet id: parent sheet id or None})``: the profile's whole plan
+    (:func:`sheet_plan`, uncapped), the drawn sheets' ids (:func:`planned_drawn_sheets`; another drawn picture by its
+    entry) and the parents -- the plan's, a drawn sheet's recorded one, then the ones you chose (never for the first
+    sheet, the one drawn from the art style)."""
+    plan = sheet_plan(profile_text(refs, name))
+    ids = {rel: sheet_id for sheet_id, rel in planned_drawn_sheets(refs, name, plan).items()}
+    first = plan[0]['id'] if plan else ''
+    parents = {sheet['id']: sheet['parent'] for sheet in plan}
+    for rel in character_images(refs, name)[1]:
+        info = sheet_info(refs, rel)
+        sheet_id = ids.setdefault(rel, info['id'] if info else first)
+        if sheet_id not in parents:
+            parents[sheet_id] = info.get('parent') if info else None
+    chosen = ((refs or {}).get(SHEET_PARENTS_KEY) or {}).get(_char_key(refs, name)) or {}
+    for sheet_id, parent in chosen.items():
+        if parents.get(sheet_id) is not None and parent in parents and parent != sheet_id:
+            parents[sheet_id] = parent
+    return plan, ids, parents
+
+
+def _reaches(parents, start, target):
+    """Whether following the parents up from ``start`` reaches ``target`` (``start`` itself counts)."""
+    seen, current = set(), start
+    while current is not None and current not in seen:
+        if current == target:
+            return True
+        seen.add(current)
+        current = parents.get(current)
+    return False
+
+
+def picture_sheet_id(refs, name, rel):
+    """The sheet id of a drawn picture of ``name`` (None for your own image)."""
+    return _sheet_graph(refs, name)[1].get(rel)
+
+
+def is_first_sheet(refs, name, rel):
+    """Whether the drawn picture ``rel`` is the sheet drawn from the art style (it has no parent sheet)."""
+    _plan, ids, parents = _sheet_graph(refs, name)
+    return rel in ids and parents.get(ids[rel]) is None
+
+
+def sheet_parent_picture(refs, name, rel):
+    """The drawn picture ``rel`` is drawn from (its parent sheet's picture), or None (the first sheet, or the parent is
+    not on hand)."""
+    _plan, ids, parents = _sheet_graph(refs, name)
+    parent = parents.get(ids.get(rel))
+    if parent is None:
+        return None
+    return next((other for other, sheet_id in ids.items() if sheet_id == parent and other != rel), None)
+
+
+def sheet_parent_choices(refs, name, rel):
+    """``[(picture, label)]``: what **Regenerate sheet from…** offers for the drawn sheet ``rel`` -- the character's
+    other drawn sheets in card order, without the ones drawn from ``rel`` (directly or further down: a cycle). Empty
+    for the first sheet (drawn from the art style) and for your own image."""
+    _plan, ids, parents = _sheet_graph(refs, name)
+    sheet_id = ids.get(rel)
+    if sheet_id is None or parents.get(sheet_id) is None:
+        return []
+    out = []
+    for other, drawn in character_pictures(refs, name):
+        other_id = ids.get(other)
+        if not drawn or other == rel or other_id is None or other_id == sheet_id or _reaches(parents, other_id,
+                                                                                           sheet_id):
+            continue
+        out.append((other, picture_display_label(refs, other)))
+    return out
+
+
+def set_sheet_parent(refs, name, rel, parent_rel):
+    """Make the drawn sheet ``parent_rel`` the parent of the drawn sheet ``rel`` (stored, :data:`SHEET_PARENTS_KEY`).
+    Raises ValueError when :func:`sheet_parent_choices` does not offer it (the first sheet, a cycle, not a drawn
+    sheet of ``name``). Returns the parent's sheet id."""
+    if parent_rel not in [other for other, _label in sheet_parent_choices(refs, name, rel)]:
+        raise ValueError(f"{parent_rel} cannot be the sheet {rel} is drawn from")
+    _plan, ids, _parents = _sheet_graph(refs, name)
+    refs.setdefault(SHEET_PARENTS_KEY, {}).setdefault(_char_key(refs, name), {})[ids[rel]] = ids[parent_rel]
+    info = sheet_info(refs, rel)
+    if info is not None:
+        info['parent'] = ids[parent_rel]
+    return ids[parent_rel]
+
+
+def sheet_parents(refs, name):
+    """``{sheet id: parent sheet id or None}`` of ``name``'s sheets, the chosen parents applied (the runner)."""
+    return _sheet_graph(refs, name)[2]
+
+
+def sheet_for_picture(refs, name, rel):
+    """``(sheet, order)`` of the drawn picture ``rel``: its sheet of the profile's whole plan (:func:`sheet_plan`) with
+    its place there, else (a profile edited since) a sheet made from its entry (no outfit text: the request's
+    ``{sheet_outfit}`` line is left out). None for your own image."""
+    plan, ids, parents = _sheet_graph(refs, name)
+    sheet_id = ids.get(rel)
+    if sheet_id is None:
+        return None
+    for index, sheet in enumerate(plan):
+        if sheet['id'] == sheet_id:
+            return sheet, index
+    info = sheet_info(refs, rel) or {}
+    return ({'id': sheet_id, 'outfit': {}, 'outfit_text': '', 'accessories': [], 'parent': parents.get(sheet_id),
+             'label': info.get('label') or '', 'any_accessories': False}, int(info.get('order') or 0))
+
+
+def history_dir(output_dir, name):
+    """The folder an art change of ``name`` keeps the replaced and deleted pictures in."""
+    return os.path.join(interactive_dir(output_dir), REFERENCES_SUBFOLDER, HISTORY_SUBFOLDER, _safe_stem(name))
+
+
+def _picture_owner(refs, rel):
+    for key, paths in ((refs or {}).get('characters') or {}).items():
+        if rel in paths:
+            return key
+    return None
+
+
+def _move_file(source, folder):
+    if not os.path.isfile(source):
+        return
+    os.makedirs(folder, exist_ok=True)
+    try:
+        os.replace(source, os.path.join(folder, os.path.basename(source)))
+    except OSError:
+        pass
+
+
+def retire_picture(output_dir, refs, rel, name=None):
+    """Take the picture ``rel`` off its character (``refs`` mutated, as :func:`remove_reference_image`) and move its
+    file into the art history folder (:func:`history_dir`), where undo finds it. Returns whether it was listed."""
+    owner = _picture_owner(refs, rel) or name
+    changed = remove_reference_image(output_dir, refs, rel, delete_file=False)
+    if changed and owner:
+        _move_file(os.path.join(interactive_dir(output_dir), rel), history_dir(output_dir, owner))
+    return changed
+
+
+def art_state(refs, name):
+    """What an art undo step restores of ``name``: ``{'pictures', 'generated', 'sheets', 'names', 'order',
+    'parents'}`` -- the picture list, which of them Glossarion drew, their sheet entries and names, the order you
+    set and the parents you chose. JSON-ready (kept in ``references.json``)."""
+    refs = refs or {}
+    key = _char_key(refs, name)
+    paths = list((refs.get('characters') or {}).get(key) or [])
+    generated = set(refs.get('generated') or ())
+    sheets = refs.get(SHEETS_KEY) or {}
+    names = refs.get(PICTURE_NAMES_KEY) or {}
+    return {'pictures': paths, 'generated': [p for p in paths if p in generated],
+            'sheets': {p: dict(sheets[p]) for p in paths if p in sheets},
+            'names': {p: names[p] for p in paths if p in names},
+            'order': list((refs.get(PICTURE_ORDER_KEY) or {}).get(key) or []),
+            'parents': dict((refs.get(SHEET_PARENTS_KEY) or {}).get(key) or {})}
+
+
+def _clean_art_state(state):
+    def strings(value):
+        return [str(v) for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    def mapping(value):
+        return {str(k): v for k, v in value.items() if isinstance(k, str)} if isinstance(value, dict) else {}
+    return {'pictures': strings(state.get('pictures')), 'generated': strings(state.get('generated')),
+            'sheets': {k: dict(v) for k, v in mapping(state.get('sheets')).items() if isinstance(v, dict)},
+            'names': {k: v for k, v in mapping(state.get('names')).items() if isinstance(v, str)},
+            'order': strings(state.get('order')),
+            'parents': {k: v for k, v in mapping(state.get('parents')).items() if isinstance(v, str)}}
+
+
+def _set_or_drop(refs, key, name, value):
+    if value:
+        refs.setdefault(key, {})[name] = value
+    else:
+        (refs.get(key) or {}).pop(name, None)
+        if key in refs and not refs[key]:
+            refs.pop(key)
+
+
+def _apply_art_state(output_dir, refs, name, state):
+    """Make ``name``'s art ``state`` (:func:`art_state`): the pictures it no longer has go to the history folder,
+    the ones it has again come back from there."""
+    key = _char_key(refs, name)
+    current = art_state(refs, key)
+    folder = interactive_dir(output_dir)
+    kept = history_dir(output_dir, key)
+    wanted = set(state['pictures'])
+    for rel in current['pictures']:
+        if rel not in wanted:
+            _move_file(os.path.join(folder, rel), kept)
+    root = os.path.join(folder, REFERENCES_SUBFOLDER, HISTORY_SUBFOLDER)
+    for rel in state['pictures']:
+        target = os.path.join(folder, rel)
+        if os.path.exists(target):
+            continue
+        base = os.path.basename(rel)
+        found = os.path.join(kept, base)
+        if not os.path.isfile(found) and os.path.isdir(root):
+            found = next((os.path.join(root, sub, base) for sub in sorted(os.listdir(root))
+                          if os.path.isfile(os.path.join(root, sub, base))), found)
+        if os.path.isfile(found):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.replace(found, target)
+    refs.setdefault('characters', {})[key] = list(state['pictures'])
+    old = set(current['pictures'])
+    refs['generated'] = [p for p in refs.get('generated') or () if p not in old] + list(state['generated'])
+    for store, part in ((SHEETS_KEY, 'sheets'), (PICTURE_NAMES_KEY, 'names')):
+        entries = {p: v for p, v in (refs.get(store) or {}).items() if p not in old}
+        entries.update({p: (dict(v) if isinstance(v, dict) else v) for p, v in state[part].items()})
+        if entries:
+            refs[store] = entries
+        else:
+            refs.pop(store, None)
+    _set_or_drop(refs, PICTURE_ORDER_KEY, key, list(state['order']))
+    _set_or_drop(refs, SHEET_PARENTS_KEY, key, dict(state['parents']))
+
+
+def _now_iso(now=None):
+    import datetime
+    return now or datetime.datetime.now().isoformat(timespec='seconds')
+
+
+def _history(refs, name, create=False):
+    key = _char_key(refs, name)
+    if create:
+        return refs.setdefault(ART_HISTORY_KEY, {}).setdefault(key, {'undo': [], 'redo': []})
+    return ((refs or {}).get(ART_HISTORY_KEY) or {}).get(key)
+
+
+def _drop_empty_history(refs, name):
+    key = _char_key(refs, name)
+    entry = (refs.get(ART_HISTORY_KEY) or {}).get(key)
+    if entry is not None and not entry.get('undo') and not entry.get('redo'):
+        refs[ART_HISTORY_KEY].pop(key)
+        if not refs[ART_HISTORY_KEY]:
+            refs.pop(ART_HISTORY_KEY)
+
+
+def push_art_step(output_dir, refs, name, label, before, now=None):
+    """Record an art change of ``name`` as one undo step (``label``; ``before`` its :func:`art_state` before the
+    change): the redo steps go, at most :data:`ART_HISTORY_LIMIT` steps stay, and the kept files nothing refers to
+    any more are deleted. Nothing is recorded when the art did not change. Returns True when a step was added."""
+    if before == art_state(refs, name):
+        return False
+    history = _history(refs, name, create=True)
+    history['undo'].append({'label': str(label or ''), 'time': _now_iso(now), 'state': before})
+    del history['undo'][:-ART_HISTORY_LIMIT]
+    history['redo'] = []
+    prune_art_history(output_dir, refs)
+    return True
+
+
+def art_change(output_dir, refs, name, label, change, now=None):
+    """Run ``change()`` (it edits ``name``'s art in ``refs``) as one undo step (:func:`push_art_step`); returns what
+    ``change`` returned."""
+    before = art_state(refs, name)
+    result = change()
+    push_art_step(output_dir, refs, name, label, before, now)
+    return result
+
+
+def _step_back(output_dir, refs, name, take, give, now=None):
+    history = _history(refs, name)
+    if not history or not history.get(take):
+        return None
+    step = history[take].pop()
+    current = art_state(refs, name)
+    _apply_art_state(output_dir, refs, name, step['state'])
+    history[give].append({'label': step['label'], 'time': _now_iso(now), 'state': current})
+    del history[give][:-ART_HISTORY_LIMIT]
+    _drop_empty_history(refs, name)
+    prune_art_history(output_dir, refs)
+    return step['label']
+
+
+def undo_art(output_dir, refs, name, now=None):
+    """**↶ Undo art**: put ``name``'s art back as it was before its last art change (pictures, names, order,
+    parents); the change can be redone. Returns the step's label, or None when there is nothing to undo."""
+    return _step_back(output_dir, refs, name, 'undo', 'redo', now)
+
+
+def redo_art(output_dir, refs, name, now=None):
+    """**↷ Redo art**: make the last undone art change of ``name`` again. Returns its label, or None."""
+    return _step_back(output_dir, refs, name, 'redo', 'undo', now)
+
+
+def can_undo_art(refs, name):
+    return bool((_history(refs, name) or {}).get('undo'))
+
+
+def can_redo_art(refs, name):
+    return bool((_history(refs, name) or {}).get('redo'))
+
+
+def _time_text(iso, today=None):
+    import datetime
+    try:
+        when = datetime.datetime.fromisoformat(str(iso))
+    except ValueError:
+        return str(iso or '')
+    today = today or datetime.date.today()
+    return when.strftime('%H:%M') if when.date() == today else when.strftime('%Y-%m-%d %H:%M')
+
+
+def _art_step_tooltip(verb, step, today=None):
+    state = step['state']
+    count, drawn = len(state['pictures']), len(state['generated'])
+    when = _time_text(step['time'], today)
+    if not count:
+        return f"{verb} {step['label']}: back to no pictures, as at {when}"
+    noun = ("sheet" if count == 1 else "sheets") if drawn == count else ("picture" if count == 1 else "pictures")
+    return f"{verb} {step['label']}: restore the {count} {noun} from {when}"
+
+
+def art_undo_tooltip(refs, name, today=None):
+    """**↶ Undo art**'s tooltip: which change it undoes and what it restores ("Undo Regenerate art: restore the 4
+    sheets from 21:15")."""
+    history = _history(refs, name) or {}
+    if not history.get('undo'):
+        return "Nothing to undo"
+    return _art_step_tooltip("Undo", history['undo'][-1], today)
+
+
+def art_redo_tooltip(refs, name, today=None):
+    """**↷ Redo art**'s tooltip ("Redo Regenerate art: restore the 4 sheets from 21:20")."""
+    history = _history(refs, name) or {}
+    if not history.get('redo'):
+        return "Nothing to redo"
+    return _art_step_tooltip("Redo", history['redo'][-1], today)
+
+
+def prune_art_history(output_dir, refs):
+    """Delete the kept files (:func:`history_dir`) that no undo / redo step and no character refers to any more."""
+    if not output_dir:
+        return
+    root = os.path.join(interactive_dir(output_dir), REFERENCES_SUBFOLDER, HISTORY_SUBFOLDER)
+    if not os.path.isdir(root):
+        return
+    wanted = set()
+    for stacks in ((refs or {}).get(ART_HISTORY_KEY) or {}).values():
+        for side in ('undo', 'redo'):
+            for step in stacks.get(side) or ():
+                wanted.update(os.path.basename(rel) for rel in step['state']['pictures'])
+    for sub in os.listdir(root):
+        folder = os.path.join(root, sub)
+        if not os.path.isdir(folder):
+            continue
+        for base in os.listdir(folder):
+            if base not in wanted:
+                try:
+                    os.remove(os.path.join(folder, base))
+                except OSError:
+                    pass
+        try:
+            if not os.listdir(folder):
+                os.rmdir(folder)
+        except OSError:
+            pass
+
+
+def delete_picture(output_dir, refs, name, rel, now=None):
+    """**Delete sheet…**: take one picture off ``name`` as an undo step (the file is kept for undo). A deleted
+    drawn sheet counts as missing again (Add additional art may draw it). Returns True when it was deleted."""
+    return art_change(output_dir, refs, name, ART_STEP_DELETE, lambda: retire_picture(output_dir, refs, rel, name), now)
+
+
+def picture_delete_confirmation(pictures):
+    """The one question before pictures are deleted (``pictures``: ``[(character, label)]``; the card, the viewer and
+    the gallery)."""
+    pictures = list(pictures or ())
+    if len(pictures) == 1:
+        name, label = pictures[0]
+        return (f"Delete {name}'s picture \"{label}\"?\n"
+                f"↶ Undo art on {name}'s card brings it back.")
+    return (f"Delete {len(pictures)} character pictures?\n"
+            "↶ Undo art on each character's card brings them back.")
+
+
 def select_references(refs, scene_characters, max_refs, sheets_sent=None):
     """``[(name, relative path)]`` for one image: the first image of each scene character (plan order), then
     each one's second image, and so on up to ``max_refs``; the remaining slots take the style references in
     order (name ``None``).
 
-    A character's images are the user's own, then the reference sheets Glossarion drew in their plan order, at
-    most ``sheets_sent`` of them (None = all). When a character has more than one drawn sheet, each sheet's name
-    is "<name> (<sheet>)" (the sheet's outfit and accessories) for its reference line."""
+    A character's images are in its card's order (:func:`character_pictures`: the order you set, else your own
+    images then the reference sheets Glossarion drew in their plan order), with at most ``sheets_sent`` of the drawn
+    sheets (None = all; the first ones in that order). When a character has more than one drawn sheet, each sheet's
+    name is "<name> (<sheet>)" (the sheet's outfit and accessories) for its reference line; a picture you named is
+    "<name> (<your name>)"."""
     max_refs = max(0, int(max_refs or 0))
     chars = (refs or {}).get('characters') or {}
     lists = []
@@ -1839,13 +2439,17 @@ def select_references(refs, scene_characters, max_refs, sheets_sent=None):
         key = name if name in chars else lookup_name(chars, name)
         if key is None:
             continue
-        user, drawn = character_images(refs, key)
-        labelled = len(drawn) > 1
-        if sheets_sent is not None:
-            drawn = drawn[:max(0, int(sheets_sent))]
-        entries = [(name, rel) for rel in user]
-        for rel in drawn:
-            label = (sheet_info(refs, rel) or {}).get('label') if labelled else ''
+        pictures = character_pictures(refs, key)
+        labelled = sum(1 for _rel, drawn in pictures if drawn) > 1
+        cap = None if sheets_sent is None else max(0, int(sheets_sent))
+        entries, sent = [], 0
+        for rel, drawn in pictures:
+            if drawn:
+                if cap is not None and sent >= cap:
+                    continue
+                sent += 1
+            label = picture_name(refs, rel) or (
+                (sheet_info(refs, rel) or {}).get('label') if drawn and labelled else '')
             entries.append((f"{name} ({label})" if label else name, rel))
         if entries:
             lists.append((name, entries))
@@ -2722,17 +3326,45 @@ PROMPT_MIGRATIONS_KEY = 'interactive_images_prompt_migrations'
 SHEETS_PRIORITY_MIGRATION = 'sheets_priority'
 
 
-def prompt_migration_pending(config):
+#: 2026-12: the ``sheet_outfit_bare`` placeholder text's old default (no accessories at all) becomes the new one (the
+#: accessories the character wears in the attached art-style pictures stay)
+SHEET_ACCESSORIES_MIGRATION = 'sheet_outfit_accessories'
+
+
+def prompt_migration_pending(config, migration=SHEETS_PRIORITY_MIGRATION):
     done = (config or {}).get(PROMPT_MIGRATIONS_KEY)
-    return not (isinstance(done, list) and SHEETS_PRIORITY_MIGRATION in done)
+    return not (isinstance(done, list) and migration in done)
 
 
-def mark_prompt_migration_done(config):
+def mark_prompt_migration_done(config, migration=SHEETS_PRIORITY_MIGRATION):
     done = config.get(PROMPT_MIGRATIONS_KEY)
     done = list(done) if isinstance(done, list) else []
-    if SHEETS_PRIORITY_MIGRATION not in done:
-        done.append(SHEETS_PRIORITY_MIGRATION)
+    if migration not in done:
+        done.append(migration)
     config[PROMPT_MIGRATIONS_KEY] = done
+
+
+def upgrade_sheet_outfit_bare(text):
+    """A stored ``sheet_outfit_bare`` text that is exactly the old default becomes the new default; an edited
+    text stays."""
+    return _SHEET_OUTFIT_BARE_TEXT if text == OLD_SHEET_OUTFIT_BARE_TEXT else text
+
+
+def migrate_placeholder_texts(config):
+    """The one-time placeholder text migration (:data:`SHEET_ACCESSORIES_MIGRATION`): a stored ``sheet_outfit_bare``
+    equal to the old default is replaced by the new default, then the migration is marked done (a later copy of the
+    old text, typed by you, stays). Idempotent. Returns True when a stored text changed."""
+    if not isinstance(config, dict) or not prompt_migration_pending(config, SHEET_ACCESSORIES_MIGRATION):
+        return False
+    stored = config.get(PLACEHOLDER_TEXTS_KEY)
+    changed = False
+    if isinstance(stored, dict) and stored.get('sheet_outfit_bare') == OLD_SHEET_OUTFIT_BARE_TEXT:
+        stored = dict(stored)
+        stored['sheet_outfit_bare'] = _SHEET_OUTFIT_BARE_TEXT
+        config[PLACEHOLDER_TEXTS_KEY] = stored
+        changed = True
+    mark_prompt_migration_done(config, SHEET_ACCESSORIES_MIGRATION)
+    return changed
 
 
 #: the art style default before 9.15.33: "clean line art, cel shading" contradicted an attached art-style picture
@@ -2881,7 +3513,11 @@ _PROFILE_LINE_TEXT = '{name}: {profile}'
 _NARRATOR_LINE_TEXT = '{name} tells the story: "I" and "my" in the passages are {name}.'
 # owner-approved wording (2026-12-18)
 _PRIORITY_CHARACTERS_TEXT = 'Show these characters in more of the pictures, most important first: {names}.'
-_SHEET_OUTFIT_BARE_TEXT = '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.'
+# owner-approved wording (2026-12-18): the accessories the character wears in the attached art-style pictures stay
+_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this character wears in the attached art-style pictures: '
+                           'no other mask, goggles, glasses, headband, hat or jewellery.')
+#: the ``sheet_outfit_bare`` default before 2026-12-18 (:data:`SHEET_ACCESSORIES_MIGRATION` replaces a stored copy)
+OLD_SHEET_OUTFIT_BARE_TEXT = '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.'
 _SHEET_OUTFIT_WITH_TEXT = '{outfit}, wearing {accessories}.'
 _SUBJECT_TEXTS = {
     'characters': '',
@@ -2965,7 +3601,10 @@ def stored_placeholder_texts(config):
     if not isinstance(stored, dict):
         return {}
     known = {item['name'] for item in placeholder_text_defs()} - {'reference_line'}
-    return {str(k): v for k, v in stored.items() if str(k) in known and isinstance(v, str)}
+    texts = {str(k): v for k, v in stored.items() if str(k) in known and isinstance(v, str)}
+    if 'sheet_outfit_bare' in texts and prompt_migration_pending(config, SHEET_ACCESSORIES_MIGRATION):
+        texts['sheet_outfit_bare'] = upgrade_sheet_outfit_bare(texts['sheet_outfit_bare'])   # not migrated yet
+    return texts
 
 
 def placeholder_text(source, name):
@@ -4261,6 +4900,8 @@ class InteractiveImagesProfiles(_profiles_base()):
         if self._migrate and isinstance(getattr(owner, 'config', None), dict):
             mark_prompt_migration_done(owner.config)
         self._migrate = False
+        # the placeholder texts' one-time migration (the sheet_outfit_bare default), marked done in the same config
+        migrate_placeholder_texts(getattr(owner, 'config', None))
 
     def _clean_set(self, value, fallback):
         cleaned = super()._clean_set(value, fallback)

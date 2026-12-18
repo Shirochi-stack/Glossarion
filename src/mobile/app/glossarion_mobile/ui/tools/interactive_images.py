@@ -178,8 +178,9 @@ class InteractiveImagesProfileSource(ReviewProfileSource):
     def persisted_keys(self, profiles: Any) -> tuple:
         """Also the one-time prompt migration's mark (``PROMPT_MIGRATIONS_KEY``): opening the profiles migrates the
         saved prompts once (the ``{priority_characters}`` / ``{sheet_outfit}`` lines); without the mark written back
-        a line the user removed would come back at the next open."""
-        return (*super().persisted_keys(profiles), _core().PROMPT_MIGRATIONS_KEY)
+        a line the user removed would come back at the next open. The placeholder texts go too: the same opening
+        migrates a stored ``sheet_outfit_bare`` that is the old default."""
+        return (*super().persisted_keys(profiles), _core().PROMPT_MIGRATIONS_KEY, _core().PLACEHOLDER_TEXTS_KEY)
 
 
 def interactive_styles_controls(ctx: Any, *, key: str = "ix-styles-row") -> list:

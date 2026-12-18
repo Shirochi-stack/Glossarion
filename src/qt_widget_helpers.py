@@ -63,6 +63,84 @@ ARROW_STYLE = ("QPushButton { background: #444; color: white; border-radius: 4px
                "QPushButton:hover { background: #666; }")
 
 
+def wrapped_tooltip_html(text, width=430):
+    """Wrap plain tooltip text while preserving line breaks and literal tags (the Glossary Manager's tooltips;
+    :func:`install_wrapped_tooltips` shows every plain tooltip of a window this way)."""
+    if not text:
+        return ""
+    safe_text = html.escape(str(text)).replace("\n", "<br>")
+    return (
+        "<qt><p style='white-space: normal; margin: 0; "
+        f"width: {int(width)}px;'>{safe_text}</p></qt>"
+    )
+
+
+#: a plain tooltip longer than this many characters (on any line) is shown wrapped; a shorter one stays as it is
+WRAP_TOOLTIP_AFTER = 80
+
+
+def tooltip_needs_wrap(text):
+    """Whether :func:`install_wrapped_tooltips` wraps ``text``: plain text (rich text is left alone) with a line longer
+    than :data:`WRAP_TOOLTIP_AFTER` characters."""
+    text = str(text or '')
+    if not text or text.lstrip()[:1] == '<':   # rich text (Qt's own test: a tag at the start)
+        return False
+    return any(len(line) > WRAP_TOOLTIP_AFTER for line in str(text).splitlines())
+
+
+def tooltip_text_at(widget, pos):
+    """The tooltip text a tooltip event at ``pos`` of ``widget`` shows: a menu's action, an item view's item (its
+    viewport), else the widget's own."""
+    from PySide6.QtWidgets import QAbstractItemView, QMenu
+    if isinstance(widget, QMenu):
+        action = widget.actionAt(pos)
+        return action.toolTip() if action is not None and widget.toolTipsVisible() else ''
+    view = widget.parentWidget()
+    if isinstance(view, QAbstractItemView) and widget is view.viewport():
+        index = view.indexAt(pos)
+        return str(index.data(Qt.ToolTipRole) or '') if index.isValid() else ''
+    return widget.toolTip()
+
+
+class _WrappedTooltips(QObject):
+    """The filter of :func:`install_wrapped_tooltips`, on a window and every widget in it (a widget added later gets
+    it when it is added): a long plain tooltip is shown wrapped."""
+
+    def watch(self, widget):
+        widget.installEventFilter(self)
+        for child in widget.findChildren(QWidget):
+            child.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind == QEvent.ChildAdded:
+            child = event.child()
+            if isinstance(child, QWidget):
+                self.watch(child)
+            return False
+        if kind != QEvent.ToolTip or not isinstance(obj, QWidget):
+            return False
+        try:
+            text = tooltip_text_at(obj, event.pos())
+        except RuntimeError:
+            return False
+        if not tooltip_needs_wrap(text):
+            return False
+        QToolTip.showText(event.globalPos(), wrapped_tooltip_html(text), obj)
+        return True
+
+
+def install_wrapped_tooltips(window):
+    """Show every long plain-text tooltip of ``window`` (its widgets, item views' items and menus' actions, also the
+    ones set or added later) wrapped like :func:`wrapped_tooltip_html`; rich-text tooltips are left as they are.
+    Returns the filter (kept by ``window``)."""
+    if window is None:
+        return None
+    wrapper = _WrappedTooltips(window)
+    wrapper.watch(window)
+    return wrapper
+
+
 def style_combo(combo, extra=""):
     """The app's dropdown look: the Halgakos icon as the arrow (``review_dialog._halgakos_arrow_style``, as on the
     Glossary Manager's "Earlier relations shown"), and the mouse wheel does not change the choice. (Moved here

@@ -1068,12 +1068,50 @@ class GalleryImage:
     aspect_ratio: str = ''
     media: str = 'image'       # 'image' | 'gif'
     video: str = ''            # the kept clip's full path (GIF mode; '' = none on disk)
+    kind: str = 'image'        # 'image' (a chapter picture) | 'sheet' (a character's picture: GALLERY_SHEETS_KEY)
+    label: str = ''            # a sheet's label (the name you gave it, else its outfit; "your image" ...)
 
     @property
     def caption(self):
-        """``Ch. 12 · A, B`` (the card text)."""
+        """``Ch. 12 · A, B`` (the card text); a character's picture: ``<character> (<sheet label>)``."""
+        if self.kind == 'sheet':
+            return f"{self.character} ({self.label})"
         names = ', '.join(self.characters)
         return f"Ch. {self.chapter_number}" + (f" · {names}" if names else "")
+
+    @property
+    def is_sheet(self):
+        return self.kind == 'sheet'
+
+    @property
+    def character(self):
+        """A sheet's character ('' for a chapter picture)."""
+        return self.characters[0] if self.kind == 'sheet' and self.characters else ''
+
+
+#: the gallery's Chapter filter item of the characters' pictures (reference sheets and your own images); its
+#: ``key`` on those items
+GALLERY_SHEETS_KEY = '__reference_sheets__'
+GALLERY_SHEETS_LABEL = "Reference sheets"
+GALLERY_SHEET_NO_CHAPTER = "A reference sheet has no chapter"
+GALLERY_SHEET_NO_FIX = "Use Regenerate sheet on the card for reference sheets"
+
+
+def gallery_reference_sheets(output_dir, refs=None):
+    """The characters' pictures (each card's, in card order: :func:`core.character_pictures`) as gallery items
+    (``kind`` 'sheet', ``key`` :data:`GALLERY_SHEETS_KEY`, ``file`` the picture's relative path, ``index`` its place
+    on the card), characters sorted case-insensitively; a missing file is left out."""
+    refs = refs if refs is not None else core.load_references(output_dir)
+    folder = core.interactive_dir(output_dir)
+    out = []
+    for name in sorted((refs.get('characters') or {}), key=str.casefold):
+        for index, (rel, _drawn) in enumerate(core.character_pictures(refs, name), 1):
+            full = os.path.join(folder, rel)
+            if not os.path.isfile(full):
+                continue
+            out.append(GalleryImage(f"{GALLERY_SHEETS_KEY}|{rel}", GALLERY_SHEETS_KEY, 0, '', index, rel, full,
+                                    [name], kind='sheet', label=core.picture_display_label(refs, rel)))
+    return out
 
 
 def gallery_images(model):
@@ -1120,6 +1158,8 @@ def gallery_chapters(items):
     """``[(chapter key, label)]`` of the chapters that have images (the chapter filter)."""
     seen, out = set(), []
     for item in items or ():
+        if getattr(item, 'kind', 'image') == 'sheet':
+            continue
         if item.key not in seen:
             seen.add(item.key)
             title = f" {item.chapter_title}" if item.chapter_title else ''
@@ -1129,10 +1169,13 @@ def gallery_chapters(items):
 
 def gallery_filter(items, character='', chapter_key=''):
     """The images with ``character`` in the scene (case-insensitive; '' = any) in chapter ``chapter_key``
-    ('' = any)."""
+    ('' = any chapter picture; :data:`GALLERY_SHEETS_KEY` = only the characters' pictures, which no other choice
+    lists)."""
     wanted = ' '.join(str(character or '').split()).casefold()
     out = []
     for item in items or ():
+        if (getattr(item, 'kind', 'image') == 'sheet') != (chapter_key == GALLERY_SHEETS_KEY):
+            continue
         if chapter_key and item.key != chapter_key:
             continue
         if wanted and wanted not in {' '.join(n.split()).casefold() for n in item.characters}:
