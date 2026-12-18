@@ -2095,6 +2095,13 @@ class CharacterCard(QFrame):
         self.entry.setWordWrap(True)
         self.entry.setStyleSheet("color: #9aa0a6; font-size: 9pt; background: transparent;")
         column.addWidget(self.entry)
+        self.entry_more = QLabel("")
+        self.entry_more.setStyleSheet("font-size: 9pt; background: transparent;")
+        self.entry_more.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.entry_more.linkActivated.connect(self._toggle_entry)
+        column.addWidget(self.entry_more)
+        self._entry_text = ""
+        self._entry_open = False
 
         body = QHBoxLayout()
         self.profile = QPlainTextEdit()
@@ -2145,6 +2152,22 @@ class CharacterCard(QFrame):
     def set_status(self, text):
         self.status.setText(text)
 
+    def _show_entry(self):
+        """The glossary text, cut to a couple of lines behind **Read more** (a merged character has a line per
+        other name)."""
+        text = self._entry_text
+        shown = bool(text) and text != self.name   # a bare name adds nothing
+        short, cut = core.entry_preview(text)
+        self.entry.setText(text if self._entry_open else short)
+        self.entry.setVisible(shown)
+        link = "Show less" if self._entry_open else "Read more"
+        self.entry_more.setText(f'<a href="toggle" style="color: #5a9fd4;">{link}</a>')
+        self.entry_more.setVisible(shown and cut)
+
+    def _toggle_entry(self, _href=None):
+        self._entry_open = not self._entry_open
+        self._show_entry()
+
     def refresh(self, refs, entry_text, note, draft):
         """Show ``refs`` (the book's references) for this character; ``draft`` is the unsaved profile text the
         user typed (None = none)."""
@@ -2154,8 +2177,9 @@ class CharacterCard(QFrame):
         self.narrator_cb.blockSignals(True)
         self.narrator_cb.setChecked(core.is_narrator(refs, self.name))
         self.narrator_cb.blockSignals(False)
-        self.entry.setText(entry_text)
-        self.entry.setVisible(bool(entry_text) and entry_text != self.name)   # a bare name adds nothing
+        if entry_text != self._entry_text:
+            self._entry_text, self._entry_open = entry_text, False
+        self._show_entry()
         self.profile.blockSignals(True)
         self.profile.setPlainText(draft if draft is not None else (profile['text'] if profile else ''))
         self.profile.blockSignals(False)

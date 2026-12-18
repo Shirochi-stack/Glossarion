@@ -236,6 +236,34 @@ def test_the_characters_menu_picks_characters_and_can_go_back_to_the_cap(book, q
         editor.deleteLater()
 
 
+def test_entry_preview_keeps_two_lines_and_240_characters():
+    assert core.entry_preview("Mira: a keeper") == ("Mira: a keeper", False)
+    assert core.entry_preview("a\nb") == ("a\nb", False)
+    assert core.entry_preview("a\nb\nc") == ("a\nb…", True)
+    assert core.entry_preview("x" * 300) == ("x" * 240 + "…", True)
+    assert core.entry_preview("") == ("", False)
+
+
+def test_a_cards_long_glossary_text_is_cut_behind_read_more(book, qt_cleanup):
+    editor = _editor(book)
+    try:
+        card = editor._cards['Mira']
+        long = "\n".join(["Mira: A lantern keeper", "Lamp Girl: her nickname", "The Keeper: her title"])
+        card.refresh(editor.refs, long, "", None)
+        assert card.entry.text() == "Mira: A lantern keeper\nLamp Girl: her nickname…"
+        assert not card.entry_more.isHidden() and "Read more" in card.entry_more.text()
+        card.entry_more.linkActivated.emit("toggle")
+        assert card.entry.text() == long and "Show less" in card.entry_more.text()
+        card.refresh(editor.refs, long, "", None)   # a refresh keeps it open
+        assert card.entry.text() == long
+        card.entry_more.linkActivated.emit("toggle")
+        assert card.entry.text().endswith("…")
+        card.refresh(editor.refs, "Mira: A lantern keeper", "", None)   # one line: nothing to hide
+        assert card.entry.text() == "Mira: A lantern keeper" and card.entry_more.isHidden()
+    finally:
+        editor.deleteLater()
+
+
 def test_cancel_keeps_the_book_without_a_pick(book, qt_cleanup):
     editor = _editor(book)
     try:

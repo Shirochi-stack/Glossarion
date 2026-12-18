@@ -114,6 +114,29 @@ def _find(control, key):
     return None
 
 
+def test_a_long_glossary_text_is_cut_behind_read_more(tmp_path):
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            mira = screen.refs_list.controls[0]
+            assert _find(mira, "ix-ref-glossary-more-Mira").visible is False   # one short line: nothing to hide
+            long = "\n".join(["Mira: A lantern keeper", "Lamp Girl: her nickname", "The Keeper: her title"])
+            text, more = screen._entry_controls("Mira", long)
+            assert text.value == "Mira: A lantern keeper\nLamp Girl: her nickname…"
+            assert more.visible and more.content == "Read more"
+            more.on_click(None)
+            assert text.value == long and more.content == "Show less"
+            more.on_click(None)
+            assert text.value.endswith("…") and more.content == "Read more"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
 def test_the_references_tab_is_the_characters_tab_and_the_old_link_still_opens_it(tmp_path):
     from glossarion_mobile.ui.router import parse_route
     from glossarion_mobile.ui.tools import interactive_images as ix

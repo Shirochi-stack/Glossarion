@@ -112,6 +112,7 @@ fn references_json(
     cfg: &Map<String, Value>,
     entries: &[ii::GEntry],
 ) -> Value {
+    let s = ii::Settings::from_map(cfg);
     let characters: Vec<Value> = refs
         .characters
         .iter()
@@ -135,6 +136,8 @@ fn references_json(
                 "narrator": refs.is_narrator(&name),
                 // the card's "no appearance given" (PySide6 profile_state_text)
                 "appearance_unspecified": ii::appearance_unspecified(&profile.map(|p| p.text.clone()).unwrap_or_default()),
+                // the card's glossary text (PySide6 character_entry_text: a line per linked name)
+                "entry": ii::character_entry_text(entries, &name, &s),
             })
         })
         .collect();
@@ -144,7 +147,6 @@ fn references_json(
         .collect();
     let style_book = ii::book_style_image(out, refs, Some(source))
         .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
-    let s = ii::Settings::from_map(cfg);
     // Pick characters (PySide6 / Flet): every glossary entry of any type, ticked when it gets a
     // profile and art now (the pick, or the filter and Max characters)
     let ticked: Vec<String> = ii::selected_glossary_reference_characters(entries, &s, refs);

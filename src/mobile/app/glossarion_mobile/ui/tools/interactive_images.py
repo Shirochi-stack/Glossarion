@@ -1365,6 +1365,7 @@ class InteractiveImagesScreen(Screen):
         self.glossary_entries: list = []
         self.glossary_file: Optional[str] = None
         self.drafts: dict = {}
+        self.entries_open: set = set()   # cards whose glossary text is opened with Read more
         self.thumbs: dict = {}
         self.working = set()
         self.card_states: dict = {}
@@ -1696,9 +1697,7 @@ class InteractiveImagesScreen(Screen):
             ft.Row(pictures, scroll=ft.ScrollMode.AUTO, spacing=6, key=f"ix-ref-pictures-{name}")
             if pictures else ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                      color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{name}"),
-            ft.Text(entry, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
-                    max_lines=4, overflow=ft.TextOverflow.ELLIPSIS, visible=bool(entry),
-                    key=f"ix-ref-glossary-{name}"),
+            *self._entry_controls(name, entry),
             profile_field, state,
             ft.Row([
                 button("💾 Save", f"ix-ref-save-{name}", lambda n=name: self.ctx.spawn(self.save_profile(n)),
@@ -1718,6 +1717,34 @@ class InteractiveImagesScreen(Screen):
             ], wrap=True, spacing=6, run_spacing=2),
         ], spacing=4, tight=True), padding=ft.Padding.symmetric(horizontal=10, vertical=8),
             bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{name}")
+
+    def _entry_controls(self, name: str, entry: str) -> list:
+        """The card's glossary text cut to a couple of lines, with **Read more** / **Show less** (a merged
+        character has a line per other name)."""
+        short, cut = _core().entry_preview(entry)
+        opened = name in self.entries_open
+        text = ft.Text(entry if opened else short, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                       color=ft.Colors.ON_SURFACE_VARIANT, visible=bool(entry), key=f"ix-ref-glossary-{name}")
+        more = ft.TextButton(content="Show less" if opened else "Read more", visible=cut,
+                             key=f"ix-ref-glossary-more-{name}",
+                             style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=0, vertical=0)))
+
+        def toggle(_e: Any = None) -> None:
+            if name in self.entries_open:
+                self.entries_open.discard(name)
+            else:
+                self.entries_open.add(name)
+            opened_now = name in self.entries_open
+            text.value = entry if opened_now else short
+            more.content = "Show less" if opened_now else "Read more"
+            try:
+                text.update()
+                more.update()
+            except Exception:  # noqa: BLE001 - not on a page (host tests)
+                pass
+
+        more.on_click = toggle
+        return [text, more]
 
     def open_reference_image(self, rel: str, name: str = "") -> Any:
         """Tap a thumbnail: the picture at full size (the chapter Gallery's viewer)."""
