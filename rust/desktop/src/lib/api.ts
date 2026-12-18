@@ -516,11 +516,18 @@ export interface InteractiveCharacter {
   appearance_unspecified?: boolean;
   /** The glossary text the requests get: the character's line plus one per same-character linked name. */
   entry?: string;
+  /** The glossary gender ("Female", "Male"…), '' when none is given or the entries disagree. */
+  gender?: string;
+  /** The folded card's picture: the first of the user's own, else the first drawn one. */
+  thumb?: string | null;
+  /** `<size>-<change time>` of that picture ('' when it cannot be read), for the picture URL's cache. */
+  thumb_version?: string | null;
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
 export interface InteractivePick {
-  pool: Array<{ name: string; kind: string; ticked: boolean }>;
+  /** `gender`: the glossary gender ("Female"…), '' = unknown. */
+  pool: Array<{ name: string; kind: string; ticked: boolean; gender?: string }>;
   /** The book has a pick (Max characters is not used). */
   picked: boolean;
   /** The line beside the button ("Picked by you: 2 of 30 glossary entries …"). */
@@ -1441,10 +1448,13 @@ export class Api {
       method: "POST",
       body: JSON.stringify(body),
     });
-  /** A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. */
-  interactivePictureUrl = (folder: string, rel: string, book = false): string =>
+  /**
+   * A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. `version`
+   * (the file's size and change time) lets the webview keep the picture until the file changes.
+   */
+  interactivePictureUrl = (folder: string, rel: string, book = false, version = ""): string =>
     this.assetUrl(
-      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}${book ? "&book=1" : ""}`,
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}${book ? "&book=1" : ""}${version ? `&v=${encodeURIComponent(version)}` : ""}`,
     ) ?? "";
   builtinStylePictureUrl = (value: string): string =>
     this.assetUrl(`/api/interactive-images/picture?builtin=${encodeURIComponent(value)}`) ?? "";

@@ -1923,13 +1923,17 @@ pub fn merge_linked_entries(entries: Vec<GEntry>, tracker: Option<&Value>) -> Ve
     let mut entries = entries;
     let keys: Vec<String> = entries.iter().map(|e| links::tracker_key(&e.raw)).collect();
     let mut removed = vec![false; entries.len()];
+    let mut rows_of: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        rows_of.entry(k.as_str()).or_default().push(i);
+    }
     for g in &groups {
         let mut rows: Vec<usize> = Vec::new();
         for k in std::iter::once(&g.main).chain(g.aliases.iter()) {
             if k.is_empty() {
                 continue;
             }
-            rows.extend((0..entries.len()).filter(|&i| !removed[i] && keys[i] == *k));
+            rows.extend(rows_of.get(k.as_str()).into_iter().flatten().copied().filter(|&i| !removed[i]));
         }
         let Some(&host) = rows.first() else { continue };
         let host_key = keys[host].clone();
@@ -1992,29 +1996,137 @@ pub fn entry_letters(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphabetic()).count()
 }
 
+/// An entry's translated name, raw name and aliases: single-spaced, case-folded, each once, no empty ones.
+fn entry_spellings(e: &GEntry) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in std::iter::once(&e.translated).chain(std::iter::once(&e.raw)).chain(e.aliases.iter()) {
+        let s = fold(&norm_space(s));
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The glossary entries whose translated name, raw name or alias is `name` (case-insensitive). For
+/// many names, ask a [`SpellingIndex`] instead: this reads the whole glossary each time.
 pub fn character_entries<'a>(entries: &'a [GEntry], name: &str) -> Vec<&'a GEntry> {
     let folded = fold(&norm_space(name));
-    entries
-        .iter()
-        .filter(|e| {
-            std::iter::once(&e.translated)
-                .chain(std::iter::once(&e.raw))
-                .chain(e.aliases.iter())
-                .map(|s| norm_space(s))
-                .any(|s| !s.is_empty() && fold(&s) == folded)
-        })
-        .collect()
+    if folded.is_empty() {
+        return Vec::new();
+    }
+    entries.iter().filter(|e| entry_spellings(e).contains(&folded)).collect()
+}
+
+/// `{folded spelling: entries in glossary order}` of a glossary, built once (PySide6 `_spelling_index`).
+/// Asking [`character_entries`] once per name re-read the whole glossary every time: a book with a
+/// thousand entries and a few hundred picks froze Pick characters.
+pub struct SpellingIndex<'a> {
+    entries: &'a [GEntry],
+    by_spelling: HashMap<String, Vec<usize>>,
+    /// `{folded name part: entries}` for [`SpellingIndex::spellings`], built when first asked.
+    parts: std::cell::OnceCell<HashMap<String, Vec<usize>>>,
+}
+
+impl<'a> SpellingIndex<'a> {
+    pub fn new(entries: &'a [GEntry]) -> Self {
+        let mut by_spelling: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            for s in entry_spellings(e) {
+                by_spelling.entry(s).or_default().push(i);
+            }
+        }
+        Self { entries, by_spelling, parts: std::cell::OnceCell::new() }
+    }
+
+    fn indices(&self, name: &str) -> &[usize] {
+        self.by_spelling.get(&fold(&norm_space(name))).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// [`character_entries`] of `name`.
+    pub fn entries_of(&self, name: &str) -> Vec<&'a GEntry> {
+        let entries = self.entries;
+        self.indices(name).iter().map(|&i| &entries[i]).collect()
+    }
+
+    /// Every folded spelling of `name`'s glossary entries, its own included.
+    fn name_spellings(&self, name: &str) -> HashSet<String> {
+        let mut out: HashSet<String> = HashSet::from([fold(name)]);
+        for e in self.entries_of(name) {
+            out.extend(entry_spellings(e));
+        }
+        out
+    }
+
+    /// [`character_spellings`] of `name`.
+    pub fn spellings(&self, name: &str) -> Vec<String> {
+        let found = self.indices(name);
+        let full = norm_space(name);
+        let mut spellings = vec![full.clone()];
+        for &i in found {
+            for alias in &self.entries[i].aliases {
+                let alias = norm_space(alias);
+                if !alias.is_empty() && entry_letters(&alias) >= 1 && !spellings.contains(&alias) {
+                    spellings.push(alias);
+                }
+            }
+        }
+        // a name part another entry shares is no spelling of this character
+        let parts = self.parts.get_or_init(|| {
+            let mut parts: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, e) in self.entries.iter().enumerate() {
+                for t in std::iter::once(&e.translated).chain(e.aliases.iter()) {
+                    for p in name_parts(t) {
+                        if entry_letters(&p) >= 3 {
+                            let rows = parts.entry(fold(&p)).or_default();
+                            if rows.last() != Some(&i) {
+                                rows.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+            parts
+        });
+        let taken = |p: &str| parts.get(&fold(p)).is_some_and(|rows| rows.iter().any(|i| !found.contains(i)));
+        let parts_of_name = name_parts(&full);
+        if parts_of_name.len() > 1 {
+            for p in parts_of_name {
+                if entry_letters(&p) >= 3 && !taken(&p) && !spellings.contains(&p) {
+                    spellings.push(p);
+                }
+            }
+        }
+        spellings.into_iter().filter(|s| !s.is_empty()).collect()
+    }
+
+    /// [`character_entry_text`] of `name`.
+    pub fn entry_text(&self, name: &str, s: &Settings) -> String {
+        entry_text_of(&self.entries_of(name), name, s)
+    }
+
+    /// [`entry_gender`] of `name`.
+    pub fn gender(&self, name: &str) -> String {
+        gender_of(&self.entries_of(name))
+    }
+}
+
+/// The words of a name (split at spaces and hyphens).
+fn name_parts(t: &str) -> Vec<String> {
+    norm_space(t).split(|c: char| c.is_whitespace() || c == '-').filter(|p| !p.is_empty()).map(String::from).collect()
 }
 
 /// The characters of `references.json` that the glossary does not have under any spelling.
 pub fn hand_added_names(refs: &References, entries: &[GEntry]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if refs.characters.is_empty() {
+        return out;
+    }
+    let index = SpellingIndex::new(entries);
+    let mut seen: HashSet<String> = HashSet::new();
     for (name, _) in &refs.characters {
         let name = norm_space(name);
-        if !name.is_empty()
-            && character_entries(entries, &name).is_empty()
-            && out.iter().all(|o| fold(o) != fold(&name))
-        {
+        if !name.is_empty() && index.indices(&name).is_empty() && seen.insert(fold(&name)) {
             out.push(name);
         }
     }
@@ -2025,8 +2137,9 @@ pub fn hand_added_names(refs: &References, entries: &[GEntry]) -> Vec<String> {
 /// aliases point at it. Character rows first; hand-added characters map to themselves.
 pub fn glossary_name_map(entries: &[GEntry], refs: &References) -> Vec<(String, String)> {
     let mut names: Vec<(String, String)> = Vec::new();
-    let add = |k: String, v: String, names: &mut Vec<(String, String)>| {
-        if !k.is_empty() && !names.iter().any(|(x, _)| *x == k) {
+    let mut known: HashSet<String> = HashSet::new();
+    let mut add = |k: String, v: String, names: &mut Vec<(String, String)>| {
+        if !k.is_empty() && known.insert(k.clone()) {
             names.push((k, v));
         }
     };
@@ -2050,17 +2163,19 @@ pub fn glossary_name_map(entries: &[GEntry], refs: &References) -> Vec<(String, 
 /// Display names of the glossary's characters (`{character_names}`), then the hand-added ones.
 pub fn character_names(entries: &[GEntry], refs: &References) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for e in entries {
         if !e.is_character_row() {
             continue;
         }
         let n = e.display();
-        if !n.is_empty() && !out.contains(&n) {
+        if !n.is_empty() && seen.insert(n.clone()) {
             out.push(n);
         }
     }
+    let folded: HashSet<String> = out.iter().map(|o| fold(o)).collect();
     for n in hand_added_names(refs, entries) {
-        if !out.iter().any(|o| fold(o) == fold(&n)) {
+        if !folded.contains(&fold(&n)) {
             out.push(n);
         }
     }
@@ -2112,22 +2227,49 @@ fn pick_pool_names(entries: &[GEntry]) -> Vec<String> {
 /// name or an alias of its entry (a pick survives a changed translated name), in the order of `names`.
 pub fn picked_among(entries: &[GEntry], names: &[String], picked: &[String]) -> Vec<String> {
     let wanted: HashSet<String> = picked.iter().map(|n| fold(&norm_space(n))).filter(|n| !n.is_empty()).collect();
-    names
-        .iter()
-        .filter(|name| {
-            let mut spellings: HashSet<String> = HashSet::from([fold(name)]);
-            for e in character_entries(entries, name) {
-                for s in std::iter::once(&e.translated).chain(std::iter::once(&e.raw)).chain(e.aliases.iter()) {
-                    let s = norm_space(s);
-                    if !s.is_empty() {
-                        spellings.insert(fold(&s));
-                    }
-                }
-            }
-            spellings.iter().any(|s| wanted.contains(s))
-        })
-        .cloned()
-        .collect()
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let index = SpellingIndex::new(entries);
+    names.iter().filter(|name| index.name_spellings(name).iter().any(|s| wanted.contains(s))).cloned().collect()
+}
+
+/// Glossary gender cells that say nothing (no gender; the Pick characters filter calls them Unknown).
+const NO_GENDER: [&str; 8] = ["", "unknown", "n/a", "na", "none", "null", "-", "?"];
+
+/// A glossary `gender` cell as the lists show it ("Male", "Female", "Non-binary"…), '' when it says
+/// nothing (PySide6 `gender_label`).
+pub fn gender_label(value: &str) -> String {
+    let text = norm_space(value);
+    if NO_GENDER.contains(&fold(&text).as_str()) {
+        return String::new();
+    }
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.as_str().to_lowercase().chars()).collect(),
+        None => String::new(),
+    }
+}
+
+fn gender_of(found: &[&GEntry]) -> String {
+    let genders: HashSet<String> = found.iter().map(|e| gender_label(&e.gender)).filter(|g| !g.is_empty()).collect();
+    if genders.len() == 1 {
+        genders.into_iter().next().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// The gender the glossary gives `name` (the `gender` cells of its entries, [`gender_label`]); ''
+/// when none gives one or they disagree (PySide6 `entry_gender`).
+pub fn entry_gender(entries: &[GEntry], name: &str) -> String {
+    gender_of(&character_entries(entries, name))
+}
+
+/// `{name: gender}` ([`entry_gender`], '' = unknown) of `names`, e.g. the Pick characters list.
+pub fn entry_genders(entries: &[GEntry], names: &[String]) -> HashMap<String, String> {
+    let index = SpellingIndex::new(entries);
+    names.iter().map(|n| (n.clone(), index.gender(n))).collect()
 }
 
 /// The characters a chapter can mention: the filter's glossary characters, the picked entries the
@@ -2197,10 +2339,16 @@ pub fn clean_picked_names(names: &[String]) -> Vec<String> {
 /// The pick to store after the Pick characters list was saved with `ticked`: those names, plus the
 /// earlier picks the list did not offer (no longer in the glossary under any spelling).
 pub fn updated_pick(entries: &[GEntry], refs: &References, ticked: &[String]) -> Vec<String> {
-    let pool = pick_pool_names(entries);
+    // every spelling the list offered: one pass, not one glossary pass per earlier pick
+    let index = SpellingIndex::new(entries);
+    let mut offered: HashSet<String> = HashSet::new();
+    for name in pick_pool_names(entries) {
+        offered.extend(index.name_spellings(&name));
+    }
     let mut all: Vec<String> = ticked.to_vec();
     for n in refs.picked.iter().flatten() {
-        if picked_among(entries, &pool, std::slice::from_ref(n)).is_empty() {
+        let folded = fold(&norm_space(n));
+        if folded.is_empty() || !offered.contains(&folded) {
             all.push(n.clone());
         }
     }
@@ -2228,43 +2376,9 @@ pub fn pick_state_text(entries: &[GEntry], s: &Settings, refs: &References) -> S
 
 /// How the translated text mentions `name`: its full name, the glossary's aliases, and each name
 /// part of at least three letters that no other glossary entry shares.
+/// For many names, ask one [`SpellingIndex`].
 pub fn character_spellings(entries: &[GEntry], name: &str) -> Vec<String> {
-    let found = character_entries(entries, name);
-    let full = norm_space(name);
-    let mut spellings = vec![full.clone()];
-    for e in &found {
-        for alias in &e.aliases {
-            let alias = norm_space(alias);
-            if !alias.is_empty() && entry_letters(&alias) >= 1 && !spellings.contains(&alias) {
-                spellings.push(alias);
-            }
-        }
-    }
-    let split = |t: &str| -> Vec<String> {
-        norm_space(t).split(|c: char| c.is_whitespace() || c == '-').filter(|p| !p.is_empty()).map(String::from).collect()
-    };
-    let mut taken: HashSet<String> = HashSet::new();
-    for e in entries {
-        if found.iter().any(|f| std::ptr::eq(*f, e)) {
-            continue;
-        }
-        for t in std::iter::once(&e.translated).chain(e.aliases.iter()) {
-            for p in split(t) {
-                if entry_letters(&p) >= 3 {
-                    taken.insert(fold(&p));
-                }
-            }
-        }
-    }
-    let parts = split(&full);
-    if parts.len() > 1 {
-        for p in parts {
-            if entry_letters(&p) >= 3 && !taken.contains(&fold(&p)) && !spellings.contains(&p) {
-                spellings.push(p);
-            }
-        }
-    }
-    spellings.into_iter().filter(|s| !s.is_empty()).collect()
+    SpellingIndex::new(entries).spellings(name)
 }
 
 fn is_word_char(c: char) -> bool {
@@ -2322,7 +2436,10 @@ impl MentionMatcher {
     pub fn new(entries: &[GEntry], names: &[String]) -> Self {
         Self {
             names: names.to_vec(),
-            patterns: names.iter().map(|n| NamePattern::new(&character_spellings(entries, n))).collect(),
+            patterns: {
+                let index = SpellingIndex::new(entries);
+                names.iter().map(|n| NamePattern::new(&index.spellings(n))).collect()
+            },
         }
     }
 
@@ -2689,6 +2806,7 @@ pub fn load_gender_tracker(out_dir: &Path) -> Option<Value> {
 /// name are one character; a tracker entry is matched by the row's exact raw name.
 pub fn character_genders(entries: &[GEntry], tracker: Option<&Value>, chapter: Option<f64>) -> HashMap<String, String> {
     let mut rows: Vec<(String, Vec<&str>, Vec<&Value>)> = Vec::new();
+    let mut row_of: HashMap<String, usize> = HashMap::new();
     for e in entries {
         if !e.is_character_row() {
             continue;
@@ -2698,13 +2816,10 @@ pub fn character_genders(entries: &[GEntry], tracker: Option<&Value>, chapter: O
             continue;
         }
         let found = tracker.and_then(|t| glossarion_core::gender_tracking::tracker_entry(t, &e.raw));
-        let idx = match rows.iter().position(|(n, _, _)| *n == name) {
-            Some(i) => i,
-            None => {
-                rows.push((name, Vec::new(), Vec::new()));
-                rows.len() - 1
-            }
-        };
+        let idx = *row_of.entry(name.clone()).or_insert_with(|| {
+            rows.push((name, Vec::new(), Vec::new()));
+            rows.len() - 1
+        });
         let row = &mut rows[idx];
         row.1.push(e.gender.as_str());
         if let Some(f) = found {
@@ -2790,15 +2905,19 @@ pub fn relevant_glossary_entries_text(entries: &[GEntry], scene: &[String], scen
 }
 
 /// `{glossary_entry}`: the character's glossary line (the entry with a description wins).
+/// For many names, ask one [`SpellingIndex`] ([`SpellingIndex::entry_text`]).
 pub fn character_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> String {
-    let found = character_entries(entries, name);
+    entry_text_of(&character_entries(entries, name), name, s)
+}
+
+fn entry_text_of(found: &[&GEntry], name: &str, s: &Settings) -> String {
     let Some(first) = found.first() else {
         return String::new();
     };
     let entry = found.iter().find(|e| !norm_space(&e.description).is_empty()).unwrap_or(first);
     let mut lines = vec![glossary_entry_line(name, &entry.description, s)];
     // the character's other names (same-character links): their glossary lines too
-    for e in &found {
+    for e in found {
         for (other, description) in &e.linked {
             let line = glossary_entry_line(other, description, s);
             if !lines.contains(&line) {
@@ -5041,8 +5160,8 @@ impl Ctx<'_> {
         // profiles: the text model writes each from the paragraphs that mention the character
         let wanted: Vec<String> = plan.iter().filter(|p| p.1).map(|p| p.0.clone()).collect();
         if !wanted.is_empty() {
-            let spellings: Vec<(String, Vec<String>)> =
-                wanted.iter().map(|n| (n.clone(), character_spellings(&self.entries, n))).collect();
+            let index = SpellingIndex::new(&self.entries);
+            let spellings: Vec<(String, Vec<String>)> = wanted.iter().map(|n| (n.clone(), index.spellings(n))).collect();
             let texts = chapters
                 .iter()
                 .filter(|c| c.translation_completed())
@@ -5053,7 +5172,7 @@ impl Ctx<'_> {
             let requests: Vec<(String, String, Vec<ImageAttachment>)> = wanted
                 .iter()
                 .map(|name| {
-                    let entry_text = character_entry_text(&self.entries, name, &self.s);
+                    let entry_text = index.entry_text(name, &self.s);
                     let narrator_text =
                         if self.refs.is_narrator(name) { narrator_line_text(&self.s, name) } else { String::new() };
                     let prompt = profile_request_text(
@@ -5146,6 +5265,7 @@ impl Ctx<'_> {
                     ),
                 );
             }
+            let index = SpellingIndex::new(&self.entries);
             let jobs: Vec<ImageJob> = art
                 .iter()
                 .map(|name| {
@@ -5153,7 +5273,7 @@ impl Ctx<'_> {
                     let prompt = reference_request_text(
                         &self.s,
                         name,
-                        &character_entry_text(&self.entries, name, &self.s),
+                        &index.entry_text(name, &self.s),
                         &self.refs.profile_text(name),
                         &picked,
                     );
@@ -6223,6 +6343,93 @@ mod tests {
         assert!(References::default().to_json().get("picked").is_none());
         refs.picked = Some(Vec::new());
         assert!(selected_reference_characters(&entries, &s, &refs).is_empty());
+    }
+
+    #[test]
+    fn glossary_gender_cells_become_labels() {
+        assert_eq!(gender_label(" female "), "Female");
+        assert_eq!(gender_label("MALE"), "Male");
+        assert_eq!(gender_label("non-binary"), "Non-binary");
+        for blank in ["", "  ", "Unknown", "N/A", "na", "None", "null", "-", "?"] {
+            assert_eq!(gender_label(blank), "", "{blank:?}");
+        }
+        let mut alias = entry("character", "Hana", "하나", "", "");
+        alias.aliases = vec!["Mira".into()];
+        let entries = vec![
+            entry("character", "Mira", "미라", "female", ""),
+            entry("character", "Tomas", "토마스", "Male", ""),
+            entry("character", "Kael", "카엘", "unknown", ""),
+            entry("character", "Rin", "린", "female", ""),
+            entry("character", "Rin", "린2", "male", ""),
+            alias,
+        ];
+        // Hana's alias "Mira" has no gender: Mira stays Female
+        assert_eq!(entry_gender(&entries, "mira"), "Female");
+        assert_eq!(entry_gender(&entries, "Kael"), "");
+        assert_eq!(entry_gender(&entries, "Rin"), "", "the entries disagree");
+        assert_eq!(entry_gender(&entries, "Nobody"), "");
+        let names: Vec<String> = ["Mira", "Tomas", "Kael", "Rin"].iter().map(|s| s.to_string()).collect();
+        let g = entry_genders(&entries, &names);
+        assert_eq!(g["Mira"], "Female");
+        assert_eq!(g["Tomas"], "Male");
+        assert_eq!(g["Kael"], "");
+        assert_eq!(g["Rin"], "");
+    }
+
+    #[test]
+    fn the_spelling_index_finds_what_a_glossary_pass_finds() {
+        let mut mira = entry("character", "Mira Valen", "미라", "female", "A knight");
+        mira.aliases = vec!["Lamp  Girl".into()];
+        let entries = vec![
+            mira,
+            entry("character", "Valen Dorn", "발렌", "male", ""),
+            entry("place", "Castle Dorn", "성", "", ""),
+            entry("character", "mira valen", "미라2", "", "Second row"),
+        ];
+        let index = SpellingIndex::new(&entries);
+        for name in ["Mira Valen", "lamp girl", "성", "Nobody", "", "Valen Dorn"] {
+            let linear: Vec<&GEntry> = entries
+                .iter()
+                .filter(|e| {
+                    std::iter::once(&e.translated)
+                        .chain(std::iter::once(&e.raw))
+                        .chain(e.aliases.iter())
+                        .any(|s| !norm_space(s).is_empty() && fold(&norm_space(s)) == fold(&norm_space(name)))
+                })
+                .collect();
+            assert_eq!(index.entries_of(name), linear, "{name}");
+            assert_eq!(character_entries(&entries, name), linear, "{name}");
+        }
+        // "Valen" is shared with Valen Dorn, so it is no spelling of Mira; "Mira" is hers alone
+        assert_eq!(index.spellings("Mira Valen"), vec!["Mira Valen", "Lamp Girl", "Mira"]);
+        let s = Settings::default();
+        assert_eq!(index.entry_text("Mira Valen", &s), character_entry_text(&entries, "Mira Valen", &s));
+    }
+
+    #[test]
+    fn a_big_glossary_pick_does_not_read_the_glossary_per_name() {
+        // the owner's book: 1198 entries, 235 picked (Python took minutes before its index)
+        let entries: Vec<GEntry> = (0..1198)
+            .map(|i| {
+                let mut e = entry(if i % 3 == 0 { "place" } else { "character" }, &format!("Name {i}"), &format!("이름{i}"), "female", "");
+                e.aliases = vec![format!("Alias {i}"), format!("Other {i}")];
+                e
+            })
+            .collect();
+        let mut refs = References::default();
+        refs.picked = Some((0..235).map(|i| format!("Name {}", i * 5)).collect());
+        let s = Settings::default();
+        let start = std::time::Instant::now();
+        let ticked = selected_glossary_reference_characters(&entries, &s, &refs);
+        let _ = pick_state_text(&entries, &s, &refs);
+        let saved = updated_pick(&entries, &refs, &ticked[1..]);
+        let pool: Vec<String> = pick_pool(&entries).into_iter().map(|(n, _)| n).collect();
+        let genders = entry_genders(&entries, &pool);
+        // before the index, updated_pick alone read the glossary 1198 times per earlier pick
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert_eq!(ticked.len(), 235);
+        assert_eq!(saved.len(), 234);
+        assert_eq!(genders.len(), 1198);
     }
 
     #[test]
