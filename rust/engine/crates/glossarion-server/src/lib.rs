@@ -203,6 +203,15 @@ impl AppState {
                 }
             }
         }
+        // Interactive Images, once: the saved planner / reference prompts get their new
+        // {priority_characters} / "This sheet" lines and the profile prompt its outfits JSON
+        // (PySide6 InteractiveImagesProfiles' one-time migration); a line removed later stays removed.
+        if let Ok(all) = config.get_all() {
+            let updates = glossarion_translator::interactive_images::stored_prompt_migration(&all);
+            if !updates.is_empty() {
+                let _ = config.patch(&updates);
+            }
+        }
         let glossary = GlossaryStore::new(db.clone()).with_logs_dir(paths.logs_dir.clone());
         let progress = ProgressStore::new(db.clone());
         let providers = Arc::new(Mutex::new(ProviderRegistry::load(&paths.providers_dir)?));
