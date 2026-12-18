@@ -1632,6 +1632,68 @@ def drawn_sheet_ids(refs, name, plan=None):
     return out
 
 
+def has_drawn_art(refs, name):
+    """Whether Glossarion drew a picture of ``name`` (any reference sheet, or a picture drawn before there were
+    several sheets). The user's own images do not count."""
+    return bool(character_images(refs, name)[1])
+
+
+def planned_drawn_sheets(refs, name, plan):
+    """``{sheet id: relative path}`` of the sheets of ``plan`` on hand (:func:`drawn_sheet_ids`). When the plan's
+    first sheet has no picture but the character has a drawn first sheet (its entry's order is 0, or it was drawn
+    before there were several sheets), that picture is the first sheet: a profile edited after the first sheet was
+    drawn keeps it (Add additional art never redraws it)."""
+    have = drawn_sheet_ids(refs, name, plan)
+    if plan and plan[0]['id'] not in have:
+        _user, drawn = character_images(refs, name)
+        for rel in drawn:
+            info = sheet_info(refs, rel)
+            if info is None or not info.get('order'):
+                have[plan[0]['id']] = rel
+                break
+    return have
+
+
+def _sheet_cap(settings):
+    """Reference sheets per character from ``settings`` (an :class:`InteractiveImagesSettings` or the number)."""
+    return coerce_setting('interactive_images_reference_sheets', getattr(settings, 'reference_sheets', settings))
+
+
+def missing_sheets(refs, name, settings):
+    """The reference sheets the profile of ``name`` plans (:func:`sheet_plan`, up to Reference sheets per character;
+    ``settings``: the settings or that number) that have no drawn picture yet, in drawing order. A character
+    without drawn art gets its whole plan."""
+    plan = sheet_plan(profile_text(refs, name), _sheet_cap(settings))
+    have = planned_drawn_sheets(refs, name, plan)
+    return [sheet for sheet in plan if sheet['id'] not in have]
+
+
+def additional_sheets(refs, name, settings):
+    """What **Add additional art** draws for ``name``: the planned sheets not drawn yet (:func:`missing_sheets`)
+    when it has drawn art (:func:`has_drawn_art`); empty otherwise (Generate art draws the whole plan then). The
+    automatic paths (Auto at run start, Generate all missing, a run) never add sheets to a character with drawn
+    art."""
+    if not has_drawn_art(refs, name):
+        return []
+    return missing_sheets(refs, name, settings)
+
+
+#: the card button that draws :func:`additional_sheets`, and its ``build_character_references`` step
+ADDITIONAL_ART_LABEL = "Add additional art"
+ADDITIONAL_ART_STEP = 'additional_art'
+
+
+def additional_art_tooltip(has_profile, count):
+    """The **Add additional art** tooltip: no profile, ``count`` sheets to draw, or none left."""
+    if not has_profile:
+        return "Generate a profile first: the sheets come from its outfits and accessories."
+    if count > 0:
+        noun = "sheet" if count == 1 else "sheets"
+        return (f"Draw the {count} more reference {noun} this profile plans (outfits and accessories), from the "
+                f"first sheet.")
+    return "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more."
+
+
 def profile_state_text(profile):
     """The card's profile line: who wrote it, and whether it describes no appearance."""
     if not profile:

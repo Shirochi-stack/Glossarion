@@ -1141,6 +1141,9 @@ class RatioPopup(QFrame):
 
 #: The steps of each reference choice (``build_character_references(steps=...)``).
 REFERENCE_STEPS = {'profile': ('profile',), 'art': ('art',), 'both': ('profile', 'art')}
+#: a card's Add additional art button (:func:`core.additional_sheets`)
+ADDITIONAL_ART_LABEL = core.ADDITIONAL_ART_LABEL
+ADDITIONAL_ART_STEP = core.ADDITIONAL_ART_STEP
 #: ``(choice, label, tooltip)``: the menu of the Generate buttons (Progress Manager and Characters page).
 REFERENCE_CHOICES = (
     ('profile', "Profiles only (review first)",
@@ -2229,8 +2232,13 @@ class CharacterCard(QFrame):
         head.addWidget(self.narrator_cb)
         self.profile_btn = _button("Generate profile", 'accent')
         self.art_btn = _button("Generate art", 'accent')
+        # the planned sheets a character with drawn art has not got yet (the automatic paths never add them)
+        self.more_art_btn = _button(ADDITIONAL_ART_LABEL, 'accent')
+        self.more_art_btn.hide()
+        self._more_art = (False, False, 0)   # (shown, has a profile, sheets to draw)
         head.addWidget(self.profile_btn)
         head.addWidget(self.art_btn)
+        head.addWidget(self.more_art_btn)
         column.addLayout(head)
         entry_row = QHBoxLayout()
         entry_row.setSpacing(6)
@@ -2250,6 +2258,7 @@ class CharacterCard(QFrame):
         self.priority_slider.valueChanged.connect(self._on_priority)
         self.profile_btn.clicked.connect(lambda: editor.generate(self.name, 'profile'))
         self.art_btn.clicked.connect(lambda: editor.generate(self.name, 'art'))
+        self.more_art_btn.clicked.connect(lambda: editor.generate(self.name, ADDITIONAL_ART_STEP))
 
     @staticmethod
     def _label(text, name):
@@ -2383,7 +2392,26 @@ class CharacterCard(QFrame):
         self._busy = bool(busy)
         for button in (self.profile_btn, self.art_btn, self.narrator_cb, self.priority_slider):
             button.setEnabled(not busy)
+        self._show_more_art()
         self._set_details_busy(busy)
+
+    def update_more_art(self, refs=None):
+        """**Add additional art**: shown when the character has drawn art, enabled when its profile plans sheets
+        (up to Reference sheets per character) it has not got yet. ``refs``: the book's references (None = the
+        last shown ones)."""
+        if refs is None:
+            refs = self._shown[0] if self._shown is not None else core.empty_references()
+        shown = core.has_drawn_art(refs, self.name)
+        has_profile = bool(core.profile_text(refs, self.name))
+        count = len(core.additional_sheets(refs, self.name, self.editor.reference_sheets_cap())) if shown else 0
+        self._more_art = (shown, has_profile, count)
+        self._show_more_art()
+
+    def _show_more_art(self):
+        shown, has_profile, count = self._more_art
+        self.more_art_btn.setVisible(shown)
+        self.more_art_btn.setEnabled(shown and has_profile and count > 0 and not self._busy)
+        self.more_art_btn.setToolTip(core.additional_art_tooltip(has_profile, count))
 
     def set_status(self, text):
         self.status.setText(text)
@@ -2432,6 +2460,7 @@ class CharacterCard(QFrame):
                                 "Reference sheets per character); the pictures Glossarion drew before are replaced, "
                                 "yours stay" if drawn else "Draw the reference sheets from the profile (one per "
                                 "outfit and accessory variant, up to Reference sheets per character)")
+        self.update_more_art(refs)
         # folded: the first picture (yours first), the others counted in its tooltip
         paths = [(rel, False) for rel in user_images] + [(rel, True) for rel in drawn]
         look = 'card_thumb' if paths else 'card_thumb_empty'
@@ -2669,6 +2698,7 @@ class ReferencesEditor(QWidget):
                                     "variant of its profile, the first from the art style, the others from it. "
                                     "1 = one sheet.")
         limits.addWidget(self.sheets_spin)
+        self.sheets_spin.valueChanged.connect(self._sheets_cap_changed)
         limits.addSpacing(12)
         limits.addWidget(QLabel("Sheets sent per character:"))
         self.sheets_sent_spin = QSpinBox()
@@ -2935,6 +2965,14 @@ class ReferencesEditor(QWidget):
 
     def _settings(self):
         return core.settings_from_config(dict(self.config_source(), **self.scope_config()))
+
+    def reference_sheets_cap(self):
+        """Reference sheets per character as this menu shows it now (the cards' Add additional art counts)."""
+        return int(self.sheets_spin.value())
+
+    def _sheets_cap_changed(self, _value=None):
+        for card in list(self._cards.values()):
+            card.update_more_art()
 
     # ---- the book -----------------------------------------------------------------------------------
     def _browse(self):
@@ -3364,7 +3402,8 @@ class ReferencesEditor(QWidget):
                     self, "Regenerate profile", f"{name}'s profile is your own text. Replace it with a new one?"):
                 return
             self._drafts.pop(name, None)
-        self._start([name], True, (step,))
+        # Add additional art keeps every sheet on hand and draws only the planned ones it has not got yet
+        self._start([name], step != ADDITIONAL_ART_STEP, (step,))
 
     def generate_missing(self, choice='both'):
         """Generate all missing: ``choice`` is 'profile' (profiles only, to review and edit first), 'art' (pictures

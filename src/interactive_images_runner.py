@@ -729,12 +729,10 @@ def _profile_image_parts(output_dir, refs, name, settings, log):
     return parts
 
 
-def _missing_sheets(refs, name, settings):
-    """The planned reference sheets of ``name`` (its profile, up to Reference sheets per character) that have no
-    drawn picture yet."""
-    sheets = core.sheet_plan(core.profile_text(refs, name), settings.reference_sheets)
-    have = core.drawn_sheet_ids(refs, name, sheets)
-    return [sheet for sheet in sheets if sheet['id'] not in have]
+#: the ``steps`` item of **Add additional art**: only the planned reference sheets a character with drawn art has
+#: not got yet (:func:`core.additional_sheets`), each from its parent sheet
+ADDITIONAL_ART_STEP = core.ADDITIONAL_ART_STEP
+_ART_STEPS = ('art', ADDITIONAL_ART_STEP)
 
 
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
@@ -760,10 +758,12 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     for name in names:
         user_images, drawn = core.character_images(refs, name)
         need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
-        # every reference sheet the profile plans (its outfits and accessories, up to Reference sheets per
-        # character); a character with images of its own gets none unless you asked again
-        need_art = 'art' in steps and (regenerate or not (user_images or drawn) or (
-            not user_images and not need_profile and bool(_missing_sheets(refs, name, settings))))
+        # a character without art gets every reference sheet the profile plans (its outfits and accessories, up to
+        # Reference sheets per character); one with any art (yours, or sheets Glossarion drew) gets none unless you
+        # asked again: only Add additional art adds the sheets it has not got yet
+        need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+        if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
+            need_art = True
         if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
                 core.profile_text(refs, name)):
             need_art = False
@@ -875,7 +875,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         with lock:
             profile = core.profile_text(refs, name)
             sheets = core.sheet_plan(profile, settings.reference_sheets)
-            have = {} if regenerate else core.drawn_sheet_ids(refs, name, sheets)
+            have = {} if regenerate else core.planned_drawn_sheets(refs, name, sheets)
         by_id = {sheet['id']: sheet for sheet in sheets}
         files = dict(have)   # sheet id -> its picture (the ones on hand, then the ones drawn now)
         order = {sheet['id']: index for index, sheet in enumerate(sheets)}
@@ -1003,8 +1003,10 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     ``names``: display names to do (None = the glossary characters the settings select: entry types, minimum
     letters, cap). ``steps``: ``'profile'`` (the text model writes the profile from the translated chapters'
     paragraphs that mention the character and its glossary entry) and / or ``'art'`` (the image model draws the
-    reference image from the reference prompt). Without ``regenerate`` only what is missing is made: a character
-    with a profile (edited or not) keeps it, a character with any reference image gets no new one.
+    reference image from the reference prompt) and / or ``'additional_art'`` (:data:`ADDITIONAL_ART_STEP`: the
+    planned sheets a character with drawn art has not got yet, :func:`core.additional_sheets`; see
+    :func:`build_additional_art`). Without ``regenerate`` only what is missing is made: a character with a profile
+    (edited or not) keeps it, a character with any reference image gets no new one ('art').
     ``regenerate`` rewrites the profile (an edited one too: you asked) and replaces the pictures Glossarion
     drew; your own images stay.
 
@@ -1023,7 +1025,7 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
         result.errors.append('no text model')
         return result
     image_model, probe = '', None
-    if 'art' in steps:
+    if any(step in _ART_STEPS for step in steps):
         choice = resolve_image_model(config, settings, text_model)
         image_model = choice.model
         if not image_model:
@@ -1031,7 +1033,7 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
                                      f"Edit pool model, and the text model {text_model} is text-only")
             log(f"❌ Interactive Images: {result.no_image_model}")
             result.errors.append('no image model')
-            steps = tuple(step for step in steps if step != 'art')
+            steps = tuple(step for step in steps if step not in _ART_STEPS)
         else:
             configure_image_key_pool(config, log)
             if choice.probe:
@@ -1056,6 +1058,16 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     log(f"👤 Interactive Images characters done: {result.profiles} profile(s), {result.images} image(s), "
         f"{result.skipped} skipped, {result.failed} failed" + (" (stopped)" if result.stopped else ''))
     return result
+
+
+def build_additional_art(config, output_dir, names, **kwargs):
+    """**Add additional art** (a card button): draw only the planned reference sheets (:func:`core.sheet_plan`, up
+    to Reference sheets per character) that the named characters with drawn art have not got yet
+    (:func:`core.additional_sheets`), each from its parent sheet (the first sheet is never redrawn), in parallel
+    with batch mode. ``kwargs``: :func:`build_character_references`' (``stop_event``, ``log``, ``on_progress``,
+    ``batch``, ...). Returns its :class:`ReferenceBuildResult`."""
+    return build_character_references(config, output_dir, names, regenerate=False, steps=(ADDITIONAL_ART_STEP,),
+                                      **kwargs)
 
 
 def _book_compiled(output_dir):

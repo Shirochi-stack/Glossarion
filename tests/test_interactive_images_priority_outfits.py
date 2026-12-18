@@ -412,10 +412,10 @@ def test_sheet_one_gets_the_style_reference_and_the_others_only_their_parent_she
     plan = core.sheet_plan(OUTFITS_PROFILE, 4)
     assert [core.sheet_info(refs, rel)['id'] for rel in drawn] == [sheet['id'] for sheet in plan]
     assert [core.sheet_info(refs, rel)['order'] for rel in drawn] == [0, 1, 2, 3]
-    # nothing is missing now; a fifth sheet allowed is the only new request, drawn from sheet 1
+    # nothing is missing now; with a fifth sheet allowed Add additional art makes the only new request, from sheet 1
     fleet.sent.clear()
-    again = runner.build_character_references(dict(CONFIG, interactive_images_reference_sheets=5), str(book),
-                                              ['Mira'], client_factory=fleet.factory, log=lambda *_a: None)
+    again = runner.build_additional_art(dict(CONFIG, interactive_images_reference_sheets=5), str(book),
+                                        ['Mira'], client_factory=fleet.factory, log=lambda *_a: None)
     (fifth,) = fleet.of('image')
     assert again.images == 1 and 'silver earrings' in fleet.text(fifth)
     # Regenerate art redraws every planned sheet and replaces the drawn ones (same ids, new files)
@@ -434,8 +434,8 @@ def test_a_legacy_drawn_picture_counts_as_the_first_sheet(book):
     core.add_generated_image(str(book), refs, 'Mira', _png((50, 0, 0)), 'png')     # drawn before there were sheets
     core.save_references(str(book), refs)
     fleet = SheetFleet()
-    runner.build_character_references(dict(CONFIG, interactive_images_reference_sheets=2), str(book), ['Mira'],
-                                      steps=('art',), client_factory=fleet.factory, log=lambda *_a: None)
+    runner.build_additional_art(dict(CONFIG, interactive_images_reference_sheets=2), str(book), ['Mira'],
+                                client_factory=fleet.factory, log=lambda *_a: None)
     (request,) = fleet.of('image')                                    # only sheet 2, drawn from the old picture
     assert [_colour_of(part) for part in request['messages'][-1]['content'][1:]] == [(50, 0, 0)]
 
