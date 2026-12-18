@@ -15,8 +15,23 @@ use axum::{Json, Router};
 use glossarion_translator::interactive_css as css;
 use glossarion_translator::interactive_images as ii;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// `<file size>-<change time>` of a picture ('' when it cannot be read): the folded card's picture
+/// URL carries it, so the webview keeps the picture until the file changes.
+fn picture_version(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let changed = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{changed}", meta.len())
+}
 
 pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
     router
@@ -113,6 +128,10 @@ fn references_json(
     entries: &[ii::GEntry],
 ) -> Value {
     let s = ii::Settings::from_map(cfg);
+    // one index for every card and every Pick characters row: a glossary pass per name froze the
+    // editor on a book with a thousand entries
+    let index = ii::SpellingIndex::new(entries);
+    let listed: HashSet<String> = refs.characters.iter().map(|(c, _)| c.to_lowercase()).collect();
     let characters: Vec<Value> = refs
         .characters
         .iter()
@@ -120,14 +139,21 @@ fn references_json(
         .chain(
             refs.profiles
                 .iter()
-                .filter(|(n, _)| !refs.characters.iter().any(|(c, _)| c.to_lowercase() == n.to_lowercase()))
+                .filter(|(n, _)| !listed.contains(&n.to_lowercase()))
                 .map(|(n, _)| (n.clone(), false)),
         )
         .map(|(name, _)| {
             let (user, drawn) = refs.character_images(&name);
             let profile = refs.profile(&name);
+            // the folded card's picture: the first of your own, else the first drawn one; its
+            // version (file size and change time) lets the webview cache it until the file changes
+            let thumb = user.first().or(drawn.first()).cloned();
+            let thumb_version = thumb.as_deref().map(|rel| picture_version(&ii::interactive_dir(out).join(rel)));
             json!({
                 "name": name,
+                "gender": index.gender(&name),
+                "thumb": thumb,
+                "thumb_version": thumb_version,
                 "profile": profile.map(|p| p.text.clone()).unwrap_or_default(),
                 "profile_source": profile.map(|p| p.source.clone()).unwrap_or_default(),
                 "profile_updated": profile.map(|p| p.updated.clone()).unwrap_or_default(),
@@ -137,7 +163,7 @@ fn references_json(
                 // the card's "no appearance given" (PySide6 profile_state_text)
                 "appearance_unspecified": ii::appearance_unspecified(&profile.map(|p| p.text.clone()).unwrap_or_default()),
                 // the card's glossary text (PySide6 character_entry_text: a line per linked name)
-                "entry": ii::character_entry_text(entries, &name, &s),
+                "entry": index.entry_text(&name, &s),
             })
         })
         .collect();
@@ -149,12 +175,14 @@ fn references_json(
         .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
     // Pick characters (PySide6 / Flet): every glossary entry of any type, ticked when it gets a
     // profile and art now (the pick, or the filter and Max characters)
-    let ticked: Vec<String> = ii::selected_glossary_reference_characters(entries, &s, refs);
+    // and the glossary gender of each (PySide6 entry_genders: '' = unknown)
+    let ticked: HashSet<String> = ii::selected_glossary_reference_characters(entries, &s, refs).into_iter().collect();
     let pool: Vec<Value> = ii::pick_pool(entries)
         .into_iter()
         .map(|(name, kind)| {
-            let checked = ticked.iter().any(|t| t == &name);
-            json!({"name": name, "kind": kind, "ticked": checked})
+            let checked = ticked.contains(&name);
+            let gender = index.gender(&name);
+            json!({"name": name, "kind": kind, "ticked": checked, "gender": gender})
         })
         .collect();
     json!({
@@ -309,8 +337,10 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
     if !ii::is_reference_image(&full) {
         return err_resp(StatusCode::NOT_FOUND, "No such picture");
     }
+    // a versioned URL (`v` = file size and change time) names one state of the file: it can be kept
+    let cache = if q.get("v").is_some_and(|v| !v.is_empty()) { "private, max-age=31536000, immutable" } else { "no-cache" };
     match tokio::fs::read(&full).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, mime(&rel))], bytes).into_response(),
+        Ok(bytes) => ([(header::CONTENT_TYPE, mime(&rel)), (header::CACHE_CONTROL, cache)], bytes).into_response(),
         Err(_) => err_resp(StatusCode::NOT_FOUND, "No such picture"),
     }
 }
@@ -492,6 +522,45 @@ mod tests {
         assert!(flag("Mira"));
         assert!(!flag("Tomas"));
         assert!(!flag("Kael"));
+    }
+
+    #[test]
+    fn references_json_gives_genders_and_the_folded_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = |name: &str, gender: &str| ii::GEntry {
+            kind: "character".into(),
+            translated: name.into(),
+            raw: format!("{name}-raw"),
+            gender: gender.into(),
+            ..Default::default()
+        };
+        let entries = vec![entry("Mira", " female "), entry("Tomas", "Male"), entry("Hana", "Female"), entry("Kael", "n/a")];
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", "Tall.");
+        refs.set_profile("Tomas", "Short.");
+        let pic = tmp.path().join("own.png");
+        std::fs::write(&pic, b"\x89PNG fake").unwrap();
+        refs.add_reference_image(tmp.path(), &pic, Some("Mira")).unwrap();
+        let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &entries);
+        let pool: Vec<(String, String)> = v["pick"]["pool"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap().to_string(), p["gender"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            pool,
+            [("Mira", "Female"), ("Tomas", "Male"), ("Hana", "Female"), ("Kael", "")]
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+        );
+        let card = |n: &str| v["characters"].as_array().unwrap().iter().find(|c| c["name"] == n).unwrap().clone();
+        assert_eq!(card("Mira")["gender"], "Female");
+        assert_eq!(card("Tomas")["gender"], "Male");
+        let thumb = card("Mira")["thumb"].as_str().unwrap().to_string();
+        assert_eq!(card("Mira")["user_images"][0], thumb.as_str());
+        let version = card("Mira")["thumb_version"].as_str().unwrap().to_string();
+        assert!(version.starts_with("9-"), "{version}");
+        assert!(card("Tomas")["thumb"].is_null());
     }
 
     #[test]
