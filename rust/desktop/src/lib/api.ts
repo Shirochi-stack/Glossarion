@@ -530,6 +530,59 @@ export interface InteractiveCharacter {
   has_drawn_art?: boolean;
   /** The sheets Add additional art would draw for each Reference sheets per character value (index 0 = 1 sheet). */
   additional_sheets?: number[];
+  /** Every picture in the card's order (the order you set), with what its menu and the viewer offer. */
+  pictures?: InteractivePicture[];
+  /** ↶ Undo art / ↷ Redo art: possible, and their tooltips ("Undo Regenerate art: restore the 4 sheets from 21:15"). */
+  can_undo?: boolean;
+  can_redo?: boolean;
+  undo_tip?: string;
+  redo_tip?: string;
+}
+
+/** One picture of a card (PySide6 core character_pictures and the picture menu). */
+export interface InteractivePicture {
+  rel: string;
+  /** Glossarion drew it (a reference sheet); false = your own image. */
+  drawn: boolean;
+  /** The name you gave it, else its sheet's label; "reference sheet" / "your image" without one. */
+  label: string;
+  /** The name you gave it ('' = none). */
+  name: string;
+  /** The viewer's title: "<character> — <label> (n / m)". */
+  title: string;
+  /** The sheet drawn from the art style (no Regenerate sheet from…). */
+  first_sheet: boolean;
+  /** The drawn sheet it is drawn from, or null. */
+  parent: string | null;
+  /** Regenerate sheet from…'s choices (the character's other drawn sheets that make no cycle). */
+  parent_choices: Array<{ rel: string; label: string }>;
+  can_left: boolean;
+  can_right: boolean;
+}
+
+/** One gallery tile: a chapter picture ("image") or a character's picture ("sheet"). */
+export interface InteractiveGalleryItem {
+  id: string;
+  /** The chapter key, or the gallery's sheets key. */
+  key: string;
+  chapter: number;
+  index: number;
+  /** Inside Interactive_Images/: a chapter picture's file name, a sheet's relative path. */
+  file: string;
+  characters: string[];
+  /** "Ch. 12 · A, B", or "<character> (<sheet label>)". */
+  caption: string;
+  kind: "image" | "sheet";
+  label: string;
+  prompt: string;
+}
+
+export interface InteractiveGallery {
+  items: InteractiveGalleryItem[];
+  chapters: Array<{ key: string; label: string }>;
+  characters: string[];
+  sheets_key: string;
+  sheets_label: string;
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
@@ -1444,7 +1497,9 @@ export class Api {
     folder: string;
     action:
       | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book"
-      | "set_pick" | "clear_pick" | "set_narrator" | "set_priority";
+      | "set_pick" | "clear_pick" | "set_narrator" | "set_priority"
+      // the art edits (each one ↶ Undo art step)
+      | "delete_picture" | "rename_picture" | "move_picture" | "set_picture_order" | "undo_art" | "redo_art";
     /** set_pick: the ticked names. */
     names?: string[];
     /** set_priority: 0-5 (0 removes it). */
@@ -1453,6 +1508,12 @@ export class Api {
     text?: string;
     path?: string;
     rel?: string;
+    /** move_picture: -1 (Move left) or +1 (Move right). */
+    delta?: number;
+    /** set_picture_order: the card's pictures in the dragged order. */
+    rels?: string[];
+    /** delete_picture from the gallery: several pictures at once. */
+    pictures?: Array<{ name: string; rel: string }>;
   }) =>
     this.request<InteractiveReferences>("/api/interactive-images/references/edit", {
       method: "POST",
@@ -1463,6 +1524,18 @@ export class Api {
     this.request<JobInfo>("/api/interactive-images/additional-art", {
       method: "POST",
       body: JSON.stringify({ folder, name }),
+    });
+  /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
+  interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>
+    this.request<JobInfo>("/api/interactive-images/regenerate-sheet", {
+      method: "POST",
+      body: JSON.stringify({ folder, name, rel, parent: parent ?? "" }),
+    });
+  /** The gallery: the chapter pictures and the characters' pictures ("Reference sheets"). */
+  interactiveGallery = (folder: string) =>
+    this.request<InteractiveGallery>("/api/interactive-images/gallery", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
     });
   /**
    * A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. `version`

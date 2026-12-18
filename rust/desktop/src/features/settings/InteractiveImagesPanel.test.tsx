@@ -1,6 +1,7 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Api, InteractiveReferences, InteractiveStyles, JobInfo, JobsSnapshot } from "../../lib/api";
+import type { Api, InteractiveGallery, InteractivePicture, InteractiveReferences, InteractiveStyles, JobInfo, JobsSnapshot } from "../../lib/api";
+import { galleryCountText, galleryFilter } from "./InteractiveGallery";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { InteractiveImagesPanel, PRIORITY_TOOLTIP, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
@@ -40,6 +41,12 @@ const styles: InteractiveStyles = {
     { name: "Mine", builtin: false, css: ".glx-book { color: red; }", classes: [] },
   ],
 };
+
+/** Delete in the one question asked before pictures are deleted. */
+function confirmDelete() {
+  const dialog = screen.getByRole("dialog", { name: /^Delete (sheet|image|pictures)$/ });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+}
 
 function makeApi() {
   return {
@@ -90,9 +97,12 @@ describe("InteractiveImagesPanel", () => {
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_profile", name: "Mira", text: "Silver hair, blue eyes." }),
     { timeout: 3000 });
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove references/mira_1.png" }));
+    // a picture's ✕ asks once, then deletes it as one ↶ Undo art step
+    fireEvent.click(screen.getByRole("button", { name: "Delete references/mira_1.png…" }));
+    expect(screen.getByText(/↶ Undo art on Mira's card brings it back\./)).toBeTruthy();
+    confirmDelete();
     await waitFor(() =>
-      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "remove_image", rel: "references/mira_1.png" }),
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "delete_picture", name: "Mira", rel: "references/mira_1.png" }),
     );
 
     fireEvent.change(screen.getByLabelText("New character"), { target: { value: "Kael" } });
@@ -293,7 +303,7 @@ describe("InteractiveImagesPanel", () => {
     expect(screen.getByLabelText("Profile of Mira")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Fold Mira" }).getAttribute("title")).toBe("Fold this character");
     // every picture shows (no "+N")
-    expect(screen.getAllByRole("button", { name: /^Remove references\/mira/ })).toHaveLength(4);
+    expect(screen.getAllByRole("button", { name: /^Delete references\/mira/ })).toHaveLength(4);
     expect(screen.queryByRole("button", { name: "+1" })).toBeNull();
     // several open at once
     fireEvent.click(screen.getByRole("button", { name: "Unfold Hana" }));
@@ -672,6 +682,165 @@ describe("Add additional art", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe("Sheet tools", () => {
+  const sheetPic = (rel: string, label: string, i: number, extra: Partial<InteractivePicture> = {}): InteractivePicture => ({
+    rel, drawn: true, label, name: "", title: `Mira — ${label} (${i + 1} / 3)`, first_sheet: i === 0, parent: null,
+    parent_choices: [], can_left: i > 0, can_right: i < 2, ...extra,
+  });
+  const toolRefs: InteractiveReferences = {
+    ...refs,
+    characters: [{
+      ...refs.characters[0], user_images: [], drawn_images: ["references/m1.png", "references/m2.png", "references/m3.png"],
+      has_drawn_art: true, can_undo: true, can_redo: false, undo_tip: "Undo: Regenerate sheet (today 10:00)", redo_tip: "Nothing to redo",
+      pictures: [
+        sheetPic("references/m1.png", "school uniform", 0),
+        sheetPic("references/m2.png", "Red coat", 1, {
+          name: "Red coat", parent: "references/m1.png",
+          parent_choices: [{ rel: "references/m1.png", label: "school uniform" }, { rel: "references/m3.png", label: "armour" }],
+        }),
+        sheetPic("references/m3.png", "armour", 2),
+      ],
+    }, {
+      name: "Kael", profile: "", profile_source: "", profile_updated: "", user_images: ["references/kael.png"], drawn_images: [],
+      pictures: [{ rel: "references/kael.png", drawn: false, label: "your image", name: "", title: "Kael — your image (1 / 1)",
+        first_sheet: false, parent: null, parent_choices: [], can_left: false, can_right: false }],
+    }],
+  };
+  const gallery: InteractiveGallery = {
+    items: [
+      { id: "c1", key: "1", chapter: 1, index: 0, file: "images/ch1.png", characters: ["Mira"], prompt: "", kind: "image", label: "", caption: "Ch. 1 · Mira" },
+      { id: "s1", key: "__reference_sheets__", chapter: 0, index: 0, file: "references/m1.png", characters: ["Mira"], prompt: "", kind: "sheet", label: "school uniform", caption: "Mira (school uniform)" },
+      { id: "s2", key: "__reference_sheets__", chapter: 0, index: 1, file: "references/m2.png", characters: ["Mira"], prompt: "", kind: "sheet", label: "Red coat", caption: "Mira (Red coat)" },
+      { id: "s3", key: "__reference_sheets__", chapter: 0, index: 0, file: "references/kael.png", characters: ["Kael"], prompt: "", kind: "sheet", label: "your image", caption: "Kael (your image)" },
+    ],
+    chapters: [{ key: "1", label: "Ch. 1" }],
+    characters: ["Kael", "Mira"],
+    sheets_key: "__reference_sheets__",
+    sheets_label: "Reference sheets",
+  };
+  const job: JobInfo = { id: "j2", kind: "interactive_images_regenerate_sheet", inputs: [], state: "running", phase: "",
+    error: null, outputs: [], progress: {}, created: 0, started: 0, finished: null, question: null };
+  function setup() {
+    const api = {
+      ...makeApi(),
+      interactiveReferences: vi.fn(async () => toolRefs),
+      editInteractiveReferences: vi.fn(async () => toolRefs),
+      interactiveRegenerateSheet: vi.fn(async () => job),
+      interactiveGallery: vi.fn(async () => gallery),
+      stopJob: vi.fn(async () => job),
+      jobs: vi.fn(async (): Promise<JobsSnapshot> => ({ current: job, queue: [], history: [] })),
+    };
+    useSettings.setState({ api: api as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    return api;
+  }
+  const img = (rel: string) => screen.getAllByRole("img").find((i) => i.getAttribute("src") === `http://x/${rel}`)!;
+
+  it("undoes and redoes the card's art, with the step in the tooltip", async () => {
+    const api = setup();
+    const undo = (await screen.findByTestId("undo-art-Mira")) as HTMLButtonElement;
+    expect(undo.textContent).toBe("↶ Undo art");
+    expect(undo.title).toBe("Undo: Regenerate sheet (today 10:00)");
+    expect(undo.disabled).toBe(false);
+    const redo = screen.getByTestId("redo-art-Mira") as HTMLButtonElement;
+    expect(redo.textContent).toBe("↷ Redo art");
+    expect(redo.disabled).toBe(true);
+    expect((screen.getByTestId("undo-art-Kael") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(undo);
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "undo_art", name: "Mira" }));
+  });
+
+  it("offers the sheet tools on a right-click: regenerate (from), rename, move, delete", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    // the first sheet has no Regenerate sheet from…, and cannot move left
+    fireEvent.contextMenu(img("references/m1.png").parentElement!);
+    let menu = screen.getByRole("menu", { name: "Picture menu" });
+    expect(menu.textContent).not.toContain("Regenerate sheet from…");
+    expect((screen.getByRole("menuitem", { name: "◀ Move left" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move right ▶" }));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "move_picture", name: "Mira", rel: "references/m1.png", delta: 1 }));
+
+    // sheet 2: Regenerate sheet from… lists the other sheets; the pick runs as the card's job
+    fireEvent.contextMenu(img("references/m2.png").parentElement!);
+    menu = screen.getByRole("menu", { name: "Picture menu" });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Regenerate sheet from… ▸" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "armour" }));
+    await waitFor(() => expect(api.interactiveRegenerateSheet).toHaveBeenCalledWith("/books/a.epub", "Mira", "references/m2.png", "references/m3.png"));
+    expect(screen.getByTestId("card-status-Mira").textContent).toBe("working…");
+
+    // Rename sheet…: the typed name is stored
+    fireEvent.contextMenu(img("references/m3.png").parentElement!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "✏ Rename sheet…" }));
+    fireEvent.change(screen.getByLabelText("Picture name"), { target: { value: "  Plate armour " } });
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "rename_picture", name: "Mira", rel: "references/m3.png", text: "Plate armour" }));
+
+    // drag m3 onto m1: it takes the first place
+    fireEvent.dragStart(img("references/m3.png").parentElement!);
+    fireEvent.drop(img("references/m1.png").parentElement!);
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({
+      folder: "/books/a.epub", action: "set_picture_order", name: "Mira", rels: ["references/m3.png", "references/m1.png", "references/m2.png"],
+    }));
+  });
+
+  it("opens the viewer with the title, steps with the keys and moves or deletes the shown sheet", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    fireEvent.click(img("references/m2.png"));
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Mira — Red coat (2 / 3)");
+    expect(screen.getByTestId("viewer-hint").textContent).toContain("Esc closes");
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Mira — armour (3 / 3)");
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "move_picture", name: "Mira", rel: "references/m3.png", delta: -1 }));
+    // ↓ goes to the next character's pictures
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Kael — your image (1 / 1)");
+    fireEvent.keyDown(window, { key: "ArrowUp" });
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Mira — school uniform (1 / 3)");
+    // zoom keys: + zooms in, 0 fits again
+    const zoom = screen.getByTestId("viewer-zoom").textContent;
+    fireEvent.keyDown(window, { key: "+" });
+    expect(screen.getByTestId("viewer-zoom").textContent).not.toBe(zoom);
+    fireEvent.keyDown(window, { key: "0" });
+    expect(screen.getByTestId("viewer-zoom").textContent).toBe(zoom);
+    // Delete asks once
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.getByText(/Delete Mira's picture "school uniform"\?/)).toBeTruthy();
+    confirmDelete();
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "delete_picture", name: "Mira", rel: "references/m1.png" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("viewer-title")).toBeNull();
+  });
+
+  it("lists the reference sheets in the gallery under their own chapter choice and deletes the ticked ones", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByRole("button", { name: "🖼 Gallery…" }));
+    await waitFor(() => expect(screen.getByTestId("gallery-count").textContent).toBe("1 of 4 images"));
+    // All chapters: the chapter pictures only
+    expect(screen.queryByTestId("gallery-tile-s1")).toBeNull();
+    expect(galleryFilter(gallery.items, "", "__reference_sheets__", "__reference_sheets__").map((i) => i.id)).toEqual(["s1", "s2", "s3"]);
+    expect(galleryFilter(gallery.items, "kael", "__reference_sheets__", "__reference_sheets__").map((i) => i.id)).toEqual(["s3"]);
+    expect(galleryFilter(gallery.items, "Mira", "", "__reference_sheets__").map((i) => i.id)).toEqual(["c1"]);
+    expect(galleryCountText(1, 1)).toBe("1 of 1 image");
+    fireEvent.click(screen.getByRole("button", { name: /Chapter/ }));
+    fireEvent.click(screen.getByRole("option", { name: "Reference sheets" }));
+    await waitFor(() => expect(screen.getByTestId("gallery-count").textContent).toBe("3 of 4 images"));
+    expect(screen.getByTestId("gallery-tile-s2").textContent).toContain("Mira (Red coat)");
+    fireEvent.click(screen.getByLabelText("Select Mira (school uniform)"));
+    fireEvent.click(screen.getByLabelText("Select Kael (your image)"));
+    fireEvent.click(screen.getByRole("button", { name: /Delete selected/ }));
+    expect(screen.getByText(/Delete 2 character pictures\?/)).toBeTruthy();
+    confirmDelete();
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({
+      folder: "/books/a.epub", action: "delete_picture",
+      pictures: [{ name: "Mira", rel: "references/m1.png" }, { name: "Kael", rel: "references/kael.png" }],
+    }));
   });
 });
 

@@ -311,9 +311,16 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
     ("narrator_line", "{name} tells the story: \"I\" and \"my\" in the passages are {name}."),
     // owner-approved wording (2026-12-18)
     ("priority_characters", "Show these characters in more of the pictures, most important first: {names}."),
-    ("sheet_outfit_bare", "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."),
+    // owner-approved wording (2026-12-18): the accessories the character wears in the attached art-style pictures stay
+    ("sheet_outfit_bare", SHEET_OUTFIT_BARE_TEXT),
     ("sheet_outfit_with", "{outfit}, wearing {accessories}."),
 ];
+
+/// The `sheet_outfit_bare` default (PySide6 `_SHEET_OUTFIT_BARE_TEXT`, owner-approved 2026-12-18).
+pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
+/// The `sheet_outfit_bare` default before 2026-12-18 ([`SHEET_ACCESSORIES_MIGRATION`] replaces a stored copy).
+pub const OLD_SHEET_OUTFIT_BARE_TEXT: &str =
+    "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.";
 
 /// The stored placeholder text overrides (`{name: text}`; `reference_line` keeps its own key).
 pub const PLACEHOLDER_TEXTS_KEY: &str = "interactive_images_placeholder_texts";
@@ -482,7 +489,7 @@ pub fn norm_space(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.to_lowercase()
 }
 
@@ -723,10 +730,30 @@ pub const PROMPT_MIGRATIONS_KEY: &str = "interactive_images_prompt_migrations";
 /// 2026-12: the `{priority_characters}` planner line and the "This sheet: {sheet_outfit}" reference line.
 pub const SHEETS_PRIORITY_MIGRATION: &str = "sheets_priority";
 
+/// 2026-12: the `sheet_outfit_bare` placeholder text's old default (no accessories at all) becomes the
+/// new one (the accessories the character wears in the attached art-style pictures stay; PySide6
+/// `SHEET_ACCESSORIES_MIGRATION`).
+pub const SHEET_ACCESSORIES_MIGRATION: &str = "sheet_outfit_accessories";
+
 pub fn prompt_migration_pending(cfg: &Map<String, Value>) -> bool {
+    migration_pending(cfg, SHEETS_PRIORITY_MIGRATION)
+}
+
+/// Whether the one-time migration `id` is not marked done yet (PySide6 `prompt_migration_pending`).
+pub fn migration_pending(cfg: &Map<String, Value>, id: &str) -> bool {
     !cfg.get(PROMPT_MIGRATIONS_KEY)
         .and_then(Value::as_array)
-        .is_some_and(|done| done.iter().any(|v| v.as_str() == Some(SHEETS_PRIORITY_MIGRATION)))
+        .is_some_and(|done| done.iter().any(|v| v.as_str() == Some(id)))
+}
+
+/// A stored `sheet_outfit_bare` text that is exactly the old default becomes the new default; an
+/// edited text stays (PySide6 `upgrade_sheet_outfit_bare`).
+pub fn upgrade_sheet_outfit_bare(text: &str) -> String {
+    if text == OLD_SHEET_OUTFIT_BARE_TEXT {
+        SHEET_OUTFIT_BARE_TEXT.to_string()
+    } else {
+        text.to_string()
+    }
 }
 
 /// The config writes of the one-time prompt migration (PySide6 runs it on the stored prompt profiles,
@@ -748,8 +775,25 @@ pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
                 }
             }
         }
+    }
+    let accessories = migration_pending(cfg, SHEET_ACCESSORIES_MIGRATION);
+    if accessories {
+        // the placeholder texts' one-time migration: a stored sheet_outfit_bare equal to the old default
+        if let Some(Value::Object(stored)) = cfg.get(PLACEHOLDER_TEXTS_KEY) {
+            if stored.get("sheet_outfit_bare").and_then(Value::as_str) == Some(OLD_SHEET_OUTFIT_BARE_TEXT) {
+                let mut texts = stored.clone();
+                texts.insert("sheet_outfit_bare".into(), json!(SHEET_OUTFIT_BARE_TEXT));
+                updates.insert(PLACEHOLDER_TEXTS_KEY.into(), Value::Object(texts));
+            }
+        }
+    }
+    if pending || accessories {
         let mut done: Vec<Value> = cfg.get(PROMPT_MIGRATIONS_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
-        done.push(Value::String(SHEETS_PRIORITY_MIGRATION.into()));
+        for (todo, id) in [(pending, SHEETS_PRIORITY_MIGRATION), (accessories, SHEET_ACCESSORIES_MIGRATION)] {
+            if todo {
+                done.push(Value::String(id.into()));
+            }
+        }
         updates.insert(PROMPT_MIGRATIONS_KEY.into(), Value::Array(done));
     }
     if let Some(text) = stored("interactive_images_profile_prompt") {
@@ -849,7 +893,13 @@ impl Settings {
                     continue;
                 }
                 if let Some(Value::String(text)) = stored.get(*name) {
-                    placeholder_texts.insert(name.to_string(), text.clone());
+                    // not migrated yet: the old sheet_outfit_bare default reads as the new one
+                    let text = if *name == "sheet_outfit_bare" && migration_pending(m, SHEET_ACCESSORIES_MIGRATION) {
+                        upgrade_sheet_outfit_bare(text)
+                    } else {
+                        text.clone()
+                    };
+                    placeholder_texts.insert(name.to_string(), text);
                 }
             }
         }
@@ -3944,6 +3994,14 @@ pub struct References {
     pub priority: Vec<(String, i64)>,
     /// The reference sheets Glossarion drew (`sheets`: `{relative path: {id, label, order}}`).
     pub sheets: Vec<(String, SheetInfo)>,
+    /// The names you gave pictures (`picture_names`: `{relative path: name}`; Rename sheet…).
+    pub picture_names: Vec<(String, String)>,
+    /// The card order you set (`picture_order`: `{character: [relative paths]}`; drag, Move left / right).
+    pub picture_order: Vec<(String, Vec<String>)>,
+    /// The parents chosen with Regenerate sheet from… (`sheet_parents`: `{character: {sheet id: parent id}}`).
+    pub sheet_parents: Vec<(String, Vec<(String, String)>)>,
+    /// Each character's art undo / redo steps (`art_history`).
+    pub art_history: Vec<(String, crate::interactive_images_art::ArtHistory)>,
     /// Every other top-level key of the file (written by PySide6 / Flet), kept as it was so a save
     /// from here never drops it.
     pub extra: Map<String, Value>,
@@ -3956,6 +4014,8 @@ pub struct SheetInfo {
     pub id: String,
     pub label: String,
     pub order: i64,
+    /// The sheet id it was drawn from (None = the art style, or not recorded).
+    pub parent: Option<String>,
 }
 
 /// `references.json` key of the characters' priority (PySide6 `PRIORITY_KEY`).
@@ -3993,7 +4053,7 @@ pub fn coerce_priority(v: &Value) -> i64 {
 }
 
 /// The `references.json` keys [`References`] reads itself; any other key goes to `extra`.
-const REFERENCES_KEYS: [&str; 10] = [
+const REFERENCES_KEYS: [&str; 14] = [
     "version",
     "characters",
     "style",
@@ -4004,6 +4064,10 @@ const REFERENCES_KEYS: [&str; 10] = [
     "narrator",
     PRIORITY_KEY,
     SHEETS_KEY,
+    crate::interactive_images_art::PICTURE_NAMES_KEY,
+    crate::interactive_images_art::PICTURE_ORDER_KEY,
+    crate::interactive_images_art::SHEET_PARENTS_KEY,
+    crate::interactive_images_art::ART_HISTORY_KEY,
 ];
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
@@ -4012,7 +4076,7 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn lookup<'a, T>(list: &'a [(String, T)], name: &str) -> Option<usize> {
+pub(crate) fn lookup<'a, T>(list: &'a [(String, T)], name: &str) -> Option<usize> {
     list.iter().position(|(k, _)| k == name).or_else(|| {
         let f = fold(name);
         list.iter().position(|(k, _)| fold(k) == f)
@@ -4077,10 +4141,13 @@ impl References {
                 if let Some(id) = value.get("id").and_then(Value::as_str) {
                     let label = value.get("label").filter(|v| truthy(v)).map(py_str).unwrap_or_default();
                     let order = value.get("order").and_then(py_int).unwrap_or(0);
-                    refs.sheets.push((rel.clone(), SheetInfo { id: id.to_string(), label, order }));
+                    // the sheet it was drawn from (None = the art style)
+                    let parent = value.get("parent").and_then(Value::as_str).map(String::from);
+                    refs.sheets.push((rel.clone(), SheetInfo { id: id.to_string(), label, order, parent }));
                 }
             }
         }
+        crate::interactive_images_art::load_picture_tools(&data, &mut refs);
         refs.extra = data.into_iter().filter(|(k, _)| !REFERENCES_KEYS.contains(&k.as_str())).collect();
         refs
     }
@@ -4135,10 +4202,11 @@ impl References {
         if !self.sheets.is_empty() {
             let mut sheets = Map::new();
             for (rel, info) in &self.sheets {
-                sheets.insert(rel.clone(), json!({"id": info.id, "label": info.label, "order": info.order}));
+                sheets.insert(rel.clone(), crate::interactive_images_art::sheet_info_json(info));
             }
             out[SHEETS_KEY] = Value::Object(sheets);
         }
+        crate::interactive_images_art::save_picture_tools(self, &mut out);
         out
     }
 
@@ -4182,7 +4250,17 @@ impl References {
 
     /// Remember that the drawn picture `rel` is `sheet` (its place in the plan: `order`).
     pub fn record_sheet(&mut self, rel: &str, sheet: &Sheet, order: usize) {
-        let info = SheetInfo { id: sheet.id.clone(), label: sheet.label.clone(), order: order as i64 };
+        self.record_sheet_from(rel, sheet, order, None);
+    }
+
+    /// [`References::record_sheet`] drawn from the sheet `parent` (an id; None = the plan's parent).
+    pub fn record_sheet_from(&mut self, rel: &str, sheet: &Sheet, order: usize, parent: Option<String>) {
+        let info = SheetInfo {
+            id: sheet.id.clone(),
+            label: sheet.label.clone(),
+            order: order as i64,
+            parent: parent.or_else(|| sheet.parent.clone()),
+        };
         match self.sheets.iter().position(|(r, _)| r == rel) {
             Some(i) => self.sheets[i].1 = info,
             None => self.sheets.push((rel.to_string(), info)),
@@ -4282,14 +4360,42 @@ impl References {
         }
     }
 
-    /// `(user images, drawn images)` of a character, the drawn ones in their sheet order.
+    /// `(user images, drawn images)` of a character, each in the card's order
+    /// ([`References::character_pictures`]: the order you set, else the drawn ones in their sheet order).
     pub fn character_images(&self, name: &str) -> (Vec<String>, Vec<String>) {
-        let paths = lookup(&self.characters, name).map(|i| self.characters[i].1.clone()).unwrap_or_default();
-        let (mut drawn, user): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| self.generated.contains(p));
+        let (drawn, user): (Vec<(String, bool)>, Vec<(String, bool)>) =
+            self.character_pictures(name).into_iter().partition(|(_, d)| *d);
+        (user.into_iter().map(|(p, _)| p).collect(), drawn.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// `[(relative path, drawn)]`: every picture of `name` in the order its card shows them -- the
+    /// order you set (`picture_order`), else your own images then the drawn sheets in their plan order;
+    /// a picture added after you set an order comes last (PySide6 `character_pictures`).
+    pub fn character_pictures(&self, name: &str) -> Vec<(String, bool)> {
+        let Some(i) = lookup(&self.characters, name) else {
+            return Vec::new();
+        };
+        let (key, paths) = (&self.characters[i].0, &self.characters[i].1);
+        let (mut drawn, user): (Vec<String>, Vec<String>) = paths.iter().cloned().partition(|p| self.generated.contains(p));
         if !self.sheets.is_empty() {
             drawn.sort_by_key(|rel| self.sheet_info(rel).map(|i| i.order).unwrap_or(0));
         }
-        (user, drawn)
+        let mut ordered: Vec<String> = user.into_iter().chain(drawn).collect();
+        if let Some(stored) = lookup(&self.picture_order, key).map(|j| &self.picture_order[j].1) {
+            let mut listed: Vec<String> = Vec::new();
+            for p in stored {
+                if paths.contains(p) && !listed.contains(p) {
+                    listed.push(p.clone());
+                }
+            }
+            ordered.retain(|p| !listed.contains(p));
+            listed.extend(ordered);
+            ordered = listed;
+        }
+        ordered.into_iter().map(|p| {
+            let drawn = self.generated.contains(&p);
+            (p, drawn)
+        }).collect()
     }
 
     /// The profile entry of a character (text, source, updated).
@@ -4314,11 +4420,7 @@ impl References {
             Some(c) => safe_stem(c),
             None => "style".into(),
         };
-        let mut k = 1;
-        while folder.join(format!("{stem}_{k}{ext}")).exists() {
-            k += 1;
-        }
-        let file = format!("{stem}_{k}{ext}");
+        let file = free_picture_name(&folder, &stem, &ext);
         std::fs::copy(source, folder.join(&file))?;
         let rel = format!("{REFERENCES_SUBFOLDER}/{file}");
         match character {
@@ -4333,6 +4435,16 @@ impl References {
 
     /// `remove_reference_image`: take `rel` off every list (and delete the file when it was listed).
     pub fn remove_reference_image(&mut self, output_dir: &Path, rel: &str) -> bool {
+        let changed = self.unlist_picture(rel);
+        if changed && !rel.contains("..") {
+            let _ = std::fs::remove_file(interactive_dir(output_dir).join(rel));
+        }
+        changed
+    }
+
+    /// Take `rel` off every list (its sheet entry, name and place in an order go too); the file stays.
+    /// Returns whether it was listed.
+    pub fn unlist_picture(&mut self, rel: &str) -> bool {
         let mut changed = false;
         for (_, paths) in self.characters.iter_mut() {
             let before = paths.len();
@@ -4344,9 +4456,11 @@ impl References {
         changed |= self.style.len() != before;
         self.generated.retain(|p| p != rel);
         self.sheets.retain(|(r, _)| r != rel);
-        if changed && !rel.contains("..") {
-            let _ = std::fs::remove_file(interactive_dir(output_dir).join(rel));
+        self.picture_names.retain(|(r, _)| r != rel);
+        for (_, rels) in self.picture_order.iter_mut() {
+            rels.retain(|p| p != rel);
         }
+        self.picture_order.retain(|(_, rels)| !rels.is_empty());
         changed
     }
 
@@ -4368,12 +4482,19 @@ impl References {
             for rel in paths {
                 self.generated.retain(|p| *p != rel);
                 self.sheets.retain(|(r, _)| *r != rel);
+                self.picture_names.retain(|(r, _)| *r != rel);
                 if !rel.contains("..") {
                     let _ = std::fs::remove_file(interactive_dir(output_dir).join(&rel));
                 }
             }
             changed = true;
         }
+        // its art tools go too: the order, the chosen parents, the undo / redo steps and their kept files
+        let folded = fold(name);
+        self.picture_order.retain(|(k, _)| fold(k) != folded);
+        self.sheet_parents.retain(|(k, _)| fold(k) != folded);
+        self.art_history.retain(|(k, _)| fold(k) != folded);
+        self.prune_art_history(output_dir);
         if let Some(i) = lookup(&self.profiles, name) {
             self.profiles.remove(i);
             changed = true;
@@ -4391,11 +4512,7 @@ impl References {
         std::fs::create_dir_all(&folder)?;
         let ext = format!(".{}", ext.trim_start_matches('.').to_lowercase());
         let stem = safe_stem(character);
-        let mut k = 1;
-        while folder.join(format!("{stem}_{k}{ext}")).exists() {
-            k += 1;
-        }
-        let file = format!("{stem}_{k}{ext}");
+        let file = free_picture_name(&folder, &stem, &ext);
         std::fs::write(folder.join(&file), data)?;
         let rel = format!("{REFERENCES_SUBFOLDER}/{file}");
         match lookup(&self.characters, character) {
@@ -4407,7 +4524,18 @@ impl References {
     }
 }
 
-fn safe_stem(text: &str) -> String {
+/// `<stem>_<k><ext>`: the first k whose file is neither in `folder` nor kept in its art history
+/// (`history/<stem>/`; a name kept for undo is never used again).
+fn free_picture_name(folder: &Path, stem: &str, ext: &str) -> String {
+    let kept = folder.join(crate::interactive_images_art::HISTORY_SUBFOLDER).join(stem);
+    let mut k = 1;
+    while folder.join(format!("{stem}_{k}{ext}")).exists() || kept.join(format!("{stem}_{k}{ext}")).exists() {
+        k += 1;
+    }
+    format!("{stem}_{k}{ext}")
+}
+
+pub(crate) fn safe_stem(text: &str) -> String {
     let mut out = String::new();
     let mut gap = false;
     for c in text.trim().to_lowercase().chars() {
@@ -4435,9 +4563,11 @@ fn safe_stem(text: &str) -> String {
 /// `[(name, relative path)]` for one picture: the first image of each scene character, then each
 /// one's second image, and so on up to `max_refs`; the remaining slots take the style references.
 ///
-/// A character's images are the user's own, then the reference sheets Glossarion drew in their plan
-/// order, at most `sheets_sent` of them (None = all). When a character has more than one drawn
-/// sheet, each sheet's name is "<name> (<sheet>)" for its reference line (PySide6 `select_references`).
+/// A character's images are in its card's order ([`References::character_pictures`]: the order you
+/// set, else the user's own then the reference sheets Glossarion drew in their plan order), with at
+/// most `sheets_sent` of the drawn sheets (None = all; the first ones in that order). When a character
+/// has more than one drawn sheet, each sheet's name is "<name> (<sheet>)" for its reference line; a
+/// picture you named is "<name> (<your name>)" (PySide6 `select_references`).
 pub fn select_references(
     refs: &References,
     scene: &[String],
@@ -4449,14 +4579,24 @@ pub fn select_references(
         let Some(i) = lookup(&refs.characters, name) else {
             continue;
         };
-        let (user, mut drawn) = refs.character_images(&refs.characters[i].0);
-        let labelled = drawn.len() > 1;
-        if let Some(sent) = sheets_sent {
-            drawn.truncate(sent);
-        }
-        let mut entries: Vec<(String, String)> = user.into_iter().map(|rel| (name.clone(), rel)).collect();
-        for rel in drawn {
-            let label = if labelled { refs.sheet_info(&rel).map(|i| i.label.clone()).unwrap_or_default() } else { String::new() };
+        // the card's order (the order you set, else your own images then the sheets), with at most
+        // `sheets_sent` of the drawn sheets (the first ones in that order)
+        let pictures = refs.character_pictures(&refs.characters[i].0);
+        let labelled = pictures.iter().filter(|(_, drawn)| *drawn).count() > 1;
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut sent = 0;
+        for (rel, drawn) in pictures {
+            if drawn {
+                if sheets_sent.is_some_and(|cap| sent >= cap) {
+                    continue;
+                }
+                sent += 1;
+            }
+            // a picture you named is "<name> (<your name>)"
+            let mut label = refs.picture_name(&rel).to_string();
+            if label.is_empty() && drawn && labelled {
+                label = refs.sheet_info(&rel).map(|i| i.label.clone()).unwrap_or_default();
+            }
             entries.push((if label.is_empty() { name.clone() } else { format!("{name} ({label})") }, rel));
         }
         if !entries.is_empty() {
@@ -4504,13 +4644,36 @@ pub fn sheet_references(
     max_refs: usize,
     style_reference: Option<&str>,
 ) -> Vec<(Option<String>, String)> {
-    let Some(parent) = &sheet.parent else {
+    sheet_references_from(refs, name, plan, sheet.parent.as_deref(), files, max_refs, style_reference)
+}
+
+/// [`sheet_references`] of a sheet drawn from `parent` (a sheet id: the plan's parent, or the one
+/// chosen with Regenerate sheet from…; None = the first sheet, drawn from the art style). The parent
+/// is named as you named its picture, else by its outfit.
+pub fn sheet_references_from(
+    refs: &References,
+    name: &str,
+    plan: &[Sheet],
+    parent: Option<&str>,
+    files: &[(String, String)],
+    max_refs: usize,
+    style_reference: Option<&str>,
+) -> Vec<(Option<String>, String)> {
+    let Some(parent) = parent else {
         return own_art_references(refs, name, max_refs, style_reference);
     };
-    let label = plan.iter().find(|s| s.id == *parent).map(|s| s.label.clone()).unwrap_or_default();
     let Some(rel) = files.iter().find(|(id, _)| id == parent).map(|(_, r)| r.clone()) else {
         return Vec::new();
     };
+    let mut label = refs.picture_name(&rel).to_string();
+    if label.is_empty() {
+        label = plan
+            .iter()
+            .find(|s| s.id == parent)
+            .map(|s| s.label.clone())
+            .or_else(|| refs.sheet_info(&rel).map(|i| i.label.clone()))
+            .unwrap_or_default();
+    }
     let shown = if label.is_empty() { name.to_string() } else { format!("{name} ({label})") };
     vec![(Some(shown), rel)]
 }
@@ -6174,84 +6337,225 @@ impl Ctx<'_> {
                     ),
                 );
             }
-            self.draw_sheets(&art, limit, style_reference.as_deref()).await?;
+            // a run draws only characters with no art at all: one Generate art step each
+            let job = SheetJob::Plan(crate::interactive_images_art::ART_STEP_GENERATE);
+            self.draw_sheets(&art, limit, style_reference.as_deref(), &job).await?;
         }
         Ok(())
     }
 
     /// The reference sheets of `names` ([`sheet_plan`], up to Reference sheets per character): the
     /// first one of each from the art-style reference, then each sheet from the sheet it is drawn
-    /// from, a level at a time. The sheets of one level (of every character) are requested together
-    /// through the image workers (in parallel with batch mode, else one at a time); a sheet already
-    /// drawn is kept (PySide6 runner `_draw_sheets`).
-    async fn draw_sheets(&mut self, names: &[String], limit: usize, style_reference: Option<&str>) -> Result<()> {
-        struct Todo {
-            name: String,
-            entry_text: String,
-            profile: String,
-            plan: Vec<Sheet>,
-            /// sheet id -> its picture (the ones on hand, then the ones drawn now)
-            files: Vec<(String, String)>,
-            pending: Vec<usize>,
-        }
-        let mut todo: Vec<Todo> = {
-            let index = SpellingIndex::new(&self.entries);
-            names
-                .iter()
-                .map(|name| {
-                    let profile = self.refs.profile_text(name);
-                    let plan = sheet_plan(&profile, Some(self.s.reference_sheets));
-                    let files = self.refs.planned_drawn_sheets(name, &plan);
-                    let pending = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
-                    Todo { name: name.clone(), entry_text: index.entry_text(name, &self.s), profile, plan, files, pending }
-                })
-                .collect()
+    /// from (the plan's, or the one you chose with Regenerate sheet from…), a level at a time. The
+    /// sheets of one level (of every character) are requested together through the image workers (in
+    /// parallel with batch mode, else one at a time); a sheet already drawn is kept. With
+    /// [`SheetJob::Regenerate`] only the named drawn sheets are drawn again, each keeping its name and
+    /// place. Each character's drawing is one step of its art undo / redo, also when stopped; the
+    /// pictures it replaced go to the art history folder (PySide6 runner `_draw_sheets`).
+    async fn draw_sheets(&mut self, names: &[String], limit: usize, style_reference: Option<&str>, job: &SheetJob) -> Result<()> {
+        let mut todo: Vec<SheetTodo> = {
+            let texts: Vec<String> = {
+                let index = SpellingIndex::new(&self.entries);
+                names.iter().map(|name| index.entry_text(name, &self.s)).collect()
+            };
+            let mut todo = Vec::new();
+            for (name, entry_text) in names.iter().zip(texts) {
+                let item = match job {
+                    SheetJob::Plan(label) => self.plan_todo(name, entry_text, label),
+                    SheetJob::Regenerate(targets) => self.regenerate_todo(name, entry_text, targets),
+                };
+                todo.push(item);
+            }
+            todo
         };
+        let outcome = self.draw_sheet_levels(&mut todo, limit, style_reference).await;
+        // what was drawn (also when stopped) is one step of each character's art undo / redo
+        let out = self.out_dir.clone();
+        let mut changed = false;
+        for item in &todo {
+            changed |= self.refs.push_art_step(&out, &item.name, &item.label, item.before.clone(), None);
+        }
+        if changed {
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
+        outcome?;
+        for item in &todo {
+            if !item.pending.is_empty() {
+                self.log(
+                    "warn",
+                    format!(
+                        "⚠️ Interactive Images: {} reference sheet(s) of {} not drawn: the sheet they are drawn from failed",
+                        item.pending.len(),
+                        item.name
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The sheets a run (Generate art) or Add additional art draws for `name`: the planned ones (up to
+    /// Reference sheets per character) not on hand yet.
+    fn plan_todo(&self, name: &str, entry_text: String, label: &str) -> SheetTodo {
+        let profile = self.refs.profile_text(name);
+        let plan = sheet_plan(&profile, Some(self.s.reference_sheets));
+        let files = self.refs.planned_drawn_sheets(name, &plan);
+        let pending = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
+        SheetTodo {
+            name: name.to_string(),
+            entry_text,
+            profile,
+            order: plan.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect(),
+            first_id: plan.first().map(|s| s.id.clone()).unwrap_or_default(),
+            by_id: plan.clone(),
+            plan,
+            files,
+            pending,
+            parents: self.refs.sheet_parents_of(name),
+            targets: Vec::new(),
+            label: label.to_string(),
+            before: self.refs.art_state(name),
+        }
+    }
+
+    /// **Regenerate sheet** (from…): the drawn sheets `targets` (`(picture, the picture to draw it from
+    /// now or None)`) of `name`, each drawn again; a chosen parent is stored first (never a cycle).
+    fn regenerate_todo(&mut self, name: &str, entry_text: String, targets: &[(String, Option<String>)]) -> SheetTodo {
+        let before = self.refs.art_state(name);
+        let profile = self.refs.profile_text(name);
+        let drawn = self.refs.character_images(name).1;
+        let mut plan: Vec<Sheet> = Vec::new();
+        let mut order: HashMap<String, usize> = HashMap::new();
+        let mut replaced: Vec<(String, String)> = Vec::new();
+        let mut from_labels: Vec<String> = Vec::new();
+        for (rel, parent_rel) in targets {
+            if !drawn.contains(rel) {
+                continue;
+            }
+            let Some((sheet, index)) = self.refs.sheet_for_picture(name, rel) else {
+                continue;
+            };
+            if let Some(parent_rel) = parent_rel {
+                // Regenerate sheet from…: the chosen sheet becomes its parent (kept)
+                match self.refs.set_sheet_parent(name, rel, parent_rel) {
+                    Ok(_) => from_labels.push(self.refs.picture_display_label(parent_rel)),
+                    Err(e) => self.log("warn", format!("⚠️ Interactive Images: {e}; the sheet is drawn from its own parent")),
+                }
+            }
+            replaced.push((sheet.id.clone(), rel.clone()));
+            order.insert(sheet.id.clone(), index);
+            plan.push(sheet);
+        }
+        let plan_all = sheet_plan(&profile, None);
+        let is_target = |id: &str| replaced.iter().any(|(t, _)| t == id);
+        let mut files: Vec<(String, String)> =
+            self.refs.planned_drawn_sheets(name, &plan_all).into_iter().filter(|(id, _)| !is_target(id)).collect();
+        for rel in &drawn {
+            if let Some(id) = self.refs.picture_sheet_id(name, rel) {
+                if !is_target(&id) && !files.iter().any(|(k, _)| *k == id) {
+                    files.push((id, rel.clone()));
+                }
+            }
+        }
+        let mut by_id = plan_all.clone();
+        by_id.extend(plan.iter().cloned());
+        let label = if from_labels.is_empty() {
+            crate::interactive_images_art::ART_STEP_SHEET.to_string()
+        } else {
+            format!("{} from {}", crate::interactive_images_art::ART_STEP_SHEET, from_labels.join(", "))
+        };
+        SheetTodo {
+            name: name.to_string(),
+            entry_text,
+            profile,
+            pending: (0..plan.len()).collect(),
+            first_id: plan_all.first().map(|s| s.id.clone()).unwrap_or_default(),
+            plan,
+            by_id,
+            order,
+            files,
+            parents: self.refs.sheet_parents_of(name),
+            targets: replaced,
+            label,
+            before,
+        }
+    }
+
+    /// The drawing levels of [`Ctx::draw_sheets`]: every pending sheet whose parent is on hand, then
+    /// the next level, until nothing is left or ready.
+    async fn draw_sheet_levels(&mut self, todo: &mut [SheetTodo], limit: usize, style_reference: Option<&str>) -> Result<()> {
         loop {
             // this level: every pending sheet whose parent is on hand
-            let mut level: Vec<(usize, usize)> = Vec::new();
+            let mut level: Vec<(usize, usize, Option<String>)> = Vec::new();
             let mut jobs: Vec<ImageJob> = Vec::new();
             for (t, item) in todo.iter_mut().enumerate() {
-                let (ready, rest) = ready_sheets(&item.plan, &item.pending, &item.files);
+                let (ready, rest): (Vec<usize>, Vec<usize>) = item.pending.iter().partition(|i| {
+                    match item.parent_of(&item.plan[**i]) {
+                        None => true,
+                        Some(parent) => item.files.iter().any(|(id, _)| *id == parent),
+                    }
+                });
                 item.pending = rest;
                 for i in ready {
                     let sheet = &item.plan[i];
-                    let picked =
-                        sheet_references(&self.refs, &item.name, &item.plan, sheet, &item.files, limit, style_reference);
+                    let parent = item.parent_of(sheet);
+                    let picked = sheet_references_from(
+                        &self.refs,
+                        &item.name,
+                        &item.by_id,
+                        parent.as_deref(),
+                        &item.files,
+                        limit,
+                        style_reference,
+                    );
                     let prompt = reference_request_text(&self.s, &item.name, &item.entry_text, &item.profile, &picked, Some(sheet));
                     jobs.push(ImageJob { prompt, images: self.read_images(&picked), aspect: REFERENCE_ASPECT.into() });
-                    level.push((t, i));
+                    level.push((t, i, parent));
                 }
             }
             if jobs.is_empty() {
-                break;
+                return Ok(());
             }
             let results = self.draw(&jobs).await?;
-            for ((t, i), r) in level.into_iter().zip(results) {
+            for ((t, i, parent), r) in level.into_iter().zip(results) {
                 let item = &mut todo[t];
                 let sheet = item.plan[i].clone();
-                let shown = if item.plan.len() > 1 && !sheet.label.is_empty() {
+                let shown = if (item.plan.len() > 1 || !item.targets.is_empty()) && !sheet.label.is_empty() {
                     format!("{} ({})", item.name, sheet.label)
                 } else {
                     item.name.clone()
                 };
-                let first_id = item.plan[0].id.clone();
                 let saved = r.and_then(|(data, ext)| {
                     // the picture this sheet had before (a redraw replaces it)
-                    let old: Vec<String> = self
+                    let mut old: Vec<String> = self
                         .refs
                         .character_images(&item.name)
                         .1
                         .into_iter()
-                        .filter(|rel| self.refs.sheet_info(rel).map(|s| s.id.clone()).unwrap_or_else(|| first_id.clone()) == sheet.id)
+                        .filter(|rel| {
+                            self.refs.sheet_info(rel).map(|s| s.id.clone()).unwrap_or_else(|| item.first_id.clone()) == sheet.id
+                        })
                         .collect();
+                    if let Some((_, target)) = item.targets.iter().find(|(id, _)| *id == sheet.id) {
+                        if !old.contains(target) {
+                            old.insert(0, target.clone());
+                        }
+                    }
                     let key = lookup(&self.refs.characters, &item.name)
                         .map(|k| self.refs.characters[k].0.clone())
                         .unwrap_or_else(|| item.name.clone());
                     let rel = self.refs.add_generated_image(&self.out_dir, &key, &data, ext)?;
-                    self.refs.record_sheet(&rel, &sheet, i);
+                    let order = item.order.get(&sheet.id).copied().unwrap_or(i);
+                    self.refs.record_sheet_from(&rel, &sheet, order, parent.clone());
+                    if let Some(first) = old.first() {
+                        // the new picture takes the old one's place and name
+                        self.refs.replace_picture(&key, first, &rel);
+                    }
                     for other in old {
-                        self.refs.remove_reference_image(&self.out_dir, &other);
+                        // kept in the art history (undo brings it back)
+                        self.refs.retire_picture(&self.out_dir, &other, Some(&key));
                     }
                     Ok(rel)
                 });
@@ -6267,19 +6571,6 @@ impl Ctx<'_> {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
             }
         }
-        for item in &todo {
-            if !item.pending.is_empty() {
-                self.log(
-                    "warn",
-                    format!(
-                        "⚠️ Interactive Images: {} reference sheet(s) of {} not drawn: the sheet they are drawn from failed",
-                        item.pending.len(),
-                        item.name
-                    ),
-                );
-            }
-        }
-        Ok(())
     }
 
     /// One chapter, start to finish. Returns its status; `Err` = a failure of this chapter (or the
@@ -6664,6 +6955,54 @@ pub fn resolve_video_model(s: &Settings, cfg: &Map<String, Value>) -> String {
     }
 }
 
+/// What [`Ctx::draw_sheets`] draws: the planned sheets not on hand yet (a run's Generate art, Add
+/// additional art; the undo step's label), or **Regenerate sheet**: the named drawn sheets again
+/// (`(picture, the drawn sheet to draw it from now)`, Regenerate sheet from…).
+pub enum SheetJob {
+    Plan(&'static str),
+    Regenerate(Vec<(String, Option<String>)>),
+}
+
+/// One character's drawing of [`Ctx::draw_sheets`].
+struct SheetTodo {
+    name: String,
+    entry_text: String,
+    profile: String,
+    /// the sheets to draw (indexes in `pending`)
+    plan: Vec<Sheet>,
+    /// every sheet known (the parents' labels)
+    by_id: Vec<Sheet>,
+    /// sheet id -> its place in the profile's plan (the stored entry's order)
+    order: HashMap<String, usize>,
+    /// the id a drawn picture without a sheet entry has (the plan's first sheet)
+    first_id: String,
+    /// sheet id -> its picture (the ones on hand, then the ones drawn now)
+    files: Vec<(String, String)>,
+    pending: Vec<usize>,
+    /// sheet id -> the sheet it is drawn from (the plan's, or the one you chose)
+    parents: HashMap<String, Option<String>>,
+    /// Regenerate sheet: sheet id -> the picture it replaces
+    targets: Vec<(String, String)>,
+    /// the art undo step's label and the art before the drawing
+    label: String,
+    before: crate::interactive_images_art::ArtState,
+}
+
+impl SheetTodo {
+    /// The sheet `sheet` is drawn from: the one you chose when it is on hand (or drawn now), else the
+    /// plan's; None for the first sheet (drawn from the art style).
+    fn parent_of(&self, sheet: &Sheet) -> Option<String> {
+        let own = sheet.parent.clone()?;
+        let chosen = self.parents.get(&sheet.id).cloned().flatten().unwrap_or_else(|| own.clone());
+        // on hand, or one of the sheets drawn now
+        if self.files.iter().any(|(id, _)| *id == chosen) || self.plan.iter().any(|s| s.id == chosen) {
+            Some(chosen)
+        } else {
+            Some(own)
+        }
+    }
+}
+
 /// **Add additional art** (a character card's button; PySide6 runner `build_additional_art`): draw
 /// only the planned reference sheets ([`sheet_plan`], up to Reference sheets per character) that
 /// `name`, a character with drawn art, has not got yet ([`References::additional_sheets`]), each from
@@ -6672,6 +7011,31 @@ pub fn resolve_video_model(s: &Settings, cfg: &Map<String, Value>) -> String {
 pub async fn build_additional_art(
     env: &RunEnv<'_>,
     name: &str,
+    on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    build_character_sheets(env, name, None, on_progress).await
+}
+
+/// **Regenerate sheet** (a card picture's menu, the viewer; PySide6 runner `regenerate_sheet`): draw
+/// the drawn sheet `rel` of `name` again from its parent (the first sheet from the art style, as
+/// Generate art draws it); the new picture keeps its name and its place. `parent_rel` (**Regenerate
+/// sheet from…**): another drawn sheet of `name` that becomes its parent first (kept for later
+/// redraws; never one that would make a cycle). One art undo step.
+pub async fn regenerate_sheet(
+    env: &RunEnv<'_>,
+    name: &str,
+    rel: &str,
+    parent_rel: Option<String>,
+    on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    build_character_sheets(env, name, Some((rel.to_string(), parent_rel)), on_progress).await
+}
+
+/// [`build_additional_art`] (`sheet` None) or [`regenerate_sheet`].
+async fn build_character_sheets(
+    env: &RunEnv<'_>,
+    name: &str,
+    sheet: Option<(String, Option<String>)>,
     mut on_progress: impl FnMut(usize, usize, usize),
 ) -> Result<RunResult> {
     let cfg_map = env.config.get_all().unwrap_or_default();
@@ -6686,12 +7050,25 @@ pub async fn build_additional_art(
         .map(|i| refs.characters[i].0.clone())
         .or_else(|| lookup(&refs.profiles, name).map(|i| refs.profiles[i].0.clone()))
         .unwrap_or_else(|| name.to_string());
-    let sheets = refs.additional_sheets(&name, s.reference_sheets);
-    if refs.profile_text(&name).is_empty() || sheets.is_empty() {
-        log("info", format!("👤 Interactive Images: no more reference sheets to draw for {name}"));
-        on_progress(0, 0, 0);
-        return Ok(result);
-    }
+    let total = match &sheet {
+        Some((rel, _)) => {
+            if !refs.character_images(&name).1.contains(rel) {
+                log("info", format!("👤 Interactive Images: {rel} is not a reference sheet of {name}: nothing to redraw"));
+                on_progress(0, 0, 0);
+                return Ok(result);
+            }
+            1
+        }
+        None => {
+            let sheets = refs.additional_sheets(&name, s.reference_sheets);
+            if refs.profile_text(&name).is_empty() || sheets.is_empty() {
+                log("info", format!("👤 Interactive Images: no more reference sheets to draw for {name}"));
+                on_progress(0, 0, 0);
+                return Ok(result);
+            }
+            sheets.len()
+        }
+    };
     if skips_unspecified_art(&s, &refs, &name) {
         log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
         on_progress(0, 0, 0);
@@ -6722,18 +7099,25 @@ pub async fn build_additional_art(
             return Ok(result);
         }
     };
-    log(
-        "info",
-        format!("👤 Interactive Images: {} more reference sheet(s) of {name}, image model {image_model} ({source})", sheets.len()),
-    );
-    draw_additional_art(env, &name, s, refs, text_model, image_model, route, probe, on_progress).await
+    match &sheet {
+        Some((rel, _)) => log(
+            "info",
+            format!("👤 Interactive Images: redraw the reference sheet {rel} of {name}, image model {image_model} ({source})"),
+        ),
+        None => log(
+            "info",
+            format!("👤 Interactive Images: {total} more reference sheet(s) of {name}, image model {image_model} ({source})"),
+        ),
+    }
+    draw_additional_art(env, &name, sheet, s, refs, text_model, image_model, route, probe, on_progress).await
 }
 
-/// [`build_additional_art`] once the image model and its route are known.
+/// [`build_character_sheets`] once the image model and its route are known.
 #[allow(clippy::too_many_arguments)]
 async fn draw_additional_art(
     env: &RunEnv<'_>,
     name: &str,
+    sheet: Option<(String, Option<String>)>,
     s: Settings,
     refs: References,
     text_model: String,
@@ -6744,7 +7128,7 @@ async fn draw_additional_art(
 ) -> Result<RunResult> {
     let cfg_map = env.config.get_all().unwrap_or_default();
     let out_dir = PathBuf::from(&env.book.output_folder);
-    let total = refs.additional_sheets(name, s.reference_sheets).len();
+    let total = if sheet.is_some() { 1 } else { refs.additional_sheets(name, s.reference_sheets).len() };
     let name = name.to_string();
     on_progress(0, total, 0);
     let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
@@ -6791,8 +7175,16 @@ async fn draw_additional_art(
     let source = PathBuf::from(&env.book.source_path);
     let style_reference =
         style_reference_file(&s, Some(&out_dir), &ctx.refs, Some(&source)).map(|p| p.to_string_lossy().into_owned());
-    let drawn = ctx.draw_sheets(&[name.clone()], max_refs, style_reference.as_deref()).await;
-    let left = ctx.refs.additional_sheets(&name, s.reference_sheets).len();
+    let job = match &sheet {
+        Some((rel, parent)) => SheetJob::Regenerate(vec![(rel.clone(), parent.clone())]),
+        None => SheetJob::Plan(crate::interactive_images_art::ART_STEP_ADDITIONAL),
+    };
+    let drawn = ctx.draw_sheets(&[name.clone()], max_refs, style_reference.as_deref(), &job).await;
+    // a redrawn sheet's old picture is off the card once the new one is filed
+    let left = match &sheet {
+        Some((rel, _)) => usize::from(ctx.refs.character_images(&name).1.contains(rel)),
+        None => ctx.refs.additional_sheets(&name, s.reference_sheets).len(),
+    };
     let mut result = std::mem::take(&mut ctx.result);
     result.images = total.saturating_sub(left);
     match drawn {
@@ -6802,10 +7194,11 @@ async fn draw_additional_art(
     }
     result.failed = if result.stopped { 0 } else { left };
     on_progress(result.images, total, result.failed);
+    let what = if sheet.is_some() { "redrawn reference sheet(s)" } else { "more reference sheet(s)" };
     ctx.log(
         "info",
         format!(
-            "👤 Interactive Images: {} of {total} more reference sheet(s) of {name} drawn{}",
+            "👤 Interactive Images: {} of {total} {what} of {name} drawn{}",
             result.images,
             if result.stopped { " (stopped)" } else { "" }
         ),
@@ -7825,7 +8218,7 @@ mod tests {
         );
         assert_eq!(
             placeholder_default("sheet_outfit_bare"),
-            "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."
+            "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
         assert_eq!(placeholder_default("sheet_outfit_with"), "{outfit}, wearing {accessories}.");
         let tokens = |n: &str| defs.iter().find(|d| d.name == n).unwrap().tokens.to_vec();
@@ -8373,7 +8766,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(
             sheet_outfit_text(&s, &plan[0]),
-            "white lab coat, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."
+            "white lab coat, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
         // a prose profile: one sheet with no outfit, and its "This sheet" line is removed (the request sent before)
         let prose = sheet_plan("A tall mage with silver hair.", None);
@@ -8416,7 +8809,7 @@ mod tests {
         assert_eq!(profile_prompt_text(&profile, false), "Age: 17; Hair: silver; Eyes: green; Build: slim");
         let first = reference_request_text(&s, "Mira", "Mira: a young mage", &profile, &[], Some(&sheets[0]));
         assert!(first.starts_with("Art style: Anime illustration\nCharacter reference sheet of Mira"));
-        assert!(first.ends_with("Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, pleated skirt, loafers, with no accessories: no mask, goggles, glasses, headband, hat or jewellery."));
+        assert!(first.ends_with("Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, pleated skirt, loafers, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."));
         let other = reference_request_text(
             &s,
             "Mira",
@@ -8500,7 +8893,7 @@ mod tests {
         assert_eq!(updates["interactive_images_planner_prompt"], DEFAULT_PLANNER_PROMPT);
         assert_eq!(updates["interactive_images_reference_prompt"], DEFAULT_REFERENCE_PROMPT);
         assert_eq!(updates["interactive_images_profile_prompt"], DEFAULT_PROFILE_PROMPT);
-        assert_eq!(updates[PROMPT_MIGRATIONS_KEY], json!(["earlier", SHEETS_PRIORITY_MIGRATION]));
+        assert_eq!(updates[PROMPT_MIGRATIONS_KEY], json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION]));
         let mut after = cfg.as_object().unwrap().clone();
         after.extend(updates);
         after.insert("interactive_images_planner_prompt".into(), json!(old_planner));
@@ -8510,6 +8903,32 @@ mod tests {
         let fresh = stored_prompt_migration(&Map::new());
         assert_eq!(fresh.len(), 1);
         assert!(!prompt_migration_pending(&fresh));
+        assert!(!migration_pending(&fresh, SHEET_ACCESSORIES_MIGRATION));
+    }
+
+    #[test]
+    fn the_old_sheet_outfit_bare_default_is_migrated_once_and_an_edited_one_stays() {
+        let old = json!({PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": OLD_SHEET_OUTFIT_BARE_TEXT, "narrator_line": "{name} is I."},
+            PROMPT_MIGRATIONS_KEY: [SHEETS_PRIORITY_MIGRATION]});
+        let cfg = old.as_object().unwrap();
+        // the run reads the new default until the migration is stored
+        assert_eq!(Settings::from_map(cfg).placeholder_text("sheet_outfit_bare"), SHEET_OUTFIT_BARE_TEXT);
+        let updates = stored_prompt_migration(cfg);
+        assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"], SHEET_OUTFIT_BARE_TEXT);
+        assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["narrator_line"], "{name} is I.");
+        assert_eq!(updates[PROMPT_MIGRATIONS_KEY], json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION]));
+        let mut after = cfg.clone();
+        after.extend(updates);
+        assert!(stored_prompt_migration(&after).is_empty());
+        // typed again after the migration: kept
+        after.insert(PLACEHOLDER_TEXTS_KEY.into(), json!({"sheet_outfit_bare": OLD_SHEET_OUTFIT_BARE_TEXT}));
+        assert!(stored_prompt_migration(&after).is_empty());
+        assert_eq!(Settings::from_map(&after).placeholder_text("sheet_outfit_bare"), OLD_SHEET_OUTFIT_BARE_TEXT);
+        // an edited text is never touched
+        let edited = json!({PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": "{outfit}, bare."}});
+        let updates = stored_prompt_migration(edited.as_object().unwrap());
+        assert!(updates.get(PLACEHOLDER_TEXTS_KEY).is_none());
+        assert_eq!(Settings::from_map(edited.as_object().unwrap()).placeholder_text("sheet_outfit_bare"), "{outfit}, bare.");
     }
 
     #[test]
@@ -8816,7 +9235,7 @@ mod tests {
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
         let mut ticks = Vec::new();
-        let result = draw_additional_art(&env, "Mira", s, refs, "text".into(), "fake-image".into(), route, false, |d, t, f| {
+        let result = draw_additional_art(&env, "Mira", None, s, refs, "text".into(), "fake-image".into(), route, false, |d, t, f| {
             ticks.push((d, t, f))
         })
         .await
@@ -8851,6 +9270,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regenerate_sheet_from_another_parent_keeps_its_name_and_place_and_can_be_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let (mut refs, first) = mira_with_sheet_one(out);
+        let plan = sheet_plan(&outfits_profile(), Some(12));
+        for (i, sheet) in plan.iter().enumerate().skip(1) {
+            let rel = refs.add_generated_image(out, "Mira", format!("PNG-old{i}").as_bytes(), "png").unwrap();
+            refs.record_sheet(&rel, sheet, i);
+        }
+        let target = refs.character_images("Mira").1.last().unwrap().clone();
+        let current = refs.sheet_parent_picture("Mira", &target).unwrap();
+        let (parent, parent_label) =
+            refs.sheet_parent_choices("Mira", &target).into_iter().find(|(r, _)| *r != current).unwrap();
+        refs.rename_picture(&target, "Night");
+        refs.set_picture_order("Mira", std::slice::from_ref(&target));
+        refs.save(out).unwrap();
+        let old_bytes = std::fs::read(interactive_dir(out).join(&target)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(10))).await;
+        let st = stores(out);
+        let s = Settings::from_map(&st.config.get_all().unwrap());
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let job = Some((target.clone(), Some(parent.clone())));
+        let result = draw_additional_art(&env, "Mira", job, s, refs, "text".into(), "fake-image".into(), route, false, |_, _, _| {})
+            .await
+            .unwrap();
+        assert_eq!((result.images, result.failed), (1, 0));
+        // one request, carrying only the chosen parent's picture, named after it
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let folder = interactive_dir(out);
+        assert_eq!(seen[0].1, vec![std::fs::read(folder.join(&parent)).unwrap()]);
+        assert!(seen[0].0.contains(&format!("Mira ({parent_label})")), "{}", seen[0].0);
+        // the new picture keeps the name and the place; the chosen parent is stored; sheet 1 untouched
+        let mut refs = References::load(out);
+        let order: Vec<String> = refs.character_pictures("Mira").into_iter().map(|(r, _)| r).collect();
+        let new = order[0].clone();
+        assert_ne!(new, target);
+        assert!(!order.contains(&target));
+        assert_eq!(refs.picture_name(&new), "Night");
+        assert_eq!(refs.sheet_parent_picture("Mira", &new), Some(parent.clone()));
+        assert_eq!(std::fs::read(folder.join(&first)).unwrap(), b"\x89PNG-sheet-one");
+        let tip = refs.art_undo_tooltip("Mira", None);
+        assert!(tip.starts_with(&format!("Undo Regenerate sheet from {parent_label}: restore the ")), "{tip}");
+        // undo: the old picture, its name, its place and its parent are back
+        assert!(refs.undo_art(out, "Mira").is_some());
+        assert_eq!(std::fs::read(folder.join(&target)).unwrap(), old_bytes);
+        assert_eq!(refs.character_pictures("Mira")[0].0, target);
+        assert_eq!(refs.picture_name(&target), "Night");
+        assert_eq!(refs.sheet_parent_picture("Mira", &target), Some(current));
+        assert!(!folder.join(&new).exists());
+    }
+
+    #[tokio::test]
     async fn stop_during_add_additional_art_keeps_the_sheets_as_they_were() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path();
@@ -8879,7 +9364,7 @@ mod tests {
         });
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            draw_additional_art(&env, "Mira", s, refs, "text".into(), "fake-image".into(), route, false, |_, _, _| {}),
+            draw_additional_art(&env, "Mira", None, s, refs, "text".into(), "fake-image".into(), route, false, |_, _, _| {}),
         )
         .await
         .expect("Stop ends the job")

@@ -2,11 +2,16 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { ImagePlus, MoreHorizontal, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
-import type { Api, InteractiveCharacter, InteractivePick, InteractivePrompt, InteractiveReferences, InteractiveStyles } from "../../lib/api";
+import type {
+  Api, InteractiveCharacter, InteractiveGalleryItem, InteractivePick, InteractivePicture, InteractivePrompt, InteractiveReferences,
+  InteractiveStyles, JobInfo,
+} from "../../lib/api";
 import { isTauri, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { PlaceholderTextModal } from "../glossary/PlaceholderTextModal";
+import { InteractiveGalleryModal, pictureDeleteConfirmation } from "./InteractiveGallery";
+import { PictureViewer, type PictureAction, type ViewerItem } from "./InteractivePictureViewer";
 
 const BTN =
   "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
@@ -68,19 +73,116 @@ function Section({ title, children, hint }: { title: string; hint?: string; chil
   );
 }
 
-function Thumb({ src, label, onRemove, active, onClick }: {
-  src: string; label: string; onRemove?: () => void; active?: boolean; onClick?: () => void;
+function Thumb({ src, label, onRemove, removeLabel, active, onClick, drag }: {
+  src: string; label: string; onRemove?: () => void; removeLabel?: string; active?: boolean; onClick?: () => void;
+  /** A card picture: dragged within the strip, right-click for its menu. */
+  drag?: {
+    onDragStart: () => void; onDragEnd: () => void; onDrop: () => void; onContextMenu: (e: React.MouseEvent) => void; dragging: boolean;
+  };
 }) {
   return (
-    <div className={`relative h-24 w-20 overflow-hidden rounded-[7px] border ${active ? "border-accent" : "border-hairline"}`}>
-      <img src={src} alt={label} title={label} className={`h-full w-full object-cover ${onClick ? "cursor-pointer" : ""}`} onClick={onClick} />
+    <div className={`relative h-24 w-20 overflow-hidden rounded-[7px] border ${active ? "border-accent" : "border-hairline"} ${drag?.dragging ? "opacity-40" : ""}`}
+      draggable={!!drag} onDragStart={drag ? (e) => { if (e.dataTransfer) e.dataTransfer.effectAllowed = "move"; drag.onDragStart(); } : undefined}
+      onDragOver={drag ? (e) => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "move"; } : undefined}
+      onDrop={drag ? (e) => { e.preventDefault(); drag.onDrop(); } : undefined}
+      onDragEnd={drag?.onDragEnd}
+      onContextMenu={drag?.onContextMenu}>
+      <img src={src} alt={label} title={label} draggable={false} className={`h-full w-full object-cover ${onClick ? "cursor-pointer" : ""}`} onClick={onClick} />
       {onRemove && (
-        <button type="button" aria-label={`Remove ${label}`} onClick={onRemove}
+        <button type="button" aria-label={removeLabel ?? `Remove ${label}`} title={removeLabel} onClick={onRemove}
           className="absolute top-1 right-1 rounded-full bg-black/60 p-0.5 text-white hover:text-danger">
           <X size={12} />
         </button>
       )}
     </div>
+  );
+}
+
+/** The card picture strip's order after dropping `from` on `to`: it takes that picture's place. */
+export function movedOrder(rels: string[], from: string, to: string): string[] {
+  const i = rels.indexOf(from);
+  const j = rels.indexOf(to);
+  if (i < 0 || j < 0 || i === j) return rels;
+  const out = rels.filter((r) => r !== from);
+  out.splice(j, 0, from);
+  return out;
+}
+
+/** A card's pictures in its order (the server's list; an older server: your own images, then the drawn ones). */
+export function cardPictures(c: InteractiveCharacter): InteractivePicture[] {
+  if (c.pictures) return c.pictures;
+  const rels = [...c.user_images.map((rel) => [rel, false] as const), ...c.drawn_images.map((rel) => [rel, true] as const)];
+  return rels.map(([rel, drawn], i) => {
+    const label = drawn ? (c.drawn_sheets?.[c.drawn_images.indexOf(rel)] || "reference sheet") : "your image";
+    return {
+      rel, drawn, label, name: "", title: `${c.name} — ${label} (${i + 1} / ${rels.length})`, first_sheet: false, parent: null,
+      parent_choices: [], can_left: i > 0, can_right: i < rels.length - 1,
+    };
+  });
+}
+
+/** A card picture's tooltip: the sheet it is (when the character has several, or you named it), then the file. */
+export function pictureTooltip(p: InteractivePicture, drawnCount: number): string {
+  if (!p.drawn) return p.name ? `${p.name}\n${p.rel}` : p.rel;
+  const sheet = drawnCount > 1 || p.name ? p.label : "";
+  return `${sheet && sheet !== "reference sheet" ? `Reference sheet: ${sheet}\n` : ""}${p.rel} (drawn)`;
+}
+
+/** The card head's art undo / redo buttons (PySide6 UNDO_ART_LABEL / REDO_ART_LABEL). */
+export const UNDO_ART_LABEL = "↶ Undo art";
+export const REDO_ART_LABEL = "↷ Redo art";
+
+/** What the picture viewer shows: a card's pictures (from `rel`), or the gallery's shown list (from `id`). */
+type ViewerState =
+  | { mode: "card"; name: string; rel: string; index: number }
+  | { mode: "gallery"; items: InteractiveGalleryItem[]; id: string; index: number };
+
+/** A card picture's right-click menu (Regenerate sheet from… opens its choices below). */
+function PictureMenu({ actions, at, onClose }: { actions: PictureAction[]; at: { x: number; y: number }; onClose: () => void }) {
+  const [sub, setSub] = useState<string | null>(null);
+  const item = "block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover disabled:opacity-40";
+  return (
+    <div className="fixed inset-0 z-40" onMouseDown={onClose}>
+      <div role="menu" aria-label="Picture menu" className="absolute w-56 rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]"
+        style={{ left: at.x, top: at.y }} onMouseDown={(e) => e.stopPropagation()}>
+        {actions.map((a) => (
+          <div key={a.label}>
+            <button type="button" role="menuitem" disabled={a.disabled} title={a.title}
+              className={`${item}${a.danger ? " text-danger" : ""}`} aria-haspopup={a.items ? "menu" : undefined}
+              onClick={() => { if (a.items) { setSub((s) => (s === a.label ? null : a.label)); return; } onClose(); a.onClick?.(); }}>
+              {a.label}{a.items ? " ▸" : ""}
+            </button>
+            {a.items && sub === a.label && (
+              <div role="menu" className="ml-3 border-l border-hairline pl-1.5">
+                {a.items.map((s) => (
+                  <button key={s.label} type="button" role="menuitem" className={item} onClick={() => { onClose(); s.onClick(); }}>{s.label}</button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Rename sheet… / Rename image…: an empty name brings the sheet label back (PySide6 MAX_PICTURE_NAME). */
+const MAX_PICTURE_NAME = 120;
+function RenamePictureModal({ pic, onSave, onClose }: { pic: InteractivePicture; onSave: (text: string) => void; onClose: () => void }) {
+  const [text, setText] = useState(pic.name || pic.label);
+  const title = pic.drawn ? "Rename sheet" : "Rename image";
+  return (
+    <Modal onClose={onClose} label={title} maxWidth={420} scroll className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
+      <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
+      <p className="mt-1.5 text-[12.5px] text-muted">The name shows on the card, in the viewer and the gallery, and names this picture to the model. Leave it empty for the default name.</p>
+      <input autoFocus aria-label="Picture name" value={text} maxLength={MAX_PICTURE_NAME}
+        onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") onSave(text.trim()); if (e.key === "Escape") onClose(); }}
+        className="mt-3 w-full rounded-[7px] border border-hairline bg-card px-2.5 py-1.5 text-[13px] text-fg" />
+      <div className="mt-5 flex justify-end gap-2">
+        <button type="button" onClick={onClose} className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover">Cancel</button>
+        <button type="button" onClick={() => onSave(text.trim())} className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95">Rename</button>
+      </div>
+    </Modal>
   );
 }
 
@@ -453,7 +555,12 @@ interface CardProps {
   edit: (body: Parameters<Api["editInteractiveReferences"]>[0]) => Promise<boolean>;
   addPicture: (name: string, path: string) => Promise<void>;
   pic: (rel: string, version?: string) => string;
-  onView: (src: string, label: string) => void;
+  /** A card picture: opened in the viewer, its menu (right-click), or Delete… (asks first). */
+  onPicture: (name: string, rel: string, how: "open" | "menu" | "delete", at?: { x: number; y: number }) => void;
+  /** The strip's dragged order. */
+  onReorder: (name: string, rels: string[]) => void;
+  /** ↶ Undo art / ↷ Redo art. */
+  onArt: (name: string, step: "undo" | "redo") => void;
   /** Reference sheets per character as shown now. */
   sheets: number;
   /** This card's job ("working…" and Stop), or undefined. */
@@ -472,20 +579,14 @@ interface CardProps {
  * the profile (saved by itself a moment after the typing stops), Add own image and the ⋯ menu (Remove character…).
  * The unfolded part is only built while it is open.
  */
-const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onView,
-  sheets, job, busy, status, onAdditionalArt, onStop }: CardProps) {
+const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onPicture,
+  onReorder, onArt, sheets, job, busy, status, onAdditionalArt, onStop }: CardProps) {
   // Add additional art: shown with drawn art; on while its profile plans sheets not drawn yet and no job runs
   const hasProfile = !!c.profile.trim();
   const extra = additionalArtCount(c, sheets);
-  // a character with more than one drawn picture: each tooltip names its reference sheet
-  const multiple = c.drawn_images.length > 1;
-  const pictures = [
-    ...c.user_images.map((rel) => ({ rel, label: rel })),
-    ...c.drawn_images.map((rel, i) => {
-      const sheet = multiple ? (c.drawn_sheets?.[i] ?? "") : "";
-      return { rel, label: `${sheet ? `Reference sheet: ${sheet}\n` : ""}${rel} (drawn)` };
-    }),
-  ];
+  // every picture in the card's order; with more than one drawn picture each tooltip names its reference sheet
+  const pictures = cardPictures(c);
+  const drawnCount = pictures.filter((p) => p.drawn).length;
   const priority = c.priority ?? 0;
   const thumbSrc = c.thumb ? pic(c.thumb, c.thumb_version ?? "") : "";
   const toggle = (e: React.MouseEvent) => {
@@ -528,6 +629,14 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
                 {ADDITIONAL_ART_LABEL}
               </button>
             )}
+            <button type="button" className={BTN} disabled={!c.can_undo || busy} title={c.undo_tip || "Nothing to undo"}
+              data-testid={`undo-art-${c.name}`} onClick={() => onArt(c.name, "undo")}>
+              {UNDO_ART_LABEL}
+            </button>
+            <button type="button" className={BTN} disabled={!c.can_redo || busy} title={c.redo_tip || "Nothing to redo"}
+              data-testid={`redo-art-${c.name}`} onClick={() => onArt(c.name, "redo")}>
+              {REDO_ART_LABEL}
+            </button>
             {job && (
               <button type="button" className={BTN} disabled={job.stopping} title="Stop this character's job"
                 data-testid={`stop-${c.name}`} onClick={onStop}>
@@ -539,13 +648,14 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
           <CardEntry name={c.name} text={c.entry ?? ""} />
         </div>
       </div>
-      {open && <CardDetails c={c} draft={draft} bookRef={bookRef} pictures={pictures} onDraft={onDraft} edit={edit}
-        addPicture={addPicture} pic={pic} onView={onView} />}
+      {open && <CardDetails c={c} draft={draft} bookRef={bookRef} pictures={pictures} drawnCount={drawnCount} onDraft={onDraft} edit={edit}
+        addPicture={addPicture} pic={pic} onPicture={onPicture} onReorder={onReorder} />}
     </div>
   );
 }, (a, b) =>
   a.open === b.open && a.draft === b.draft && a.bookRef === b.bookRef && a.edit === b.edit && a.addPicture === b.addPicture
-  && a.pic === b.pic && a.onToggle === b.onToggle && a.onDraft === b.onDraft && a.onView === b.onView
+  && a.pic === b.pic && a.onToggle === b.onToggle && a.onDraft === b.onDraft && a.onPicture === b.onPicture
+  && a.onReorder === b.onReorder && a.onArt === b.onArt
   && a.sheets === b.sheets && a.job === b.job && a.busy === b.busy && a.status === b.status
   && a.onAdditionalArt === b.onAdditionalArt && a.onStop === b.onStop
   && JSON.stringify(a.c) === JSON.stringify(b.c));
@@ -555,11 +665,14 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
  * itself PROFILE_AUTOSAVE_MS after the typing stops (and at once when the card folds); the head shows
  * "profile: unsaved changes" only while a save is pending.
  */
-function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, pic, onView }: Omit<CardProps,
-  "open" | "onToggle" | "sheets" | "job" | "busy" | "status" | "onAdditionalArt" | "onStop"> & {
-  pictures: Array<{ rel: string; label: string }>;
+function CardDetails({ c, draft, bookRef, pictures, drawnCount, onDraft, edit, addPicture, pic, onPicture, onReorder }: Omit<CardProps,
+  "open" | "onToggle" | "sheets" | "job" | "busy" | "status" | "onAdditionalArt" | "onStop" | "onArt"> & {
+  pictures: InteractivePicture[];
+  drawnCount: number;
 }) {
   const [path, setPath] = useState("");
+  // the picture being dragged within the strip
+  const [dragging, setDragging] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -602,11 +715,27 @@ function CardDetails({ c, draft, bookRef, pictures, onDraft, edit, addPicture, p
             No art yet
           </div>
         )}
-        {pictures.map(({ rel, label }) => (
-          <Thumb key={rel} src={pic(rel)} label={label} onClick={() => onView(pic(rel), label)}
-            onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
+        {pictures.map((p) => (
+          <Thumb key={p.rel} src={pic(p.rel)} label={pictureTooltip(p, drawnCount)} onClick={() => onPicture(c.name, p.rel, "open")}
+            removeLabel={`Delete ${p.rel}…`}
+            onRemove={() => onPicture(c.name, p.rel, "delete")}
+            drag={{
+              dragging: dragging === p.rel,
+              onDragStart: () => setDragging(p.rel),
+              onDragEnd: () => setDragging(null),
+              onDrop: () => {
+                const from = dragging;
+                setDragging(null);
+                if (!from || from === p.rel) return;
+                onReorder(c.name, movedOrder(pictures.map((x) => x.rel), from, p.rel));
+              },
+              onContextMenu: (e) => { e.preventDefault(); onPicture(c.name, p.rel, "menu", { x: e.clientX, y: e.clientY }); },
+            }} />
         ))}
       </div>
+      {pictures.length > 1 && (
+        <div className="text-[11px] text-muted">Drag the pictures to reorder them (Sheets sent per character takes the first ones); right-click a picture for its menu.</div>
+      )}
       <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[64px]`} value={text} title={PROFILE_BOX_TIP}
         placeholder="No profile yet: a run writes one from the translated chapters, or type your own"
         onChange={(e) => type(e.target.value)} />
@@ -738,7 +867,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const [picking, setPicking] = useState(false);
   // the unfolded cards, by name: kept while the book stays, forgotten when it changes
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const [viewing, setViewing] = useState<{ src: string; label: string } | null>(null);
+  // the picture viewer (a card's pictures, or the gallery's shown list), the card picture menu, Rename…, Delete…
+  const [viewer, setViewer] = useState<ViewerState | null>(null);
+  const [menu, setMenu] = useState<{ name: string; rel: string; x: number; y: number } | null>(null);
+  const [renaming, setRenaming] = useState<{ name: string; pic: InteractivePicture } | null>(null);
+  const [deleting, setDeleting] = useState<Array<{ name: string; rel: string; label: string }> | null>(null);
+  const [galleryOpen, setGalleryOpen] = useState(false);
 
   useEffect(() => {
     if (!bookRef) return;
@@ -777,7 +911,26 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     return n;
   }), []);
   const cardPic = useCallback((rel: string, version = "") => api.interactivePictureUrl(bookRef, rel, false, version), [api, bookRef]);
-  const view = useCallback((src: string, label: string) => setViewing({ src, label }), []);
+  // the latest references for the stable card callbacks
+  const refsRef = useRef(refs);
+  refsRef.current = refs;
+  const findPicture = useCallback((name: string, rel: string) => {
+    const c = refsRef.current?.characters.find((x) => x.name === name);
+    return c ? cardPictures(c).find((p) => p.rel === rel) : undefined;
+  }, []);
+  const onPicture = useCallback((name: string, rel: string, how: "open" | "menu" | "delete", at?: { x: number; y: number }) => {
+    if (how === "open") {
+      setViewer({ mode: "card", name, rel, index: 0 });
+    } else if (how === "menu") {
+      setMenu({ name, rel, x: at?.x ?? 0, y: at?.y ?? 0 });
+    } else {
+      const p = findPicture(name, rel);
+      if (p) setDeleting([{ name, rel, label: p.label }]);
+    }
+  }, [findPicture]);
+  const onReorder = useCallback((name: string, rels: string[]) => {
+    void edit({ folder: bookRef, action: "set_picture_order", name, rels });
+  }, [bookRef, edit]);
 
   // a card's own job (Add additional art): "working…" and Stop on its card, every job button off meanwhile;
   // it is a job like any other, so the Stop Translation button stops it too and another job keeps it off
@@ -789,7 +942,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const busy = !!cardJob || otherJob;
   const cardsRef = useRef<HTMLDivElement>(null);
   useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
-  const startAdditionalArt = useCallback(async (name: string) => {
+  // a card's job: Add additional art, Regenerate sheet (from…)
+  const startCardJob = useCallback(async (name: string, start: () => Promise<JobInfo>) => {
     // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
     // wherever the focus would go next (PySide6 ReferencesEditor.park_focus)
     cardsRef.current?.focus({ preventScroll: true });
@@ -798,14 +952,26 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       // the job reads Reference sheets per character from the stored settings
       const flush = useSettings.getState().flushNow;
       if (typeof flush === "function") await flush();
-      const job = await api.interactiveAdditionalArt(bookRef, name);
+      const job = await start();
       setCardJob({ name, id: job.id, stopping: false });
       setError("");
     } catch (e) {
       setStatus(name, "");
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [api, bookRef, setStatus]);
+  }, [setStatus]);
+  const startAdditionalArt = useCallback((name: string) => {
+    void startCardJob(name, () => api.interactiveAdditionalArt(bookRef, name));
+  }, [api, bookRef, startCardJob]);
+  /** Regenerate sheet: the drawn sheet `rel` again (from `parent`, which becomes its parent: Regenerate sheet from…). */
+  const startSheetJob = useCallback((name: string, rel: string, parent?: string) => {
+    void startCardJob(name, () => api.interactiveRegenerateSheet(bookRef, name, rel, parent));
+  }, [api, bookRef, startCardJob]);
+  const onArt = useCallback((name: string, step: "undo" | "redo") => {
+    // the button may turn off: park the focus first (PySide6 park_focus)
+    cardsRef.current?.focus({ preventScroll: true });
+    void edit({ folder: bookRef, action: step === "undo" ? "undo_art" : "redo_art", name });
+  }, [bookRef, edit]);
   const cardJobRef = useRef(cardJob);
   cardJobRef.current = cardJob;
   const stopCardJob = useCallback(() => {
@@ -865,6 +1031,101 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   if (!refs) return <>{whichBox()}</>;
   const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs.style_reference;
   const pic = (rel: string) => api.interactivePictureUrl(bookRef, rel);
+  const findPic = (name: string, rel: string) => {
+    const c = refs.characters.find((x) => x.name === name);
+    return c ? cardPictures(c).find((p) => p.rel === rel) : undefined;
+  };
+  const moveBy = (name: string, rel: string, delta: number) =>
+    void edit({ folder: bookRef, action: "move_picture", name, rel, delta });
+  // a picture's menu (card right-click) and the viewer's buttons (PySide6 card picture menu)
+  const pictureActions = (name: string, p: InteractivePicture, inViewer: boolean): PictureAction[] => {
+    const out: PictureAction[] = [];
+    if (!inViewer) out.push({ label: "🔍 Open", onClick: () => setViewer({ mode: "card", name, rel: p.rel, index: 0 }) });
+    if (p.drawn) {
+      const why = busy ? "A job is running" : "";
+      out.push({
+        label: "🔄 Regenerate sheet", disabled: busy,
+        title: why || "Draw this sheet again from the sheet it is drawn from (the first sheet from the art style); it keeps its name and place",
+        onClick: () => startSheetJob(name, p.rel),
+      });
+      if (!p.first_sheet && p.parent_choices.length > 0) {
+        out.push({
+          label: "Regenerate sheet from…", disabled: busy,
+          title: why || "Draw this sheet again from another of this character's sheets, which becomes the sheet it is drawn from",
+          items: p.parent_choices.map((ch) => ({ label: ch.label, onClick: () => startSheetJob(name, p.rel, ch.rel) })),
+        });
+      }
+    }
+    out.push({ label: p.drawn ? "✏ Rename sheet…" : "✏ Rename image…", onClick: () => setRenaming({ name, pic: p }) });
+    out.push({ label: "◀ Move left", disabled: !p.can_left, title: "Alt+←", onClick: () => moveBy(name, p.rel, -1) });
+    out.push({ label: "Move right ▶", disabled: !p.can_right, title: "Alt+→", onClick: () => moveBy(name, p.rel, 1) });
+    out.push({
+      label: p.drawn ? "🗑 Delete sheet…" : "🗑 Delete image…", danger: true, title: "Delete",
+      onClick: () => setDeleting([{ name, rel: p.rel, label: p.label }]),
+    });
+    return out;
+  };
+  // the viewer's own keys on a card picture: Alt+← / Alt+→ move it, Delete deletes it (asks first)
+  const pictureKeys = (name: string, p: InteractivePicture) => (e: KeyboardEvent) => {
+    if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      const delta = e.key === "ArrowLeft" ? -1 : 1;
+      if (delta < 0 ? p.can_left : p.can_right) moveBy(name, p.rel, delta);
+      return true;
+    }
+    if (e.key === "Delete") {
+      setDeleting([{ name, rel: p.rel, label: p.label }]);
+      return true;
+    }
+    return false;
+  };
+  // the viewer's set: a card's pictures in their order (↑ / ↓ the other characters), or the gallery's shown list
+  let viewerView: React.ReactNode = null;
+  if (viewer) {
+    let items: ViewerItem[] = [];
+    let index = 0;
+    let current: { name: string; pic: InteractivePicture } | null = null;
+    let onIndex: (i: number) => void = () => {};
+    let onGroup: ((d: -1 | 1) => void) | undefined;
+    if (viewer.mode === "card") {
+      const c = refs.characters.find((x) => x.name === viewer.name);
+      const pics = c ? cardPictures(c) : [];
+      index = pics.findIndex((p) => p.rel === viewer.rel);
+      if (index < 0) index = Math.min(viewer.index, pics.length - 1);
+      items = pics.map((p) => ({ id: p.rel, src: cardPic(p.rel), title: p.title }));
+      if (pics[index]) current = { name: viewer.name, pic: pics[index] };
+      onIndex = (i) => setViewer({ mode: "card", name: viewer.name, rel: pics[i].rel, index: i });
+      onGroup = (d) => {
+        const withPics = refs.characters.filter((x) => cardPictures(x).length > 0);
+        const next = withPics[withPics.findIndex((x) => x.name === viewer.name) + d];
+        if (next) setViewer({ mode: "card", name: next.name, rel: cardPictures(next)[0].rel, index: 0 });
+      };
+    } else {
+      // a sheet deleted meanwhile leaves the set; a renamed one shows its new label
+      const live = viewer.items.filter((it) => it.kind !== "sheet" || findPic(it.characters[0], it.file));
+      index = live.findIndex((it) => it.id === viewer.id);
+      if (index < 0) index = Math.min(viewer.index, live.length - 1);
+      items = live.map((it, i) => {
+        const p = it.kind === "sheet" ? findPic(it.characters[0], it.file) : undefined;
+        const title = p ? `${it.characters[0]} — ${p.label}` : it.caption;
+        return { id: it.id, src: pic(it.file), title: `${title} (${i + 1} / ${live.length})` };
+      });
+      const it = live[index];
+      const p = it?.kind === "sheet" ? findPic(it.characters[0], it.file) : undefined;
+      if (it && p) current = { name: it.characters[0], pic: p };
+      onIndex = (i) => setViewer({ ...viewer, id: live[i].id, index: i });
+    }
+    if (items.length === 0) {
+      queueMicrotask(() => setViewer(null));   // its last picture was deleted
+    } else {
+      viewerView = (
+        <PictureViewer items={items} index={index} onIndex={onIndex} onGroup={onGroup} onClose={() => setViewer(null)}
+          paused={!!renaming || !!deleting || !!menu}
+          actions={current ? pictureActions(current.name, current.pic, true) : []}
+          onKey={current ? pictureKeys(current.name, current.pic) : undefined} />
+      );
+    }
+  }
+  const menuPic = menu ? findPic(menu.name, menu.rel) : undefined;
   const pictureRow = (key: string) => (
     <div className="flex items-center gap-2">
       <input aria-label={`Picture path ${key || "art style"}`} className={`${FIELD} flex-1`} placeholder={isTauri() ? "Browse… or paste a file path" : "Paste a file path"}
@@ -929,7 +1190,13 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     </div>
     <section className="surface-card mb-5 flex min-w-0 flex-col rounded-[12px] p-5 @4xl:sticky @4xl:top-0 @4xl:h-[calc(100vh-170px)] @4xl:min-h-[420px]"
       data-testid="characters-cards-column">
-        <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">Character references</div>
+        <div className="flex items-center gap-2">
+          <div className="flex-1 text-[13.5px] font-medium tracking-[-0.01em] text-fg">Character references</div>
+          <button type="button" className={BTN} title="The book's pictures and, under Reference sheets, the characters' pictures"
+            onClick={() => setGalleryOpen(true)}>
+            🖼 Gallery…
+          </button>
+        </div>
         <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">
           Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.
         </div>
@@ -950,18 +1217,47 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           data-testid="character-cards">
           {refs.characters.map((c) => (
             <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
-              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic} onView={view}
+              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic}
+              onPicture={onPicture} onReorder={onReorder} onArt={onArt}
               sheets={sheets} job={cardJob?.name === c.name ? cardJob : undefined} busy={busy} status={statuses[c.name] ?? ""}
               onAdditionalArt={startAdditionalArt} onStop={stopCardJob} />
           ))}
         </div>
-        {viewing && (
-          <Modal onClose={() => setViewing(null)} label={viewing.label} maxWidth={900} maxHeight={900}
-            className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-3 shadow-[var(--shadow)]">
-            <img src={viewing.src} alt={viewing.label} className="max-h-[80vh] w-full object-contain" />
-            <div className="mt-2 flex justify-end"><button type="button" className={BTN} onClick={() => setViewing(null)}>Close</button></div>
-          </Modal>
+        {galleryOpen && (
+          <InteractiveGalleryModal api={api} bookRef={bookRef} refresh={refs} onClose={() => setGalleryOpen(false)}
+            onOpen={(items: InteractiveGalleryItem[], index: number) => setViewer({ mode: "gallery", items, id: items[index]?.id ?? "", index })}
+            onDelete={(items) => setDeleting(items.map((i) => ({ name: i.characters[0], rel: i.file, label: i.label })))}
+            onRename={(item) => {
+              const p = findPic(item.characters[0], item.file);
+              if (p) setRenaming({ name: item.characters[0], pic: p });
+            }} />
         )}
+        {viewerView}
+        {menu && menuPic && (
+          <PictureMenu actions={pictureActions(menu.name, menuPic, false)} at={menu} onClose={() => setMenu(null)} />
+        )}
+        {renaming && (
+          <RenamePictureModal pic={renaming.pic} onClose={() => setRenaming(null)}
+            onSave={(text) => {
+              const { name, pic: p } = renaming;
+              setRenaming(null);
+              void edit({ folder: bookRef, action: "rename_picture", name, rel: p.rel, text });
+            }} />
+        )}
+        <ConfirmModal open={!!deleting} danger confirmLabel="Delete"
+          title={deleting?.length === 1 ? (findPic(deleting[0].name, deleting[0].rel)?.drawn === false ? "Delete image" : "Delete sheet") : "Delete pictures"}
+          message={deleting ? pictureDeleteConfirmation(deleting.map((d) => [d.name, d.label] as [string, string])) : ""}
+          onCancel={() => setDeleting(null)}
+          onConfirm={() => {
+            const list = deleting ?? [];
+            setDeleting(null);
+            if (list.length === 1) {
+              void edit({ folder: bookRef, action: "delete_picture", name: list[0].name, rel: list[0].rel });
+            } else if (list.length > 1) {
+              void edit({ folder: bookRef, action: "delete_picture", pictures: list.map(({ name, rel }) => ({ name, rel })) });
+            }
+          }} />
+
     </section>
     </div>
     </div>

@@ -1635,6 +1635,28 @@ impl JobEngine {
     /// **Add additional art** of one character card as its own job (progress: sheets; Stop cancels
     /// it like any job).
     pub fn submit_additional_art_job(&self, book_id_or_path: String, name: String) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, name, None)
+    }
+
+    /// **Regenerate sheet** (from…) of one card picture as its own job: the drawn sheet `rel` of
+    /// `name` drawn again (from `parent_rel`, stored as its parent, when given).
+    pub fn submit_regenerate_sheet_job(
+        &self,
+        book_id_or_path: String,
+        name: String,
+        rel: String,
+        parent_rel: Option<String>,
+    ) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, name, Some((rel, parent_rel)))
+    }
+
+    /// A card's art job: Add additional art (`sheet` None) or Regenerate sheet.
+    fn submit_card_art_job(
+        &self,
+        book_id_or_path: String,
+        name: String,
+        sheet: Option<(String, Option<String>)>,
+    ) -> Result<JobInfo> {
         let book = self
             .db
             .get_book(&book_id_or_path)?
@@ -1645,9 +1667,16 @@ impl JobEngine {
         let job_id = Uuid::new_v4().to_string();
         let info = JobInfo {
             id: job_id.clone(),
-            kind: "interactive_images_additional_art".into(),
+            kind: if sheet.is_some() { "interactive_images_regenerate_sheet" } else { "interactive_images_additional_art" }.into(),
             state: "running".into(),
-            phase: format!("{}: {name}", crate::interactive_images::ADDITIONAL_ART_LABEL),
+            phase: format!(
+                "{}: {name}",
+                if sheet.is_some() {
+                    crate::interactive_images_art::REGENERATE_SHEET_LABEL
+                } else {
+                    crate::interactive_images::ADDITIONAL_ART_LABEL
+                }
+            ),
             inputs: vec![book.output_folder.clone()],
             progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
             started: Utc::now().timestamp_millis() as f64 / 1000.0,
@@ -1671,11 +1700,16 @@ impl JobEngine {
                 cancel: &cancel,
                 data_dir: &engine.data_dir,
             };
-            let res = crate::interactive_images::build_additional_art(&env, &name, |done, total, failed| {
+            let progress = |done: usize, total: usize, failed: usize| {
                 let percent = if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 };
                 engine.update_job_progress(&jid, JobProgress { completed: done, total, failed, percent, eta_seconds: None });
-            })
-            .await
+            };
+            let res = match sheet {
+                Some((rel, parent)) => {
+                    crate::interactive_images::regenerate_sheet(&env, &name, &rel, parent, progress).await
+                }
+                None => crate::interactive_images::build_additional_art(&env, &name, progress).await,
+            }
             .and_then(|r| if r.no_image_model.is_empty() { Ok(()) } else { Err(anyhow!(r.no_image_model)) });
             engine.finish_job(&job_id, res);
         });
