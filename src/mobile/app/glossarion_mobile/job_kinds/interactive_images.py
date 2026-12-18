@@ -12,7 +12,8 @@ inputs: the book's output folder. params: ``keys`` (output file names; absent = 
 a build). With ``css_request`` instead (Styles › New from prompt): the profile's CSS prompt is sent to the
 text model (``interactive_images_runner.generate_stylesheet``) and the scoped stylesheet is the job's result
 (``interactive_css``); no book is needed. With ``references`` (Tools › Interactive Images › Characters:
-``{"names": [...] | None, "steps": ["profile", "art"] | ["additional_art"], "regenerate": bool}``) the book's character profiles and
+``{"names": [...] | None, "steps": ["profile", "art"] | ["additional_art"] | ["sheet"], "regenerate": bool}``, with
+``"sheets": {character: {picture: parent picture or None}}`` for Regenerate sheet) the book's character profiles and
 reference art are made without a translation (``interactive_images_runner.build_character_references``); the
 counts are the job's ``references`` result.
 """
@@ -139,8 +140,12 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
     names = references.get("names")
     names = [str(n) for n in names if str(n or "").strip()] if names is not None else None
     steps = tuple(s for s in (references.get("steps") or ("profile", "art"))
-                  if s in ("profile", "art", runner.ADDITIONAL_ART_STEP))
+                  if s in ("profile", "art", runner.ADDITIONAL_ART_STEP, runner.REGENERATE_SHEET_STEP))
     regenerate = bool(references.get("regenerate"))
+    # Regenerate sheet (from…): {character: {picture: parent picture or None}}
+    sheets = references.get("sheets")
+    sheets = {str(name): dict(pictures) for name, pictures in sheets.items() if isinstance(pictures, dict)} \
+        if isinstance(sheets, dict) else None
     rules = ipc.glossary_skip_rules(config, owner)
     glossary = core.find_book_glossary(folder, owner) or ""
     if names is not None:
@@ -163,7 +168,7 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
     result = runner.build_character_references(
         config, folder, names, regenerate=regenerate, steps=steps, stop_event=_CtxStop(ctx), log=ctx.log,
         on_progress=on_progress, glossary_path=glossary, batch=runner.batch_settings_from_owner(owner),
-        skip_rules=rules)
+        skip_rules=rules, sheets=sheets or None)
     ctx.set_result(references={"profiles": result.profiles, "images": result.images, "skipped": result.skipped,
                                "failed": result.failed, "stopped": result.stopped,
                                "no_image_model": result.no_image_model, "errors": list(result.errors)})

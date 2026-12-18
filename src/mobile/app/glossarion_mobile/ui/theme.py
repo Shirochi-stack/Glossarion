@@ -25,6 +25,7 @@ __all__ = [
     "Appearance",
     "HIT_TARGET",
     "TEXT_THEME_COLOR",
+    "TOOLTIP_MAX_WIDTH",
     "apply_theme",
     "build_theme",
     "build_text_theme",
@@ -55,6 +56,8 @@ def hit_target() -> ft.BoxConstraints:
 
 
 HIT_TARGET = hit_target()
+#: the widest a tooltip grows before its text wraps (Flutter lets a tooltip run across the whole window)
+TOOLTIP_MAX_WIDTH = 420
 
 
 @ft.control("GlossarionScaledSwitch")
@@ -151,6 +154,8 @@ def build_theme(
         scaffold_bgcolor=(tokens.AMOLED["scaffold"] if (dark and amoled and not palette) else
                           full_palette["surface"] if full_palette else None),
         scrollbar_theme=ft.ScrollbarTheme(thumb_visibility=True, thickness=8, radius=4) if desktop else None,
+        # a long tooltip wraps at this width instead of running across the window (the desktop wrapped tooltips)
+        tooltip_theme=ft.TooltipTheme(size_constraints=ft.BoxConstraints(max_width=TOOLTIP_MAX_WIDTH)),
         page_transitions=ft.PageTransitionsTheme(
             android=ft.PageTransitionTheme.FADE_FORWARDS,  # fade-through (§6.3 motion)
             ios=ft.PageTransitionTheme.CUPERTINO,

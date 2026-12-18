@@ -25,6 +25,7 @@ pub mod image_translate;
 pub mod interactive_gifs;
 pub mod interactive_css;
 pub mod interactive_images;
+pub mod interactive_images_art;
 pub mod manga;
 pub mod manga_deps;
 pub mod manga_imgproc;

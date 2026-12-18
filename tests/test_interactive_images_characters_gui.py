@@ -167,8 +167,8 @@ def test_the_card_shows_the_profile_the_pictures_and_keeps_names_outside_the_glo
     mira, wanderer = editor._cards['Mira'], editor._cards['Wanderer']
     assert mira.profile.toPlainText() == 'Tall, silver hair.' and 'written from the chapters' in mira.state.text()
     assert mira.profile_btn.text() == 'Regenerate profile' and mira.art_btn.text() == 'Regenerate art'
-    from PySide6.QtWidgets import QLabel
-    pictures = [w for w in mira.thumbs.findChildren(QLabel) if w.pixmap() is not None and not w.pixmap().isNull()]
+    # the picture strip: one item per picture, each with its portrait
+    pictures = [mira.thumbs.item(i) for i in range(mira.thumbs.count()) if not mira.thumbs.item(i).icon().isNull()]
     assert len(pictures) == 2 and wanderer.note.text() == '(not in glossary)'
     assert editor._cards['Hana'].state.text() == 'no profile'
 
@@ -682,15 +682,18 @@ def _own_art(book, style=False, **characters):
 def test_a_card_without_any_image_asks_for_your_art_first(book):
     owner, editor = _editor(book)
     editor.show()
-    from PySide6.QtWidgets import QLabel
-    texts = [label.text() for label in editor._cards['Mira'].thumbs.findChildren(QLabel)]
-    assert texts == ["Add your art first, or Generate"]
+    card = editor._cards['Mira']
+    card.ensure_details()
+    assert card._no_art.text() == "Add your art first, or Generate"
+    assert not card._no_art.isHidden() and card.thumbs.isHidden() and card.thumbs.count() == 0
     _own_art(book, Mira=True)
     editor._load(str(book))
-    assert "Add your art first, or Generate" not in [
-        label.text() for label in editor._cards['Mira'].thumbs.findChildren(QLabel)]
-    assert [label.text() for label in editor._cards['Hana'].thumbs.findChildren(QLabel)] == [
-        "Add your art first, or Generate"]
+    card = editor._cards['Mira']
+    card.ensure_details()
+    assert card._no_art.isHidden() and card.thumbs.count() == 1
+    hana = editor._cards['Hana']
+    hana.ensure_details()
+    assert hana._no_art.text() == "Add your art first, or Generate" and not hana._no_art.isHidden()
 
 
 def test_the_generate_menu_says_how_many_selected_characters_have_your_art(book):

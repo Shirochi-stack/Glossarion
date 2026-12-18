@@ -43,7 +43,8 @@ def test_the_owner_approved_texts():
     assert len(core.placeholder_default('priority_characters')) == 77
     assert core.PLACEHOLDER_TEXT_TOKENS['priority_characters'] == ('names',)
     assert core.placeholder_default('sheet_outfit_bare') == (
-        '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.')
+        '{outfit}, with only the accessories this character wears in the attached art-style pictures: '
+        'no other mask, goggles, glasses, headband, hat or jewellery.')
     assert core.placeholder_default('sheet_outfit_with') == '{outfit}, wearing {accessories}.'
     assert core.PLACEHOLDER_TEXT_TOKENS['sheet_outfit_with'] == ('outfit', 'accessories')
     assert '{character_names}\n{priority_characters}\nStyle classes' in pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
@@ -169,6 +170,9 @@ OUTFITS_PROFILE = json.dumps({
     "comment": "unspecified"}, indent=2)
 
 UNIFORM = 'navy blazer, pleated skirt, loafers'
+#: what the sheet_outfit_bare text adds after an outfit (the owner-approved default of 2026-12-18)
+BARE = (', with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, '
+        'glasses, headband, hat or jewellery.')
 
 
 def _plan_rows(sheets):
@@ -184,8 +188,7 @@ def test_one_outfit_without_accessories_is_one_sheet():
     (sheet,) = core.sheet_plan(profile, 12)
     assert (sheet['outfit_text'], sheet['accessories'], sheet['parent']) == ('white lab coat', [], None)
     settings = core.settings_from_config({})
-    assert core.sheet_outfit_text(settings, sheet) == (
-        'white lab coat, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.')
+    assert core.sheet_outfit_text(settings, sheet) == 'white lab coat' + BARE
     # a prose profile: one sheet with no outfit, and its "This sheet" line is removed (the request sent before)
     (prose,) = core.sheet_plan('A tall mage with silver hair.')
     assert core.sheet_outfit_text(settings, prose) == ''
@@ -225,8 +228,7 @@ def test_the_sheet_plan_of_outfits_shoes_and_clashing_accessories():
     first = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', OUTFITS_PROFILE, (), sheets[0])
     assert first.startswith('Art style: Anime illustration\nCharacter reference sheet of Mira')
     assert first.endswith('Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, '
-                          'pleated skirt, loafers, with no accessories: no mask, goggles, glasses, headband, hat or '
-                          'jewellery.')
+                          'pleated skirt, loafers' + BARE)
     other = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', OUTFITS_PROFILE,
                                         [('Mira (school uniform)', 'x')], sheets[1])
     assert other == (pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
@@ -316,7 +318,7 @@ def test_the_saved_profiles_are_migrated_once_and_a_removed_line_stays_removed()
     assert mine['reference_variant'] == pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
     assert profiles.profile_texts('Default')['planner'] == pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
     config = owner.config
-    assert config[core.PROMPT_MIGRATIONS_KEY] == [core.SHEETS_PRIORITY_MIGRATION]
+    assert config[core.PROMPT_MIGRATIONS_KEY] == [core.SHEETS_PRIORITY_MIGRATION, core.SHEET_ACCESSORIES_MIGRATION]
     assert config['interactive_images_planner_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
     assert config['interactive_images_reference_variant_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
     # the user takes the line out again: the next start leaves it out
@@ -402,9 +404,8 @@ def test_sheet_one_gets_the_style_reference_and_the_others_only_their_parent_she
         labels.append(text.split('Change only what this sheet wears: ')[1].split('\n')[0])
     assert sorted(labels) == sorted([
         'navy blazer, pleated skirt, loafers, wearing red headband and gold earrings.',
-        'black bodysuit, combat boots, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.',
-        'navy blazer, pleated skirt, white sneakers, with no accessories: no mask, goggles, glasses, headband, hat '
-        'or jewellery.'])
+        'black bodysuit, combat boots' + BARE,
+        'navy blazer, pleated skirt, white sneakers' + BARE])
     # in parallel with batch mode (sheet 1 first, then the three together); one at a time without
     assert fleet.most == (3 if parallel else 1)
     refs = core.load_references(str(book))

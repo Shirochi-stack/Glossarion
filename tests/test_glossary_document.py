@@ -634,6 +634,8 @@ REWIRE_SPANS = (
     # multi-instance: the user's selection (instance_runs.user_selection) - its import ...
     (8, 7, 2),
     (47, 47, 11),
+    # 2026-12-19 the tooltip wrapper moved to qt_widget_helpers (the Interactive Images windows wrap theirs too)
+    (53, 61, 2),
     (64, 63, 11),  # Relations Tracker
     # 2026-12-14 "Exclude Gender Column": an excluded row's Gender cell is empty, its tooltip says why
     (69, 69, 9),

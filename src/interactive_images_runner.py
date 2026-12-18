@@ -732,11 +732,30 @@ def _profile_image_parts(output_dir, refs, name, settings, log):
 #: the ``steps`` item of **Add additional art**: only the planned reference sheets a character with drawn art has
 #: not got yet (:func:`core.additional_sheets`), each from its parent sheet
 ADDITIONAL_ART_STEP = core.ADDITIONAL_ART_STEP
-_ART_STEPS = ('art', ADDITIONAL_ART_STEP)
+#: the ``steps`` item of a card's **Regenerate sheet** (``sheets`` names the pictures): each named drawn sheet is
+#: drawn again from its parent (the first sheet from the art style) and keeps its name and place
+REGENERATE_SHEET_STEP = core.REGENERATE_SHEET_STEP
+_ART_STEPS = ('art', ADDITIONAL_ART_STEP, REGENERATE_SHEET_STEP)
+
+
+def _sheet_targets(refs, name, sheet_jobs):
+    """``{drawn picture: the picture to draw it from now (None = its own parent)}`` of ``name`` in ``sheet_jobs``
+    (``{character: {picture: parent picture or None}}``); pictures that are not ``name``'s drawn sheets are left
+    out."""
+    if not sheet_jobs:
+        return {}
+    key = name if name in sheet_jobs else core.lookup_name(sheet_jobs, name)
+    wanted = sheet_jobs.get(key) if key is not None else None
+    if not wanted:
+        return {}
+    if not isinstance(wanted, dict):
+        wanted = dict.fromkeys(wanted)
+    drawn = set(core.character_images(refs, name)[1])
+    return {rel: parent for rel, parent in wanted.items() if rel in drawn}
 
 
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
-                      probe, stop_event, log, on_progress, result, batch, skip_rules, text_model):
+                      probe, stop_event, log, on_progress, result, batch, skip_rules, text_model, sheet_jobs=None):
     """The character step on shared clients (used by :func:`build_character_references` and by the run).
 
     For each name (None = the glossary characters the settings select): the profile when it has none (or
@@ -763,6 +782,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         # asked again: only Add additional art adds the sheets it has not got yet
         need_art = 'art' in steps and (regenerate or not (user_images or drawn))
         if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
+            need_art = True
+        if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
             need_art = True
         if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
                 core.profile_text(refs, name)):
@@ -872,21 +893,73 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         """The reference sheets of ``name`` (:func:`core.sheet_plan`): the first one from the art-style reference,
         then each sheet from the sheet it is drawn from, a level at a time; with batch mode (image requests in
         parallel) the sheets of one level are requested together. Returns (any drawn, any failed)."""
+        targets = {}   # Regenerate sheet: sheet id -> the picture it replaces
         with lock:
             profile = core.profile_text(refs, name)
-            sheets = core.sheet_plan(profile, settings.reference_sheets)
-            have = {} if regenerate else core.planned_drawn_sheets(refs, name, sheets)
-        by_id = {sheet['id']: sheet for sheet in sheets}
+            before = core.art_state(refs, name)   # the whole change is one art undo step
+            had_art = bool(before['generated'])
+            from_labels = []
+            if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
+                sheets_plan = []
+                order = {}
+                for rel, parent_rel in _sheet_targets(refs, name, sheet_jobs).items():
+                    found = core.sheet_for_picture(refs, name, rel)
+                    if found is None:
+                        continue
+                    sheet, index = found
+                    if parent_rel:   # Regenerate sheet from…: the chosen sheet becomes its parent (kept)
+                        try:
+                            core.set_sheet_parent(refs, name, rel, parent_rel)
+                            from_labels.append(core.picture_display_label(refs, parent_rel))
+                        except ValueError as exc:
+                            log(f"⚠️ Interactive Images: {exc}; the sheet is drawn from its own parent")
+                    targets[sheet['id']] = rel
+                    sheets_plan.append(sheet)
+                    order[sheet['id']] = index
+                plan_all = core.sheet_plan(profile)
+                have = {sheet_id: rel for sheet_id, rel in core.planned_drawn_sheets(refs, name, plan_all).items()
+                        if sheet_id not in targets}
+                for rel in core.character_images(refs, name)[1]:
+                    sheet_id = core.picture_sheet_id(refs, name, rel)
+                    if sheet_id is not None and sheet_id not in targets:
+                        have.setdefault(sheet_id, rel)
+                sheets = sheets_plan
+                by_id = {sheet['id']: sheet for sheet in plan_all}
+                by_id.update({sheet['id']: sheet for sheet in sheets_plan})
+                label = core.ART_STEP_SHEET
+            else:
+                sheets = core.sheet_plan(profile, settings.reference_sheets)
+                have = {} if regenerate else core.planned_drawn_sheets(refs, name, sheets)
+                order = {sheet['id']: index for index, sheet in enumerate(sheets)}
+                by_id = {sheet['id']: sheet for sheet in sheets}
+                label = (core.ART_STEP_ADDITIONAL if ADDITIONAL_ART_STEP in steps and not regenerate
+                         else core.ART_STEP_REGENERATE if had_art else core.ART_STEP_GENERATE)
+            # the parents to draw from: the plan's, or the one you chose with Regenerate sheet from…
+            parents = core.sheet_parents(refs, name)
+            if from_labels:
+                label = f"{core.ART_STEP_SHEET} from " + ', '.join(from_labels)
+        if not sheets:
+            return False, False
         files = dict(have)   # sheet id -> its picture (the ones on hand, then the ones drawn now)
-        order = {sheet['id']: index for index, sheet in enumerate(sheets)}
         pending = [sheet for sheet in sheets if sheet['id'] not in have]
+        pending_ids = {sheet['id'] for sheet in pending}
         outcome = {'drew': False, 'failed': False}
         folder = core.interactive_dir(output_dir)
         first_id = sheets[0]['id']
 
+        def parent_of(sheet):
+            """The sheet ``sheet`` is drawn from: the chosen one when it is on hand (or drawn now), else the plan's."""
+            chosen = parents.get(sheet['id'], sheet['parent'])
+            if sheet['parent'] is None:
+                return None
+            if chosen in files or chosen in pending_ids:
+                return chosen
+            return sheet['parent']
+
         def draw(sheet):
             _check_stop(stop_event)
-            if sheet['parent'] is None:
+            parent_id = parent_of(sheet)
+            if parent_id is None:
                 # the user's own art goes with it, listed by {reference_list}: the book's art-style images (else
                 # the Art style reference picture), then the other characters' images (never the pictures
                 # Glossarion drew), up to the image model's limit
@@ -895,9 +968,11 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                         refs, name, core.effective_reference_count(clients.model('image'), settings.max_references),
                         style_reference)
             else:
-                # only the sheet it is drawn from goes with it
-                parent = by_id[sheet['parent']]
-                picked = [(f"{name} ({parent['label']})" if parent['label'] else name, files[sheet['parent']])]
+                # only the sheet it is drawn from goes with it (named as you named it, else by its outfit)
+                with lock:
+                    parent_label = core.picture_name(refs, files[parent_id]) or (
+                        by_id.get(parent_id) or core.sheet_info(refs, files[parent_id]) or {}).get('label') or ''
+                picked = [(f"{name} ({parent_label})" if parent_label else name, files[parent_id])]
             prompt = core.reference_request_text(settings, name, entry_text, profile, picked, sheet)
             content = [{'type': 'text', 'text': prompt}]
             for _other, rel in picked:
@@ -915,7 +990,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                                   IMAGE_CONTEXT, stop_event=stop_event)
                     return _image_bytes_from_response(image_client, reply)
 
-            shown = f"{name} ({sheet['label']})" if len(sheets) > 1 and sheet['label'] else name
+            shown = f"{name} ({sheet['label']})" if (len(sheets) > 1 or targets) and sheet['label'] else name
             try:
                 data, ext = probe.run(request) if probe is not None else request()
                 with lock:
@@ -923,11 +998,15 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     # the picture this sheet had before (a redraw replaces it)
                     old = [rel for rel in drawn if ((core.sheet_info(refs, rel) or {}).get('id') or first_id)
                            == sheet['id']]
+                    if sheet['id'] in targets and targets[sheet['id']] not in old:
+                        old.insert(0, targets[sheet['id']])
                     key = core.lookup_name(refs.setdefault('characters', {}), name) or name
                     rel = core.add_generated_image(output_dir, refs, key, data, ext)
-                    core.record_sheet(refs, rel, sheet, order[sheet['id']])
-                    for other in old:
-                        core.remove_reference_image(output_dir, refs, other)
+                    core.record_sheet(refs, rel, sheet, order[sheet['id']], parent_id)
+                    if old:   # the new picture takes the old one's place and name
+                        core.replace_picture(refs, key, old[0], rel)
+                    for other in old:   # kept in the art history (undo brings it back)
+                        core.retire_picture(output_dir, refs, other, key)
                     files[sheet['id']] = rel
                     save()
                     result.images += 1
@@ -943,37 +1022,42 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     outcome['failed'] = True
                 log(f"⚠️ Interactive Images: reference image of {shown} failed: {exc}")
 
-        while pending:
-            ready = [sheet for sheet in pending if sheet['parent'] is None or sheet['parent'] in files]
-            if not ready:
-                log(f"⚠️ Interactive Images: {len(pending)} reference sheet(s) of {name} not drawn: the sheet they "
-                    f"are drawn from failed")
-                break
-            pending = [sheet for sheet in pending if sheet not in ready]
-            if dispatcher.image_limit > 1 and len(ready) > 1:
-                with ThreadPoolExecutor(max_workers=min(len(ready), dispatcher.image_limit),
-                                        thread_name_prefix='ii-sheet') as pool:
-                    futures = [pool.submit(draw, sheet) for sheet in ready]
-                    stopped = None
-                    for future in futures:
-                        try:
-                            future.result()
-                        except _Stop as stop:
-                            stopped = stop
-                    if stopped is not None:
-                        raise stopped
-            else:
-                for sheet in ready:
-                    draw(sheet)
-        if regenerate and first_id in files:
-            # a redraw: the drawn pictures of sheets the profile no longer plans go
-            with lock:
-                _user, drawn = core.character_images(refs, name)
-                kept = set(files.values())
-                stale = [rel for rel in drawn if rel not in kept]
-                for rel in stale:
-                    core.remove_reference_image(output_dir, refs, rel)
-                if stale:
+        try:
+            while pending:
+                ready = [sheet for sheet in pending if parent_of(sheet) is None or parent_of(sheet) in files]
+                if not ready:
+                    log(f"⚠️ Interactive Images: {len(pending)} reference sheet(s) of {name} not drawn: the sheet "
+                        f"they are drawn from failed")
+                    break
+                pending = [sheet for sheet in pending if sheet not in ready]
+                if dispatcher.image_limit > 1 and len(ready) > 1:
+                    with ThreadPoolExecutor(max_workers=min(len(ready), dispatcher.image_limit),
+                                            thread_name_prefix='ii-sheet') as pool:
+                        futures = [pool.submit(draw, sheet) for sheet in ready]
+                        stopped = None
+                        for future in futures:
+                            try:
+                                future.result()
+                            except _Stop as stop:
+                                stopped = stop
+                        if stopped is not None:
+                            raise stopped
+                else:
+                    for sheet in ready:
+                        draw(sheet)
+            if regenerate and first_id in files:
+                # a redraw: the drawn pictures of sheets the profile no longer plans go (kept for undo)
+                with lock:
+                    _user, drawn = core.character_images(refs, name)
+                    kept = set(files.values())
+                    stale = [rel for rel in drawn if rel not in kept]
+                    for rel in stale:
+                        core.retire_picture(output_dir, refs, rel, name)
+                    if stale:
+                        save()
+        finally:
+            with lock:   # what was drawn (also when stopped) is one step of the character's art undo / redo
+                if core.push_art_step(output_dir, refs, name, label, before):
                     save()
         return outcome['drew'], outcome['failed']
 
@@ -996,7 +1080,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
 def build_character_references(config, output_dir, names=None, *, regenerate=False, steps=('profile', 'art'),
                                stop_event=None, log=None, on_progress: Optional[Callable] = None,
                                client_factory=None, glossary_path: Optional[str] = None,
-                               batch: Optional[BatchSettings] = None, skip_rules: Optional[dict] = None):
+                               batch: Optional[BatchSettings] = None, skip_rules: Optional[dict] = None,
+                               sheets: Optional[dict] = None):
     """Write the profiles and draw the reference images of a book's characters (the Characters menu's buttons;
     a run does the same for the characters it is missing when ``interactive_images_reference_auto`` is on).
 
@@ -1005,7 +1090,10 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     paragraphs that mention the character and its glossary entry) and / or ``'art'`` (the image model draws the
     reference image from the reference prompt) and / or ``'additional_art'`` (:data:`ADDITIONAL_ART_STEP`: the
     planned sheets a character with drawn art has not got yet, :func:`core.additional_sheets`; see
-    :func:`build_additional_art`). Without ``regenerate`` only what is missing is made: a character with a profile
+    :func:`build_additional_art`) and / or ``'sheet'`` (:data:`REGENERATE_SHEET_STEP`: redraw the drawn sheets
+    ``sheets`` names, ``{character: {picture: parent picture or None}}``, see :func:`regenerate_sheet`). Every art
+    change of a character is one step of its art undo / redo (``core.undo_art``); the pictures it replaced are kept
+    in the art history folder. Without ``regenerate`` only what is missing is made: a character with a profile
     (edited or not) keeps it, a character with any reference image gets no new one ('art').
     ``regenerate`` rewrites the profile (an edited one too: you asked) and replaces the pictures Glossarion
     drew; your own images stay.
@@ -1050,7 +1138,8 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     try:
         with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
             _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients,
-                              dispatcher, probe, stop_event, log, on_progress, result, batch, skip_rules, text_model)
+                              dispatcher, probe, stop_event, log, on_progress, result, batch, skip_rules, text_model,
+                              sheet_jobs=sheets)
     except _Stop:
         result.stopped = True
     if probe is not None and probe_result.no_image_model:
@@ -1068,6 +1157,16 @@ def build_additional_art(config, output_dir, names, **kwargs):
     ``batch``, ...). Returns its :class:`ReferenceBuildResult`."""
     return build_character_references(config, output_dir, names, regenerate=False, steps=(ADDITIONAL_ART_STEP,),
                                       **kwargs)
+
+
+def regenerate_sheet(config, output_dir, name, rel, parent_rel=None, **kwargs):
+    """**Regenerate sheet** (a card picture's menu, the viewer): draw the drawn sheet ``rel`` of ``name`` again from
+    its parent (the first sheet from the art style, as Generate art draws it); the new picture keeps its name and its
+    place. ``parent_rel`` (**Regenerate sheet from…**): another drawn sheet of ``name`` that becomes its parent first
+    (kept for later redraws; never one that would make a cycle). One art undo step. ``kwargs``:
+    :func:`build_character_references`'. Returns its :class:`ReferenceBuildResult`."""
+    return build_character_references(config, output_dir, [name], regenerate=False, steps=(REGENERATE_SHEET_STEP,),
+                                      sheets={name: {rel: parent_rel}}, **kwargs)
 
 
 def _book_compiled(output_dir):

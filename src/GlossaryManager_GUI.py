@@ -62,15 +62,8 @@ from glossary_document import (
 _EDITOR_GENDER_STATUS_ROLE = int(Qt.UserRole) + 20
 
 
-def _wrapped_tooltip_html(text, width=430):
-    """Wrap plain tooltip text while preserving line breaks and literal tags."""
-    if not text:
-        return ""
-    safe_text = _html.escape(str(text)).replace("\n", "<br>")
-    return (
-        "<qt><p style='white-space: normal; margin: 0; "
-        f"width: {int(width)}px;'>{safe_text}</p></qt>"
-    )
+# wrap plain tooltip text while preserving line breaks and literal tags (shared: qt_widget_helpers)
+from qt_widget_helpers import wrapped_tooltip_html as _wrapped_tooltip_html  # noqa: E402
 
 
 #: {relations_instruction} row of the Balanced/Full and Minimal placeholder tooltip tables.

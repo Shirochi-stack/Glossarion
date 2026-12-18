@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-__all__ = ["KeyboardShortcuts", "command_for", "zoom_step"]
+__all__ = ["KeyboardShortcuts", "command_for", "push_key_handler", "zoom_step"]
 
 log = logging.getLogger("glossarion.keyboard")
 
@@ -152,6 +152,31 @@ class KeyboardShortcuts:
             panel.close()
             return True
         return False
+
+
+def push_key_handler(page: Any, handler: Any) -> Any:
+    """Give an open sheet the keys first (the picture viewer's arrows, + / −, Delete): ``handler(e)`` returns True
+    when it used the key, else the page's own handler (:class:`KeyboardShortcuts`) gets it. Returns ``remove()``,
+    which puts the page's handler back (only while the sheet's handler is still the page's)."""
+    if page is None:
+        return lambda: None
+    previous = getattr(page, "on_keyboard_event", None)
+
+    def chained(e: Any) -> Any:
+        try:
+            if handler(e):
+                return None
+        except Exception:
+            log.exception("a sheet's key handler failed")
+        return previous(e) if callable(previous) else None
+
+    page.on_keyboard_event = chained
+
+    def remove() -> None:
+        if getattr(page, "on_keyboard_event", None) is chained:
+            page.on_keyboard_event = previous
+
+    return remove
 
 
 def _spawn(app: Any, result: Any) -> None:

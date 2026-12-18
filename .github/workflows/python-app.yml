@@ -235,6 +235,8 @@ jobs:
           tests/test_interactive_images_pick_characters.py \
           tests/test_interactive_images_priority_outfits.py \
           tests/test_interactive_images_additional_art.py \
+          tests/test_interactive_images_sheet_tools.py \
+          tests/test_interactive_images_sheet_tools_gui.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \
