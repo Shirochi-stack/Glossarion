@@ -2422,6 +2422,62 @@ def picture_delete_confirmation(pictures):
             "↶ Undo art on each character's card brings them back.")
 
 
+#: why a picture cannot change now (a job draws, or a run works on the book)
+PICTURE_BUSY_NOTE = "Wait for the job that is drawing to finish, or stop it."
+FIRST_SHEET_NOTE = "The first sheet is drawn from the art style, not from another sheet"
+NO_OTHER_SHEET_NOTE = "No other drawn sheet can be its parent (one drawn from it would make a loop)"
+REGENERATE_FIRST_SHEET_TIP = ("Draw this sheet again from the art style (as Generate art draws it); it keeps its name "
+                              "and place")
+REGENERATE_SHEET_TIP = "Draw this sheet again from the sheet it is drawn from; it keeps its name and place"
+REGENERATE_FROM_TIP = "Draw this sheet from another of its sheets (kept as the one it is drawn from)"
+RENAME_PICTURE_TIP = ("Your name for it, used in tooltips, the viewer, the gallery and the reference lines sent with "
+                      "the chapter pictures (empty = the generated label)")
+DELETE_PICTURE_TIP = "Delete it (↶ Undo art brings it back)"
+
+
+def picture_state(refs, name, rel, busy=''):
+    """What the picture ``rel`` of ``name`` offers (its menu and the viewer's buttons, every GUI): ``{'drawn',
+    'first', 'choices' ([(picture, label)] for Regenerate sheet from…), 'can_left', 'can_right', 'label', 'name',
+    'busy'}``; ``busy`` is why nothing can change now ('' = it can)."""
+    drawn = rel in set((refs or {}).get('generated') or ())
+    return {'drawn': drawn, 'first': drawn and is_first_sheet(refs, name, rel),
+            'choices': sheet_parent_choices(refs, name, rel) if drawn else [],
+            'can_left': can_move_picture(refs, name, rel, -1), 'can_right': can_move_picture(refs, name, rel, 1),
+            'label': picture_display_label(refs, rel), 'name': picture_name(refs, rel), 'busy': busy or ''}
+
+
+def picture_noun(state):
+    """"sheet" for a drawn picture, "image" for your own (the menu texts: Rename sheet… / Rename image…)."""
+    return "sheet" if state.get('drawn') else "image"
+
+
+def regenerate_from_tooltip(state):
+    """The Regenerate sheet from… tooltip of a :func:`picture_state`."""
+    return state['busy'] or (FIRST_SHEET_NOTE if state['first'] else REGENERATE_FROM_TIP if state['choices']
+                             else NO_OTHER_SHEET_NOTE)
+
+
+def rename_prompt(refs, name, rel):
+    """``(title, label)`` of the Rename sheet… / Rename image… text box."""
+    noun = "sheet" if rel in set((refs or {}).get('generated') or ()) else "image"
+    generated = ((refs or {}).get(SHEETS_KEY) or {}).get(rel, {}).get('label') or 'no name'
+    return (f"Rename {noun}",
+            f"Name of {name}'s {noun} (sent as \"{name} (name)\" with the chapter pictures; empty = {generated}):")
+
+
+#: the picture viewer's zoom (every GUI): one step of + / −, and the limits (5 % to 800 %, or 4 steps above the fit
+#: size when that is larger)
+VIEWER_ZOOM_STEP = 1.25
+VIEWER_MIN_ZOOM = 0.05
+VIEWER_MAX_ZOOM = 8.0
+
+
+def clamp_viewer_zoom(scale, fit_scale):
+    """``scale`` (1.0 = the picture's own size) within the viewer's limits for a picture whose fit size is
+    ``fit_scale``."""
+    return max(VIEWER_MIN_ZOOM, min(max(VIEWER_MAX_ZOOM, float(fit_scale) * VIEWER_ZOOM_STEP ** 4), float(scale)))
+
+
 def select_references(refs, scene_characters, max_refs, sheets_sent=None):
     """``[(name, relative path)]`` for one image: the first image of each scene character (plan order), then
     each one's second image, and so on up to ``max_refs``; the remaining slots take the style references in
