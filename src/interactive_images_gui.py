@@ -903,9 +903,10 @@ class InteractiveStylesDialog(QDialog):
 
     def _on_style_written(self, name, warnings):
         self._end_style_request()
+        # the new style shows in the preview; the CSS editor stays as it was (owner 2026-12-18: a written style
+        # switched the window to Edit CSS instead of the preview)
         self._fill(name)
         self._show_warnings(warnings)
-        self.editor.show()
 
     def _on_style_failed(self, message):
         self._end_style_request()
