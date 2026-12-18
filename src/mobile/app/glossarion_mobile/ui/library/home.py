@@ -62,6 +62,7 @@ from glossarion_mobile.ui.library.models import (
 from glossarion_mobile.ui.library.organize import clear_raw_link_flow
 from glossarion_mobile.ui.library.selection_bar import BulkAction, BulkActionBar, SelectionTopBar
 from glossarion_mobile.ui.library.translate_sheet import open_translate_sheet
+from glossarion_mobile.ui.library.update_epub import LABEL as UPDATE_EPUB_LABEL, update_epub_flow, update_epub_reason
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET
 
@@ -888,6 +889,8 @@ class LibraryScreen(Screen):
                        disabled_reason=None if self._developer() else "Developer setting"),
             ActionItem("✂️ Clear saved raw link", lambda: self.ctx.spawn(clear_raw_link_flow(self.ctx, [book])),
                        icon="LINK_OFF"),
+            ActionItem(UPDATE_EPUB_LABEL, lambda: self.ctx.spawn(self.update_epub(book)), icon="SYNC",
+                       disabled_reason=update_epub_reason(book), key="card-update-epub"),
             ActionItem("\U0001f5d1️ Delete glossary files", lambda: self.ctx.spawn(self.delete_glossary_files([book])),
                        icon="DELETE_SWEEP", disabled_reason=self._glossary_reason()),
             ActionItem("↩️ Restore glossary backup", lambda: self.ctx.spawn(self.restore_glossary_backup([book])),
@@ -896,6 +899,14 @@ class LibraryScreen(Screen):
                        icon="DELETE_OUTLINE", destructive=True),
         ]
         return ActionSheet(items, title=str(book.get("name") or ""), tablet=self.ctx.tablet)
+
+    async def update_epub(self, book: Mapping[str, Any]) -> Any:
+        """Card ⋯ › 🔄 Update EPUB…: a newer source EPUB (any name) for this book (``update_epub_flow``); the
+        Library rescans after it."""
+        result = await update_epub_flow(self.ctx, book)
+        if result is not None:
+            self._update_card(book_key(book))
+        return result
 
     def _developer(self) -> bool:
         return bool(self._pref("developer_mode", False))
