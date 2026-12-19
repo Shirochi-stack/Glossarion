@@ -109,9 +109,12 @@ def test_pool_specs_cover_all_eleven_pools():
         kps.dedicated_pool_spec('glossary')
     with pytest.raises(ValueError):
         kps.pool_spec('nope')
-    # desktop order: no Glossary pool; unknown names echo back / have no toggle
-    assert kps.export_pool_order()[:2] == ['main', 'fallback'] and 'glossary' not in kps.export_pool_order()
-    assert kps.pool_title('glossary') == 'glossary' and kps.pool_toggle_key('glossary') is None
+    # desktop order: the same pools as the mobile export, Glossary included (it was missing until
+    # 2026-12-19: a user's exported file had no glossary keys); unknown names echo back / have no toggle
+    assert kps.export_pool_order()[:3] == ['main', 'fallback', 'glossary']
+    assert sorted(kps.export_pool_order()) == sorted(kps.POOL_IDS)
+    assert kps.pool_title('glossary') == 'Glossary Keys' and kps.pool_toggle_key('glossary') == 'use_glossary_keys'
+    assert kps.pool_title('nope') == 'nope' and kps.pool_toggle_key('nope') is None
 
 
 def test_in_memory_pool_methods_exist_on_unified_client():
@@ -221,9 +224,9 @@ def test_export_import_roundtrip_includes_the_glossary_pool(monkeypatch):
         assert fresh[spec['config_key']] == cfg[spec['config_key']]
         assert fresh[spec['toggle_key']] == cfg[spec['toggle_key']]
 
-    # the desktop import knows only its export order: Glossary is reported as unknown there
+    # the desktop import knows the same pools: nothing is reported as unknown
     desktop = kps.import_pools(text, known=kps.export_pool_order())
-    assert desktop['unknown'] == ['glossary']
+    assert desktop['unknown'] == [] and len(desktop['items']) == len(kps.POOL_IDS)
 
     only = kps.export_pools(cfg, pools=['tts', 'main'])
     assert list(only['pools']) == ['main', 'tts']
@@ -678,6 +681,41 @@ def _compare(legacy, live, harness_names, recorded, setup, call, answers, *, ret
 
 # ---- module level --------------------------------------------------------------------------------
 
+def _plan_pool_aware_import_before_glossary_fix(pools_obj, known):
+    """``plan_pool_aware_import`` before 2026-12-19 (no Rust ids, ``keys`` only, a pool without
+    keys emptied)."""
+    known = set(known)
+    plan, total_skipped, unknown_pools = [], 0, []
+    for pool_name, value in pools_obj.items():
+        if pool_name not in known:
+            unknown_pools.append(str(pool_name))
+            continue
+        if isinstance(value, dict):
+            raw_keys, enabled = value.get('keys', []), value.get('enabled', None)
+        elif isinstance(value, list):
+            raw_keys, enabled = value, None
+        else:
+            continue
+        clean, skipped = kps.sanitize_imported_keys(raw_keys)
+        total_skipped += skipped
+        plan.append((pool_name, clean, enabled))
+    return plan, total_skipped, unknown_pools
+
+
+#: ``key_pool_service`` as the live dialog saw it before the 2026-12-19 Glossary fix (approved
+#: difference: the desktop export / import now has the Glossary pool and reads Rust files); the
+#: fix has its own tests below (test_desktop_export_import_*).
+KPS_BEFORE_GLOSSARY_FIX = types.SimpleNamespace(**{
+    **vars(kps),
+    'export_pool_order': lambda dedicated_specs=None: [
+        p for p in kps.export_pool_order(dedicated_specs) if p != 'glossary'],
+    'pool_title': lambda name, spec=None: name if name == 'glossary' else kps.pool_title(name, spec),
+    'pool_toggle_key': lambda name, spec=None: None if name == 'glossary' else kps.pool_toggle_key(name, spec),
+    'plan_pool_aware_import': _plan_pool_aware_import_before_glossary_fix,
+})
+_BEFORE_FIX = {"module": {"key_pool_service": KPS_BEFORE_GLOSSARY_FIX}}
+
+
 def test_parity_module_level_and_pool_specs(modules):
     legacy, live = modules
     import model_options
@@ -698,14 +736,17 @@ def test_parity_module_level_and_pool_specs(modules):
     legacy_h = _harness_class(legacy.MultiAPIKeyDialog, names[1:], ())([])
     live_h = _harness_class(live.MultiAPIKeyDialog, names[1:], ())([])
     assert legacy_h._dedicated_pool_specs() == live_h._dedicated_pool_specs() == kps.dedicated_pool_specs()
-    assert legacy_h._export_pool_order() == live_h._export_pool_order()
-    pool_names = list(kps.POOL_IDS) + ["", "MAIN", "unknown", None, 3, ("main",)]
-    while len(pool_names) < STATES:
-        pool_names.append(rng.choice(list(kps.POOL_IDS)) + rng.choice(["", "_x", " "]))
-    pool_names.append(["unhashable"])
-    for name in pool_names:
-        for method in ("_pool_title", "_pool_toggle_key", "_dedicated_pool_spec"):
-            assert _outcome(getattr(legacy_h, method), name) == _outcome(getattr(live_h, method), name), (method, name)
+    assert live_h._export_pool_order() == kps.export_pool_order()
+    with _patched(live, _BEFORE_FIX["module"]):
+        assert legacy_h._export_pool_order() == live_h._export_pool_order()
+        pool_names = list(kps.POOL_IDS) + ["", "MAIN", "unknown", None, 3, ("main",)]
+        while len(pool_names) < STATES:
+            pool_names.append(rng.choice(list(kps.POOL_IDS)) + rng.choice(["", "_x", " "]))
+        pool_names.append(["unhashable"])
+        for name in pool_names:
+            for method in ("_pool_title", "_pool_toggle_key", "_dedicated_pool_spec"):
+                assert _outcome(getattr(legacy_h, method), name) == _outcome(getattr(live_h, method), name), \
+                    (method, name)
     for _ in range(STATES):
         raw = _random_key_list(rng) if rng.random() < 0.9 else rng.choice([None, "x", 3, {"a": 1}])
         assert legacy.MultiAPIKeyDialog._sanitize_imported_keys(copy.deepcopy(raw)) == \
@@ -868,7 +909,7 @@ def test_parity_import_export(modules, tmp_path):
                 state["live_main"] = []
             call = lambda o, s: o._export_keys()  # noqa: E731
         _compare(legacy, live, _IO_NAMES, _IO_RECORDED, _io_setup(state, tmp_path), call, answers,
-                 label=f"state {i}: {json.dumps(state)[:400]}")
+                 live_patches=_BEFORE_FIX, label=f"state {i}: {json.dumps(state)[:400]}")
 
 
 # ---- MultiAPIKeyDialog: add key ------------------------------------------------------------------
@@ -1274,3 +1315,117 @@ def test_probe_preserves_two_keys_with_stale_environment(monkeypatch, tmp_path, 
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ---- 2026-12-19: export from PySide6, import into Rust (and back) ------------------------------------
+
+def _real_dialog(config):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QApplication
+    from multi_api_key_manager import MultiAPIKeyDialog
+
+    QApplication.instance() or QApplication([])
+    saved = []
+    gui = SimpleNamespace(config=config, save_config=lambda **_kw: saved.append(deepcopy(config)))
+    return MultiAPIKeyDialog(None, gui), saved
+
+
+def _close(dialog):
+    dialog.close()
+    dialog.deleteLater()
+
+
+def _every_pool_config():
+    cfg = {}
+    for i, (pool, spec) in enumerate(kps.POOL_SPECS.items()):
+        cfg[spec['config_key']] = [{'api_key': f'sk-{pool}-{i:04d}', 'model': f'model-{pool}', 'enabled': True}]
+        cfg[spec['toggle_key']] = bool(i % 2 == 0)
+    return cfg
+
+
+def test_desktop_export_import_every_pool_round_trips(tmp_path, monkeypatch):
+    """A user's export had no glossary keys ("its like the only one that isnt in the json"): the
+    desktop export now writes all eleven pools, and its import restores them all."""
+    pytest.importorskip("PySide6")
+    import multi_api_key_manager as mkm
+
+    path = tmp_path / "keys.json"
+    boxes = []
+    monkeypatch.setattr(mkm.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(path), "")))
+    monkeypatch.setattr(mkm.QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(path), "")))
+    monkeypatch.setattr(mkm.QMessageBox, "information", staticmethod(lambda *a, **k: boxes.append(a[2])))
+    monkeypatch.setattr(mkm.QMessageBox, "warning", staticmethod(lambda *a, **k: boxes.append(a[2])))
+    monkeypatch.setattr(mkm.QMessageBox, "critical", staticmethod(lambda *a, **k: boxes.append(a[2])))
+    monkeypatch.setattr(mkm.QMessageBox, "question", staticmethod(lambda *a, **k: mkm.QMessageBox.Yes))
+
+    source = _every_pool_config()
+    dialog, _saved = _real_dialog(copy.deepcopy(source))
+    try:
+        dialog._export_keys()
+    finally:
+        _close(dialog)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["format"] == "glossarion-key-pools"
+    assert set(data["pools"]) == set(kps.POOL_IDS)
+    for pool, spec in kps.POOL_SPECS.items():
+        assert [(k['api_key'], k['model']) for k in data["pools"][pool]["keys"]] == \
+            [(k['api_key'], k['model']) for k in source[spec['config_key']]], pool
+        assert data["pools"][pool]["enabled"] == source[spec['toggle_key']], pool
+    assert data["pools"]["glossary"]["title"] == "Glossary Keys"
+    assert boxes[-1] == f"Exported {len(kps.POOL_IDS)} API key(s) across {len(kps.POOL_IDS)} pool(s)"
+
+    target = {}
+    dialog, saved = _real_dialog(target)
+    try:
+        dialog._import_keys()   # the Glossary section builds when opened: it reads the config then
+    finally:
+        _close(dialog)
+    for pool, spec in kps.POOL_SPECS.items():
+        assert [k['api_key'] for k in target[spec['config_key']]] == \
+            [k['api_key'] for k in source[spec['config_key']]], pool
+        assert target[spec['toggle_key']] == source[spec['toggle_key']], pool
+    assert saved and "ignored" not in boxes[-1]
+
+
+def test_desktop_import_reads_a_glossarion_rust_file(tmp_path, monkeypatch):
+    """Rust's key files (before 2026-12-19): the translation pool is "multi" and a pool's keys are
+    "entries"; a pool without a key list is left alone instead of being emptied."""
+    pytest.importorskip("PySide6")
+    import multi_api_key_manager as mkm
+
+    path = tmp_path / "rust_keys.json"
+    path.write_text(json.dumps({
+        "schema": "glossarion-key-pools", "version": 1, "redacted": False,
+        "pools": {
+            "multi": {"enabled": True, "entries": [{"api_key": "sk-rust-main", "model": "gpt-5"}]},
+            "glossary": {"enabled": True, "entries": [{"api_key": "sk-rust-glossary", "model": "m"}]},
+            "fallback": {"enabled": False},
+            "refinement": {"enabled": True, "entries": [{"api_key": "sk-rust-only", "model": "m"}]},
+        }}), encoding="utf-8")
+    boxes = []
+    monkeypatch.setattr(mkm.QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(path), "")))
+    monkeypatch.setattr(mkm.QMessageBox, "information", staticmethod(lambda *a, **k: boxes.append(a[2])))
+    monkeypatch.setattr(mkm.QMessageBox, "critical", staticmethod(lambda *a, **k: boxes.append(a[2])))
+    monkeypatch.setattr(mkm.QMessageBox, "question", staticmethod(lambda *a, **k: mkm.QMessageBox.Yes))
+
+    target = {'fallback_keys': [{'api_key': 'sk-keep', 'model': 'm'}], 'use_fallback_keys': True}
+    dialog, _saved = _real_dialog(target)
+    try:
+        dialog._import_keys()
+    finally:
+        _close(dialog)
+    assert [k['api_key'] for k in target['multi_api_keys']] == ['sk-rust-main']
+    assert target['use_multi_api_keys'] is True
+    assert [k['api_key'] for k in target['glossary_keys']] == ['sk-rust-glossary']
+    assert target['use_glossary_keys'] is True
+    assert [k['api_key'] for k in target['fallback_keys']] == ['sk-keep']   # no list: kept
+    assert "refinement" in boxes[-1]                                       # Rust-only pool: reported
+
+
+def test_import_pools_reads_rust_ids_and_entries():
+    plan = kps.import_pools({"schema": "glossarion-key-pools", "pools": {
+        "multi": {"enabled": True, "entries": [{"api_key": "a", "model": "m"}]},
+        "glossary": {"enabled": False}}})
+    assert plan['items'] == [('main', [{"api_key": "a", "model": "m"}], True)]
+    assert plan['unknown'] == []

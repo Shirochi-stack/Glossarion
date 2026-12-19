@@ -1545,17 +1545,21 @@ pub fn export_key_pools(cfg: &ConfigStore, redact: bool) -> Result<Value> {
     } else {
         cfg.get_all()?
     };
+    // The PySide6 / Flet file (`key_pool_service.build_export_payload`): the translation pool is
+    // "main" and each pool's list is "keys", so a file moves between the apps either way.
     let mut pools_obj = Map::new();
-    for &(id, _, _, cfg_key, toggle_key) in POOL_DEFS {
+    for &(id, title, _, cfg_key, toggle_key) in POOL_DEFS {
         pools_obj.insert(
-            id.into(),
+            (if id == "multi" { "main" } else { id }).into(),
             json!({
+                "title": title,
                 "enabled": all.get(toggle_key).and_then(|v| v.as_bool()).unwrap_or(false),
-                "entries": read_pool_array(&all, cfg_key),
+                "keys": read_pool_array(&all, cfg_key),
             }),
         );
     }
     Ok(json!({
+        "format": "glossarion-key-pools",
         "schema": "glossarion-key-pools",
         "version": 1,
         "exported_at": Utc::now().to_rfc3339(),
@@ -1580,8 +1584,18 @@ pub fn import_key_pools(cfg: &ConfigStore, payload: &Value) -> Result<KeyPoolsVi
                 if let Some(en) = pval.get("enabled").and_then(|v| v.as_bool()) {
                     updates.insert(toggle_key.into(), Value::Bool(en));
                 }
-                if let Some(entries) = pval.get("entries").and_then(|v| v.as_array()) {
-                    updates.insert(cfg_key.into(), Value::Array(entries.clone()));
+                // "keys" (PySide6 / Flet and this app now), "entries" (older Rust files) or a bare
+                // list; a pool with none of them is left as it is
+                let listed = match pval {
+                    Value::Array(list) => Some(list),
+                    _ => pval
+                        .get("keys")
+                        .or_else(|| pval.get("entries"))
+                        .and_then(|v| v.as_array()),
+                };
+                if let Some(entries) = listed {
+                    let keys: Vec<Value> = entries.iter().filter(|e| e.is_object()).cloned().collect();
+                    updates.insert(cfg_key.into(), Value::Array(keys));
                 }
             }
         }
@@ -1916,5 +1930,54 @@ mod tests {
         delete_glossary_profile(&cfg, "Default", Some("balanced_full")).unwrap();
         let view = list_glossary_profiles(&cfg).unwrap();
         assert_eq!(view.buckets["balanced_full"].items[0].content, default_glossary_prompt("balanced_full"));
+    }
+
+    #[test]
+    fn imports_a_pyside6_key_file_and_exports_the_same_format() {
+        // A PySide6 / Flet export (key_pool_service.build_export_payload): "format", the
+        // translation pool as "main", each pool's list as "keys"
+        let cfg = fresh_cfg();
+        let pyside = serde_json::json!({
+            "format": "glossarion-key-pools", "version": 1, "exported_at": "2026-12-19T18:00:00",
+            "pools": {
+                "main": {"title": "Translation Keys", "enabled": true,
+                         "keys": [{"api_key": "sk-main-1111", "model": "gpt-5", "enabled": true}]},
+                "fallback": {"title": "Fallback Keys", "enabled": false, "keys": []},
+                "glossary": {"title": "Glossary Keys", "enabled": true,
+                             "keys": [{"api_key": "sk-glos-2222", "model": "gemini-3-flash"}]},
+                "tts": {"title": "Audio / TTS Keys", "enabled": true,
+                        "keys": [{"api_key": "sk-tts-3333", "model": "tts-1"}]}
+            }
+        });
+        import_key_pools(&cfg, &pyside).unwrap();
+        let all = cfg.get_all().unwrap();
+        assert_eq!(all["multi_api_keys"][0]["api_key"], "sk-main-1111");
+        assert_eq!(all["use_multi_api_keys"], true);
+        assert_eq!(all["glossary_keys"][0]["api_key"], "sk-glos-2222");
+        assert_eq!(all["use_glossary_keys"], true);
+        assert_eq!(all["tts_keys"][0]["model"], "tts-1");
+        assert_eq!(all["fallback_keys"].as_array().unwrap().len(), 0);
+
+        // the export is the same format, with the real keys, and comes back unchanged
+        let out = export_key_pools(&cfg, false).unwrap();
+        assert_eq!(out["format"], "glossarion-key-pools");
+        assert_eq!(out["pools"]["main"]["keys"][0]["api_key"], "sk-main-1111");
+        assert_eq!(out["pools"]["glossary"]["keys"][0]["api_key"], "sk-glos-2222");
+        assert!(out["pools"].get("multi").is_none());
+        let other = fresh_cfg();
+        import_key_pools(&other, &out).unwrap();
+        let back = other.get_all().unwrap();
+        assert_eq!(back["glossary_keys"][0]["api_key"], "sk-glos-2222");
+        assert_eq!(back["multi_api_keys"][0]["api_key"], "sk-main-1111");
+
+        // an older Rust file ("multi", "entries") still imports; a pool without a list is kept
+        let old = serde_json::json!({"schema": "glossarion-key-pools", "pools": {
+            "multi": {"enabled": true, "entries": [{"api_key": "sk-old-4444", "model": "m"}]},
+            "glossary": {"enabled": false}}});
+        import_key_pools(&other, &old).unwrap();
+        let back = other.get_all().unwrap();
+        assert_eq!(back["multi_api_keys"][0]["api_key"], "sk-old-4444");
+        assert_eq!(back["glossary_keys"][0]["api_key"], "sk-glos-2222");
+        assert_eq!(back["use_glossary_keys"], false);
     }
 }

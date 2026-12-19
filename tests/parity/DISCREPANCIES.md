@@ -936,11 +936,14 @@ mutants of key_pool_service) is caught by those tests.
 
 ### Desktop defaults / bugs found (not fixed)
 
-- **The export forgets the Glossary pool.** `_export_pool_order` is main, fallback, then the
-  dedicated pools; `glossary_keys` / `use_glossary_keys` are never exported, and a file that
-  contains a `glossary` pool is reported on import as "ignored unknown pool(s): glossary". Desktop
-  export / import is unchanged; `key_pool_service.export_pools` / `import_pools` (mobile) include
-  it.
+- **The export forgot the Glossary pool** (fixed 2026-12-19 after a user report). `_export_pool_order`
+  was main, fallback, then the dedicated pools, so `glossary_keys` / `use_glossary_keys` were never
+  exported and a file with a `glossary` pool was reported as "ignored unknown pool(s): glossary".
+  The desktop order now has Glossary after Fallback (as the mobile export), `pool_title` /
+  `pool_toggle_key` know it, and the import also reads Glossarion Rust files (`multi` = `main`,
+  `entries` = `keys`; a pool without a key list is kept, not emptied). The import/export parity
+  tests run the live dialog with the old pool behaviour (`KPS_BEFORE_GLOSSARY_FIX`); the fix has its
+  own tests.
 - **TTS and Image gen / edit keys are tested with the chat probe.** The dedicated-pool test sends
   "Say 'API test successful'" to every pool, which speech-only and image-only models reject, so
   those keys show Failed. The desktop is unchanged (`build_test_request` still returns the chat
