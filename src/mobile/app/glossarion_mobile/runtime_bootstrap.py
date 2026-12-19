@@ -71,6 +71,7 @@ __all__ = [
     "seed_tiktoken_cache",
     "emit_marker",
     "set_url_opener",
+    "activate_packages",
     "warm_import",
     "start_warm_import",
     "backend_ready",
@@ -1223,6 +1224,26 @@ def _backend_module_count(backend_dir: Optional[Path]) -> int:
         if filename and os.path.normcase(os.path.abspath(filename)).startswith(root + os.sep):
             count += 1
     return count
+
+
+def activate_packages(paths: Optional[AppPaths] = None) -> Any:
+    """Put the downloaded runtime packages (Settings > App updates > Packages) on the import path:
+    ``runtime_packages.activate()``. Call it once, right after :func:`bootstrap` and before anything probes a
+    feature (the manga modules, the QA truncation check). Computers only: phones cannot install packages, so
+    nothing is imported there. Returns the ``ActivationReport`` or None; never raises."""
+    paths = paths or get_paths()
+    if paths is None or paths.platform in ("android", "ios"):
+        return None
+    try:
+        import runtime_packages  # backend module (on sys.path after bootstrap)
+
+        report = runtime_packages.activate()
+    except Exception as exc:
+        log.warning("runtime packages not activated: %s: %s", type(exc).__name__, exc)
+        return None
+    if report.active or report.errors:
+        log.info("runtime packages: active=%s errors=%s folder=%s", report.active, report.errors, report.folder)
+    return report
 
 
 def warm_import(modules: tuple[str, ...] = WARM_IMPORT_MODULES, *, emit: bool = True) -> dict[str, Any]:

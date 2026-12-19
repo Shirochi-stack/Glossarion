@@ -23,6 +23,8 @@ if str(APP_DIR) not in sys.path:
 from glossarion_mobile import runtime_bootstrap  # noqa: E402  (stdlib-only module)
 
 PATHS = runtime_bootstrap.bootstrap(app_dir=APP_DIR)
+# Downloaded packages (Settings > App updates > Packages) go on the import path before any feature probe.
+runtime_bootstrap.activate_packages(PATHS)
 runtime_bootstrap.start_startup_watchdog()  # Flet Mini: a start that hangs ends with a message, not a stuck window
 
 import flet as ft  # noqa: E402

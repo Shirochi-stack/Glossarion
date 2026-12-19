@@ -55,7 +55,6 @@ def metadata(**updates):
 def checker(monkeypatch):
     host = SimpleNamespace(config={}, save_config=lambda **kwargs: None)
     checker = HeadlessUpdateChecker(host, '9.14.4', build_variant='Standard')
-    monkeypatch.setattr(UpdateCoreMixin, 'MIN_UPDATE_SIZE', 8)
     monkeypatch.setattr(checker, '_detect_platform', lambda: 'windows')
     monkeypatch.setattr(checker, '_detect_arch', lambda: 'x64')
     return checker
@@ -305,7 +304,7 @@ def test_tag_pagination_and_future_release_exclusion(checker, http):
     assert tags_url(2) in calls
 
 
-def test_actual_60mb_threshold_and_rehash_before_install(tmp_path):
+def test_any_size_is_verified_and_rehashed_before_install(tmp_path):
     path = tmp_path / 'Glossarion fixture.exe'
     with path.open('wb') as stream:
         stream.seek(60_000_000 - 1); stream.write(b'\0')
@@ -317,4 +316,11 @@ def test_actual_60mb_threshold_and_rehash_before_install(tmp_path):
     with path.open('r+b') as stream: stream.write(b'X')
     with pytest.raises(UpdateVerificationError, match='mismatch'): UpdateCoreMixin._verify_downloaded_update(path, asset)
     with path.open('r+b') as stream: stream.truncate(59_999_999)
-    with pytest.raises(ValueError, match='60 MB'): UpdateCoreMixin._verify_downloaded_update(path, asset)
+    with pytest.raises(UpdateVerificationError, match='published size'):
+        UpdateCoreMixin._verify_downloaded_update(path, asset)
+    small = tmp_path / 'Glossarion small.exe'
+    small.write_bytes(b'tiny installer')
+    tiny = {'size': 14, '_sha256': hashlib.sha256(b'tiny installer').hexdigest()}
+    assert UpdateCoreMixin._verify_downloaded_update(small, tiny) == 14
+    small.write_bytes(b'')
+    with pytest.raises(ValueError, match='empty'): UpdateCoreMixin._verify_downloaded_update(small, tiny)

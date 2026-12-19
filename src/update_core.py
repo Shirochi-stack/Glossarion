@@ -42,14 +42,17 @@ class UpdateCancelled(Exception):
 class UpdateCoreMixin:
     """Release checks without a GUI (see the module docstring for the host contract)."""
 
-    MIN_UPDATE_SIZE = 60_000_000  # 60 MB (decimal bytes)
+    # No minimum size: an update is any listed installer of this app (``_installable_asset_name``: never a json
+    # manifest or a .sha256.json sidecar) with a published SHA-256 and its exact published size.
 
     @classmethod
     def _eligible_update_asset(cls, asset):
         try:
-            return (cls._safe_asset_name(asset.get("name", ""))
-                    and "glossarion" in asset.get("name", "").casefold()
-                    and int(asset.get("size", 0)) >= cls.MIN_UPDATE_SIZE)
+            name = asset.get("name", "")
+            return bool(cls._safe_asset_name(name)
+                        and "glossarion" in name.casefold()
+                        and cls._installable_asset_name(name)
+                        and int(asset.get("size", 0)) > 0)
         except (TypeError, ValueError):
             return False
 
@@ -60,8 +63,8 @@ class UpdateCoreMixin:
         if not os.path.isfile(file_path):
             raise ValueError("Update file was not saved.")
         size = os.path.getsize(file_path)
-        if size < cls.MIN_UPDATE_SIZE:
-            raise ValueError("Update file must be at least 60 MB (60,000,000 bytes).")
+        if size <= 0:
+            raise ValueError("Update file is empty.")
         return size
 
     GITHUB_API_URL = "https://api.github.com/repos/Shirochi-stack/Glossarion/releases"
@@ -70,7 +73,7 @@ class UpdateCoreMixin:
     def _detect_build_variant(self) -> str:
         """Detect which build variant is currently running from the exe filename.
         
-        Returns one of: 'OmegaLite', 'SuperLite', 'TurboLite', 'Lite', 'NoCuda', 'Standard'
+        Returns one of: 'OmegaLite', 'SuperLite', 'TurboLite', 'Lite', 'NoCuda', 'Heavy', 'Base', 'Standard'
         """
         try:
             if getattr(sys, 'frozen', False):
@@ -78,8 +81,12 @@ class UpdateCoreMixin:
             else:
                 # Dev mode: check APP_NAME from the running spec if available
                 exe_name = ''
-            
-            if 'omegalite' in exe_name:
+
+            if 'heavy' in exe_name or exe_name.startswith('h_'):
+                return 'Heavy'
+            elif 'glossarion_base' in exe_name or exe_name.startswith('b_'):
+                return 'Base'   # the folder build for the setup installer (translator_Base.spec)
+            elif 'omegalite' in exe_name:
                 return 'OmegaLite'
             elif 'superlite' in exe_name:
                 return 'SuperLite'
@@ -186,6 +193,10 @@ class UpdateCoreMixin:
             return False
         if cls._is_rust_asset(asset_name):
             return False
+        # the setup installer (S_Glossarion_Setup_v<ver>.exe, docs/SETUP_INSTALLER_PLAN.md) installs an app; it is
+        # never an update for a running one
+        if re.sub(r'[\s.\-]+', '_', os.path.basename(name_lower)).startswith(('s_glossarion', 'glossarion_setup')):
+            return False
         if name_lower.endswith('.zip') and cls._asset_platform(asset_name) != 'linux':
             return False
         return True
@@ -193,8 +204,13 @@ class UpdateCoreMixin:
     @staticmethod
     def _asset_variant(asset_name: str) -> str:
         """The build variant a PySide release file carries (the Update dialog's label): OmegaLite,
-        SuperLite, TurboLite, NoCuda (Manga), Lite, Standard, else the file name."""
+        SuperLite, TurboLite, NoCuda (Manga), Lite, Heavy (H_Glossarion Heavy), Base (B_Glossarion_Base, the
+        setup installer's folder build), Standard, else the file name."""
         fname_lower = str(asset_name or '').lower()
+        if 'heavy' in fname_lower or fname_lower.startswith('h_'):
+            return "Heavy"
+        if 'glossarion_base' in fname_lower or fname_lower.startswith('b_'):
+            return "Base"
         if 'omegalite' in fname_lower:
             return "OmegaLite"
         if 'superlite' in fname_lower:
@@ -536,7 +552,7 @@ class UpdateCoreMixin:
                 and (arch == 'unknown' or current_arch == 'unknown' or arch == current_arch))
 
     def _pick_update_asset(self, release):
-        """The release file the Update dialog selects by default: of the installable files (at least 60 MB) for
+        """The release file the Update dialog selects by default: of the installable files for
         this platform and CPU, the one of the running build variant, else the first. None when there is none."""
         platform, current_arch = self._detect_platform(), self._detect_arch()
         variant = str(getattr(self, '_build_variant', '') or '').replace(' ', '')
@@ -589,8 +605,8 @@ class UpdateCoreMixin:
             digest, expected_size = data['sha256'].lower(), data['size']
         if not digest:
             raise UpdateVerificationError('This release has no published SHA-256 for this file. Automatic download and installation are blocked; see the release page.')
-        if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < self.MIN_UPDATE_SIZE:
-            raise UpdateVerificationError('Update must be at least 60 MB with an exact published size.')
+        if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size <= 0:
+            raise UpdateVerificationError('This release file has no exact published size.')
         prepared.update(size=expected_size, _sha256=digest, _release_tag=tag, _provider=provider)
         return prepared
 

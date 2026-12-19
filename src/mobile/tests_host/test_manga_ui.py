@@ -2323,6 +2323,17 @@ def test_box_panel_style_tab_size_steps():
 def mobile(iso, monkeypatch):
     """The app's environment contract marks the process as mobile (the iso fixture clears it)."""
     monkeypatch.setenv("GLOSSARION_MOBILE", "1")
+    # what the settings need is downloaded (the manga package and models): no download screen over the tabs on
+    # any host (test_manga_deps_gate_flet covers that screen)
+    try:
+        from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+    except ImportError:
+        return iso
+
+    async def downloaded(self):
+        return True
+
+    monkeypatch.setattr(MangaScreen, "check_deps", downloaded)
     return iso
 
 
@@ -2988,6 +2999,10 @@ def test_back_follows_the_tab_on_screen(iso, tmp_path):
         _mount(page, screen.get_body())
         screen.did_show()
         await _settle()
+        # the models are not downloaded here, so the download screen shows first (test_manga_deps_gate_flet
+        # covers it): open the tabs as when everything is downloaded
+        assert screen.gate_mode == "gate" and screen.handle_back() is False
+        screen._gate_ready()
         files_tab, editor = screen.files_tab, screen.editor_tab
         await files_tab.add_paths([fixture["series"]])
         assert intercepts_back(screen)

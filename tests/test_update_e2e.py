@@ -128,7 +128,8 @@ def test_the_apps_never_set_the_test_variables():
     names = ('GLOSSARION_UPDATE_TEST_FEED', 'GLOSSARION_UPDATE_TEST_VERSION', 'TEST_FEED_ENV]', 'TEST_VERSION_ENV]')
     mentions = sorted({path.name for path in list(SRC.glob('*.py')) + list((SRC / 'mobile' / 'app').rglob('*.py'))
                        for name in names if name in path.read_text(encoding='utf-8', errors='replace')})
-    assert set(mentions) <= {'update_core.py', 'update_manager.py'}  # the definitions; the self-test's usage note
+    # the definitions; the self-test's usage note; runtime_packages reads the feed for the package list
+    assert set(mentions) <= {'update_core.py', 'update_manager.py', 'runtime_packages.py'}
     for name in mentions:
         text = (SRC / name).read_text(encoding='utf-8').replace(' ', '')
         assert not any(f'environ[{n}]=' in text or f"environ['GLOSSARION_UPDATE_{n}']=" in text
@@ -149,8 +150,12 @@ def test_the_default_file_is_this_variant_on_this_platform():
     assert _Checker('linux', variant='Lite')._pick_update_asset(release)['name'] == 'Z_Glossarion_NoCuda_v9.16.0_Linux.zip'
     assert _Checker('windows', variant='NoCuda')._pick_update_asset(release)['name'] == 'Glossarion v9.16.0.exe'
     assert _Checker('macos', 'arm64')._pick_update_asset(release) is None
+    # no size floor: a small listed installer is offered; an empty one or a package list never is
     small = {'assets': [{'name': 'Z_Glossarion_v9.16.0_Linux.zip', 'size': 1000}]}
-    assert _Checker('linux')._pick_update_asset(small) is None
+    assert _Checker('linux')._pick_update_asset(small)['name'] == 'Z_Glossarion_v9.16.0_Linux.zip'
+    empty = {'assets': [{'name': 'Z_Glossarion_v9.16.0_Linux.zip', 'size': 0},
+                        {'name': 'Glossarion_packages_manifest_cp312-linux_x86_64.json', 'size': 4000}]}
+    assert _Checker('linux')._pick_update_asset(empty) is None
 
 
 # ---------------------------------------------------------------- the relaunch record and the marker
@@ -217,7 +222,6 @@ def test_a_local_feed_runs_check_pick_and_verified_download(tmp_path, monkeypatc
     feed, real = _feed_with(tmp_path, 'linux', 'NoCuda')
     monkeypatch.setenv(update_core.TEST_FEED_ENV, str(feed))
     monkeypatch.setenv(update_core.TEST_VERSION_ENV, '1.0.0')
-    monkeypatch.setattr(UpdateCoreMixin, 'MIN_UPDATE_SIZE', 100)
     monkeypatch.setattr(requests, 'get', lambda *a, **k: pytest.fail('a local feed needs no HTTP'))
     host = type('H', (), {'config': {}, 'save_config': lambda *a, **k: None})()
     checker = update_core.HeadlessUpdateChecker(host, '9.15.26', build_variant='NoCuda')
@@ -245,7 +249,6 @@ def test_a_loopback_feed_serves_the_check_and_records_requests(tmp_path, monkeyp
                                            updater_e2e.decoys(real.name, '9.16.0', 'linux', 'pyside'))
         updater_e2e.write_feed(feed, release)
         monkeypatch.setenv(update_core.TEST_FEED_ENV, server.url)
-        monkeypatch.setattr(UpdateCoreMixin, 'MIN_UPDATE_SIZE', 100)
         host = type('H', (), {'config': {}, 'save_config': lambda *a, **k: None})()
         checker = update_core.HeadlessUpdateChecker(host, '9.15.26', build_variant='Standard')
         checker._detect_platform, checker._detect_arch = (lambda: 'linux'), (lambda: 'x64')
@@ -271,7 +274,6 @@ def frozen_linux(tmp_path, monkeypatch):
     exe.write_bytes(b'old binary')
     monkeypatch.setattr(sys, 'frozen', True, raising=False)
     monkeypatch.setattr(sys, 'executable', str(exe))
-    monkeypatch.setattr(UpdateCoreMixin, 'MIN_UPDATE_SIZE', 100)
     monkeypatch.setattr(UpdateCoreMixin, '_detect_platform', staticmethod(lambda: 'linux'))
     monkeypatch.setattr(UpdateCoreMixin, '_detect_arch', staticmethod(lambda: 'x64'))
     launches = []
@@ -346,7 +348,7 @@ def test_translator_gui_dispatches_the_selftest_before_the_gui_imports():
     text = (SRC / 'translator_gui.py').read_text(encoding='utf-8-sig')
     head = text[:text.index('from subtitle_processor import')]
     assert '"--update-selftest" in _early_sys.argv' in head and 'run_update_selftest(_selftest_version)' in head
-    assert head.index('run_update_selftest') < head.index('--run-metadata-translation-worker')
+    assert head.index('run_update_selftest') < head.index('if "--run-metadata-translation-worker"')
     assert update_core.SELFTEST_FLAG == '--update-selftest' and update_core.SELFTEST_ENV == 'GLOSSARION_UPDATE_SELFTEST'
 
 
@@ -393,7 +395,6 @@ sys.path.insert(0, {src!r})
 sys.frozen = True
 sys.executable = os.path.abspath(sys.argv[1])
 import update_core
-update_core.UpdateCoreMixin.MIN_UPDATE_SIZE = 100
 from update_manager import run_update_selftest
 raise SystemExit(run_update_selftest({version!r}))
 '''

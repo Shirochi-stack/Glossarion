@@ -171,6 +171,8 @@ impl AppState {
         );
         // Runtime data (tokenizer tables) downloads into this data folder and logs to the Live Activity.
         glossarion_translator::runtime_data::init(&paths.data_dir, Some(bus.clone()));
+        // Packages removed while their libraries were loaded: delete them before anything loads them again.
+        glossarion_translator::packages::finish_pending(&paths.data_dir);
         // First-boot migration: if SQLite settings are empty, auto-import legacy config.json if present.
         if config.get_all().map(|m| m.is_empty()).unwrap_or(false) {
             let candidates = [

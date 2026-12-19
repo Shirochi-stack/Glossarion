@@ -349,7 +349,7 @@ def _spec_list(source, name):
 
 def test_instance_plan_ships_in_both_lists_of_every_spec():
     specs = sorted(SRC_DIR.glob("translator*.spec"))
-    assert len(specs) == 14, [p.name for p in specs]
+    assert len(specs) == 15, [p.name for p in specs]   # 14 editions + translator_Base.spec
     for spec in specs:
         source = spec.read_text(encoding="utf-8")
         files = [Path(entry[0]).stem for entry in _spec_list(source, "app_files")]

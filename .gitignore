@@ -33,6 +33,7 @@ requirements-dev.txt
 !tools/
 tools/**
 !tools/generate_update_metadata.py
+!tools/base_package_test.py
 !tools/msix/
 !tools/msix/**
 !extension/
