@@ -1226,8 +1226,16 @@ class _AutoExpander:
 
     def _ensure(self, name, is_object, log):
         _check_stop(self.stop_event)
-        made, ran = self.flights.run(name, lambda: self._make(name, is_object, log),
-                                     check_stop=lambda: _check_stop(self.stop_event))
+        try:
+            made, ran = self.flights.run(name, lambda: self._make(name, is_object, log),
+                                         check_stop=lambda: _check_stop(self.stop_event))
+        except _Stop:
+            raise
+        except Exception as exc:   # an unexpected failure is this entry's: the picture goes on without it
+            _check_stop(self.stop_event)
+            log(f"⚠️ Interactive Images: Auto Expand Profiles: {name} could not be made ({exc}); the picture goes on "
+                f"without it")
+            return False
         if not ran:
             log(f"⏳ Interactive Images: the picture waited for the {'sheet' if is_object else 'profile and sheet'} of "
                 f"{name}, made by another picture" + ("" if made else "; it failed, the picture goes on without it"))

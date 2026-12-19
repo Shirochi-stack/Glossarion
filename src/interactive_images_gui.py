@@ -2048,6 +2048,7 @@ class InteractiveImagesDialog(QDialog):
             self.store_all()
         except RuntimeError:   # the window closed before the store ran
             pass
+
     def store_all(self):
         """The work of Save: this dialog's settings into the config, the profile, the book's references, then ONE
         write of the config file. A failure shows the message and takes the green flash back."""
