@@ -39,6 +39,7 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/references", post(references_route))
         .route("/api/interactive-images/references/edit", post(references_edit_route))
         .route("/api/interactive-images/additional-art", post(additional_art_route))
+        .route("/api/interactive-images/generate", post(generate_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
         .route("/api/interactive-images/gallery", post(gallery_route))
         .route("/api/interactive-images/picture", get(picture_route))
@@ -92,6 +93,14 @@ pub(crate) fn prompt_fields() -> Vec<(&'static str, &'static str, String, &'stat
             "Other reference sheets prompt",
             ii::DEFAULT_REFERENCE_VARIANT_PROMPT.to_string(),
             &["art_style", "character_name", "glossary_entry", "character_profile", "sheet_outfit", "reference_list"],
+        ),
+        (
+            // PySide6's "Object art" tab: the reference sheet of a glossary entry that is not a character
+            // (Auto Expand Profiles, a card's Generate art on an item)
+            "interactive_images_object_reference_prompt",
+            "Object reference sheet prompt",
+            ii::DEFAULT_OBJECT_REFERENCE_PROMPT.to_string(),
+            &["art_style", "character_name", "glossary_entry", "reference_list"],
         ),
         (
             "interactive_images_css_prompt",
@@ -557,6 +566,32 @@ async fn additional_art_route(State(st): State<AppState>, headers: HeaderMap, Js
     }
 }
 
+/// **Generate profile / Generate art / Add additional art** of one card or of all the selected cards at once
+/// (`folder`, `names`, `step`: `profile` | `art` | `additional`): one job, one request per entry, in parallel (batch
+/// mode decides how many at a time), each result saved as it arrives. Answers with the job; its progress, the Stop
+/// (`/api/jobs/stop`) and the end are those of any job.
+async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let names: Vec<String> = body
+        .get("names")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(|n| ii::norm_space(n)).filter(|n| !n.is_empty()).collect())
+        .unwrap_or_default();
+    let Some(step) = body.get("step").and_then(Value::as_str).and_then(ii::CardStep::parse) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The step is profile, art or additional");
+    };
+    if names.is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
+    }
+    match st.jobs.submit_card_references_job(folder, names, step) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
 /// A picture for the editors' thumbnails: `rel` inside `Interactive_Images/` (`references/...`),
 /// or (`book=1`) relative to the output folder (the book's own pictures), or (`builtin=VALUE`) a
 /// built-in art-style picture.
@@ -760,7 +795,10 @@ mod tests {
     #[test]
     fn prompt_defaults_are_the_engine_texts() {
         let fields = prompt_fields();
-        assert_eq!(fields.len(), 8);
+        assert_eq!(fields.len(), 9);
+        let object = fields.iter().find(|f| f.0 == "interactive_images_object_reference_prompt").unwrap();
+        assert_eq!(object.2, ii::DEFAULT_OBJECT_REFERENCE_PROMPT);
+        assert!(object.3.iter().all(|p| object.2.contains(&format!("{{{p}}}"))));
         let gif = fields.iter().find(|f| f.0 == "interactive_images_gif_prompt").unwrap();
         assert_eq!(gif.2, ii::DEFAULT_GIF_PROMPT);
         assert!(gif.3.iter().all(|p| gif.2.contains(&format!("{{{p}}}"))));

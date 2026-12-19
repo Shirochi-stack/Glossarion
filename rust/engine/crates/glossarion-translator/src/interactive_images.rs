@@ -252,6 +252,16 @@ pub const DEFAULT_REFERENCE_VARIANT_PROMPT: &str = concat!(
     "{reference_list}"
 );
 
+/// The reference sheet of a glossary entry that is not a character (an item, a place...): Auto Expand
+/// Profiles and a card's Generate art draw it from the glossary description, with no profile (PySide6
+/// `DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT`, the owner's text verbatim).
+pub const DEFAULT_OBJECT_REFERENCE_PROMPT: &str = concat!(
+    "Art style: {art_style}\n",
+    "Object reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details.\n",
+    "{glossary_entry}\n",
+    "{reference_list}"
+);
+
 /// Earlier defaults: a stored prompt that is exactly one of these becomes the current default
 /// (PySide6 `upgrade_old_*`); any text the user edited stays as it is.
 const OLD_DEFAULT_IMAGE_PROMPT: &str = "{scene_prompt}\nCharacters: {characters}\n{reference_list}";
@@ -300,10 +310,7 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
         "image_subjects_both",
         "You may also pick scenery or establishing moments with no characters in them: leave the characters list empty for those.",
     ),
-    (
-        "style_reference",
-        "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours",
-    ),
+    ("style_reference", STYLE_REFERENCE_TEXT),
     ("reference_line", DEFAULT_REFERENCE_LINE),
     ("glossary_entry_line", "{name}: {description}"),
     ("gender_line", "Gender: {gender}"),
@@ -321,6 +328,17 @@ pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories th
 /// The `sheet_outfit_bare` default before 2026-12-18 ([`SHEET_ACCESSORIES_MIGRATION`] replaces a stored copy).
 pub const OLD_SHEET_OUTFIT_BARE_TEXT: &str =
     "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.";
+
+/// The `style_reference` default (PySide6 `STYLE_REFERENCE_TEXT`, the owner's text): the art-style picture is
+/// for the art style only, not for the character in it.
+pub const STYLE_REFERENCE_TEXT: &str = "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches";
+/// The `style_reference` default before 2026-12-20 ([`STYLE_REFERENCE_ART_ONLY_MIGRATION`] replaces a stored copy).
+pub const OLD_STYLE_REFERENCE_TEXT: &str = "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours";
+/// The one-time placeholder-text migrations: `(migration id, placeholder, old default, new default)`.
+const PLACEHOLDER_MIGRATIONS: [(&str, &str, &str, &str); 2] = [
+    (SHEET_ACCESSORIES_MIGRATION, "sheet_outfit_bare", OLD_SHEET_OUTFIT_BARE_TEXT, SHEET_OUTFIT_BARE_TEXT),
+    (STYLE_REFERENCE_ART_ONLY_MIGRATION, "style_reference", OLD_STYLE_REFERENCE_TEXT, STYLE_REFERENCE_TEXT),
+];
 
 /// The stored placeholder text overrides (`{name: text}`; `reference_line` keeps its own key).
 pub const PLACEHOLDER_TEXTS_KEY: &str = "interactive_images_placeholder_texts";
@@ -525,6 +543,9 @@ pub struct Settings {
     /// The prompt of a character's other sheets (outfit / accessory variants,
     /// `interactive_images_reference_variant_prompt`).
     pub reference_variant_prompt: String,
+    /// The prompt of the reference sheet of a glossary entry that is not a character
+    /// (`interactive_images_object_reference_prompt`).
+    pub object_reference_prompt: String,
     /// Reference sheets drawn per character (`interactive_images_reference_sheets`, 1..12; 1 = one sheet).
     pub reference_sheets: usize,
     /// At most this many of a character's sheets go with a chapter picture
@@ -543,6 +564,13 @@ pub struct Settings {
     pub reference_min_chars: usize,
     pub reference_max_characters: usize,
     pub reference_auto: bool,
+    /// Auto Expand Profiles (`interactive_images_auto_expand`, on by default): a chapter picture first makes the
+    /// missing profile and reference sheet of what it shows.
+    pub auto_expand: bool,
+    /// Which glossary entry types it expands: `characters` / `all` (default) / `custom`
+    /// (`interactive_images_auto_expand_mode`, `..._custom_types`).
+    pub auto_expand_mode: String,
+    pub auto_expand_custom_types: Vec<String>,
     pub profile_max_passages: usize,
     /// Media: `images` / `gifs` / `mixed` (`interactive_images_media`).
     pub media: String,
@@ -735,6 +763,10 @@ pub const SHEETS_PRIORITY_MIGRATION: &str = "sheets_priority";
 /// `SHEET_ACCESSORIES_MIGRATION`).
 pub const SHEET_ACCESSORIES_MIGRATION: &str = "sheet_outfit_accessories";
 
+/// 2026-12: the `style_reference` placeholder text's old default (draw in exactly this picture's style) becomes
+/// the new one (use the picture's art style only; PySide6 `STYLE_REFERENCE_ART_ONLY_MIGRATION`).
+pub const STYLE_REFERENCE_ART_ONLY_MIGRATION: &str = "style_reference_art_only";
+
 pub fn prompt_migration_pending(cfg: &Map<String, Value>) -> bool {
     migration_pending(cfg, SHEETS_PRIORITY_MIGRATION)
 }
@@ -776,24 +808,29 @@ pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
             }
         }
     }
-    let accessories = migration_pending(cfg, SHEET_ACCESSORIES_MIGRATION);
-    if accessories {
-        // the placeholder texts' one-time migration: a stored sheet_outfit_bare equal to the old default
+    // the placeholder texts' one-time migrations: a stored text equal to an old default becomes the new default
+    let mut texts: Option<Map<String, Value>> = None;
+    let mut text_ids: Vec<&str> = Vec::new();
+    for (id, name, old, new) in PLACEHOLDER_MIGRATIONS {
+        if !migration_pending(cfg, id) {
+            continue;
+        }
+        text_ids.push(id);
         if let Some(Value::Object(stored)) = cfg.get(PLACEHOLDER_TEXTS_KEY) {
-            if stored.get("sheet_outfit_bare").and_then(Value::as_str) == Some(OLD_SHEET_OUTFIT_BARE_TEXT) {
-                let mut texts = stored.clone();
-                texts.insert("sheet_outfit_bare".into(), json!(SHEET_OUTFIT_BARE_TEXT));
-                updates.insert(PLACEHOLDER_TEXTS_KEY.into(), Value::Object(texts));
+            if stored.get(name).and_then(Value::as_str) == Some(old) {
+                texts.get_or_insert_with(|| stored.clone()).insert(name.into(), json!(new));
             }
         }
     }
-    if pending || accessories {
+    if let Some(texts) = texts {
+        updates.insert(PLACEHOLDER_TEXTS_KEY.into(), Value::Object(texts));
+    }
+    if pending || !text_ids.is_empty() {
         let mut done: Vec<Value> = cfg.get(PROMPT_MIGRATIONS_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
-        for (todo, id) in [(pending, SHEETS_PRIORITY_MIGRATION), (accessories, SHEET_ACCESSORIES_MIGRATION)] {
-            if todo {
-                done.push(Value::String(id.into()));
-            }
+        if pending {
+            done.push(Value::String(SHEETS_PRIORITY_MIGRATION.into()));
         }
+        done.extend(text_ids.into_iter().map(|id| Value::String(id.into())));
         updates.insert(PROMPT_MIGRATIONS_KEY.into(), Value::Array(done));
     }
     if let Some(text) = stored("interactive_images_profile_prompt") {
@@ -893,16 +930,21 @@ impl Settings {
                     continue;
                 }
                 if let Some(Value::String(text)) = stored.get(*name) {
-                    // not migrated yet: the old sheet_outfit_bare default reads as the new one
-                    let text = if *name == "sheet_outfit_bare" && migration_pending(m, SHEET_ACCESSORIES_MIGRATION) {
-                        upgrade_sheet_outfit_bare(text)
-                    } else {
-                        text.clone()
-                    };
+                    // not migrated yet: an old default reads as the new one
+                    let text = PLACEHOLDER_MIGRATIONS
+                        .iter()
+                        .find(|mig| mig.1 == *name && mig.2 == text.as_str() && migration_pending(m, mig.0))
+                        .map(|mig| mig.3.to_string())
+                        .unwrap_or_else(|| text.clone());
                     placeholder_texts.insert(name.to_string(), text);
                 }
             }
         }
+        let auto_expand_mode = match get("interactive_images_auto_expand_mode") {
+            Some(v) if truthy(v) => py_str(v).trim().to_lowercase(),
+            _ => "all".into(),
+        };
+        let auto_expand_mode = if REFERENCE_MODES.contains(&auto_expand_mode.as_str()) { auto_expand_mode } else { "all".into() };
         let art_style = upgrade_old_art_style(
             get("interactive_images_art_style")
                 .map(py_str)
@@ -934,6 +976,7 @@ impl Settings {
                 "interactive_images_reference_variant_prompt",
                 DEFAULT_REFERENCE_VARIANT_PROMPT,
             ),
+            object_reference_prompt: nonblank("interactive_images_object_reference_prompt", DEFAULT_OBJECT_REFERENCE_PROMPT),
             reference_sheets: clamped("interactive_images_reference_sheets", 4, 1, MAX_REFERENCE_SHEETS),
             reference_sheets_sent: clamped("interactive_images_reference_sheets_sent", 2, 1, MAX_REFERENCE_SHEETS),
             auto_after_translation: boolean("interactive_images_auto_after_translation", false),
@@ -954,6 +997,9 @@ impl Settings {
                 MAX_REFERENCE_CHARACTERS,
             ),
             reference_auto: boolean("interactive_images_reference_auto", true),
+            auto_expand: boolean("interactive_images_auto_expand", true),
+            auto_expand_mode,
+            auto_expand_custom_types: coerce_type_list(get("interactive_images_auto_expand_custom_types")),
             profile_max_passages: clamped("interactive_images_profile_max_passages", 12, 1, MAX_PROFILE_PASSAGES),
             media: crate::interactive_gifs::normalize_media(&get("interactive_images_media").map(py_str).unwrap_or_default())
                 .to_string(),
@@ -3172,6 +3218,120 @@ fn entry_text_of(found: &[&GEntry], name: &str, s: &Settings) -> String {
     lines.join("\n")
 }
 
+// ---------------------------------------------------------------------------------------------
+// Auto Expand Profiles: a chapter picture first makes the missing profile and reference sheet of what it shows
+// ---------------------------------------------------------------------------------------------
+
+/// True for a glossary entry type that is a character (`character` / `characters`, or no type at all).
+pub fn is_character_kind(kind: &str) -> bool {
+    let kind = kind.trim().to_lowercase();
+    kind.is_empty() || kind.trim_end_matches('s') == "character"
+}
+
+/// The glossary type (lower case) of `name`'s entry; `character` when the glossary has no such entry (a character
+/// added by hand) or the entry has no type.
+pub fn entry_kind(entries: &[GEntry], name: &str) -> String {
+    for e in character_entries(entries, name) {
+        let kind = e.kind.trim().to_lowercase();
+        if !kind.is_empty() {
+            return kind;
+        }
+    }
+    "character".into()
+}
+
+/// True when `name`'s glossary entry is not a character (an item, a place...): its reference sheet uses the object
+/// reference prompt and it has no profile (the glossary description is its description).
+pub fn is_object_entry(entries: &[GEntry], name: &str) -> bool {
+    !is_character_kind(&entry_kind(entries, name))
+}
+
+/// True when Auto Expand Profiles is on and `kind` (a glossary type) is one of the selected types (All = every type;
+/// Characters; Custom = the ticked ones): the Emergency Glossary Compliance entry-type filter.
+pub fn auto_expand_allows(s: &Settings, kind: &str) -> bool {
+    if !s.auto_expand {
+        return false;
+    }
+    let kind = kind.trim().to_lowercase();
+    entry_type_allowed(if kind.is_empty() { "character" } else { &kind }, &s.auto_expand_mode, &s.auto_expand_custom_types)
+}
+
+/// Display names of the glossary entries whose translated name appears as a whole word in `scene_prompt` (the match
+/// [`relevant_glossary_entries_text`] uses), in glossary order, each once, with at least `min_letters` letters.
+pub fn mentioned_entry_names(entries: &[GEntry], scene_prompt: &str, min_letters: usize) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if scene_prompt.trim().is_empty() {
+        return names;
+    }
+    for e in entries {
+        let translated = norm_space(&e.translated);
+        if translated.is_empty() || seen.contains(&fold(&translated)) || entry_letters(&translated) < min_letters {
+            continue;
+        }
+        if NamePattern::new(std::slice::from_ref(&translated)).is_some_and(|p| p.is_match(scene_prompt)) {
+            seen.insert(fold(&translated));
+            names.push(translated);
+        }
+    }
+    names
+}
+
+/// True when `name` has no picture at all: none of your own and no reference sheet Glossarion drew.
+pub fn lacks_reference_picture(refs: &References, name: &str) -> bool {
+    let (user, drawn) = refs.character_images(name);
+    user.is_empty() && drawn.is_empty()
+}
+
+/// What Auto Expand Profiles does for one chapter picture: `(attach, missing)`.
+///
+/// `attach`: the names the picture's references are chosen from ([`select_references`]): the scene's characters,
+/// then -- when the scene has a character -- every glossary entry of a selected type that the scene prompt mentions
+/// (an object that sits next to the character), each once (an entry that is one of the scene's characters under
+/// another spelling is not added again). `missing`: `(name, is_object)` of the first `max_refs` of `attach` (the
+/// image model's reference limit) whose type is selected and that have no picture yet, in `attach` order. Off, or
+/// with no reference slot (`max_refs` 0): `(scene, [])`.
+pub fn auto_expand_plan(
+    entries: &[GEntry],
+    refs: &References,
+    scene: &[String],
+    scene_prompt: &str,
+    s: &Settings,
+    max_refs: usize,
+) -> (Vec<String>, Vec<(String, bool)>) {
+    let scene: Vec<String> = scene.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty()).collect();
+    if !s.auto_expand || max_refs == 0 {
+        return (scene, Vec::new());
+    }
+    let index = SpellingIndex::new(entries);
+    let mut attach: Vec<String> = Vec::new();
+    let mut spellings: HashSet<String> = HashSet::new();
+    for name in &scene {
+        if spellings.contains(&fold(name)) {
+            continue;
+        }
+        attach.push(name.clone());
+        spellings.extend(index.name_spellings(name));
+    }
+    if !scene.is_empty() {
+        // an object counts only next to a character
+        for name in mentioned_entry_names(entries, scene_prompt, s.reference_min_chars) {
+            if spellings.contains(&fold(&name)) || !auto_expand_allows(s, &entry_kind(entries, &name)) {
+                continue;
+            }
+            spellings.extend(index.name_spellings(&name));
+            attach.push(name);
+        }
+    }
+    let missing = attach
+        .iter()
+        .take(max_refs)
+        .filter(|n| auto_expand_allows(s, &entry_kind(entries, n)) && lacks_reference_picture(refs, n))
+        .map(|n| (n.clone(), is_object_entry(entries, n)))
+        .collect();
+    (attach, missing)
+}
+
 /// `{gender}` of the profile prompt: the `gender_line` text for a confident gender, else ''.
 pub fn gender_line_text(gender: Option<&String>, s: &Settings) -> String {
     let Some(gender) = gender.filter(|g| !g.is_empty()) else {
@@ -3859,6 +4019,20 @@ pub fn reference_request_text(
     picked: &[(Option<String>, String)],
     sheet: Option<&Sheet>,
 ) -> String {
+    reference_request_text_for(s, name, entry_text, profile, picked, sheet, false)
+}
+
+/// [`reference_request_text`]; `object` (a glossary entry that is not a character, [`is_object_entry`]): the object
+/// reference prompt (`{art_style}`, `{character_name}`, `{glossary_entry}`, `{reference_list}`).
+pub fn reference_request_text_for(
+    s: &Settings,
+    name: &str,
+    entry_text: &str,
+    profile: &str,
+    picked: &[(Option<String>, String)],
+    sheet: Option<&Sheet>,
+    object: bool,
+) -> String {
     let first;
     let sheet = match sheet {
         Some(sheet) => sheet,
@@ -3868,7 +4042,13 @@ pub fn reference_request_text(
         }
     };
     let outfit = sheet_outfit_text(s, sheet);
-    let template = if sheet.parent.is_none() { &s.reference_prompt } else { &s.reference_variant_prompt };
+    let template = if object {
+        &s.object_reference_prompt
+    } else if sheet.parent.is_none() {
+        &s.reference_prompt
+    } else {
+        &s.reference_variant_prompt
+    };
     let mut drop: Vec<&str> = LINE_DROP_PLACEHOLDERS.to_vec();
     drop.push("reference_list");
     fill_placeholders(
@@ -5704,6 +5884,32 @@ pub fn image_workers(s: &Settings, batch_on: bool, batch_size: usize) -> usize {
     }
 }
 
+/// What [`Ctx::build_references_with`] does.
+struct RefOptions {
+    /// The entries to work on; None = the glossary characters the settings select (a run).
+    names: Option<Vec<String>>,
+    /// Write the profile / draw the sheets again, also when there is one.
+    regenerate: bool,
+    profile: bool,
+    art: bool,
+    /// Auto Expand Profiles: an object gets no profile, and every entry only its first sheet.
+    expand: bool,
+}
+
+impl RefOptions {
+    /// A run's character step: what the selected characters lack.
+    fn run() -> Self {
+        Self { names: None, regenerate: false, profile: true, art: true, expand: false }
+    }
+}
+
+/// What [`Ctx::build_references_with`] made.
+#[derive(Default)]
+struct RefOutcome {
+    /// The entries whose profile was written.
+    profiles: Vec<String>,
+}
+
 struct Ctx<'a> {
     env: &'a RunEnv<'a>,
     s: Settings,
@@ -5736,6 +5942,11 @@ struct Ctx<'a> {
     video_model: String,
     video_rotators: Option<ContextRotators>,
     ffmpeg: Option<PathBuf>,
+    /// Auto Expand Profiles: the entries (folded names) already made or tried this run; a failed one is not tried
+    /// again, the pictures that need it go on without it.
+    expanded: HashSet<String>,
+    /// The book's chapters (the passages a profile is written from).
+    chapters: Vec<BookChapter>,
 }
 
 impl Ctx<'_> {
@@ -6193,17 +6404,35 @@ impl Ctx<'_> {
     /// The characters first: a selected character without a profile / reference picture gets them
     /// now, so this run's pictures already use them. A failure is that character's.
     async fn build_references(&mut self, chapters: &[BookChapter]) -> Result<()> {
-        let names = selected_reference_characters(&self.entries, &self.s, &self.refs);
+        self.build_references_with(chapters, &RefOptions::run()).await.map(|_| ())
+    }
+
+    /// [`Ctx::build_references`] for the names and steps of `o`: a run (the selected characters, what they lack),
+    /// a card's Generate profile / Generate art (named entries, made again), or Auto Expand Profiles (named
+    /// entries without a picture; an object gets no profile, and every entry only its first sheet).
+    async fn build_references_with(&mut self, chapters: &[BookChapter], o: &RefOptions) -> Result<RefOutcome> {
+        let mut outcome = RefOutcome::default();
+        // a card's button names its entries and draws them whatever their profile says
+        let named = o.names.is_some();
+        let names: Vec<String> = match &o.names {
+            None => selected_reference_characters(&self.entries, &self.s, &self.refs),
+            Some(given) => {
+                let mut seen: HashSet<String> = HashSet::new();
+                given.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty() && seen.insert(fold(n))).collect()
+            }
+        };
         let mut plan: Vec<(String, bool, bool)> = Vec::new();
         for name in names {
             let (user, drawn) = self.refs.character_images(&name);
-            let need_profile = self.refs.profile_text(&name).is_empty();
+            // a glossary entry that is not a character has no profile: its glossary description is its description
+            let object = o.expand && is_object_entry(&self.entries, &name);
+            let need_profile = o.profile && !object && (o.regenerate || self.refs.profile_text(&name).is_empty());
             // a character without art gets every reference sheet the profile plans (its outfits and
             // accessories, up to Reference sheets per character); one with any art (yours, or sheets
             // Glossarion drew) gets none: only Add additional art adds the sheets it has not got yet
-            let mut need_art = self.route.is_some() && run_draws_art(&user, &drawn);
+            let mut need_art = o.art && self.route.is_some() && (o.regenerate || run_draws_art(&user, &drawn));
             // a run draws no picture of a character whose profile gives no appearance
-            if need_art && !need_profile && skips_unspecified_art(&self.s, &self.refs, &name) {
+            if need_art && !need_profile && !named && skips_unspecified_art(&self.s, &self.refs, &name) {
                 need_art = false;
                 self.log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
             }
@@ -6212,7 +6441,7 @@ impl Ctx<'_> {
             }
         }
         if plan.is_empty() {
-            return Ok(());
+            return Ok(outcome);
         }
         self.log(
             "info",
@@ -6297,6 +6526,7 @@ impl Ctx<'_> {
                 match reply.map(|r| normalize_profile_reply(&r)) {
                     Ok(text) if !text.is_empty() => {
                         self.refs.set_profile(&name, &text);
+                        outcome.profiles.push(name.clone());
                         let n = passages.get(&name).map(|v| v.len()).unwrap_or(0);
                         self.log("info", format!("👤 Interactive Images: profile of {name} written ({n} passage(s))"));
                     }
@@ -6316,7 +6546,7 @@ impl Ctx<'_> {
                 continue;
             }
             // a profile written just now may give no appearance either
-            if *need_profile && skips_unspecified_art(&self.s, &self.refs, name) {
+            if *need_profile && !named && skips_unspecified_art(&self.s, &self.refs, name) {
                 self.log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
                 continue;
             }
@@ -6338,10 +6568,10 @@ impl Ctx<'_> {
                 );
             }
             // a run draws only characters with no art at all: one Generate art step each
-            let job = SheetJob::Plan(crate::interactive_images_art::ART_STEP_GENERATE);
+            let job = SheetJob::Fresh { regenerate: o.regenerate, expand: o.expand };
             self.draw_sheets(&art, limit, style_reference.as_deref(), &job).await?;
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// The reference sheets of `names` ([`sheet_plan`], up to Reference sheets per character): the
@@ -6361,7 +6591,16 @@ impl Ctx<'_> {
             let mut todo = Vec::new();
             for (name, entry_text) in names.iter().zip(texts) {
                 let item = match job {
-                    SheetJob::Plan(label) => self.plan_todo(name, entry_text, label),
+                    SheetJob::Plan(label) => self.plan_todo(name, entry_text, label, false, false),
+                    SheetJob::Fresh { regenerate, expand } => {
+                        let had_art = !self.refs.art_state(name).generated.is_empty();
+                        let label = if *regenerate && had_art {
+                            crate::interactive_images_art::ART_STEP_REGENERATE
+                        } else {
+                            crate::interactive_images_art::ART_STEP_GENERATE
+                        };
+                        self.plan_todo(name, entry_text, label, *regenerate, *expand)
+                    }
                     SheetJob::Regenerate(targets) => self.regenerate_todo(name, entry_text, targets),
                 };
                 todo.push(item);
@@ -6398,15 +6637,21 @@ impl Ctx<'_> {
 
     /// The sheets a run (Generate art) or Add additional art draws for `name`: the planned ones (up to
     /// Reference sheets per character) not on hand yet.
-    fn plan_todo(&self, name: &str, entry_text: String, label: &str) -> SheetTodo {
-        let profile = self.refs.profile_text(name);
-        let plan = sheet_plan(&profile, Some(self.s.reference_sheets));
-        let files = self.refs.planned_drawn_sheets(name, &plan);
+    ///
+    /// A glossary entry that is not a character ([`is_object_entry`]) has no profile and one sheet, drawn with the
+    /// object reference prompt; Auto Expand Profiles (`expand`) draws only a character's first sheet; `regenerate`
+    /// (a card's Generate art) draws every planned sheet again (the pictures it replaces stay in the art history).
+    fn plan_todo(&self, name: &str, entry_text: String, label: &str, regenerate: bool, expand: bool) -> SheetTodo {
+        let object = is_object_entry(&self.entries, name);
+        let profile = if object { String::new() } else { self.refs.profile_text(name) };
+        let plan = sheet_plan(&profile, Some(if object || expand { 1 } else { self.s.reference_sheets }));
+        let files = if regenerate { Vec::new() } else { self.refs.planned_drawn_sheets(name, &plan) };
         let pending = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
         SheetTodo {
             name: name.to_string(),
             entry_text,
             profile,
+            object,
             order: plan.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect(),
             first_id: plan.first().map(|s| s.id.clone()).unwrap_or_default(),
             by_id: plan.clone(),
@@ -6424,7 +6669,8 @@ impl Ctx<'_> {
     /// now or None)`) of `name`, each drawn again; a chosen parent is stored first (never a cycle).
     fn regenerate_todo(&mut self, name: &str, entry_text: String, targets: &[(String, Option<String>)]) -> SheetTodo {
         let before = self.refs.art_state(name);
-        let profile = self.refs.profile_text(name);
+        let object = is_object_entry(&self.entries, name);
+        let profile = if object { String::new() } else { self.refs.profile_text(name) };
         let drawn = self.refs.character_images(name).1;
         let mut plan: Vec<Sheet> = Vec::new();
         let mut order: HashMap<String, usize> = HashMap::new();
@@ -6470,6 +6716,7 @@ impl Ctx<'_> {
             name: name.to_string(),
             entry_text,
             profile,
+            object,
             pending: (0..plan.len()).collect(),
             first_id: plan_all.first().map(|s| s.id.clone()).unwrap_or_default(),
             plan,
@@ -6510,7 +6757,15 @@ impl Ctx<'_> {
                         limit,
                         style_reference,
                     );
-                    let prompt = reference_request_text(&self.s, &item.name, &item.entry_text, &item.profile, &picked, Some(sheet));
+                    let prompt = reference_request_text_for(
+                        &self.s,
+                        &item.name,
+                        &item.entry_text,
+                        &item.profile,
+                        &picked,
+                        Some(sheet),
+                        item.object,
+                    );
                     jobs.push(ImageJob { prompt, images: self.read_images(&picked), aspect: REFERENCE_ASPECT.into() });
                     level.push((t, i, parent));
                 }
@@ -6571,6 +6826,65 @@ impl Ctx<'_> {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
             }
         }
+    }
+
+    /// Auto Expand Profiles for one chapter's pictures (`(scene, scene prompt)` each): every scene character, and every
+    /// glossary entry of a selected type its scene prompt mentions with a character, that has no picture yet first
+    /// gets its profile (an object has none) and its first reference sheet, made by the code of Generate profile /
+    /// Generate art ([`Ctx::build_references_with`]) and recorded like a picked character's. Returns, for each
+    /// picture, the names its references are chosen from.
+    ///
+    /// The pictures of a chapter are drawn together, so one entry that several of them need is made once, for all of
+    /// them, before any is drawn (a picture never waits on another picture's request, and two never make the same
+    /// entry); an entry already tried this run is not made again, whether it worked or not: a failure is logged once
+    /// and the pictures go on without it. Stop ends the work like any request.
+    async fn auto_expand(&mut self, pictures: &[(Vec<String>, &str)], limit: usize) -> Result<Vec<Vec<String>>> {
+        let mut lists: Vec<Vec<String>> = Vec::with_capacity(pictures.len());
+        let mut todo: Vec<(String, bool)> = Vec::new();
+        for (scene, prompt) in pictures {
+            let (attach, missing) = auto_expand_plan(&self.entries, &self.refs, scene, prompt, &self.s, limit);
+            for (name, object) in missing {
+                let key = fold(&name);
+                if !self.expanded.contains(&key) && !todo.iter().any(|(n, _)| fold(n) == key) {
+                    todo.push((name, object));
+                }
+            }
+            lists.push(attach);
+        }
+        // with no image model there is nothing to draw: the profile alone would be no reference picture
+        if todo.is_empty() || self.route.is_none() {
+            return Ok(lists);
+        }
+        for (name, object) in &todo {
+            self.expanded.insert(fold(name));
+            self.log(
+                "info",
+                format!(
+                    "✨ Interactive Images: Auto Expand Profiles: {name} has no picture, making its {} first",
+                    if *object { "reference sheet" } else { "profile and reference sheet" }
+                ),
+            );
+        }
+        let options = RefOptions {
+            names: Some(todo.iter().map(|(n, _)| n.clone()).collect()),
+            regenerate: false,
+            profile: true,
+            art: true,
+            expand: true,
+        };
+        let chapters = self.chapters.clone();
+        self.build_references_with(&chapters, &options).await?;
+        for (name, _) in &todo {
+            if lacks_reference_picture(&self.refs, name) {
+                self.log(
+                    "warn",
+                    format!(
+                        "⚠️ Interactive Images: Auto Expand Profiles: no reference sheet of {name} was made; the pictures that need it go on without it"
+                    ),
+                );
+            }
+        }
+        Ok(lists)
     }
 
     /// One chapter, start to finish. Returns its status; `Err` = a failure of this chapter (or the
@@ -6692,24 +7006,22 @@ impl Ctx<'_> {
         let gif_mode = self.media_plan.get(&ch.key) == Some(&crate::interactive_gifs::ChapterMedia::Gif);
         let mut jobs = Vec::new();
         let mut records: Vec<Map<String, Value>> = Vec::new();
+        // a video route takes at most one image: the first reference goes along
+        let limit = if gif_mode { 1 } else { self.max_refs };
+        let scenes: Vec<Vec<String>> = placed.iter().map(|(_, item)| planned_scene(item)).collect();
+        // Auto Expand Profiles: what the pictures show that has no picture yet is made first, once for all of the
+        // chapter's pictures; then each picture's references are chosen with the others
+        let attach = {
+            let pictures: Vec<(Vec<String>, &str)> =
+                scenes.iter().cloned().zip(placed.iter().map(|(_, item)| item.prompt.as_str())).collect();
+            self.auto_expand(&pictures, limit).await?
+        };
         for (k, (block, item)) in placed.iter().enumerate() {
+            let scene = scenes[k].clone();
+            let attach = &attach[k];
             let k = k + 1;
-            let mut scene: Vec<String> = Vec::new();
-            for n in &item.characters {
-                let name = item.matched.iter().find(|(p, _)| p == n).map(|(_, g)| g.clone()).unwrap_or_else(|| n.clone());
-                // two names of one linked character are one character
-                if !scene.iter().any(|x| fold(x) == fold(&name)) {
-                    scene.push(name);
-                }
-            }
-            // a video route takes at most one image: the first reference goes along
             // each character's own images, then up to "Sheets sent per character" of its sheets in plan order
-            let picked = select_references(
-                &self.refs,
-                &scene,
-                if gif_mode { 1 } else { self.max_refs },
-                Some(self.s.reference_sheets_sent),
-            );
+            let picked = select_references(&self.refs, attach, limit, Some(self.s.reference_sheets_sent));
             let ratio = pick_aspect_ratio(&self.s, ch.position, k);
             let characters = scene.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect::<Vec<_>>().join(", ");
             let mut values: Vec<(&str, String)> = Vec::new();
@@ -6892,6 +7204,19 @@ impl Ctx<'_> {
     }
 }
 
+/// The characters a planned picture shows: the glossary names its characters matched (two names of one linked
+/// character are one character), each once.
+fn planned_scene(item: &PlannedImage) -> Vec<String> {
+    let mut scene: Vec<String> = Vec::new();
+    for n in &item.characters {
+        let name = item.matched.iter().find(|(p, _)| p == n).map(|(_, g)| g.clone()).unwrap_or_else(|| n.clone());
+        if !scene.iter().any(|x| fold(x) == fold(&name)) {
+            scene.push(name);
+        }
+    }
+    scene
+}
+
 fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     std::fs::write(&tmp, data)?;
@@ -6960,6 +7285,9 @@ pub fn resolve_video_model(s: &Settings, cfg: &Map<String, Value>) -> String {
 /// (`(picture, the drawn sheet to draw it from now)`, Regenerate sheet from…).
 pub enum SheetJob {
     Plan(&'static str),
+    /// A card's Generate art (`regenerate`: every planned sheet again) or Auto Expand Profiles (`expand`: the first
+    /// sheet only): the undo step is "Generate art" / "Regenerate art".
+    Fresh { regenerate: bool, expand: bool },
     Regenerate(Vec<(String, Option<String>)>),
 }
 
@@ -6968,6 +7296,8 @@ struct SheetTodo {
     name: String,
     entry_text: String,
     profile: String,
+    /// a glossary entry that is not a character: the object reference prompt, no profile
+    object: bool,
     /// the sheets to draw (indexes in `pending`)
     plan: Vec<Sheet>,
     /// every sheet known (the parents' labels)
@@ -7074,30 +7404,9 @@ async fn build_character_sheets(
         on_progress(0, 0, 0);
         return Ok(result);
     }
-    let main_model = cfg_map
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(glossarion_core::taxonomy::DEFAULT_MODEL)
-        .to_string();
-    let text_model = if s.text_model.is_empty() { main_model } else { s.text_model.clone() };
-    let (image_model, source, probe) = resolve_image_model(&s, &pool_model(env.config, env.providers, &text_model), &text_model);
-    if image_model.is_empty() {
-        result.no_image_model = format!(
-            "no image-capable model found: no Interactive Images image model, no Image Gen / Edit pool model, and the text model {text_model} is text-only"
-        );
-        log("error", format!("❌ Interactive Images: {}", result.no_image_model));
-        result.errors.push("no image model".into());
+    let text_model = text_model_for(&cfg_map, &s);
+    let Some((image_model, source, probe, route)) = card_image_route(env, &s, &text_model, &mut result) else {
         return Ok(result);
-    }
-    let route = match resolve_image_route(env.config, env.providers, &image_model) {
-        Ok(r) => r,
-        Err(e) => {
-            log("error", format!("❌ Interactive Images: {e}"));
-            result.errors.push(e.to_string());
-            return Ok(result);
-        }
     };
     match &sheet {
         Some((rel, _)) => log(
@@ -7126,52 +7435,12 @@ async fn draw_additional_art(
     probe: bool,
     mut on_progress: impl FnMut(usize, usize, usize),
 ) -> Result<RunResult> {
-    let cfg_map = env.config.get_all().unwrap_or_default();
     let out_dir = PathBuf::from(&env.book.output_folder);
     let total = if sheet.is_some() { 1 } else { refs.additional_sheets(name, s.reference_sheets).len() };
     let name = name.to_string();
     on_progress(0, total, 0);
-    let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
-    let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
-    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
-    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
-    let workers = image_workers(&s, batch_on, batch_size);
-    let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let max_refs = effective_reference_count(&image_model, s.max_references);
-    let mut ctx = Ctx {
-        env,
-        s: s.clone(),
-        out_dir: out_dir.clone(),
-        text_model: text_model.clone(),
-        image_model: image_model.clone(),
-        rotators: build_context_rotators(env.config, env.providers, KeyContext::Translation, &text_model),
-        temperature,
-        max_tokens: 0,
-        http,
-        route: Some(route),
-        probe_pending: probe,
-        workers,
-        matcher: MentionMatcher::new(&entries, &[]),
-        entries,
-        names: Vec::new(),
-        name_map: Vec::new(),
-        refs,
-        tracker: None,
-        skip_unmentioned: false,
-        max_refs,
-        budget: 0,
-        css_classes: Vec::new(),
-        progress: json!({}),
-        result: RunResult::default(),
-        media_plan: HashMap::new(),
-        video_model: String::new(),
-        video_rotators: None,
-        ffmpeg: None,
-    };
+    let mut ctx = card_ctx(env, s.clone(), refs, text_model, image_model, Some(route), probe);
+    let max_refs = ctx.max_refs;
     let source = PathBuf::from(&env.book.source_path);
     let style_reference =
         style_reference_file(&s, Some(&out_dir), &ctx.refs, Some(&source)).map(|p| p.to_string_lossy().into_owned());
@@ -7206,6 +7475,257 @@ async fn draw_additional_art(
     Ok(result)
 }
 
+/// The text model of a job: the Interactive Images text model, else the main model.
+fn text_model_for(cfg_map: &Map<String, Value>, s: &Settings) -> String {
+    let main_model = cfg_map
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(glossarion_core::taxonomy::DEFAULT_MODEL)
+        .to_string();
+    if s.text_model.is_empty() { main_model } else { s.text_model.clone() }
+}
+
+/// The image model of a card's job, where it is reached, and whether its first request is the test of a text model
+/// ([`resolve_image_model`]). None, logged and told to `result`, when there is none.
+fn card_image_route(
+    env: &RunEnv<'_>,
+    s: &Settings,
+    text_model: &str,
+    result: &mut RunResult,
+) -> Option<(String, &'static str, bool, ImageRoute)> {
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let (image_model, source, probe) = resolve_image_model(s, &pool_model(env.config, env.providers, text_model), text_model);
+    if image_model.is_empty() {
+        result.no_image_model = format!(
+            "no image-capable model found: no Interactive Images image model, no Image Gen / Edit pool model, and the text model {text_model} is text-only"
+        );
+        log("error", format!("❌ Interactive Images: {}", result.no_image_model));
+        result.errors.push("no image model".into());
+        return None;
+    }
+    match resolve_image_route(env.config, env.providers, &image_model) {
+        Ok(route) => Some((image_model, source, probe, route)),
+        Err(e) => {
+            log("error", format!("❌ Interactive Images: {e}"));
+            result.errors.push(e.to_string());
+            None
+        }
+    }
+}
+
+/// The [`Ctx`] of a card's own job (Add additional art, Regenerate sheet, Generate profile / art): the book's
+/// glossary and references, the image route, no chapter work. `route` None = no image requests (profiles only).
+fn card_ctx<'a>(
+    env: &'a RunEnv<'a>,
+    s: Settings,
+    refs: References,
+    text_model: String,
+    image_model: String,
+    route: Option<ImageRoute>,
+    probe: bool,
+) -> Ctx<'a> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let workers = image_workers(&s, batch_on, batch_size);
+    let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let max_refs = effective_reference_count(&image_model, s.max_references);
+    let tracker = if s.include_gender { load_gender_tracker(&out_dir) } else { None };
+    let budget = if s.planner_max_input_tokens > 0 { s.planner_max_input_tokens } else { 0 };
+    Ctx {
+        env,
+        out_dir,
+        text_model: text_model.clone(),
+        image_model,
+        rotators: build_context_rotators(env.config, env.providers, KeyContext::Translation, &text_model),
+        temperature,
+        max_tokens: 0,
+        http,
+        route,
+        probe_pending: probe,
+        workers,
+        matcher: MentionMatcher::new(&entries, &[]),
+        entries,
+        names: Vec::new(),
+        name_map: Vec::new(),
+        refs,
+        tracker,
+        skip_unmentioned: false,
+        max_refs,
+        budget,
+        css_classes: Vec::new(),
+        progress: json!({}),
+        result: RunResult::default(),
+        media_plan: HashMap::new(),
+        video_model: String::new(),
+        video_rotators: None,
+        ffmpeg: None,
+        expanded: HashSet::new(),
+        chapters: book_chapters(env.progress, env.book).unwrap_or_default(),
+        s,
+    }
+}
+
+/// What a character card's Generate buttons do (PySide6 `ReferencesEditor.generate` / `generate_selected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardStep {
+    /// Generate profile: write (or rewrite) the profile.
+    Profile,
+    /// Generate art: draw (or redraw) the reference sheets; the pictures Glossarion drew are replaced, yours stay.
+    Art,
+    /// Add additional art: only the planned sheets not drawn yet.
+    Additional,
+}
+
+impl CardStep {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "profile" => Some(Self::Profile),
+            "art" => Some(Self::Art),
+            "additional" => Some(Self::Additional),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Profile => "Generate profile",
+            Self::Art => "Generate art",
+            Self::Additional => ADDITIONAL_ART_LABEL,
+        }
+    }
+}
+
+/// **Generate profile / Generate art / Add additional art** of one or several character cards at once (PySide6
+/// `generate` / `generate_selected`): one request per entry (per sheet), run in parallel through the image workers
+/// (the text model's requests too, `workers` at a time) -- batch mode decides how many at a time -- and each result
+/// saved as it arrives. A failure is that entry's: logged, the others go on. `on_progress(done, total, failed)`:
+/// entries (sheets for Add additional art). A glossary entry that is not a character is drawn with the object
+/// reference prompt, one sheet, and has no profile to write.
+pub async fn build_card_references(
+    env: &RunEnv<'_>,
+    names: &[String],
+    step: CardStep,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let mut result = RunResult::default();
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    std::fs::create_dir_all(interactive_dir(&out_dir))?;
+    let refs = References::load(&out_dir);
+    let mut seen: HashSet<String> = HashSet::new();
+    let names: Vec<String> = names.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty() && seen.insert(fold(n))).collect();
+    if names.is_empty() {
+        on_progress(0, 0, 0);
+        return Ok(result);
+    }
+    let text_model = text_model_for(&cfg_map, &s);
+    let (image_model, route, probe) = if step == CardStep::Profile {
+        (String::new(), None, false)
+    } else {
+        let Some((model, source, probe, route)) = card_image_route(env, &s, &text_model, &mut result) else {
+            return Ok(result);
+        };
+        log(
+            "info",
+            format!("👤 Interactive Images: {} of {} entr(ies) at once, image model {model} ({source})", step.label(), names.len()),
+        );
+        (model, Some(route), probe)
+    };
+    let mut ctx = card_ctx(env, s.clone(), refs, text_model, image_model, route, probe);
+    let chapters = ctx.chapters.clone();
+    let (drawn, done, total): (Result<()>, usize, usize) = match step {
+        CardStep::Profile | CardStep::Art => {
+            let before_profiles: Vec<Option<Profile>> = names.iter().map(|n| ctx.refs.profile(n).cloned()).collect();
+            let before_art: Vec<_> = names.iter().map(|n| ctx.refs.art_state(n)).collect();
+            on_progress(0, names.len(), 0);
+            let options = RefOptions {
+                names: Some(names.clone()),
+                regenerate: true,
+                profile: step == CardStep::Profile,
+                art: step == CardStep::Art,
+                expand: false,
+            };
+            let run = ctx.build_references_with(&chapters, &options).await.map(|_| ());
+            let done = names
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| match step {
+                    CardStep::Profile => ctx.refs.profile(n).cloned() != before_profiles[*i],
+                    _ => ctx.refs.art_state(n) != before_art[*i],
+                })
+                .count();
+            (run, done, names.len())
+        }
+        CardStep::Additional => {
+            let cap = s.reference_sheets;
+            let targets: Vec<String> = names
+                .iter()
+                .filter(|n| {
+                    !ctx.refs.profile_text(n).is_empty()
+                        && !ctx.refs.additional_sheets(n, cap).is_empty()
+                        && !skips_unspecified_art(&s, &ctx.refs, n)
+                })
+                .cloned()
+                .collect();
+            let total: usize = targets.iter().map(|n| ctx.refs.additional_sheets(n, cap).len()).sum();
+            if targets.is_empty() {
+                log("info", "👤 Interactive Images: no more reference sheets to draw for the selected entries".into());
+                on_progress(0, 0, 0);
+                return Ok(result);
+            }
+            on_progress(0, total, 0);
+            let source = PathBuf::from(&env.book.source_path);
+            let style_reference = style_reference_file(&s, Some(&out_dir), &ctx.refs, Some(&source))
+                .map(|p| p.to_string_lossy().into_owned());
+            let max_refs = ctx.max_refs;
+            let run = ctx
+                .draw_sheets(
+                    &targets,
+                    max_refs,
+                    style_reference.as_deref(),
+                    &SheetJob::Plan(crate::interactive_images_art::ART_STEP_ADDITIONAL),
+                )
+                .await;
+            let left: usize = targets.iter().map(|n| ctx.refs.additional_sheets(n, cap).len()).sum();
+            (run, total.saturating_sub(left), total)
+        }
+    };
+    let mut result = std::mem::take(&mut ctx.result);
+    match drawn {
+        Ok(()) => {}
+        Err(_) if ctx.stopped() || !result.no_image_model.is_empty() => result.stopped = true,
+        Err(e) => return Err(e),
+    }
+    result.images = done;
+    result.failed = if result.stopped { 0 } else { total.saturating_sub(done) };
+    on_progress(done, total, result.failed);
+    ctx.log(
+        "info",
+        format!(
+            "👤 Interactive Images: {}: {done} of {total} done{}",
+            step.label(),
+            if result.stopped { " (stopped)" } else { "" }
+        ),
+    );
+    Ok(result)
+}
+
 /// Run Interactive Images on one book's output folder (PySide6 `run_interactive_images`).
 /// `on_progress(done, total, failed)` after each chapter.
 pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize, usize)) -> Result<RunResult> {
@@ -7215,14 +7735,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     let log = |level: &str, text: String| {
         env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
     };
-    let main_model = cfg_map
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(glossarion_core::taxonomy::DEFAULT_MODEL)
-        .to_string();
-    let text_model = if s.text_model.is_empty() { main_model } else { s.text_model.clone() };
+    let text_model = text_model_for(&cfg_map, &s);
     if text_model.is_empty() {
         log("error", "❌ Interactive Images: no text model (set one, or the main translation model)".into());
         result.errors.push("no text model".into());
@@ -7446,6 +7959,8 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         video_rotators: (!video_model.is_empty())
             .then(|| build_context_rotators(env.config, env.providers, KeyContext::Translation, &video_model)),
         ffmpeg,
+        expanded: HashSet::new(),
+        chapters: chapters.clone(),
     };
 
     // the characters first, so this run's pictures already use their profiles and pictures
@@ -7728,11 +8243,11 @@ mod tests {
         );
         let picked = vec![(None, "references/style_1.png".to_string()), (Some("Hana".to_string()), "references/hana_1.png".to_string())];
         assert!(reference_request_text(&s, "Mira", "Mira: a young mage", "Tall.", &picked, None).ends_with(
-            "Appearance: Tall.\nImage 1: art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours\nImage 2: Hana"
+            "Appearance: Tall.\nImage 1: art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches\nImage 2: Hana"
         ));
         assert_eq!(
             s.placeholder_text("style_reference"),
-            "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours"
+            "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
         );
     }
 
@@ -8893,7 +9408,10 @@ mod tests {
         assert_eq!(updates["interactive_images_planner_prompt"], DEFAULT_PLANNER_PROMPT);
         assert_eq!(updates["interactive_images_reference_prompt"], DEFAULT_REFERENCE_PROMPT);
         assert_eq!(updates["interactive_images_profile_prompt"], DEFAULT_PROFILE_PROMPT);
-        assert_eq!(updates[PROMPT_MIGRATIONS_KEY], json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION]));
+        assert_eq!(
+            updates[PROMPT_MIGRATIONS_KEY],
+            json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+        );
         let mut after = cfg.as_object().unwrap().clone();
         after.extend(updates);
         after.insert("interactive_images_planner_prompt".into(), json!(old_planner));
@@ -8916,7 +9434,10 @@ mod tests {
         let updates = stored_prompt_migration(cfg);
         assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"], SHEET_OUTFIT_BARE_TEXT);
         assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["narrator_line"], "{name} is I.");
-        assert_eq!(updates[PROMPT_MIGRATIONS_KEY], json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION]));
+        assert_eq!(
+            updates[PROMPT_MIGRATIONS_KEY],
+            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+        );
         let mut after = cfg.clone();
         after.extend(updates);
         assert!(stored_prompt_migration(&after).is_empty());
@@ -9375,5 +9896,399 @@ mod tests {
         let refs = References::load(out);
         assert_eq!(refs.character_images("Mira").1, vec![first]);
         assert_eq!(refs.additional_sheets("Mira", 4).len(), 3);
+    }
+
+    // ---- Auto Expand Profiles, the object sheet prompt, the art-style-only reference text ----
+
+    #[test]
+    fn the_owner_approved_object_prompt_and_style_reference_text_and_the_new_settings() {
+        assert_eq!(DEFAULT_OBJECT_REFERENCE_PROMPT.chars().count(), 285);
+        assert_eq!(
+            DEFAULT_OBJECT_REFERENCE_PROMPT,
+            "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details.\n{glossary_entry}\n{reference_list}"
+        );
+        let s = Settings::default();
+        assert_eq!(s.object_reference_prompt, DEFAULT_OBJECT_REFERENCE_PROMPT);
+        assert!(s.auto_expand);
+        assert_eq!(s.auto_expand_mode, "all");
+        assert!(s.auto_expand_custom_types.is_empty());
+        let s = settings(json!({
+            "interactive_images_auto_expand": "0",
+            "interactive_images_auto_expand_mode": " Custom ",
+            "interactive_images_auto_expand_custom_types": "Item, Place ,item",
+            "interactive_images_object_reference_prompt": "   ",
+        }));
+        assert!(!s.auto_expand);
+        assert_eq!(s.auto_expand_mode, "custom");
+        assert_eq!(s.auto_expand_custom_types, vec!["item", "place"]);
+        // a blank object prompt is the built-in one; an unknown mode is All
+        assert_eq!(s.object_reference_prompt, DEFAULT_OBJECT_REFERENCE_PROMPT);
+        assert_eq!(settings(json!({"interactive_images_auto_expand_mode": "nope"})).auto_expand_mode, "all");
+        assert_eq!(
+            Settings::default().placeholder_text("style_reference"),
+            "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
+        );
+        assert_eq!(STYLE_REFERENCE_TEXT, "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches");
+    }
+
+    #[test]
+    fn the_old_style_reference_default_is_migrated_once_and_an_edited_one_stays() {
+        let old = json!({PLACEHOLDER_TEXTS_KEY: {"style_reference": OLD_STYLE_REFERENCE_TEXT, "narrator_line": "{name} is I."},
+            PROMPT_MIGRATIONS_KEY: [SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION]});
+        let cfg = old.as_object().unwrap();
+        // the run reads the new default until the migration is stored
+        assert_eq!(Settings::from_map(cfg).placeholder_text("style_reference"), STYLE_REFERENCE_TEXT);
+        let updates = stored_prompt_migration(cfg);
+        assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["style_reference"], STYLE_REFERENCE_TEXT);
+        assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["narrator_line"], "{name} is I.");
+        assert_eq!(
+            updates[PROMPT_MIGRATIONS_KEY],
+            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+        );
+        let mut after = cfg.clone();
+        after.extend(updates);
+        assert!(stored_prompt_migration(&after).is_empty());
+        // typed again after the migration: kept
+        after.insert(PLACEHOLDER_TEXTS_KEY.into(), json!({"style_reference": OLD_STYLE_REFERENCE_TEXT}));
+        assert!(stored_prompt_migration(&after).is_empty());
+        assert_eq!(Settings::from_map(&after).placeholder_text("style_reference"), OLD_STYLE_REFERENCE_TEXT);
+        // an edited text is never touched
+        let edited = json!({PLACEHOLDER_TEXTS_KEY: {"style_reference": "my style"},
+            PROMPT_MIGRATIONS_KEY: [SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION]});
+        let updates = stored_prompt_migration(edited.as_object().unwrap());
+        assert!(updates.get(PLACEHOLDER_TEXTS_KEY).is_none());
+        assert_eq!(Settings::from_map(edited.as_object().unwrap()).placeholder_text("style_reference"), "my style");
+        // the other default texts are not touched
+        assert_eq!(
+            SHEET_OUTFIT_BARE_TEXT,
+            "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
+        );
+    }
+
+    fn expand_entries() -> Vec<GEntry> {
+        vec![
+            entry("character", "Mira", "", "female", "Mira: a young mage"),
+            entry("character", "Hana", "", "female", "Hana: a knight"),
+            entry("item", "Silver Key", "", "", "Silver Key: a key made of silver, long and thin"),
+            entry("place", "Old Mill", "", "", "Old Mill: a ruined mill"),
+        ]
+    }
+
+    #[test]
+    fn auto_expand_filters_by_the_selected_types() {
+        let all = Settings::default();
+        assert!(auto_expand_allows(&all, "character") && auto_expand_allows(&all, "item") && auto_expand_allows(&all, ""));
+        let chars = settings(json!({"interactive_images_auto_expand_mode": "characters"}));
+        assert!(auto_expand_allows(&chars, "character") && auto_expand_allows(&chars, ""));
+        assert!(!auto_expand_allows(&chars, "item"));
+        let custom = settings(json!({"interactive_images_auto_expand_mode": "custom", "interactive_images_auto_expand_custom_types": ["items"]}));
+        assert!(auto_expand_allows(&custom, "item") && auto_expand_allows(&custom, "items"));
+        assert!(!auto_expand_allows(&custom, "character") && !auto_expand_allows(&custom, "place"));
+        let off = settings(json!({"interactive_images_auto_expand": false}));
+        assert!(!auto_expand_allows(&off, "character"));
+        let entries = expand_entries();
+        assert!(is_object_entry(&entries, "Silver Key") && is_object_entry(&entries, "old mill"));
+        assert!(!is_object_entry(&entries, "Mira") && !is_object_entry(&entries, "Unknown hand-added name"));
+        assert_eq!(entry_kind(&entries, "Silver Key"), "item");
+        assert!(is_character_kind("Characters") && is_character_kind("") && !is_character_kind("item"));
+    }
+
+    #[test]
+    fn the_plan_attaches_mentioned_entries_next_to_a_character_and_respects_the_limit() {
+        let entries = expand_entries();
+        let refs = References::default();
+        let s = Settings::default();
+        let scene = vec!["Mira".to_string()];
+        let (attach, missing) = auto_expand_plan(&entries, &refs, &scene, "Mira holds the silver key near the Old Mill.", &s, 5);
+        assert_eq!(attach, vec!["Mira", "Silver Key", "Old Mill"]);
+        assert_eq!(
+            missing,
+            vec![("Mira".to_string(), false), ("Silver Key".to_string(), true), ("Old Mill".to_string(), true)]
+        );
+        // the reference limit: only the first entries are made
+        let (attach, missing) = auto_expand_plan(&entries, &refs, &scene, "Mira holds the silver key.", &s, 1);
+        assert_eq!(attach, vec!["Mira", "Silver Key"]);
+        assert_eq!(missing, vec![("Mira".to_string(), false)]);
+        // no reference slot, or off: the scene as it is, nothing made
+        assert_eq!(auto_expand_plan(&entries, &refs, &scene, "the silver key", &s, 0), (scene.clone(), vec![]));
+        let off = settings(json!({"interactive_images_auto_expand": false}));
+        assert_eq!(auto_expand_plan(&entries, &refs, &scene, "the silver key", &off, 5), (scene.clone(), vec![]));
+        // an object counts only next to a character; a whole word only
+        assert!(auto_expand_plan(&entries, &refs, &[], "the silver key", &s, 5).1.is_empty());
+        assert_eq!(auto_expand_plan(&entries, &refs, &scene, "Mira and the silver keys", &s, 5).0, vec!["Mira"]);
+        // the type filter: Characters expands no object (and attaches none)
+        let chars = settings(json!({"interactive_images_auto_expand_mode": "characters"}));
+        let (attach, missing) = auto_expand_plan(&entries, &refs, &scene, "Mira holds the silver key.", &chars, 5);
+        assert_eq!(attach, vec!["Mira"]);
+        assert_eq!(missing, vec![("Mira".to_string(), false)]);
+        // one that has a picture is not made again; an entry known under another spelling is not added twice
+        let mut refs = References::default();
+        refs.characters.push(("Mira".into(), vec!["references/mira_1.png".into()]));
+        let (_, missing) = auto_expand_plan(&entries, &refs, &scene, "Mira holds the silver key.", &s, 5);
+        assert_eq!(missing, vec![("Silver Key".to_string(), true)]);
+        let mut linked = expand_entries();
+        linked[0].aliases = vec!["Mirabel".into()];
+        let (attach, _) = auto_expand_plan(&linked, &References::default(), &scene, "Mirabel and Mira stand together", &s, 5);
+        assert_eq!(attach, vec!["Mira"]);
+    }
+
+    #[test]
+    fn an_object_sheet_uses_the_object_prompt_and_an_edited_one_stays() {
+        let s = Settings::default();
+        let text = reference_request_text_for(
+            &s,
+            "Silver Key",
+            "Silver Key: a key made of silver",
+            "",
+            &[(None, "references/style_1.png".to_string())],
+            None,
+            true,
+        );
+        assert_eq!(
+            text,
+            format!(
+                "Art style: Anime illustration\nObject reference sheet of Silver Key: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details.\nSilver Key: a key made of silver\nImage 1: {STYLE_REFERENCE_TEXT}"
+            )
+        );
+        assert!(!text.contains("Character reference sheet") && !text.contains("Appearance:"));
+        let edited = settings(json!({"interactive_images_object_reference_prompt": "Draw {character_name}: {glossary_entry}"}));
+        assert_eq!(
+            reference_request_text_for(&edited, "Silver Key", "a key", "", &[], None, true),
+            "Draw Silver Key: a key"
+        );
+        // a character keeps the character prompt
+        assert!(reference_request_text_for(&s, "Mira", "", "Tall.", &[], None, false).contains("Character reference sheet of Mira"));
+        assert_eq!(CardStep::parse("profile"), Some(CardStep::Profile));
+        assert_eq!(CardStep::parse(" art "), Some(CardStep::Art));
+        assert_eq!(CardStep::parse("additional"), Some(CardStep::Additional));
+        assert_eq!(CardStep::parse("x"), None);
+    }
+
+    /// The Ctx of an Auto Expand test: Mira and Hana have profiles (so no text model is asked), no pictures.
+    fn expand_ctx<'a>(env: &'a RunEnv<'a>, out: &Path, route: ImageRoute, settings: Value) -> Ctx<'a> {
+        env.config.patch(settings.as_object().unwrap()).unwrap();
+        let s = Settings::from_map(&env.config.get_all().unwrap());
+        let mut refs = References::default();
+        refs.set_profile_from("Mira", &outfits_profile(), "edited");
+        refs.set_profile_from("Hana", "Hana: a knight with short red hair.", "edited");
+        refs.save(out).unwrap();
+        let mut ctx = card_ctx(env, s, refs, "text".into(), "fake-image".into(), Some(route), false);
+        ctx.entries = expand_entries();
+        ctx
+    }
+
+    fn two_pictures() -> (Vec<(Vec<String>, &'static str)>, Vec<String>) {
+        (
+            vec![
+                (vec!["Mira".to_string()], "Mira holds the silver key."),
+                (vec!["Hana".to_string()], "Hana looks at the silver key on the table."),
+            ],
+            vec!["Mira".into(), "Hana".into(), "Silver Key".into()],
+        )
+    }
+
+    #[tokio::test]
+    async fn two_pictures_that_need_the_same_entry_make_it_once_and_both_attach_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(150))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({"interactive_images_reference_sheets": 4}));
+        let (pictures, _) = two_pictures();
+        let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
+        // the Silver Key is in both pictures' references; both characters have one sheet; one request each
+        assert_eq!(lists, vec![vec!["Mira", "Silver Key"], vec!["Hana", "Silver Key"]]);
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "three entries, three requests: {:?}", seen.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
+        assert_eq!(seen.iter().filter(|(p, _)| p.contains("Object reference sheet of Silver Key")).count(), 1);
+        assert_eq!(seen.iter().filter(|(p, _)| p.contains("Character reference sheet of Mira")).count(), 1);
+        assert_eq!(seen.iter().filter(|(p, _)| p.contains("Character reference sheet of Hana")).count(), 1);
+        // the object's request has the glossary description and no profile line
+        let key_request = seen.iter().find(|(p, _)| p.contains("Object reference sheet")).unwrap();
+        assert!(key_request.0.contains("Silver Key: a key made of silver, long and thin"), "{}", key_request.0);
+        assert!(!key_request.0.contains("Appearance:"));
+        assert!(server.peak.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the entries are made together");
+        // each has exactly one drawn sheet (Mira's profile plans several: only the first is made), saved in the refs
+        for name in ["Mira", "Hana", "Silver Key"] {
+            let (user, drawn) = ctx.refs.character_images(name);
+            assert!(user.is_empty() && drawn.len() == 1, "{name}: {drawn:?}");
+            assert!(!lacks_reference_picture(&ctx.refs, name));
+        }
+        let saved = References::load(out);
+        assert_eq!(saved.character_images("Silver Key").1.len(), 1);
+        // the object was never given a profile
+        assert!(saved.profile_text("Silver Key").is_empty());
+        // both pictures now pick the key's sheet
+        for attach in &lists {
+            let picked = select_references(&ctx.refs, attach, 5, Some(2));
+            assert_eq!(picked.len(), 2);
+            assert!(picked.iter().any(|(n, _)| n.as_deref() == Some("Silver Key")));
+        }
+        // asked again (the next chapter): nothing is made twice
+        let again = ctx.auto_expand(&pictures, 5).await.unwrap();
+        assert_eq!(again, lists);
+        assert_eq!(server.seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_entry_fails_once_and_the_pictures_go_on_without_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        // nothing listens here: every image request fails at once
+        let route = ImageRoute::OpenAiChat { base: "http://127.0.0.1:1".into(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({}));
+        let (pictures, _) = two_pictures();
+        let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
+        assert_eq!(lists, vec![vec!["Mira", "Silver Key"], vec!["Hana", "Silver Key"]]);
+        for name in ["Mira", "Hana", "Silver Key"] {
+            assert!(lacks_reference_picture(&ctx.refs, name));
+        }
+        // the failure is in the log once per entry, and a second ask makes no request
+        assert_eq!(ctx.expanded.len(), 3);
+        let before = ctx.expanded.clone();
+        let again = ctx.auto_expand(&pictures, 5).await.unwrap();
+        assert_eq!(again, lists);
+        assert_eq!(ctx.expanded, before);
+        // the pictures are drawn with what they have: no references
+        assert!(select_references(&ctx.refs, &lists[0], 5, Some(2)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_expansion_while_the_sheets_are_being_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(None).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({}));
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stopper.cancel();
+        });
+        let (pictures, _) = two_pictures();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), ctx.auto_expand(&pictures, 5))
+            .await
+            .expect("Stop ends the wait");
+        assert!(result.is_err() && ctx.stopped());
+        assert!(!server.seen.lock().unwrap().is_empty());
+        assert!(lacks_reference_picture(&ctx.refs, "Silver Key"));
+    }
+
+    #[tokio::test]
+    async fn the_type_filter_leaves_other_entries_unmade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(10))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(
+            &env,
+            out,
+            route,
+            json!({"interactive_images_auto_expand_mode": "custom", "interactive_images_auto_expand_custom_types": ["place"]}),
+        );
+        let pictures = vec![(vec!["Mira".to_string()], "Mira holds the silver key in the old mill.")];
+        let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
+        // the scene's own characters are always attached; only the Place is of a selected type, so only it is made
+        assert_eq!(lists, vec![vec!["Mira", "Old Mill"]]);
+        let seen = server.seen.lock().unwrap().clone();
+        assert!(seen.is_empty() || seen.iter().all(|(p, _)| p.contains("Old Mill")), "{:?}", seen);
+    }
+
+    #[tokio::test]
+    async fn generate_art_of_several_entries_runs_them_in_parallel_and_saves_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(200))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({"interactive_images_reference_sheets": 1}));
+        // Mira already has a drawn sheet: Generate art draws it again (the old picture goes to the art history)
+        let plan = sheet_plan(&outfits_profile(), Some(1));
+        let old = ctx.refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
+        ctx.refs.record_sheet(&old, &plan[0], 0);
+        let names = vec!["Mira".to_string(), "Hana".to_string(), "Silver Key".to_string()];
+        let options = RefOptions { names: Some(names.clone()), regenerate: true, profile: false, art: true, expand: false };
+        let chapters = ctx.chapters.clone();
+        ctx.build_references_with(&chapters, &options).await.unwrap();
+        assert_eq!(server.seen.lock().unwrap().len(), 3, "one request per entry");
+        assert!(server.peak.load(std::sync::atomic::Ordering::SeqCst) >= 3, "all three at once");
+        let saved = ctx.refs.clone();
+        for name in &names {
+            assert_eq!(saved.character_images(name).1.len(), 1, "{name}");
+        }
+        assert_ne!(saved.character_images("Mira").1[0], old);
+        // an object is drawn with the object prompt, and the art step is one undo step each
+        assert!(server.seen.lock().unwrap().iter().any(|(p, _)| p.contains("Object reference sheet of Silver Key")));
+        assert!(saved.art_undo_tooltip("Mira", None).contains("Regenerate art"));
+        assert!(saved.art_undo_tooltip("Hana", None).contains("Generate art"));
     }
 }

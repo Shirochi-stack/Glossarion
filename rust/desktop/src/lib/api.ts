@@ -1588,6 +1588,15 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, name }),
     });
+  /**
+   * Generate profile / Generate art / Add additional art of one card or all the selected cards at once (one job, one
+   * request per entry, in parallel with batch mode, each result saved as it arrives).
+   */
+  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional") =>
+    this.request<JobInfo>("/api/interactive-images/generate", {
+      method: "POST",
+      body: JSON.stringify({ folder, names, step }),
+    });
   /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
   interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>
     this.request<JobInfo>("/api/interactive-images/regenerate-sheet", {

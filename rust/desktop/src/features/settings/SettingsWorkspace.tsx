@@ -563,7 +563,10 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             {showInteractivePanel && (
               <InteractiveImagesPanel whichCharacters={whichCharacters && {
                 title: whichCharacters.title,
-                rows: whichCharacters.items.map((m) => <SettingRow key={m.key} meta={m} stacked />),
+                // the custom entry types of Auto Expand Profiles show only while its dropdown says Custom
+                rows: whichCharacters.items
+                  .filter((m) => m.key !== "interactive_images_auto_expand_custom_types" || config.interactive_images_auto_expand_mode === "custom")
+                  .map((m) => <SettingRow key={m.key} meta={m} stacked />),
               }} />
             )}
             {showContextModePanel && (

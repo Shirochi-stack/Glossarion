@@ -4,7 +4,7 @@ import type { Api, InteractiveGallery, InteractivePicture, InteractiveReferences
 import { galleryCountText, galleryFilter } from "./InteractiveGallery";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
-import { InteractiveImagesPanel, PRIORITY_TOOLTIP, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
+import { InteractiveImagesPanel, PRIORITY_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
   pick: {
@@ -869,5 +869,75 @@ describe("Characters layout", () => {
     render(<InteractiveImagesPanel whichCharacters={{ title: "Which Characters", rows: <div data-testid="which-row">Max Characters</div> }} />);
     expect(screen.getByTestId("which-row")).toBeTruthy();
     expect(screen.getByText("Open a book in the library first.")).toBeTruthy();
+  });
+});
+
+describe("Selecting several cards", () => {
+  const ch = (name: string, source = "generated", drawn = false) => ({ name, profile: "Tall.", profile_source: source, profile_updated: "", user_images: [] as string[],
+    drawn_images: drawn ? [`references/${name}.png`] : [] as string[], has_drawn_art: drawn, additional_sheets: [] as number[] });
+  const multiRefs: InteractiveReferences = { ...refs, characters: [ch("Mira"), ch("Kael", "edited"), ch("Tomas", "generated", true)] };
+  const job = (state: JobInfo["state"]): JobInfo => ({ id: "j9", kind: "interactive_images_references", inputs: [], state, phase: "",
+    error: null, outputs: [], progress: {}, created: 0, started: 0, finished: null, question: null });
+
+  it("orders, ranges and labels like PySide6", () => {
+    expect(selectionInOrder(["Mira", "Kael", "Tomas"], ["tomas", "Mira", "Gone"])).toEqual(["Mira", "Tomas"]);
+    expect(rangeSelection(["a", "b", "c", "d"], "d", "b")).toEqual(["b", "c", "d"]);
+    expect(rangeSelection(["a", "b"], "zz", "b")).toEqual(["b"]);
+    expect(rangeSelection(["a", "b"], "a", "zz")).toEqual([]);
+    expect(editedProfileNames(multiRefs.characters, ["Mira", "Kael"])).toEqual(["Kael"]);
+    expect(batchButtonText("Generate art", 1)).toBe("Generate art");
+    expect(batchButtonText("Generate art", 3)).toBe("Generate art (3)");
+    expect(selectionText(3)).toBe("3 selected: Generate profile or Generate art on any of them works on all 3, in parallel (batch mode). Ctrl click ticks a card, Shift click a range.");
+    expect(selectionText(1)).toBe("1 selected: Generate profile or Generate art on any of them works on all 1. Ctrl click ticks a card, Shift click a range.");
+  });
+
+  function setup() {
+    const api = {
+      ...makeApi(),
+      interactiveReferences: vi.fn(async () => multiRefs),
+      interactiveGenerate: vi.fn(async () => job("running")),
+      stopJob: vi.fn(async () => job("stopping")),
+      jobs: vi.fn(async (): Promise<JobsSnapshot> => ({ current: job("running"), queue: [], history: [] })),
+    };
+    useSettings.setState({ api: api as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    return api;
+  }
+
+  it("Ctrl click and Shift click select, the buttons count them and Generate art runs all at once", async () => {
+    const api = setup();
+    const row = async (n: string) => await screen.findByTestId(`card-row-${n}`);
+    fireEvent.click(await row("Mira"), { ctrlKey: true });
+    expect(screen.getByTestId("selection-text").textContent).toContain("1 selected");
+    fireEvent.click(await row("Tomas"), { shiftKey: true });
+    expect(screen.getByTestId("selection-text").textContent).toContain("3 selected");
+    expect(screen.getByTestId("generate-art-Mira").textContent).toBe("Generate art (3)");
+    expect(screen.getByTestId("generate-profile-Kael").textContent).toBe("Regenerate profile (3)");
+    expect(screen.getByTestId("generate-art-Tomas").textContent).toBe("Regenerate art (3)");
+    fireEvent.click(screen.getByTestId("generate-art-Kael"));
+    await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira", "Kael", "Tomas"], "art"));
+    expect(screen.getByTestId("card-status-Tomas").textContent).toBe("working…");
+  });
+
+  it("asks once before replacing profiles that are your own text, and Clear selection empties it", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByTestId("select-Mira"));
+    fireEvent.click(screen.getByTestId("select-Kael"));
+    fireEvent.click(screen.getByTestId("generate-profile-Mira"));
+    const dialog = await screen.findByRole("dialog", { name: "Regenerate profiles" });
+    expect(api.interactiveGenerate).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Replace" }));
+    await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira", "Kael"], "profile"));
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    expect(screen.queryByTestId("selection-bar")).toBeNull();
+    expect(screen.getByTestId("generate-art-Mira").textContent).toBe("Generate art");
+  });
+
+  it("a lone Generate runs just that card", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByTestId("generate-art-Mira"));
+    await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira"], "art"));
+    expect(screen.queryByTestId("selection-bar")).toBeNull();
   });
 });
