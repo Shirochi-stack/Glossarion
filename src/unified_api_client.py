@@ -6670,8 +6670,11 @@ class UnifiedClient:
             except (TypeError, ValueError):
                 pass
 
-    def _handle_rate_limit_for_thread(self):
-        """Handle rate limit by marking current thread's key and getting a new one (thread-safe)"""
+    def _handle_rate_limit_for_thread(self, error_code: Optional[int] = 429):
+        """Handle rate limit by marking current thread's key and getting a new one (thread-safe).
+
+        ``error_code`` 429 rests the key (cooldown); any other code only counts the error on it
+        (a server error is no rate limit), and None leaves the key unmarked."""
         if not self._multi_key_mode:  # Check INSTANCE variable
             return
         
@@ -6699,8 +6702,16 @@ class UnifiedClient:
             current_key_index = self.current_key_index
             current_key_identifier = self.key_identifier
         
+        # A server error (5xx) or a network failure: leave this key without a cooldown
+        if error_code != 429:
+            if current_key_index is not None and self._api_key_pool:
+                if error_code is not None:
+                    self._api_key_pool.mark_key_error(current_key_index, error_code)
+                    defer_batch_log(f"[THREAD-{thread_name}] ⚠️ Leaving {current_key_identifier} after a server error ({error_code}) - no cooldown")
+                else:
+                    defer_batch_log(f"[THREAD-{thread_name}] ⚠️ Leaving {current_key_identifier} - no cooldown")
         # Mark the current key as rate limited (if we have one)
-        if current_key_index is not None and self._api_key_pool:
+        elif current_key_index is not None and self._api_key_pool:
             # A route that knows how long the limit lasts (authds/: a DeepSeek account mute) rests
             # this key for that long; the pool keeps serving with its other keys.
             retry_after = getattr(tls, 'rate_limit_retry_after', None)
@@ -6742,7 +6753,8 @@ class UnifiedClient:
         
         # Now force getting a new key
         # This will call _ensure_thread_client which will get a new key
-        defer_batch_log(f"[THREAD-{thread_name}] 🔄 Requesting new key after rate limit...")
+        defer_batch_log(f"[THREAD-{thread_name}] 🔄 Requesting new key after "
+                        f"{'rate limit' if error_code == 429 else 'error'}...")
         
         try:
             # Ensure we get a new client with a new key
@@ -6771,24 +6783,65 @@ class UnifiedClient:
         pool = self._get_active_key_pool()
         return getattr(pool, '_rate_limit_cache', None) if pool is not None else None
 
-    def _count_available_keys(self) -> int:
-        """Count how many keys are currently available"""
+    def _available_key_indexes(self) -> List[int]:
+        """Indexes of the active pool's keys that are enabled here and not resting."""
         pool = self._get_active_key_pool()
         if not self._multi_key_mode or not pool:
-            return 0
-        
-        count = 0
+            return []
+
+        indexes = []
         pool_cache = self._get_active_pool_rate_limit_cache()
         for i, key in enumerate(pool.keys):
             if key_enabled_for_context(key):
                 key_id = f"Key#{i+1} ({key.model})"
                 is_rate_limited = bool(pool_cache and pool_cache.is_rate_limited(key_id))
                 is_cooling = key.is_cooling_down  # Also check the key's own status
-                
+
                 if not is_rate_limited and not is_cooling:
-                    count += 1
-        return count
-        
+                    indexes.append(i)
+        return indexes
+
+    def _count_available_keys(self) -> int:
+        """Count how many keys are currently available"""
+        return len(self._available_key_indexes())
+
+    def _thread_key_index(self) -> Optional[int]:
+        """Pool index of the key this thread is sending with (None outside multi-key mode)."""
+        key_index = getattr(self._get_thread_local_client(), 'key_index', None)
+        return key_index if key_index is not None else getattr(self, 'current_key_index', None)
+
+    def _server_error_can_rotate(self) -> bool:
+        """Multi-key: another usable key can take a request that hit a server error, so a
+        provider's own retry loop hands the error up for rotation instead of resending it
+        on the same key (``_send_internal`` rotates, or backs off once every key failed)."""
+        if not self._multi_key_mode or getattr(self, '_disable_internal_retry', False):
+            return False
+        current = self._thread_key_index()
+        return any(i != current for i in self._available_key_indexes())
+
+    def _rotate_key_after_server_error(self, tried_keys: set, error_code: Optional[int] = None) -> bool:
+        """Multi-key: move this request to a key it has not tried yet, at once and without resting
+        the failed key (a server error is no rate limit). ``tried_keys`` holds the keys that
+        failed this request; False means every usable key did: the caller backs off and the
+        next failure starts a new round."""
+        if not self._multi_key_mode or not self._get_active_key_pool():
+            return False
+        current = self._thread_key_index()
+        if current is not None:
+            tried_keys.add(current)
+        if not any(i not in tried_keys for i in self._available_key_indexes()):
+            tried_keys.clear()
+            return False
+        self._handle_rate_limit_for_thread(error_code=error_code)
+        # Other threads move the shared round-robin index: step past keys this request already tried
+        for _ in range(len(self._api_key_pool.keys)):
+            new_index = self._thread_key_index()
+            if (new_index is None or new_index not in tried_keys
+                    or not any(i not in tried_keys for i in self._available_key_indexes())):
+                break
+            self._handle_rate_limit_for_thread(error_code=None)
+        return True
+
     def _mark_key_success(self):
         """Mark the current key as successful (thread-safe)"""
         # Check both instance and class-level cancellation
@@ -11831,7 +11884,8 @@ class UnifiedClient:
         internal_retries = self._get_max_retries()
         base_delay = 5  # Base delay for exponential backoff
         rate_limit_retry_count = 0  # Track single-key rate-limit backoffs in this send
-        
+        server_error_tried_keys = set()  # Multi-key: keys that failed this send in the current round
+
         # Track if we've tried main key for prohibited content
         main_key_attempted = False
         
@@ -12913,14 +12967,15 @@ class UnifiedClient:
                     http_status in [500, 502, 503, 504] or
                     any(err in error_str for err in retryable_errors))):
                     if attempt < internal_retries - 1:
-                        # In multi-key mode, try rotating keys before backing off
-                        if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                        # In multi-key mode, move to a key this request has not tried before backing off
+                        if self._multi_key_mode:
                             try:
                                 print(f"🔄 Server error ({http_status or 'API error'}) - attempting key rotation (multi-key mode)")
-                                self._handle_rate_limit_for_thread()
-                                print(f"🔄 Server error retry: Key rotation completed, retrying immediately...")
-                                time.sleep(1)  # Brief pause after key rotation
-                                continue  # Retry with new key immediately
+                                if self._rotate_key_after_server_error(server_error_tried_keys, http_status or 500):
+                                    print(f"🔄 Server error retry: Key rotation completed, retrying immediately...")
+                                    self._last_retry_error_type = f'{http_status or 500}_server_error'
+                                    continue  # Retry with new key immediately
+                                print(f"🔄 Server error ({http_status or 'API error'}) - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during server error: {rotation_error}")
                                 if (
@@ -13175,14 +13230,16 @@ class UnifiedClient:
                 retryable_server_errors = ["500", "502", "503", "504", "internal server error", "bad gateway", "service unavailable", "gateway timeout"]
                 if any(err in error_str for err in retryable_server_errors):
                     if attempt < internal_retries - 1:
-                        # In multi-key mode, try rotating keys before backing off
-                        if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                        # In multi-key mode, move to a key this request has not tried before backing off
+                        if self._multi_key_mode:
                             try:
                                 print(f"🔄 Unexpected server error - attempting key rotation (multi-key mode)")
-                                self._handle_rate_limit_for_thread()
-                                print(f"🔄 Unexpected server error retry: Key rotation completed, retrying immediately...")
-                                time.sleep(0.1)  # Brief pause after key rotation
-                                continue  # Retry with new key immediately
+                                server_status = self._extract_http_status_from_exception(e)
+                                if self._rotate_key_after_server_error(server_error_tried_keys, server_status or 500):
+                                    print(f"🔄 Unexpected server error retry: Key rotation completed, retrying immediately...")
+                                    self._last_retry_error_type = f'{server_status or 500}_server_error'
+                                    continue  # Retry with new key immediately
+                                print(f"🔄 Unexpected server error - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during unexpected server error: {rotation_error}")
                                 if (
@@ -13210,14 +13267,14 @@ class UnifiedClient:
                 transient_errors = ["connection reset", "connection aborted", "connection error", "network error", "timeout", "timed out"]
                 if any(err in error_str for err in transient_errors):
                     if attempt < internal_retries - 1:
-                        # In multi-key mode, try rotating keys for network issues
-                        if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                        # In multi-key mode, move to a key this request has not tried for network issues
+                        if self._multi_key_mode:
                             try:
                                 print(f"🔄 Transient error - attempting key rotation (multi-key mode)")
-                                self._handle_rate_limit_for_thread()
-                                print(f"🔄 Transient error retry: Key rotation completed, retrying immediately...")
-                                time.sleep(0.1)  # Brief pause after key rotation
-                                continue  # Retry with new key immediately
+                                if self._rotate_key_after_server_error(server_error_tried_keys):
+                                    print(f"🔄 Transient error retry: Key rotation completed, retrying immediately...")
+                                    continue  # Retry with new key immediately
+                                print(f"🔄 Transient error - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during transient error: {rotation_error}")
                                 if (
@@ -13256,14 +13313,14 @@ class UnifiedClient:
                         failure_reason='error',
                     ), 'error'
                 else:
-                    # In multi-key mode, try rotating keys before short backoff
-                    if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                    # In multi-key mode, move to a key this request has not tried before short backoff
+                    if self._multi_key_mode:
                         try:
                             print(f"🔄 Other error - attempting key rotation (multi-key mode)")
-                            self._handle_rate_limit_for_thread()
-                            print(f"🔄 Other error retry: Key rotation completed, retrying immediately...")
-                            time.sleep(0.1)  # Brief pause after key rotation
-                            continue  # Retry with new key immediately
+                            if self._rotate_key_after_server_error(server_error_tried_keys):
+                                print(f"🔄 Other error retry: Key rotation completed, retrying immediately...")
+                                continue  # Retry with new key immediately
+                            print(f"🔄 Other error - every key failed this request, backing off")
                         except Exception as rotation_error:
                             print(f"❌ Key rotation failed during other error: {rotation_error}")
                             if (
@@ -19501,6 +19558,13 @@ class UnifiedClient:
                 raise UnifiedClientError(f"{provider} rate limit: {_sanitize_for_log(resp.text, 300)}", error_type="rate_limit", http_status=429,
                                          details={"retry_after_seconds": server_wait} if server_wait is not None else None)
 
+            # Multi-key: another key takes the request (_send_internal rotates); no retry on this key
+            if status in (500, 502, 503, 504) and attempt < max_retries - 1 and self._server_error_can_rotate():
+                print(f"{provider} {status} - handing the request to another key (multi-key mode)")
+                resp_text = _sanitize_for_log(resp.text, 300)
+                resp.close()
+                raise UnifiedClientError(f"{provider} API error: {status} - {resp_text}", http_status=status)
+
             # Transient server errors with optional Retry-After
             if status in (500, 502, 503, 504) and attempt < max_retries - 1:
                 retry_after_val = resp.headers.get('Retry-After', '')
@@ -24831,6 +24895,13 @@ class UnifiedClient:
                             raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                         continue
                 
+                # Multi-key: a server error goes to another key (_send_internal rotates); no retry on this key
+                if (attempt < attempts - 1
+                        and self._extract_http_status_from_exception(e) in (500, 502, 503, 504)
+                        and self._server_error_can_rotate()):
+                    print("   🔄 Server error - handing the request to another key (multi-key mode)")
+                    raise
+
                 # For other errors, we might want to retry
                 if attempt < attempts - 1:
                     attempt += 1
