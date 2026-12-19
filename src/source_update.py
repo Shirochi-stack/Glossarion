@@ -23,7 +23,7 @@ from typing import Any, List
 import progress_core
 
 TITLE = "Update EPUB"
-BUTTON_LABEL = "🔄 Update EPUB…"
+BUTTON_LABEL = "🔄️ Update Existing EPUB"
 TOOLTIP = (
     "Replace this book's source EPUB with a newer one (any file name). "
     "Translated chapters keep their progress; the old file is kept as .bak."

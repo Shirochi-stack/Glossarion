@@ -5,7 +5,7 @@ import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { LibraryWorkspace } from "./LibraryWorkspace";
 import { TranslateWorkspace } from "../translate/TranslateWorkspace";
-import { UPDATE_EPUB_TOOLTIP } from "./UpdateEpub";
+import { useUpdateEpub } from "./UpdateEpub";
 
 const pickPaths = vi.fn(async (_opts: unknown): Promise<string[]> => ["C:/books/Novel 1-5.epub"]);
 vi.mock("../../lib/platform", async (importOriginal) => {
@@ -90,12 +90,21 @@ function setup(api: Api) {
   });
 }
 
+/** No button opens Update EPUB for now; the flow is kept and driven here directly. */
+function Harness({ api }: { api: Api }) {
+  const updateEpub = useUpdateEpub(api);
+  return (
+    <>
+      <button type="button" onClick={() => updateEpub.start(BOOK)}>start update</button>
+      {updateEpub.dialogs}
+    </>
+  );
+}
+
 async function openLibraryMenuItem() {
-  render(<LibraryWorkspace />);
-  fireEvent.click(screen.getAllByLabelText("More options for Novel")[0]);
-  const item = await screen.findByRole("menuitem", { name: /Update EPUB…/ });
-  expect(item.getAttribute("title")).toBe(UPDATE_EPUB_TOOLTIP);
-  fireEvent.click(item);
+  const api = useWorkspace.getState().api as Api;
+  render(<Harness api={api} />);
+  fireEvent.click(screen.getByRole("button", { name: "start update" }));
 }
 
 describe("Update EPUB (Rust desktop)", () => {
@@ -155,25 +164,15 @@ describe("Update EPUB (Rust desktop)", () => {
     expect(pickPaths).not.toHaveBeenCalled();
   });
 
-  it("Translate tab: the book row has the button and opens the same flow", async () => {
-    const { api, applySourceUpdate } = fakeApi();
-    setup(api);
-    render(<TranslateWorkspace />);
-    const button = screen.getByRole("button", { name: /Update EPUB…/ });
-    expect(button.getAttribute("title")).toBe(UPDATE_EPUB_TOOLTIP);
-    fireEvent.click(button);
-    expect((await screen.findByRole("dialog")).textContent).toContain("Current file: Novel 1-3.epub (3 chapters)");
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Update" }));
-    });
-    await waitFor(() => expect(applySourceUpdate).toHaveBeenCalled());
-  });
-
-  it("no button for a book that is not an EPUB", () => {
+  it("no Update EPUB button in the Translate tab or the Library card menu", async () => {
     const { api } = fakeApi();
     setup(api);
-    useWorkspace.setState({ books: [{ ...BOOK, format: "txt", path: "C:/books/a.txt", source_path: "C:/books/a.txt" }], activeBookPath: "C:/books/a.txt" });
     render(<TranslateWorkspace />);
-    expect(screen.queryByRole("button", { name: /Update EPUB…/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Update (Existing )?EPUB/ })).toBeNull();
+    cleanup();
+    render(<LibraryWorkspace />);
+    fireEvent.click(screen.getAllByLabelText("More options for Novel")[0]);
+    await screen.findAllByRole("menuitem");
+    expect(screen.queryByRole("menuitem", { name: /Update (Existing )?EPUB/ })).toBeNull();
   });
 });

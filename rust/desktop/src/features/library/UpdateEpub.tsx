@@ -11,7 +11,7 @@ import { useWorkspace } from "../../state/workspace";
  * current name, so the output folder, progress, glossary and history stay with the book.
  */
 export const UPDATE_EPUB_TITLE = "Update EPUB";
-export const UPDATE_EPUB_LABEL = "Update EPUB…";
+export const UPDATE_EPUB_LABEL = "Update Existing EPUB";
 export const UPDATE_EPUB_TOOLTIP =
   "Replace this book's source EPUB with a newer one (any file name). Translated chapters keep their progress; the old file is kept as .bak.";
 export const UPDATE_EPUB_PICK_TITLE = "Pick the new EPUB for this book";

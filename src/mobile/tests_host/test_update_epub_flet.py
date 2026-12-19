@@ -1,4 +1,4 @@
-"""🔄 Update EPUB… in the Flet app (Library card ⋯ and Book page ⋯) over the shared ``source_update`` module.
+"""🔄️ Update Existing EPUB in the Flet app (Library card ⋯ and Book page ⋯) over the shared ``source_update`` module.
 
 The fixture Library of test_library_ui (Library/Raw/Book.epub ch001-ch004 + Output/Book): chapters 1-3 are
 translated, the new EPUB (another file name) has ch001, ch002, ch004, ch005, ch006 (ch003 removed). The summary
@@ -94,7 +94,7 @@ def test_labels_match_the_shared_module():
         pytest.skip("source_update not importable")
     from glossarion_mobile.ui.library import update_epub
 
-    assert update_epub.LABEL == su.BUTTON_LABEL == "🔄 Update EPUB…"
+    assert update_epub.LABEL == su.BUTTON_LABEL == "🔄️ Update Existing EPUB"
     assert update_epub.TOOLTIP == su.TOOLTIP
     assert update_epub.update_epub_reason({"raw_source_path": "/x/Book.epub"}) is None
     assert update_epub.update_epub_reason({"raw_source_path": "/x/Book.txt"}) == update_epub.NOT_EPUB_REASON
@@ -108,7 +108,7 @@ def test_manifest_bundles_source_update():
 
 
 @needs_flet
-def test_card_menu_offers_update_epub_and_cancel_changes_nothing(real_env, tmp_path):
+def test_no_card_menu_item_and_cancel_changes_nothing(real_env, tmp_path):
     _needs_cores()
     from glossarion_mobile.ui.library.home import LibraryScreen
     from glossarion_mobile.ui.router import parse_route
@@ -128,9 +128,9 @@ def test_card_menu_offers_update_epub_and_cancel_changes_nothing(real_env, tmp_p
         _TLU._mount(session.page, screen.get_body())
         await _TLU._scanned_screen(screen)
         book = service.snapshot.in_progress[0]
-        items = {i.label: i for i in screen.card_actions(book).items}
-        item = items["🔄 Update EPUB…"]
-        assert item.disabled_reason is None and item.key == "card-update-epub"
+        items = screen.card_actions(book).items
+        assert not [i for i in items if "Update" in i.label and "EPUB" in i.label]
+        assert "card-update-epub" not in {getattr(i, "key", None) for i in items}
         result = await screen.update_epub(book)
         assert result is None
         (title, body), = ctx.extras["asked"]
@@ -174,9 +174,7 @@ def test_book_page_update_keeps_progress_and_lists_new_chapters_pending(real_env
         screen = BookPageScreen(parse_route(f"/library/book/{service.bid_for(book)}?tab=chapters"), ctx)
         screen.actions()
         menu = {getattr(i, "key", None): i for i in screen.menu.items}
-        item = menu["book-update-epub"]
-        assert not item.disabled and item.content.value == "🔄 Update EPUB…"
-        assert item.content.tooltip.startswith("Replace this book's source EPUB")
+        assert "book-update-epub" not in menu
         _TLU._mount(page, screen.get_body())
         await screen.load()
         result = await screen.update_epub()

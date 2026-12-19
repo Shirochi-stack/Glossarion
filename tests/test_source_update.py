@@ -296,23 +296,6 @@ def test_qt_update_refusals_are_shown(qt_app, book):
     assert not os.path.exists(book["source"] + ".bak")
 
 
-def test_qt_button_label_tooltip_and_click(qt_app):
-    from Retranslation_GUI import RetranslationMixin
-
-    clicks = []
-    button = RetranslationMixin()._create_update_epub_button(lambda: clicks.append(1))
-    try:
-        assert button.text() == "🔄 Update EPUB…"
-        assert button.toolTip() == (
-            "Replace this book's source EPUB with a newer one (any file name). "
-            "Translated chapters keep their progress; the old file is kept as .bak."
-        )
-        button.click()
-        assert clicks == [1]
-    finally:
-        button.deleteLater()
-
-
 def test_qt_confirm_dialog_update_and_cancel(qt_app, book):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -376,15 +359,14 @@ def test_qt_progress_manager_views_follow_the_update(qt_app, book):
     assert len(gui._retranslation_dialog_cache) == 2
 
 
-def test_update_epub_buttons_are_placed():
+def test_update_epub_has_no_button_or_menu_item():
+    """Removed from the main window and the Progress Manager until it is made safe to use."""
     import inspect
     from Retranslation_GUI import RetranslationMixin
 
-    file_section = (SRC / "translator_gui.py").read_text(encoding="utf-8")
-    start = file_section.index("def create_file_section(self):")
-    end = file_section.index("self.btn_browse_menu = QPushButton", start)
-    assert "self.btn_update_epub = self._create_update_epub_button(" in file_section[start:end]
-    assert "self.update_source_epub(parent=self)" in file_section[start:end]
+    main = (SRC / "translator_gui.py").read_text(encoding="utf-8")
+    assert "update_source_epub" not in main and "update_epub" not in main
+    assert not hasattr(RetranslationMixin, "_create_update_epub_button")
+    assert not hasattr(RetranslationMixin, "_add_update_epub_action")
     opf = inspect.getsource(RetranslationMixin._add_retranslation_buttons_opf)
-    assert "btn_update_epub = self._create_update_epub_button(" in opf
-    assert "button_layout.addWidget(btn_update_epub, 0, 5, 1, 1)" in opf
+    assert "self.update_source_epub(" not in opf and "update_epub_button" not in opf

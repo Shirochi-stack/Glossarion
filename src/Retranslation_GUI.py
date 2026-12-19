@@ -7472,23 +7472,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
     # ------------------------------------------------------------------
     # Update EPUB: a newer source EPUB (any file name) for an existing book.
+    # No button or menu item opens it for now (the owner will decide how to
+    # make it safe to use); update_source_epub is kept for that.
     # The shared logic is source_update (also used by the Flet app).
     # ------------------------------------------------------------------
-
-    def _create_update_epub_button(self, on_click):
-        """The "🔄 Update EPUB…" button (main input row and Progress Manager)."""
-        import source_update
-        button = QPushButton(source_update.BUTTON_LABEL)
-        button.setToolTip(source_update.TOOLTIP)
-        button.setCursor(Qt.PointingHandCursor)
-        button.setStyleSheet(
-            "QPushButton { background-color: #5a67d8; color: white; "
-            "padding: 4px 10px; font-weight: bold; }"
-            "QPushButton:hover { background-color: #6b77e0; }"
-            "QPushButton:disabled { background-color: #30343b; color: #777d87; }"
-        )
-        button.clicked.connect(lambda _checked=False: on_click())
-        return button
 
     def _update_epub_book_path(self):
         """The selected book's source when the main input is exactly one EPUB."""
@@ -15430,19 +15417,6 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             btn_image_order.clicked.connect(_reopen_image_order)
             button_layout.addWidget(btn_image_order, 1, 5, 1, 1)
-
-        # Update EPUB: a newer source EPUB (any file name) for this book
-        if str(data.get('file_path') or '').lower().endswith('.epub'):
-            btn_update_epub = self._create_update_epub_button(
-                lambda: self.update_source_epub(
-                    source_path=data.get('file_path'),
-                    parent=data.get('dialog') or self,
-                    output_dir=data.get('output_dir') or None,
-                )
-            )
-            btn_update_epub.setMinimumHeight(32)
-            data['update_epub_button'] = btn_update_epub
-            button_layout.addWidget(btn_update_epub, 0, 5, 1, 1)
 
         # The builder has just read and matched this progress snapshot, so an
         # immediate second full refresh only duplicates large-EPUB work.  The
