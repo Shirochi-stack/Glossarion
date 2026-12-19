@@ -2323,6 +2323,17 @@ def test_box_panel_style_tab_size_steps():
 def mobile(iso, monkeypatch):
     """The app's environment contract marks the process as mobile (the iso fixture clears it)."""
     monkeypatch.setenv("GLOSSARION_MOBILE", "1")
+    # what the settings need is downloaded (the manga package and models): no download screen over the tabs on
+    # any host (test_manga_deps_gate_flet covers that screen)
+    try:
+        from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+    except ImportError:
+        return iso
+
+    async def downloaded(self):
+        return True
+
+    monkeypatch.setattr(MangaScreen, "check_deps", downloaded)
     return iso
 
 

@@ -128,12 +128,16 @@ def packages_env(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 @needs_core
-def test_service_installs_cancels_resumes_and_removes(packages_env):
+def test_service_installs_cancels_resumes_and_removes(packages_env, monkeypatch):
     from glossarion_mobile.services.packages import PackageService
 
     rp = packages_env.rp
+    # PyTorch is part of the app here (as in a NoCuda build), so "argos" alone is installed; a host without torch
+    # (the Linux CI venv) would otherwise need the PyTorch package, which the test manifest does not list
+    bundle_has = rp._bundle_has
+    monkeypatch.setattr(rp, "_bundle_has", lambda name: name == "torch" or bundle_has(name))
     if any(s.id == "argos" and s.state != "missing" for s in rp.statuses()):
-        pytest.skip("Argos Translate (or no PyTorch) in this environment")
+        pytest.skip("Argos Translate in this environment")
 
     async def scenario():
         service = PackageService()

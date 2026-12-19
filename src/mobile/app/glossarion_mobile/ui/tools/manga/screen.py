@@ -27,6 +27,7 @@ from glossarion_mobile.ui.responsive import is_wide
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.master_detail import MASTER_WIDTH
 from glossarion_mobile.ui.router import RouteMatch
+from glossarion_mobile.ui.theme import HIT_TARGET
 from glossarion_mobile.ui.screens.base import Screen
 
 __all__ = ["MangaScreen", "TABS"]
@@ -114,7 +115,7 @@ class MangaScreen(Screen):
         self.gate_mode = "options"
         self.layout_builds += 1
         back = ft.Row([ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back to the downloads",
-                                     on_click=lambda e: self.close_gate_options(),
+                                     on_click=lambda e: self.close_gate_options(), size_constraints=HIT_TARGET,
                                      key=f"manga-options-back-{self.layout_builds}"),
                        ft.Text("Manga Options", theme_style=ft.TextThemeStyle.TITLE_SMALL,
                                weight=ft.FontWeight.W_600)],

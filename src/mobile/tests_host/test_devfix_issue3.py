@@ -410,6 +410,12 @@ def test_job_logs_render_at_8_in_job_detail_qa_and_manga(app_env, tmp_path, monk
     from glossarion_mobile.ui.screens.jobs import JobsScreen
     from glossarion_mobile.ui.tools.qa_screen import QaScannerScreen
 
+    from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+
+    async def downloaded(self):  # the manga package and models are here: the Files tab, not the download screen
+        return True
+
+    monkeypatch.setattr(MangaScreen, "check_deps", downloaded)
     wire = WireRecorder(monkeypatch)
     runs = FakeRuns(monkeypatch, ("translate", "qa_scan", "manga"))
     _fake_backend(monkeypatch, tmp_path)
