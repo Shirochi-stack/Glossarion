@@ -375,10 +375,18 @@ pub fn extract_all(
     let mut total = 0usize;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        // refuse the whole archive before anything is written: an unsafe path or a link anywhere in it
+        let name = entry.enclosed_name();
+        if name.is_none() {
+            return Err(format!("The archive has an unsafe path: {}", entry_name(&entry)));
+        }
+        if entry.is_symlink() {
+            return Err(format!("The archive has a link, which is not allowed: {}", entry_name(&entry)));
+        }
         if entry.is_file() {
             total += 1;
         }
-        names.push(entry.enclosed_name());
+        names.push(name);
     }
     // one shared first folder: drop it
     let first = |n: &Option<PathBuf>| {

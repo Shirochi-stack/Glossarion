@@ -133,7 +133,7 @@ fn setup_info(state: Shared<'_>) -> SetupInfo {
     let existing = record::find_installs(&state.base)
         .into_iter()
         .map(|(folder, rec): (PathBuf, InstallRecord)| ExistingInstall {
-            exe_exists: folder.join(&rec.exe).is_file(),
+            exe_exists: folder.join(install::installed_exe(&folder, rec.app, &rec.exe)).is_file(),
             app: rec.app,
             folder: folder.display().to_string(),
             version: rec.version,
@@ -352,7 +352,7 @@ fn cancel_install(state: Shared<'_>) {
 fn launch_app(folder: String) -> Result<(), String> {
     let folder = PathBuf::from(folder);
     let rec = record::read_record(&folder).ok_or("Nothing is installed in that folder.")?;
-    let exe = folder.join(&rec.exe);
+    let exe = folder.join(install::installed_exe(&folder, rec.app, &rec.exe));
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(&folder);
     #[cfg(windows)]

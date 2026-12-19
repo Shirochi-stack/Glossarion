@@ -6,7 +6,7 @@ import { PRIMARY_BUTTON } from "../ui";
 const POINTS = [
   { icon: Download, title: "Pick your app", text: "Choose the one you like. Setup downloads it for you." },
   { icon: ShieldCheck, title: "Safe downloads", text: "Every file is checked before it is used. A dropped connection resumes." },
-  { icon: FolderOpen, title: "Your own folder", text: "No admin rights needed. Nothing else on the computer is touched." },
+  { icon: FolderOpen, title: "Your own folder", text: "No admin rights needed. Setup adds only its own folder and your shortcuts." },
 ];
 
 /** Screen 1: Halgakos, one line on what Setup does, one big button. */

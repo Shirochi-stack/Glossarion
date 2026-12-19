@@ -798,6 +798,55 @@ class UpdateCoreMixin:
         return {'script_path': script_path, 'swaps': swaps, 'remove': remove, 'staging': staging,
                 'target': target, 'launch': target}
 
+    @staticmethod
+    def _repoint_setup_install(directory, new_exe_path, zip_name):
+        """The Base exe's name carries the version, so an in-place update changes it. When the setup installer made
+        this folder (``glossarion_install.json``), point its record and its Desktop / Start menu shortcuts at the new
+        exe, so they keep working. Best effort: never raises, never touches anything but that record and the
+        ``.lnk`` files it lists. Returns the number of shortcuts changed."""
+        changed = 0
+        try:
+            record_path = os.path.join(directory, 'glossarion_install.json')
+            if not os.path.isfile(record_path):
+                return 0
+            with open(record_path, 'r', encoding='utf-8') as fh:
+                record = json.load(fh)
+            if not isinstance(record, dict) or record.get('schema_version') != 1:
+                return 0
+            shortcuts = [s for s in (record.get('shortcuts') or []) if isinstance(s, str)]
+            zip_base = os.path.basename(str(zip_name or ''))
+            match = re.search(r'_v(\d+(?:\.\d+)*)', zip_base)
+            record['exe'] = os.path.basename(new_exe_path)
+            record['asset'] = zip_base or record.get('asset', '')
+            if match:
+                record['version'] = match.group(1)
+                record['tag'] = 'v' + match.group(1)
+            tmp = record_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(record, fh, indent=2)
+            os.replace(tmp, record_path)
+            if os.name != 'nt':
+                return 0
+            import subprocess
+
+            def quote_ps(text):
+                return "'" + str(text).replace("'", "''") + "'"
+
+            for lnk in shortcuts:
+                name = os.path.basename(lnk).lower()
+                if not name.endswith('.lnk') or name.startswith('uninstall') or not os.path.isfile(lnk):
+                    continue
+                script = ('$s=(New-Object -ComObject WScript.Shell).CreateShortcut(%s); $s.TargetPath=%s; '
+                          '$s.WorkingDirectory=%s; $s.IconLocation=%s; $s.Save()'
+                          % (quote_ps(lnk), quote_ps(new_exe_path), quote_ps(directory), quote_ps(new_exe_path + ',0')))
+                done = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                                       '-Command', script], capture_output=True, timeout=30, creationflags=0x08000000)
+                if done.returncode == 0:
+                    changed += 1
+        except Exception as exc:   # the update itself must not fail over a shortcut
+            print(f"[WARN] Could not repoint the setup install record or shortcuts: {exc}")
+        return changed
+
 
 # ---------------------------------------------------------------- install hand-off (frozen desktop builds)
 #: The hand-off waits this long for the app to exit before it gives up (the update stays staged).

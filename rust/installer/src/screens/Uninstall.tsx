@@ -41,7 +41,7 @@ export function UninstallScreen({ api, folder, onBack }: { api: Api; folder: str
   return (
     <Page
       title="Uninstall Glossarion"
-      lead={preview?.app ? "This removes the app, its packages and its shortcuts." : undefined}
+      lead={preview?.app ? preview.app === "rust" ? "This removes the app and its shortcuts." : "This removes the app, its packages and its shortcuts." : undefined}
       footer={
         <>
           <button className={BUTTON} onClick={onBack} disabled={busy}>Back</button>
@@ -53,6 +53,7 @@ export function UninstallScreen({ api, folder, onBack }: { api: Api; folder: str
         <p className="truncate font-mono text-[12px]">{folder}</p>
         {preview && <p className="mt-2 text-muted">{preview.files} files, {formatSize(preview.bytes)}</p>}
         <p className="mt-2 text-muted">Settings and logs kept in that folder are removed with it. Your translated books and output folders elsewhere stay.</p>
+        {preview?.app === "rust" && <p className="mt-2 text-muted">The libraries and models the Rust app downloaded are kept in its own data folder, so a later install can use them.</p>}
       </div>
       {error && <p role="alert" className="mt-3 text-[13px] text-danger">{error}</p>}
       <ConfirmModal

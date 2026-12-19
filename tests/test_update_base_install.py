@@ -98,3 +98,20 @@ def test_real_handoff_replaces_the_program_and_keeps_packages_and_settings(tmp_p
     assert (app / 'config.json').read_text() == '{"keep": 1}' and (app / 'my notes.txt').read_text() == 'mine'
     assert not shutil_zip.exists() and not Path(plan['staging']).exists()
     assert sorted(p.name for p in app.iterdir() if p.name.endswith(('.old', '.bat'))) == []
+
+def test_setup_install_record_follows_the_new_exe_name(tmp_path):
+    import json
+    app = tmp_path / 'Glossarion'
+    app.mkdir()
+    record = {'schema_version': 1, 'app': 'pyside6', 'version': '9.15.0', 'tag': 'v9.15.0',
+              'asset': 'B_Glossarion_Base_v9.15.0.zip', 'exe': OLD_EXE, 'packages': ['manga'], 'shortcuts': [str(app / 'gone.lnk')]}
+    (app / 'glossarion_install.json').write_text(json.dumps(record), encoding='utf-8')
+    UpdateCoreMixin._repoint_setup_install(str(app), str(app / NEW_EXE), 'B_Glossarion_Base_v9.16.0.zip')
+    after = json.loads((app / 'glossarion_install.json').read_text(encoding='utf-8'))
+    assert (after['exe'], after['version'], after['tag']) == (NEW_EXE, '9.16.0', 'v9.16.0')
+    assert after['packages'] == ['manga']
+    # no record (not made by the installer): nothing is created
+    other = tmp_path / 'Other'
+    other.mkdir()
+    assert UpdateCoreMixin._repoint_setup_install(str(other), str(other / NEW_EXE), 'x.zip') == 0
+    assert not (other / 'glossarion_install.json').exists()

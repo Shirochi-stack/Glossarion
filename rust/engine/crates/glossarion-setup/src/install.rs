@@ -256,6 +256,16 @@ pub fn find_app_exe(folder: &Path, app: AppId) -> Option<String> {
     exes.iter().find(|n| n.to_ascii_lowercase().starts_with(want)).or_else(|| exes.first()).cloned()
 }
 
+/// The installed app's exe, relative to the folder. The record's name, unless that file is gone: the PySide6
+/// app updates itself from the Update Manager and its exe name carries the version, so the file found in the
+/// folder is the real one.
+pub fn installed_exe(folder: &Path, app: AppId, recorded: &str) -> String {
+    if folder.join(recorded).is_file() {
+        return recorded.to_string();
+    }
+    find_app_exe(folder, app).unwrap_or_else(|| recorded.to_string())
+}
+
 struct Steps {
     n: u32,
     of: u32,
@@ -388,7 +398,7 @@ async fn run_install_inner(env: &Env, req: &InstallRequest, report: Reporter, ca
             .map_err(friendly_io)?;
     }
     let exe_rel = match (&existing, req.packages_only) {
-        (Some(rec), true) => rec.exe.clone(),
+        (Some(rec), true) => installed_exe(&req.folder, rec.app, &rec.exe),
         _ => find_app_exe(&req.folder, req.app).ok_or("The download has no Glossarion program in it.")?,
     };
     let exe = req.folder.join(&exe_rel);
@@ -594,7 +604,8 @@ async fn run_app_package_command(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);    let mut child = cmd.spawn().map_err(|e| format!("Could not start Glossarion to install the packages: {e}"))?;
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start Glossarion to install the packages: {e}"))?;
     let stderr = child.stderr.take().ok_or("no output from the package install")?;
     let mut lines = BufReader::new(stderr).lines();
     let (n, of) = (steps.n, steps.of);

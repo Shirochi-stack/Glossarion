@@ -1889,7 +1889,9 @@ class UpdateManager(UpdateCoreMixin, QObject):
                         and self._asset_platform(a['name']) == 'linux'])
         if self._running_variant() == 'Base':   # a Base app is offered its own zip only
             return len([a for a in assets if self._offered_asset_name(a['name'])])
-        return len([a for a in assets if a['name'].lower().endswith(('.exe', '.dmg'))])
+        # the setup installer (S_Glossarion_Setup_*.exe) is no update file, so it is not a choice either
+        return len([a for a in assets if a['name'].lower().endswith(('.exe', '.dmg'))
+                    and self._installable_asset_name(a['name'])])
 
     def _install_linux_update(self, update_file):
         """Frozen Linux build: the verified Z_Glossarion*_Linux.zip holds the new onefile binary of the same
@@ -1915,6 +1917,9 @@ class UpdateManager(UpdateCoreMixin, QObject):
         installed packages the new release's manifest changed show as "Update" in the Packages tab on the next start."""
         import subprocess
         plan = self._base_update_plan(update_file, sys.executable, os.getpid())
+        # the new exe has another name (it carries the version): keep the setup installer's record and shortcuts working
+        self._repoint_setup_install(os.path.dirname(os.path.abspath(sys.executable)), plan['target'],
+                                    os.path.basename(update_file))
         self.main_gui.save_config(show_message=False)
         subprocess.Popen(
             handoff_command('windows', plan['script_path']),

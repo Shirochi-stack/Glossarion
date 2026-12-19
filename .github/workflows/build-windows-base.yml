@@ -81,12 +81,14 @@ jobs:
 
       # The sidecars and the manifest carry the version of this checkout: refuse a release tag that is not it
       - name: Check the release tag matches this build
-        if: ${{ inputs.release_tag != '' }}
+        if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/') }}
         shell: pwsh
+        env:
+          WANTED_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
         run: |
           $source = 'v' + (Select-String -Path src/app_version.py -Pattern '^APP_VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          if ($source -ne "${{ inputs.release_tag }}") {
-            echo "::error title=Release tag::release_tag ${{ inputs.release_tag }} is not the version of this checkout ($source). Run it on the tag's ref."
+          if ($source -ne $env:WANTED_TAG) {
+            echo "::error title=Release tag::$env:WANTED_TAG is not the version of this checkout ($source). Run it on the tag's ref."
             exit 1
           }
 
