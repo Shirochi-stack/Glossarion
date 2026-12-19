@@ -39,7 +39,7 @@ describe("Glossarion Setup screens", () => {
     const { api, emit, finish } = fakeApi();
     render(<App api={api} />);
     expect(await screen.findByText("Welcome to Glossarion")).toBeTruthy();
-    click("Next");
+    click("Get started");
 
     // Pick your app: three cards, PySide6 recommended and chosen, each with its size
     const group = await screen.findByRole("radiogroup", { name: "App" });
@@ -113,7 +113,7 @@ describe("Glossarion Setup screens", () => {
     const { api } = fakeApi();
     render(<App api={api} />);
     await screen.findByText("Welcome to Glossarion");
-    click("Next");
+    click("Get started");
     const group = await screen.findByRole("radiogroup", { name: "App" });
     fireEvent.click(within(group).getByRole("radio", { name: "Flet" }));
     click("Next");
@@ -125,7 +125,7 @@ describe("Glossarion Setup screens", () => {
     const { api, finish } = fakeApi();
     render(<App api={api} />);
     await screen.findByText("Welcome to Glossarion");
-    click("Next");
+    click("Get started");
     await screen.findByRole("radiogroup", { name: "App" });
     click("Next");
     await screen.findByText("Choose what to add");
@@ -134,6 +134,7 @@ describe("Glossarion Setup screens", () => {
     const input = (await screen.findByLabelText("Install folder")) as HTMLInputElement;
     await waitFor(() => expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(false));
     expect(input.value).not.toBe("");
+    await waitFor(() => expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(false));
     click("Install");
     await screen.findByText("Installing Glossarion");
     click("Cancel");
@@ -207,9 +208,90 @@ describe("Glossarion Setup screens", () => {
     });
     render(<App api={api} />);
     await screen.findByText("Welcome to Glossarion");
-    click("Next");
+    click("Get started");
     expect((await screen.findByRole("alert")).textContent).toContain("offline");
     click("Try again");
     await screen.findByRole("radiogroup", { name: "App" });
+  });
+
+  it("the app cards show a screenshot each and move with the arrow keys", async () => {
+    const { api } = fakeApi();
+    render(<App api={api} />);
+    await screen.findByText("Welcome to Glossarion");
+    expect(screen.getByRole("img", { name: "Halgakos waving hello" })).toBeTruthy();
+    click("Get started");
+    const group = await screen.findByRole("radiogroup", { name: "App" });
+    const cards = within(group).getAllByRole("radio");
+    for (const c of cards) expect(within(c).getByRole("img").getAttribute("src")).toBeTruthy();
+    expect(cards.map((c) => c.getAttribute("tabindex"))).toEqual(["0", "-1", "-1"]);
+    fireEvent.keyDown(cards[0], { key: "ArrowRight" });
+    expect(cards[1].getAttribute("aria-checked")).toBe("true");
+    fireEvent.keyDown(cards[1], { key: "ArrowRight" });
+    fireEvent.keyDown(cards[2], { key: "ArrowRight" });
+    expect(cards[0].getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("packages show the three groups, the lock, the sizes and a total that follows the ticks", async () => {
+    const { api } = fakeApi();
+    render(<App api={api} />);
+    await screen.findByText("Welcome to Glossarion");
+    click("Get started");
+    await screen.findByRole("radiogroup", { name: "App" });
+    click("Next");
+    await screen.findByText("Manga translation");
+    for (const g of ["Mandatory", "Recommended", "Optional"]) expect(screen.getByRole("region", { name: g })).toBeTruthy();
+    expect(screen.getByLabelText("Always installed")).toBeTruthy();
+    await screen.findByText(/Total download/);
+    const footer = () => screen.getByText(/Total download/).textContent;
+    const before = footer();
+    // clicking the row (not only the switch) ticks an optional package
+    fireEvent.click(screen.getByRole("listitem", { name: "Offline translator" }));
+    expect(screen.getByRole("switch", { name: "Offline translator" }).getAttribute("aria-checked")).toBe("true");
+    await waitFor(() => expect(footer()).not.toBe(before));
+  });
+
+  it("the main button has the focus on each screen, so Enter goes on", async () => {
+    const { api } = fakeApi();
+    render(<App api={api} />);
+    await screen.findByText("Welcome to Glossarion");
+    expect(document.activeElement?.textContent).toBe("Get started");
+    click("Get started");
+    await screen.findByRole("radiogroup", { name: "App" });
+    expect(document.activeElement?.textContent).toBe("Next");
+  });
+
+  it("the folder screen sums up what will be installed and its download", async () => {
+    const { api } = fakeApi();
+    render(<App api={api} />);
+    await screen.findByText("Welcome to Glossarion");
+    click("Get started");
+    await screen.findByRole("radiogroup", { name: "App" });
+    click("Next");
+    await screen.findByText("Manga translation");
+    click("Next");
+    const summary = await screen.findByRole("region", { name: "Summary" });
+    await waitFor(() => expect(within(summary).getByText(/Manga translation, NVIDIA GPU acceleration/)).toBeTruthy());
+    expect(within(summary).getByText("PySide6")).toBeTruthy();
+    expect(within(summary).getByText(/GB|MB/)).toBeTruthy();
+  });
+
+  it("the progress screen does not put the focus on Cancel, and the last screen shows Halgakos cheering", async () => {
+    const { api, finish } = fakeApi();
+    render(<App api={api} />);
+    await screen.findByText("Welcome to Glossarion");
+    click("Get started");
+    await screen.findByRole("radiogroup", { name: "App" });
+    click("Next");
+    await screen.findByText("Manga translation");
+    click("Next");
+    await screen.findByRole("region", { name: "Summary" });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(false));
+    click("Install");
+    await screen.findByText("Installing Glossarion");
+    expect(document.activeElement?.textContent).not.toBe("Cancel");
+    finish({ ok: true, cancelled: false, error: null, done: { app: "pyside6", folder: "C:\\G", exe: "C:\\G\\g.exe", version: "9.15.35", tag: "v9.15.35", packages: [], shortcuts: [], warnings: [], restart_note: "" } });
+    await screen.findByText("Glossarion is installed");
+    expect(screen.getByRole("img", { name: "Halgakos cheering" })).toBeTruthy();
+    expect(document.activeElement?.textContent).toBe("Launch Glossarion");
   });
 });

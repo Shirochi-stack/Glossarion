@@ -1,4 +1,5 @@
 import type { Api, InstallDone } from "../api";
+import { HALGAKOS } from "../art";
 import { packagesLaterNote, type Wizard } from "../state";
 import { Page, BUTTON, PRIMARY_BUTTON } from "../ui";
 
@@ -8,6 +9,7 @@ export function DoneScreen({ api, wiz, done }: { api: Api; wiz: Wizard; done: In
     <Page
       title={wiz.packagesOnly ? "Packages changed" : "Glossarion is installed"}
       lead={`Version ${done.version}`}
+      hero={HALGAKOS.done}
       footer={
         <>
           <button className={BUTTON} onClick={() => void api.openFolder(done.folder)}>Open folder</button>
@@ -23,10 +25,9 @@ export function DoneScreen({ api, wiz, done }: { api: Api; wiz: Wizard; done: In
         </>
       }
     >
-      <div className="flex items-center gap-6">
-        <img src="/halgakos.png" alt="" className="h-32 w-32 shrink-0 rounded-2xl object-cover" />
-        <div className="space-y-2 text-[13.5px]">
-          <p className="truncate text-muted">{done.folder}</p>
+      <div>
+        <div className="min-w-0 space-y-3 text-[14px]">
+          <p className="truncate rounded-[9px] border border-hairline bg-card px-3 py-2 font-mono text-[12.5px] text-muted" title={done.folder}>{done.folder}</p>
           {done.packages.length > 0 && <p>Packages: {done.packages.join(", ")}</p>}
           {done.restart_note && <p className="text-warn">{done.restart_note}</p>}
           <p className="text-muted">{packagesLaterNote(done.app)}</p>

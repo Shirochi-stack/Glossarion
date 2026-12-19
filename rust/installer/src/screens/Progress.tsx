@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import { formatSize, type Api, type Finished, type Progress } from "../api";
 import type { Wizard } from "../state";
+import { HALGAKOS } from "../art";
 import { Page, BUTTON, ProgressBar, speedText } from "../ui";
 
 const STAGES: { id: Progress["stage"]; label: string }[] = [
@@ -60,6 +61,8 @@ export function ProgressScreen({ api, wiz, onFinished }: { api: Api; wiz: Wizard
     <Page
       title={wiz.packagesOnly ? "Changing packages" : "Installing Glossarion"}
       lead={p ? `Step ${Math.min(p.step, p.steps)} of ${p.steps}` : "Starting..."}
+      art={HALGAKOS.working}
+      keepFocus
       footer={
         <button
           className={BUTTON}
@@ -91,7 +94,7 @@ export function ProgressScreen({ api, wiz, onFinished }: { api: Api; wiz: Wizard
       {p && p.stage !== "done" && (
         <div className="rounded-[11px] border border-hairline bg-card p-4" aria-live="polite">
           <div className="flex items-baseline justify-between gap-3 text-[13px]">
-            <span className="font-medium">{p.title}</span>
+            <span className="text-[14px] font-medium">{p.title}</span>
             <span className="tabular-nums text-muted">{speedText(p.speed)}</span>
           </div>
           {p.file && <p className="mt-0.5 truncate text-[11.5px] text-muted">{p.file}</p>}
