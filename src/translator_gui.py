@@ -11086,17 +11086,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         self.entry_epub.dragEnterEvent = _epub_drag_enter
         self.entry_epub.dropEvent = _epub_drop
-        # The input row: the file field and Update EPUB (a newer source for the book)
-        input_row = QWidget()
-        input_row_layout = QHBoxLayout(input_row)
-        input_row_layout.setContentsMargins(0, 0, 0, 0)
-        input_row_layout.setSpacing(5)
-        input_row_layout.addWidget(self.entry_epub, 1)
-        self.btn_update_epub = self._create_update_epub_button(
-            lambda: self.update_source_epub(parent=self)
-        )
-        input_row_layout.addWidget(self.btn_update_epub)
-        self.frame.addWidget(input_row, 0, 1, 1, 3)  # row, col, rowspan, colspan
+        self.frame.addWidget(self.entry_epub, 0, 1, 1, 3)  # row, col, rowspan, colspan
         
         # Create browse menu button with dropdown
         self.btn_browse_menu = QPushButton("🔍 Browse ▼")
@@ -11136,6 +11126,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "📚 Glossary Parallel EPUB Pair",
             self.open_parallel_epub_pair_dialog,
         )
+        # Update Existing EPUB: a newer source EPUB (any file name) for the selected book
+        self._add_update_epub_action(self.browse_menu)
         self.browse_menu.addSeparator()
         self.browse_menu.addAction("🗑️ Clear Selection", self.clear_file_selection)
         

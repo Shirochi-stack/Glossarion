@@ -1,4 +1,4 @@
-"""🔄 Update EPUB… in the Flet app (Library card ⋯ and Book page ⋯) over the shared ``source_update`` module.
+"""🔄️ Update Existing EPUB in the Flet app (Library card ⋯ and Book page ⋯) over the shared ``source_update`` module.
 
 The fixture Library of test_library_ui (Library/Raw/Book.epub ch001-ch004 + Output/Book): chapters 1-3 are
 translated, the new EPUB (another file name) has ch001, ch002, ch004, ch005, ch006 (ch003 removed). The summary
@@ -94,7 +94,7 @@ def test_labels_match_the_shared_module():
         pytest.skip("source_update not importable")
     from glossarion_mobile.ui.library import update_epub
 
-    assert update_epub.LABEL == su.BUTTON_LABEL == "🔄 Update EPUB…"
+    assert update_epub.LABEL == su.BUTTON_LABEL == "🔄️ Update Existing EPUB"
     assert update_epub.TOOLTIP == su.TOOLTIP
     assert update_epub.update_epub_reason({"raw_source_path": "/x/Book.epub"}) is None
     assert update_epub.update_epub_reason({"raw_source_path": "/x/Book.txt"}) == update_epub.NOT_EPUB_REASON
@@ -129,7 +129,7 @@ def test_card_menu_offers_update_epub_and_cancel_changes_nothing(real_env, tmp_p
         await _TLU._scanned_screen(screen)
         book = service.snapshot.in_progress[0]
         items = {i.label: i for i in screen.card_actions(book).items}
-        item = items["🔄 Update EPUB…"]
+        item = items["🔄️ Update Existing EPUB"]
         assert item.disabled_reason is None and item.key == "card-update-epub"
         result = await screen.update_epub(book)
         assert result is None
@@ -175,7 +175,7 @@ def test_book_page_update_keeps_progress_and_lists_new_chapters_pending(real_env
         screen.actions()
         menu = {getattr(i, "key", None): i for i in screen.menu.items}
         item = menu["book-update-epub"]
-        assert not item.disabled and item.content.value == "🔄 Update EPUB…"
+        assert not item.disabled and item.content.value == "🔄️ Update Existing EPUB"
         assert item.content.tooltip.startswith("Replace this book's source EPUB")
         _TLU._mount(page, screen.get_body())
         await screen.load()

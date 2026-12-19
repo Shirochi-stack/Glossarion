@@ -93,7 +93,7 @@ function setup(api: Api) {
 async function openLibraryMenuItem() {
   render(<LibraryWorkspace />);
   fireEvent.click(screen.getAllByLabelText("More options for Novel")[0]);
-  const item = await screen.findByRole("menuitem", { name: /Update EPUB…/ });
+  const item = await screen.findByRole("menuitem", { name: /Update Existing EPUB/ });
   expect(item.getAttribute("title")).toBe(UPDATE_EPUB_TOOLTIP);
   fireEvent.click(item);
 }
@@ -159,7 +159,7 @@ describe("Update EPUB (Rust desktop)", () => {
     const { api, applySourceUpdate } = fakeApi();
     setup(api);
     render(<TranslateWorkspace />);
-    const button = screen.getByRole("button", { name: /Update EPUB…/ });
+    const button = screen.getByRole("button", { name: /Update Existing EPUB/ });
     expect(button.getAttribute("title")).toBe(UPDATE_EPUB_TOOLTIP);
     fireEvent.click(button);
     expect((await screen.findByRole("dialog")).textContent).toContain("Current file: Novel 1-3.epub (3 chapters)");
@@ -174,6 +174,6 @@ describe("Update EPUB (Rust desktop)", () => {
     setup(api);
     useWorkspace.setState({ books: [{ ...BOOK, format: "txt", path: "C:/books/a.txt", source_path: "C:/books/a.txt" }], activeBookPath: "C:/books/a.txt" });
     render(<TranslateWorkspace />);
-    expect(screen.queryByRole("button", { name: /Update EPUB…/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Update Existing EPUB/ })).toBeNull();
   });
 });

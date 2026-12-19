@@ -28,7 +28,7 @@ log = logging.getLogger("glossarion.library.ui")
 
 #: ``source_update.BUTTON_LABEL`` / ``TOOLTIP`` (kept equal by a host test; the menus are built on the UI loop,
 #: where the backend module is not imported).
-LABEL = "🔄 Update EPUB…"
+LABEL = "🔄️ Update Existing EPUB"
 TOOLTIP = ("Replace this book's source EPUB with a newer one (any file name). "
            "Translated chapters keep their progress; the old file is kept as .bak.")
 UNAVAILABLE_REASON = "Update EPUB is not available in this build"

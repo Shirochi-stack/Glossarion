@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const TITLE: &str = "Update EPUB";
-pub const BUTTON_LABEL: &str = "🔄 Update EPUB…";
+pub const BUTTON_LABEL: &str = "🔄️ Update Existing EPUB";
 pub const TOOLTIP: &str =
     "Replace this book's source EPUB with a newer one (any file name). Translated chapters keep their progress; the old file is kept as .bak.";
 pub const PICK_TITLE: &str = "Pick the new EPUB for this book";
