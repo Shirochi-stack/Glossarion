@@ -134,7 +134,7 @@ export interface Api {
   setupInfo(): Promise<SetupInfo>;
   listApps(): Promise<AppChoice[]>;
   listPackages(app: AppId, installed?: string[]): Promise<PackageList>;
-  resolveSelection(app: AppId, chosen: string[]): Promise<Resolution>;
+  resolveSelection(app: AppId, chosen: string[], installed?: string[]): Promise<Resolution>;
   defaultFolder(app: AppId): Promise<string>;
   checkFolder(app: AppId, path: string): Promise<FolderCheck>;
   startInstall(request: StartRequest): Promise<void>;
@@ -169,7 +169,7 @@ const tauriApi: Api = {
   setupInfo: () => invoke("setup_info"),
   listApps: () => invoke("list_apps"),
   listPackages: (app, installed) => invoke("list_packages", { app, installed: installed ?? null }),
-  resolveSelection: (app, chosen) => invoke("resolve_selection", { app, chosen }),
+  resolveSelection: (app, chosen, installed) => invoke("resolve_selection", { app, chosen, installed: installed ?? null }),
   defaultFolder: (app) => invoke("default_folder", { app }),
   checkFolder: (app, path) => invoke("check_folder", { app, path }),
   startInstall: (request) => invoke("start_install", { request }),

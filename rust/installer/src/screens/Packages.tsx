@@ -59,7 +59,7 @@ export function PackagesScreen({
   useEffect(() => {
     if (!list) return;
     let alive = true;
-    api.resolveSelection(wiz.app, wiz.packages).then((r) => alive && setResolution(r)).catch(() => {});
+    api.resolveSelection(wiz.app, wiz.packages, wiz.packagesOnly ? wiz.installed : undefined).then((r) => alive && setResolution(r)).catch(() => {});
     return () => {
       alive = false;
     };

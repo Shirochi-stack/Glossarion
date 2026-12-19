@@ -496,7 +496,8 @@ async fn run_install_inner(env: &Env, req: &InstallRequest, report: Reporter, ca
         installed_at: chrono::Utc::now().to_rfc3339(),
     };
     record::write_record(&req.folder, &rec)?;
-    let _ = std::fs::remove_file(&zip);
+    // the downloads (zip, manifest) are not needed any more; a cancel or failure keeps them so a retry resumes
+    let _ = std::fs::remove_dir_all(&env.work_dir);
     steps.emit("done", "Done", |_| {});
     Ok(InstallDone {
         app: req.app,

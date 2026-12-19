@@ -215,10 +215,13 @@ async fn list_packages(state: Shared<'_>, app: AppId, installed: Option<Vec<Stri
 
 /// What a set of ticks really installs and the total download (after `list_packages` for that app).
 #[tauri::command]
-fn resolve_selection(state: Shared<'_>, app: AppId, chosen: Vec<String>) -> Result<Resolution, String> {
+fn resolve_selection(state: Shared<'_>, app: AppId, chosen: Vec<String>, installed: Option<Vec<String>>) -> Result<Resolution, String> {
     let lists = state.lists.lock().unwrap();
     let (list, _) = lists.get(&app).ok_or("The package list was not loaded.")?;
-    Ok(plan::resolve_selection(list, &chosen))
+    Ok(match installed {
+        Some(done) => plan::resolve_change(list, &chosen, &done),
+        None => plan::resolve_selection(list, &chosen),
+    })
 }
 
 #[tauri::command]

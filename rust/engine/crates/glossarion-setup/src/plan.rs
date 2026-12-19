@@ -263,6 +263,17 @@ pub fn resolve_selection(list: &PackageList, chosen: &[String]) -> Resolution {
     Resolution { ids, notes, total, total_text: format_size(total) }
 }
 
+/// Change packages: the same rules, but the app and the packages already installed are not downloaded again.
+pub fn resolve_change(list: &PackageList, chosen: &[String], installed: &[String]) -> Resolution {
+    let mut list = list.clone();
+    list.app_size = 0;
+    for p in list.packages.iter_mut().filter(|p| installed.contains(&p.id)) {
+        p.size = 0;
+        p.items.clear();
+    }
+    resolve_selection(&list, chosen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +373,17 @@ mod tests {
         assert_eq!(resolve_selection(&l, &ids(&["app", "nope"])).ids, Vec::<String>::new());
     }
 
+    #[test]
+    fn change_packages_does_not_count_the_app_or_what_is_installed() {
+        let l = pyside_list(100 << 20, &manifest(), None);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // manga is there; adding argos brings PyTorch (CPU): only those two are downloaded
+        let r = resolve_change(&l, &ids(&["manga", "argos"]), &ids(&["manga"]));
+        assert_eq!(r.ids, ["pytorch", "manga", "argos"]);
+        assert_eq!(r.total, (175 + 59) << 20);
+        // nothing new: nothing to download
+        assert_eq!(resolve_change(&l, &ids(&["manga"]), &ids(&["manga"])).total, 0);
+    }
     #[test]
     fn rust_items_count_once_and_the_cpu_runtime_goes_with_the_gpu_build() {
         let item = |n: &str, mb: u64| ItemSize { name: n.into(), size: mb << 20 };

@@ -162,13 +162,17 @@ pub fn schedule_self_delete(exe: &Path, folder: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // wait for this window to close (the screen stays open), then delete the exe and the empty folder
+        let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
         let script = format!(
-            "ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"",
-            exe.display(),
-            folder.display()
+            "Wait-Process -Id {} -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 30; $i++) {{ Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath {})) {{ break }}; Start-Sleep -Milliseconds 500 }}; Remove-Item -LiteralPath {} -ErrorAction SilentlyContinue",
+            std::process::id(),
+            q(exe),
+            q(exe),
+            q(folder)
         );
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", &script])
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
             .creation_flags(0x0800_0000)
             .spawn();
     }
