@@ -353,10 +353,140 @@ pub fn extract_one(
     Err("The update archive does not contain the app".into())
 }
 
+fn entry_name<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
+    entry.name().map(|n| n.into_owned()).unwrap_or_else(|_| "?".into())
+}
+
+/// Extract a whole zip into `dest_dir`. When every entry sits under one top folder (the release zips
+/// are made that way: `Glossarion_Base_v9.15.35/...`), that folder is dropped so the files land
+/// directly in `dest_dir`. Entries with a path that escapes `dest_dir` are refused (the zip's own
+/// `enclosed_name` check), as are links. `on_file(done, total)` gets the number of files written so
+/// far and the number of files in the zip; `cancelled` is polled between files (`Err("Cancelled")`).
+/// Returns the number of files written.
+pub fn extract_all(
+    zip_path: &Path,
+    dest_dir: &Path,
+    on_file: &mut dyn FnMut(usize, usize),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<usize, String> {
+    let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Not a zip file: {e}"))?;
+    let mut names: Vec<Option<PathBuf>> = Vec::with_capacity(archive.len());
+    let mut total = 0usize;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_file() {
+            total += 1;
+        }
+        names.push(entry.enclosed_name());
+    }
+    // one shared first folder: drop it
+    let first = |n: &Option<PathBuf>| {
+        n.as_ref()
+            .and_then(|p| p.components().next())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+    };
+    let strip = match names.first().and_then(first) {
+        Some(top) => {
+            names.iter().all(|n| first(n).as_deref() == Some(top.as_str()))
+                && names.iter().flatten().any(|p| p.components().count() > 1)
+        }
+        None => false,
+    };
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for (i, name) in names.iter().enumerate() {
+        if cancelled() {
+            return Err("Cancelled".into());
+        }
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = name else {
+            return Err(format!("The archive has an unsafe path: {}", entry_name(&entry)));
+        };
+        if entry.is_symlink() {
+            return Err(format!("The archive has a link, which is not allowed: {}", entry_name(&entry)));
+        }
+        let rel: PathBuf = if strip { rel.components().skip(1).collect() } else { rel.clone() };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = dest_dir.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(&out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| format!("{}: {e}", out_path.display()))?;
+        written += 1;
+        on_file(written, total);
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn extract_all_drops_the_one_top_folder_and_refuses_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("a.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            let o = zip::write::SimpleFileOptions::default;
+            zw.add_directory("App_v1/", o()).unwrap();
+            zw.start_file("App_v1/app.exe", o()).unwrap();
+            zw.write_all(b"exe").unwrap();
+            zw.start_file("App_v1/_internal/lib/a.dll", o()).unwrap();
+            zw.write_all(b"dll").unwrap();
+            zw.finish().unwrap();
+        }
+        let out = tmp.path().join("out");
+        let mut seen = (0, 0);
+        let n = extract_all(&zip_path, &out, &mut |d, t| seen = (d, t), &|| false).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(seen, (2, 2));
+        assert_eq!(std::fs::read(out.join("app.exe")).unwrap(), b"exe");
+        assert_eq!(std::fs::read(out.join("_internal").join("lib").join("a.dll")).unwrap(), b"dll");
+
+        // two top-level entries: nothing is stripped
+        let zip2 = tmp.path().join("b.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip2).unwrap());
+            let o = zip::write::SimpleFileOptions::default;
+            zw.start_file("a.txt", o()).unwrap();
+            zw.write_all(b"a").unwrap();
+            zw.start_file("d/b.txt", o()).unwrap();
+            zw.write_all(b"b").unwrap();
+            zw.finish().unwrap();
+        }
+        let out2 = tmp.path().join("out2");
+        extract_all(&zip2, &out2, &mut |_, _| {}, &|| false).unwrap();
+        assert!(out2.join("a.txt").is_file() && out2.join("d").join("b.txt").is_file());
+
+        // a path that climbs out of the folder is refused and nothing lands outside
+        let zip3 = tmp.path().join("c.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip3).unwrap());
+            let o = zip::write::SimpleFileOptions::default;
+            zw.start_file("../evil.txt", o()).unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.finish().unwrap();
+        }
+        let out3 = tmp.path().join("inner").join("out3");
+        assert!(extract_all(&zip3, &out3, &mut |_, _| {}, &|| false).is_err());
+        assert!(!tmp.path().join("inner").join("evil.txt").exists());
+
+        // cancel
+        assert_eq!(
+            extract_all(&zip_path, &tmp.path().join("out4"), &mut |_, _| {}, &|| true),
+            Err("Cancelled".to_string())
+        );
+    }
 
     fn asset(name: &str) -> GhAsset {
         GhAsset {

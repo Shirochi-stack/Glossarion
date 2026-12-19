@@ -34,6 +34,7 @@ import shutil
 import sys
 import threading
 import time
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -51,6 +52,10 @@ REMOVE_FLAG = "--package-remove"
 LIST_FLAG = "--package-list"
 MANIFEST_FLAG = "--package-manifest"
 OUT_FLAG = "--package-out"
+#: With this set, `--package-install` prints one `PROGRESS_LINE` + JSON of an :class:InstallProgress per tick on stderr
+#: (the setup installer, rust/engine/crates/glossarion-setup, shows it); without it only the phase texts.
+PROGRESS_ENV = "GLOSSARION_PACKAGE_PROGRESS"
+PROGRESS_LINE = "GLOSSARION_PROGRESS "
 
 DOWNLOADS_DIRNAME = ".downloads"
 STAGING_DIRNAME = ".staging"
@@ -1647,8 +1652,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    "packages": [s.to_dict() for s in statuses(manifest)]}, args.out)
             return 0
         if args.install:
+            json_progress = bool(os.environ.get(PROGRESS_ENV))
+            last_sent = [0.0, ""]
+
             def show(p: InstallProgress):
-                if p.phase in ("unpack", "done") and sys.stderr is not None:
+                if sys.stderr is None:
+                    return
+                if json_progress:
+                    # the setup installer reads these lines (rust/engine glossarion-setup); a download tick is
+                    # sent at most five times a second, every phase change at once
+                    now = time.monotonic()
+                    key = f"{p.package_id}/{p.phase}/{p.filename}"
+                    if key != last_sent[1] or now - last_sent[0] >= 0.2 or p.done_bytes >= p.total_bytes:
+                        last_sent[0], last_sent[1] = now, key
+                        print(PROGRESS_LINE + json.dumps(dataclasses.asdict(p)), file=sys.stderr, flush=True)
+                elif p.phase in ("unpack", "done"):
                     print(p.text, file=sys.stderr)
             result = install(args.install, progress=show, manifest=manifest)
             _emit(result.to_dict(), args.out)

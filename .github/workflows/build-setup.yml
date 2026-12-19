@@ -1,0 +1,233 @@
+# Glossarion Setup: the Windows installer (rust/installer, a Tauri v2 app over the engine crate
+# rust/engine/crates/glossarion-setup; docs/SETUP_INSTALLER_PLAN.md). One small exe, no Python:
+#
+#   S_Glossarion_Setup_v<ver>.exe   artifact S_Glossarion-Setup-Windows (the exe and its .sha256.json sidecar)
+#
+# It lets the user pick PySide6, Flet or Rust, tick packages, and downloads the chosen app from the release
+# (B_Glossarion_Base_v<ver>.zip, X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip or R_Glossarion_Rust_v<ver>_Windows_x64.zip)
+# with the size and SHA-256 the release publishes. The installer itself is NOT code signed: Windows SmartScreen
+# warns on first run ("More info", then "Run anyway"); the installer page and the release notes say so.
+#
+#   prepare --> windows (tests, build, checks, smoke start) --> update-release (v* tags only)
+#
+# Triggers: a v* tag push and a manual dispatch (rebuild N names the file ..._hotfixN.exe, as the other builds),
+# plus pull requests that touch rust/installer, the setup crate or this file (built, nothing uploaded to a release).
+# This workflow never creates a release. On a v* tag push its update-release job attaches the exe and its sidecar to
+# the release that already exists for that tag (gh release upload --clobber, .github/actions/update-tag-release,
+# shared with build-mobile.yml); without one it uploads nothing. Every run keeps the files as run artifacts for 7 days.
+
+name: Build Glossarion Setup (installer)
+
+on:
+  push:
+    tags:
+      - 'v*'  # build, then update that tag's existing release
+  pull_request:
+    paths:
+      - 'rust/installer/**'
+      - 'rust/engine/crates/glossarion-setup/**'
+      - 'rust/engine/crates/glossarion-update/**'
+      - '.github/workflows/build-setup.yml'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Same-version rebuild counter (0-99; hotfix1 = 1, the file is named _hotfix1)
+        type: string
+        default: '0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-setup-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  NODE_VERSION: '22'
+
+jobs:
+  prepare:
+    name: Prepare (version, file name)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build_version: ${{ steps.meta.outputs.build_version }}
+      asset: ${{ steps.meta.outputs.asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read version (src/app_version.py)
+        id: meta
+        env:
+          IN_REBUILD: ${{ inputs.rebuild }}
+        run: |
+          version="$(python3 -c 'import runpy; print(runpy.run_path("src/app_version.py")["APP_VERSION"])')"
+          case "$version" in
+            ''|*[!0-9.]*) echo "::error::APP_VERSION '$version' is not a dotted number."; exit 1 ;;
+          esac
+          rebuild="${IN_REBUILD:-0}"
+          case "$rebuild" in
+            ''|*[!0-9]*) echo "::error title=Invalid input::rebuild must be a number 0-99 (got '$rebuild')"; exit 1 ;;
+          esac
+          rebuild=$((10#$rebuild))
+          if [ "$rebuild" -gt 99 ]; then echo "::error title=Invalid input::rebuild must be 0-99"; exit 1; fi
+          hf=""
+          if [ "$rebuild" -gt 0 ]; then hf="_hotfix$rebuild"; fi
+          {
+            echo "build_version=$version"
+            echo "asset=S_Glossarion_Setup_v${version}${hf}.exe"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows build (Glossarion Setup)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      ASSET: ${{ needs.prepare.outputs.asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Python (checksum sidecar)
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust/installer/src-tauri -> target
+            rust/engine -> target
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            rust/installer/package-lock.json
+            rust/desktop/package-lock.json
+
+      # the installer's styles and controls are the Rust desktop app's (the @desktop alias), so its
+      # node_modules (Tailwind) must be there too
+      - name: npm ci (installer and desktop)
+        run: |
+          (cd rust/desktop && npm ci --no-audit --no-fund)
+          (cd rust/installer && npm ci --no-audit --no-fund)
+
+      - name: Version files match src/app_version.py
+        working-directory: rust/installer
+        run: node scripts/sync-version.mjs --check
+
+      # The install logic with a fake release feed (a local HTTP server: checked downloads, a cut connection
+      # that resumes, cancel, bad checksum, no checksum, Change packages, shortcuts, uninstall)
+      - name: Engine tests (setup crate, update crate)
+        run: cargo test --manifest-path rust/engine/Cargo.toml -p glossarion-setup -p glossarion-update
+
+      - name: Frontend typecheck, tests and build
+        working-directory: rust/installer
+        run: |
+          npx tsc --noEmit
+          npx vitest run
+          npm run build
+
+      - name: Shell tests (command line, folder checks)
+        run: cargo test --manifest-path rust/installer/src-tauri/Cargo.toml --lib
+
+      - name: tauri build
+        working-directory: rust/installer
+        run: npx tauri build --no-bundle
+
+      - name: Package the release file
+        run: |
+          set -euo pipefail
+          exe="rust/installer/src-tauri/target/release/glossarion-setup.exe"
+          test -f "$exe" || { echo "::error::$exe was not built"; ls -la rust/installer/src-tauri/target/release; exit 1; }
+          mkdir -p dist-setup
+          cp "$exe" "dist-setup/$ASSET"
+          python tools/generate_update_metadata.py "dist-setup/$ASSET"
+          ls -la dist-setup
+          # The installer downloads everything it installs: no ONNX Runtime, libtorch or CUDA inside or imported
+          if grep -aq 'inference_session\.cc' "$exe"; then echo "::error::ONNX Runtime is linked into the installer"; exit 1; fi
+          if grep -aq 'torch/csrc/' "$exe"; then echo "::error::libtorch is linked into the installer"; exit 1; fi
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs="$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          dumpbin="$(ls "$vs"/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe | tail -1)"
+          "$dumpbin" -nologo -dependents "$exe" | tr -d '\r' | tee dependents.txt
+          dlls="$(grep -iE '^[[:space:]]+[^[:space:]]+\.dll[[:space:]]*$' dependents.txt | tr -d ' ' || true)"
+          test -n "$dlls" || { echo "::error::dumpbin listed no DLL imports"; exit 1; }
+          if echo "$dlls" | grep -Ei 'torch|^c10|onnxruntime|cuda|cublas|cudnn|nvrtc'; then echo "::error::the installer imports libtorch, ONNX Runtime or CUDA"; exit 1; fi
+          echo "Windows: $ASSET $(stat -c %s "dist-setup/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The window must open: start it on a folder that has nothing installed, give it a few seconds, and it
+      # must still be running (a crash on start, a missing WebView2 or a bad embedded page ends the process).
+      - name: Smoke start
+        run: |
+          set -euo pipefail
+          exe="$(pwd)/dist-setup/$ASSET"
+          "$exe" --install-base "$(cygpath -w "$RUNNER_TEMP/setup-smoke")" &
+          pid=$!
+          sleep 12
+          if ! kill -0 "$pid" 2>/dev/null; then echo "::error::the installer exited within 12 seconds of starting"; exit 1; fi
+          kill "$pid" || true
+          echo "The installer window stayed open."
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: S_Glossarion-Setup-Windows
+          path: |
+            dist-setup/${{ env.ASSET }}
+            dist-setup/${{ env.ASSET }}.sha256.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================================================
+  # update-release: v* tags only; attach the files to the tag's existing release (never creates one)
+  # ==========================================================================
+  update-release:
+    name: Update the tag's release (Glossarion Setup)
+    needs: [prepare, windows]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.windows.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Only for the shared step .github/actions/update-tag-release (a local action needs the repository)
+      - name: Checkout (shared actions)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
+      - name: Download the built files
+        uses: actions/download-artifact@v8
+        with:
+          pattern: S_Glossarion-Setup-*
+          path: release-files
+
+      # gh release view gate, then gh release upload --clobber (shared with build-mobile.yml / Flet Mini / Rust)
+      - name: Attach them to the existing release
+        uses: ./.github/actions/update-tag-release
+        with:
+          tag: ${{ github.ref_name }}
+          files: |
+            S_Glossarion_Setup_v*.exe
+            S_Glossarion_Setup_v*.exe.sha256.json
+          what: Glossarion Setup file

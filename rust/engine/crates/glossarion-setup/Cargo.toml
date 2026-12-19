@@ -1,0 +1,27 @@
+[package]
+name = "glossarion-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Glossarion Setup: the install logic of the setup installer (release lookup, checked downloads, extraction, packages, shortcuts)"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures.workspace = true
+glossarion-core = { path = "../glossarion-core" }
+glossarion-translator = { path = "../glossarion-translator" }
+glossarion-update = { path = "../glossarion-update" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# "process": the installed app runs its own package install (--package-install)
+tokio = { workspace = true, features = ["process"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile = "3"
+zip.workspace = true
