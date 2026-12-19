@@ -673,6 +673,42 @@ pub fn is_retryable_error(msg: &str) -> bool {
         || lc.contains("sent no answer")
 }
 
+/// The primary pool's next key, skipping the keys in `failed_ids` (keys that already failed this
+/// request in the current round). When none of the others can be picked the round is over: the
+/// set empties and the pick is made from the whole pool.
+fn pick_untried_primary(rot: &KeyRotator, context: KeyContext, failed_ids: &mut HashSet<i64>) -> PoolPick {
+    if !failed_ids.is_empty() {
+        if let PoolPick::Ready(entry) = rot.pick_for(Some(context), failed_ids) {
+            return PoolPick::Ready(entry);
+        }
+        failed_ids.clear();
+    }
+    rot.pick_for(Some(context), &HashSet::new())
+}
+
+/// After a retryable failure on primary key `failed_id`: whether another key this request has not
+/// tried yet is ready, so the request moves to it at once. A server error (`count_failure`: no
+/// rate limit, which rests the key instead) adds the key to `failed_ids`; when no untried key is
+/// ready the set empties, the caller backs off once and the next round starts.
+fn another_untried_primary_ready(
+    rot: &KeyRotator,
+    context: KeyContext,
+    failed_ids: &mut HashSet<i64>,
+    failed_id: i64,
+    count_failure: bool,
+) -> bool {
+    if count_failure {
+        failed_ids.insert(failed_id);
+    }
+    let mut skip = failed_ids.clone();
+    skip.insert(failed_id);
+    let ready = rot.has_ready(Some(context), &skip);
+    if !ready {
+        failed_ids.clear();
+    }
+    ready
+}
+
 /// Legacy-parity exponential backoff with jitter: `min(base * 2^attempt + uniform(0..1), cap)`.
 fn compute_exponential_backoff_ms(attempt: usize, base_secs: f64, cap_secs: f64) -> u64 {
     let exp = base_secs * (1u64 << attempt.min(6)) as f64;
@@ -1046,6 +1082,9 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     let mut escalate_to_truncation = false;
     let mut tried_fallback_ids: HashSet<i64> = HashSet::new();
     let mut tried_trunc_ids: HashSet<i64> = HashSet::new();
+    // Primary keys that failed this request in the current round with a retryable error that is no
+    // rate limit (5xx, empty answer, dropped stream): skipped until every usable key had its turn.
+    let mut failed_primary_ids: HashSet<i64> = HashSet::new();
     let mut trunc_retries_used = 0usize;
     let max_trunc_retries = ctx
         .config
@@ -1151,11 +1190,11 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             } else {
                 // Normal primary pool pick, with immediate fallback if primary is cooling/empty
-                match ctx
-                    .rotators
-                    .primary
-                    .pick_for(Some(ctx.rotators.context), &HashSet::new())
-                {
+                match pick_untried_primary(
+                    &ctx.rotators.primary,
+                    ctx.rotators.context,
+                    &mut failed_primary_ids,
+                ) {
                     PoolPick::Ready(e) => (&ctx.rotators.primary_pool_name, false, false, e),
                     PoolPick::AllCoolingDown { wait_secs, soonest } => {
                         // Try fallback pool immediately if ready!
@@ -2210,14 +2249,15 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     }
                 }
 
-                // Check if another healthy key is immediately ready -> ZERO SLEEP!
+                // Check if another healthy key this request has not tried yet is immediately
+                // ready -> ZERO SLEEP! Once every key failed, back off once and start a new round.
                 let another_key_ready = !is_fallback
-                    && matches!(
-                        ctx.rotators.primary.pick_for(
-                            Some(ctx.rotators.context),
-                            &HashSet::from([chosen_entry.id])
-                        ),
-                        PoolPick::Ready(_)
+                    && another_untried_primary_ready(
+                        &ctx.rotators.primary,
+                        ctx.rotators.context,
+                        &mut failed_primary_ids,
+                        chosen_entry.id,
+                        !is_trunc && !rate_limited,
                     );
 
                 if another_key_ready {
@@ -2332,6 +2372,94 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rotator(ids: &[i64], force_rotation: bool, frequency: usize) -> KeyRotator {
+        let entries = ids
+            .iter()
+            .map(|&id| KeyPoolEntry {
+                id,
+                name: format!("K{id}"),
+                api_key: format!("sk-{id}"),
+                enabled: true,
+                ..Default::default()
+            })
+            .collect();
+        KeyRotator::with_rotation(entries, force_rotation, frequency)
+    }
+
+    fn picked(pick: PoolPick) -> i64 {
+        match pick {
+            PoolPick::Ready(e) => e.id,
+            other => panic!("expected a key, got {other:?}"),
+        }
+    }
+
+    /// Simulates the dispatcher on a request whose every send fails with a 503: which key each
+    /// send went to, and after which sends it backed off.
+    fn overloaded_run(rot: &KeyRotator, sends: usize) -> (Vec<i64>, Vec<usize>) {
+        let ctx = KeyContext::Translation;
+        let mut failed = HashSet::new();
+        let (mut order, mut backoffs) = (Vec::new(), Vec::new());
+        for n in 0..sends {
+            let id = picked(pick_untried_primary(rot, ctx, &mut failed));
+            order.push(id);
+            if !another_untried_primary_ready(rot, ctx, &mut failed, id, true) {
+                backoffs.push(n);
+            }
+        }
+        (order, backoffs)
+    }
+
+    #[test]
+    fn server_errors_try_every_key_once_then_back_off_once_per_round() {
+        // forced rotation, frequency 1 (the reported setup)
+        let (order, backoffs) = overloaded_run(&rotator(&[1, 2, 3], true, 1), 6);
+        assert_eq!(order, vec![1, 2, 3, 1, 2, 3]);
+        assert_eq!(backoffs, vec![2, 5]);
+    }
+
+    #[test]
+    fn server_errors_leave_a_sticky_or_slow_rotating_key_at_once() {
+        // sticky mode used to stay on the failed key (no cooldown for a 5xx)
+        let (order, backoffs) = overloaded_run(&rotator(&[1, 2, 3], false, 1), 3);
+        assert_eq!(order, vec![1, 2, 3]);
+        assert_eq!(backoffs, vec![2]);
+        let (order, _) = overloaded_run(&rotator(&[1, 2, 3], true, 5), 3);
+        assert_eq!(order, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_single_key_backs_off_after_every_server_error() {
+        let (order, backoffs) = overloaded_run(&rotator(&[7], true, 1), 3);
+        assert_eq!(order, vec![7, 7, 7]);
+        assert_eq!(backoffs, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_rate_limit_rests_the_key_and_is_not_counted_as_a_server_error() {
+        let rot = rotator(&[1, 2], true, 1);
+        let ctx = KeyContext::Translation;
+        let mut failed = HashSet::new();
+        let first = picked(pick_untried_primary(&rot, ctx, &mut failed));
+        rot.mark_cooldown(first, 60);
+        assert!(another_untried_primary_ready(&rot, ctx, &mut failed, first, false));
+        assert!(failed.is_empty());
+        let second = picked(pick_untried_primary(&rot, ctx, &mut failed));
+        assert_ne!(first, second);
+        // the rested key stays out; the other one failing too means waiting
+        assert!(!another_untried_primary_ready(&rot, ctx, &mut failed, second, false));
+    }
+
+    #[test]
+    fn probing_for_a_ready_key_does_not_use_it() {
+        let rot = rotator(&[1, 2, 3], true, 1);
+        let ctx = KeyContext::Translation;
+        let mut failed = HashSet::new();
+        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed)), 1);
+        assert!(another_untried_primary_ready(&rot, ctx, &mut failed, 1, true));
+        // the probe did not move the cursor past key 2
+        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed)), 2);
+    }
 
     fn checks_cfg(entries: &[(&str, Value)]) -> ConfigStore {
         let cfg = ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
