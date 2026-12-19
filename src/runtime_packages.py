@@ -1673,7 +1673,34 @@ def handle_package_flags(argv: Optional[Sequence[str]] = None) -> Optional[int]:
     if not any(flag in argv for flag in (SELFTEST_FLAG, INSTALL_FLAG, REMOVE_FLAG, LIST_FLAG)):
         return None
     start = min(argv.index(flag) for flag in mapping if flag in argv)
-    return main([mapping.get(arg, arg) for arg in argv[start:]])
+    try:
+        return main([mapping.get(arg, arg) for arg in argv[start:]])
+    except SystemExit:
+        raise
+    except BaseException:
+        # a windowed build would show the error in a dialog and wait for a click (an unattended run hangs)
+        import traceback
+        text = traceback.format_exc()
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+            except Exception:
+                pass
+        try:
+            _emit({"error": text.strip().splitlines()[-1]}, _cli_out(argv))
+        except Exception:
+            pass
+        return 1
+
+
+def _cli_out(argv: Sequence[str]) -> Optional[str]:
+    """The ``--package-out`` path of a package command line, if any."""
+    if OUT_FLAG in argv:
+        i = list(argv).index(OUT_FLAG)
+        if i + 1 < len(argv):
+            return argv[i + 1]
+    return None
 
 
 if __name__ == "__main__":

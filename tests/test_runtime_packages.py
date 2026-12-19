@@ -504,6 +504,19 @@ def test_command_line_install_and_list(env, tmp_path):
     assert listed["alpha"]["state"] == "installed" and listed["app"]["locked"]
 
 
+def test_command_line_error_exits_instead_of_raising(env, tmp_path, monkeypatch):
+    # a windowed build shows an uncaught error in a dialog that waits for a click (CI hung 10 min on a bad --out)
+    bad = tmp_path / "no_such_folder" / "out.json"
+    assert rp.handle_package_flags([rp.LIST_FLAG, rp.OUT_FLAG, str(bad)]) == 1
+    good = tmp_path / "out.json"
+
+    def boom(*_a, **_k):
+        raise RuntimeError("list broke")
+    monkeypatch.setattr(rp, "statuses", boom)
+    assert rp.handle_package_flags([rp.LIST_FLAG, rp.OUT_FLAG, str(good)]) == 1
+    assert "list broke" in json.loads(good.read_text(encoding="utf-8"))["error"]
+
+
 def test_module_runs_as_a_script(env):
     completed = subprocess.run([sys.executable, os.path.join(SRC, "runtime_packages.py"), "--selftest", "nope"],
                                capture_output=True, text=True, env=dict(os.environ))

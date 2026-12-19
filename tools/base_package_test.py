@@ -153,7 +153,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.write(text)
         return 0
     manifest = os.path.abspath(args.manifest) if args.manifest else None
-    failures = check_run(find_exe(args.app), list(args.packages), manifest, Path(args.records),
+    # absolute: each step runs the exe in the app's own folder
+    failures = check_run(find_exe(args.app), list(args.packages), manifest, Path(args.records).resolve(),
                          args.timeout_min * 60)
     if failures:
         print("\nRuntime packages test FAILED:", flush=True)

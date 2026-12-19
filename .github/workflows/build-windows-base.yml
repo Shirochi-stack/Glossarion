@@ -159,6 +159,7 @@ jobs:
           echo ("Installed packages folder: {0:N0} MB" -f ($size / 1MB))
 
       - name: Upload the base zip
+        if: ${{ !cancelled() }}   # also when the package test failed: the build it ran on
         uses: actions/upload-artifact@v4
         with:
           name: B_Glossarion-Base-Windows
