@@ -540,6 +540,7 @@ app_files = [
     ('interactive_images_media.py', '.'),
     ('tts_core.py', '.'),
     ('tts_voice_setup.py', '.'),
+    ('runtime_packages.py', '.'),  # downloaded packages (manga, PyTorch...): loader, installer, self-test
     ('tts_playback.py', '.'),
     ('interactive_images_progress_core.py', '.'),
     ('qa_image_review_core.py', '.'),
@@ -861,6 +862,7 @@ app_modules = [
     'interactive_images_media',
     'tts_core',
     'tts_voice_setup',
+    'runtime_packages',  # downloaded packages (manga, PyTorch...): loader, installer, self-test
     'tts_playback',
     'interactive_images_progress_core',
     'qa_image_review_core',

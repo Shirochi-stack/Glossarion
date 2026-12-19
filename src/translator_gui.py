@@ -15,6 +15,20 @@ if __name__ == '__main__':
     except Exception:
         pass
 
+    # Runtime packages (runtime_packages: manga, PyTorch, GPU... downloaded after install) go ahead of the app's
+    # own modules before any feature probe, in the helper processes too (multiprocessing children run their work
+    # inside freeze_support() below; the metadata and translation-instance workers). Helpers leave the pending
+    # installs and removals to the app's own next start. The GPU voice worker puts its own folder first instead.
+    # Never raises.
+    if not (len(_early_sys.argv) > 1 and _early_sys.argv[1] == "--halgakos-voice-worker"):
+        try:
+            import runtime_packages as _runtime_packages
+            _runtime_packages.activate(finish_pending=not any(
+                _flag in _early_sys.argv for _flag in ("--multiprocessing-fork", "--run-metadata-translation-worker",
+                                                       "--run-translation-instance")))
+        except Exception:
+            pass
+
     try:
         multiprocessing.freeze_support()
     except OSError:
@@ -79,6 +93,12 @@ if __name__ == '__main__':
     if len(_early_sys.argv) > 1 and _early_sys.argv[1] == "--halgakos-voice-worker":
         from halgakos_voice_worker import main as _voice_worker_main
         raise SystemExit(_voice_worker_main(_early_sys.argv[2:]))
+
+    # Runtime packages: the --package-* command line (CI package test, setup installer) runs and exits here.
+    import runtime_packages as _runtime_packages
+    _package_exit = _runtime_packages.handle_package_flags(_early_sys.argv[1:])
+    if _package_exit is not None:
+        raise SystemExit(_package_exit)
 
     # Use the executable's bundled PySide6 for Arena's isolated browser helper.
     # Exit here before importing or opening the full translator GUI.
@@ -1169,6 +1189,21 @@ def _consume_manga_import_future(future=None):
         MANGA_IMPORT_FUTURE = None
         MANGA_IMPORT_LOADING = False
     return MangaTranslationTab
+
+
+_MANGA_SCRIPTS_BUNDLED = []
+
+
+def _manga_scripts_bundled():
+    """This build has the manga panel's own modules (only their packages may be missing). Cached; nothing is
+    imported."""
+    if not _MANGA_SCRIPTS_BUNDLED:
+        try:
+            import importlib.util
+            _MANGA_SCRIPTS_BUNDLED.append(importlib.util.find_spec("manga_integration") is not None)
+        except Exception:
+            _MANGA_SCRIPTS_BUNDLED.append(False)
+    return _MANGA_SCRIPTS_BUNDLED[0]
 
 # Async processing support (lazy loaded)
 ASYNC_SUPPORT = False
@@ -10375,6 +10410,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             QMessageBox.information(self, "Manga Translator", "Manga imports are still loading.")
             return
         if not MANGA_SUPPORT:
+            # The manga packages (runtime_packages "manga": onnxruntime, OpenCV, RapidOCR) are missing: the
+            # download screen instead of the panel (the Rust app's MangaDepsGate)
+            if self._open_manga_packages_gate():
+                return
             QMessageBox.warning(self, "Not Available", "Manga translation modules not found.")
             return
 
@@ -10397,7 +10436,96 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         
         # Always open directly - model preloading will be handled inside the manga tab
         self._open_manga_translator_direct()
-    
+
+    def _open_manga_packages_gate(self):
+        """Show the manga download screen (update_manager.MangaPackagesGate) when this build has the manga panel
+        but not its packages. False when the build has no manga panel at all (the old message then)."""
+        if not _manga_scripts_bundled():
+            return False
+        gate = getattr(self, '_manga_packages_gate', None)
+        if gate is not None:
+            try:
+                gate.show()
+                gate.raise_()
+                gate.activateWindow()
+                return True
+            except RuntimeError:
+                self._manga_packages_gate = None
+        try:
+            from update_manager import MangaPackagesGate
+        except Exception as e:
+            print(f"Manga download screen unavailable: {e}")
+            return False
+        from PySide6.QtCore import Qt
+        gate = MangaPackagesGate(self, load_error=MANGA_IMPORT_ERROR or "",
+                                 open_options=self._open_manga_options_from_gate, config=self.config)
+        gate.setAttribute(Qt.WA_DeleteOnClose, True)
+        gate.setWindowFlags(gate.windowFlags() | Qt.Window)
+        try:
+            icon_path = os.path.join(self.base_dir, 'Halgakos.ico')
+            if os.path.exists(icon_path):
+                from PySide6.QtGui import QIcon
+                gate.setWindowIcon(QIcon(icon_path))
+        except Exception:
+            pass
+        gate.installed.connect(self._on_manga_packages_installed)
+        gate.destroyed.connect(lambda *_: setattr(self, '_manga_packages_gate', None))
+        self._manga_packages_gate = gate
+        gate.show()
+        return True
+
+    def _open_manga_options_from_gate(self, gate):
+        """Manga Options while the manga packages are missing (it needs none of them)."""
+        try:
+            from manga_settings_dialog import MangaSettingsDialog
+            def saved(*_args, **_kwargs):
+                self.save_config(show_message=False)
+                reload = getattr(gate, 'reload', None)
+                if reload is not None and getattr(gate, '_job', None) is None:
+                    reload()  # the list follows the new settings (a cloud OCR needs no model...)
+
+            self.manga_settings_dialog = MangaSettingsDialog(
+                parent=gate, main_gui=self, config=self.config, callback=saved)
+        except Exception as e:
+            QMessageBox.critical(gate, "Error", f"Failed to open settings dialog:\n{e}")
+
+    def _on_runtime_packages_changed(self, result):
+        """Packages were installed or removed (Update Manager > Packages, the manga download screen): the
+        feature probes run again, so what works in this run shows at once (the rest after a restart)."""
+        try:
+            import QA_Scanner_GUI
+            QA_Scanner_GUI._truncation_deps_probe_result = None
+        except Exception:
+            pass
+        live = set(getattr(result, 'live', ()) or ())
+        if 'manga' in live and not MANGA_SUPPORT and MANGA_IMPORT_FUTURE is None and _manga_scripts_bundled():
+            try:
+                _start_manga_import_background()
+            except Exception as e:
+                print(f"Manga translation modules failed to start loading: {e}")
+        self._refresh_manga_import_button_state()
+
+    def _on_manga_packages_installed(self, result):
+        """The manga download screen finished: open the panel when the packages work in this run."""
+        self._on_runtime_packages_changed(result)
+        if getattr(result, 'restart_required', False):
+            return  # the screen says "Restart Glossarion to finish."
+        self._open_manga_when_loaded()
+
+    def _open_manga_when_loaded(self, attempts=0):
+        from PySide6.QtCore import QTimer
+        if MANGA_IMPORT_FUTURE is not None:
+            _consume_manga_import_future()
+        if MANGA_IMPORT_LOADING and attempts < 600:
+            QTimer.singleShot(100, lambda: self._open_manga_when_loaded(attempts + 1))
+            return
+        self._refresh_manga_import_button_state()
+        if MANGA_SUPPORT:
+            self.open_manga_translator()
+        elif not MANGA_IMPORT_LOADING:
+            QMessageBox.warning(self, "Not Available",
+                                MANGA_IMPORT_ERROR or "Manga translation modules not found.")
+
     def _open_manga_translator_direct(self):
         """Open manga translator directly without loading screen"""
         # Import PySide6 components for the manga translator
@@ -22470,6 +22598,10 @@ If you see multiple p-b cookies, use the one with the longest value."""
             if MANGA_SUPPORT:
                 button.setEnabled(True)
                 button.setToolTip("Open the manga panel translator.")
+            elif _manga_scripts_bundled():
+                # The manga packages are missing: the button opens their download screen
+                button.setEnabled(True)
+                button.setToolTip("Manga needs a few downloads first.")
             else:
                 button.setEnabled(False)
                 button.setToolTip(MANGA_IMPORT_ERROR or "Manga translation modules not found.")
@@ -22942,8 +23074,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
         ])
 
         # Place Manga Translator immediately to the right of Progress Manager.
-        # If imports are still running, the button stays visible but disabled.
-        if MANGA_SUPPORT or MANGA_IMPORT_LOADING or MANGA_IMPORT_FUTURE is not None:
+        # If imports are still running, the button stays visible but disabled. A build with the manga panel
+        # but without its packages shows it too: it opens their download screen.
+        if MANGA_SUPPORT or MANGA_IMPORT_LOADING or MANGA_IMPORT_FUTURE is not None or _manga_scripts_bundled():
             toolbar_items.append(("🖼️ Manga Translator", self.open_manga_translator, "primary"))
 
         toolbar_items.extend([
@@ -22995,6 +23128,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 self._register_startup_prewarm_button(
                     'manga_imports', btn, loading_text="⌛ Loading Imports"
                 )
+                if not (MANGA_SUPPORT or MANGA_IMPORT_LOADING or MANGA_IMPORT_FUTURE is not None):
+                    btn.setToolTip("Manga needs a few downloads first.")
 
             btn.setMinimumHeight(toolbar_button_height)
             btn.setMinimumWidth(72)

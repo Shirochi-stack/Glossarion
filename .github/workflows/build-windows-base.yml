@@ -1,0 +1,181 @@
+# Glossarion Base: the small Windows folder build the setup installer installs (src/translator_Base.spec,
+# docs/SETUP_INSTALLER_PLAN.md phase 1), its runtime packages manifest, and the package test:
+#
+#   1. Build src/translator_Base.spec (Python 3.12, folder build). It also writes the pins of everything it
+#      bundles: src/dist/Glossarion_packages_base_cp312-win_amd64.txt.
+#   2. Zip the folder as B_Glossarion_Base_v<ver>.zip (one top folder, before any package is installed).
+#   3. Generate Glossarion_packages_manifest_cp312-win_amd64.json against those pins
+#      (src/build_packages_manifest.py --base) and its .sha256.json sidecar (tools/generate_update_metadata.py,
+#      the format update_core verifies), and copy the manifest beside the exe.
+#   4. Install the CPU packages (manga, pytorch, huggingface, qa_truncation, argos) into the built app's own
+#      packages folder through the frozen exe (--package-install) and run its --package-selftest: every package
+#      must import and pass its smoke test inside the frozen app (tools/base_package_test.py). Any failure fails
+#      the job. The GPU package is in the manifest but not installed here (no NVIDIA card on the runner).
+#
+# Artifacts: B_Glossarion-Base-Windows (the zip), Glossarion-packages-manifest-cp312-win_amd64 (manifest, sidecar,
+# base pins), base-package-test-records (the JSON of each step, also on failure). This workflow never releases.
+
+name: Build Windows Base (runtime packages)
+
+# About 1 GB of downloads per run: only by hand, from another workflow, or when a file the Base build or its
+# package test is made from changes (push to main, pull requests). Keep the two path lists the same.
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - src/runtime_packages.py
+      - src/build_packages_manifest.py
+      - src/translator_Base.spec
+      - requirements-base.txt
+      - tools/base_package_test.py
+      - .github/workflows/build-windows-base.yml
+  pull_request:
+    paths:
+      - src/runtime_packages.py
+      - src/build_packages_manifest.py
+      - src/translator_Base.spec
+      - requirements-base.txt
+      - tools/base_package_test.py
+      - .github/workflows/build-windows-base.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-base-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+  PACKAGES_TARGET: cp312-win_amd64
+  CPU_PACKAGES: manga pytorch huggingface qa_truncation argos
+
+jobs:
+  base:
+    name: Base build + package test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install MSYS2 for WeasyPrint
+        uses: msys2/setup-msys2@v2
+        id: msys2-base
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gtk3
+            mingw-w64-x86_64-pango
+            mingw-w64-x86_64-cairo
+            mingw-w64-x86_64-gdk-pixbuf2
+            mingw-w64-x86_64-libffi
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-harfbuzz
+            mingw-w64-x86_64-fribidi
+            mingw-w64-x86_64-fontconfig
+            mingw-w64-x86_64-freetype
+
+      - name: Find and set MSYS2 paths
+        shell: pwsh
+        run: |
+          $msysRoot = "${{ steps.msys2-base.outputs.msys2-location }}"
+          if (-not $msysRoot) {
+            foreach ($p in @("D:\a\_temp\msys64", "C:\msys64", "$env:RUNNER_TEMP\msys64")) {
+              if (Test-Path "$p\mingw64\bin") { $msysRoot = $p; break }
+            }
+          }
+          if (-not (Test-Path "$msysRoot\mingw64\bin\libpango-1.0-0.dll")) {
+            echo "::error title=MSYS2::WeasyPrint's libpango was not found under $msysRoot"
+            exit 1
+          }
+          echo "MSYS2 root: $msysRoot"
+          echo "MSYS2_ROOT=$msysRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "$msysRoot\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "GTK_FOLDER=$msysRoot\mingw64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install dependencies (requirements-base.txt)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+          pip install -r requirements-base.txt
+
+      - name: Build with PyInstaller (translator_Base.spec)
+        shell: pwsh
+        run: |
+          cd src
+          pyinstaller --clean -y translator_Base.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $apps = @(Get-ChildItem dist -Directory -Filter 'Glossarion_Base_*')
+          if ($apps.Count -ne 1) { echo "::error title=Base build::expected one Glossarion_Base_* folder"; exit 1 }
+          $pins = "dist\Glossarion_packages_base_$env:PACKAGES_TARGET.txt"
+          if (-not (Test-Path $pins)) { echo "::error title=Base build::$pins was not written"; exit 1 }
+          $app = $apps[0]
+          $size = (Get-ChildItem $app.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+          echo ("Base folder: {0} ({1:N0} MB, {2} pins)" -f $app.Name, ($size / 1MB), (Get-Content $pins | Where-Object { $_ -notmatch '^#' }).Count)
+          echo "BASE_APP=$($app.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "BASE_NAME=$($app.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "BASE_PINS=$((Resolve-Path $pins).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # Zipped before any package is installed into the folder: the release file is the bare base app
+      - name: Zip the base folder (B_Glossarion_Base_v<ver>.zip)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release-files | Out-Null
+          $zip = "release-files\B_$env:BASE_NAME.zip"
+          Compress-Archive -Path $env:BASE_APP -DestinationPath $zip -CompressionLevel Optimal
+          echo ("{0}: {1:N0} MB" -f $zip, ((Get-Item $zip).Length / 1MB))
+
+      - name: Package manifest (cp312-win_amd64) and its checksum sidecar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force packages-manifest | Out-Null
+          python src/build_packages_manifest.py --target $env:PACKAGES_TARGET --base "$env:BASE_PINS" --out packages-manifest/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = "packages-manifest/Glossarion_packages_manifest_$env:PACKAGES_TARGET.json"
+          python tools/generate_update_metadata.py $manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item $env:BASE_PINS packages-manifest/
+          Copy-Item $manifest $env:BASE_APP
+          echo "PACKAGES_MANIFEST=$((Resolve-Path $manifest).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install the CPU packages into the built app and run its --package-selftest
+        shell: pwsh
+        run: |
+          python tools/base_package_test.py run --app "$env:BASE_APP" --manifest "$env:PACKAGES_MANIFEST" `
+            --records base-package-test-records --timeout-min 75 --packages $env:CPU_PACKAGES.Split(' ')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $size = (Get-ChildItem "$env:BASE_APP\packages" -Recurse -File | Measure-Object Length -Sum).Sum
+          echo ("Installed packages folder: {0:N0} MB" -f ($size / 1MB))
+
+      - name: Upload the base zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: B_Glossarion-Base-Windows
+          path: release-files/B_Glossarion_Base_*.zip
+          if-no-files-found: error
+
+      - name: Upload the package manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: Glossarion-packages-manifest-cp312-win_amd64
+          path: packages-manifest/
+          if-no-files-found: error
+
+      - name: Upload the package test records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-package-test-records
+          path: base-package-test-records/
+          if-no-files-found: ignore

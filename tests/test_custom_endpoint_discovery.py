@@ -398,7 +398,7 @@ def test_the_new_module_is_in_every_spec_and_both_blocks():
     import glob
     root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
     specs = glob.glob(os.path.join(root, "*.spec"))
-    assert len(specs) == 14
+    assert len(specs) == 15   # 14 editions + translator_Base.spec
     for spec in specs:
         text = open(spec, encoding="utf-8").read()
         assert "('custom_endpoint_discovery.py', '.')," in text, spec

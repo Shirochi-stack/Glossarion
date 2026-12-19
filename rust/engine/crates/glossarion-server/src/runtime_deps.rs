@@ -16,6 +16,10 @@
 //! - `POST /api/runtime-deps/pdfium/cancel`   stop the PDFium download (it resumes later)
 //! - `GET  /api/download-confirm`        the one-time download questions waiting for an answer
 //! - `POST /api/download-confirm/answer` `{"id": n, "accept": bool}`
+//! - `GET  /api/packages`                Settings > About & Updates > Packages (`glossarion_translator::packages`)
+//! - `POST /api/packages/install`        `{"id": "manga"}`: start that package's download
+//! - `POST /api/packages/cancel`         `{"id": "manga"}`: stop it (it resumes later)
+//! - `POST /api/packages/remove`         `{"id": "manga"}`: delete it (`restart_required` when files are in use)
 //!
 //! The answer lives in `<data dir>/deps/welcome.json`, the CPU / GPU choice in `deps/compute.json`.
 
@@ -26,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use glossarion_translator::compute::{self, Device};
-use glossarion_translator::{ffmpeg_deps, pdfium_deps, runtime_data, torch_deps};
+use glossarion_translator::{ffmpeg_deps, packages, pdfium_deps, runtime_data, torch_deps};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -46,6 +50,63 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/runtime-deps/pdfium/cancel", post(pdfium_cancel_route))
         .route("/api/download-confirm", get(confirm_pending_route))
         .route("/api/download-confirm/answer", post(confirm_answer_route))
+        .route("/api/packages", get(packages_route))
+        .route("/api/packages/install", post(packages_install_route))
+        .route("/api/packages/cancel", post(packages_cancel_route))
+        .route("/api/packages/remove", post(packages_remove_route))
+}
+
+fn manga_settings(st: &AppState) -> glossarion_translator::manga_settings::MangaSettings {
+    glossarion_translator::manga_settings::MangaSettings::load(&st.config)
+}
+
+fn packages_json(st: &AppState) -> Value {
+    serde_json::to_value(packages::statuses(&st.paths.data_dir, &manga_settings(st))).unwrap_or(Value::Null)
+}
+
+fn body_id(body: &Value) -> &str {
+    body.get("id").and_then(Value::as_str).unwrap_or("")
+}
+
+async fn packages_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(packages_json(&st)).into_response()
+}
+
+async fn packages_install_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    if let Err(e) = packages::install(&st.paths.data_dir, &manga_settings(&st), body_id(&body)) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    Json(packages_json(&st)).into_response()
+}
+
+async fn packages_cancel_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    if let Err(e) = packages::cancel(&st.paths.data_dir, body_id(&body)) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    Json(packages_json(&st)).into_response()
+}
+
+async fn packages_remove_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match packages::remove(&st.paths.data_dir, &manga_settings(&st), body_id(&body)) {
+        Ok(r) => {
+            let mut v = packages_json(&st);
+            v["removed"] = json!(r);
+            Json(v).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 /// The one-time download questions waiting for the user (KoboldCpp models, the local voice, the
@@ -303,6 +364,41 @@ mod tests {
             assert!(s["ffmpeg"]["size"].as_u64().unwrap() > 10_000_000);
         }
         assert_eq!(s["ffmpeg"]["progress"]["running"], json!(false));
+    }
+
+    async fn body_of(r: Response) -> (StatusCode, Value) {
+        let status = r.status();
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn the_packages_routes_list_refuse_and_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::open(tmp.path(), String::new()).unwrap();
+        let (code, v) = body_of(packages_route(State(st.clone()), HeaderMap::new()).await).await;
+        assert_eq!(code, StatusCode::OK);
+        let ids: Vec<&str> = v["packages"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos"]);
+        assert_eq!(v["packages"][0]["label"], json!("Built in"));
+        assert_eq!(v["groups"][0], json!(["mandatory", "Mandatory"]));
+        assert_eq!(v["busy"], Value::Null);
+
+        // not in Glossarion Rust / unknown / the app itself
+        let (code, v) = body_of(packages_install_route(State(st.clone()), HeaderMap::new(), Json(json!({"id": "argos"}))).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"], json!("Glossarion Rust has no Argos Translate."));
+        let (code, v) = body_of(packages_remove_route(State(st.clone()), HeaderMap::new(), Json(json!({"id": "app"}))).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"], json!("Glossarion is built into this app and cannot be removed."));
+        let (code, _) = body_of(packages_cancel_route(State(st.clone()), HeaderMap::new(), Json(json!({"id": "x"}))).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // removing a package that is not there is a no-op that still answers with the list
+        let (code, v) = body_of(packages_remove_route(State(st.clone()), HeaderMap::new(), Json(json!({"id": "qa_truncation"}))).await).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["removed"], json!({"removed": "qa_truncation", "restart_required": false}));
+        assert_eq!(v["packages"].as_array().unwrap().len(), 7);
     }
 
     #[test]

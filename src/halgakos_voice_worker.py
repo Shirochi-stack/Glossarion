@@ -13,8 +13,7 @@ import). Protocol, one JSON object per line: in ``{"op": "speak", "id", "text", 
 """
 from __future__ import annotations
 
-import importlib.abc
-import importlib.machinery
+import importlib
 import json
 import os
 import queue
@@ -25,23 +24,10 @@ import time
 WORKER_FLAG = "--halgakos-voice-worker"
 
 
-class _PreferFolders(importlib.abc.MetaPathFinder):
-    """Import ``names`` (and their submodules) from ``folders`` before anything else, the frozen importer included."""
-
-    def __init__(self, folders, names):
-        self.folders = [f for f in folders if f and os.path.isdir(f)]
-        self.names = set(names)
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.partition(".")[0] not in self.names:
-            return None
-        search = list(path) if path is not None and "." in fullname else self.folders
-        return importlib.machinery.PathFinder.find_spec(fullname, search)
-
-
 def _prefer(gpu_dir, engine_dir):
     import tts_voice_setup as setup
-    sys.meta_path.insert(0, _PreferFolders([gpu_dir], setup.GPU_PREFERRED))
+    from runtime_packages import PreferFolders   # the finder the app's downloaded packages use too
+    sys.meta_path.insert(0, PreferFolders([gpu_dir], setup.GPU_PREFERRED))
     sys.path[0:0] = [gpu_dir]
     if engine_dir and os.path.isdir(engine_dir):
         sys.path.append(engine_dir)   # librosa, sox, onnxruntime... (the CPU engine's download)

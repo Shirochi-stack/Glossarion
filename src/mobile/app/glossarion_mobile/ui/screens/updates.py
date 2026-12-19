@@ -10,6 +10,8 @@ Flet Mini (Windows / macOS / Linux builds of this app): **Download** the file fo
 then **Install and restart** (asks first while a job runs): the app saves its settings and logs, stages the
 new version, closes and restarts on it (``services.updates.DesktopInstaller``).
 The checks are the desktop's (``services.updates.UpdateService`` over ``update_core``).
+Below them, **Packages** (``ui.screens.packages.PackagesSection``): the optional parts of Glossarion to install or
+remove (Flet Mini), or the list of what is built in (phones).
 
 ``await UpdatesFeature.install(app)`` wires the route into the shell's screen factory, marks
 the page implemented on the Settings home and runs the quiet startup check: once per session,
@@ -77,9 +79,12 @@ class UpdatesScreen(PageScreen):
     title = "App updates"
 
     def __init__(self, match: Any, ctx: Any, *, service: Any, open_url: Optional[Callable[[str], Any]] = None,
-                 installer: Any = None, files: Any = None) -> None:
+                 installer: Any = None, files: Any = None, packages: Any = None) -> None:
         super().__init__(match, ctx)
         self.service = service
+        #: ``services.packages.PackageService`` behind the Packages card (None: the process's shared one)
+        self.package_service = packages
+        self.packages: Any = None  # PackagesSection, built with the body
         self.open_url = open_url
         #: ``services.updates.ApkInstaller`` (Android app); None: the APK opens in the browser.
         self.installer = installer
@@ -110,6 +115,11 @@ class UpdatesScreen(PageScreen):
                                         on_change=self._on_startup, key="updates-startup")
         self.release_holder = ft.Container(key="updates-release")
         self._render(self.result)
+        from glossarion_mobile.ui.screens.packages import PackagesSection
+
+        if self.packages is not None:
+            self.packages.dispose()
+        self.packages = PackagesSection(self, self.package_service)
         return self.scaffold([
             section("Glossarion " + str(service.current_version or "?"), [
                 self.status_text,
@@ -121,7 +131,13 @@ class UpdatesScreen(PageScreen):
             self.release_holder,
             ft.Text(self._note(), theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                     key="updates-note"),
+            self.packages.control,
         ])
+
+    def did_show(self) -> None:
+        super().did_show()
+        if self.packages is not None and self.packages.statuses is None:
+            self.packages.did_show()
 
     def _note(self) -> str:
         platform = str(getattr(self.service, "platform", "") or "")
@@ -414,6 +430,8 @@ class UpdatesScreen(PageScreen):
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
+        if self.packages is not None:
+            self.packages.dispose()
 
     def _link_tile(self, title: str, url: str, icon: Any, key: str) -> ft.Control:
         return ft.ListTile(leading=ft.Icon(icon), title=ft.Text(title), dense=True,

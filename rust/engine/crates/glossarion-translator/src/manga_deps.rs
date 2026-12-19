@@ -249,6 +249,18 @@ fn installed_library(data_dir: &Path, asset: &OrtAsset) -> Option<PathBuf> {
     (len > 0).then_some(lib)
 }
 
+/// Whether one build's runtime folder is complete.
+pub fn ort_build_installed(data_dir: &Path, asset: &OrtAsset) -> bool {
+    installed_library(data_dir, asset).is_some()
+}
+
+/// The CUDA build for this machine (Windows / Linux x64), if there is one.
+pub fn current_gpu_ort_asset() -> Option<&'static OrtAsset> {
+    ORT_ASSETS
+        .iter()
+        .find(|a| a.os == std::env::consts::OS && a.arch == std::env::consts::ARCH && a.gpu)
+}
+
 /// The installed ONNX Runtime library of the chosen build, if its runtime folder is complete.
 pub fn ort_library_path(data_dir: &Path) -> Option<PathBuf> {
     installed_library(data_dir, chosen_ort_asset(data_dir)?)
@@ -587,8 +599,18 @@ fn model_items(data_dir: &Path, settings: &MangaSettings) -> Vec<DepItem> {
 /// models they use. `installed` is true when nothing is missing (also when nothing local is needed,
 /// even on a system without an ONNX Runtime build).
 pub fn status(data_dir: &Path, settings: &MangaSettings) -> DepsStatus {
+    status_with(data_dir, settings, false)
+}
+
+/// The Packages view's "Manga translation" (`packages.rs`): ONNX Runtime even when the chosen settings
+/// run no local model, plus what they need.
+pub fn package_status(data_dir: &Path, settings: &MangaSettings) -> DepsStatus {
+    status_with(data_dir, settings, true)
+}
+
+fn status_with(data_dir: &Path, settings: &MangaSettings, always_runtime: bool) -> DepsStatus {
     let mut items = Vec::new();
-    let needs_runtime = crate::manga_options::needs_runtime(settings);
+    let needs_runtime = always_runtime || crate::manga_options::needs_runtime(settings);
     if needs_runtime {
         items.push(runtime_item(data_dir));
     }
@@ -699,7 +721,20 @@ pub(crate) fn cancel_install_of(data_dir: &Path, kind: &'static str) {
 pub fn start_install(data_dir: &Path, settings: &MangaSettings) -> bool {
     let data = data_dir.to_path_buf();
     let settings = settings.clone();
-    spawn_install(data_dir, "manga", move |inst, token| async move { install_all(&data, &settings, &inst, &token).await })
+    spawn_install(data_dir, "manga", move |inst, token| async move { install_all(&data, &settings, &inst, &token, false).await })
+}
+
+/// The Packages view's Install for "Manga translation": like [`start_install`], with ONNX Runtime even
+/// when the settings need no local model. The same background run (and progress) as the Manga tab's.
+pub fn start_package_install(data_dir: &Path, settings: &MangaSettings) -> bool {
+    let data = data_dir.to_path_buf();
+    let settings = settings.clone();
+    spawn_install(data_dir, "manga", move |inst, token| async move { install_all(&data, &settings, &inst, &token, true).await })
+}
+
+/// Whether the install run of `kind` is going on for this data folder.
+pub(crate) fn install_running(data_dir: &Path, kind: &'static str) -> bool {
+    installer_for(data_dir, kind).cancel.lock().map(|slot| slot.is_some()).unwrap_or(false)
 }
 
 /// Stop the running download; finished files stay, the current one resumes next time.
@@ -707,9 +742,15 @@ pub fn cancel_install(data_dir: &Path) {
     cancel_install_of(data_dir, "manga");
 }
 
-async fn install_all(data_dir: &Path, settings: &MangaSettings, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
-    let st = status(data_dir, settings);
-    if !st.supported && crate::manga_options::needs_runtime(settings) {
+async fn install_all(
+    data_dir: &Path,
+    settings: &MangaSettings,
+    inst: &Installer,
+    cancel: &CancellationToken,
+    always_runtime: bool,
+) -> Result<()> {
+    let st = status_with(data_dir, settings, always_runtime);
+    if !st.supported && (always_runtime || crate::manga_options::needs_runtime(settings)) {
         return Err(anyhow!(
             "ONNX Runtime has no official build for {}; the manga models cannot run here.",
             st.platform
@@ -763,6 +804,18 @@ pub async fn install_ort(
     on_phase: &(dyn Fn(&str) + Sync),
 ) -> Result<PathBuf> {
     let asset = chosen_ort_asset(data_dir).ok_or_else(|| anyhow!("no ONNX Runtime build for this system"))?;
+    install_ort_build(client, data_dir, asset, cancel, on_bytes, on_phase).await
+}
+
+/// Download, check and unpack one ONNX Runtime build (no-op when it is installed).
+pub(crate) async fn install_ort_build(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    asset: &'static OrtAsset,
+    cancel: &CancellationToken,
+    on_bytes: &mut (dyn FnMut(u64) + Send),
+    on_phase: &(dyn Fn(&str) + Sync),
+) -> Result<PathBuf> {
     if let Some(lib) = installed_library(data_dir, asset) {
         return Ok(lib);
     }

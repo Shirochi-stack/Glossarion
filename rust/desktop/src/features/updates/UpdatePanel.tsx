@@ -7,6 +7,7 @@ import { create } from "zustand";
 import { Download, RefreshCw, RotateCcw, X } from "lucide-react";
 import { Api } from "../../lib/api";
 import { getConnection, isTauri } from "../../lib/platform";
+import { BUTTON, PRIMARY_BUTTON, PackagesPanel } from "./PackagesPanel";
 
 export interface AppInfo {
   version: string;
@@ -208,8 +209,8 @@ export function AboutPanel() {
   const { appInfo, status, info, progress, message, loadAppInfo, check, downloadAndInstall, restart } = useUpdates();
   useEffect(() => { void loadAppInfo(); }, [loadAppInfo]);
 
-  const btn = "inline-flex items-center gap-1.5 rounded-[8px] border border-hairline bg-field px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
-  const primary = "inline-flex items-center gap-1.5 rounded-[8px] bg-accent px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40";
+  const btn = BUTTON;
+  const primary = PRIMARY_BUTTON;
   const pct = progress.total > 0 ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100)) : 0;
   const busy = status === "checking" || status === "downloading" || status === "installing";
 
@@ -278,6 +279,8 @@ export function AboutPanel() {
           </div>
         )}
       </section>
+
+      <PackagesPanel />
     </div>
   );
 }

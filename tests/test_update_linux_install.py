@@ -265,7 +265,6 @@ def manager(tmp_path, monkeypatch):
     gui.save_config = lambda **kwargs: saved.append(kwargs)
     obj = update_manager.UpdateManager(gui, str(tmp_path))
     obj._test_saved = saved
-    monkeypatch.setattr(UpdateCoreMixin, 'MIN_UPDATE_SIZE', 8)
     monkeypatch.setattr(update_manager.QMessageBox, 'exec', lambda self: 0)
     yield obj
     gui.deleteLater()

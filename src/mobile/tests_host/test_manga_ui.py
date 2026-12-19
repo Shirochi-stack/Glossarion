@@ -2988,6 +2988,10 @@ def test_back_follows_the_tab_on_screen(iso, tmp_path):
         _mount(page, screen.get_body())
         screen.did_show()
         await _settle()
+        # the models are not downloaded here, so the download screen shows first (test_manga_deps_gate_flet
+        # covers it): open the tabs as when everything is downloaded
+        assert screen.gate_mode == "gate" and screen.handle_back() is False
+        screen._gate_ready()
         files_tab, editor = screen.files_tab, screen.editor_tab
         await files_tab.add_paths([fixture["series"]])
         assert intercepts_back(screen)

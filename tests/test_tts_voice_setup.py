@@ -114,6 +114,43 @@ def test_the_local_voice_is_never_offered_without_torch_on_phones_or_lite_builds
     assert not setup.local_voice_status()['offered']
 
 
+def test_flet_on_a_computer_is_not_a_phone(monkeypatch):
+    """Every Flet run sets GLOSSARION_MOBILE (Flet Mini on Windows too): the phone check is runtime_packages'."""
+    monkeypatch.setenv('GLOSSARION_MOBILE', '1')
+    monkeypatch.setenv('GLOSSARION_PLATFORM', 'windows')
+    monkeypatch.delenv('FLET_PLATFORM', raising=False)
+    assert not setup._is_phone()
+    monkeypatch.setenv('GLOSSARION_PLATFORM', 'android')
+    assert setup._is_phone()
+    monkeypatch.delenv('GLOSSARION_PLATFORM')
+    monkeypatch.setenv('FLET_PLATFORM', 'ios')
+    assert setup._is_phone()
+
+
+def test_why_the_local_voice_is_not_offered_is_said_in_plain_words(gate, monkeypatch):
+    present, root = gate
+    (root / 'local_voice' / 'halgakos.wav').unlink()   # Flet Mini ships neither the clip nor the engine
+    status = setup.local_voice_status()
+    assert not status['offered'] and status['reason'] == setup.LOCAL_REASON_NOT_IN_BUILD
+    assert status['reason'].startswith('This app does not include the Halgakos voice clip')
+    (root / 'local_voice' / 'halgakos.wav').write_bytes(b'RIFF')
+    present.discard('torch')
+    assert setup.local_voice_status()['reason'] == setup.LOCAL_REASON_NO_TORCH
+    monkeypatch.setattr(setup, '_is_phone', lambda: True)
+    assert setup.local_voice_status()['reason'] == setup.LOCAL_REASON_PHONE
+    import runtime_packages as rp
+    monkeypatch.setattr(setup, '_is_phone', lambda: False)
+    monkeypatch.setattr(rp, 'on_phone', lambda: False)
+    present.add('torch')
+    (root / 'local_voice' / 'halgakos.wav').unlink()
+    row = rp._local_voice_status(rp.PackageStatus('local_voice', 'Local voice engine', '', 'optional', 'missing'))
+    assert row.state == rp.STATE_UNAVAILABLE and row.reason == setup.LOCAL_REASON_NOT_IN_BUILD
+    (root / 'local_voice' / 'halgakos.wav').write_bytes(b'RIFF')
+    present.discard('torch')
+    row = rp._local_voice_status(rp.PackageStatus('local_voice', 'Local voice engine', '', 'optional', 'missing'))
+    assert row.state == rp.STATE_MISSING and row.installable and not row.reason   # comes with PyTorch
+
+
 # ---- the external speech-engine folder ---------------------------------------------------------------------
 
 def test_the_engine_folder_sits_beside_the_manga_models(monkeypatch, tmp_path):
@@ -318,10 +355,10 @@ def test_stop_cancels_a_synth_that_computes_here(tmp_path):
 
 
 def test_the_gpu_voice_process_takes_its_packages_from_the_gpu_folder_first(tmp_path):
-    import halgakos_voice_worker as worker
+    from runtime_packages import PreferFolders   # the voice worker's finder (shared with the app's packages)
     (tmp_path / 'packaging').mkdir()
     (tmp_path / 'packaging' / '__init__.py').write_text('', encoding='utf-8')
-    finder = worker._PreferFolders([str(tmp_path)], ('packaging',))
+    finder = PreferFolders([str(tmp_path)], ('packaging',))
     spec = finder.find_spec('packaging')
     assert spec is not None and Path(spec.origin).parent == tmp_path / 'packaging'
     assert finder.find_spec('json') is None                               # other modules: the app's own
@@ -989,9 +1026,10 @@ def _spec_list(source, name):
 
 
 def test_the_specs_ship_the_setup_everywhere_and_the_local_voice_only_in_the_pytorch_nocuda_builds():
-    local_specs = {'translator_NoCuda.spec', 'translator_linux_NoCuda.spec'}
+    # Base (the setup installer's folder build) offers the local voice once PyTorch is installed as a package
+    local_specs = {'translator_NoCuda.spec', 'translator_linux_NoCuda.spec', 'translator_Base.spec'}
     specs = sorted(SRC.glob('translator*.spec'))
-    assert len(specs) == 14
+    assert len(specs) == 15
     for spec in specs:
         source = spec.read_text(encoding='utf-8')
         files = [Path(entry[0]).stem for entry in _spec_list(source, 'app_files')]

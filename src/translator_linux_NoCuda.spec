@@ -378,6 +378,7 @@ app_files = [
     ('interactive_images_media.py', '.'),
     ('tts_core.py', '.'),
     ('tts_voice_setup.py', '.'),
+    ('runtime_packages.py', '.'),  # downloaded packages (manga, PyTorch...): loader, installer, self-test
     ('tts_playback.py', '.'),
     ('halgakos_local_voice.py', '.'),  # the local Halgakos voice (PyTorch builds only)
     ('halgakos_voice_worker.py', '.'),  # its GPU voice process (--halgakos-voice-worker)
@@ -696,6 +697,7 @@ app_modules = [
     'interactive_images_media',
     'tts_core',
     'tts_voice_setup',
+    'runtime_packages',  # downloaded packages (manga, PyTorch...): loader, installer, self-test
     'tts_playback',
     'halgakos_local_voice',  # the local Halgakos voice (PyTorch builds only)
     'halgakos_voice_worker',  # its GPU voice process (--halgakos-voice-worker)

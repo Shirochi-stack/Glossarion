@@ -381,7 +381,7 @@ def test_status_and_billing_tooltip(gui_methods):
 def test_all_desktop_packages_and_shutdown_include_authnan():
     src = Path(__file__).parents[1] / 'src'
     variants = [path for path in src.glob('*.spec') if 'authgpt_auth' in path.read_text(encoding='utf-8-sig')]
-    assert len(variants) == 14
+    assert len(variants) == 15
     for path in variants:
         tree = ast.parse(path.read_text(encoding='utf-8-sig'))
         literals = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)]
