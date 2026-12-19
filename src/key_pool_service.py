@@ -394,13 +394,13 @@ def pool_config_key(pool_name):
 
 
 def export_pool_order(dedicated_specs=None):
-    """Logical pool order: main, fallback, then the dedicated pools.
+    """Logical pool order: main, fallback, glossary, then the dedicated pools.
 
-    The desktop export / import order (``MultiAPIKeyDialog._export_pool_order``); it does not
-    list the Glossary pool. *dedicated_specs* is the spec getter (default
-    ``dedicated_pool_specs``).
+    The desktop export / import order (``MultiAPIKeyDialog._export_pool_order``), the same pools
+    as the mobile export (it left out the Glossary pool until 2026-12-19: a user's exported file
+    had no glossary keys). *dedicated_specs* is the spec getter (default ``dedicated_pool_specs``).
     """
-    order = ['main', 'fallback']
+    order = ['main', 'fallback', 'glossary']
     try:
         order.extend(sorted((dedicated_specs or dedicated_pool_specs)().keys()))
     except Exception:
@@ -414,6 +414,8 @@ def pool_title(pool_name, dedicated_spec=None):
         return 'Translation Keys'
     if pool_name == 'fallback':
         return 'Fallback Keys'
+    if pool_name == 'glossary':
+        return POOL_SPECS['glossary']['title']
     try:
         return (dedicated_spec or dedicated_pool_spec)(pool_name).get('title', pool_name)
     except Exception:
@@ -426,6 +428,8 @@ def pool_toggle_key(pool_name, dedicated_spec=None):
         return 'use_multi_api_keys'
     if pool_name == 'fallback':
         return 'use_fallback_keys'
+    if pool_name == 'glossary':
+        return POOL_SPECS['glossary']['toggle_key']
     try:
         return (dedicated_spec or dedicated_pool_spec)(pool_name).get('toggle_key')
     except Exception:
@@ -741,11 +745,19 @@ def classify_key_import(data):
     return None, None
 
 
+#: Pool ids of Glossarion Rust's key files that differ from these.
+RUST_POOL_IDS = {'multi': 'main'}
+
+
 def plan_pool_aware_import(pools_obj, known):
     """Plan the restore of every recognized pool found in a structured export file.
 
     Returns ``(plan, total_skipped, unknown_pools)`` with ``plan`` a list of
     ``(pool_name, clean_keys, enabled)``; *known* lists the pools this side restores.
+
+    Glossarion Rust's files are read too: its translation pool is ``multi`` (= ``main``) and older
+    ones list a pool's keys as ``entries``. A pool with no key list at all is left as it is (it
+    used to be emptied).
     """
     known = set(known)
     plan = []            # list of (pool_name, clean_keys, enabled)
@@ -753,11 +765,14 @@ def plan_pool_aware_import(pools_obj, known):
     unknown_pools = []
 
     for pool_name, value in pools_obj.items():
+        pool_name = RUST_POOL_IDS.get(pool_name, pool_name)
         if pool_name not in known:
             unknown_pools.append(str(pool_name))
             continue
         if isinstance(value, dict):
-            raw_keys = value.get('keys', [])
+            raw_keys = value.get('keys', value.get('entries'))
+            if not isinstance(raw_keys, list):
+                continue
             enabled = value.get('enabled', None)
         elif isinstance(value, list):
             raw_keys = value
@@ -887,7 +902,7 @@ def import_pools(payload, config=None, *, apply=False, dry_run=False, known=None
     dialog's message); ``applied`` (number of keys) when applied. A pool-aware file REPLACES
     the listed pools; a legacy list is appended to the Translation pool, each key normalised
     through ``APIKeyEntry`` as the desktop pool does. *known* defaults to all eleven pools
-    (the desktop import knows ``export_pool_order()``, without Glossary).
+    (the desktop import knows ``export_pool_order()``, the same pools).
     """
     if isinstance(payload, (bytes, bytearray)):
         payload = payload.decode('utf-8-sig')

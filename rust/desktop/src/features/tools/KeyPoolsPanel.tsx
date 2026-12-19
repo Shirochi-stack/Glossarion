@@ -385,7 +385,8 @@ export function KeyPoolsPanel() {
 
   const handleExport = async () => {
     if (!api || typeof api.exportKeyPools !== "function") return;
-    const bundle = await api.exportKeyPools(true);
+    // the real keys, as PySide6 and Flet export them: a masked file could not be imported anywhere
+    const bundle = await api.exportKeyPools(false);
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -393,7 +394,7 @@ export function KeyPoolsPanel() {
     a.download = "glossarion_key_pools.json";
     a.click();
     URL.revokeObjectURL(url);
-    setNotice("Exported redacted key pools JSON.");
+    setNotice("Exported every key pool (the file holds your API keys; keep it private).");
     setTimeout(() => setNotice(""), 3000);
   };
 

@@ -11510,8 +11510,8 @@ class MultiAPIKeyDialog(QDialog):
             if not keys:
                 keys = key_pool_service.read_pool_keys(cfg, 'main')
             return keys
-        if pool_name == 'fallback':
-            return key_pool_service.read_pool_keys(cfg, 'fallback')
+        if pool_name in ('fallback', 'glossary'):
+            return key_pool_service.read_pool_keys(cfg, pool_name)
         try:
             return list(self._dedicated_keys(pool_name) or [])
         except Exception:
@@ -11646,6 +11646,16 @@ class MultiAPIKeyDialog(QDialog):
                 self._load_fallback_keys()
             except Exception:
                 pass
+        elif pool_name == 'glossary':
+            cfg['glossary_keys'] = keys
+            if enabled is not None and toggle_key:
+                cfg[toggle_key] = bool(enabled)
+                self._set_checkbox_silent(getattr(self, 'use_glossary_keys_checkbox', None), enabled)
+            try:
+                self._load_glossary_keys()   # fails harmlessly before its section is built
+            except Exception:
+                pass
+            self._refresh_glossary_pool()   # the in-memory pool the glossary requests use
         else:
             # Dedicated pool: _dedicated_set_keys writes config + refreshes views.
             try:
