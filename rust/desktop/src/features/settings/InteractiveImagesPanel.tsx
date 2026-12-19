@@ -472,6 +472,12 @@ export const PROFILE_AUTOSAVE_MS = 800;
 /** The profile box tooltip (PySide6 PROFILE_BOX_TOOLTIP, without the Qt-only undo note). */
 const PROFILE_BOX_TIP =
   "Saved as your own a moment after you stop typing (the model will not overwrite it unless you regenerate it).";
+/** The "Not a visible thing" mark, its button and its tooltip (the engine sends them; PySide6 core.NOT_VISIBLE_*). */
+export const NOT_VISIBLE_LABEL = "Not a visible thing";
+export const NOT_VISIBLE_CLEAR_LABEL = "Ask again";
+export const NOT_VISIBLE_TOOLTIP =
+  "The profile reply said this is not something that can be seen, so Auto Expand Profiles makes no sheet for it " +
+  "and its glossary line stays text. Ask again clears the mark.";
 /** The card's Priority slider tooltip (PySide6 PRIORITY_TOOLTIP, verbatim). */
 export const PRIORITY_TOOLTIP =
   "Priority 0-5 (this book): the planner lists higher-priority characters first and is asked to " +
@@ -650,6 +656,10 @@ interface CardProps {
   onSelect: (name: string, how: "toggle" | "range") => void;
   /** Generate profile / Generate art: this card, or every selected card when it is one of them. */
   onGenerate: (name: string, step: GenerateStep) => void;
+  /** The words of the "Not a visible thing" mark, its Ask again button and its tooltip. */
+  notVisibleLabel: string;
+  notVisibleClear: string;
+  notVisibleTip: string;
 }
 
 /**
@@ -659,7 +669,8 @@ interface CardProps {
  * The unfolded part is only built while it is open.
  */
 const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onPicture,
-  onReorder, onArt, sheets, job, busy, status, onAdditionalArt, onStop, selected, selectedCount, onSelect, onGenerate }: CardProps) {
+  onReorder, onArt, sheets, job, busy, status, onAdditionalArt, onStop, selected, selectedCount, onSelect, onGenerate,
+  notVisibleLabel, notVisibleClear, notVisibleTip }: CardProps) {
   // Add additional art: shown with drawn art; on while its profile plans sheets not drawn yet and no job runs
   const hasProfile = !!c.profile.trim();
   const extra = additionalArtCount(c, sheets);
@@ -698,6 +709,19 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
             {c.gender && <span className="text-[12px] text-muted" data-testid={`gender-${c.name}`}>{c.gender}</span>}
             <span className="flex-1" />
             <span className="text-[11.5px] text-muted" data-testid={`profile-state-${c.name}`}>{profileStateText(c, draft)}</span>
+            {c.not_visible && (
+              <>
+                <span className="rounded-[6px] border border-hairline px-1.5 py-0.5 text-[11.5px] text-accent" title={notVisibleTip}
+                  data-testid={`not-visible-${c.name}`}>
+                  {notVisibleLabel}
+                </span>
+                <button type="button" className={BTN} disabled={busy} data-testid={`ask-again-${c.name}`}
+                  title={`Clear the "${notVisibleLabel}" mark: the next Auto Expand Profiles or Generate profile asks the text model about this entry again`}
+                  onClick={() => void edit({ folder: bookRef, action: "clear_not_visible", name: c.name })}>
+                  {notVisibleClear}
+                </button>
+              </>
+            )}
             <label className="flex items-center gap-1.5 text-[11.5px] text-muted" title={PRIORITY_TOOLTIP}>
               Priority
               <input type="range" min={0} max={MAX_PRIORITY} step={1} className="w-[72px] accent-[var(--accent)]"
@@ -757,6 +781,7 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
   && a.sheets === b.sheets && a.job === b.job && a.busy === b.busy && a.status === b.status
   && a.onAdditionalArt === b.onAdditionalArt && a.onStop === b.onStop
   && a.selected === b.selected && a.selectedCount === b.selectedCount && a.onSelect === b.onSelect && a.onGenerate === b.onGenerate
+  && a.notVisibleLabel === b.notVisibleLabel && a.notVisibleClear === b.notVisibleClear && a.notVisibleTip === b.notVisibleTip
   && JSON.stringify(a.c) === JSON.stringify(b.c));
 
 /**
@@ -766,7 +791,7 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
  */
 function CardDetails({ c, draft, bookRef, pictures, drawnCount, onDraft, edit, addPicture, pic, onPicture, onReorder }: Omit<CardProps,
   "open" | "onToggle" | "sheets" | "job" | "busy" | "status" | "onAdditionalArt" | "onStop" | "onArt" | "selected" | "selectedCount"
-  | "onSelect" | "onGenerate"> & {
+  | "onSelect" | "onGenerate" | "notVisibleLabel" | "notVisibleClear" | "notVisibleTip"> & {
   pictures: InteractivePicture[];
   drawnCount: number;
 }) {
@@ -1378,7 +1403,9 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
               sheets={sheets} job={cardJob && (cardJob.names ?? [cardJob.name]).includes(c.name) ? cardJob : undefined} busy={busy}
               status={statuses[c.name] ?? ""} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
               selected={selectedNames.includes(c.name)} selectedCount={selectedNames.length} onSelect={onSelect}
-              onGenerate={onGenerate} />
+              onGenerate={onGenerate} notVisibleLabel={refs.not_visible_label ?? NOT_VISIBLE_LABEL}
+              notVisibleClear={refs.not_visible_clear_label ?? NOT_VISIBLE_CLEAR_LABEL}
+              notVisibleTip={refs.not_visible_tooltip ?? NOT_VISIBLE_TOOLTIP} />
           ))}
         </div>
         {galleryOpen && (

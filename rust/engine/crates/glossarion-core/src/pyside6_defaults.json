@@ -436,7 +436,7 @@
     "interactive_images_auto_after_translation": false,
     "interactive_images_auto_expand": true,
     "interactive_images_auto_expand_custom_types": [],
-    "interactive_images_auto_expand_mode": "all",
+    "interactive_images_auto_expand_mode": "characters",
     "interactive_images_gif_skip_range": "",
     "interactive_images_image_model": "",
     "interactive_images_image_workers": "auto",

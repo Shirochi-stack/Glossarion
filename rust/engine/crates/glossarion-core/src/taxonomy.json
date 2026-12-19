@@ -18718,7 +18718,7 @@
             {
               "key": "interactive_images_auto_expand",
               "label": "Auto Expand Profiles",
-              "tooltip": "Before a chapter picture is drawn, every character in it, and every glossary entry of the chosen types that its scene mentions with a character, that has no reference picture yet first gets its profile (an object has none) and its first reference sheet, made like Generate profile / Generate art, so the picture is drawn with it. Pictures drawn at the same time that need the same entry wait for it and make it once.",
+              "tooltip": "Before a chapter picture is drawn, every character in it (Characters = every glossary entry type with \"Include gender field\" on) that has no reference picture yet first gets its profile and its first reference sheet, made like Generate profile / Generate art, so the picture is drawn with it. All or Custom also do this for the other types (objects: an object profile, then an object sheet). An object of a type that is not selected gets no sheet: when the scene mentions it next to a character, the most recent picture of the book that shows it is attached. Pictures drawn at the same time that need the same entry wait for it and make it once.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -18744,7 +18744,7 @@
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
-              "default": "all",
+              "default": "characters",
               "choices": [
                 [
                   "characters",

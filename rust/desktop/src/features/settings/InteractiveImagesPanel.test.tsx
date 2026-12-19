@@ -4,7 +4,7 @@ import type { Api, InteractiveGallery, InteractivePicture, InteractiveReferences
 import { galleryCountText, galleryFilter } from "./InteractiveGallery";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
-import { InteractiveImagesPanel, PRIORITY_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
+import { InteractiveImagesPanel, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
   pick: {
@@ -236,6 +236,58 @@ describe("InteractiveImagesPanel", () => {
     await screen.findByTestId("profile-state-Kael");
     expect(screen.getByTestId("profile-state-Mira").textContent).toBe("Profile: generated · 2026-12-01 · no appearance given");
     expect(screen.getByTestId("profile-state-Kael").textContent).toBe("Profile: auto");
+  });
+
+  it("shows Not a visible thing on an entry's card with Ask again, which clears the mark", async () => {
+    const api = makeApi();
+    const marked: InteractiveReferences = {
+      ...refs,
+      not_visible_label: "Not a visible thing",
+      not_visible_clear_label: "Ask again",
+      not_visible_tooltip: "The profile reply said this is not something that can be seen. Ask again clears the mark.",
+      characters: [
+        refs.characters[0],
+        { name: "Lantern", profile: "", profile_source: "", profile_updated: "", user_images: [], drawn_images: [], not_visible: true },
+      ],
+    };
+    const cleared: InteractiveReferences = { ...marked, characters: [marked.characters[0], { ...marked.characters[1], not_visible: false }] };
+    api.interactiveReferences.mockImplementation(async () => marked);
+    api.editInteractiveReferences.mockImplementation(async () => cleared);
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    const mark = await screen.findByTestId("not-visible-Lantern");
+    expect(mark.textContent).toBe("Not a visible thing");
+    expect(mark.getAttribute("title")).toContain("Ask again clears the mark.");
+    // only the marked entry has it
+    expect(screen.queryByTestId("not-visible-Mira")).toBeNull();
+    fireEvent.click(screen.getByTestId("ask-again-Lantern"));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "clear_not_visible", name: "Lantern" }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("not-visible-Lantern")).toBeNull());
+    expect(screen.queryByTestId("ask-again-Lantern")).toBeNull();
+    // the words are the engine's when it sends none (an older engine): the same ones
+    expect(NOT_VISIBLE_LABEL).toBe("Not a visible thing");
+    expect(NOT_VISIBLE_CLEAR_LABEL).toBe("Ask again");
+  });
+
+  it("lists the Object profile and Object art prompts next to the character ones", async () => {
+    const api = makeApi();
+    api.interactivePrompts.mockImplementation(async () => ({
+      prompts: [
+        { key: "interactive_images_profile_prompt", label: "Character profile prompt", default: "a", value: "a", placeholders: ["character_name"] },
+        { key: "interactive_images_object_profile_prompt", label: "Object profile", default: "Describe {character_name}", value: "Describe {character_name}", placeholders: ["character_name", "glossary_entry", "passages"] },
+        { key: "interactive_images_object_reference_prompt", label: "Object art", default: "Draw {character_name}", value: "Draw {character_name}", placeholders: ["art_style", "character_name", "glossary_entry", "character_profile", "reference_list"] },
+      ],
+    }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    expect(await screen.findByLabelText("Object profile")).toBeTruthy();
+    expect(screen.getByLabelText("Object art")).toBeTruthy();
+    expect(screen.getByLabelText("Character profile prompt")).toBeTruthy();
+    expect((screen.getByLabelText("Object profile") as HTMLTextAreaElement).value).toBe("Describe {character_name}");
   });
 
   it("cuts a long glossary text to two lines behind Read more", async () => {

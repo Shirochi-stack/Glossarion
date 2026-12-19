@@ -27,6 +27,7 @@ use futures::StreamExt;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::BookRecord;
 use glossarion_core::glossary::{GlossaryStore, GlossaryTerm};
+use glossarion_core::glossary_output::EntryTypeConfig;
 use glossarion_core::progress::ProgressStore;
 use glossarion_providers::{
     AdapterKind, ChatMessage, CompletionRequest, ImageAttachment, KeyContext, ProviderRegistry,
@@ -253,13 +254,39 @@ pub const DEFAULT_REFERENCE_VARIANT_PROMPT: &str = concat!(
 );
 
 /// The reference sheet of a glossary entry that is not a character (an item, a place...): Auto Expand
-/// Profiles and a card's Generate art draw it from the glossary description, with no profile (PySide6
-/// `DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT`, the owner's text verbatim).
+/// Profiles and a card's Generate art draw it from the glossary description and its object profile
+/// (`{character_profile}`; PySide6 `DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT`, the owner's 418
+/// character text verbatim).
 pub const DEFAULT_OBJECT_REFERENCE_PROMPT: &str = concat!(
+    "Art style: {art_style}\n",
+    "Object reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.\n",
+    "{glossary_entry}\n",
+    "Appearance: {character_profile}\n",
+    "{reference_list}"
+);
+
+/// The object reference sheet default of the first Auto Expand Profiles pass (285 characters: no "thing, not a
+/// character" sentence and no `{character_profile}` line); a stored copy of it becomes the current default
+/// (PySide6 `OLD_OBJECT_REFERENCE_PROMPT`).
+pub const OLD_OBJECT_REFERENCE_PROMPT: &str = concat!(
     "Art style: {art_style}\n",
     "Object reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details.\n",
     "{glossary_entry}\n",
     "{reference_list}"
+);
+
+/// The profile of a glossary entry that is not a character (its entry type has no gender field): what it looks
+/// like, from the passages that mention it. A reply of just "unspecified" marks the entry "Not a visible thing"
+/// (PySide6 `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the owner's 675 character text verbatim).
+pub const DEFAULT_OBJECT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply with only the word unspecified.\n",
+    "{glossary_entry}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Otherwise reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
 );
 
 /// Earlier defaults: a stored prompt that is exactly one of these becomes the current default
@@ -546,6 +573,13 @@ pub struct Settings {
     /// The prompt of the reference sheet of a glossary entry that is not a character
     /// (`interactive_images_object_reference_prompt`).
     pub object_reference_prompt: String,
+    /// The prompt of the profile of a glossary entry that is not a character
+    /// (`interactive_images_object_profile_prompt`; the object profile feeds `{character_profile}` of the sheet).
+    pub object_profile_prompt: String,
+    /// The glossary's entry types (`custom_entry_types`, the Glossary Manager's Entry Type Configuration; its
+    /// defaults when the config has none): a glossary entry is a character when its type has "Include gender
+    /// field" on, every other entry is an object ([`is_character_kind`]).
+    pub entry_types: Vec<glossarion_core::glossary_output::EntryTypeConfig>,
     /// Reference sheets drawn per character (`interactive_images_reference_sheets`, 1..12; 1 = one sheet).
     pub reference_sheets: usize,
     /// At most this many of a character's sheets go with a chapter picture
@@ -567,8 +601,8 @@ pub struct Settings {
     /// Auto Expand Profiles (`interactive_images_auto_expand`, on by default): a chapter picture first makes the
     /// missing profile and reference sheet of what it shows.
     pub auto_expand: bool,
-    /// Which glossary entry types it expands: `characters` / `all` (default) / `custom`
-    /// (`interactive_images_auto_expand_mode`, `..._custom_types`).
+    /// Which glossary entry types it expands: `characters` (default: every type with "Include gender field" on) /
+    /// `all` / `custom` (`interactive_images_auto_expand_mode`, `..._custom_types`). A stored `all` stays.
     pub auto_expand_mode: String,
     pub auto_expand_custom_types: Vec<String>,
     pub profile_max_passages: usize,
@@ -645,8 +679,13 @@ pub fn coerce_type_list(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-fn upgrade_prompt(key: &str, text: String) -> String {
+pub fn upgrade_prompt(key: &str, text: String) -> String {
     match key {
+        // the first Auto Expand Profiles pass's object sheet default becomes the current one (PySide6
+        // `upgrade_old_object_reference_prompt`); an edited text stays
+        "interactive_images_object_reference_prompt" if text == OLD_OBJECT_REFERENCE_PROMPT => {
+            DEFAULT_OBJECT_REFERENCE_PROMPT.to_string()
+        }
         "interactive_images_planner_prompt" => {
             let legacy = DEFAULT_PLANNER_PROMPT.replacen("{image_subjects}\n", "", 1);
             if text == legacy {
@@ -833,10 +872,12 @@ pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
         done.extend(text_ids.into_iter().map(|id| Value::String(id.into())));
         updates.insert(PROMPT_MIGRATIONS_KEY.into(), Value::Array(done));
     }
-    if let Some(text) = stored("interactive_images_profile_prompt") {
-        let new = upgrade_prompt("interactive_images_profile_prompt", text.clone());
-        if new != text {
-            updates.insert("interactive_images_profile_prompt".into(), Value::String(new));
+    for key in ["interactive_images_profile_prompt", "interactive_images_object_reference_prompt"] {
+        if let Some(text) = stored(key) {
+            let new = upgrade_prompt(key, text.clone());
+            if new != text {
+                updates.insert(key.into(), Value::String(new));
+            }
         }
     }
     updates
@@ -942,9 +983,10 @@ impl Settings {
         }
         let auto_expand_mode = match get("interactive_images_auto_expand_mode") {
             Some(v) if truthy(v) => py_str(v).trim().to_lowercase(),
-            _ => "all".into(),
+            _ => "characters".into(),
         };
-        let auto_expand_mode = if REFERENCE_MODES.contains(&auto_expand_mode.as_str()) { auto_expand_mode } else { "all".into() };
+        let auto_expand_mode =
+            if REFERENCE_MODES.contains(&auto_expand_mode.as_str()) { auto_expand_mode } else { "characters".into() };
         let art_style = upgrade_old_art_style(
             get("interactive_images_art_style")
                 .map(py_str)
@@ -977,6 +1019,8 @@ impl Settings {
                 DEFAULT_REFERENCE_VARIANT_PROMPT,
             ),
             object_reference_prompt: nonblank("interactive_images_object_reference_prompt", DEFAULT_OBJECT_REFERENCE_PROMPT),
+            object_profile_prompt: nonblank("interactive_images_object_profile_prompt", DEFAULT_OBJECT_PROFILE_PROMPT),
+            entry_types: glossarion_core::glossary_output::entry_types_from_value(get("custom_entry_types")),
             reference_sheets: clamped("interactive_images_reference_sheets", 4, 1, MAX_REFERENCE_SHEETS),
             reference_sheets_sent: clamped("interactive_images_reference_sheets_sent", 2, 1, MAX_REFERENCE_SHEETS),
             auto_after_translation: boolean("interactive_images_auto_after_translation", false),
@@ -3222,10 +3266,28 @@ fn entry_text_of(found: &[&GEntry], name: &str, s: &Settings) -> String {
 // Auto Expand Profiles: a chapter picture first makes the missing profile and reference sheet of what it shows
 // ---------------------------------------------------------------------------------------------
 
-/// True for a glossary entry type that is a character (`character` / `characters`, or no type at all).
-pub fn is_character_kind(kind: &str) -> bool {
+/// The glossary's entry-type configuration `kind` names (case-insensitive; `terms` also matches the type `term` and
+/// the other way round), or None.
+fn entry_type_of<'a>(kind: &str, types: &'a [EntryTypeConfig]) -> Option<&'a EntryTypeConfig> {
     let kind = kind.trim().to_lowercase();
-    kind.is_empty() || kind.trim_end_matches('s') == "character"
+    let other = match kind.strip_suffix('s') {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => format!("{kind}s"),
+    };
+    [kind, other].iter().find_map(|k| types.iter().find(|t| t.name.trim().to_lowercase() == *k))
+}
+
+/// True when glossary entry type `kind` has "Include gender field" on in the glossary's entry-type configuration
+/// (`types`: [`Settings::entry_types`], `custom_entry_types`; character, titles and nicknames by default, terms,
+/// surnames and locations are not; a type you added counts as you set it). A type the configuration does not list
+/// is a character only when it is `character`; no type at all is `character` (PySide6 `is_character_kind`).
+pub fn is_character_kind(kind: &str, types: &[EntryTypeConfig]) -> bool {
+    let kind = kind.trim().to_lowercase();
+    let kind = if kind.is_empty() { "character".to_string() } else { kind };
+    match entry_type_of(&kind, types) {
+        Some(t) => t.has_gender,
+        None => kind.trim_end_matches('s') == "character",
+    }
 }
 
 /// The glossary type (lower case) of `name`'s entry; `character` when the glossary has no such entry (a character
@@ -3240,20 +3302,51 @@ pub fn entry_kind(entries: &[GEntry], name: &str) -> String {
     "character".into()
 }
 
-/// True when `name`'s glossary entry is not a character (an item, a place...): its reference sheet uses the object
-/// reference prompt and it has no profile (the glossary description is its description).
-pub fn is_object_entry(entries: &[GEntry], name: &str) -> bool {
-    !is_character_kind(&entry_kind(entries, name))
+/// True when `name`'s glossary entry is an object: its type has "Include gender field" off (an item, a place, a
+/// term...). Its profile uses the object profile prompt, its sheet the object reference sheet prompt. The one
+/// character / object test ([`is_character_kind`]).
+pub fn is_object_entry(entries: &[GEntry], name: &str, types: &[EntryTypeConfig]) -> bool {
+    !is_character_kind(&entry_kind(entries, name), types)
 }
 
-/// True when Auto Expand Profiles is on and `kind` (a glossary type) is one of the selected types (All = every type;
-/// Characters; Custom = the ticked ones): the Emergency Glossary Compliance entry-type filter.
+/// True when Auto Expand Profiles is on and `kind` (a glossary type) is one of the selected types: Characters = every
+/// type with "Include gender field" on, All = every type, Custom = the ticked ones (the Emergency Glossary
+/// Compliance entry-type filter for the last two).
 pub fn auto_expand_allows(s: &Settings, kind: &str) -> bool {
     if !s.auto_expand {
         return false;
     }
+    if s.auto_expand_mode == "characters" {
+        return is_character_kind(kind, &s.entry_types);
+    }
     let kind = kind.trim().to_lowercase();
     entry_type_allowed(if kind.is_empty() { "character" } else { &kind }, &s.auto_expand_mode, &s.auto_expand_custom_types)
+}
+
+// "Not a visible thing": an object entry whose profile reply was just "unspecified" (a surname, a title, a concept):
+// no sheet, no gallery picture, never asked again until you clear the mark. `references.json` key: a list of names.
+pub const NOT_VISIBLE_KEY: &str = "not_visible";
+/// The label of that mark on an entry's card, the same words in every GUI (PySide6 `NOT_VISIBLE_LABEL`).
+pub const NOT_VISIBLE_LABEL: &str = "Not a visible thing";
+/// The button that clears the mark (the entry can then be asked again).
+pub const NOT_VISIBLE_CLEAR_LABEL: &str = "Ask again";
+pub const NOT_VISIBLE_TOOLTIP: &str = "The profile reply said this is not something that can be seen, so Auto Expand Profiles makes no sheet for it and its glossary line stays text. Ask again clears the mark.";
+
+/// True when an object profile reply is just the word `unspecified`: case-insensitive, ignoring surrounding quotes, a
+/// final full stop and whitespace. A JSON profile whose fields say unspecified is not (it is a thing with no details
+/// given; PySide6 `object_profile_unspecified`).
+pub fn object_profile_unspecified(reply: &str) -> bool {
+    const QUOTES: &str = "\"'`\u{201c}\u{201d}\u{2018}\u{2019}\u{ab}\u{bb}";
+    let mut text = reply.trim().to_string();
+    loop {
+        let cut = text.trim().trim_matches(|c: char| QUOTES.contains(c));
+        let cut = cut.strip_suffix('.').or_else(|| cut.strip_suffix('\u{3002}')).unwrap_or(cut);
+        if cut == text {
+            break;
+        }
+        text = cut.to_string();
+    }
+    text.trim().to_lowercase() == "unspecified"
 }
 
 /// Display names of the glossary entries whose translated name appears as a whole word in `scene_prompt` (the match
@@ -3289,8 +3382,12 @@ pub fn lacks_reference_picture(refs: &References, name: &str) -> bool {
 /// then -- when the scene has a character -- every glossary entry of a selected type that the scene prompt mentions
 /// (an object that sits next to the character), each once (an entry that is one of the scene's characters under
 /// another spelling is not added again). `missing`: `(name, is_object)` of the first `max_refs` of `attach` (the
-/// image model's reference limit) whose type is selected and that have no picture yet, in `attach` order. Off, or
-/// with no reference slot (`max_refs` 0): `(scene, [])`.
+/// image model's reference limit) whose type is selected and that have no picture yet, in `attach` order, except an
+/// entry marked "Not a visible thing" (never made again). Off, or with no reference slot (`max_refs` 0):
+/// `(scene, [])`.
+///
+/// An object entry whose type is not selected (the default) is attached only when it already has a picture of its
+/// own (yours, or a sheet Glossarion drew): it wins over a gallery picture ([`gallery_object_names`]).
 pub fn auto_expand_plan(
     entries: &[GEntry],
     refs: &References,
@@ -3316,20 +3413,102 @@ pub fn auto_expand_plan(
     if !scene.is_empty() {
         // an object counts only next to a character
         for name in mentioned_entry_names(entries, scene_prompt, s.reference_min_chars) {
-            if spellings.contains(&fold(&name)) || !auto_expand_allows(s, &entry_kind(entries, &name)) {
+            if spellings.contains(&fold(&name)) {
                 continue;
             }
-            spellings.extend(index.name_spellings(&name));
-            attach.push(name);
+            let selected = auto_expand_allows(s, &entry_kind(entries, &name));
+            if selected || (is_object_entry(entries, &name, &s.entry_types) && !lacks_reference_picture(refs, &name)) {
+                spellings.extend(index.name_spellings(&name));
+                attach.push(name);
+            }
         }
     }
     let missing = attach
         .iter()
         .take(max_refs)
-        .filter(|n| auto_expand_allows(s, &entry_kind(entries, n)) && lacks_reference_picture(refs, n))
-        .map(|n| (n.clone(), is_object_entry(entries, n)))
+        .filter(|n| {
+            auto_expand_allows(s, &entry_kind(entries, n)) && lacks_reference_picture(refs, n) && !refs.is_not_visible(n)
+        })
+        .map(|n| (n.clone(), is_object_entry(entries, n, &s.entry_types)))
         .collect();
     (attach, missing)
+}
+
+/// The object entries a picture's scene prompt mentions (whole-word translated name, together with a scene
+/// character) that get a gallery picture instead of a sheet: glossary order. An object of a selected type (it gets
+/// its own sheet), one in `attach` (it has a picture of its own), one that already has a picture, one marked "Not a
+/// visible thing" and a character are left out. Auto Expand off: none (PySide6 `gallery_object_names`).
+pub fn gallery_object_names(
+    entries: &[GEntry],
+    refs: &References,
+    scene: &[String],
+    scene_prompt: &str,
+    s: &Settings,
+    attach: &[String],
+) -> Vec<String> {
+    let scene: Vec<String> = scene.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty()).collect();
+    if !s.auto_expand || scene.is_empty() {
+        return Vec::new();
+    }
+    let index = SpellingIndex::new(entries);
+    let mut taken: HashSet<String> = HashSet::new();
+    for name in scene.iter().chain(attach.iter()) {
+        taken.extend(index.name_spellings(name));
+        taken.insert(fold(&norm_space(name)));
+    }
+    let mut names = Vec::new();
+    for name in mentioned_entry_names(entries, scene_prompt, s.reference_min_chars) {
+        if taken.contains(&fold(&name)) || auto_expand_allows(s, &entry_kind(entries, &name)) {
+            continue;
+        }
+        if !is_object_entry(entries, &name, &s.entry_types) || refs.is_not_visible(&name) || !lacks_reference_picture(refs, &name) {
+            continue;
+        }
+        taken.extend(index.name_spellings(&name));
+        names.push(name);
+    }
+    names
+}
+
+/// The chapter picture that shows `name` (an object): the most recent one -- the highest chapter position, then the
+/// highest picture number -- of the book's progress records (`progress`: the run's `interactive_images_progress`
+/// data) whose stored scene prompt names `name` as a whole word (case-insensitive). The chapter may come before or
+/// after the picture being drawn; `exclude` (file names) leaves that picture out. Only finished still pictures that
+/// are on disk count. Returns the file name (relative to the interactive folder, like a reference picture) or None
+/// (PySide6 `gallery_picture`).
+pub fn gallery_picture(output_dir: &Path, progress: &Value, name: &str, exclude: &[String]) -> Option<String> {
+    let name = norm_space(name);
+    if name.is_empty() {
+        return None;
+    }
+    let pattern = NamePattern::new(std::slice::from_ref(&name))?;
+    let skip: HashSet<String> = exclude.iter().map(|f| fold(f.rsplit(['/', '\\']).next().unwrap_or(f))).collect();
+    let folder = interactive_dir(output_dir);
+    let mut best: Option<(String, (i64, usize))> = None;
+    for entry in progress.get("chapters").and_then(Value::as_object).into_iter().flat_map(|c| c.values()) {
+        let Some(entry) = entry.as_object() else { continue };
+        let position = entry.get("chapter").and_then(py_int).unwrap_or(0);
+        for (index, record) in entry.get("images").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            let Some(record) = record.as_object() else { continue };
+            if record.get("status").and_then(Value::as_str) != Some("completed") {
+                continue;
+            }
+            let file = record.get("file").and_then(Value::as_str).unwrap_or("");
+            let lower = file.to_lowercase();
+            if !["png", "jpg", "jpeg", "webp"].iter().any(|ext| lower.ends_with(&format!(".{ext}")))
+                || skip.contains(&fold(file.rsplit(['/', '\\']).next().unwrap_or(file)))
+                || !pattern.is_match(record.get("prompt").and_then(Value::as_str).unwrap_or(""))
+                || !folder.join(file).is_file()
+            {
+                continue;
+            }
+            let key = (position, index);
+            if best.as_ref().is_none_or(|(_, b)| key > *b) {
+                best = Some((file.to_string(), key));
+            }
+        }
+    }
+    best.map(|(file, _)| file)
 }
 
 /// `{gender}` of the profile prompt: the `gender_line` text for a confident gender, else ''.
@@ -3389,6 +3568,21 @@ pub fn profile_request_text(
             ("glossary_entry", entry_text.to_string()),
             ("gender", gender_text.to_string()),
             ("narrator", narrator_text.to_string()),
+            ("passages", passages.join("\n")),
+        ],
+        &LINE_DROP_PLACEHOLDERS,
+    )
+}
+
+/// The profile request of an object entry (a glossary entry whose type has no gender field): the object profile
+/// prompt with `{character_name}`, `{glossary_entry}` and `{passages}` (one paragraph per line); a line whose
+/// glossary entry is empty is removed (PySide6 `object_profile_request_text`).
+pub fn object_profile_request_text(s: &Settings, name: &str, entry_text: &str, passages: &[String]) -> String {
+    fill_placeholders(
+        &s.object_profile_prompt,
+        &[
+            ("character_name", name.to_string()),
+            ("glossary_entry", entry_text.to_string()),
             ("passages", passages.join("\n")),
         ],
         &LINE_DROP_PLACEHOLDERS,
@@ -4023,7 +4217,8 @@ pub fn reference_request_text(
 }
 
 /// [`reference_request_text`]; `object` (a glossary entry that is not a character, [`is_object_entry`]): the object
-/// reference prompt (`{art_style}`, `{character_name}`, `{glossary_entry}`, `{reference_list}`).
+/// reference prompt (`{art_style}`, `{character_name}`, `{glossary_entry}`, `{character_profile}` = its object
+/// profile, `{reference_list}`).
 pub fn reference_request_text_for(
     s: &Settings,
     name: &str,
@@ -4172,6 +4367,9 @@ pub struct References {
     pub narrator: Option<String>,
     /// The characters' priority (`priority`: `{name: 1..5}`; absent = 0, no priority).
     pub priority: Vec<(String, i64)>,
+    /// The object entries marked "Not a visible thing" (`not_visible`: a list of names): no sheet, no gallery picture,
+    /// never asked again until the mark is cleared.
+    pub not_visible: Vec<String>,
     /// The reference sheets Glossarion drew (`sheets`: `{relative path: {id, label, order}}`).
     pub sheets: Vec<(String, SheetInfo)>,
     /// The names you gave pictures (`picture_names`: `{relative path: name}`; Rename sheet…).
@@ -4233,7 +4431,7 @@ pub fn coerce_priority(v: &Value) -> i64 {
 }
 
 /// The `references.json` keys [`References`] reads itself; any other key goes to `extra`.
-const REFERENCES_KEYS: [&str; 14] = [
+const REFERENCES_KEYS: [&str; 15] = [
     "version",
     "characters",
     "style",
@@ -4243,6 +4441,7 @@ const REFERENCES_KEYS: [&str; 14] = [
     "picked",
     "narrator",
     PRIORITY_KEY,
+    NOT_VISIBLE_KEY,
     SHEETS_KEY,
     crate::interactive_images_art::PICTURE_NAMES_KEY,
     crate::interactive_images_art::PICTURE_ORDER_KEY,
@@ -4303,6 +4502,13 @@ impl References {
         refs.picked = data.get("picked").filter(|v| v.is_array()).map(|v| clean_picked_names(&string_list(Some(v))));
         refs.narrator =
             data.get("narrator").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        for item in data.get(NOT_VISIBLE_KEY).and_then(Value::as_array).into_iter().flatten() {
+            // the object entries whose profile said they are not something that can be seen
+            let name = item.as_str().map(norm_space).unwrap_or_default();
+            if !name.is_empty() && !refs.not_visible.contains(&name) {
+                refs.not_visible.push(name);
+            }
+        }
         if let Some(Value::Object(priority)) = data.get(PRIORITY_KEY) {
             // the characters' priority (1..5; absent = 0, no priority)
             for (name, value) in priority {
@@ -4379,6 +4585,9 @@ impl References {
             }
             out[PRIORITY_KEY] = Value::Object(priority);
         }
+        if !self.not_visible.is_empty() {
+            out[NOT_VISIBLE_KEY] = json!(self.not_visible);
+        }
         if !self.sheets.is_empty() {
             let mut sheets = Map::new();
             for (rel, info) in &self.sheets {
@@ -4388,6 +4597,28 @@ impl References {
         }
         crate::interactive_images_art::save_picture_tools(self, &mut out);
         out
+    }
+
+    /// True when `name` is marked "Not a visible thing".
+    pub fn is_not_visible(&self, name: &str) -> bool {
+        let folded = fold(&norm_space(name));
+        !folded.is_empty() && self.not_visible.iter().any(|n| fold(&norm_space(n)) == folded)
+    }
+
+    /// Mark (`flag`) or un-mark `name` as "Not a visible thing" (the caller saves). True when this changed it
+    /// (PySide6 `set_not_visible`).
+    pub fn set_not_visible(&mut self, name: &str, flag: bool) -> bool {
+        let name = norm_space(name);
+        let had = self.is_not_visible(&name);
+        if flag && (had || name.is_empty()) {
+            return false;
+        }
+        let folded = fold(&name);
+        self.not_visible.retain(|n| fold(&norm_space(n)) != folded);
+        if flag {
+            self.not_visible.push(name);
+        }
+        flag != had
     }
 
     /// The priority of `name` in this book (0 = none; PySide6 `character_priority`).
@@ -4683,6 +4914,7 @@ impl References {
             self.set_character_priority(name, 0);
             changed = true;
         }
+        changed |= self.set_not_visible(name, false);
         changed
     }
 
@@ -4754,6 +4986,18 @@ pub fn select_references(
     max_refs: usize,
     sheets_sent: Option<usize>,
 ) -> Vec<(Option<String>, String)> {
+    select_references_with(refs, scene, max_refs, sheets_sent, &[])
+}
+
+/// [`select_references`] with the `extra` pictures (`(name, path)`: the gallery pictures of objects,
+/// [`gallery_picture`]) in the slots left after the characters' pictures, before the art-style fill.
+pub fn select_references_with(
+    refs: &References,
+    scene: &[String],
+    max_refs: usize,
+    sheets_sent: Option<usize>,
+    extra: &[(String, String)],
+) -> Vec<(Option<String>, String)> {
     let mut lists: Vec<Vec<(String, String)>> = Vec::new();
     for name in scene {
         let Some(i) = lookup(&refs.characters, name) else {
@@ -4792,6 +5036,14 @@ pub fn select_references(
             }
         }
         depth += 1;
+    }
+    for (name, path) in extra {
+        if picked.len() >= max_refs {
+            break;
+        }
+        if !picked.iter().any(|(_, rel)| rel == path) {
+            picked.push((Some(name.clone()), path.clone()));
+        }
     }
     for p in &refs.style {
         if picked.len() >= max_refs {
@@ -5892,7 +6144,7 @@ struct RefOptions {
     regenerate: bool,
     profile: bool,
     art: bool,
-    /// Auto Expand Profiles: an object gets no profile, and every entry only its first sheet.
+    /// Auto Expand Profiles: every entry only its first sheet.
     expand: bool,
 }
 
@@ -5908,6 +6160,8 @@ impl RefOptions {
 struct RefOutcome {
     /// The entries whose profile was written.
     profiles: Vec<String>,
+    /// The object entries whose profile reply was just "unspecified": marked "Not a visible thing", no sheet.
+    marked: Vec<String>,
 }
 
 struct Ctx<'a> {
@@ -6409,7 +6663,9 @@ impl Ctx<'_> {
 
     /// [`Ctx::build_references`] for the names and steps of `o`: a run (the selected characters, what they lack),
     /// a card's Generate profile / Generate art (named entries, made again), or Auto Expand Profiles (named
-    /// entries without a picture; an object gets no profile, and every entry only its first sheet).
+    /// entries without a picture; every entry only its first sheet). A glossary entry that is not a character gets
+    /// the object profile prompt and the object sheet prompt; a profile reply of just "unspecified" marks it
+    /// "Not a visible thing" (no sheet), and a run that names no entries never asks a marked entry again.
     async fn build_references_with(&mut self, chapters: &[BookChapter], o: &RefOptions) -> Result<RefOutcome> {
         let mut outcome = RefOutcome::default();
         // a card's button names its entries and draws them whatever their profile says
@@ -6424,13 +6680,16 @@ impl Ctx<'_> {
         let mut plan: Vec<(String, bool, bool)> = Vec::new();
         for name in names {
             let (user, drawn) = self.refs.character_images(&name);
-            // a glossary entry that is not a character has no profile: its glossary description is its description
-            let object = o.expand && is_object_entry(&self.entries, &name);
-            let need_profile = o.profile && !object && (o.regenerate || self.refs.profile_text(&name).is_empty());
+            let mut need_profile = o.profile && (o.regenerate || self.refs.profile_text(&name).is_empty());
             // a character without art gets every reference sheet the profile plans (its outfits and
             // accessories, up to Reference sheets per character); one with any art (yours, or sheets
             // Glossarion drew) gets none: only Add additional art adds the sheets it has not got yet
             let mut need_art = o.art && self.route.is_some() && (o.regenerate || run_draws_art(&user, &drawn));
+            // "Not a visible thing": a run never asks again (a card's own button asks anyway)
+            if !named && self.refs.is_not_visible(&name) {
+                need_profile = false;
+                need_art = false;
+            }
             // a run draws no picture of a character whose profile gives no appearance
             if need_art && !need_profile && !named && skips_unspecified_art(&self.s, &self.refs, &name) {
                 need_art = false;
@@ -6476,14 +6735,20 @@ impl Ctx<'_> {
                     let entry_text = index.entry_text(name, &self.s);
                     let narrator_text =
                         if self.refs.is_narrator(name) { narrator_line_text(&self.s, name) } else { String::new() };
-                    let prompt = profile_request_text(
-                        &self.s,
-                        name,
-                        &entry_text,
-                        &gender_line_text(genders.get(name), &self.s),
-                        passages.get(name).map(|v| v.as_slice()).unwrap_or(&[]),
-                        &narrator_text,
-                    );
+                    let found = passages.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let prompt = if is_object_entry(&self.entries, name, &self.s.entry_types) {
+                        // not a character: what the object looks like (a reply of "unspecified" = not a visible thing)
+                        object_profile_request_text(&self.s, name, &entry_text, found)
+                    } else {
+                        profile_request_text(
+                            &self.s,
+                            name,
+                            &entry_text,
+                            &gender_line_text(genders.get(name), &self.s),
+                            found,
+                            &narrator_text,
+                        )
+                    };
                     // the user's own pictures of the character go with the same prompt
                     let (user, _) = self.refs.character_images(name);
                     let picked: Vec<(Option<String>, String)> =
@@ -6523,9 +6788,24 @@ impl Ctx<'_> {
                 return Err(anyhow!(STOPPED));
             }
             for (name, reply) in replies {
+                let object = is_object_entry(&self.entries, &name, &self.s.entry_types);
+                if let Ok(r) = &reply {
+                    if object && object_profile_unspecified(r) {
+                        // not something that can be seen (a surname, a title, a concept): no profile, no sheet,
+                        // never asked again until the mark is cleared; its glossary line stays text
+                        self.refs.set_not_visible(&name, true);
+                        outcome.marked.push(name.clone());
+                        self.log("info", format!("👤 Interactive Images: {name} is not a visible thing: no profile and no reference image"));
+                        continue;
+                    }
+                }
                 match reply.map(|r| normalize_profile_reply(&r)) {
                     Ok(text) if !text.is_empty() => {
                         self.refs.set_profile(&name, &text);
+                        if object {
+                            // it was asked again and is a thing after all
+                            self.refs.set_not_visible(&name, false);
+                        }
                         outcome.profiles.push(name.clone());
                         let n = passages.get(&name).map(|v| v.len()).unwrap_or(0);
                         self.log("info", format!("👤 Interactive Images: profile of {name} written ({n} passage(s))"));
@@ -6543,6 +6823,10 @@ impl Ctx<'_> {
         let mut art: Vec<String> = Vec::new();
         for (name, need_profile, need_art) in &plan {
             if !*need_art {
+                continue;
+            }
+            // "Not a visible thing" (the profile reply just said so): no sheet
+            if outcome.marked.contains(name) {
                 continue;
             }
             // a profile written just now may give no appearance either
@@ -6638,12 +6922,12 @@ impl Ctx<'_> {
     /// The sheets a run (Generate art) or Add additional art draws for `name`: the planned ones (up to
     /// Reference sheets per character) not on hand yet.
     ///
-    /// A glossary entry that is not a character ([`is_object_entry`]) has no profile and one sheet, drawn with the
-    /// object reference prompt; Auto Expand Profiles (`expand`) draws only a character's first sheet; `regenerate`
+    /// A glossary entry that is not a character ([`is_object_entry`]) has one sheet, drawn with the object reference
+    /// prompt and its object profile; Auto Expand Profiles (`expand`) draws only a character's first sheet; `regenerate`
     /// (a card's Generate art) draws every planned sheet again (the pictures it replaces stay in the art history).
     fn plan_todo(&self, name: &str, entry_text: String, label: &str, regenerate: bool, expand: bool) -> SheetTodo {
-        let object = is_object_entry(&self.entries, name);
-        let profile = if object { String::new() } else { self.refs.profile_text(name) };
+        let object = is_object_entry(&self.entries, name, &self.s.entry_types);
+        let profile = self.refs.profile_text(name);
         let plan = sheet_plan(&profile, Some(if object || expand { 1 } else { self.s.reference_sheets }));
         let files = if regenerate { Vec::new() } else { self.refs.planned_drawn_sheets(name, &plan) };
         let pending = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
@@ -6669,8 +6953,8 @@ impl Ctx<'_> {
     /// now or None)`) of `name`, each drawn again; a chosen parent is stored first (never a cycle).
     fn regenerate_todo(&mut self, name: &str, entry_text: String, targets: &[(String, Option<String>)]) -> SheetTodo {
         let before = self.refs.art_state(name);
-        let object = is_object_entry(&self.entries, name);
-        let profile = if object { String::new() } else { self.refs.profile_text(name) };
+        let object = is_object_entry(&self.entries, name, &self.s.entry_types);
+        let profile = self.refs.profile_text(name);
         let drawn = self.refs.character_images(name).1;
         let mut plan: Vec<Sheet> = Vec::new();
         let mut order: HashMap<String, usize> = HashMap::new();
@@ -6830,7 +7114,7 @@ impl Ctx<'_> {
 
     /// Auto Expand Profiles for one chapter's pictures (`(scene, scene prompt)` each): every scene character, and every
     /// glossary entry of a selected type its scene prompt mentions with a character, that has no picture yet first
-    /// gets its profile (an object has none) and its first reference sheet, made by the code of Generate profile /
+    /// gets its profile (an object: its object profile) and its first reference sheet, made by the code of Generate profile /
     /// Generate art ([`Ctx::build_references_with`]) and recorded like a picked character's. Returns, for each
     /// picture, the names its references are chosen from.
     ///
@@ -6840,13 +7124,13 @@ impl Ctx<'_> {
     /// and the pictures go on without it. Stop ends the work like any request.
     async fn auto_expand(&mut self, pictures: &[(Vec<String>, &str)], limit: usize) -> Result<Vec<Vec<String>>> {
         let mut lists: Vec<Vec<String>> = Vec::with_capacity(pictures.len());
-        let mut todo: Vec<(String, bool)> = Vec::new();
+        let mut todo: Vec<String> = Vec::new();
         for (scene, prompt) in pictures {
             let (attach, missing) = auto_expand_plan(&self.entries, &self.refs, scene, prompt, &self.s, limit);
-            for (name, object) in missing {
+            for (name, _object) in missing {
                 let key = fold(&name);
-                if !self.expanded.contains(&key) && !todo.iter().any(|(n, _)| fold(n) == key) {
-                    todo.push((name, object));
+                if !self.expanded.contains(&key) && !todo.iter().any(|n| fold(n) == key) {
+                    todo.push(name);
                 }
             }
             lists.push(attach);
@@ -6855,18 +7139,15 @@ impl Ctx<'_> {
         if todo.is_empty() || self.route.is_none() {
             return Ok(lists);
         }
-        for (name, object) in &todo {
+        for name in &todo {
             self.expanded.insert(fold(name));
             self.log(
                 "info",
-                format!(
-                    "✨ Interactive Images: Auto Expand Profiles: {name} has no picture, making its {} first",
-                    if *object { "reference sheet" } else { "profile and reference sheet" }
-                ),
+                format!("✨ Interactive Images: Auto Expand Profiles: {name} has no picture, making its profile and reference sheet first"),
             );
         }
         let options = RefOptions {
-            names: Some(todo.iter().map(|(n, _)| n.clone()).collect()),
+            names: Some(todo.clone()),
             regenerate: false,
             profile: true,
             art: true,
@@ -6874,8 +7155,9 @@ impl Ctx<'_> {
         };
         let chapters = self.chapters.clone();
         self.build_references_with(&chapters, &options).await?;
-        for (name, _) in &todo {
-            if lacks_reference_picture(&self.refs, name) {
+        for name in &todo {
+            // a "Not a visible thing" has no sheet by design (its profile step said so)
+            if lacks_reference_picture(&self.refs, name) && !self.refs.is_not_visible(name) {
                 self.log(
                     "warn",
                     format!(
@@ -6885,6 +7167,21 @@ impl Ctx<'_> {
             }
         }
         Ok(lists)
+    }
+
+    /// `(name, picture)`: for each object the scene prompt mentions next to a character that gets no sheet of its own
+    /// (its type is not selected) and has no picture of its own, the most recent gallery picture whose stored scene
+    /// prompt names it ([`gallery_picture`]; `exclude`: the picture being drawn). An object no gallery picture shows
+    /// stays text only (its glossary line).
+    fn gallery(&self, scene: &[String], prompt: &str, attach: &[String], exclude: &[String], label: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for name in gallery_object_names(&self.entries, &self.refs, scene, prompt, &self.s, attach) {
+            if let Some(rel) = gallery_picture(&self.out_dir, &self.progress, &name, exclude) {
+                self.log("info", format!("🖼 Interactive Images: {label}{name} is shown by the gallery picture {rel}"));
+                found.push((name, rel));
+            }
+        }
+        found
     }
 
     /// One chapter, start to finish. Returns its status; `Err` = a failure of this chapter (or the
@@ -7021,7 +7318,11 @@ impl Ctx<'_> {
             let attach = &attach[k];
             let k = k + 1;
             // each character's own images, then up to "Sheets sent per character" of its sheets in plan order
-            let picked = select_references(&self.refs, attach, limit, Some(self.s.reference_sheets_sent));
+            // an object of a type that is not selected: its most recent gallery picture, after the characters'; the
+            // picture being drawn is left out
+            let drawn_now: Vec<String> = ["png", "jpg", "webp"].iter().map(|ext| image_filename(ch.position, k, ext)).collect();
+            let gallery = self.gallery(&scene, &item.prompt, attach, &drawn_now, &format!("{} image {k}: ", ch.key));
+            let picked = select_references_with(&self.refs, attach, limit, Some(self.s.reference_sheets_sent), &gallery);
             let ratio = pick_aspect_ratio(&self.s, ch.position, k);
             let characters = scene.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect::<Vec<_>>().join(", ");
             let mut values: Vec<(&str, String)> = Vec::new();
@@ -7296,7 +7597,7 @@ struct SheetTodo {
     name: String,
     entry_text: String,
     profile: String,
-    /// a glossary entry that is not a character: the object reference prompt, no profile
+    /// a glossary entry that is not a character: the object reference prompt, its object profile
     object: bool,
     /// the sheets to draw (indexes in `pending`)
     plan: Vec<Sheet>,
@@ -7611,8 +7912,8 @@ impl CardStep {
 /// `generate` / `generate_selected`): one request per entry (per sheet), run in parallel through the image workers
 /// (the text model's requests too, `workers` at a time) -- batch mode decides how many at a time -- and each result
 /// saved as it arrives. A failure is that entry's: logged, the others go on. `on_progress(done, total, failed)`:
-/// entries (sheets for Add additional art). A glossary entry that is not a character is drawn with the object
-/// reference prompt, one sheet, and has no profile to write.
+/// entries (sheets for Add additional art). A glossary entry that is not a character gets the object profile prompt
+/// and is drawn with the object reference prompt, one sheet.
 pub async fn build_card_references(
     env: &RunEnv<'_>,
     names: &[String],
@@ -7661,12 +7962,14 @@ pub async fn build_card_references(
                 art: step == CardStep::Art,
                 expand: false,
             };
-            let run = ctx.build_references_with(&chapters, &options).await.map(|_| ());
+            // an object whose profile reply said "unspecified" is marked "Not a visible thing": that is done too
+            let mut marked: Vec<String> = Vec::new();
+            let run = ctx.build_references_with(&chapters, &options).await.map(|outcome| marked = outcome.marked);
             let done = names
                 .iter()
                 .enumerate()
                 .filter(|(i, n)| match step {
-                    CardStep::Profile => ctx.refs.profile(n).cloned() != before_profiles[*i],
+                    CardStep::Profile => ctx.refs.profile(n).cloned() != before_profiles[*i] || marked.contains(n),
                     _ => ctx.refs.art_state(n) != before_art[*i],
                 })
                 .count();
@@ -9679,6 +9982,71 @@ mod tests {
         FakeImages { base, seen, peak }
     }
 
+    /// A fake OpenAI-compatible text endpoint: request `i` gets `replies[min(i, last)]`; it records each prompt.
+    struct FakeText {
+        base: String,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn fake_text(replies: Vec<&'static str>) -> FakeText {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (seen, replies) = (seen2.clone(), replies.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 65536];
+                    let body = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break buf[end + 4..end + 4 + len].to_vec();
+                        }
+                    };
+                    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let content = v["messages"].as_array().and_then(|m| m.last()).map(|m| m["content"].clone()).unwrap_or_default();
+                    let prompt = match &content {
+                        Value::String(s) => s.clone(),
+                        other => other[0]["text"].as_str().unwrap_or("").to_string(),
+                    };
+                    let index = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(prompt);
+                        seen.len() - 1
+                    };
+                    let reply = replies[index.min(replies.len() - 1)];
+                    let text = json!({
+                        "id": "x", "object": "chat.completion", "model": "gpt-4o-mini",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        FakeText { base, seen }
+    }
+
     struct Stores {
         config: ConfigStore,
         providers: Arc<Mutex<ProviderRegistry>>,
@@ -9901,16 +10269,25 @@ mod tests {
     // ---- Auto Expand Profiles, the object sheet prompt, the art-style-only reference text ----
 
     #[test]
-    fn the_owner_approved_object_prompt_and_style_reference_text_and_the_new_settings() {
-        assert_eq!(DEFAULT_OBJECT_REFERENCE_PROMPT.chars().count(), 285);
+    fn the_owner_approved_object_prompts_and_style_reference_text_and_the_new_settings() {
+        assert_eq!(DEFAULT_OBJECT_REFERENCE_PROMPT.chars().count(), 418);
         assert_eq!(
             DEFAULT_OBJECT_REFERENCE_PROMPT,
-            "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details.\n{glossary_entry}\n{reference_list}"
+            "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}"
+        );
+        assert_eq!(OLD_OBJECT_REFERENCE_PROMPT.chars().count(), 285);
+        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 675);
+        assert_eq!(
+            DEFAULT_OBJECT_PROFILE_PROMPT,
+            "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\nIf {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply with only the word unspecified.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n{passages}\nOtherwise reply with only this JSON object, filled in:\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\nKeep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
         );
         let s = Settings::default();
         assert_eq!(s.object_reference_prompt, DEFAULT_OBJECT_REFERENCE_PROMPT);
+        assert_eq!(s.object_profile_prompt, DEFAULT_OBJECT_PROFILE_PROMPT);
         assert!(s.auto_expand);
-        assert_eq!(s.auto_expand_mode, "all");
+        // the dropdown's default is Characters (every type with a gender field); a stored All stays
+        assert_eq!(s.auto_expand_mode, "characters");
+        assert_eq!(settings(json!({"interactive_images_auto_expand_mode": "all"})).auto_expand_mode, "all");
         assert!(s.auto_expand_custom_types.is_empty());
         let s = settings(json!({
             "interactive_images_auto_expand": "0",
@@ -9923,7 +10300,7 @@ mod tests {
         assert_eq!(s.auto_expand_custom_types, vec!["item", "place"]);
         // a blank object prompt is the built-in one; an unknown mode is All
         assert_eq!(s.object_reference_prompt, DEFAULT_OBJECT_REFERENCE_PROMPT);
-        assert_eq!(settings(json!({"interactive_images_auto_expand_mode": "nope"})).auto_expand_mode, "all");
+        assert_eq!(settings(json!({"interactive_images_auto_expand_mode": "nope"})).auto_expand_mode, "characters");
         assert_eq!(
             Settings::default().placeholder_text("style_reference"),
             "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
@@ -9976,28 +10353,77 @@ mod tests {
 
     #[test]
     fn auto_expand_filters_by_the_selected_types() {
-        let all = Settings::default();
+        let all = all_types();
         assert!(auto_expand_allows(&all, "character") && auto_expand_allows(&all, "item") && auto_expand_allows(&all, ""));
-        let chars = settings(json!({"interactive_images_auto_expand_mode": "characters"}));
+        // the default, Characters: every type with a gender field (character, titles, nicknames), no other
+        let chars = Settings::default();
         assert!(auto_expand_allows(&chars, "character") && auto_expand_allows(&chars, ""));
-        assert!(!auto_expand_allows(&chars, "item"));
+        assert!(auto_expand_allows(&chars, "titles") && auto_expand_allows(&chars, "nicknames"));
+        assert!(!auto_expand_allows(&chars, "item") && !auto_expand_allows(&chars, "terms") && !auto_expand_allows(&chars, "locations"));
         let custom = settings(json!({"interactive_images_auto_expand_mode": "custom", "interactive_images_auto_expand_custom_types": ["items"]}));
         assert!(auto_expand_allows(&custom, "item") && auto_expand_allows(&custom, "items"));
         assert!(!auto_expand_allows(&custom, "character") && !auto_expand_allows(&custom, "place"));
         let off = settings(json!({"interactive_images_auto_expand": false}));
         assert!(!auto_expand_allows(&off, "character"));
         let entries = expand_entries();
-        assert!(is_object_entry(&entries, "Silver Key") && is_object_entry(&entries, "old mill"));
-        assert!(!is_object_entry(&entries, "Mira") && !is_object_entry(&entries, "Unknown hand-added name"));
+        let types = &Settings::default().entry_types;
+        assert!(is_object_entry(&entries, "Silver Key", types) && is_object_entry(&entries, "old mill", types));
+        assert!(!is_object_entry(&entries, "Mira", types) && !is_object_entry(&entries, "Unknown hand-added name", types));
         assert_eq!(entry_kind(&entries, "Silver Key"), "item");
-        assert!(is_character_kind("Characters") && is_character_kind("") && !is_character_kind("item"));
+        assert!(is_character_kind("Characters", types) && is_character_kind("", types) && !is_character_kind("item", types));
+    }
+
+    fn all_types() -> Settings {
+        settings(json!({"interactive_images_auto_expand_mode": "all"}))
+    }
+
+    #[test]
+    fn a_character_is_an_entry_whose_type_has_a_gender_field() {
+        // a config without Entry Type Configuration: the Glossary Manager's defaults
+        let defaults = Settings::default().entry_types;
+        for kind in ["character", "Character", "characters", "titles", "title", "Nicknames", "nickname", ""] {
+            assert!(is_character_kind(kind, &defaults), "{kind}");
+        }
+        for kind in ["terms", "term", "surnames", "locations", "location", "item", "place"] {
+            assert!(!is_character_kind(kind, &defaults), "{kind}");
+        }
+        // the stored configuration decides: a custom type counts as the user set it, a default can be turned off
+        let cfg = settings(json!({"custom_entry_types": {
+            "character": {"enabled": true, "has_gender": true},
+            "creature": {"enabled": true, "has_gender": true},
+            "ability": {"enabled": true, "has_gender": false},
+            "titles": {"enabled": true, "has_gender": false},
+            "term": {"enabled": true, "has_gender": false},
+        }}));
+        let types = &cfg.entry_types;
+        assert!(is_character_kind("creature", types) && is_character_kind("Creatures", types));
+        assert!(!is_character_kind("ability", types) && !is_character_kind("titles", types));
+        // the legacy `term` key and its plural read alike; a type the configuration does not list is a character only as `character`
+        assert!(!is_character_kind("terms", types) && !is_character_kind("term", types));
+        assert!(!is_character_kind("nicknames", types));
+        // the one object test: an entry of a type without a gender field is an object
+        let entries = vec![
+            entry("creature", "Fenn", "", "", "Fenn: a fox spirit"),
+            entry("ability", "Frostbite", "", "", "Frostbite: a spell"),
+            entry("character", "Mira", "", "female", "Mira: a mage"),
+        ];
+        assert!(!is_object_entry(&entries, "Fenn", types) && is_object_entry(&entries, "Frostbite", types));
+        assert!(!is_object_entry(&entries, "Mira", types));
+        // Characters = every type with the gender field on, so a custom one with it on is expanded
+        let chars = settings(json!({"custom_entry_types": {"creature": {"enabled": true, "has_gender": true}, "ability": {"enabled": true, "has_gender": false}}}));
+        assert_eq!(chars.auto_expand_mode, "characters");
+        assert!(auto_expand_allows(&chars, "creature") && !auto_expand_allows(&chars, "ability"));
+        // Custom ticks types whatever their gender field says
+        let custom = settings(json!({"interactive_images_auto_expand_mode": "custom", "interactive_images_auto_expand_custom_types": ["ability"],
+            "custom_entry_types": {"creature": {"has_gender": true}, "ability": {"has_gender": false}}}));
+        assert!(auto_expand_allows(&custom, "ability") && !auto_expand_allows(&custom, "creature"));
     }
 
     #[test]
     fn the_plan_attaches_mentioned_entries_next_to_a_character_and_respects_the_limit() {
         let entries = expand_entries();
         let refs = References::default();
-        let s = Settings::default();
+        let s = all_types();
         let scene = vec!["Mira".to_string()];
         let (attach, missing) = auto_expand_plan(&entries, &refs, &scene, "Mira holds the silver key near the Old Mill.", &s, 5);
         assert_eq!(attach, vec!["Mira", "Silver Key", "Old Mill"]);
@@ -10016,10 +10442,21 @@ mod tests {
         // an object counts only next to a character; a whole word only
         assert!(auto_expand_plan(&entries, &refs, &[], "the silver key", &s, 5).1.is_empty());
         assert_eq!(auto_expand_plan(&entries, &refs, &scene, "Mira and the silver keys", &s, 5).0, vec!["Mira"]);
-        // the type filter: Characters expands no object (and attaches none)
-        let chars = settings(json!({"interactive_images_auto_expand_mode": "characters"}));
+        // the type filter: Characters (the default) expands no object (and attaches one only when it has a picture)
+        let chars = Settings::default();
         let (attach, missing) = auto_expand_plan(&entries, &refs, &scene, "Mira holds the silver key.", &chars, 5);
         assert_eq!(attach, vec!["Mira"]);
+        assert_eq!(missing, vec![("Mira".to_string(), false)]);
+        let mut with_key = References::default();
+        with_key.characters.push(("Silver Key".into(), vec!["references/key_1.png".into()]));
+        let (attach, missing) = auto_expand_plan(&entries, &with_key, &scene, "Mira holds the silver key.", &chars, 5);
+        assert_eq!(attach, vec!["Mira", "Silver Key"]);
+        assert_eq!(missing, vec![("Mira".to_string(), false)]);
+        // an entry marked "Not a visible thing" is never made again
+        let mut marked = References::default();
+        marked.set_not_visible("Silver Key", true);
+        let (attach, missing) = auto_expand_plan(&entries, &marked, &scene, "Mira holds the silver key.", &s, 5);
+        assert_eq!(attach, vec!["Mira", "Silver Key"]);
         assert_eq!(missing, vec![("Mira".to_string(), false)]);
         // one that has a picture is not made again; an entry known under another spelling is not added twice
         let mut refs = References::default();
@@ -10035,6 +10472,11 @@ mod tests {
     #[test]
     fn an_object_sheet_uses_the_object_prompt_and_an_edited_one_stays() {
         let s = Settings::default();
+        // with its object profile, {character_profile} is filled
+        let profile = "{\"appearance\": {\"shape\": \"long and thin\", \"size\": \"unspecified\", \"materials\": \"silver\"}, \"comment\": \"\"}";
+        let text = reference_request_text_for(&s, "Silver Key", "Silver Key: a key made of silver", profile, &[], None, true);
+        assert!(text.contains("\nAppearance: Shape: long and thin; Materials: silver\n") || text.ends_with("\nAppearance: Shape: long and thin; Materials: silver"), "{text}");
+        assert!(text.contains("It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them."));
         let text = reference_request_text_for(
             &s,
             "Silver Key",
@@ -10047,9 +10489,10 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Art style: Anime illustration\nObject reference sheet of Silver Key: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details.\nSilver Key: a key made of silver\nImage 1: {STYLE_REFERENCE_TEXT}"
+                "Art style: Anime illustration\nObject reference sheet of Silver Key: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.\nSilver Key: a key made of silver\nImage 1: {STYLE_REFERENCE_TEXT}"
             )
         );
+        // no object profile: its line is removed
         assert!(!text.contains("Character reference sheet") && !text.contains("Appearance:"));
         let edited = settings(json!({"interactive_images_object_reference_prompt": "Draw {character_name}: {glossary_entry}"}));
         assert_eq!(
@@ -10072,9 +10515,15 @@ mod tests {
         refs.set_profile_from("Mira", &outfits_profile(), "edited");
         refs.set_profile_from("Hana", "Hana: a knight with short red hair.", "edited");
         refs.save(out).unwrap();
-        let mut ctx = card_ctx(env, s, refs, "text".into(), "fake-image".into(), Some(route), false);
+        let mut ctx = card_ctx(env, s, refs, "gpt-4o-mini".into(), "fake-image".into(), Some(route), false);
         ctx.entries = expand_entries();
         ctx
+    }
+
+    /// The config that sends the text model's requests (the object profile) to `text`.
+    fn text_config(text: &FakeText) -> Value {
+        json!({"use_custom_openai_endpoint": true, "openai_base_url": text.base, "api_key": "test-key", "model": "gpt-4o-mini",
+            "interactive_images_text_model": "gpt-4o-mini"})
     }
 
     fn two_pictures() -> (Vec<(Vec<String>, &'static str)>, Vec<String>) {
@@ -10107,7 +10556,12 @@ mod tests {
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
-        let mut ctx = expand_ctx(&env, out, route, json!({"interactive_images_reference_sheets": 4}));
+        // object types selected (All): the key gets its object profile (text model), then its object sheet
+        let text = fake_text(vec!["{\"appearance\": {\"shape\": \"long and thin\", \"size\": \"unspecified\", \"materials\": \"silver\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}"]).await;
+        let mut cfg = text_config(&text);
+        cfg["interactive_images_reference_sheets"] = json!(4);
+        cfg["interactive_images_auto_expand_mode"] = json!("all");
+        let mut ctx = expand_ctx(&env, out, route, cfg);
         let (pictures, _) = two_pictures();
         let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
         // the Silver Key is in both pictures' references; both characters have one sheet; one request each
@@ -10117,10 +10571,15 @@ mod tests {
         assert_eq!(seen.iter().filter(|(p, _)| p.contains("Object reference sheet of Silver Key")).count(), 1);
         assert_eq!(seen.iter().filter(|(p, _)| p.contains("Character reference sheet of Mira")).count(), 1);
         assert_eq!(seen.iter().filter(|(p, _)| p.contains("Character reference sheet of Hana")).count(), 1);
-        // the object's request has the glossary description and no profile line
+        // the object profile was asked once, with the object profile prompt and the glossary line
+        let asked = text.seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].starts_with("Describe how Silver Key looks, for an illustrator. It is an object, not a person.\n"), "{}", asked[0]);
+        assert!(asked[0].contains("Silver Key: a key made of silver, long and thin"), "{}", asked[0]);
+        // the object's sheet request has the glossary description and its object profile
         let key_request = seen.iter().find(|(p, _)| p.contains("Object reference sheet")).unwrap();
         assert!(key_request.0.contains("Silver Key: a key made of silver, long and thin"), "{}", key_request.0);
-        assert!(!key_request.0.contains("Appearance:"));
+        assert!(key_request.0.contains("\nAppearance: Shape: long and thin; Materials: silver"), "{}", key_request.0);
         assert!(server.peak.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the entries are made together");
         // each has exactly one drawn sheet (Mira's profile plans several: only the first is made), saved in the refs
         for name in ["Mira", "Hana", "Silver Key"] {
@@ -10130,8 +10589,8 @@ mod tests {
         }
         let saved = References::load(out);
         assert_eq!(saved.character_images("Silver Key").1.len(), 1);
-        // the object was never given a profile
-        assert!(saved.profile_text("Silver Key").is_empty());
+        // the object has its object profile, and is not marked
+        assert!(saved.profile_text("Silver Key").contains("long and thin") && !saved.is_not_visible("Silver Key"));
         // both pictures now pick the key's sheet
         for attach in &lists {
             let picked = select_references(&ctx.refs, attach, 5, Some(2));
@@ -10142,6 +10601,321 @@ mod tests {
         let again = ctx.auto_expand(&pictures, 5).await.unwrap();
         assert_eq!(again, lists);
         assert_eq!(server.seen.lock().unwrap().len(), 3);
+        assert_eq!(text.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_object_type_that_is_not_selected_gets_no_sheet_and_no_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(100))).await;
+        let text = fake_text(vec!["unspecified"]).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        // the default, Characters: two pictures at once make Mira and Hana, never the key
+        let mut ctx = expand_ctx(&env, out, route, text_config(&text));
+        let (pictures, _) = two_pictures();
+        let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
+        assert_eq!(lists, vec![vec!["Mira"], vec!["Hana"]]);
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|(p, _)| p.contains("Character reference sheet")));
+        assert!(text.seen.lock().unwrap().is_empty());
+        assert!(lacks_reference_picture(&ctx.refs, "Silver Key") && ctx.refs.profile_text("Silver Key").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_object_profile_of_just_unspecified_is_a_not_a_visible_thing_and_asked_again_by_the_card() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(50))).await;
+        // the first reply is the bare word in quotes with a full stop; the card asks again and gets a real profile
+        let text = fake_text(vec!["\"Unspecified.\"", "{\"appearance\": {\"shape\": \"long and thin\", \"size\": \"unspecified\", \"materials\": \"silver\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}"]).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut cfg = text_config(&text);
+        cfg["interactive_images_auto_expand_mode"] = json!("all");
+        let mut ctx = expand_ctx(&env, out, route, cfg);
+        let pictures = vec![(vec!["Mira".to_string()], "Mira holds the silver key.")];
+        let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
+        // the key is still attached (nothing of it to show), but it got no profile and no sheet, and is marked
+        assert_eq!(lists, vec![vec!["Mira", "Silver Key"]]);
+        assert_eq!(text.seen.lock().unwrap().len(), 1);
+        let drawn = server.seen.lock().unwrap().clone();
+        assert_eq!(drawn.len(), 1, "only Mira's sheet: {:?}", drawn.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
+        assert!(ctx.refs.is_not_visible("Silver Key") && ctx.refs.profile_text("Silver Key").is_empty());
+        assert!(lacks_reference_picture(&ctx.refs, "Silver Key"));
+        // persisted with the other per-entry keys
+        let saved = References::load(out);
+        assert!(saved.is_not_visible("silver  key") && saved.to_json()[NOT_VISIBLE_KEY] == json!(["Silver Key"]));
+        // never made again: the plan leaves it out; a run that names no entries never asks it again
+        let (_, missing) = auto_expand_plan(&ctx.entries, &ctx.refs, &["Mira".to_string()], "Mira holds the silver key.", &ctx.s, 5);
+        assert!(!missing.iter().any(|(n, _)| n == "Silver Key"));
+        let run = RefOptions { names: None, regenerate: false, profile: true, art: true, expand: false };
+        ctx.refs.picked = Some(vec!["Silver Key".to_string()]);
+        let chapters = ctx.chapters.clone();
+        ctx.build_references_with(&chapters, &run).await.unwrap();
+        assert_eq!((text.seen.lock().unwrap().len(), server.seen.lock().unwrap().len()), (1, 1));
+        // its card's own Generate profile asks anyway; a real profile clears the mark
+        let card = RefOptions { names: Some(vec!["Silver Key".to_string()]), regenerate: true, profile: true, art: false, expand: false };
+        let outcome = ctx.build_references_with(&chapters, &card).await.unwrap();
+        assert_eq!(text.seen.lock().unwrap().len(), 2);
+        assert_eq!(outcome.profiles, vec!["Silver Key"]);
+        assert!(!ctx.refs.is_not_visible("Silver Key") && ctx.refs.profile_text("Silver Key").contains("long and thin"));
+        assert!(References::load(out).not_visible.is_empty());
+        // asked again after the mark is cleared by hand (Ask again): marked once more by the bare word
+        ctx.refs.profiles.clear();
+        ctx.refs.set_not_visible("Silver Key", true);
+        assert!(ctx.refs.set_not_visible("silver key", false));
+        assert!(ctx.refs.not_visible.is_empty());
+    }
+
+    #[test]
+    fn unspecified_is_found_only_as_the_bare_word() {
+        for reply in ["unspecified", "Unspecified", " UNSPECIFIED. ", "\"unspecified\"", "'Unspecified.'", "`unspecified`", "\u{201c}unspecified.\u{201d}", "unspecified.\n"] {
+            assert!(object_profile_unspecified(reply), "{reply:?}");
+        }
+        for reply in [
+            "",
+            "unspecified shape",
+            "It is unspecified.",
+            "{\"appearance\": {\"shape\": \"unspecified\"}, \"comment\": \"\"}",
+            "```json\n{\"appearance\": {\"shape\": \"unspecified\", \"size\": \"unspecified\"}, \"comment\": \"\"}\n```",
+            "unspecified, unspecified",
+        ] {
+            assert!(!object_profile_unspecified(reply), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn the_not_a_visible_thing_mark_is_stored_listed_and_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        assert_eq!((NOT_VISIBLE_LABEL, NOT_VISIBLE_CLEAR_LABEL), ("Not a visible thing", "Ask again"));
+        let mut refs = References::default();
+        assert!(refs.set_not_visible("  Silver   Key ", true) && !refs.set_not_visible("silver key", true));
+        assert!(!refs.set_not_visible("", true) && !refs.set_not_visible("Nobody", false));
+        refs.set_not_visible("Old Mill", true);
+        refs.extra.insert("future_key".into(), json!(1));
+        refs.save(out).unwrap();
+        let loaded = References::load(out);
+        assert_eq!(loaded.not_visible, vec!["Silver Key", "Old Mill"]);
+        assert!(loaded.is_not_visible("SILVER KEY") && !loaded.is_not_visible("Mira"));
+        assert_eq!(loaded.extra.get("future_key"), Some(&json!(1)));
+        // a file written by PySide6 (a list of names, odd items dropped)
+        let text = r#"{"version": 1, "characters": {}, "style": [], "profiles": {}, "generated": [], "not_visible": ["Lantern", " ", 3, "Lantern"]}"#;
+        std::fs::write(references_path(out), text).unwrap();
+        assert_eq!(References::load(out).not_visible, vec!["Lantern"]);
+        // Remove character clears the mark too; clearing the last one drops the key
+        let mut refs = References::load(out);
+        assert!(refs.remove_character(out, "lantern"));
+        assert!(refs.not_visible.is_empty() && refs.to_json().get(NOT_VISIBLE_KEY).is_none());
+    }
+
+    #[test]
+    fn gallery_picture_is_the_most_recent_one_that_names_the_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = interactive_dir(out);
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["a_1.png", "b_1.png", "b_2.png", "c_1.webp", "d_1.gif", "e_1.png", "gone.png"] {
+            if f != "gone.png" {
+                std::fs::write(folder.join(f), b"x").unwrap();
+            }
+        }
+        let record = |file: &str, prompt: &str, status: &str| json!({"file": file, "prompt": prompt, "status": status});
+        let progress = json!({"chapters": {
+            "1": {"chapter": 1, "images": [record("a_1.png", "Mira lifts the Silver Key", "completed")]},
+            "3": {"chapter": 3, "images": [
+                record("b_1.png", "the silver key on a table", "completed"),
+                record("b_2.png", "a quiet room", "completed")]},
+            "7": {"chapter": 7, "images": [
+                record("c_1.webp", "Silver Key, close up", "completed"),
+                record("d_1.gif", "silver key animated", "completed"),
+                record("gone.png", "silver key missing file", "completed"),
+                record("e_1.png", "silver keys (a plural is another word)", "completed")]},
+            "9": {"chapter": 9, "images": [record("e_1.png", "the silver key", "failed")]},
+        }});
+        let pick = |name: &str, exclude: &[&str]| {
+            let exclude: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
+            gallery_picture(out, &progress, name, &exclude)
+        };
+        // the highest chapter position wins (a gif, a missing file, a failed record and a longer word do not count)
+        assert_eq!(pick("Silver Key", &[]).as_deref(), Some("c_1.webp"));
+        // the picture being drawn is left out: the next most recent one
+        assert_eq!(pick("silver key", &["c_1.png", "c_1.webp"]).as_deref(), Some("b_1.png"));
+        assert_eq!(pick("silver key", &["C_1.WEBP", "b_1.png"]).as_deref(), Some("a_1.png"));
+        assert_eq!(pick("Silver Key", &["c_1.webp", "b_1.png", "a_1.png"]), None);
+        // a later chapter (after the picture being drawn) counts too; no picture names it: None
+        assert_eq!(pick("Old Mill", &[]), None);
+        assert_eq!(pick("", &[]), None);
+        // in one chapter the higher picture number wins
+        let two = json!({"chapters": {"4": {"chapter": 4, "images": [
+            record("b_1.png", "the lantern glows", "completed"), record("b_2.png", "a lantern again", "completed")]}}});
+        assert_eq!(gallery_picture(out, &two, "Lantern", &[]).as_deref(), Some("b_2.png"));
+    }
+
+    #[test]
+    fn gallery_objects_need_a_scene_character_and_have_no_picture_of_their_own() {
+        let entries = expand_entries();
+        let s = Settings::default();
+        let scene = vec!["Mira".to_string()];
+        let prompt = "Mira holds the silver key near the Old Mill.";
+        let names = |refs: &References, scene: &[String], s: &Settings, attach: &[String]| {
+            gallery_object_names(&entries, refs, scene, prompt, s, attach)
+        };
+        let refs = References::default();
+        assert_eq!(names(&refs, &scene, &s, &["Mira".into()]), vec!["Silver Key", "Old Mill"]);
+        // an object counts only next to a character
+        assert!(names(&refs, &[], &s, &[]).is_empty());
+        // Auto Expand off: no gallery picture either
+        let off = settings(json!({"interactive_images_auto_expand": false}));
+        assert!(names(&refs, &scene, &off, &[]).is_empty());
+        // your own image or a sheet wins: it is attached, never a gallery picture
+        let mut own = References::default();
+        own.characters.push(("Silver Key".into(), vec!["references/key.png".into()]));
+        assert_eq!(names(&own, &scene, &s, &["Mira".into(), "Silver Key".into()]), vec!["Old Mill"]);
+        assert_eq!(names(&own, &scene, &s, &["Mira".into()]), vec!["Old Mill"]);
+        // a selected object type gets its own sheet, not a gallery picture
+        let custom = settings(json!({"interactive_images_auto_expand_mode": "custom", "interactive_images_auto_expand_custom_types": ["item"]}));
+        assert_eq!(names(&refs, &scene, &custom, &[]), vec!["Old Mill"]);
+        assert!(names(&refs, &scene, &all_types(), &[]).is_empty());
+        // "Not a visible thing": no gallery picture
+        let mut marked = References::default();
+        marked.set_not_visible("old mill", true);
+        assert_eq!(names(&marked, &scene, &s, &[]), vec!["Silver Key"]);
+        // a character is no object
+        assert!(gallery_object_names(&entries, &refs, &scene, "Mira and Hana", &s, &[]).is_empty());
+    }
+
+    #[test]
+    fn gallery_pictures_take_the_slots_after_the_characters_before_the_art_style() {
+        let mut refs = References::default();
+        refs.characters.push(("Mira".into(), vec!["references/mira_1.png".into(), "references/mira_2.png".into()]));
+        refs.style = vec!["references/style_1.png".into()];
+        let extra = vec![("Silver Key".to_string(), "Glossarion_ch003_1.png".to_string())];
+        let scene = vec!["Mira".to_string()];
+        let picked = select_references_with(&refs, &scene, 5, None, &extra);
+        let files: Vec<&str> = picked.iter().map(|(_, f)| f.as_str()).collect();
+        assert_eq!(files, vec!["references/mira_1.png", "references/mira_2.png", "Glossarion_ch003_1.png", "references/style_1.png"]);
+        assert_eq!(picked[2].0.as_deref(), Some("Silver Key"));
+        // one slot after the characters' first pictures: the gallery picture comes before the art style
+        let picked = select_references_with(&refs, &scene, 3, Some(1), &extra);
+        assert_eq!(picked.len(), 3);
+        assert_eq!(picked[2].1, "Glossarion_ch003_1.png");
+        // no slot left: the gallery picture is dropped, never a character's
+        assert_eq!(select_references_with(&refs, &scene, 2, None, &extra).len(), 2);
+        assert_eq!(select_references(&refs, &scene, 5, None).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_gallery_attaches_the_most_recent_picture_of_an_object_without_a_sheet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = interactive_dir(out);
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["Glossarion_ch002_1.png", "Glossarion_ch005_1.png", "Glossarion_ch005_2.png"] {
+            std::fs::write(folder.join(f), b"x").unwrap();
+        }
+        let server = fake_images(Some(std::time::Duration::from_millis(10))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({}));
+        let record = |file: &str, prompt: &str| json!({"file": file, "prompt": prompt, "status": "completed"});
+        ctx.progress = json!({"chapters": {
+            "2": {"chapter": 2, "images": [record("Glossarion_ch002_1.png", "the silver key")]},
+            "5": {"chapter": 5, "images": [record("Glossarion_ch005_1.png", "Mira and the Silver Key"), record("Glossarion_ch005_2.png", "Silver Key on a shelf")]},
+        }});
+        let scene = vec!["Mira".to_string()];
+        let attach = vec!["Mira".to_string()];
+        let found = ctx.gallery(&scene, "Mira holds the silver key.", &attach, &[], "ch 9 image 1: ");
+        assert_eq!(found, vec![("Silver Key".to_string(), "Glossarion_ch005_2.png".to_string())]);
+        // the picture being drawn is left out: the other picture of that chapter
+        let found = ctx.gallery(&scene, "Mira holds the silver key.", &attach, &["Glossarion_ch005_2.png".to_string()], "");
+        assert_eq!(found[0].1, "Glossarion_ch005_1.png");
+        // no gallery picture names it: only the glossary text
+        assert!(ctx.gallery(&scene, "Mira stands by the old mill.", &attach, &[], "").is_empty());
+        // your own image of the object wins over a gallery picture
+        ctx.refs.characters.push(("Silver Key".into(), vec!["references/key.png".into()]));
+        assert!(ctx.gallery(&scene, "Mira holds the silver key.", &["Mira".into(), "Silver Key".into()], &[], "").is_empty());
+    }
+
+    #[test]
+    fn the_first_pass_object_sheet_default_migrates_and_an_edited_one_stays() {
+        let key = "interactive_images_object_reference_prompt";
+        let old = json!({ key: OLD_OBJECT_REFERENCE_PROMPT });
+        let cfg = old.as_object().unwrap();
+        // read as the new default at once, written back by the stored migration
+        assert_eq!(Settings::from_map(cfg).object_reference_prompt, DEFAULT_OBJECT_REFERENCE_PROMPT);
+        let updates = stored_prompt_migration(cfg);
+        assert_eq!(updates[key], DEFAULT_OBJECT_REFERENCE_PROMPT);
+        let mut after = cfg.clone();
+        after.extend(updates);
+        assert!(stored_prompt_migration(&after).get(key).is_none());
+        assert_eq!(upgrade_prompt(key, OLD_OBJECT_REFERENCE_PROMPT.to_string()), DEFAULT_OBJECT_REFERENCE_PROMPT);
+        // an edited text is never touched, and the object profile prompt is new: its default on first load
+        let edited = json!({ key: format!("{OLD_OBJECT_REFERENCE_PROMPT}\nMine.") });
+        assert!(stored_prompt_migration(edited.as_object().unwrap()).get(key).is_none());
+        assert_eq!(
+            Settings::from_map(edited.as_object().unwrap()).object_reference_prompt,
+            format!("{OLD_OBJECT_REFERENCE_PROMPT}\nMine.")
+        );
+        let old_config = json!({"interactive_images_profile_prompt": DEFAULT_PROFILE_PROMPT, "interactive_images_auto_expand_mode": "all"});
+        let s = Settings::from_map(old_config.as_object().unwrap());
+        assert_eq!(s.object_profile_prompt, DEFAULT_OBJECT_PROFILE_PROMPT);
+        assert_eq!(s.auto_expand_mode, "all");
+        let mine = settings(json!({"interactive_images_object_profile_prompt": "Look at {character_name}: {passages}"}));
+        assert_eq!(object_profile_request_text(&mine, "Lantern", "", &["a".into(), "b".into()]), "Look at Lantern: a\nb");
+    }
+
+    #[test]
+    fn the_object_profile_request_fills_its_placeholders_and_drops_an_empty_glossary_line() {
+        let s = Settings::default();
+        let text = object_profile_request_text(&s, "Silver Key", "Silver Key: a key", &["The silver key shone.".into(), "She took the key.".into()]);
+        assert!(text.starts_with("Describe how Silver Key looks, for an illustrator. It is an object, not a person.\nIf Silver Key is not something that can be seen"));
+        assert!(text.contains("\nSilver Key: a key\nPassages from the novel that mention Silver Key:\nThe silver key shone.\nShe took the key.\nOtherwise reply with only this JSON object"));
+        assert!(!text.contains('{') || text.contains("{\"appearance\""));
+        let bare = object_profile_request_text(&s, "Silver Key", "", &[]);
+        assert!(!bare.contains("Silver Key: a key") && bare.contains("reply with only the word unspecified.\nPassages from the novel"));
     }
 
     #[tokio::test]
@@ -10167,12 +10941,12 @@ mod tests {
         let mut ctx = expand_ctx(&env, out, route, json!({}));
         let (pictures, _) = two_pictures();
         let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
-        assert_eq!(lists, vec![vec!["Mira", "Silver Key"], vec!["Hana", "Silver Key"]]);
-        for name in ["Mira", "Hana", "Silver Key"] {
+        assert_eq!(lists, vec![vec!["Mira"], vec!["Hana"]]);
+        for name in ["Mira", "Hana"] {
             assert!(lacks_reference_picture(&ctx.refs, name));
         }
         // the failure is in the log once per entry, and a second ask makes no request
-        assert_eq!(ctx.expanded.len(), 3);
+        assert_eq!(ctx.expanded.len(), 2);
         let before = ctx.expanded.clone();
         let again = ctx.auto_expand(&pictures, 5).await.unwrap();
         assert_eq!(again, lists);
@@ -10236,18 +11010,23 @@ mod tests {
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
-        let mut ctx = expand_ctx(
-            &env,
-            out,
-            route,
-            json!({"interactive_images_auto_expand_mode": "custom", "interactive_images_auto_expand_custom_types": ["place"]}),
-        );
+        let text = fake_text(vec!["{\"appearance\": {\"shape\": \"long and thin\", \"size\": \"unspecified\", \"materials\": \"silver\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}"]).await;
+        let mut cfg = text_config(&text);
+        cfg["interactive_images_auto_expand_mode"] = json!("custom");
+        cfg["interactive_images_auto_expand_custom_types"] = json!(["place"]);
+        let mut ctx = expand_ctx(&env, out, route, cfg);
         let pictures = vec![(vec!["Mira".to_string()], "Mira holds the silver key in the old mill.")];
         let lists = ctx.auto_expand(&pictures, 5).await.unwrap();
         // the scene's own characters are always attached; only the Place is of a selected type, so only it is made
         assert_eq!(lists, vec![vec!["Mira", "Old Mill"]]);
         let seen = server.seen.lock().unwrap().clone();
         assert!(seen.is_empty() || seen.iter().all(|(p, _)| p.contains("Old Mill")), "{:?}", seen);
+        // the Place got its object profile, then its object sheet; the key got neither (its type is not selected)
+        let asked = text.seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("Describe how Old Mill looks"), "{}", asked[0]);
+        assert_eq!(seen.len(), 1);
+        assert!(lacks_reference_picture(&ctx.refs, "Silver Key") && ctx.refs.profile_text("Silver Key").is_empty());
     }
 
     #[tokio::test]
