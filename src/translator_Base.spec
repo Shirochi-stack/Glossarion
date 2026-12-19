@@ -1430,9 +1430,11 @@ for _name in _STDLIB_PACKAGES:
     hiddenimports.extend(collect_submodules(
         _name, filter=lambda n: not any(part in ('test', 'tests', 'idle_test') for part in n.split('.'))))
 
-# numpy, Pillow and packaging complete (the packages are resolved against these exact versions)
+# numpy, Pillow and packaging complete (the packages are resolved against these exact versions). numpy.f2py too:
+# SciPy's vendored array_api_compat (qa_truncation: scikit-learn) clones numpy with getattr(numpy, name) for every
+# name in dir(numpy), and numpy imports its lazy f2py submodule on that getattr.
 def _not_tests(name):
-    return not any(part in ('tests', 'f2py', 'distutils', '_pyinstaller', 'conftest') for part in name.split('.'))
+    return not any(part in ('tests', 'distutils', '_pyinstaller', 'conftest') for part in name.split('.'))
 for _package in ('numpy', 'PIL', 'packaging'):
     hiddenimports.extend(collect_submodules(_package, filter=_not_tests))
 
@@ -1540,9 +1542,8 @@ excludes = [
     '_soundfile_data',
     'librosa', 'librosa.*',
 	
-	# Fix numpy source directory issue
-    'numpy.f2py',
-    'numpy.f2py.*',
+	# Fix numpy source directory issue (numpy.f2py stays: see "numpy, Pillow and packaging complete" above)
+    'numpy.f2py.tests',
     'numpy.tests',
     'numpy.distutils',
     'numpy.distutils.*',

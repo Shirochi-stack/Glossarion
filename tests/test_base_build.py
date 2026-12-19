@@ -101,9 +101,15 @@ def test_base_ships_the_manga_scripts_and_the_local_voice_but_not_their_librarie
                    "scipy", "matplotlib", "onnx"):
         assert module in excludes, module
     # what a downloaded package needs from the standard library / numpy stays
-    for module in ("unittest", "doctest", "numpy.testing", "pdb", "manga_integration", "manga_translator"):
+    # (numpy.f2py: SciPy's array_api_compat getattr()s every name in dir(numpy), the lazy f2py submodule included)
+    for module in ("unittest", "doctest", "numpy.testing", "numpy.f2py", "numpy.f2py.*", "pdb", "manga_integration",
+                   "manga_translator"):
         assert module not in excludes, module
     assert "getattr(sys, 'stdlib_module_names', ())" in text and "collect_submodules(_package, filter=_not_tests)" in text
+    namespace: dict = {}
+    exec(text[text.index("def _not_tests"):text.index("for _package in ('numpy', 'PIL', 'packaging')")], namespace)
+    assert namespace["_not_tests"]("numpy.f2py.f2py2e") and namespace["_not_tests"]("numpy.f2py._backends")
+    assert not namespace["_not_tests"]("numpy.f2py.tests.test_kind") and not namespace["_not_tests"]("numpy.tests")
 
 
 def test_base_writes_its_pins_and_ships_the_metadata():
