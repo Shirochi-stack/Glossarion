@@ -96,7 +96,7 @@ _PATTERNS: dict[str, str] = {
     "root": r"output|library|inbox|chats|payloads|logs|[0-9a-fA-F]{12}",
     "pool": "|".join(KEY_POOLS),
     "shelf": r"progress|completed",
-    "book_tab": r"overview|chapters|glossary|output|images",
+    "book_tab": r"overview|chapters|glossary|output|images|update",
     "reader_mode": r"translated|original|bilingual",
     "glossary_tab": r"editor|general|balanced|minimal|refinement",
 }

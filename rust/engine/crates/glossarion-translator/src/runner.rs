@@ -635,6 +635,16 @@ impl JobEngine {
         crate::source_update::plan_update(&self.progress, book, new_path, !self.is_idle())
     }
 
+    /// The "+ Update EPUB" tab's panels: the Current panel alone (`new_path` None) or both panels
+    /// and the plan for a picked file. Nothing changes.
+    pub fn compare_source_update(&self, book: &BookRecord, new_path: Option<&str>) -> Result<crate::source_update::Comparison, crate::source_update::UpdateRefused> {
+        self.check_book_source_idle(book, crate::source_check::Hashing::Cached);
+        match new_path {
+            None => crate::source_update::current_files(&self.progress, book),
+            Some(p) => crate::source_update::compare_update(&self.progress, book, p, !self.is_idle()),
+        }
+    }
+
     /// "🔄 Update EPUB…": the old source kept as `.bak`, the new file copied in under its name, the
     /// chapter rows following its spine. Logged.
     pub fn apply_source_update(&self, book: &BookRecord, new_path: &str) -> Result<crate::source_update::UpdateResult, crate::source_update::UpdateRefused> {

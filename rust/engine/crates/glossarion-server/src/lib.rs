@@ -318,6 +318,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/library/book/{id}", delete(delete_book))
         .route("/api/library/update-source/plan", post(plan_source_update))
         .route("/api/library/update-source/apply", post(apply_source_update))
+        .route("/api/library/update-source/compare", post(compare_source_update))
         .route("/api/epub/preview", get(epub_preview))
         .route("/api/epub/asset", get(epub_asset))
         .route("/api/glossary", get(get_glossary))
@@ -2283,6 +2284,31 @@ async fn plan_source_update(State(st): State<AppState>, headers: HeaderMap, Json
             None => Ok(json!({ "ok": true, "source_path": book.source_path })),
         },
         Some(new_path) => jobs.plan_source_update(&book, &new_path).map(|plan| json!({ "ok": true, "plan": plan })),
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(refused)) => err_resp(StatusCode::CONFLICT, refused.0),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// The Progress Manager's "+ Update EPUB" tab (`source_update::compare_update`): the Current panel
+/// alone (no `new_path`) or both panels, their counts and the plan for the picked file. Nothing
+/// changes. A refusal answers 409 with the text to show.
+async fn compare_source_update(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<UpdateSourceBody>) -> Response {
+    use glossarion_translator::source_update as su;
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let book = match st.db.get_book(&body.book) {
+        Ok(Some(b)) => b,
+        _ => return err_resp(StatusCode::CONFLICT, su::REFUSE_NO_BOOK),
+    };
+    let jobs = st.jobs.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let new_path = body.new_path.filter(|p| !p.trim().is_empty());
+        jobs.compare_source_update(&book, new_path.as_deref()).map(|comparison| json!({ "ok": true, "comparison": comparison }))
     })
     .await;
     match res {

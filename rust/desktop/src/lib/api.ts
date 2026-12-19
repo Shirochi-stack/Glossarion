@@ -137,6 +137,44 @@ export interface SourceUpdatePlan {
   text: string;
 }
 
+/** "" (a Current row before a pick), new (green), overwritten (orange), deleted (red), unchanged. */
+export type SourceUpdateFileStatus = "" | "new" | "overwritten" | "deleted" | "unchanged";
+
+/** One HTML/XHTML file of a "+ Update EPUB" panel (engine `source_update::FileRow`). */
+export interface SourceUpdateFileRow {
+  /** The spine href. */
+  name: string;
+  status: SourceUpdateFileStatus;
+  /** The matched file's href on the other side ("" when none). */
+  counterpart: string;
+  /** The current chapter's status ("" when not started). */
+  translation: string;
+  /** Spine index. */
+  position: number;
+}
+
+/** The "+ Update EPUB" tab's two panels (engine `source_update::Comparison`). */
+export interface SourceUpdateComparison {
+  source_path: string;
+  new_path: string;
+  output_dir: string;
+  current: SourceUpdateFileRow[];
+  after: SourceUpdateFileRow[];
+  /** The plan Update applies (null before a file is picked). */
+  plan: SourceUpdatePlan | null;
+  new: number;
+  overwritten: number;
+  deleted: number;
+  unchanged: number;
+  overwritten_translated: number;
+  /** "N new · N overwritten · N deleted · N unchanged" ("" before a pick). */
+  counts_text: string;
+  /** The orange warning line ("" when nothing is overwritten). */
+  warning_text: string;
+  /** The one confirmation before Update. */
+  confirm_text: string;
+}
+
 export interface SourceUpdateResult {
   plan: SourceUpdatePlan;
   backup_path: string;
@@ -1716,6 +1754,16 @@ export class Api {
       "/api/library/update-source/apply",
       { method: "POST", body: JSON.stringify({ book, new_path: newPath }) },
     );
+  /**
+   * The Progress Manager's "+ Update EPUB" tab: with no `newPath` the Current panel alone; with one,
+   * both panels, their counts and the plan Update applies. Nothing changes. A refusal throws an
+   * ApiError (409) whose message is the text to show.
+   */
+  compareSourceUpdate = (book: string, newPath?: string) =>
+    this.request<{ ok: boolean; comparison: SourceUpdateComparison }>("/api/library/update-source/compare", {
+      method: "POST",
+      body: JSON.stringify({ book, ...(newPath ? { new_path: newPath } : {}) }),
+    });
   importPaths = (paths: string[], bookId?: string) =>
     this.request<{ imported: string[]; skipped: string[]; errors: string[]; selected_path?: string }>("/api/library/import", {
       method: "POST",

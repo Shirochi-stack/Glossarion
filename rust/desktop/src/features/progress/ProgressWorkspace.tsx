@@ -6,10 +6,13 @@ import type { ProgressChapter, ProgressFileData, ProgressView, SdlxliffSegment }
 import { revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
+import { canUpdateEpub } from "../library/UpdateEpub";
 import { SdlxliffReviewModal } from "./SdlxliffReviewModal";
+import { HALGAKOS_ICON, UPDATE_TAB_TITLE, UpdateEpubTab } from "./UpdateEpubTab";
 
 type Filter = "all" | "completed" | "ignored" | "refined" | "glossary" | "failed" | "pending";
 type EditorMode = "notepad" | "bilingual" | "raw";
+type PmTab = "translation" | "update";
 
 const VIRTUALIZE_THRESHOLD = 100;
 const CHAPTER_ROW_HEIGHT = 58;
@@ -204,13 +207,19 @@ export function ProgressWorkspace() {
   const [editorError, setEditorError] = useState<string | null>(null);
 
   const progressTarget = progressBookPath || activeBookPath;
-  const activeFolder = useMemo(
+  const progressBook = useMemo(
     () =>
       books.find(
         (b) => b.path === progressTarget || b.source_path === progressTarget || b.output_folder === progressTarget,
-      )?.output_folder,
+      ),
     [books, progressTarget],
   );
+  const activeFolder = progressBook?.output_folder;
+  // "📖 Translation" / "+ Update EPUB" (EPUB books only). The Update EPUB tab builds on first open.
+  const [pmTab, setPmTab] = useState<PmTab>("translation");
+  const [updateTabOpened, setUpdateTabOpened] = useState(false);
+  const hasUpdateTab = canUpdateEpub(progressBook);
+  const tab: PmTab = hasUpdateTab ? pmTab : "translation";
 
   const loadSeqRef = useRef(0);
   const lastFolderRef = useRef<string | undefined>(undefined);
@@ -492,6 +501,45 @@ export function ProgressWorkspace() {
 
   return (
     <div className="flex h-full flex-col bg-canvas">
+      {hasUpdateTab && (
+        <div role="tablist" aria-label="Progress Manager tabs" className="flex items-end gap-1 border-b border-hairline px-7 pt-2.5">
+          {([
+            ["translation", "📖 Translation"],
+            ["update", UPDATE_TAB_TITLE],
+          ] as Array<[PmTab, string]>).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              onClick={() => {
+                if (id === "update") setUpdateTabOpened(true);
+                setPmTab(id);
+              }}
+              className={`-mb-px flex items-center gap-1.5 rounded-t-[8px] border px-3.5 py-1.5 text-[12.5px] font-medium transition-colors ${
+                tab === id
+                  ? "border-hairline border-b-[var(--canvas)] bg-canvas text-fg"
+                  : "border-transparent text-muted hover:text-fg"
+              }`}
+            >
+              {id === "update" && <img src={HALGAKOS_ICON} alt="" aria-hidden="true" className="h-4 w-4 object-contain" draggable={false} />}
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      {tab === "update" && api && progressBook && (
+        <header className="border-b border-hairline px-7 py-4">
+          <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-fg">Progress Manager</h1>
+          <div className="mt-0.5 truncate text-[12.5px] text-muted">{progressBook.source_path || progressBook.path}</div>
+        </header>
+      )}
+      {updateTabOpened && api && hasUpdateTab && progressBook && (
+        <div className={tab === "update" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <UpdateEpubTab key={progressBook.id} api={api} book={progressBook} statusLabel={formatChapterStatus} />
+        </div>
+      )}
+      <div className={tab === "translation" ? "contents" : "hidden"}>
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-7 py-4">
         <div>
           <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-fg">Progress Manager</h1>
@@ -797,6 +845,7 @@ export function ProgressWorkspace() {
             )}
           </div>
         )}
+      </div>
       </div>
 
       {/* Full SDLXLIFF Source -> Output Review Modal */}

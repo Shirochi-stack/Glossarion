@@ -3,8 +3,9 @@
 Layout: the shell's app bar (title = book name, ⋯ menu), a sticky summary strip
 (title · ``ProgressBar`` completed/total excluding skipped · "Mode: Text" · while a
 job for this book runs "⏳ Translating · 12/48" with Stop) and ``Tabs``
-**Overview · Chapters · Glossary · Output** (``?tab=`` deep links; ``?filter=`` a
-Chapters status group).
+**Overview · Chapters · Glossary · Images · + Update EPUB · Output** (``?tab=`` deep links; ``?filter=`` a
+Chapters status group). "+ Update EPUB" (``update_tab``, the desktop Progress Manager's Update EPUB tab) is there
+for EPUB books only.
 
 Data (all on the io pool): book details from ``library_core.load_book_details``
 (phase ``preview`` first, then ``full``), Chapters from ``progress_core``, Glossary
@@ -48,7 +49,7 @@ from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.master_detail import MASTER_WIDTH
 from glossarion_mobile.ui.library import progress_model as pm
 from glossarion_mobile.ui.library.common import LibraryContext, icon_button, mode_badge
-from glossarion_mobile.ui.library.update_epub import update_epub_flow
+from glossarion_mobile.ui.library.update_epub import TAB_TITLE as UPDATE_TAB_TITLE, update_epub_flow
 from glossarion_mobile.ui.screens.base import Screen
 
 __all__ = ["BOOK_TABS", "BookPageScreen", "GLOSSARY_RUN_KINDS", "TRANSLATION_RUN_KINDS", "job_for_book",
@@ -59,11 +60,14 @@ log = logging.getLogger("glossarion.library.ui")
 #: "images" (Interactive Images) is appended, so the earlier indices and ``?tab=`` links keep working
 #: tabs are addressed by name (route ``tab=``, ``tab_index``), so the order is free: Images before Output (owner,
 #: 2026-12-05), the steps in the order they run
-BOOK_TABS = ("overview", "chapters", "glossary", "images", "output")
+#: "update" (+ Update EPUB, EPUB books only) follows Images: the 4th of the Progress Manager's tabs, as on the desktop
+BOOK_TABS = ("overview", "chapters", "glossary", "images", "update", "output")
 #: Tabs beside the Overview pane on wide screens (master-detail).
 WIDE_TABS = BOOK_TABS[1:]
 _TAB_LABELS = {"overview": "Overview", "chapters": "Chapters", "glossary": "Glossary", "output": "Output",
-               "images": "Images"}
+               "images": "Images", "update": UPDATE_TAB_TITLE}
+#: the Halgakos beside "+ Update EPUB" (the desktop tab's halgakos.ico)
+UPDATE_TAB_ICON = 18
 
 #: Hotfix 1 issue 7: the translation runs and the glossary runs (job kinds) that Chapters › Run translation and
 #: Run QA scan wait for - while one of them runs (any book: jobs run one at a time) or is queued for this book.
@@ -187,6 +191,7 @@ class BookPageScreen(Screen):
         from glossarion_mobile.ui.library.images_tab import ImagesTab
         from glossarion_mobile.ui.library.output_tab import OutputTab
         from glossarion_mobile.ui.library.overview_tab import OverviewTab
+        from glossarion_mobile.ui.library.update_tab import UpdateEpubTab
 
         self.overview = OverviewTab(self)
         self.chapters = ChaptersTab(self, initial_filter=self.initial_filter,
@@ -194,6 +199,7 @@ class BookPageScreen(Screen):
         self.glossary_tab = GlossaryTab(self)
         self.output = OutputTab(self)
         self.images_tab = ImagesTab(self)
+        self.update_tab = UpdateEpubTab(self)
 
     # ---- app bar ---------------------------------------------------------------------------------
 
@@ -293,6 +299,8 @@ class BookPageScreen(Screen):
         self.tab_bodies = {"overview": self.overview.build(), "chapters": self.chapters.build(),
                            "glossary": self.glossary_tab.build(), "output": self.output.build(),
                            "images": self.images_tab.build()}
+        if self.update_tab.offered:
+            self.tab_bodies["update"] = self.update_tab.build()
         self.layout_slot = ft.Container(expand=True, key="book-layout")
         self._arrange(surface.is_wide(self.ctx.page), self.initial_tab)
         return ft.Column([self.strip, self.layout_slot], spacing=0, expand=True)
@@ -301,7 +309,7 @@ class BookPageScreen(Screen):
         """Tabs over the whole width (phone, tablet) or the Overview pane + the other tabs (wide)."""
         self.wide = bool(wide)
         self.layout_builds += 1
-        self.tab_names = WIDE_TABS if self.wide else BOOK_TABS
+        self.tab_names = tuple(name for name in (WIDE_TABS if self.wide else BOOK_TABS) if name in self.tab_bodies)
         if tab not in self.tab_names:
             tab = self.tab_names[0]
         # The first build keeps the U5 keys; a re-arrangement gets fresh ones (Flet freezes a subtree
@@ -314,7 +322,7 @@ class BookPageScreen(Screen):
             on_change=self._on_tab,
             expand=True,
             content=ft.Column([
-                ft.TabBar(tabs=[ft.Tab(label=_TAB_LABELS[name]) for name in self.tab_names],
+                ft.TabBar(tabs=[self._tab(name) for name in self.tab_names],
                           scrollable=self.ctx.text_scale >= tokens.COMPACT_TEXT_SCALE, key=f"book-tabbar{suffix}"),
                 ft.TabBarView(controls=[self.tab_bodies[name] for name in self.tab_names], expand=True,
                               key=f"book-tabview{suffix}"),
@@ -329,6 +337,19 @@ class BookPageScreen(Screen):
         else:
             self.layout_slot.content = self.tabs
 
+    @staticmethod
+    def _tab(name: str) -> ft.Tab:
+        if name == "update":
+            from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
+
+            # the Halgakos beside the title (an ``icon`` would stack above it and make the bar taller)
+            return ft.Tab(key="book-tab-update", label=ft.Row([
+                ft.Image(src=HALGAKOS_AVATAR, width=UPDATE_TAB_ICON, height=UPDATE_TAB_ICON, semantics_label="Halgakos",
+                         gapless_playback=True),
+                ft.Text(_TAB_LABELS[name]),
+            ], spacing=6, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        return ft.Tab(label=_TAB_LABELS[name])
+
     def _overview_columns(self, size_class: Any) -> bool:
         from glossarion_mobile.ui.library.overview_tab import two_columns
 
@@ -340,6 +361,7 @@ class BookPageScreen(Screen):
         leaving the wide layout from it). The Overview uses two columns on a large phone in landscape."""
         if getattr(self, "layout_slot", None) is not None:
             self.overview.apply_layout(size_class)
+            self.update_tab.apply_layout(size_class)
         wide = is_wide(size_class)
         if getattr(self, "layout_slot", None) is None or wide == self.wide:
             return
@@ -374,6 +396,8 @@ class BookPageScreen(Screen):
             self.ctx.spawn(self.output.reload())
         if tab == "images" and self.images is None:
             self.ctx.spawn(self.reload_images())
+        if tab == "update":
+            self.update_tab.enter()
 
     # ---- lifecycle ---------------------------------------------------------------------------------------
 
@@ -419,6 +443,8 @@ class BookPageScreen(Screen):
                 pass
         self._unsubs = []
         self.chapters.dispose()
+        if getattr(self, "update_tab", None) is not None:
+            self.update_tab.dispose()
 
     async def load(self) -> None:
         await self.reload_details("preview")
@@ -431,6 +457,8 @@ class BookPageScreen(Screen):
             await self.output.reload()
         if self.initial_tab == "images":
             await self.reload_images()
+        if self.initial_tab == "update" and "update" in self.tab_index:
+            await self.update_tab.load()
 
     async def _tick(self) -> None:
         """2 s poll: a changed workspace signature refreshes the rows (read-only); the details (EPUB
@@ -492,6 +520,8 @@ class BookPageScreen(Screen):
                 await self.reload_glossary()
             if getattr(self, "images", None) is not None:
                 await self.reload_images(force=True)
+            if getattr(self, "update_tab", None) is not None:
+                self.update_tab.refresh()
             await self.service.refresh(reason="book page")
         finally:
             self._full_refreshing = False
@@ -795,15 +825,17 @@ class BookPageScreen(Screen):
             return "Metadata translation is not available in this session"
         return None
 
-    async def update_epub(self) -> Any:
-        """⋯ › 🔄 Update EPUB…: a newer source EPUB (any name) for this book (``update_epub_flow``), then this
-        page's views are rebuilt from the new file (a fresh Progress Manager view, not a refresh of the old one's
-        spine) and the Library rescans."""
-        async def rebuilt(_result: Any) -> None:
-            self.progress = None
-            await self.full_refresh()
+    async def source_updated(self, _result: Any = None) -> None:
+        """After Update EPUB: this page's views are rebuilt from the new file (a fresh Progress Manager view, not a
+        refresh of the old one's spine) and the Library rescans."""
+        self.progress = None
+        await self.full_refresh()
 
-        return await update_epub_flow(self.ctx, self.book, output_dir=self.workspace or None, on_updated=rebuilt)
+    async def update_epub(self) -> Any:
+        """Update EPUB in one go (``update_epub_flow``: picker, summary, apply), then ``source_updated``. The
+        "+ Update EPUB" tab is the page's entry point; this is the same flow without the panels."""
+        return await update_epub_flow(self.ctx, self.book, output_dir=self.workspace or None,
+                                      on_updated=self.source_updated)
 
     async def share(self) -> bool:
         """⋯ › ↗ Share: the book's file to another app (``LibraryContext.share_books``, as the card ⋯)."""
