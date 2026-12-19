@@ -1,4 +1,4 @@
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import { ConfirmModal } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { Api, BookCard, SourceUpdatePlan } from "../../lib/api";
@@ -28,18 +28,47 @@ function parentFolder(path: string): string | undefined {
   return i > 0 ? path.slice(0, i) : undefined;
 }
 
-function errorText(e: unknown): string {
+/** The file picker for the new EPUB (EPUB filter, opening in the source's folder); "" when cancelled. */
+export async function pickNewEpub(book: BookCard): Promise<string> {
+  const picked = await pickPaths({
+    title: UPDATE_EPUB_PICK_TITLE,
+    filters: [{ name: "EPUB", extensions: ["epub"] }],
+    defaultPath: parentFolder(book.source_path || book.path),
+  });
+  return picked[0] ?? "";
+}
+
+export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
 /**
  * The Update EPUB flow: `start(book)` checks the refusals, opens the file picker, shows the summary
- * with Update / Cancel and applies it; `dialogs` renders its windows.
+ * with Update / Cancel and applies it; `dialogs` renders its windows. The "+ Update EPUB" tab picks
+ * and compares itself, then calls `confirm(book, plan, text)` for the same Update / Cancel window
+ * and `warn(text)` for a refusal.
  */
-export function useUpdateEpub(api: Api | null | undefined): { start: (book: BookCard) => void; dialogs: ReactNode } {
+export function useUpdateEpub(
+  api: Api | null | undefined,
+  onApplied?: (book: BookCard) => void,
+): {
+  start: (book: BookCard) => void;
+  confirm: (book: BookCard, plan: SourceUpdatePlan, text?: string) => void;
+  warn: (text: string) => void;
+  busy: boolean;
+  dialogs: ReactNode;
+} {
+  const onAppliedRef = useRef(onApplied);
+  onAppliedRef.current = onApplied;
   const [notice, setNotice] = useState<{ kind: "warn" | "info"; text: string } | null>(null);
-  const [pending, setPending] = useState<{ book: BookCard; plan: SourceUpdatePlan } | null>(null);
+  const [pending, setPending] = useState<{ book: BookCard; plan: SourceUpdatePlan; text?: string } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const ask = useCallback(
+    (book: BookCard, plan: SourceUpdatePlan, text?: string) => setPending({ book, plan, text }),
+    [],
+  );
+  const warn = useCallback((text: string) => setNotice({ kind: "warn", text }), []);
 
   const start = useCallback(
     (book: BookCard) => {
@@ -51,13 +80,7 @@ export function useUpdateEpub(api: Api | null | undefined): { start: (book: Book
           setNotice({ kind: "warn", text: errorText(e) });
           return;
         }
-        const src = book.source_path || book.path;
-        const picked = await pickPaths({
-          title: UPDATE_EPUB_PICK_TITLE,
-          filters: [{ name: "EPUB", extensions: ["epub"] }],
-          defaultPath: parentFolder(src),
-        });
-        const newPath = picked[0];
+        const newPath = await pickNewEpub(book);
         if (!newPath) return;
         try {
           const res = await api.planSourceUpdate(book.id, newPath);
@@ -82,6 +105,7 @@ export function useUpdateEpub(api: Api | null | undefined): { start: (book: Book
         const res = await api.applySourceUpdate(target.book.id, target.plan.new_path);
         useWorkspace.setState((s) => ({ books: res.books, progressVersion: s.progressVersion + 1 }));
         setNotice({ kind: "info", text: res.result.message });
+        onAppliedRef.current?.(target.book);
       } catch (e) {
         setNotice({ kind: "warn", text: errorText(e) });
       } finally {
@@ -95,7 +119,7 @@ export function useUpdateEpub(api: Api | null | undefined): { start: (book: Book
       <ConfirmModal
         open={!!pending}
         title={UPDATE_EPUB_TITLE}
-        message={pending?.plan.text ?? ""}
+        message={pending?.text ?? pending?.plan.text ?? ""}
         confirmLabel="Update"
         onCancel={cancel}
         onConfirm={confirm}
@@ -129,5 +153,5 @@ export function useUpdateEpub(api: Api | null | undefined): { start: (book: Book
     </>
   );
 
-  return { start, dialogs };
+  return { start, confirm: ask, warn, busy, dialogs };
 }

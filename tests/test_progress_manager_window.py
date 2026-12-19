@@ -22,7 +22,7 @@ pytest.importorskip("PySide6")
 
 from parity import progress_legacy as pl  # noqa: E402
 
-TAB_NAMES = ("translation", "glossary", "images")
+TAB_NAMES = ("translation", "glossary", "images", "update_epub")  # EPUB books: + Update EPUB
 
 
 @pytest.fixture(autouse=True)
@@ -105,8 +105,8 @@ def test_one_window_one_dropdown_three_tabs(count, tmp_path):
     tabs = window._pm_tabs
     assert [tabs.widget(i)._pm_tab_name for i in range(tabs.count())] == list(TAB_NAMES)
     assert [tabs.tabText(i).split(" (")[0] for i in range(tabs.count())] == [
-        "📖 Translation", "📚 Glossary", "🖼 Interactive Images"]
-    # no per-file tabs any more: the window's only QTabWidget is the 3-tab one
+        "📖 Translation", "📚 Glossary", "🖼 Interactive Images", "+ Update EPUB"]
+    # no per-file tabs any more: the window's only QTabWidget is the main one
     assert window.findChildren(QTabWidget) == [tabs]
     combo = window._pm_file_combo
     assert isinstance(combo, QComboBox) and combo.count() == count

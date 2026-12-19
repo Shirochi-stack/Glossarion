@@ -7472,10 +7472,40 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
     # ------------------------------------------------------------------
     # Update EPUB: a newer source EPUB (any file name) for an existing book.
-    # No button or menu item opens it for now (the owner will decide how to
-    # make it safe to use); update_source_epub is kept for that.
+    # Opened from the Progress Manager's "+ Update EPUB" tab (update_epub_tab);
+    # update_source_epub is the same flow without the tab's two panels.
     # The shared logic is source_update (also used by the Flet app).
     # ------------------------------------------------------------------
+
+    def _update_epub_owner(self):
+        from progress_core import ProgressOwner
+        return ProgressOwner(
+            getattr(self, 'config', {}) or {},
+            job_running=getattr(self, '_is_any_process_running', None),
+        )
+
+    def _update_epub_refuse(self, parent, message):
+        import source_update
+        self._styled_msgbox(QMessageBox.Warning, parent, source_update.TITLE, message)
+        return None
+
+    def _update_epub_apply(self, parent, plan, owner, source_path):
+        """Apply a confirmed plan, log it, report it, then refresh the Progress Managers.
+
+        Returns the ``source_update.UpdateResult`` or None (refused)."""
+        import source_update
+        try:
+            result = source_update.apply_update(plan, owner=owner)
+        except source_update.UpdateRefused as exc:
+            return self._update_epub_refuse(parent, str(exc))
+        try:
+            self.append_log(f"🔄 {result.message}")
+        except Exception:
+            pass
+        # Reported before the refresh: the refresh rebuilds (and deletes) the open window.
+        self._styled_msgbox(QMessageBox.Information, parent, source_update.TITLE, result.message)
+        self._refresh_progress_managers_after_source_update(source_path)
+        return result
 
     def _update_epub_book_path(self):
         """The selected book's source when the main input is exactly one EPUB."""
@@ -7494,13 +7524,13 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         )
         return path or ''
 
-    def _update_epub_confirm(self, parent, plan):
-        """Show the summary; True when the user picks Update."""
+    def _update_epub_confirm(self, parent, plan, text=None):
+        """Show the summary (``text``, else the plan's); True when the user picks Update."""
         import source_update
         msg = QMessageBox(parent)
         msg.setIcon(QMessageBox.Question)
         msg.setWindowTitle(source_update.TITLE)
-        msg.setText(plan.text)
+        msg.setText(text or plan.text)
         update_button = msg.addButton(source_update.CONFIRM_BUTTON, QMessageBox.ButtonRole.AcceptRole)
         cancel_button = msg.addButton(source_update.CANCEL_BUTTON, QMessageBox.ButtonRole.RejectRole)
         msg.setDefaultButton(cancel_button)
@@ -7518,21 +7548,12 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         Returns the ``source_update.UpdateResult`` or None (refused or cancelled).
         """
         import source_update
-        from progress_core import ProgressOwner
         parent = parent or self
         source_path = source_path or self._update_epub_book_path()
-        owner = ProgressOwner(
-            getattr(self, 'config', {}) or {},
-            job_running=getattr(self, '_is_any_process_running', None),
-        )
-
-        def _refuse(message):
-            self._styled_msgbox(QMessageBox.Warning, parent, source_update.TITLE, message)
-            return None
-
+        owner = self._update_epub_owner()
         refusal = source_update.check_refusal(source_path, owner=owner)
         if refusal:
-            return _refuse(refusal)
+            return self._update_epub_refuse(parent, refusal)
         new_path = self._update_epub_pick_file(parent, source_path)
         if not new_path:
             return None
@@ -7541,20 +7562,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 source_path, new_path, owner=owner, output_dir=output_dir,
             )
         except source_update.UpdateRefused as exc:
-            return _refuse(str(exc))
+            return self._update_epub_refuse(parent, str(exc))
         if not self._update_epub_confirm(parent, plan):
             return None
-        try:
-            result = source_update.apply_update(plan, owner=owner)
-        except source_update.UpdateRefused as exc:
-            return _refuse(str(exc))
-        try:
-            self.append_log(f"🔄 {result.message}")
-        except Exception:
-            pass
-        self._refresh_progress_managers_after_source_update(source_path)
-        self._styled_msgbox(QMessageBox.Information, parent, source_update.TITLE, result.message)
-        return result
+        return self._update_epub_apply(parent, plan, owner, source_path)
 
     def _refresh_progress_managers_after_source_update(self, source_path):
         """Rebuild the book's Progress Manager views on its new chapter list.
@@ -8264,11 +8275,14 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         ('translation', "📖 Translation"),
         ('glossary', "📚 Glossary"),
         ('images', "🖼 Interactive Images"),
+        # EPUB books only (the callers pass it); its icon is Halgakos.ico
+        ('update_epub', "+ Update EPUB"),
     )
     # Tab labels while a tab's numbers are still loading on a worker thread
     _PM_TAB_LOADING_TITLES = {
         'glossary': "⏳ Loading Glossary…",
         'images': "⏳ Loading Interactive…",
+        'update_epub': "⏳ Loading Update EPUB…",
     }
 
     def _build_progress_manager_window(
@@ -8791,6 +8805,15 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         if 'images' in pages:
             dialog._pm_tab_factories['images'] = _build_images_page
 
+        def _build_update_epub_page(window, host):
+            from update_epub_tab import build_update_epub_page
+            build_update_epub_page(self, window, host)
+
+        if 'update_epub' in pages:
+            from update_epub_tab import halgakos_icon
+            tabs.setTabIcon(tabs.indexOf(pages['update_epub']), halgakos_icon())
+            dialog._pm_tab_factories['update_epub'] = _build_update_epub_page
+
         count_timer = QTimer(dialog)
         count_timer.setInterval(3000)
         count_timer.timeout.connect(lambda: dialog.isVisible() and _update_tab_counts())
@@ -8813,7 +8836,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         glossary_progress_source_path=None,
         glossary_progress_source_filenames=None,
     ):
-        dialog = self._build_progress_manager_window("Progress Manager")
+        tab_names = ('translation', 'glossary', 'images')
+        if str(file_path).lower().endswith('.epub'):
+            tab_names += ('update_epub',)
+        dialog = self._build_progress_manager_window("Progress Manager", tab_names=tab_names)
         self._stamp_progress_manager_input_signature(dialog)
         file_key = cache_key or os.path.abspath(file_path)
         page_key = os.path.abspath(file_path)
@@ -16217,9 +16243,11 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 self._multi_file_retranslation_dialog = None
             
             # One Progress Manager window: the shared file dropdown + the
-            # Translation / Glossary / Interactive Images tabs.
+            # Translation / Glossary / Interactive Images tabs (+ Update EPUB with an EPUB).
             dialog = self._build_progress_manager_window(
                 "Progress Manager - Multiple Files",
+                tab_names=('translation', 'glossary', 'images')
+                + (('update_epub',) if epub_files else ()),
                 summary_text=f"Selected: {', '.join(summary_parts)}",
                 width_ratio=0.44,
                 height_ratio=0.45,

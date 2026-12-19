@@ -11,16 +11,20 @@ history stay attached; translated chapters keep their status, QA and output.
 Shared by PySide6 and the Flet app (the Rust app has its own port).  GUI-free:
 ``plan_update`` reads both files and returns the confirmation summary,
 ``apply_update`` does the change.  Both raise :class:`UpdateRefused` with the text
-to show when the update is not possible.
+to show when the update is not possible.  The Progress Manager's "+ Update EPUB"
+tab shows ``current_files`` (before a pick) and ``compare_update`` (both panels:
+new / overwritten / deleted / unchanged HTML files, with the plan to apply).
 """
 
 import os
+import posixpath
 import shutil
 import zipfile
 from dataclasses import dataclass, field
-from typing import Any, List
+from typing import Any, List, Optional
 
 import progress_core
+from epub_package import find_epub_opf_member
 
 TITLE = "Update EPUB"
 BUTTON_LABEL = "🔄️ Update Existing EPUB"
@@ -182,11 +186,10 @@ def _spine(owner, path):
     return spine or None
 
 
-def _progressed_rows(owner, source_path, output_dir):
-    """``{identity: original file name}`` of the spine rows that have progress."""
-    data = progress_core.read_only_view_data(owner, source_path, output_dir)
-    rows = {}
-    for info in data.get('chapter_display_info') or []:
+def _progressed_index(rows):
+    """``{identity: row}`` of the spine rows (Progress Manager rows) that have progress."""
+    index = {}
+    for info in rows or []:
         if 'opf_position' not in info or info.get('is_chunk_progress'):
             continue
         if str(info.get('status') or '') in _NOT_PROGRESSED:
@@ -196,19 +199,33 @@ def _progressed_rows(owner, source_path, output_dir):
             ('key', str(key)) if key is not None
             else ('out', os.path.normcase(str(info.get('output_file') or '')))
         )
-        rows.setdefault(identity, info.get('original_filename') or info.get('key') or '')
-    return rows
+        index.setdefault(identity, info)
+    return index
 
 
-def check_refusal(source_path, new_path=None, *, owner=None, job_running=None):
-    """The refusal message for these files, or None (``new_path`` None: the book only)."""
-    owner = owner if owner is not None else progress_core.ProgressOwner({})
+def _view_rows(owner, source_path, output_dir):
+    """The Progress Manager rows of ``source_path`` against ``output_dir`` (read-only)."""
+    data = progress_core.read_only_view_data(owner, source_path, output_dir)
+    return list(data.get('chapter_display_info') or [])
+
+
+def _source_refusal(source_path):
+    """The book-side refusals: no book, the source is not an EPUB, it is missing."""
     if not source_path:
         return REFUSE_NO_BOOK
     if not str(source_path).lower().endswith('.epub'):
         return REFUSE_SOURCE_NOT_EPUB.format(name=os.path.basename(str(source_path)))
     if not os.path.isfile(source_path):
         return REFUSE_SOURCE_MISSING.format(path=source_path)
+    return None
+
+
+def check_refusal(source_path, new_path=None, *, owner=None, job_running=None):
+    """The refusal message for these files, or None (``new_path`` None: the book only)."""
+    owner = owner if owner is not None else progress_core.ProgressOwner({})
+    refusal = _source_refusal(source_path)
+    if refusal:
+        return refusal
     if _job_runs(owner, job_running):
         return REFUSE_RUNNING
     if new_path is None:
@@ -229,6 +246,20 @@ def plan_update(source_path, new_path, *, config=None, owner=None, output_dir=No
     that match a chapter with progress, ``new`` the rest of the new file, ``missing``
     the chapters with progress the new file no longer has (their output stays).
     """
+    return _read_update(
+        source_path, new_path, config=config, owner=owner, output_dir=output_dir,
+        job_running=job_running,
+    )[0]
+
+
+def _read_update(source_path, new_path, *, config=None, owner=None, output_dir=None,
+                 job_running=None):
+    """``(plan, old_spine, new_spine, old_rows, new_rows)``: everything both EPUBs give.
+
+    ``old_rows``/``new_rows`` are the Progress Manager rows of each file against the
+    book's output folder (empty when it has none).  :func:`plan_update` and
+    :func:`compare_update` share this read, so the tab reads each file once.
+    """
     owner = owner if owner is not None else progress_core.ProgressOwner(dict(config or {}))
     refusal = check_refusal(source_path, new_path, owner=owner, job_running=job_running)
     if refusal:
@@ -238,13 +269,18 @@ def plan_update(source_path, new_path, *, config=None, owner=None, output_dir=No
     old_spine = _spine(owner, source_path) or []
     new_spine = _spine(owner, new_path) or []
     if os.path.isdir(output_dir):
-        before = _progressed_rows(owner, source_path, output_dir)
-        after = _progressed_rows(owner, new_path, output_dir)
+        old_rows = _view_rows(owner, source_path, output_dir)
+        new_rows = _view_rows(owner, new_path, output_dir)
     else:
-        before, after = {}, {}
+        old_rows, new_rows = [], []
+    before = {
+        identity: info.get('original_filename') or info.get('key') or ''
+        for identity, info in _progressed_index(old_rows).items()
+    }
+    after = _progressed_index(new_rows)
     kept = len(after)
     missing_files = [name for identity, name in before.items() if identity not in after]
-    return UpdatePlan(
+    plan = UpdatePlan(
         source_path=str(source_path),
         new_path=str(new_path),
         output_dir=str(output_dir),
@@ -255,6 +291,298 @@ def plan_update(source_path, new_path, *, config=None, owner=None, output_dir=No
         new=max(0, len(new_spine) - kept),
         missing=len(missing_files),
         missing_files=missing_files,
+    )
+    return plan, old_spine, new_spine, old_rows, new_rows
+
+
+# ---------------------------------------------------------------------------
+# The Progress Manager's "+ Update EPUB" tab: the Current / After update panels
+# ---------------------------------------------------------------------------
+
+TAB_TITLE = "+ Update EPUB"
+PICK_BUTTON = "Pick new EPUB…"
+CURRENT_PANEL = "Current"
+AFTER_PANEL = "After update"
+LOADING = "Reading the EPUB files…"
+
+#: Row statuses.  ``STATUS_CURRENT`` is a Current row before a new EPUB is picked.
+STATUS_CURRENT = ''
+STATUS_NEW = 'new'
+STATUS_OVERWRITTEN = 'overwritten'
+STATUS_DELETED = 'deleted'
+STATUS_UNCHANGED = 'unchanged'
+#: Row text colours (green new, orange overwritten, red deleted; others the default).
+STATUS_COLOURS = {
+    STATUS_NEW: '#2e9e44',
+    STATUS_OVERWRITTEN: '#e8890c',
+    STATUS_DELETED: '#d93a3a',
+}
+COUNTS = "{new} new · {overwritten} overwritten · {deleted} deleted · {unchanged} unchanged"
+WARNING_OVERWRITTEN = (
+    "Warning: {count} current HTML file{s} will be overwritten with different content"
+)
+WARNING_TRANSLATED = " ({translated} translated)"
+
+
+@dataclass
+class FileRow:
+    """One HTML/XHTML file of a panel, in spine order."""
+
+    #: The spine href (as the OPF writes it).
+    name: str
+    #: STATUS_NEW / STATUS_OVERWRITTEN / STATUS_DELETED / STATUS_UNCHANGED / STATUS_CURRENT.
+    status: str = STATUS_CURRENT
+    #: The matched file's href on the other side ('' when none).
+    counterpart: str = ''
+    #: The current chapter's Progress Manager status ('' when not started or unknown).
+    #: After-update rows show their matched current chapter's status.
+    translation: str = ''
+    #: Spine index.
+    position: int = 0
+
+
+@dataclass
+class Comparison:
+    """The two panels of the tab and their counts."""
+
+    source_path: str
+    new_path: str = ''
+    output_dir: str = ''
+    current: List[FileRow] = field(default_factory=list)
+    after: List[FileRow] = field(default_factory=list)
+    #: The :class:`UpdatePlan` for :func:`apply_update` (None before a file is picked).
+    plan: Optional[UpdatePlan] = None
+
+    def _count(self, rows, status):
+        return sum(1 for row in rows if row.status == status)
+
+    @property
+    def new(self):
+        return self._count(self.after, STATUS_NEW)
+
+    @property
+    def overwritten(self):
+        return self._count(self.current, STATUS_OVERWRITTEN)
+
+    @property
+    def deleted(self):
+        return self._count(self.current, STATUS_DELETED)
+
+    @property
+    def unchanged(self):
+        return self._count(self.current, STATUS_UNCHANGED)
+
+    @property
+    def overwritten_translated(self):
+        return sum(
+            1 for row in self.current
+            if row.status == STATUS_OVERWRITTEN and row.translation
+        )
+
+    @property
+    def counts_text(self):
+        """``N new · N overwritten · N deleted · N unchanged`` ('' before a pick)."""
+        if self.plan is None:
+            return ''
+        return COUNTS.format(
+            new=self.new, overwritten=self.overwritten,
+            deleted=self.deleted, unchanged=self.unchanged,
+        )
+
+    @property
+    def warning_text(self):
+        """The orange warning line, or '' when no current file is overwritten."""
+        count = self.overwritten
+        if not count:
+            return ''
+        text = WARNING_OVERWRITTEN.format(count=count, s='' if count == 1 else 's')
+        translated = self.overwritten_translated
+        if translated:
+            text += WARNING_TRANSLATED.format(translated=translated)
+        return text + "."
+
+    @property
+    def confirm_text(self):
+        """The one confirmation before Update: the counts, the warning, the plan summary."""
+        if self.plan is None:
+            return ''
+        head = [self.counts_text]
+        if self.warning_text:
+            head.append(self.warning_text)
+        return "\n".join(head) + "\n\n" + self.plan.text
+
+
+def _zip_files(path):
+    """``(opf folder, {member: (crc32, size)})`` of an EPUB, from its zip directory.
+
+    The CRC-32 and size the zip stores for every member fingerprint the file bytes
+    without decompressing anything, so comparing 1000+ chapters stays instant.
+    """
+    try:
+        with zipfile.ZipFile(path) as zf:
+            opf = find_epub_opf_member(zf) or ''
+            members = {
+                info.filename: (info.CRC, info.file_size)
+                for info in zf.infolist() if not info.filename.endswith('/')
+            }
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return '', {}
+    return posixpath.dirname(opf), members
+
+
+def _member_path(base, href):
+    href = str(href or '').replace('\\', '/')
+    return posixpath.normpath(posixpath.join(base, href)) if base else posixpath.normpath(href)
+
+
+def _fingerprint(members, folded, member):
+    found = members.get(member)
+    if found is None:
+        real = folded.get(member.lower())
+        found = members.get(real) if real else None
+    return found
+
+
+def _file_rows(spine, base):
+    rows = []
+    for index, chapter in enumerate(spine):
+        href = chapter.get('href') or chapter.get('filename') or ''
+        rows.append(FileRow(name=str(href), position=int(chapter.get('position', index))))
+    paths = [_member_path(base, row.name) for row in rows]
+    return rows, paths
+
+
+def _translation_by_position(rows):
+    """``{spine index: status}`` of the Progress Manager rows that have progress."""
+    statuses = {}
+    for info in rows or []:
+        if 'opf_position' not in info or info.get('is_chunk_progress'):
+            continue
+        status = str(info.get('status') or '')
+        if status in _NOT_PROGRESSED:
+            continue
+        statuses.setdefault(info['opf_position'], status)
+    return statuses
+
+
+def _basename(path):
+    return path.rsplit('/', 1)[-1].lower()
+
+
+def _match_files(old_paths, new_paths, old_rows, new_rows):
+    """``{old index: new index}``: the same file in both EPUBs.
+
+    First the chapters the Progress Manager matches to the same progress entry
+    (Update EPUB's own matching, :func:`plan_update`), then the exact path inside
+    the EPUB, then the file name (case-folded) when it is unique on both sides —
+    the order the Rust app's row matching uses.
+    """
+    pairs = {}
+    taken = set()
+    old_index = _progressed_index(old_rows)
+    for identity, info in _progressed_index(new_rows).items():
+        old = old_index.get(identity)
+        if old is None:
+            continue
+        i, j = old.get('opf_position'), info.get('opf_position')
+        if i is None or j is None or i in pairs or j in taken:
+            continue
+        if i < len(old_paths) and j < len(new_paths):
+            pairs[i] = j
+            taken.add(j)
+    by_path = {}
+    for i, path in enumerate(old_paths):
+        if i not in pairs:
+            by_path.setdefault(path, i)
+    for j, path in enumerate(new_paths):
+        if j in taken:
+            continue
+        i = by_path.get(path)
+        if i is not None and i not in pairs:
+            pairs[i] = j
+            taken.add(j)
+    new_base_count = {}
+    for path in new_paths:
+        new_base_count[_basename(path)] = new_base_count.get(_basename(path), 0) + 1
+    for j, path in enumerate(new_paths):
+        if j in taken or new_base_count.get(_basename(path)) != 1:
+            continue
+        base = _basename(path)
+        candidates = [
+            i for i, old in enumerate(old_paths)
+            if i not in pairs and _basename(old) == base
+        ]
+        if len(candidates) == 1:
+            pairs[candidates[0]] = j
+            taken.add(j)
+    return pairs
+
+
+def current_files(source_path, *, config=None, owner=None, output_dir=None):
+    """The Current panel alone (before a new EPUB is picked): a :class:`Comparison`.
+
+    Rows have ``STATUS_CURRENT`` and, when the book has an output folder, their
+    translation status.  Raises :class:`UpdateRefused` when the book is not an EPUB
+    or its file is missing (a running job does not stop the preview).
+    """
+    owner = owner if owner is not None else progress_core.ProgressOwner(dict(config or {}))
+    refusal = _source_refusal(source_path)
+    if refusal:
+        raise UpdateRefused(refusal)
+    if output_dir is None:
+        output_dir = progress_core.resolve_output_dir(owner, source_path)
+    spine = _spine(owner, source_path) or []
+    view_rows = _view_rows(owner, source_path, output_dir) if os.path.isdir(output_dir) else []
+    base, _members = _zip_files(source_path)
+    rows, _paths = _file_rows(spine, base)
+    statuses = _translation_by_position(view_rows)
+    for row in rows:
+        row.translation = statuses.get(row.position, '')
+    return Comparison(source_path=str(source_path), output_dir=str(output_dir), current=rows)
+
+
+def compare_update(source_path, new_path, *, config=None, owner=None, output_dir=None,
+                   job_running=None):
+    """Both panels for ``new_path``: a :class:`Comparison` with its ``plan``.
+
+    Current rows are ``deleted`` (gone after the update), ``overwritten`` (the
+    same file with different bytes) or ``unchanged``; After-update rows are
+    ``new``, ``overwritten`` or ``unchanged``.  Refuses exactly like
+    :func:`plan_update`.  Reads the zip directories only (no HTML is parsed).
+    """
+    owner = owner if owner is not None else progress_core.ProgressOwner(dict(config or {}))
+    plan, old_spine, new_spine, old_view, new_view = _read_update(
+        source_path, new_path, owner=owner, output_dir=output_dir, job_running=job_running,
+    )
+    old_base, old_members = _zip_files(source_path)
+    new_base, new_members = _zip_files(new_path)
+    old_folded = {name.lower(): name for name in old_members}
+    new_folded = {name.lower(): name for name in new_members}
+    current, old_paths = _file_rows(old_spine, old_base)
+    after, new_paths = _file_rows(new_spine, new_base)
+    statuses = _translation_by_position(old_view)
+    for row in current:
+        row.translation = statuses.get(row.position, '')
+        row.status = STATUS_DELETED
+    for row in after:
+        row.status = STATUS_NEW
+    for i, j in _match_files(old_paths, new_paths, old_view, new_view).items():
+        old_row, new_row = current[i], after[j]
+        same = (
+            _fingerprint(old_members, old_folded, old_paths[i])
+            == _fingerprint(new_members, new_folded, new_paths[j])
+        )
+        status = STATUS_UNCHANGED if same else STATUS_OVERWRITTEN
+        old_row.status = new_row.status = status
+        old_row.counterpart, new_row.counterpart = new_row.name, old_row.name
+        new_row.translation = old_row.translation
+    return Comparison(
+        source_path=str(source_path),
+        new_path=str(new_path),
+        output_dir=plan.output_dir,
+        current=current,
+        after=after,
+        plan=plan,
     )
 
 
