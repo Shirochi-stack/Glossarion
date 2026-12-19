@@ -1513,7 +1513,8 @@ def _smoke_manga() -> str:
     providers = onnxruntime.get_available_providers()
     import numpy
     import cv2
-    image = cv2.imdecode(numpy.frombuffer(tiny_png(), numpy.uint8), cv2.IMREAD_COLOR)
+    import safe_image  # the app's only way to cv2.imdecode (tests/test_cv2_decode_gate.py)
+    image = safe_image.cv2_imdecode(numpy.frombuffer(tiny_png(), numpy.uint8), cv2.IMREAD_COLOR)
     if image is None or tuple(image.shape[:2]) != (1, 1):
         raise RuntimeError("cv2.imdecode could not read a 1x1 PNG")
     importlib.import_module("rapidocr_onnxruntime")
