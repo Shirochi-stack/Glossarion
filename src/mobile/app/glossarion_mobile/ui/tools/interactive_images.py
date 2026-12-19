@@ -87,6 +87,7 @@ PROMPT_FIELDS = (
     ("image_system", "Image system prompt (optional)", None, "ix-image-system-card"),
     ("css", "CSS prompt (New from prompt)", "CSS_PLACEHOLDERS", "ix-css-card"),
     ("profile", "Character profile prompt", "PROFILE_PLACEHOLDERS", "ix-char-profile-card"),
+    ("object_profile", "Object profile prompt", "OBJECT_PROFILE_PLACEHOLDERS", "ix-object-profile-card"),
     ("reference", "Character art prompt", "REFERENCE_PLACEHOLDERS", "ix-char-art-card"),
     ("reference_variant", "Other sheets prompt", "REFERENCE_VARIANT_PLACEHOLDERS", "ix-char-art-variant-card"),
     ("object_reference", "Object art prompt", "OBJECT_REFERENCE_PLACEHOLDERS", "ix-object-art-card"),
@@ -102,6 +103,10 @@ FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_referenc
                "interactive_images_auto_expand_custom_types",
                "interactive_images_skip_unspecified_art", "interactive_images_skip_without_glossary")
 SKIP_KEY = "interactive_images_skip_without_glossary"
+#: the entry-type dropdowns and the Custom types control that belongs to each; the Auto Expand switch greys its pair
+TYPE_MODE_CUSTOM = (("interactive_images_reference_mode", "interactive_images_reference_custom_types"),
+                    ("interactive_images_auto_expand_mode", "interactive_images_auto_expand_custom_types"))
+TYPE_TILE_KEYS = frozenset(key for pair in TYPE_MODE_CUSTOM for key in pair) | {"interactive_images_auto_expand"}
 #: "Run after each translation" (the chat Plan card's Interactive Images ON / OFF button writes it too)
 AUTO_KEY = "interactive_images_auto_after_translation"
 #: "Skip range" (blank / 3 / 3-7): the Settings page's own tile (``tiles.CountRangeTile``, the delay field's rules)
@@ -552,6 +557,15 @@ class _CharacterCard:
         self.note = ft.Text("", theme_style=small, color=ft.Colors.ORANGE, visible=False, key=f"ix-ref-note-{n}")
         self.status = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-status-{n}")
         self.state = ft.Text("", theme_style=small, color=muted, key=f"ix-ref-state-{n}")
+        # "Not a visible thing": the object profile reply said it cannot be seen; Ask again clears the mark
+        core_ = _core()
+        self.not_visible = ft.Text(core_.NOT_VISIBLE_LABEL, theme_style=small, color=ft.Colors.ORANGE, visible=False,
+                                   tooltip=core_.NOT_VISIBLE_TOOLTIP, key=f"ix-ref-not-visible-{n}")
+        self.ask_again_button = ft.TextButton(
+            content=core_.NOT_VISIBLE_CLEAR_LABEL, visible=False, key=f"ix-ref-ask-again-{n}",
+            tooltip=(f"Clear the \"{core_.NOT_VISIBLE_LABEL}\" mark: the next Auto Expand Profiles or Generate "
+                     "profile asks the text model about this entry again"),
+            on_click=lambda e: ctx.spawn(screen.clear_not_visible(n)))
         self.narrator = ft.Checkbox(
             label='Narrator ("I")', key=f"ix-ref-narrator-{n}",
             tooltip=("This character tells the story in the first person: its profile also reads the paragraphs "
@@ -585,7 +599,7 @@ class _CharacterCard:
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
+                      self.not_visible, self.ask_again_button, priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
                       self.undo_art_button, self.redo_art_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
@@ -620,6 +634,9 @@ class _CharacterCard:
         status = "working…" if n in screen.working else ""
         self.status.value, self.status.visible = status, bool(status)
         self.state.value = screen._profile_state(n)
+        unseen = core.is_not_visible(screen.refs, n)
+        self.not_visible.visible = self.ask_again_button.visible = unseen
+        self.ask_again_button.disabled = busy or reason is not None
         self.narrator.value = core.is_narrator(screen.refs, n)
         self.narrator.disabled = busy
         self._show_priority_value(core.character_priority(screen.refs, n))
@@ -1024,6 +1041,7 @@ class InteractiveImagesScreen(Screen):
         tile = getattr(self, "filter_tiles", {}).get(SKIP_KEY)
         if tile is not None:
             tile.refresh()
+        self._sync_type_tiles()
         for range_key in (SKIP_RANGE_KEY, GIF_SKIP_RANGE_KEY):
             tile = getattr(self, "range_tiles", {}).get(range_key)
             if tile is not None:
@@ -1841,6 +1859,7 @@ class InteractiveImagesScreen(Screen):
         filter_tiles, self.filter_tiles = schema_tiles(self.ctx, FILTER_KEYS)
         for tile in self.filter_tiles.values():
             self._follow_tile(tile)
+        self._sync_type_tiles(push=False)
         # the glossary characters picked by hand (the book's references.json; desktop ☑ Pick characters…)
         self.pick_editor: Any = None
         self.pick_button = ft.FilledTonalButton(content="☑ Pick characters…", key="ix-pick",
@@ -1991,9 +2010,26 @@ class InteractiveImagesScreen(Screen):
                 self._render_refs()
                 if getattr(tile, "key", "") == SKIP_KEY:
                     self.sync_from_config()   # the Models tab's Run switch follows
+                if getattr(tile, "key", "") in TYPE_TILE_KEYS:
+                    self._sync_type_tiles()
             return stored
 
         tile.apply = apply_and_render
+
+    def _sync_type_tiles(self, *, push: bool = True) -> None:
+        """The Auto Expand type dropdown is greyed while Auto Expand Profiles is off (its Settings lock reason); a
+        Custom types control shows only while its dropdown says Custom (desktop ``glossary_entry_types_row``)."""
+        tiles = getattr(self, "filter_tiles", {})
+        values = _core().settings_values(self.ctx.config_snapshot())
+        for mode_key, custom_key in TYPE_MODE_CUSTOM:
+            mode, custom = tiles.get(mode_key), tiles.get(custom_key)
+            if mode is not None:
+                mode.refresh(push=push)
+            if custom is not None:
+                custom.refresh(push=push)
+                custom.control.visible = str(values.get(mode_key, "")).lower() == "custom"
+                if push:
+                    self.ctx.push(custom.control)
 
     def character_settings(self) -> Any:
         return _core().settings_from_config(self.ctx.config_snapshot())
@@ -2502,6 +2538,16 @@ class InteractiveImagesScreen(Screen):
         if core.character_priority(self.refs, name) == core.coerce_priority(round(float(value or 0))):
             return
         core.set_character_priority(self.refs, name, round(float(value or 0)))
+        await self._save_refs()
+
+    async def clear_not_visible(self, name: str) -> None:
+        """A card's **Ask again**: the "Not a visible thing" mark of ``name`` is cleared and stored at once, so Auto
+        Expand Profiles and Generate profile ask the text model about it again."""
+        core = _core()
+        if not self._need_book() or self.watch.active() is not None:
+            return
+        if not core.set_not_visible(self.refs, name, False):
+            return
         await self._save_refs()
 
     async def set_narrator(self, name: str, checked: bool) -> None:

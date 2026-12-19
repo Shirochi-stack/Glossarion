@@ -158,6 +158,10 @@ ANTI_DUPLICATE_OFF = "Enable Anti-Duplicate Parameters first"
 TOGGLE_DEPENDENCIES = {
     "glossary_relations_history_mode": ("glossary_enable_relations_tracker", "Turn on Enable Relations Tracker first"),
     "glossary_minimal_include_relations": ("glossary_enable_relations_tracker", "Turn on Enable Relations Tracker first"),
+    # Interactive Images: the type dropdown and its Custom types follow Auto Expand Profiles (as on the desktop)
+    "interactive_images_auto_expand_mode": ("interactive_images_auto_expand", "Turn on Auto Expand Profiles first"),
+    "interactive_images_auto_expand_custom_types": ("interactive_images_auto_expand",
+                                                    "Turn on Auto Expand Profiles first"),
 }
 
 #: UI_SPEC §4.15 curated sections (U9): ``(id, title, home group, ((sub-heading, keys), ...))``.

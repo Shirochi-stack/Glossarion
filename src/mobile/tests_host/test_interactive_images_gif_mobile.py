@@ -121,7 +121,7 @@ def test_the_gif_prompt_is_a_prompt_card_saved_in_the_profile(tmp_path):
             from glossarion_mobile.ui.tools import interactive_images as ix
 
             assert [f[0] for f in ix.PROMPT_FIELDS][-1] == "gif"
-            assert len(screen.prompt_cards.controls) == len(ix.PROMPT_FIELDS) == 9
+            assert len(screen.prompt_cards.controls) == len(ix.PROMPT_FIELDS) == 10
             assert _find(screen.prompt_cards, "ix-gif-card") is not None
             assert "GIF_PLACEHOLDERS" in [f[2] for f in ix.PROMPT_FIELDS]
             assert hasattr(core, "GIF_PLACEHOLDERS")
