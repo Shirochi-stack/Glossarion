@@ -136,7 +136,7 @@ def test_a_run_lists_priority_first_names_them_and_auto_keeps_them_when_it_cuts(
     core.set_character_priority(refs, 'Tomas', 2)
     core.save_references(str(book), refs)
     fleet, logs = Fleet(), []
-    config = dict(CONFIG, interactive_images_reference_auto=False, interactive_images_per_chapter='auto',
+    config = dict(CONFIG, interactive_images_reference_auto=False, interactive_images_auto_expand=False, interactive_images_per_chapter='auto',
                   interactive_images_auto_limit='1')
     runner.run_interactive_images(config, str(book), client_factory=fleet.factory, log=logs.append)
     (plan_request,) = fleet.of('text', runner.PLAN_CONTEXT)
@@ -318,7 +318,8 @@ def test_the_saved_profiles_are_migrated_once_and_a_removed_line_stays_removed()
     assert mine['reference_variant'] == pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
     assert profiles.profile_texts('Default')['planner'] == pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
     config = owner.config
-    assert config[core.PROMPT_MIGRATIONS_KEY] == [core.SHEETS_PRIORITY_MIGRATION, core.SHEET_ACCESSORIES_MIGRATION]
+    assert config[core.PROMPT_MIGRATIONS_KEY] == [core.SHEETS_PRIORITY_MIGRATION, core.SHEET_ACCESSORIES_MIGRATION,
+                                                   core.STYLE_REFERENCE_ART_ONLY_MIGRATION]
     assert config['interactive_images_planner_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
     assert config['interactive_images_reference_variant_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
     # the user takes the line out again: the next start leaves it out
@@ -451,7 +452,7 @@ def test_chapter_pictures_attach_up_to_n_sheets_per_character_in_order(book):
         core.record_sheet(refs, rel, sheets[order], order)
     core.add_generated_image(str(book), refs, 'Tomas', _png((99, 0, 0)), 'png')
     core.save_references(str(book), refs)
-    config = dict(CONFIG, interactive_images_reference_auto=False)
+    config = dict(CONFIG, interactive_images_reference_auto=False, interactive_images_auto_expand=False)
     for sent, colours, lines in (
             (2, [(10, 0, 0), (99, 0, 0), (11, 0, 0)],
              'Image 1: Mira (school uniform)\nImage 2: Tomas\nImage 3: Mira (school uniform + red headband, gold earrings)'),

@@ -148,6 +148,13 @@ Arms relaxed at the sides, legs straight, simple hands with five fingers each.
 Change only what this sheet wears: {sheet_outfit}
 {reference_list}"""
 
+# The reference sheet of a glossary entry that is not a character (an item, a place...: Auto Expand Profiles): the
+# glossary description is its description, so there is no profile. The wording is the owner's proposal of 2026-12-20.
+DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT = """Art style: {art_style}
+Object reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details.
+{glossary_entry}
+{reference_list}"""
+
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}
 Style these classes: {css_classes}
 It is read page by page in e-book readers: keep boxes, tables and pictures on one page.

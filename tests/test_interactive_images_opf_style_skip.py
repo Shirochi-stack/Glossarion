@@ -205,7 +205,7 @@ def test_glossary_entries_line_is_dropped_when_empty_and_reaches_the_image_reque
     sent = []
     config = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
               'interactive_images_image_prompt': '{scene_prompt}\n{glossary_entries}',
-              'interactive_images_reference_auto': False}
+              'interactive_images_reference_auto': False, 'interactive_images_auto_expand': False}
     runner.run_interactive_images(config, str(book), client_factory=_factory(sent, PLAN))
     images = [r['messages'][-1]['content'][0]['text'] for r in sent if r['kind'] == 'image']
     assert images[0] == 'A lantern gate at dusk\nMira: a young mage\nTomas'
@@ -288,7 +288,7 @@ def test_the_runner_never_plans_a_chapter_the_glossary_skips(tmp_path):
     book = _book(tmp_path, SKIP_BOOK, SKIP_SPINE)
     sent, lines = [], []
     config = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
-              'interactive_images_reference_auto': False}
+              'interactive_images_reference_auto': False, 'interactive_images_auto_expand': False}
     result = runner.run_interactive_images(config, str(book), log=lines.append, client_factory=_factory(sent, PLAN))
     planner = [r for r in sent if r['kind'] == 'text']
     assert len(planner) == 2 and result.completed == 2

@@ -1338,8 +1338,10 @@ class InteractiveImagesDialog(QDialog):
         from review_dialog import build_prompt_profile_row, refresh_prompt_profile_row, confirm_prompt_profile_action
         self._refresh_row = refresh_prompt_profile_row
         self._confirm = confirm_prompt_profile_action
-        self.profiles = core.InteractiveImagesProfiles(owner, persist=lambda: _persist(owner),
-                                                       log=lambda message: _log(owner, message))
+        self._persist_deferred = False   # Save: the profile's save leaves the file write to the Save's own one
+        self.profiles = core.InteractiveImagesProfiles(
+            owner, persist=lambda: True if self._persist_deferred else _persist(owner),
+            log=lambda message: _log(owner, message))
         row, self.profile_combo, self.profile_buttons = build_prompt_profile_row(
             "Profile:", "interactive_images",
             "Select an Interactive Images profile, or edit its name and save to rename it.\n"
@@ -1503,6 +1505,7 @@ class InteractiveImagesDialog(QDialog):
                 ('profile', "Character profile", core.PROFILE_PLACEHOLDERS),
                 ('reference', "Character art", core.REFERENCE_PLACEHOLDERS),
                 ('reference_variant', "Other sheets", core.REFERENCE_VARIANT_PLACEHOLDERS),
+                ('object_reference', "Object art", core.OBJECT_REFERENCE_PLACEHOLDERS),
                 ('css', "CSS", core.CSS_PLACEHOLDERS)):
             editor = QPlainTextEdit()
             editor.setFont(QFont('Consolas', 9))
@@ -1519,10 +1522,14 @@ class InteractiveImagesDialog(QDialog):
         self.editors['reference_variant'].setToolTip(
             "The request for a character's other reference sheets (its other outfits and accessories), each drawn "
             "from an earlier sheet, the only image attached.")
+        self.editors['object_reference'].setToolTip(
+            "The request for the reference sheet of a glossary entry that is not a character (an item, a place...): "
+            "Auto Expand Profiles draws it before a picture that shows the object; it has no profile, the glossary "
+            "description is its description.")
         self.prompt_tabs = tabs
         self._tab_labels = {'planner': "Planner", 'image': "Image", 'image_system': "Image system", 'gif': "GIF",
                             'profile': "Character profile", 'reference': "Character art",
-                            'reference_variant': "Other sheets", 'css': "CSS"}
+                            'reference_variant': "Other sheets", 'object_reference': "Object art", 'css': "CSS"}
         layout.addWidget(tabs, 2)
         reset_row = QHBoxLayout()
         reset_row.addStretch(1)
@@ -1736,7 +1743,7 @@ class InteractiveImagesDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         self.save_btn = _button("💾 Save", 'primary', "Save the settings, this profile and the book's references")
-        self.save_btn.clicked.connect(self._save_all)
+        self.save_btn.clicked.connect(self._save_clicked)
         close_btn = _button("Close")
         close_btn.clicked.connect(self.close)
         buttons.addWidget(self.save_btn)
@@ -1895,7 +1902,7 @@ class InteractiveImagesDialog(QDialog):
         profile is saved (images per chapter and the Auto limit stay)."""
         if not self._confirm(self, "Reset All to Defaults",
                              f"Replace every prompt (Planner, Image, Image system, GIF, Character profile, Character "
-                             f"art, Other sheets, CSS) and the art style of the '{self.profiles.selected_name()}' profile with the "
+                             f"art, Other sheets, Object art, CSS) and the art style of the '{self.profiles.selected_name()}' profile with the "
                              f"built-in ones and save the profile?\n\nYour current texts are lost."):
             return False
         defaults = core.builtin_profile_texts(1)
@@ -2003,28 +2010,76 @@ class InteractiveImagesDialog(QDialog):
         # the clip length / resolution are written by their combos' own change handlers (set_video_setting): saving
         # in Images mode must not touch the Video output mode's values
 
-    def _save_all(self):
+    def _save_checked(self):
+        """The Save checks (the API call delay field's message); True when the settings can be saved."""
         if core.skip_range_values(self.skip_range_edit.text()) is None:
-            # the API call delay field's Save check and message
             QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for Image skip range")
-            return
+            return False
         if core.skip_range_values(self.gif_skip_range_edit.text(), core.GIF_SKIP_RANGE_KEY) is None:
             QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for GIF skip range")
-            return
-        self.apply_settings()
-        if not self._save_profile():
-            return
-        self.references.save()
-        if not _persist(self.owner):
-            QMessageBox.warning(self, "Save Failed", "Could not save the settings. Please try again.")
-            return
+            return False
+        return True
+
+    def _flash_saved(self):
         try:
             from qt_widget_helpers import flash_saved
             flash_saved(self.save_btn)
         except Exception:
             pass
+
+    def _save_clicked(self):
+        """The Save button: the click shows at once (green Saved! and the sound, painted now) and the store runs right
+        after it. What made the click slow was the work in front of the feedback: the whole config was written twice
+        (the profile's save, then this one: a backup copy, every setting mapped, the environment exported, the file
+        encrypted and written each time). It is now written once, after the feedback."""
+        if not self._save_checked():
+            return
+        self._flash_saved()
+        self.save_btn.repaint()
+        QTimer.singleShot(0, self._store_all_if_open)
+
+    def _save_all(self):
+        """Save, all at once (no deferral): the checks, the store, then the green Saved! when it worked."""
+        if self._save_checked() and self.store_all():
+            self._flash_saved()
+
+    def _store_all_if_open(self):
+        try:
+            self.store_all()
+        except RuntimeError:   # the window closed before the store ran
+            pass
+    def store_all(self):
+        """The work of Save: this dialog's settings into the config, the profile, the book's references, then ONE
+        write of the config file. A failure shows the message and takes the green flash back."""
+        self.apply_settings()
+        self._persist_deferred = True   # the profile's own save is part of the one write below
+        try:
+            saved = self._save_profile()
+        finally:
+            self._persist_deferred = False
+        if not saved:
+            self._end_flash()
+            return False
+        self.references.save()
+        if not _persist(self.owner):
+            self._end_flash()
+            QMessageBox.warning(self, "Save Failed", "Could not save the settings. Please try again.")
+            return False
         _log(self.owner, "✅ Saved the Interactive Images settings")
         notify_quick_controls(self.owner)
+        return True
+
+    def _end_flash(self):
+        """Take the green Saved! back (the store failed after the click showed it)."""
+        button = self.save_btn
+        original = getattr(button, '_saved_flash_original', None)
+        timer = getattr(button, '_saved_flash_timer', None)
+        if timer is not None:
+            timer.stop()
+        if original is not None:
+            button.setText(original[0])
+            button.setStyleSheet(original[1])
+            button._saved_flash_original = None
 
 
 #: The size a character's reference image shows at in its card (portrait, like the 3:4 art Glossarion draws).
@@ -2033,6 +2088,11 @@ PORTRAIT = (96, 128)
 STYLE_REFERENCE_THUMB = (176, 92)
 #: The art slot of a card that has no image at all.
 NO_IMAGE_HINT = "Add your art first, or Generate"
+AUTO_EXPAND_TOOLTIP = ("Before a chapter picture is drawn, every character in it, and every glossary entry of the "
+                       "chosen types that its scene mentions with a character, that has no reference picture yet "
+                       "first gets its profile (an object has none) and its first reference sheet, made like "
+                       "Generate profile / Generate art, so the picture is drawn with it. Pictures drawn at the same "
+                       "time that need the same entry wait for it and make it once.")
 REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
 #: A card's profile box is saved this long after the typing stops (ms).
 PROFILE_AUTOSAVE_MS = 800
@@ -2430,7 +2490,10 @@ class _PictureStrip(QListWidget):
 _CARD_STYLE = ("QFrame#character_card { background-color: #252526; border: 1px solid #3a4555; "
                "border-radius: 6px; }")
 #: The cards' look, set once on the list (a sheet per card cost more than the card)
-_CARDS_HOST_STYLE = ("QWidget#characters_host { background-color: #1e1e1e; } " + _CARD_STYLE +
+#: a card ticked for a batch action (Ctrl / Shift click)
+_CARD_SELECTED_STYLE = ("QFrame#character_card[selected=\"true\"] { background-color: #2b3a4d; "
+                        "border: 1px solid #5a9fd4; }")
+_CARDS_HOST_STYLE = ("QWidget#characters_host { background-color: #1e1e1e; } " + _CARD_STYLE + _CARD_SELECTED_STYLE +
                      " QLabel#card_chevron { color: #9aa0a6; font-size: 11pt; background: transparent; }"
                      " QLabel#card_title { font-size: 11pt; font-weight: bold; color: #ffffff; background: transparent; }"
                      " QLabel#card_quiet { color: #9aa0a6; font-size: 9pt; background: transparent; }"
@@ -2476,6 +2539,10 @@ class CharacterCard(QFrame):
         self._details = None
         self._expanded = False
         self._busy = False
+        self._selected = False   # ticked for a batch action (Ctrl / Shift click on the row)
+        self._batch_count = 0    # how many cards the Generate buttons act on (the selection's size; 0 / 1 = this one)
+        self._button_labels = ("Generate profile", "Generate art")
+        self._art_tip = ""
         self._shown = None   # the last refresh: (refs, entry text, note, draft, gender)
         self._thumb_key, self._thumb_count = None, 0
         outer = QVBoxLayout(self)
@@ -2618,10 +2685,43 @@ class CharacterCard(QFrame):
     def mouseReleaseEvent(self, event):
         """A click on the row (not on a button or link) folds or unfolds the card."""
         if event.button() == Qt.LeftButton and event.position().y() <= self.head.geometry().bottom():
-            self.set_expanded(not self._expanded)
+            modifiers = event.modifiers()
+            if modifiers & (Qt.ControlModifier | Qt.ShiftModifier):
+                # Ctrl: tick / untick this card; Shift: tick the cards from the last ticked one to this one. The
+                # Generate buttons of a ticked card then work on every ticked card
+                self.editor.card_clicked(self.name, bool(modifiers & Qt.ShiftModifier))
+            else:
+                self.set_expanded(not self._expanded)
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def set_selected(self, selected, count=0):
+        """Show this card ticked (or not) for a batch action; ``count``: the size of the selection (the Generate
+        buttons then read "Generate profile (3)")."""
+        selected = bool(selected)
+        count = count if selected else 0
+        if selected != self._selected:
+            self._selected = selected
+            self.setProperty('selected', selected)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        if count != self._batch_count:
+            self._batch_count = count
+            self._show_button_labels()
+
+    def _show_button_labels(self):
+        profile, art = self._button_labels
+        self.profile_btn.setText(core.batch_button_text(profile, self._batch_count))
+        self.art_btn.setText(core.batch_button_text(art, self._batch_count))
+        if self._batch_count > 1:
+            self.profile_btn.setToolTip(f"Write the profile of the {self._batch_count} selected entries, in parallel "
+                                        f"with batch mode (one request each)")
+            self.art_btn.setToolTip(f"Draw the reference sheets of the {self._batch_count} selected entries, in "
+                                    f"parallel with batch mode (one request each)")
+        else:
+            self.profile_btn.setToolTip("")
+            self.art_btn.setToolTip(self._art_tip)
 
     def is_expanded(self):
         return self._expanded
@@ -2828,12 +2928,13 @@ class CharacterCard(QFrame):
             self.state.setText("profile: unsaved changes")
         else:
             self.state.setText(core.profile_state_text(profile))
-        self.profile_btn.setText("Regenerate profile" if profile else "Generate profile")
-        self.art_btn.setText("Regenerate art" if drawn else "Generate art")
-        self.art_btn.setToolTip("Draw the reference sheets again (one per outfit and accessory variant, up to "
-                                "Reference sheets per character); the pictures Glossarion drew before are replaced, "
-                                "yours stay" if drawn else "Draw the reference sheets from the profile (one per "
-                                "outfit and accessory variant, up to Reference sheets per character)")
+        self._button_labels = ("Regenerate profile" if profile else "Generate profile",
+                               "Regenerate art" if drawn else "Generate art")
+        self._art_tip = ("Draw the reference sheets again (one per outfit and accessory variant, up to "
+                         "Reference sheets per character); the pictures Glossarion drew before are replaced, "
+                         "yours stay" if drawn else "Draw the reference sheets from the profile (one per "
+                         "outfit and accessory variant, up to Reference sheets per character)")
+        self._show_button_labels()
         self.update_more_art(refs)
         self.update_art_history(refs)
         # folded: the first picture (in the card's order), the others counted in its tooltip
@@ -2949,6 +3050,8 @@ class ReferencesEditor(QWidget):
         self._drafts = {}
         self._cards = {}
         self._card_names = None
+        self._selected_names = []   # the cards ticked for a batch action (Ctrl / Shift click), in the order ticked
+        self._select_anchor = None  # the card a Shift click extends from
         self._expanded = set()   # the unfolded cards, by name (forgotten when the book changes)
         self._bridge = _CharacterBridge(self)
         self._bridge.progress.connect(self._on_progress)
@@ -3110,6 +3213,28 @@ class ReferencesEditor(QWidget):
             "Generate all missing and a run draw no reference picture of a character whose profile gives no "
             "appearance (every detail but the age is \"unspecified\"). The card's own art button still draws one.")
         filter_layout.addWidget(self.skip_unspecified_cb)
+        # Auto Expand Profiles [All]: a chapter picture first makes the profile and first reference sheet of what it
+        # shows that has none; the dropdown is the Glossary Compliance entry types one (Characters / All / Custom)
+        expand_row = QHBoxLayout()
+        self.auto_expand_cb = _create_styled_checkbox(owner, "Auto Expand Profiles")
+        self.auto_expand_cb.setChecked(bool(config.get('interactive_images_auto_expand', True)))
+        self.auto_expand_cb.setToolTip(AUTO_EXPAND_TOOLTIP)
+        expand_row.addWidget(self.auto_expand_cb)
+        self.interactive_images_auto_expand_mode_var = core.coerce_setting(
+            'interactive_images_auto_expand_mode', config.get('interactive_images_auto_expand_mode', 'all'))
+        self.interactive_images_auto_expand_custom_types_var = core.coerce_setting(
+            'interactive_images_auto_expand_custom_types', config.get('interactive_images_auto_expand_custom_types', []))
+        self.auto_expand_types_row = glossary_entry_types_row(
+            self._row_host, lambda: self.window(), 'interactive_images_auto_expand_mode',
+            'interactive_images_auto_expand_custom_types', state=self,
+            types=lambda: core.entry_types_of(self._entries), style_combo=_house_combo, margin=0,
+            title="Custom Auto Expand Profiles Types",
+            prompt="Select which glossary entry types get a profile and reference art when a picture needs them:")
+        self.auto_expand_types_row.setToolTip(AUTO_EXPAND_TOOLTIP)
+        expand_row.addWidget(self.auto_expand_types_row, 1)
+        self.auto_expand_cb.toggled.connect(self.auto_expand_types_row.setEnabled)
+        self.auto_expand_types_row.setEnabled(self.auto_expand_cb.isChecked())
+        filter_layout.addLayout(expand_row)
         settings_layout.addWidget(filter_box)
 
         # ---- actions ---------------------------------------------------------------------------
@@ -3141,6 +3266,21 @@ class ReferencesEditor(QWidget):
         actions.addWidget(self.name_edit)
         actions.addWidget(self.add_char_btn)
         cards_column_layout.addLayout(actions)
+        # the batch selection: Ctrl click ticks a card, Shift click ticks a range; Generate profile / Generate art on a
+        # ticked card then work on every ticked card (one request each, in parallel with batch mode)
+        selection_row = QHBoxLayout()
+        self.selection_label = QLabel("")
+        self.selection_label.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
+        self.selection_label.setWordWrap(True)
+        selection_row.addWidget(self.selection_label, 1)
+        self.clear_selection_btn = _button("Clear selection", 'default', "Untick every selected card")
+        self.clear_selection_btn.clicked.connect(self.clear_selection)
+        selection_row.addWidget(self.clear_selection_btn)
+        self.selection_bar = QWidget()
+        self.selection_bar.setLayout(selection_row)
+        selection_row.setContentsMargins(0, 0, 0, 0)
+        self.selection_bar.hide()
+        cards_column_layout.addWidget(self.selection_bar)
 
         # ---- the cards -------------------------------------------------------------------------
         self.scroll = QScrollArea()
@@ -3280,6 +3420,9 @@ class ReferencesEditor(QWidget):
             'interactive_images_reference_sheets_sent': int(self.sheets_sent_spin.value()),
             'interactive_images_reference_auto': bool(self.auto_cb.isChecked()),
             'interactive_images_skip_unspecified_art': bool(self.skip_unspecified_cb.isChecked()),
+            'interactive_images_auto_expand': bool(self.auto_expand_cb.isChecked()),
+            'interactive_images_auto_expand_mode': str(self.interactive_images_auto_expand_mode_var).lower(),
+            'interactive_images_auto_expand_custom_types': list(self.interactive_images_auto_expand_custom_types_var),
             'interactive_images_style_reference': self.style_reference_value(),
             'interactive_images_style_reference_path': self.style_ref_path,
         }
@@ -3404,6 +3547,7 @@ class ReferencesEditor(QWidget):
             card.deleteLater()
         self._cards = {}
         self._card_names = None
+        self._selected_names, self._select_anchor = [], None   # another book: nothing is ticked
         self._render()
         if self.style_reference_value() == core.STYLE_REFERENCE_BOOK:
             self._sync_style_reference()   # Book's own image: this book's picture
@@ -3466,6 +3610,47 @@ class ReferencesEditor(QWidget):
             card = self._cards.get(name)
             if card is not None:
                 card.show_thumb(key)
+
+    # ---- the batch selection (Ctrl / Shift click on a card's row) ---------------------------------------
+    def selected_names(self):
+        """The ticked cards, in the cards' order (a card that is gone is dropped)."""
+        return core.selection_in_order(self._card_names or (), self._selected_names)
+
+    def card_clicked(self, name, extend):
+        """Ctrl click (``extend`` False): tick or untick ``name``; Shift click: tick the cards from the last ticked
+        one to ``name`` (the ones ticked before stay)."""
+        order = self._card_names or []
+        if name not in order:
+            return
+        selected = self.selected_names()
+        if extend and self._select_anchor in order:
+            for other in core.range_selection(order, self._select_anchor, name):
+                if other not in selected:
+                    selected.append(other)
+        else:
+            if name in selected:
+                selected.remove(name)
+            else:
+                selected.append(name)
+            self._select_anchor = name
+        self._selected_names = selected
+        self._sync_selection()
+
+    def clear_selection(self):
+        self._selected_names, self._select_anchor = [], None
+        self._sync_selection()
+
+    def _sync_selection(self):
+        names = self.selected_names()
+        self._selected_names = names
+        count = len(names)
+        for name, card in self._cards.items():
+            card.set_selected(name in names, count)
+        self.selection_bar.setVisible(bool(count))
+        if count:
+            self.selection_label.setText(
+                f"{count} selected: Generate profile or Generate art on any of them works on all {count}"
+                + (", in parallel (batch mode)" if count > 1 else "") + ". Ctrl click ticks a card, Shift click a range.")
 
     def card_expanded(self, name, expanded):
         """A card was folded or unfolded: remembered while the book stays (a card made again opens the same way)."""
@@ -3539,6 +3724,7 @@ class ReferencesEditor(QWidget):
         self.generate_split.setEnabled(bool(self._running) or (enabled and bool(names) and not self._others_running()))
         self.add_char_btn.setEnabled(enabled and not self._running)
         self._sync_pick(settings)
+        self._sync_selection()   # a card that is gone leaves the selection; a new card starts unticked
         selected = core.selected_reference_characters(self._entries, settings, self.refs)
         self.generate_split.set_note(core.own_art_note(self.refs, selected))
         self._update_redraw()
@@ -3932,6 +4118,9 @@ class ReferencesEditor(QWidget):
         if not self._need_book() or self._running:
             return
         self.flush_profiles()
+        batch = self.selected_names()
+        if len(batch) > 1 and name in batch:
+            return self.generate_selected(batch, step)
         if step == 'profile':
             profile = core.get_profile(self.refs, name)
             if profile and profile['source'] == 'edited' and not _ask(
@@ -3940,6 +4129,24 @@ class ReferencesEditor(QWidget):
             self._drafts.pop(name, None)
         # Add additional art keeps every sheet on hand and draws only the planned ones it has not got yet
         self._start([name], step != ADDITIONAL_ART_STEP, (step,))
+
+    def generate_selected(self, names, step):
+        """Generate profile / Generate art (or Add additional art) of every selected card at once: one request each,
+        run in parallel by the same step the single button uses (batch mode decides how many at a time), the result
+        of each saved as it arrives. Profiles that are your own text are replaced only after one question."""
+        if step == 'profile':
+            edited = core.edited_profile_names(self.refs, names)
+            if edited and not _ask(
+                    self, "Regenerate profiles",
+                    f"{len(edited)} of the {len(names)} selected profile(s) are your own text ({', '.join(edited[:5])}"
+                    f"{'…' if len(edited) > 5 else ''}). Replace them with new ones?"):
+                return False
+            for name in names:
+                self._drafts.pop(name, None)
+        started = self._start(names, step != ADDITIONAL_ART_STEP, (step,))
+        if started:
+            self.status.setText(f"Working on {len(names)} selected entries…")
+        return started
 
     def generate_missing(self, choice='both'):
         """Generate all missing: ``choice`` is 'profile' (profiles only, to review and edit first), 'art' (pictures
