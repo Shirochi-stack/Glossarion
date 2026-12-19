@@ -187,6 +187,14 @@ pub enum PoolPick {
     Empty,
 }
 
+/// What `KeyRotator::scan` found: the index of the key to hand out, of the soonest-cooled one, or
+/// nothing usable.
+enum Scan {
+    Ready { idx: usize, offset: usize },
+    Cooling { wait_secs: i64, idx: usize },
+    Empty,
+}
+
 struct RotatorState {
     cursor: usize,
     sticky_uses: usize,
@@ -243,11 +251,46 @@ impl KeyRotator {
         let Ok(mut guard) = self.inner.lock() else {
             return PoolPick::Empty;
         };
+        match Self::scan(&guard, context, exclude_ids) {
+            Scan::Ready { idx, offset } => {
+                let len = guard.entries.len();
+                guard.entries[idx].uses += 1;
+                let chosen = guard.entries[idx].clone();
+                if guard.force_rotation {
+                    guard.sticky_uses += 1;
+                    if guard.sticky_uses >= guard.rotation_frequency || offset > 0 {
+                        guard.cursor = (idx + 1) % len;
+                        guard.sticky_uses = 0;
+                    }
+                } else {
+                    // Sticky: stay pinned to this healthy key until it cools down
+                    guard.cursor = idx;
+                }
+                PoolPick::Ready(chosen)
+            }
+            Scan::Cooling { wait_secs, idx } => PoolPick::AllCoolingDown {
+                wait_secs: wait_secs as u64,
+                soonest: guard.entries[idx].clone(),
+            },
+            Scan::Empty => PoolPick::Empty,
+        }
+    }
+
+    /// Whether `pick_for` would hand out a key now, without picking it (no use counted, the
+    /// rotation cursor stays where it is).
+    pub fn has_ready(&self, context: Option<KeyContext>, exclude_ids: &HashSet<i64>) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| matches!(Self::scan(&guard, context, exclude_ids), Scan::Ready { .. }))
+            .unwrap_or(false)
+    }
+
+    fn scan(guard: &RotatorState, context: Option<KeyContext>, exclude_ids: &HashSet<i64>) -> Scan {
         let moment = Utc::now();
         let now = moment.timestamp();
         let len = guard.entries.len();
         if len == 0 {
-            return PoolPick::Empty;
+            return Scan::Empty;
         }
         // keys outside every Request Queue window are preferred: a queued key is skipped while some
         // usable peer is not queued (when every usable key is queued the request waits instead)
@@ -268,7 +311,7 @@ impl KeyRotator {
         // Determine starting index: sticky mode keeps current index if ready & not excluded;
         // force_rotation advances after `rotation_frequency` consecutive uses.
         let start_idx = guard.cursor % len;
-        let mut soonest: Option<(i64, KeyPoolEntry)> = None;
+        let mut soonest: Option<(i64, usize)> = None;
 
         for offset in 0..len {
             let idx = (start_idx + offset) % len;
@@ -280,34 +323,18 @@ impl KeyRotator {
                 continue;
             }
             if entry.cooldown_until <= now {
-                guard.entries[idx].uses += 1;
-                let chosen = guard.entries[idx].clone();
-                if guard.force_rotation {
-                    guard.sticky_uses += 1;
-                    if guard.sticky_uses >= guard.rotation_frequency || offset > 0 {
-                        guard.cursor = (idx + 1) % len;
-                        guard.sticky_uses = 0;
-                    }
-                } else {
-                    // Sticky: stay pinned to this healthy key until it cools down
-                    guard.cursor = idx;
-                }
-                return PoolPick::Ready(chosen);
+                return Scan::Ready { idx, offset };
             } else {
                 let rem = (entry.cooldown_until - now).max(1);
                 if soonest.as_ref().map(|(s, _)| rem < *s).unwrap_or(true) {
-                    soonest = Some((rem, entry.clone()));
+                    soonest = Some((rem, idx));
                 }
             }
         }
 
-        if let Some((wait_secs, soonest_entry)) = soonest {
-            PoolPick::AllCoolingDown {
-                wait_secs: wait_secs as u64,
-                soonest: soonest_entry,
-            }
-        } else {
-            PoolPick::Empty
+        match soonest {
+            Some((wait_secs, idx)) => Scan::Cooling { wait_secs, idx },
+            None => Scan::Empty,
         }
     }
 

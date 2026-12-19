@@ -23,7 +23,6 @@ def manager(tmp_path, monkeypatch):
     obj = update_manager.UpdateManager(gui, str(tmp_path))
     obj._test_gui = gui
     obj._test_app = app
-    monkeypatch.setattr(UpdateCoreMixin, 'MIN_UPDATE_SIZE', 8)
     monkeypatch.setattr(update_manager.QMessageBox, 'exec', lambda self: 0)
     return obj
 
@@ -185,7 +184,6 @@ app=QApplication(['handoff-test','-platform','offscreen'])
 gui=QMainWindow();gui.config={{}};gui.save_config=lambda **kw:None
 manager=update_manager.UpdateManager(gui,{str(tmp_path)!r})
 manager._detect_platform=lambda:'windows'
-update_manager.UpdateCoreMixin.MIN_UPDATE_SIZE=8
 manager._verified_download_asset={{'size':{len(payload)},'_sha256':{hashlib.sha256(payload).hexdigest()!r}}}
 original_script=update_manager._windows_update_script
 def safe_script(current,update):

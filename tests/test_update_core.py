@@ -53,10 +53,47 @@ def test_asset_classification_contract(name, platform, arch):
 
 
 @pytest.mark.parametrize('name,size,eligible', [('Glossarion.exe',60_000_000,True),
-    ('Glossarion.exe',59_999_999,False), ('other.exe',60_000_000,False),
-    ('../Glossarion.exe',60_000_000,False), ('Glossarion.exe','invalid',False)])
-def test_requested_name_and_sixty_mb_gates(name, size, eligible):
+    ('Glossarion.exe',59_999_999,True), ('Glossarion.exe',1,True), ('Glossarion.exe',0,False),
+    ('other.exe',60_000_000,False),
+    ('../Glossarion.exe',60_000_000,False), ('Glossarion.exe','invalid',False),
+    # never offered as an update: the package list, checksum sidecars, the Windows zip, Flet Mini and Rust files
+    ('Glossarion_packages_manifest_cp312-win_amd64.json',4_000,False),
+    ('Glossarion.exe.sha256.json',200,False), ('Glossarion_v9_Structured.zip',90_000_000,False),
+    ('X_Glossarion_Flet_Mini_v9_Windows.exe',60_000_000,False),
+    ('R_Glossarion_Rust_v9_Windows.exe',60_000_000,False)])
+def test_requested_name_gate_without_a_size_floor(name, size, eligible):
     assert UpdateCoreMixin._eligible_update_asset({'name': name, 'size': size}) is eligible
+
+
+def test_no_minimum_update_size_is_left():
+    assert not hasattr(UpdateCoreMixin, 'MIN_UPDATE_SIZE')
+    for name in ('update_core.py', 'update_manager.py'):
+        text = (SRC / name).read_text(encoding='utf-8')
+        assert 'MIN_UPDATE_SIZE' not in text and '60 MB' not in text
+
+
+@pytest.mark.parametrize('name,variant', [('H_Glossarion_Heavy_v9.16.0.exe', 'Heavy'),
+    ('H_Glossarion Heavy v9.16.0.exe', 'Heavy'), ('Glossarion_v9.16.0.exe', 'Standard'),
+    ('N_Glossarion_NoCuda_v9.16.0.exe', 'NoCuda (Manga)'), ('B_Glossarion_Base_v9.16.0.zip', 'Base'),
+    ('Glossarion_Base_v9.16.0.exe', 'Base')])
+def test_heavy_release_files_are_their_own_variant(name, variant):
+    assert UpdateCoreMixin._asset_variant(name) == variant
+
+
+@pytest.mark.parametrize('name', ['S_Glossarion_Setup_v9.16.0.exe', 'Glossarion_Setup_v9.16.0.exe',
+                                  'Glossarion_packages_manifest_cp312-win_amd64.json',
+                                  'Glossarion_v9.16.0.exe.sha256.json', 'B_Glossarion_Base_v9.16.0.zip'])
+def test_setup_installer_manifests_and_base_zip_are_never_updates(name):
+    assert not UpdateCoreMixin._eligible_update_asset({'name': name, 'size': 10_000_000})
+
+
+@pytest.mark.parametrize('exe,variant', [(r'C:\Apps\H_Glossarion Heavy v9.16.0.exe', 'Heavy'),
+    (r'C:\Users\me\AppData\Local\Glossarion\Glossarion_Base_v9.16.0.exe', 'Base'),
+    (r'C:\Apps\Glossarion v9.16.0.exe', 'Standard')])
+def test_running_heavy_build_is_detected(monkeypatch, exe, variant):
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    monkeypatch.setattr(sys, 'executable', exe)
+    assert UpdateCoreMixin()._detect_build_variant() == variant
 
 
 def test_sources_keep_uniform_line_endings():

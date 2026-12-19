@@ -242,6 +242,35 @@ jobs:
           build-number: ${{ needs.prepare.outputs.build_number }}
           python-version: ${{ env.BUNDLED_PY }}
 
+      # The runtime packages manifest of Flet Mini for Windows (runtime_packages, target cp313-win_amd64): every
+      # package resolved against the versions the build bundles (src/mobile/build/site-packages; those wheels are
+      # left out), with the .sha256.json sidecar update_core verifies. No self-test here (the PySide6 Base build
+      # tests the packages, .github/workflows/build-windows-base.yml).
+      - name: Set up Python 3.13 (package manifest)
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.BUNDLED_PY }}
+
+      - name: Runtime packages manifest (cp313-win_amd64)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force packages-manifest | Out-Null
+          python tools/base_package_test.py pins src/mobile/build/site-packages --out packages-manifest/Glossarion_packages_base_cp313-win_amd64.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python src/build_packages_manifest.py --target cp313-win_amd64 --base packages-manifest/Glossarion_packages_base_cp313-win_amd64.txt --out packages-manifest/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/generate_update_metadata.py packages-manifest/Glossarion_packages_manifest_cp313-win_amd64.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload the package manifest
+        uses: actions/upload-artifact@v7
+        with:
+          # a run artifact only for now: the release step that attaches the package manifests comes with the
+          # setup installer (docs/SETUP_INSTALLER_PLAN.md phase 2)
+          name: Glossarion-packages-manifest-cp313-win_amd64
+          path: packages-manifest/
+          if-no-files-found: error
+
   macos:
     name: macOS build (Flet Mini, Apple silicon)
     needs: [prepare, wheels-macos]

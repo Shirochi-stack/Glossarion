@@ -1092,6 +1092,40 @@ export interface MangaDepsProgress {
   cancelled: boolean;
 }
 
+export type PackageState = "built_in" | "installed" | "missing" | "unavailable";
+
+/** One row of Settings > About & Updates > Packages (engine: packages.rs; same ids and words as runtime_packages.py). */
+export interface PackageStatus {
+  id: string;
+  title: string;
+  purpose: string;
+  group: string;
+  state: PackageState;
+  label: string;
+  size: number;
+  size_text: string;
+  items: Array<{ name: string; installed: boolean; size: number }>;
+  installable: boolean;
+  removable: boolean;
+  locked: boolean;
+  included_in: string | null;
+  restart_required: boolean;
+  reason: string | null;
+  progress: MangaDepsProgress;
+}
+
+export interface PackagesStatus {
+  packages: PackageStatus[];
+  /** [id, title] in display order. */
+  groups: Array<[string, string]>;
+  nvidia_gpu: boolean;
+  busy: string | null;
+  folder: string;
+  restart_note: string;
+  /** After a removal. */
+  removed?: { removed: string; restart_required: boolean };
+}
+
 /** ONNX Runtime + the default manga models, downloaded at runtime (engine: manga_deps.rs). */
 export interface MangaDepsStatus {
   installed: boolean;
@@ -1936,6 +1970,13 @@ export class Api {
   mangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps");
   downloadMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/download", { method: "POST", body: "{}" });
   cancelMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/cancel", { method: "POST", body: "{}" });
+  packages = () => this.request<PackagesStatus>("/api/packages");
+  installPackage = (id: string) =>
+    this.request<PackagesStatus>("/api/packages/install", { method: "POST", body: JSON.stringify({ id }) });
+  cancelPackage = (id: string) =>
+    this.request<PackagesStatus>("/api/packages/cancel", { method: "POST", body: JSON.stringify({ id }) });
+  removePackage = (id: string) =>
+    this.request<PackagesStatus>("/api/packages/remove", { method: "POST", body: JSON.stringify({ id }) });
   downloadMangaModel = (id: string) =>
     this.request<MangaModelsView>("/api/manga/models/download", {
       method: "POST",

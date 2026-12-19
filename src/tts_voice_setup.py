@@ -230,15 +230,23 @@ def add_tts_pool_entry(config, entry):
 
 # ---- the local voice: may it be offered here? ------------------------------------------------------------------
 
+#: why the local voice is not offered (the Packages tab shows these as they are)
+LOCAL_REASON_OFF = "The local voice is turned off (GLOSSARION_LOCAL_VOICE=0)."
+LOCAL_REASON_PHONE = "The local voice runs on computers only, not on phones."
+LOCAL_REASON_NOT_IN_BUILD = ("This app does not include the Halgakos voice clip and speech engine the local voice "
+                             "reads with, so it cannot run here.")
+LOCAL_REASON_NO_TORCH = "This app does not include PyTorch; the local voice comes with it."
+
+
 def _is_phone() -> bool:
+    """Android or iOS (``runtime_packages.on_phone``). Not ``mobile_runtime.is_mobile()``: every Flet run sets
+    ``GLOSSARION_MOBILE``, Flet Mini on a computer too."""
     try:
-        import mobile_runtime
-        if mobile_runtime.is_mobile():
-            return True
+        import runtime_packages
+        return runtime_packages.on_phone()
     except Exception:
-        pass
-    platform = str(os.environ.get("FLET_PLATFORM") or "").lower()
-    return platform in ("android", "ios") or sys.platform in ("android", "ios")
+        platform = str(os.environ.get("FLET_PLATFORM") or "").lower()
+        return platform in ("android", "ios") or sys.platform in ("android", "ios")
 
 
 def _asset_roots():
@@ -310,16 +318,16 @@ def local_voice_status() -> dict:
     ``reason`` says what happens or what is missing. Nothing heavy is imported here (``find_spec`` only)."""
     status = {"offered": False, "ready": False, "installable": False, "engine": "", "reason": ""}
     if str(os.environ.get(LOCAL_DISABLE_ENV, "1")).strip().lower() in ("0", "false", "no", "off"):
-        status["reason"] = "turned off"
+        status["reason"] = LOCAL_REASON_OFF
         return status
     if _is_phone():
-        status["reason"] = "not on phones"
+        status["reason"] = LOCAL_REASON_PHONE
         return status
     if local_voice_assets() is None:
-        status["reason"] = "this build does not include the local voice"
+        status["reason"] = LOCAL_REASON_NOT_IN_BUILD
         return status
     if not _has_module("torch"):
-        status["reason"] = "this build does not include PyTorch"
+        status["reason"] = LOCAL_REASON_NO_TORCH
         return status
     status["offered"] = True
     use_engine_dir()

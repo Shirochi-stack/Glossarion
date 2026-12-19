@@ -3,7 +3,7 @@
 # Bump APP_VERSION here; GUI titles, startup logs, splash text, and PyInstaller
 # spec APP_NAME values read from this module.
 
-APP_VERSION = "9.15.34"
+APP_VERSION = "9.15.35"
 VERSION_TAG = f"v{APP_VERSION}"
 
 
@@ -62,6 +62,8 @@ SPEC_APP_NAMES = {
     "translator_lite_mac_intel_NoCuda.spec": f"N_Glossarion_NoCuda_{VERSION_TAG}_MAC_Intel",
     "translator_NoCuda.spec": f"N_Glossarion_NoCuda {VERSION_TAG}",
     "translator_TurboLite.spec": f"L_Glossarion_TurboLite {VERSION_TAG}",
+    # Folder build for the setup installer; released zipped as B_Glossarion_Base_<tag>.zip
+    "translator_Base.spec": f"Glossarion_Base_{VERSION_TAG}",
 }
 
 

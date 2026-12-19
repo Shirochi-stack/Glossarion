@@ -103,7 +103,8 @@ def test_the_installing_app_takes_the_real_path_and_the_restart_writes_the_marke
     for name, value in ((update_core.TEST_FEED_ENV, str(feed)), (update_core.TEST_VERSION_ENV, "1.0.0"),
                         (update_core.SELFTEST_ENV, "1"), (update_core.SELFTEST_MARKER_ENV, str(marker))):
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(update_core.UpdateCoreMixin, "MIN_UPDATE_SIZE", 10)
+    # releases before the 60 MB floor was removed (runtime packages) still had it
+    monkeypatch.setattr(update_core.UpdateCoreMixin, "MIN_UPDATE_SIZE", 10, raising=False)
     monkeypatch.setattr(up, "running_executable", lambda: str(app_root / "glossarion"))
     app = _app(tmp_path)
     service = up.UpdateService(None, "9.15.26", platform="linux", arch="x64",

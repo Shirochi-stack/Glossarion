@@ -9,6 +9,10 @@ export). The tab is part of the route (``?tab=``), so a deep link or Back restor
 Wide screens (>= 1200 dp, UI_SPEC §1.1) lay it out master-detail: Files in a left pane, the
 tab bar holding Editor · Settings; ``select_tab("files")`` then leaves the tabs alone. Each
 tab builds its controls once; a size-class change (``apply_size_class``) only re-arranges them.
+
+When the current settings need a package or a local model that is not here yet, the download screen
+(``deps_gate.MangaDepsGate``, the Rust app's) replaces the tabs until it is downloaded; its Manga Options
+opens the Settings tab with Back to the downloads.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from glossarion_mobile.ui.responsive import is_wide
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.master_detail import MASTER_WIDTH
 from glossarion_mobile.ui.router import RouteMatch
+from glossarion_mobile.ui.theme import HIT_TARGET
 from glossarion_mobile.ui.screens.base import Screen
 
 __all__ = ["MangaScreen", "TABS"]
@@ -61,12 +66,80 @@ class MangaScreen(Screen):
         self.tab_bodies: dict = {}
         self.layout_slot: Optional[ft.Container] = None
         self.layout_builds = 0
+        #: the download screen (``deps_gate.MangaDepsGate``) while the settings need something not here yet;
+        #: "gate" / "options" (Manga Options opened from it) / "" (the tabs)
+        self.gate: Any = None
+        self.gate_mode = ""
 
     def build_body(self) -> ft.Control:
         self.tab_bodies = {name: self.tab_controls[name].build() for name in TABS}
         self.layout_slot = ft.Container(expand=True, key="manga-layout")
         self._arrange(surface.is_wide(getattr(self.ctx, "page", None)), self.initial_tab)
         return self.layout_slot
+
+    # ---- the download screen (Rust's MangaDepsGate) ---------------------------------------------------------
+
+    def _make_gate(self) -> Any:
+        if self.gate is None:
+            from glossarion_mobile.ui.tools.manga.deps_gate import MangaDepsGate
+
+            self.gate = MangaDepsGate(self.ctx, self.session, on_ready=self._gate_ready,
+                                      on_options=self.open_gate_options)
+        return self.gate
+
+    async def check_deps(self) -> bool:
+        """What the current settings need is here (True), else the download screen replaces the tabs."""
+        try:
+            needs = await self._make_gate().check()
+        except Exception:
+            log.exception("checking the manga downloads failed")
+            return True
+        if needs is None or needs.ready:
+            if self.gate_mode:
+                self._gate_ready()
+            return True
+        self.show_gate()
+        return False
+
+    def show_gate(self) -> None:
+        if self.layout_slot is None:
+            return
+        self.gate_mode = "gate"
+        self.layout_slot.content = self._make_gate().control
+        self.ctx.push(self.layout_slot)
+
+    def open_gate_options(self) -> None:
+        """Manga Options from the download screen: the Settings tab, with Back to the downloads."""
+        if self.layout_slot is None:
+            return
+        self.gate_mode = "options"
+        self.layout_builds += 1
+        back = ft.Row([ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back to the downloads",
+                                     on_click=lambda e: self.close_gate_options(), size_constraints=HIT_TARGET,
+                                     key=f"manga-options-back-{self.layout_builds}"),
+                       ft.Text("Manga Options", theme_style=ft.TextThemeStyle.TITLE_SMALL,
+                               weight=ft.FontWeight.W_600)],
+                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        self.layout_slot.content = ft.Column([back, ft.Container(content=self.tab_bodies["settings"], expand=True)],
+                                             spacing=0, expand=True, key=f"manga-options-{self.layout_builds}")
+        self.ctx.push(self.layout_slot)
+        self._show_tab("settings")
+
+    def close_gate_options(self) -> None:
+        """Back from Manga Options: check again with the new settings."""
+        self.ctx.spawn(self.check_deps())
+
+    def _gate_ready(self) -> None:
+        """Everything is here: the tabs open (as when nothing was missing)."""
+        if not self.gate_mode:
+            return
+        self.gate_mode = ""
+        if self.layout_slot is not None:
+            self._arrange(self.wide, self.initial_tab)
+            self.ctx.push(self.layout_slot)
+        if self.wide:
+            self._show_tab("files")
+        self._on_tab()
 
     def _arrange(self, wide: bool, tab: str) -> None:
         """Tabs over the whole width (phone, tablet) or the Files pane + Editor · Settings (wide)."""
@@ -102,6 +175,9 @@ class MangaScreen(Screen):
         """Master-detail at >= 1200 dp; the tab on screen stays selected where it still exists."""
         wide = is_wide(size_class)
         if self.layout_slot is None or wide == self.wide:
+            return
+        if self.gate_mode:  # the download screen fits any width; the tabs follow when they open
+            self.wide = wide
             return
         self._arrange(wide, self.current_tab)
         self.ctx.push(self.layout_slot)
@@ -161,6 +237,8 @@ class MangaScreen(Screen):
                 tab.on_session_loaded()
             except Exception:
                 log.exception("manga tab refresh failed")
+        if not await self.check_deps():
+            return  # the download screen; the tabs open when everything is here
         if self.wide:
             self._show_tab("files")  # always on screen in the master pane
         self._on_tab()
@@ -179,12 +257,19 @@ class MangaScreen(Screen):
                 tab.dispose()
             except Exception:
                 pass
+        if self.gate is not None:
+            self.gate.dispose()
         if self.feature is not None and self.feature.screen is self:
             self.feature.screen = None
 
     def handle_back(self) -> bool:
         """Android back (UI_SPEC §1.6) for the tab on screen: Files leaves selection mode first;
         the Editor drops the selected box, then the edit tool; otherwise the View pops."""
+        if self.gate_mode == "options":
+            self.close_gate_options()
+            return True
+        if self.gate_mode:
+            return False
         tab = self.current_tab
         if tab == "files" or self.wide:  # wide: Files is always on screen
             if self.files_tab.selection_mode:

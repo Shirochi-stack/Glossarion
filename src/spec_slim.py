@@ -175,3 +175,60 @@ def slim_analysis(a, label, extra=None):
         a.binaries = [e for e in a.binaries if slim_norm(e[0])[len('pyside6/'):] not in qt_unreachable
                       or not slim_norm(e[0]).startswith('pyside6/')]
     print(f"  Binaries: {before[0]} -> {len(a.binaries)}, data files: {before[1]} -> {len(a.datas)}")
+
+
+# ---- Base build (translator_Base.spec): what it bundles, for the runtime packages ----
+
+def _canonical(name):
+    import re
+    return re.sub(r'[-_.]+', '-', str(name)).lower()
+
+
+def bundled_distributions(analysis, distributions=None):
+    """``{canonical name: (version, dist-info folder)}`` of the installed distributions that have at least one
+    file in the build (a.pure sources, a.binaries / a.datas sources). The first copy of a name wins (import
+    order). ``distributions`` replaces ``importlib.metadata.distributions()`` (tests)."""
+    from importlib import metadata
+
+    def key(path):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    bundled = set()
+    for entry in list(analysis.pure) + list(analysis.binaries) + list(analysis.datas):
+        source = entry[1] if len(entry) > 1 else None
+        if source and isinstance(source, str) and os.path.isfile(source):
+            bundled.add(key(source))
+    found = {}
+    seen = set()
+    for dist in (distributions if distributions is not None else metadata.distributions()):
+        try:
+            name = _canonical(dist.metadata['Name'] or '')
+        except Exception:
+            continue
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        folder = getattr(dist, '_path', None)
+        if folder is None or not os.path.isdir(str(folder)):
+            continue
+        for item in dist.files or []:
+            if key(dist.locate_file(item)) in bundled:
+                found[name] = (str(dist.version), str(folder))
+                break
+    return found
+
+
+#: the metadata files a distribution's importlib.metadata needs (RECORD and licences are left out)
+DIST_INFO_FILES = ('METADATA', 'PKG-INFO', 'entry_points.txt', 'top_level.txt', 'WHEEL')
+
+
+def dist_info_entries(distributions):
+    """TOC entries ``(dest, source, 'DATA')`` that ship the metadata of :func:`bundled_distributions`."""
+    entries = []
+    for _name, (_version, folder) in sorted(distributions.items()):
+        base = os.path.basename(folder.rstrip('/\\'))
+        for name in DIST_INFO_FILES:
+            source = os.path.join(folder, name)
+            if os.path.isfile(source):
+                entries.append((os.path.join(base, name), source, 'DATA'))
+    return entries
