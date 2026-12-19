@@ -215,25 +215,31 @@ def _characters_thread_alive():
     return any(t.name == 'interactive-images-characters' and t.is_alive() for t in threading.enumerate())
 
 
-def test_closing_the_characters_window_mid_job_gives_stop_translation_back(book, monkeypatch):
-    """Owner 2026-12-18: after Generate profile the log said "the character step was stopped" and Stop Translation
-    stayed red. The settings window was closed while its job ran: closing it set the job's stop (nothing logged it),
-    and the job's end went to the deleted page, so nothing refreshed the main window's run button."""
+def test_closing_the_characters_window_mid_job_keeps_it_running_in_the_background(book, monkeypatch):
+    """Owner 2026-12-19: "regenerate art is bugged, it did not replace the current art". The settings window was
+    closed while Regenerate art ran: closing set the job's stop, which cancelled the image request in flight, so the
+    new picture was thrown away. Now the job keeps running; a reopened window waits for it, the book's open views
+    show the new pictures when it ends, and Stop Translation is given back (owner 2026-12-18)."""
     import interactive_images_gui as ixg
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QDialog, QVBoxLayout
 
     _app()
-    started = threading.Event()
+    started, release = threading.Event(), threading.Event()
+    seen_stop = []
 
     def fake(config, output_dir, names=None, *, stop_event=None, **kwargs):
         started.set()
-        while not stop_event.is_set():
-            threading.Event().wait(0.02)
-        return runner.ReferenceBuildResult(stopped=True)
+        release.wait(10)
+        seen_stop.append(stop_event.is_set())
+        return runner.ReferenceBuildResult(images=1)
 
     monkeypatch.setattr(runner, 'build_character_references', fake)
+    changed = []
+    real_changed = ixg.pictures_changed
+    monkeypatch.setattr(ixg, 'pictures_changed', lambda owner, output_dir, source=None: (
+        changed.append((output_dir, source)), real_changed(owner, output_dir, source)))
     owner = _window_owner(book)
 
     def make():   # the settings window: the Characters page inside a window that is deleted when it closes
@@ -242,24 +248,43 @@ def test_closing_the_characters_window_mid_job_gives_stop_translation_back(book,
         QVBoxLayout(window).addWidget(window.references)
         return window
 
+    def delete_closed():
+        for _ in range(3):
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            _app().processEvents()
+
     window = ixg.toggle_window(owner, '_interactive_images_dialog', make)
-    window.references._cards['Mira'].profile_btn.click()
+    window.references._cards['Mira'].art_btn.click()
     assert started.wait(10) and ixg.busy(owner) and owner.button_updates[-1] is True   # Stop Translation
     window.close()
-    for _ in range(3):
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        _app().processEvents()
+    delete_closed()
     assert owner._interactive_images_dialog is None
+    QTest.qWait(50)
+    assert _characters_thread_alive() and ixg.busy(owner), "closing the window stopped the job"
+    assert not owner._interactive_images_characters_job['stop'].is_set()
+    assert any('keeps running in the background' in str(line) for line in owner.logs)
+
+    # a reopened window waits for it: its buttons are off and it starts nothing
+    again = ixg.toggle_window(owner, '_interactive_images_dialog', make)
+    editor = again.references
+    assert editor._others_running()
+    assert not editor._cards['Mira'].art_btn.isEnabled()
+    assert editor._start(['Mira'], True, ('art',)) is False
+
+    release.set()
     waited = 0
     while _characters_thread_alive() and waited < 10000:
         QTest.qWait(20)
         waited += 20
-    QTest.qWait(50)
-    assert not _characters_thread_alive()
-    assert not ixg.busy(owner)
+    QTest.qWait(100)
+    assert not _characters_thread_alive() and not ixg.busy(owner)
+    assert seen_stop == [False]                                          # never stopped, so its picture was kept
     assert owner.button_updates[-1] is False, "Stop Translation stayed red after the job ended"
     assert owner.stop_requested is False
-    assert any('window closed' in str(line) for line in owner.logs)       # the stop is not silent
+    assert (str(book), None) in changed                                 # the open views show the new picture
+    assert editor._cards['Mira'].art_btn.isEnabled()                    # the reopened window is free again
+    again.close()
+    delete_closed()
 
 
 def test_stop_translation_reaches_a_characters_job_whose_window_is_gone(book, monkeypatch):
