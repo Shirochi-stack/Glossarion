@@ -2910,13 +2910,14 @@ class CharacterCard(QFrame):
 
 
 def _characters_window_closed(owner, job):
-    """The Characters page was deleted (its window closed) while its job ran: the job stops after the request in
-    flight, and says so; its end still reaches the main window (``run_bridge(owner).characters_ended``)."""
+    """The Characters page was deleted (its window closed) while its job ran: the job keeps running in the
+    background (owner 2026-12-19: closing the window threw a Regenerate art away); the main window's Stop still
+    stops it. Its end reaches the main window and the book's open views (``run_bridge(owner).characters_ended``)."""
+    job['editor'] = None
     if job.get('done') or job.get('stopping'):
         return
-    job['stopping'] = True
-    job['stop'].set()
-    _log(owner, "⏹ Interactive Images: the window closed, so its character job stops after the current request")
+    _log(owner, "⏳ Interactive Images: the window closed; its character job keeps running in the background "
+                "(Stop in the main window stops it)")
 
 
 class _CharacterBridge(QObject):
@@ -3520,7 +3521,8 @@ class ReferencesEditor(QWidget):
             self.cards_layout.addWidget(self.empty_label)
             self.cards_layout.addStretch(1)
             self._card_names = names
-        busy = bool(self._running)
+        # blocked as _set_busy blocks them: this page's job, or another one (a closed window's job still running)
+        busy = bool(self._running) or self._others_running()
         for name, note in rows:
             card = self._cards[name]
             card.refresh(self.refs, core.character_entry_text(self._entries, name, settings), note,
@@ -3947,7 +3949,9 @@ class ReferencesEditor(QWidget):
     def _start(self, names, regenerate, steps, sheets=None):
         if self._running or not self._need_book():
             return False
-        if current_run(self.owner):   # a run (or the Progress Manager's references) works on this book's pictures
+        # a run (or the Progress Manager's references) works on this book's pictures, or the job of a closed
+        # Characters window still runs in the background
+        if current_run(self.owner) or characters_job(self.owner):
             self.status.setText("Interactive Images is running; wait for it or stop it first.")
             return False
         if other_process_running(self.owner):
@@ -3988,7 +3992,8 @@ class ReferencesEditor(QWidget):
                 bridge.finished.emit(result)
             except RuntimeError:   # the window is gone
                 pass
-            owner_bridge.characters_ended.emit()   # the main window's buttons, whether the window is there or not
+            # the main window's buttons, whether the window is there or not, and the book's views when it is gone
+            owner_bridge.characters_ended.emit(output_dir or '')
 
         thread = threading.Thread(target=work, name='interactive-images-characters', daemon=True)
         begin_job(owner)
@@ -4064,7 +4069,10 @@ class ReferencesEditor(QWidget):
         self.unpick_btn.setEnabled(not busy)
 
     def _others_running(self):
-        return bool(current_run(self.owner) or other_process_running(self.owner))
+        """Another job works: a run, another job of the window, or the job a closed Characters window left running."""
+        job = characters_job(self.owner)
+        return bool(current_run(self.owner) or (job is not None and job is not self._running)
+                    or other_process_running(self.owner))
 
     def _sync_idle(self):
         """Another job started or ended: refresh the buttons while this page is not generating."""
@@ -5621,7 +5629,7 @@ class _RunBridge(QObject):
     references_finished = Signal(str, object, object)   # output_dir, ReferenceBuildResult or exception, steps
     fix_finished = Signal(str, object)     # output_dir, FixResult or exception (Fix this image)
     state_changed = Signal()           # a job started / ended, or the main window's run buttons changed
-    characters_ended = Signal()        # the Characters page's job ended (its window may be gone by then)
+    characters_ended = Signal(str)     # the Characters page's job ended (its window may be gone): its output_dir
 
 
 def run_bridge(owner):
@@ -5633,8 +5641,17 @@ def run_bridge(owner):
         bridge.finished.connect(lambda *_a: job_finished(owner))
         # the same for the Characters page's job: told here, not by the page, which closing the window deletes
         # (owner 2026-12-18: "character step stopped" and Stop Translation stayed red)
-        bridge.characters_ended.connect(lambda: job_finished(owner))
+        bridge.characters_ended.connect(lambda output_dir: _characters_job_ended(owner, output_dir))
     return bridge
+
+
+def _characters_job_ended(owner, output_dir):
+    """The Characters page's job ended: the main window's buttons, and when its window was closed meanwhile (the job
+    ran on in the background) the book's open Characters page, viewers and gallery show the new pictures."""
+    job_finished(owner)
+    job = getattr(owner, '_interactive_images_characters_job', None)
+    if output_dir and job is not None and job.get('editor') is None:
+        pictures_changed(owner, output_dir)
 
 
 def current_run(owner):
@@ -5646,7 +5663,7 @@ def current_run(owner):
 
 def characters_job(owner):
     """The Characters page's job while it runs (``{'thread', 'stop', 'done', 'editor'}``), else None. Kept on the
-    owner: the job outlives its window when that closes (closing stops it; it ends after the request in flight)."""
+    owner: the job outlives its window when that closes (it keeps running; ``editor`` is None then)."""
     job = getattr(owner, '_interactive_images_characters_job', None)
     if job and not job.get('done') and job['thread'].is_alive():
         return job
