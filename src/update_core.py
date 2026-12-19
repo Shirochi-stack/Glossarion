@@ -137,6 +137,8 @@ class UpdateCoreMixin:
         name_lower = asset_name.lower()
         if name_lower.endswith('.exe'):
             return 'windows'
+        if UpdateCoreMixin._is_base_zip(asset_name):
+            return 'windows'   # the Base folder build exists for Windows only
         elif name_lower.endswith('.dmg'):
             return 'macos'
         elif name_lower.endswith(('.appimage', '.deb', '.rpm', '.tar.gz')):
@@ -197,9 +199,27 @@ class UpdateCoreMixin:
         # never an update for a running one
         if re.sub(r'[\s.\-]+', '_', os.path.basename(name_lower)).startswith(('s_glossarion', 'glossarion_setup')):
             return False
+        if cls._is_base_zip(asset_name):
+            return True   # the Base folder build's own update (offered to a running Base app only: _offered_asset_name)
         if name_lower.endswith('.zip') and cls._asset_platform(asset_name) != 'linux':
             return False
         return True
+
+    @classmethod
+    def _is_base_zip(cls, asset_name: str) -> bool:
+        """``B_Glossarion_Base_v<ver>.zip``: the Windows Base folder build (build-windows-base.yml)."""
+        name = re.sub(r'[\s.\-]+', '_', os.path.basename(str(asset_name or '')).lower())
+        return name.startswith('b_glossarion_base') and str(asset_name).lower().endswith('.zip')
+
+    def _running_variant(self) -> str:
+        return str(getattr(self, '_build_variant', '') or '') or self._detect_build_variant()
+
+    def _offered_asset_name(self, asset_name: str) -> bool:
+        """An installable file this running build can take as its update: a Base app takes only the Base zip
+        (a Standard exe would leave its folder half replaced); every other build never sees the Base zip."""
+        if not self._installable_asset_name(asset_name):
+            return False
+        return self._is_base_zip(asset_name) == (self._running_variant() == 'Base')
 
     @staticmethod
     def _asset_variant(asset_name: str) -> str:
@@ -547,7 +567,7 @@ class UpdateCoreMixin:
         name = asset.get('name', '')
         arch = self._asset_arch(name)
         current_arch = self._detect_arch()
-        return (self._safe_asset_name(name) and self._installable_asset_name(name)
+        return (self._safe_asset_name(name) and self._offered_asset_name(name)
                 and self._asset_platform(name) == self._detect_platform()
                 and (arch == 'unknown' or current_arch == 'unknown' or arch == current_arch))
 
@@ -559,7 +579,7 @@ class UpdateCoreMixin:
         first = None
         for asset in (release or {}).get('assets', []):
             name = asset.get('name', '')
-            if not (self._installable_asset_name(name) and self._eligible_update_asset(asset)
+            if not (self._offered_asset_name(name) and self._eligible_update_asset(asset)
                     and self._asset_platform(name) == platform):
                 continue
             arch = self._asset_arch(name)
@@ -731,6 +751,52 @@ class UpdateCoreMixin:
         remove.append(os.path.abspath(update_zip))
         script_path = write_handoff_script('linux', directory, pid, [(staged, target)], [target], remove=remove)
         return {'script_path': script_path, 'staged': staged, 'target': target, 'launch': target}
+
+    #: Top-level names of a Base app folder an update never replaces or removes: the packages folder
+    #: (runtime_packages: ``<app folder>/packages``) and the user's own files beside the exe.
+    BASE_KEEP = ('packages', 'config.json')
+
+    @classmethod
+    def _base_update_plan(cls, update_zip, current_exe, pid):
+        """The Base folder build (``B_Glossarion_Base_v<ver>.zip``: one top folder holding the exe, ``_internal`` and
+        the bundled package manifest) updating itself in place. The verified zip is unpacked into a staging folder
+        inside the app folder (same drive, so each swap is a rename) and the hand-off script
+        (``update_glossarion.bat`` beside the exe) is written. Once this process (``pid``) has exited it moves each
+        top-level entry of the new build over its old one (the old one is put back when a move fails) and starts
+        the new exe. ``BASE_KEEP`` (packages, config.json) and every other file in the app folder are not touched,
+        so installed packages and settings survive; the old exe (its name carries the version), the zip and the
+        staging folder are removed. Nothing is launched here.
+        Returns ``script_path``, ``swaps``, ``remove``, ``staging``, ``target`` (the new exe) and ``launch``."""
+        directory = os.path.dirname(os.path.abspath(current_exe))
+        staging = tempfile.mkdtemp(prefix='.glossarion-update-', dir=directory)
+        try:
+            tops = safe_extract_zip(update_zip, staging)
+            folders = [top for top in tops if os.path.isdir(os.path.join(staging, top))]
+            if len(tops) != 1 or len(folders) != 1:
+                raise UpdateVerificationError('The Base update zip must hold exactly one folder.')
+            root = os.path.join(staging, folders[0])
+            exes = [name for name in os.listdir(root) if name.lower().endswith('.exe')
+                    and 'glossarion_base' in name.lower() and os.path.isfile(os.path.join(root, name))]
+            if len(exes) != 1 or not cls._safe_asset_name(exes[0]):
+                raise UpdateVerificationError('The Base update zip must hold exactly one Glossarion Base exe.')
+            if not os.path.isdir(os.path.join(root, '_internal')):
+                raise UpdateVerificationError('The Base update zip has no _internal folder.')
+            keep = {name.casefold() for name in cls.BASE_KEEP}
+            # the exe goes last: the old exe stays beside the new program files until every other move worked
+            names = sorted((n for n in os.listdir(root) if n.casefold() not in keep and n != exes[0]),
+                           key=lambda n: (n != '_internal', n.casefold())) + [exes[0]]
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        swaps = [(os.path.join(root, name), os.path.join(directory, name)) for name in names]
+        target = os.path.join(directory, exes[0])
+        remove = [os.path.abspath(update_zip), staging]
+        if os.path.normcase(os.path.abspath(current_exe)) != os.path.normcase(os.path.abspath(target)):
+            remove.append(os.path.abspath(current_exe))
+        script_path = write_handoff_script('windows', directory, pid, swaps, [target], remove=remove,
+                                           log_path=os.path.join(directory, 'update_glossarion.log'))
+        return {'script_path': script_path, 'swaps': swaps, 'remove': remove, 'staging': staging,
+                'target': target, 'launch': target}
 
 
 # ---------------------------------------------------------------- install hand-off (frozen desktop builds)

@@ -1176,7 +1176,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
         if release_to_check:
             # Get downloadable files from the first/latest release (.exe for Windows, .dmg for macOS)
             all_installable = [a for a in release_to_check.get('assets', [])
-                               if self._installable_asset_name(a['name'])
+                               if self._offered_asset_name(a['name'])
                                and self._eligible_update_asset(a)]
 
             # Partition into same-platform and cross-platform assets
@@ -1887,6 +1887,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
         if self._detect_platform() == 'linux':
             return len([a for a in assets if self._installable_asset_name(a['name'])
                         and self._asset_platform(a['name']) == 'linux'])
+        if self._running_variant() == 'Base':   # a Base app is offered its own zip only
+            return len([a for a in assets if self._offered_asset_name(a['name'])])
         return len([a for a in assets if a['name'].lower().endswith(('.exe', '.dmg'))])
 
     def _install_linux_update(self, update_file):
@@ -1904,6 +1906,23 @@ class UpdateManager(UpdateCoreMixin, QObject):
             start_new_session=True, close_fds=True, env=restart_env,
         )
         print(f"[DEBUG] Linux update hand-off {plan['script_path']} (PID {proc.pid}) will start {plan['launch']}")
+        os._exit(0)
+
+    def _install_base_update(self, update_file):
+        """Frozen Windows Base build: the verified B_Glossarion_Base zip replaces the program files of this app folder
+        (packages and config.json stay). update_core stages it and writes the hand-off script; it runs detached
+        once this process exits (swap each entry, remove the old exe and the zip, start the new exe). The
+        installed packages the new release's manifest changed show as "Update" in the Packages tab on the next start."""
+        import subprocess
+        plan = self._base_update_plan(update_file, sys.executable, os.getpid())
+        self.main_gui.save_config(show_message=False)
+        subprocess.Popen(
+            handoff_command('windows', plan['script_path']),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=0x00000008 | 0x00000200 | 0x08000000,   # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
+            env=frozen_child_env(),
+        )
+        print(f"[DEBUG] Base update hand-off {plan['script_path']} will start {plan['launch']}")
         os._exit(0)
 
     def install_update(self, update_file):
@@ -1924,6 +1943,10 @@ class UpdateManager(UpdateCoreMixin, QObject):
         if (self._detect_platform() == 'linux' and getattr(sys, 'frozen', False)
                 and update_file.lower().endswith('.zip')):
             self._install_linux_update(update_file)
+            return
+        if (self._detect_platform() == 'windows' and getattr(sys, 'frozen', False)
+                and self._is_base_zip(update_file) and self._running_variant() == 'Base'):
+            self._install_base_update(update_file)
             return
         if self._detect_platform() != 'windows':
             # Existing packages are opened for manual installation; never run a Windows

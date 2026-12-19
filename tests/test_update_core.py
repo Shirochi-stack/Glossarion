@@ -82,9 +82,28 @@ def test_heavy_release_files_are_their_own_variant(name, variant):
 
 @pytest.mark.parametrize('name', ['S_Glossarion_Setup_v9.16.0.exe', 'Glossarion_Setup_v9.16.0.exe',
                                   'Glossarion_packages_manifest_cp312-win_amd64.json',
-                                  'Glossarion_v9.16.0.exe.sha256.json', 'B_Glossarion_Base_v9.16.0.zip'])
-def test_setup_installer_manifests_and_base_zip_are_never_updates(name):
+                                  'Glossarion_v9.16.0.exe.sha256.json'])
+def test_setup_installer_and_manifests_are_never_updates(name):
     assert not UpdateCoreMixin._eligible_update_asset({'name': name, 'size': 10_000_000})
+
+
+def test_base_zip_is_an_update_for_a_running_base_app_only(monkeypatch):
+    zip_asset = {'name': 'B_Glossarion_Base_v9.16.0.zip', 'size': 134_000_000}
+    assert UpdateCoreMixin._eligible_update_asset(zip_asset)
+    assert UpdateCoreMixin._asset_platform(zip_asset['name']) == 'windows'
+
+    class Checker(UpdateCoreMixin):
+        def __init__(self, variant):
+            self._build_variant = variant
+        _detect_platform = staticmethod(lambda: 'windows')
+        _detect_arch = staticmethod(lambda: 'x64')
+    names = ['B_Glossarion_Base_v9.16.0.zip', 'Glossarion_v9.16.0.exe', 'N_Glossarion_NoCuda_v9.16.0.exe']
+    release = {'assets': [{'name': n, 'size': 1_000_000} for n in names]}
+    base, standard = Checker('Base'), Checker('Standard')
+    assert [n for n in names if base._compatible_update_asset({'name': n})] == names[:1]
+    assert [n for n in names if standard._compatible_update_asset({'name': n})] == names[1:]
+    assert base._pick_update_asset(release)['name'] == names[0]
+    assert standard._pick_update_asset(release)['name'] == names[1]
 
 
 @pytest.mark.parametrize('exe,variant', [(r'C:\Apps\H_Glossarion Heavy v9.16.0.exe', 'Heavy'),
