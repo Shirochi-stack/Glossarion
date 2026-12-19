@@ -247,6 +247,8 @@ CURATED_SECTIONS: tuple = (
                                 "interactive_images_reference_sheets",
                                 "interactive_images_reference_sheets_sent",
                                 "interactive_images_reference_auto",
+                                "interactive_images_auto_expand", "interactive_images_auto_expand_mode",
+                                "interactive_images_auto_expand_custom_types",
                                 "interactive_images_skip_unspecified_art",
                                 "interactive_images_skip_without_glossary",
                                 "interactive_images_image_workers",

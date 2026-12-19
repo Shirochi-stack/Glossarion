@@ -318,6 +318,8 @@ def test_settings_schema_rows_and_the_epub_output_group():
          "interactive_images_reference_min_chars interactive_images_reference_max_characters "
          "interactive_images_profile_max_passages interactive_images_reference_sheets "
          "interactive_images_reference_sheets_sent interactive_images_reference_auto "
+         "interactive_images_auto_expand interactive_images_auto_expand_mode "
+         "interactive_images_auto_expand_custom_types "
          "interactive_images_skip_unspecified_art interactive_images_skip_without_glossary interactive_images_image_workers "
          "interactive_images_skip_range interactive_images_skip_range_max "
          "interactive_images_gif_skip_range "
@@ -361,7 +363,7 @@ def test_tools_screen_profile_and_models_write_the_desktop_keys(tmp_path):
             assert [o.text for o in screen.per_chapter.options][:2] == ["Auto", "0"]
             assert [o.key for o in screen.auto_limit.options] == [str(n) for n in range(1, 11)]
             assert screen.auto_limit.value == "3" and screen.auto_limit.disabled     # the limit is only for Auto
-            assert len(screen.prompt_cards.controls) == 8
+            assert len(screen.prompt_cards.controls) == 9
             # images per chapter is the profile's per_chapter field and its runtime key
             assert screen.set_per_chapter("3") is None
             assert store["interactive_images_per_chapter"] == "3"
