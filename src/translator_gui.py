@@ -11126,8 +11126,6 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "📚 Glossary Parallel EPUB Pair",
             self.open_parallel_epub_pair_dialog,
         )
-        # Update Existing EPUB: a newer source EPUB (any file name) for the selected book
-        self._add_update_epub_action(self.browse_menu)
         self.browse_menu.addSeparator()
         self.browse_menu.addAction("🗑️ Clear Selection", self.clear_file_selection)
         

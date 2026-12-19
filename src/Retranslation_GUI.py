@@ -7472,17 +7472,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
     # ------------------------------------------------------------------
     # Update EPUB: a newer source EPUB (any file name) for an existing book.
+    # No button or menu item opens it for now (the owner will decide how to
+    # make it safe to use); update_source_epub is kept for that.
     # The shared logic is source_update (also used by the Flet app).
     # ------------------------------------------------------------------
-
-    def _add_update_epub_action(self, menu):
-        """The "🔄️ Update Existing EPUB" item of the main window's Browse menu."""
-        import source_update
-        action = menu.addAction(source_update.BUTTON_LABEL)
-        action.setToolTip(source_update.TOOLTIP)
-        menu.setToolTipsVisible(True)
-        action.triggered.connect(lambda _checked=False: self.update_source_epub(parent=self))
-        return action
 
     def _update_epub_book_path(self):
         """The selected book's source when the main input is exactly one EPUB."""

@@ -296,33 +296,6 @@ def test_qt_update_refusals_are_shown(qt_app, book):
     assert not os.path.exists(book["source"] + ".bak")
 
 
-def test_qt_browse_menu_item_label_tooltip_and_click(qt_app):
-    from PySide6.QtWidgets import QMenu
-    from Retranslation_GUI import RetranslationMixin
-
-    class _Gui(RetranslationMixin):
-        def __init__(self):
-            self.calls = []
-
-        def update_source_epub(self, source_path=None, parent=None, output_dir=None):
-            self.calls.append(parent)
-
-    gui = _Gui()
-    menu = QMenu()
-    try:
-        action = gui._add_update_epub_action(menu)
-        assert action.text() == "🔄️ Update Existing EPUB"
-        assert action.toolTip() == (
-            "Replace this book's source EPUB with a newer one (any file name). "
-            "Translated chapters keep their progress; the old file is kept as .bak."
-        )
-        assert menu.toolTipsVisible()
-        action.trigger()
-        assert gui.calls == [gui]
-    finally:
-        menu.deleteLater()
-
-
 def test_qt_confirm_dialog_update_and_cancel(qt_app, book):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -386,18 +359,14 @@ def test_qt_progress_manager_views_follow_the_update(qt_app, book):
     assert len(gui._retranslation_dialog_cache) == 2
 
 
-def test_update_epub_is_only_in_the_browse_menu():
+def test_update_epub_has_no_button_or_menu_item():
+    """Removed from the main window and the Progress Manager until it is made safe to use."""
     import inspect
     from Retranslation_GUI import RetranslationMixin
 
-    file_section = (SRC / "translator_gui.py").read_text(encoding="utf-8")
-    start = file_section.index("def create_file_section(self):")
-    menu_start = file_section.index("self.browse_menu = QMenu(self)", start)
-    menu_end = file_section.index("self.btn_browse_menu.setMenu(self.browse_menu)", menu_start)
-    menu = file_section[menu_start:menu_end]
-    # after Glossary Parallel EPUB Pair, before the separator and Clear Selection
-    assert menu.index("Glossary Parallel EPUB Pair") < menu.index(
-        "self._add_update_epub_action(self.browse_menu)") < menu.index("addSeparator()")
-    assert "btn_update_epub" not in file_section
+    main = (SRC / "translator_gui.py").read_text(encoding="utf-8")
+    assert "update_source_epub" not in main and "update_epub" not in main
+    assert not hasattr(RetranslationMixin, "_create_update_epub_button")
+    assert not hasattr(RetranslationMixin, "_add_update_epub_action")
     opf = inspect.getsource(RetranslationMixin._add_retranslation_buttons_opf)
     assert "self.update_source_epub(" not in opf and "update_epub_button" not in opf
