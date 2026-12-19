@@ -54,6 +54,10 @@ def _config(**extra):
                 interactive_images_max_references=5, **extra)
 
 
+#: every glossary type is selected (the default is Characters: only the types with a gender field)
+ALL = {'interactive_images_auto_expand_mode': 'all'}
+
+
 class Rig:
     """The Characters fleet, with a slow reference-sheet request (so parallel pictures overlap) and optional failures."""
 
@@ -117,14 +121,16 @@ def _is_picture(rig):
 # The settings
 # ---------------------------------------------------------------------------------------------
 
-def test_auto_expand_is_on_for_all_types_by_default_and_coerces_like_the_compliance_row():
+def test_auto_expand_is_on_for_characters_by_default_and_a_stored_all_stays():
     settings = core.settings_from_config({})
-    assert settings.auto_expand is True and settings.auto_expand_mode == 'all' and settings.auto_expand_custom_types == ()
+    assert settings.auto_expand is True and settings.auto_expand_mode == 'characters' and settings.auto_expand_custom_types == ()
     values = core.settings_values({})
-    assert values['interactive_images_auto_expand'] is True and values['interactive_images_auto_expand_mode'] == 'all'
+    assert values['interactive_images_auto_expand'] is True and values['interactive_images_auto_expand_mode'] == 'characters'
     assert values['interactive_images_auto_expand_custom_types'] == []
+    # only a config with no stored mode gets the new default: a stored "all" is never changed
+    assert core.settings_from_config({'interactive_images_auto_expand_mode': 'all'}).auto_expand_mode == 'all'
     assert core.coerce_setting('interactive_images_auto_expand_mode', 'Custom ') == 'custom'
-    assert core.coerce_setting('interactive_images_auto_expand_mode', 'bogus') == 'all'
+    assert core.coerce_setting('interactive_images_auto_expand_mode', 'bogus') == 'characters'
     assert core.coerce_setting('interactive_images_auto_expand_custom_types', '["Items", "items", " "]') == ['items']
     assert core.coerce_setting('interactive_images_auto_expand', 'false') is False
     off = core.settings_from_config({'interactive_images_auto_expand': False, 'interactive_images_auto_expand_mode': 'custom',
@@ -132,15 +138,42 @@ def test_auto_expand_is_on_for_all_types_by_default_and_coerces_like_the_complia
     assert off.auto_expand is False and off.auto_expand_mode == 'custom' and off.auto_expand_custom_types == ('item',)
 
 
-def test_the_type_filter_is_the_compliance_one():
+def test_the_type_filter_characters_are_the_types_with_a_gender_field():
     def allows(kind, **config):
         return core.auto_expand_allows(core.settings_from_config(config), kind)
-    assert allows('item') and allows('character') and allows('')                     # All
-    assert allows('character', interactive_images_auto_expand_mode='characters')
-    assert not allows('item', interactive_images_auto_expand_mode='characters')
+    # the default, Characters: character, titles and nicknames (the Glossary Manager's defaults), not terms, surnames,
+    # locations or an unknown type; no type at all is a character
+    for kind in ('character', 'Characters', 'titles', 'title', 'nicknames', ''):
+        assert allows(kind), kind
+    for kind in ('item', 'terms', 'term', 'surnames', 'locations', 'location'):
+        assert not allows(kind), kind
+    everything = dict(interactive_images_auto_expand_mode='all')
+    assert allows('item', **everything) and allows('character', **everything) and allows('', **everything)
     custom = dict(interactive_images_auto_expand_mode='custom', interactive_images_auto_expand_custom_types=['item'])
     assert allows('item', **custom) and not allows('character', **custom)
-    assert not allows('item', interactive_images_auto_expand=False)
+    assert not allows('item', interactive_images_auto_expand=False, **everything)
+    assert not allows('character', interactive_images_auto_expand=False)
+
+
+def test_a_type_you_set_with_include_gender_field_on_is_a_character_and_one_with_it_off_is_not():
+    types = {'character': {'enabled': True, 'has_gender': True}, 'terms': {'enabled': True, 'has_gender': True},
+             'titles': {'enabled': True, 'has_gender': False}, 'Pets': {'enabled': True, 'has_gender': True},
+             'items': {'enabled': True, 'has_gender': False}}
+    settings = core.settings_from_config({'custom_entry_types': types})
+    assert core.auto_expand_allows(settings, 'terms') and core.auto_expand_allows(settings, 'term')
+    assert core.auto_expand_allows(settings, 'pets') and core.auto_expand_allows(settings, 'Pets')
+    assert not core.auto_expand_allows(settings, 'titles') and not core.auto_expand_allows(settings, 'items')
+    assert core.auto_expand_allows(settings, 'character') and core.auto_expand_allows(settings, '')
+    entries = [{'type': 'pets', 'translated_name': 'Rex'}, {'type': 'titles', 'translated_name': 'Duke'},
+               {'type': 'term', 'translated_name': 'Mana'}]
+    assert not core.is_object_entry(entries, 'Rex', settings.entry_types)       # a pet: gender field on
+    assert core.is_object_entry(entries, 'Duke', settings.entry_types)          # titles: switched off here
+    assert not core.is_object_entry(entries, 'Mana', settings.entry_types)      # the legacy "term" reads as "terms"
+    # the same entries under a config without custom types (the defaults)
+    assert not core.is_object_entry(entries, 'Duke') and core.is_object_entry(entries, 'Mana')
+    assert core.entry_types_from_config({})['titles']['has_gender'] is True
+    assert core.entry_types_from_config({'custom_entry_types': {'term': {'has_gender': True}}}) == {
+        'terms': {'has_gender': True}}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -154,7 +187,7 @@ ENTRIES = [{'type': 'character', 'raw_name': 'm', 'translated_name': 'Mira', 'de
 
 
 def test_the_plan_adds_mentioned_entries_only_next_to_a_character_and_only_missing_ones():
-    settings = core.settings_from_config({})
+    settings = core.settings_from_config(ALL)
     refs = core.empty_references()
     attach, missing = core.auto_expand_plan(ENTRIES, refs, ['Mira'], 'Mira holds the Lantern at the gate', settings, 5)
     assert attach == ['Mira', 'Lantern', 'Gate']
@@ -178,7 +211,8 @@ def test_the_plan_follows_the_selected_types_and_never_adds_a_character_twice():
                                        'interactive_images_auto_expand_custom_types': ['item']})
     attach, missing = core.auto_expand_plan(ENTRIES, refs, ['Mira'], 'Mira holds the Lantern at the gate', items, 5)
     assert attach == ['Mira', 'Lantern'] and missing == [('Lantern', True)]     # the Gate (location) is not selected
-    only_characters = core.settings_from_config({'interactive_images_auto_expand_mode': 'characters'})
+    # the default, Characters: objects are not selected, so no sheet is planned for them and nothing is attached
+    only_characters = core.settings_from_config({})
     assert core.auto_expand_plan(ENTRIES, refs, ['Mira'], 'Mira holds the Lantern', only_characters, 5) == (
         ['Mira'], [('Mira', False)])
     # a scene character named again in the prompt, or under another spelling of its entry, is one entry
@@ -191,6 +225,38 @@ def test_the_entry_kind_of_a_name_decides_object_or_character():
     assert core.is_object_entry(ENTRIES, 'Lantern') and core.is_object_entry(ENTRIES, 'Gate')
     assert not core.is_object_entry(ENTRIES, 'Mira') and not core.is_object_entry(ENTRIES, 'Nobody added by hand')
     assert not core.is_object_entry([{'translated_name': 'Zed', 'type': ''}], 'Zed')
+
+
+def test_an_object_that_is_not_selected_keeps_its_own_picture_in_the_plan():
+    refs = core.empty_references()
+    plan = lambda r: core.auto_expand_plan(ENTRIES, r, ['Mira'], 'Mira holds the Lantern', core.settings_from_config({}), 5)
+    assert plan(refs) == (['Mira'], [('Mira', False)])
+    refs['characters'] = {'Lantern': ['r/lantern_1.png']}           # your own image (or a drawn sheet): it is attached
+    assert plan(refs) == (['Mira', 'Lantern'], [('Mira', False)])
+
+
+def test_the_gallery_names_are_the_mentioned_objects_with_no_sheet_and_no_picture():
+    settings = core.settings_from_config({})
+    refs = core.empty_references()
+    names = lambda scene, prompt, r=refs, s=settings, attach=(): core.gallery_object_names(ENTRIES, r, scene, prompt, s, attach)
+    assert names(['Mira'], 'Mira holds the Lantern at the Gate') == ['Lantern', 'Gate']
+    assert names([], 'the Lantern at the Gate') == []                                  # only next to a character
+    assert names(['Mira'], 'Mira holds the lanterns') == []                             # a whole word
+    assert names(['Mira'], 'Mira holds the lantern') == ['Lantern']                     # any case
+    assert names(['Mira'], 'Mira holds the Lantern', attach=['Mira', 'Lantern']) == []  # it has a picture of its own
+    refs['characters'] = {'Lantern': ['r/lantern_1.png']}
+    assert names(['Mira'], 'Mira holds the Lantern') == []                              # your own image wins
+    refs = core.empty_references()
+    assert core.gallery_object_names(ENTRIES, refs, ['Mira'], 'Mira holds the Lantern',
+                                     core.settings_from_config(ALL)) == []              # selected: it gets a sheet
+    core.set_not_visible(refs, 'lantern')
+    assert names(['Mira'], 'Mira holds the Lantern', r=refs) == []                      # not a visible thing
+    off = core.settings_from_config({'interactive_images_auto_expand': False})
+    assert names(['Mira'], 'Mira holds the Lantern', s=off) == []
+    # a character is never a gallery object, selected or not
+    only_items = core.settings_from_config({'interactive_images_auto_expand_mode': 'custom',
+                                            'interactive_images_auto_expand_custom_types': ['item']})
+    assert core.gallery_object_names(ENTRIES, core.empty_references(), ['Mira'], 'Mira and Tomas by the Gate', only_items) == ['Gate']
 
 
 # ---------------------------------------------------------------------------------------------
@@ -287,18 +353,20 @@ def test_stop_ends_the_wait_of_the_thread_that_waits_for_another_pictures_entry(
 def test_two_parallel_pictures_that_need_the_same_character_and_object_make_each_once(tmp_path):
     out = _book(tmp_path)
     rig = Rig()
-    result, logs = _run(out, _config(), rig)
+    result, logs = _run(out, _config(**ALL), rig)
     assert result.completed == 2 and result.failed == 0
-    # one profile of Mira (an object has none) and one sheet each, however many pictures needed them
+    # one profile (Mira's, the object profile of the Lantern) and one sheet each, however many pictures needed them
     profiles = rig.fleet.of('text', runner.PROFILE_CONTEXT)
-    assert len(profiles) == 1 and 'Describe how Mira looks' in rig.fleet.text(profiles[0])
+    assert len(profiles) == 2
+    assert sorted(rig.fleet.text(p).split(',')[0] for p in profiles) == ['Describe how Lantern looks',
+                                                                         'Describe how Mira looks']
     assert len(rig.sheets('Mira')) == 1 and len(rig.sheets('Lantern')) == 1
     assert len(rig.pictures()) == 2
     # both pictures were drawn after both sheets, with both sheets attached
     sheet_ends = max(_sent_index(rig, _is_sheet(rig, 'Mira')) + _sent_index(rig, _is_sheet(rig, 'Lantern')))
     assert min(_sent_index(rig, _is_picture(rig))) > sheet_ends
     refs = core.load_references(str(out))
-    assert refs['profiles']['Mira']['source'] == 'auto' and 'Lantern' not in refs['profiles']
+    assert refs['profiles']['Mira']['source'] == 'auto' and refs['profiles']['Lantern']['source'] == 'auto'
     assert len(refs['characters']['Mira']) == 1 and len(refs['characters']['Lantern']) == 1
     for picture in rig.pictures():
         text = rig.fleet.text(picture)
@@ -307,21 +375,28 @@ def test_two_parallel_pictures_that_need_the_same_character_and_object_make_each
     assert any('waited for' in line for line in logs)       # the second picture says it waited
 
 
-def test_the_object_sheet_uses_the_object_prompt_and_no_profile(tmp_path):
+def test_the_object_sheet_uses_the_object_prompts_with_the_object_profile(tmp_path):
     out = _book(tmp_path, chapters=1)
     rig = Rig()
-    _run(out, _config(), rig, workers=1)
+    _run(out, _config(**ALL), rig, workers=1)
     (lantern,) = rig.sheets('Lantern')
     assert lantern == pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT.replace(
         '{art_style}', 'Anime illustration').replace('{character_name}', 'Lantern').replace(
-        '{glossary_entry}', 'Lantern: a brass lantern with a blue flame').replace('\n{reference_list}', '')
+        '{glossary_entry}', 'Lantern: a brass lantern with a blue flame').replace(
+        '{character_profile}', 'A tall mage with silver hair.').replace('\n{reference_list}', '')
     (mira,) = rig.sheets('Mira')
     assert mira.startswith('Art style: Anime illustration\nCharacter reference sheet of Mira:')
-    assert not [r for r in rig.fleet.of('text', runner.PROFILE_CONTEXT) if 'Lantern' in rig.fleet.text(r)]
+    # the Lantern's profile is asked with the object profile prompt, word for word
+    (asked,) = [rig.fleet.text(r) for r in rig.fleet.of('text', runner.PROFILE_CONTEXT)
+                if rig.fleet.text(r).startswith('Describe how Lantern looks')]
+    assert asked == pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT.replace('{character_name}', 'Lantern').replace(
+        '{glossary_entry}', 'Lantern: a brass lantern with a blue flame').replace(
+        '{passages}', 'Mira walked to the lantern gate.')
     # an edited object prompt is the one used
     custom = _book(tmp_path / 'again', chapters=1)
     rig = Rig()
-    _run(custom, _config(interactive_images_object_reference_prompt='ZQ object {character_name} / {glossary_entry}'),
+    _run(custom, _config(interactive_images_object_reference_prompt='ZQ object {character_name} / {glossary_entry}',
+                         **ALL),
          rig, workers=1)
     assert rig.sheets('Lantern') == []                      # (the text no longer says "sheet of")
     assert any(rig.fleet.text(r).startswith('ZQ object Lantern / Lantern: a brass lantern')
@@ -338,13 +413,13 @@ def test_the_selected_types_decide_what_is_made(tmp_path):
         _run(_book(tmp_path / label, chapters=1), _config(**extra), rig, workers=1)
         runs[label] = (len(rig.sheets('Mira')), len(rig.sheets('Lantern')),
                        len(rig.fleet.of('text', runner.PROFILE_CONTEXT)))
-    assert runs == {'characters': (1, 0, 1), 'items': (0, 1, 0), 'off': (0, 0, 0)}
+    assert runs == {'characters': (1, 0, 1), 'items': (0, 1, 1), 'off': (0, 0, 0)}
 
 
 def test_a_failed_sheet_fails_once_and_the_pictures_go_on_without_it(tmp_path):
     out = _book(tmp_path)
     rig = Rig(fail_for='Mira')
-    result, logs = _run(out, _config(), rig)
+    result, logs = _run(out, _config(**ALL), rig)
     assert result.completed == 2 and result.failed == 0                 # the pictures are still drawn
     assert len(rig.sheets('Mira')) == 1                                 # asked once: no retry loop
     assert len(rig.pictures()) == 2
@@ -360,7 +435,7 @@ def test_stop_while_a_picture_waits_ends_the_run_and_leaves_no_half_built_chapte
     stop = threading.Event()
     rig = Rig(delay=0.3, on_sheet=lambda _t: stop.set())
     started = time.time()
-    result, _logs = _run(out, _config(), rig, stop_event=stop)
+    result, _logs = _run(out, _config(**ALL), rig, stop_event=stop)
     assert time.time() - started < 15 and result.stopped
     assert result.completed == 0 and not rig.pictures()
     chapters = json.loads((out / core.INTERACTIVE_FOLDER / 'interactive_images_progress.json').read_text(encoding='utf-8')) \
@@ -375,39 +450,91 @@ def test_an_entry_with_a_picture_already_is_not_made_again(tmp_path):
                              ext='.png')
     core.save_references(str(out), refs)
     rig = Rig(delay=0.01)
-    _run(out, _config(), rig, workers=1)
+    _run(out, _config(**ALL), rig, workers=1)
     assert rig.sheets('Mira') == [] and len(rig.sheets('Lantern')) == 1
-    assert not [r for r in rig.fleet.of('text', runner.PROFILE_CONTEXT)]
+    # only the Lantern (an object) is asked for its profile: Mira has a picture of her own
+    assert [rig.fleet.text(r).split(',')[0] for r in rig.fleet.of('text', runner.PROFILE_CONTEXT)] == [
+        'Describe how Lantern looks']
 
 
 # ---------------------------------------------------------------------------------------------
 # The prompts
 # ---------------------------------------------------------------------------------------------
 
-def test_the_object_reference_prompt_default_is_the_owners_285_characters_and_a_profile_field():
-    text = pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT
-    assert len(text) == 285 and text == (
-        "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side "
-        "and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the "
-        "same object with the same details.\n{glossary_entry}\n{reference_list}")
-    assert core.OBJECT_REFERENCE_PLACEHOLDERS == ('art_style', 'character_name', 'glossary_entry', 'reference_list')
-    assert 'object_reference' in core.InteractiveImagesProfiles.FIELDS
+#: the owner-approved object reference sheet prompt (418 characters), character for character
+OBJECT_SHEET_PROMPT = (
+    "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side "
+    "and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the "
+    "same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its "
+    "description says it has them.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}")
+#: the owner-approved object profile prompt (675 characters), character for character
+OBJECT_PROFILE_PROMPT = (
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n"
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply "
+    "with only the word unspecified.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n"
+    "{passages}\nOtherwise reply with only this JSON object, filled in:\n"
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+
+
+def test_the_object_prompts_are_the_owners_texts_and_profile_fields():
+    sheet, profile = pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT, pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
+    assert len(sheet) == 418 and sheet == OBJECT_SHEET_PROMPT
+    assert len(profile) == 675 and profile == OBJECT_PROFILE_PROMPT
+    assert core.OBJECT_REFERENCE_PLACEHOLDERS == ('art_style', 'character_name', 'glossary_entry', 'character_profile',
+                                                  'reference_list')
+    assert core.OBJECT_PROFILE_PLACEHOLDERS == ('character_name', 'glossary_entry', 'passages')
+    for field in ('object_reference', 'object_profile'):
+        assert field in core.InteractiveImagesProfiles.FIELDS
     assert 'interactive_images_object_reference_prompt' in core.InteractiveImagesProfiles.RUNTIME_KEYS
-    assert core.builtin_profile_texts(1)['object_reference'] == text
-    assert core.profile_texts_for_run({})['object_reference'] == text
+    assert 'interactive_images_object_profile_prompt' in core.InteractiveImagesProfiles.RUNTIME_KEYS
+    assert core.builtin_profile_texts(1)['object_reference'] == sheet and core.builtin_profile_texts(1)['object_profile'] == profile
+    texts = core.profile_texts_for_run({})
+    assert texts['object_reference'] == sheet and texts['object_profile'] == profile
     assert core.PROMPT_FIELD_PLACEHOLDERS['object_reference'] == core.OBJECT_REFERENCE_PLACEHOLDERS
-    settings = core.settings_from_config({'interactive_images_object_reference_prompt': '  '})
-    assert settings.object_reference_prompt == text                      # blank: the default
-    values = core.prompt_placeholder_values('object_reference', {})
-    assert set(values) == {'art_style', 'character_name', 'glossary_entry', 'reference_list'}
+    assert core.PROMPT_FIELD_PLACEHOLDERS['object_profile'] == core.OBJECT_PROFILE_PLACEHOLDERS
+    settings = core.settings_from_config({'interactive_images_object_reference_prompt': '  ',
+                                          'interactive_images_object_profile_prompt': ''})
+    assert settings.object_reference_prompt == sheet and settings.object_profile_prompt == profile   # blank: the default
+    assert set(core.prompt_placeholder_values('object_reference', {})) == set(core.OBJECT_REFERENCE_PLACEHOLDERS)
+    assert set(core.prompt_placeholder_values('object_profile', {})) == set(core.OBJECT_PROFILE_PLACEHOLDERS)
+    # the request texts fill the placeholders and add nothing else
+    request = core.object_profile_request_text(core.settings_from_config({}), 'Lantern', 'Lantern: brass', ['p1', 'p2'])
+    assert request == profile.replace('{character_name}', 'Lantern').replace('{glossary_entry}', 'Lantern: brass').replace(
+        '{passages}', 'p1\np2')
+    assert core.object_profile_request_text(core.settings_from_config({}), 'Lantern', '', []).split('\n')[2] == \
+        'Passages from the novel that mention Lantern:'    # no glossary text: its line is removed
 
 
-def test_an_older_stored_profile_without_the_object_prompt_gets_the_default():
+def test_an_older_stored_profile_without_the_object_prompts_gets_the_defaults():
     owner = type('Owner', (), {})()
     owner.config = {core.InteractiveImagesProfiles.PROFILES_KEY: {'Mine': {'planner': 'p', 'image': 'i'}},
                     core.InteractiveImagesProfiles.ACTIVE_KEY: 'Mine'}
     profiles = core.InteractiveImagesProfiles(owner, persist=lambda: True)
     assert profiles.profile_texts('Mine')['object_reference'] == pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT
+    assert profiles.profile_texts('Mine')['object_profile'] == pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
+
+
+def test_the_first_passs_object_sheet_default_migrates_and_an_edited_text_stays():
+    old = core.OLD_OBJECT_REFERENCE_PROMPT
+    assert len(old) == 285 and old.endswith('the same object with the same details.\n{glossary_entry}\n{reference_list}')
+    new = pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT
+    # a stored runtime key
+    assert core.settings_from_config({'interactive_images_object_reference_prompt': old}).object_reference_prompt == new
+    edited = old + '\nNo text.'
+    assert core.settings_from_config({'interactive_images_object_reference_prompt': edited}).object_reference_prompt == edited
+    # a stored prompt profile (named and Default) and the active runtime keys it writes
+    owner = type('Owner', (), {})()
+    owner.config = {core.InteractiveImagesProfiles.PROFILES_KEY: {'Mine': {'object_reference': old},
+                                                                  'Keeps': {'object_reference': edited}},
+                    core.InteractiveImagesProfiles.DEFAULT_KEY: {'object_reference': old},
+                    core.InteractiveImagesProfiles.ACTIVE_KEY: 'Mine'}
+    profiles = core.InteractiveImagesProfiles(owner, persist=lambda: True)
+    assert profiles.profile_texts('Mine')['object_reference'] == new
+    assert profiles.profile_texts('Keeps')['object_reference'] == edited
+    assert profiles.profile_texts('Default')['object_reference'] == new
+    assert core.upgrade_old_object_reference_prompt(new) == new and core.upgrade_old_object_reference_prompt(old) == new
 
 
 def test_the_style_reference_text_is_for_the_art_style_only_and_the_old_default_migrates():
@@ -434,6 +561,212 @@ def test_the_style_reference_text_is_for_the_art_style_only_and_the_old_default_
                core.PLACEHOLDER_TEXTS_KEY: {'style_reference': old}}
     assert core.migrate_placeholder_texts(earlier) is True
     assert earlier[core.PLACEHOLDER_TEXTS_KEY]['style_reference'] == new
+
+
+# ---------------------------------------------------------------------------------------------
+# Objects: "Not a visible thing", gallery pictures, selected and not selected types
+# ---------------------------------------------------------------------------------------------
+
+def test_an_unspecified_object_reply_is_just_the_word_and_nothing_else():
+    for reply in ('unspecified', 'Unspecified', ' UNSPECIFIED. ', '"unspecified"', "'unspecified'.", '“unspecified.”',
+                  '"Unspecified".\n', '`unspecified`', 'unspecified。'):
+        assert core.object_profile_unspecified(reply), reply
+    for reply in ('', None, 'unspecified details', 'It is unspecified', 'unspecified, unspecified',
+                  '{"appearance": {"shape": "unspecified", "size": "unspecified"}, "comment": ""}',
+                  '{"appearance": {"shape": "unspecified"}}', 'not specified', 'unknown'):
+        assert not core.object_profile_unspecified(reply), reply
+
+
+def test_the_not_a_visible_thing_mark_is_stored_by_name_loaded_and_cleared(tmp_path):
+    refs = core.empty_references()
+    assert not core.is_not_visible(refs, 'Lantern')
+    assert core.set_not_visible(refs, ' Lantern ') is True and core.set_not_visible(refs, 'lantern') is False
+    assert core.is_not_visible(refs, 'LANTERN') and refs[core.NOT_VISIBLE_KEY] == ['Lantern']
+    core.set_not_visible(refs, 'Gate')
+    out = tmp_path / 'book'
+    out.mkdir()
+    core.save_references(str(out), refs)
+    loaded = core.load_references(str(out))
+    assert loaded[core.NOT_VISIBLE_KEY] == ['Lantern', 'Gate'] and core.is_not_visible(loaded, 'gate')
+    assert core.set_not_visible(loaded, 'Lantern', False) is True and core.set_not_visible(loaded, 'Lantern', False) is False
+    assert loaded[core.NOT_VISIBLE_KEY] == ['Gate']
+    core.set_not_visible(loaded, 'Gate', False)
+    assert core.NOT_VISIBLE_KEY not in loaded                                   # nothing marked: no key
+    core.save_references(str(out), loaded)
+    assert core.NOT_VISIBLE_KEY not in core.load_references(str(out))
+    assert core.NOT_VISIBLE_LABEL == "Not a visible thing"
+    # a card exists for a marked entry (it has no picture and no profile) so the mark can be cleared
+    core.set_not_visible(loaded, 'Gate')
+    rows = core.reference_card_rows(ENTRIES, {}, loaded, ['Mira'])
+    assert ('Gate', '(outside the filter)') in rows
+    # Remove character also clears the mark
+    core.clear_reference_character(str(out), loaded, 'Gate')
+    assert not core.is_not_visible(loaded, 'Gate')
+
+
+def test_an_unspecified_reply_marks_the_entry_makes_no_sheet_and_is_never_asked_again(tmp_path):
+    out = _book(tmp_path, chapters=2)
+    rig = Rig()
+    rig.fleet.profile_replies = {'Lantern': '"Unspecified".'}
+    result, logs = _run(out, _config(**ALL), rig)
+    assert result.completed == 2 and result.failed == 0
+    refs = core.load_references(str(out))
+    assert refs[core.NOT_VISIBLE_KEY] == ['Lantern']
+    assert 'Lantern' not in refs['profiles'] and not refs['characters'].get('Lantern')
+    assert rig.sheets('Lantern') == [] and len(rig.sheets('Mira')) == 1
+    lantern_asks = [r for r in rig.fleet.of('text', runner.PROFILE_CONTEXT) if 'Describe how Lantern' in rig.fleet.text(r)]
+    assert len(lantern_asks) == 1                                      # asked once, however many pictures mention it
+    assert any('not a visible thing' in line for line in logs)
+    for picture in rig.pictures():
+        assert 'Lantern' not in rig.fleet.text(picture).split('Characters:')[-1].split('\n')[0]
+        assert 'Image 2' not in rig.fleet.text(picture)                # no picture of it is attached
+    # a second run does not ask again
+    rig2 = Rig()
+    _run(out, _config(**ALL), rig2, workers=1, keys=None)
+    assert not [r for r in rig2.fleet.of('text', runner.PROFILE_CONTEXT) if 'Describe how Lantern' in rig2.fleet.text(r)]
+    # Generate all missing does not ask either; a card's own Generate profile does
+    again = runner.build_character_references(_config(**ALL, interactive_images_reference_mode='all'), str(out), None,
+                                              client_factory=rig2.fleet.factory, log=lambda *_a: None)
+    assert not [r for r in rig2.fleet.of('text', runner.PROFILE_CONTEXT) if 'Describe how Lantern' in rig2.fleet.text(r)]
+    assert again.failed == 0
+    rig3 = Rig()
+    rig3.fleet.profile_replies = {}
+    runner.build_character_references(_config(**ALL), str(out), ['Lantern'], client_factory=rig3.fleet.factory,
+                                      log=lambda *_a: None, steps=('profile',))
+    refs = core.load_references(str(out))
+    assert refs['profiles']['Lantern']['text'] and not core.is_not_visible(refs, 'Lantern')   # a thing after all
+
+
+def test_a_json_profile_with_unspecified_fields_is_still_a_thing_and_gets_its_sheet(tmp_path):
+    out = _book(tmp_path, chapters=1)
+    rig = Rig(delay=0.01)
+    rig.fleet.profile_replies = {'Lantern': '{"appearance": {"shape": "unspecified", "size": "unspecified", '
+                                            '"materials": "brass", "colours": "unspecified", "details": "unspecified"}, '
+                                            '"comment": ""}'}
+    _run(out, _config(**ALL), rig, workers=1)
+    refs = core.load_references(str(out))
+    assert core.NOT_VISIBLE_KEY not in refs and 'Lantern' in refs['profiles']
+    assert len(rig.sheets('Lantern')) == 1
+    assert 'Appearance: Materials: brass' in rig.sheets('Lantern')[0]       # the object profile fills {character_profile}
+
+
+def test_an_unselected_object_gets_no_profile_and_no_sheet_even_with_two_parallel_pictures(tmp_path):
+    out = _book(tmp_path)
+    rig = Rig()
+    result, _logs = _run(out, _config(), rig)                           # Characters (the default)
+    assert result.completed == 2 and result.failed == 0
+    assert len(rig.sheets('Mira')) == 1 and rig.sheets('Lantern') == []
+    asked = [rig.fleet.text(r).split(',')[0] for r in rig.fleet.of('text', runner.PROFILE_CONTEXT)]
+    assert asked == ['Describe how Mira looks']
+    refs = core.load_references(str(out))
+    assert 'Lantern' not in refs['profiles'] and not refs['characters'].get('Lantern')
+    assert len(rig.pictures()) == 2
+    for picture in rig.pictures():
+        assert 'Image 1: Mira' in rig.fleet.text(picture) and 'Lantern' not in rig.fleet.text(picture).split('\n')[-1]
+
+
+def _seed_gallery(out, *records):
+    """Earlier chapter pictures of the book: ``records`` = (chapter position, file, scene prompt)."""
+    from test_interactive_images_characters import _png
+    folder = out / core.INTERACTIVE_FOLDER
+    folder.mkdir(exist_ok=True)
+    chapters = {}
+    for position, file, prompt in records:
+        (folder / file).write_bytes(_png())
+        chapters.setdefault(f'seed{position}', {'chapter': position, 'status': 'completed', 'images': []})[
+            'images'].append({'file': file, 'prompt': prompt, 'status': 'completed', 'after_paragraph': 1})
+    (folder / 'interactive_images_progress.json').write_text(
+        json.dumps({'version': 1, 'profile': '', 'stylesheet': {}, 'chapters': chapters}), encoding='utf-8')
+
+
+def test_the_gallery_picture_is_the_most_recent_one_whose_scene_prompt_names_the_object(tmp_path):
+    out = _book(tmp_path)
+    _seed_gallery(out, (3, 'Glossarion_ch003_1.png', 'a lantern on a table'),
+                  (9, 'Glossarion_ch009_1.png', 'The Lantern burns in the cave'),
+                  (9, 'Glossarion_ch009_2.png', 'Tomas in the rain'),
+                  (7, 'Glossarion_ch007_1.png', 'lanterns hang in rows'),               # a different word
+                  (12, 'Glossarion_ch012_1.gif', 'a lantern floats'),                 # not a still picture
+                  (15, 'Glossarion_ch015_1.png', 'The lantern goes out'))
+    (out / core.INTERACTIVE_FOLDER / 'Glossarion_ch015_1.png').unlink()                 # gone from the disk
+    assert core.gallery_picture(str(out), 'Lantern') == 'Glossarion_ch009_1.png'
+    assert core.gallery_picture(str(out), 'lantern') == 'Glossarion_ch009_1.png'
+    assert core.gallery_picture(str(out), 'Lantern', exclude=['Glossarion_ch009_1.png']) == 'Glossarion_ch003_1.png'
+    assert core.gallery_picture(str(out), 'Lantern', exclude=['Glossarion_ch009_1.png', 'Glossarion_ch003_1.png']) is None
+    assert core.gallery_picture(str(out), 'Gate') is None and core.gallery_picture(str(out), '') is None
+    assert core.gallery_picture(str(tmp_path / 'nowhere'), 'Lantern') is None
+
+
+def test_a_gallery_picture_goes_after_the_characters_pictures_and_text_only_without_one(tmp_path):
+    out = _book(tmp_path, chapters=1)
+    _seed_gallery(out, (9, 'Glossarion_ch009_1.png', 'The Lantern burns in the cave'))
+    rig = Rig(delay=0.01)
+    result, logs = _run(out, _config(), rig, workers=1)
+    assert result.completed == 1
+    assert rig.sheets('Lantern') == [] and len(rig.sheets('Mira')) == 1       # no sheet of the object
+    (picture,) = rig.pictures()
+    text = rig.fleet.text(picture)
+    assert 'Image 1: Mira' in text and 'Image 2: Lantern' in text               # the characters first, then the object
+    images = [p for p in picture['messages'][-1]['content'] if isinstance(p, dict) and p.get('type') == 'image_url']
+    assert len(images) == 2
+    assert any('gallery picture Glossarion_ch009_1.png' in line for line in logs)
+    refs_used = json.loads((out / core.INTERACTIVE_FOLDER / 'interactive_images_progress.json').read_text(encoding='utf-8'))
+    record = [r for entry in refs_used['chapters'].values() for r in entry.get('images', []) if r.get('prompt', '').startswith('Mira')][0]
+    assert 'Glossarion_ch009_1.png' in record['refs']
+    # the object's glossary line is still text in the picture request
+    assert 'a brass lantern with a blue flame' in text
+    # no earlier picture names it: text only
+    bare = _book(tmp_path / 'bare', chapters=1)
+    rig = Rig(delay=0.01)
+    _run(bare, _config(), rig, workers=1)
+    (picture,) = rig.pictures()
+    assert 'Image 2' not in rig.fleet.text(picture) and 'a brass lantern with a blue flame' in rig.fleet.text(picture)
+
+
+def test_your_own_image_of_the_object_wins_over_a_gallery_picture(tmp_path):
+    out = _book(tmp_path, chapters=1)
+    _seed_gallery(out, (9, 'Glossarion_ch009_1.png', 'The Lantern burns in the cave'))
+    refs = core.empty_references()
+    core.add_reference_image(str(out), refs, None, 'Lantern',
+                             data=__import__('test_interactive_images_characters')._png((10, 200, 10)), ext='.png')
+    core.save_references(str(out), refs)
+    own = refs['characters']['Lantern'][0]
+    rig = Rig(delay=0.01)
+    _run(out, _config(), rig, workers=1)
+    assert rig.sheets('Lantern') == []
+    (picture,) = rig.pictures()
+    text = rig.fleet.text(picture)
+    assert 'Image 2: Lantern' in text and 'Image 3' not in text                 # its own image, and no gallery picture
+    record = [r for entry in json.loads((out / core.INTERACTIVE_FOLDER / 'interactive_images_progress.json').read_text(
+        encoding='utf-8'))['chapters'].values() for r in entry.get('images', []) if r.get('prompt', '').startswith('Mira')][0]
+    assert own in record['refs'] and 'Glossarion_ch009_1.png' not in record['refs']
+
+
+def test_a_gallery_picture_is_not_attached_for_a_not_visible_entry_or_with_auto_expand_off(tmp_path):
+    for label, setup in (('unseen', lambda refs: core.set_not_visible(refs, 'Lantern')), ('off', None)):
+        out = _book(tmp_path / label, chapters=1)
+        _seed_gallery(out, (9, 'Glossarion_ch009_1.png', 'The Lantern burns in the cave'))
+        refs = core.empty_references()
+        if setup:
+            setup(refs)
+        core.save_references(str(out), refs)
+        rig = Rig(delay=0.01)
+        _run(out, _config(**({} if setup else {'interactive_images_auto_expand': False})), rig, workers=1)
+        (picture,) = rig.pictures()
+        assert 'Lantern' not in rig.fleet.text(picture).split('\n')[-1], label
+
+
+def test_the_object_profile_is_used_by_generate_profile_and_generate_art_on_an_object_card(tmp_path):
+    out = _book(tmp_path, chapters=1)
+    rig = Rig(delay=0.01)
+    result = runner.build_character_references(_config(), str(out), ['Lantern'], client_factory=rig.fleet.factory,
+                                               log=lambda *_a: None)
+    assert result.profiles == 1 and result.images == 1
+    (asked,) = [rig.fleet.text(r) for r in rig.fleet.of('text', runner.PROFILE_CONTEXT)]
+    assert asked.startswith('Describe how Lantern looks, for an illustrator. It is an object, not a person.\n')
+    assert 'Gender' not in asked
+    (sheet,) = [rig.fleet.text(r) for r in rig.fleet.of('image')]
+    assert sheet.startswith('Art style: Anime illustration\nObject reference sheet of Lantern:')
+    assert 'Appearance: A tall mage with silver hair.' in sheet
 
 
 # ---------------------------------------------------------------------------------------------

@@ -704,7 +704,10 @@ REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'char
 #: The other reference sheets of a character (outfit / accessory variants, each drawn from an earlier sheet).
 REFERENCE_VARIANT_PLACEHOLDERS = REFERENCE_PLACEHOLDERS
 #: The reference sheet of an object entry (a glossary entry that is not a character; Auto Expand Profiles)
-OBJECT_REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'reference_list')
+OBJECT_REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'character_profile',
+                                 'reference_list')
+#: The profile of an object entry (what it looks like, from the passages that mention it)
+OBJECT_PROFILE_PLACEHOLDERS = ('character_name', 'glossary_entry', 'passages')
 REFERENCE_LINE_PLACEHOLDERS = ('n', 'name')
 #: Placeholders whose template line is removed when they expand to nothing (the glossary placeholders'
 #: rule: an empty text removes the line), so the default "Characters" mode and a scene without characters
@@ -1039,6 +1042,7 @@ def clear_reference_character(output_dir, refs, name):
     (refs.get('profiles') or {}).pop(name, None)
     if character_priority(refs, name):
         set_character_priority(refs, name, 0)
+    set_not_visible(refs, name, False)
 
 
 def empty_references():
@@ -1088,6 +1092,14 @@ def load_references(output_dir):
     if isinstance(data.get(PICKED_KEY), list):
         # the glossary characters picked by hand (absent = none picked: the filter and the cap choose)
         refs[PICKED_KEY] = clean_picked_names(data[PICKED_KEY])
+    if isinstance(data.get(NOT_VISIBLE_KEY), list):
+        # the object entries whose profile said they are not something that can be seen ("Not a visible thing")
+        marked = []
+        for item in data[NOT_VISIBLE_KEY]:
+            if isinstance(item, str) and _norm_space(item) and _norm_space(item) not in marked:
+                marked.append(_norm_space(item))
+        if marked:
+            refs[NOT_VISIBLE_KEY] = marked
     if isinstance(data.get(PRIORITY_KEY), dict):
         # the characters' priority (1..5; absent = 0, no priority)
         priority = {}
@@ -2481,10 +2493,11 @@ def clamp_viewer_zoom(scale, fit_scale):
     return max(VIEWER_MIN_ZOOM, min(max(VIEWER_MAX_ZOOM, float(fit_scale) * VIEWER_ZOOM_STEP ** 4), float(scale)))
 
 
-def select_references(refs, scene_characters, max_refs, sheets_sent=None):
+def select_references(refs, scene_characters, max_refs, sheets_sent=None, extra=()):
     """``[(name, relative path)]`` for one image: the first image of each scene character (plan order), then
-    each one's second image, and so on up to ``max_refs``; the remaining slots take the style references in
-    order (name ``None``).
+    each one's second image, and so on up to ``max_refs``; then the ``extra`` pictures (``[(name, path)]``: the
+    gallery pictures of objects, :func:`gallery_picture`) in the slots left; the remaining slots take the style
+    references in order (name ``None``).
 
     A character's images are in its card's order (:func:`character_pictures`: the order you set, else your own
     images then the reference sheets Glossarion drew in their plan order), with at most ``sheets_sent`` of the drawn
@@ -2519,6 +2532,11 @@ def select_references(refs, scene_characters, max_refs, sheets_sent=None):
             if depth < len(paths) and len(picked) < max_refs:
                 picked.append(paths[depth])
         depth += 1
+    for name, path in extra or ():
+        if len(picked) >= max_refs:
+            break
+        if path not in [rel for _n, rel in picked]:
+            picked.append((name, path))
     for path in (refs or {}).get('style') or ():
         if len(picked) >= max_refs:
             break
@@ -2754,9 +2772,11 @@ DEFAULTS = {
     'interactive_images_reference_auto': True,
     # Auto Expand Profiles: a chapter picture first makes the profile and the first reference sheet of every scene
     # character and every glossary entry of the chosen types its scene prompt mentions with a character, when it has
-    # no picture yet (the same Characters / All / Custom entry-type dropdown as the Glossary Compliance one)
+    # no picture yet. Characters = every entry type with "Include gender field" on (the Glossary Manager's Entry Type
+    # Configuration); All / Custom also make the profile and sheet of the other (object) types, the rest only get a
+    # gallery picture. A config without a stored mode gets Characters (a stored "all" is never changed).
     'interactive_images_auto_expand': True,
-    'interactive_images_auto_expand_mode': 'all',
+    'interactive_images_auto_expand_mode': 'characters',
     'interactive_images_auto_expand_custom_types': [],
     # paragraphs that mention a character, handed to its profile prompt as {passages}
     'interactive_images_profile_max_passages': 12,
@@ -3192,6 +3212,8 @@ class InteractiveImagesSettings:
     reference_prompt: str = ''     # the character reference-art prompt (the first sheet)
     reference_variant_prompt: str = ''   # the prompt of a character's other sheets (outfit / accessory variants)
     object_reference_prompt: str = ''    # the prompt of the reference sheet of an object entry (Auto Expand Profiles)
+    object_profile_prompt: str = ''      # the prompt of the profile of an object entry (what it looks like)
+    entry_types: dict = field(default_factory=dict)   # the glossary's entry types ({type: {'has_gender': bool, ...}})
     reference_sheets: int = DEFAULTS['interactive_images_reference_sheets']
     reference_sheets_sent: int = DEFAULTS['interactive_images_reference_sheets_sent']
     reference_mode: str = DEFAULTS['interactive_images_reference_mode']
@@ -3470,6 +3492,23 @@ def upgrade_old_art_style(text):
     return DEFAULTS['interactive_images_art_style'] if str(text) == OLD_DEFAULT_ART_STYLE else text
 
 
+#: the object reference sheet default of the first Auto Expand Profiles pass (285 characters; no "thing, not a
+#: character" sentence and no ``{character_profile}`` line, the object had no profile): a stored copy of it gets
+#: the current default
+OLD_OBJECT_REFERENCE_PROMPT = (
+    "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, "
+    "side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows "
+    "the same object with the same details.\n{glossary_entry}\n{reference_list}")
+
+
+def upgrade_old_object_reference_prompt(text):
+    """A stored object reference sheet prompt that is exactly the first pass's default becomes the current default;
+    any text the user edited stays as it is."""
+    import prompt_defaults as pd
+
+    return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT if str(text) == OLD_OBJECT_REFERENCE_PROMPT else text
+
+
 #: the reference-art default before the ``{reference_list}`` line
 PRIOR_DEFAULT_REFERENCE_PROMPT = (
     "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain "
@@ -3496,6 +3535,8 @@ def settings_from_config(config):
                 value = migrate_reference_prompt(value)
         if value is not None and key == 'interactive_images_profile_prompt':
             value = upgrade_old_profile_prompt(value)
+        if value is not None and key == 'interactive_images_object_reference_prompt':
+            value = upgrade_old_object_reference_prompt(value)
         return default if value is None else str(value)
 
     def nonblank(key, default):
@@ -3547,6 +3588,9 @@ def settings_from_config(config):
                                           pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT),
         object_reference_prompt=nonblank('interactive_images_object_reference_prompt',
                                          pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT),
+        object_profile_prompt=nonblank('interactive_images_object_profile_prompt',
+                                       pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT),
+        entry_types=entry_types_from_config(config),
         reference_sheets=coerce_setting('interactive_images_reference_sheets',
                                         _cfg(config, 'interactive_images_reference_sheets')),
         reference_sheets_sent=coerce_setting('interactive_images_reference_sheets_sent',
@@ -3865,6 +3909,7 @@ PROMPT_FIELD_PLACEHOLDERS = {
     'gif': GIF_PLACEHOLDERS,
     'profile': PROFILE_PLACEHOLDERS, 'reference': REFERENCE_PLACEHOLDERS,
     'reference_variant': REFERENCE_VARIANT_PLACEHOLDERS, 'object_reference': OBJECT_REFERENCE_PLACEHOLDERS,
+    'object_profile': OBJECT_PROFILE_PLACEHOLDERS,
 }
 _CHARACTER_PREVIEW_LIMIT = 12
 
@@ -3966,11 +4011,21 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
         values['character_name'] = per_request("the glossary entry (the object) the picture is for.")
         values['glossary_entry'] = per_request(
             "the entry's glossary line, written with the glossary entry line text (its description).")
+        values['character_profile'] = per_request(
+            "the object's profile (generated from the translated chapters, or edited by you) as \"Shape: ...; "
+            "Size: ...\"; no profile removes its line.")
         values['reference_list'] = per_request(
             "one line per attached image of your own (the art-style images, then the other characters' images "
             "you added): " + fill_placeholders(
                 settings.reference_line, {'n': 1, 'name': placeholder_text(settings, 'style_reference')})
             + "; with none, its line is removed.")
+    elif field == 'object_profile':
+        values['character_name'] = per_request("the glossary entry (the object) the profile is for.")
+        values['glossary_entry'] = per_request(
+            "the entry's glossary line, written with the glossary entry line text.")
+        values['passages'] = per_request(
+            f"up to {settings.profile_max_passages} paragraphs of the translated chapters that mention the "
+            "entry, one per line.")
     elif field in ('reference', 'reference_variant'):
         values['art_style'] = {
             'text': settings.art_style,
@@ -4375,7 +4430,9 @@ def reference_card_rows(entries, source, refs, selected):
             if picked_characters(refs) is not None else set())
     rows = [(name, '') for name in selected]
     chosen = {name.casefold() for name in selected}
+    # (an entry marked "Not a visible thing" has no picture and no profile but keeps a card to clear the mark on)
     extra = {name for name in list(refs.get('characters') or {}) + list(refs.get('profiles') or {})
+             + list(refs.get(NOT_VISIBLE_KEY) or [])
              if name.casefold() not in chosen}
     for name in sorted(extra, key=str.casefold):
         note = ("(not picked)" if name.casefold() in pool else
@@ -4541,10 +4598,45 @@ def character_entry_text(entries, name, settings):
 # Auto Expand Profiles: a chapter picture first makes the missing profile and reference sheet of what it shows
 # ---------------------------------------------------------------------------------------------
 
-def is_character_kind(kind):
-    """True for a glossary entry type that is a character (``character`` / ``characters``, or no type at all)."""
+def entry_types_from_config(config):
+    """The glossary's entry-type configuration of an owner config (``custom_entry_types``: ``{type: {'enabled',
+    'has_gender'}}``, what the Glossary Manager's Entry Type Configuration saves; a config without it has the
+    Glossary Manager's defaults). The legacy ``term`` key reads as ``terms``."""
+    import glossary_document as gd
+
+    stored = (config or {}).get('custom_entry_types')
+    types = {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)} if isinstance(stored, dict) else {}
+    if not types:
+        types = {k: dict(v) for k, v in gd.DEFAULT_ENTRY_TYPES.items()}
+    return gd.normalize_legacy_entry_types(types)
+
+
+def _entry_type_key(kind, entry_types):
+    """The key of ``entry_types`` that glossary type ``kind`` names (case-insensitive; ``terms`` also matches the
+    entry type ``term`` and the other way round), or None."""
+    folded = {str(k).strip().lower(): k for k in entry_types or ()}
     kind = str(kind or '').strip().lower()
-    return not kind or kind.rstrip('s') == 'character'
+    for candidate in (kind, kind[:-1] if kind.endswith('s') else kind + 's'):
+        if candidate in folded:
+            return folded[candidate]
+    return None
+
+
+def is_character_kind(kind, entry_types=None):
+    """True when glossary entry type ``kind`` has "Include gender field" on in the glossary's entry-type
+    configuration (``entry_types``: :func:`entry_types_from_config`; None = the Glossary Manager's defaults:
+    character, titles and nicknames; terms, surnames and locations are not; a type you added counts as you set
+    it). A type the configuration does not list is a character only when it is ``character``; no type at all is
+    ``character``."""
+    import glossary_document as gd
+
+    if entry_types is None:
+        entry_types = gd.DEFAULT_ENTRY_TYPES
+    kind = str(kind or '').strip().lower() or 'character'
+    key = _entry_type_key(kind, entry_types)
+    if key is None:
+        key = 'character' if kind.rstrip('s') == 'character' else kind
+    return gd.editor_entry_has_gender({'type': key}, entry_types)
 
 
 def entry_kind(entries, name):
@@ -4557,21 +4649,74 @@ def entry_kind(entries, name):
     return 'character'
 
 
-def is_object_entry(entries, name):
-    """True when ``name``'s glossary entry is not a character (an item, a place...): its reference sheet uses the
-    object reference prompt and it has no profile (the glossary description is its description)."""
-    return not is_character_kind(entry_kind(entries, name))
+def is_object_entry(entries, name, entry_types=None):
+    """True when ``name``'s glossary entry is an object: its type has "Include gender field" off (an item, a place,
+    a term...; :func:`is_character_kind`). Its profile uses the object profile prompt, its sheet the object
+    reference sheet prompt. ``entry_types``: :func:`entry_types_from_config` (None = the defaults)."""
+    return not is_character_kind(entry_kind(entries, name), entry_types)
 
 
 def auto_expand_allows(settings, kind):
-    """True when Auto Expand Profiles is on and ``kind`` (a glossary type) is one of the selected types (All = every
-    type; Characters; Custom = the ticked ones): the same filter as the Emergency Glossary Compliance entry types."""
+    """True when Auto Expand Profiles is on and ``kind`` (a glossary type) is one of the selected types: Characters
+    = every type with "Include gender field" on, All = every type, Custom = the ticked ones (the Emergency Glossary
+    Compliance entry-type filter for the last two)."""
     from glossary_name_check import entry_type_allowed
 
     if not settings.auto_expand:
         return False
+    if settings.auto_expand_mode == 'characters':
+        return is_character_kind(kind, settings.entry_types or None)
     return entry_type_allowed(str(kind or '').strip().lower() or 'character', settings.auto_expand_mode,
                               settings.auto_expand_custom_types)
+
+
+# "Not a visible thing": an object entry whose profile reply was just "unspecified" (a surname, a title, a concept):
+# no sheet, no gallery picture, never asked again until you clear the mark. ``references.json`` key: a list of names.
+NOT_VISIBLE_KEY = 'not_visible'
+#: the label of that mark on an entry's card, the same words in every GUI
+NOT_VISIBLE_LABEL = "Not a visible thing"
+#: the button that clears the mark (the entry can then be asked again)
+NOT_VISIBLE_CLEAR_LABEL = "Ask again"
+NOT_VISIBLE_TOOLTIP = ("The profile reply said this is not something that can be seen, so Auto Expand Profiles makes no "
+                       "sheet for it and its glossary line stays text. Ask again clears the mark.")
+
+
+def object_profile_unspecified(reply):
+    """True when an object profile reply is just the word ``unspecified``: case-insensitive, ignoring surrounding
+    quotes, a final full stop and whitespace. A JSON profile whose fields say unspecified is not (it is a thing
+    with no details given)."""
+    text = str(reply or '').strip()
+    while True:
+        cut = text.strip().strip('"\'`“”‘’«»')
+        cut = cut[:-1] if cut.endswith(('.', '。')) else cut
+        if cut == text:
+            break
+        text = cut
+    return text.strip().casefold() == UNSPECIFIED
+
+
+def is_not_visible(refs, name):
+    """True when ``name`` is marked "Not a visible thing" in the book's references."""
+    stored = (refs or {}).get(NOT_VISIBLE_KEY) or ()
+    folded = _norm_space(name).casefold()
+    return bool(folded) and any(_norm_space(item).casefold() == folded for item in stored)
+
+
+def set_not_visible(refs, name, flag=True):
+    """Mark (``flag``) or un-mark ``name`` as "Not a visible thing" in ``refs`` (mutated; the caller saves). Returns
+    True when ``refs`` changed."""
+    name = _norm_space(name)
+    had = is_not_visible(refs, name)
+    if flag and (had or not name):
+        return False
+    stored = [item for item in (refs.get(NOT_VISIBLE_KEY) or ()) if _norm_space(item).casefold() != name.casefold()]
+    if flag:
+        stored.append(name)
+    if stored:
+        refs[NOT_VISIBLE_KEY] = stored
+    else:
+        refs.pop(NOT_VISIBLE_KEY, None)
+    return bool(flag) != had
 
 
 def mentioned_entry_names(entries, scene_prompt, min_letters=0):
@@ -4606,7 +4751,11 @@ def auto_expand_plan(entries, refs, scene, scene_prompt, settings, max_refs):
     mentions (an object that sits next to the character), each once (an entry that is one of the scene's characters
     under another spelling is not added again). ``missing``: ``[(name, is_object)]``, those of the first ``max_refs``
     of ``attach`` (the image model's reference limit) whose type is selected and that have no picture yet, in
-    ``attach`` order. Off, or with no reference slot (``max_refs`` 0): ``(scene, [])``."""
+    ``attach`` order, except an entry marked "Not a visible thing" (never made again). Off, or with no reference
+    slot (``max_refs`` 0): ``(scene, [])``.
+
+    An object entry whose type is not selected (the default) is attached only when it already has a picture of its
+    own (yours, or a sheet Glossarion drew): it wins over a gallery picture (:func:`gallery_object_names`)."""
     scene = [_norm_space(name) for name in scene or () if _norm_space(name)]
     if not settings.auto_expand or max_refs <= 0:
         return scene, []
@@ -4618,13 +4767,80 @@ def auto_expand_plan(entries, refs, scene, scene_prompt, settings, max_refs):
         spellings |= _name_spellings(entries, name)
     if scene:   # an object counts only next to a character
         for name in mentioned_entry_names(entries, scene_prompt, settings.reference_min_chars):
-            if name.casefold() in spellings or not auto_expand_allows(settings, entry_kind(entries, name)):
+            if name.casefold() in spellings:
                 continue
-            attach.append(name)
-            spellings |= _name_spellings(entries, name)
-    missing = [(name, is_object_entry(entries, name)) for name in attach[:max_refs]
-               if auto_expand_allows(settings, entry_kind(entries, name)) and lacks_reference_picture(refs, name)]
+            kind = entry_kind(entries, name)
+            if auto_expand_allows(settings, kind) or (
+                    is_object_entry(entries, name, settings.entry_types or None)
+                    and not lacks_reference_picture(refs, name)):
+                attach.append(name)
+                spellings |= _name_spellings(entries, name)
+    missing = [(name, is_object_entry(entries, name, settings.entry_types or None)) for name in attach[:max_refs]
+               if auto_expand_allows(settings, entry_kind(entries, name)) and lacks_reference_picture(refs, name)
+               and not is_not_visible(refs, name)]
     return attach, missing
+
+
+def gallery_object_names(entries, refs, scene, scene_prompt, settings, attach=()):
+    """The object entries a picture's scene prompt mentions (whole-word translated name, together with a scene
+    character) that get a gallery picture instead of a sheet: ``[name]`` in glossary order. An object of a selected
+    type (it gets its own sheet), one in ``attach`` (it has a picture of its own), one marked "Not a visible
+    thing" and a character are left out. Off: ``[]``."""
+    scene = [_norm_space(name) for name in scene or () if _norm_space(name)]
+    if not settings.auto_expand or not scene:
+        return []
+    taken = set()
+    for name in list(scene) + list(attach or ()):
+        taken |= _name_spellings(entries, name) | {_norm_space(name).casefold()}
+    names = []
+    for name in mentioned_entry_names(entries, scene_prompt, settings.reference_min_chars):
+        if name.casefold() in taken or auto_expand_allows(settings, entry_kind(entries, name)):
+            continue
+        if not is_object_entry(entries, name, settings.entry_types or None) or is_not_visible(refs, name):
+            continue
+        if not lacks_reference_picture(refs, name):
+            continue
+        taken |= _name_spellings(entries, name)
+        names.append(name)
+    return names
+
+
+_GALLERY_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
+
+
+def gallery_picture(output_dir, name, exclude=()):
+    """The chapter picture to show ``name`` (an object): the most recent one -- the highest chapter position, then
+    the highest picture number -- of the book's progress records whose stored scene prompt names ``name`` as a
+    whole word (case-insensitive). The chapter may come before or after the picture being drawn; ``exclude`` (file
+    names) leaves that picture out. Only finished still pictures that are still on disk count. Returns the file
+    name (relative to the interactive folder, like a reference picture) or None."""
+    from interactive_images_progress_core import read_progress_file
+
+    name = _norm_space(name)
+    if not name:
+        return None
+    pattern = re.compile(r'(?<!\w)' + re.escape(name) + r'(?!\w)', re.I)
+    skip = {os.path.basename(str(item)).casefold() for item in exclude or ()}
+    folder = interactive_dir(output_dir)
+    data = read_progress_file(progress_path(output_dir))
+    best, best_key = None, None
+    for entry in (data.get('chapters') or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        position = _int(entry.get('chapter')) or 0
+        for index, record in enumerate(entry.get('images') or ()):
+            if not isinstance(record, dict) or record.get('status') != 'completed':
+                continue
+            file = str(record.get('file') or '')
+            if (not file or not file.lower().endswith(_GALLERY_EXTENSIONS) or os.path.basename(file).casefold() in skip
+                    or pattern.search(str(record.get('prompt') or '')) is None):
+                continue
+            if not os.path.isfile(os.path.join(folder, file)):
+                continue
+            key = (position, index)
+            if best_key is None or key > best_key:
+                best, best_key = file, key
+    return best
 
 
 class EntryFlights:
@@ -5086,6 +5302,15 @@ def profile_request_text(settings, name, entry_text, gender_text, passages, narr
         'passages': '\n'.join(passages or ())}, LINE_DROP_PLACEHOLDERS)
 
 
+def object_profile_request_text(settings, name, entry_text, passages):
+    """The profile request of an object entry (a glossary entry whose type has no gender field): the object
+    profile prompt with ``{character_name}``, ``{glossary_entry}`` and ``{passages}`` (one paragraph per line); a
+    line whose glossary entry is empty is removed."""
+    return fill_placeholders(settings.object_profile_prompt, {
+        'character_name': name, 'glossary_entry': entry_text, 'passages': '\n'.join(passages or ())},
+        LINE_DROP_PLACEHOLDERS)
+
+
 def reference_request_text(settings, name, entry_text, profile, picked=(), sheet=None, obj=False):
     """The reference-art request of one sheet (``sheet``: an item of :func:`sheet_plan`; None = the profile's
     first sheet): the reference prompt (the first sheet) or the other-sheets prompt (a sheet drawn from another
@@ -5169,6 +5394,7 @@ def builtin_profile_texts(per_chapter, auto_limit=None):
         'gif': pd.DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT,
         'reference_variant': pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT,
         'object_reference': pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT,
+        'object_profile': pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT,
     }
 
 
@@ -5181,7 +5407,7 @@ class InteractiveImagesProfiles(_profiles_base()):
     (``interactive_images_*_prompt``, ``interactive_images_per_chapter``) into ``owner.config``."""
 
     FIELDS = ('planner', 'image_system', 'image', 'css', 'per_chapter', 'art_style', 'profile', 'reference',
-              'auto_limit', 'gif', 'reference_variant', 'object_reference')
+              'auto_limit', 'gif', 'reference_variant', 'object_reference', 'object_profile')
     PROFILES_KEY = 'interactive_images_prompt_profiles'
     DEFAULT_KEY = 'interactive_images_prompt_profile_default'
     ACTIVE_KEY = 'active_interactive_images_prompt_profile'
@@ -5198,6 +5424,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         'interactive_images_gif_prompt',
         'interactive_images_reference_variant_prompt',
         'interactive_images_object_reference_prompt',
+        'interactive_images_object_profile_prompt',
     )
     LABEL = 'interactive images prompt profile'
     DEFAULT_BUILTIN = builtin_profile_texts(1)
@@ -5229,6 +5456,7 @@ class InteractiveImagesProfiles(_profiles_base()):
             if cleaned['reference'].strip():
                 cleaned['reference'] = migrate_reference_prompt(cleaned['reference'])
         cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
+        cleaned['object_reference'] = upgrade_old_object_reference_prompt(cleaned.get('object_reference', ''))
         cleaned['art_style'] = upgrade_old_art_style(cleaned.get('art_style', ''))
         return cleaned
 
@@ -5260,6 +5488,7 @@ def profile_texts_for_run(config):
         'gif': settings.gif_prompt,
         'reference_variant': settings.reference_variant_prompt,
         'object_reference': settings.object_reference_prompt,
+        'object_profile': settings.object_profile_prompt,
     }
 
 

@@ -32,7 +32,7 @@ def _click(card, modifiers):
     card.mouseReleaseEvent(event)
 
 
-def test_the_toggle_and_the_entry_types_dropdown_are_on_for_all_by_default_and_saved(book):
+def test_the_toggle_and_the_entry_types_dropdown_are_on_for_characters_by_default_and_saved(book):
     from PySide6.QtWidgets import QComboBox
 
     _owner_, editor = _editor(book)
@@ -40,9 +40,9 @@ def test_the_toggle_and_the_entry_types_dropdown_are_on_for_all_by_default_and_s
         assert editor.auto_expand_cb.text() == "Auto Expand Profiles" and editor.auto_expand_cb.isChecked()
         combo = editor.auto_expand_types_row.findChild(QComboBox)
         assert [combo.itemText(i) for i in range(combo.count())] == ["Characters", "All", "Custom"]
-        assert combo.currentText() == "All" and "Halgakos.ico" in combo.styleSheet()   # the house dropdown
+        assert combo.currentText() == "Characters" and "Halgakos.ico" in combo.styleSheet()   # the house dropdown
         scope = editor.scope_config()
-        assert scope['interactive_images_auto_expand'] is True and scope['interactive_images_auto_expand_mode'] == 'all'
+        assert scope['interactive_images_auto_expand'] is True and scope['interactive_images_auto_expand_mode'] == 'characters'
         combo.setCurrentIndex(2)   # Custom
         editor.auto_expand_cb.setChecked(False)
         scope = editor.scope_config()
@@ -118,7 +118,7 @@ def test_regenerating_selected_profiles_asks_once_for_the_ones_that_are_your_own
         editor.deleteLater()
 
 
-def test_the_object_art_prompt_tab_is_an_editor_of_the_profile(book):
+def test_the_object_prompt_tabs_are_editors_of_the_profile(book):
     import interactive_images_gui as ixg
 
     _app()
@@ -126,13 +126,48 @@ def test_the_object_art_prompt_tab_is_an_editor_of_the_profile(book):
     dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(book))
     try:
         assert 'object_reference' in dialog.editors and dialog._tab_labels['object_reference'] == "Object art"
+        assert 'object_profile' in dialog.editors and dialog._tab_labels['object_profile'] == "Object profile"
         tabs = [dialog.prompt_tabs.tabText(i) for i in range(dialog.prompt_tabs.count())]
         assert "Object art" in tabs and tabs.index("Object art") == list(dialog.editors).index('object_reference')
+        # the Object profile tab sits next to the Character profile one
+        assert tabs.index("Object profile") == tabs.index("Character profile") + 1
+        assert tabs.index("Object profile") == list(dialog.editors).index('object_profile')
         assert dialog.editors['object_reference'].toPlainText() == core.builtin_profile_texts(1)['object_reference']
+        assert dialog.editors['object_profile'].toPlainText() == core.builtin_profile_texts(1)['object_profile']
         dialog.editors['object_reference'].setPlainText('ZQ {character_name}')
-        assert dialog.run_config()['interactive_images_object_reference_prompt'] == 'ZQ {character_name}'
+        dialog.editors['object_profile'].setPlainText('ZP {character_name} {passages}')
+        config = dialog.run_config()
+        assert config['interactive_images_object_reference_prompt'] == 'ZQ {character_name}'
+        assert config['interactive_images_object_profile_prompt'] == 'ZP {character_name} {passages}'
+        dialog.editors['object_profile'].setPlainText('changed')
+        dialog.prompt_tabs.setCurrentIndex(tabs.index("Object profile"))
+        dialog._confirm = lambda parent, title, text: True      # (the real one is a modal dialog)
+        dialog.reset_prompt()
+        assert dialog.editors['object_profile'].toPlainText() == core.builtin_profile_texts(1)['object_profile']
     finally:
         dialog.deleteLater()
+
+
+def test_a_card_marked_not_a_visible_thing_says_so_and_ask_again_clears_the_mark(book):
+    _owner_, editor = _editor(book)
+    try:
+        name = _names(editor)[0]
+        card = editor._cards[name]
+        assert not card.not_visible.isVisibleTo(card) and not card.ask_again_btn.isVisibleTo(card)
+        core.set_not_visible(editor.refs, name)
+        editor.save()
+        editor._render()
+        card = editor._cards[name]
+        assert card.not_visible.text() == "Not a visible thing" and card.not_visible.isVisibleTo(card)
+        assert card.ask_again_btn.isVisibleTo(card) and card.ask_again_btn.text() == core.NOT_VISIBLE_CLEAR_LABEL
+        card.ask_again_btn.click()
+        assert not core.is_not_visible(editor.refs, name)
+        assert not core.is_not_visible(core.load_references(editor.output_dir), name)      # stored at once
+        card = editor._cards[name]
+        assert not card.not_visible.isVisibleTo(card) and not card.ask_again_btn.isVisibleTo(card)
+        assert editor.clear_not_visible(name) is False                                     # nothing marked: nothing to do
+    finally:
+        editor.deleteLater()
 
 
 def test_save_shows_its_feedback_before_anything_is_stored_and_writes_the_config_once(book):
@@ -153,7 +188,7 @@ def test_save_shows_its_feedback_before_anything_is_stored_and_writes_the_config
         QTest.qWait(50)                                               # the next turn: the store
         assert len(writes) == 1                                       # one write of the config file, not two
         assert owner.config['interactive_images_auto_expand'] is False
-        assert owner.config['interactive_images_auto_expand_mode'] == 'all'
+        assert owner.config['interactive_images_auto_expand_mode'] == 'characters'
         assert any('Saved the Interactive Images settings' in line for line in owner.logs)
         # a failed write takes the green flash back and says so
         warned = []

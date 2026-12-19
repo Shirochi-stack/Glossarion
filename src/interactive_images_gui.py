@@ -1503,6 +1503,7 @@ class InteractiveImagesDialog(QDialog):
                 ('image_system', "Image system", ()),
                 ('gif', "GIF", core.GIF_PLACEHOLDERS),
                 ('profile', "Character profile", core.PROFILE_PLACEHOLDERS),
+                ('object_profile', "Object profile", core.OBJECT_PROFILE_PLACEHOLDERS),
                 ('reference', "Character art", core.REFERENCE_PLACEHOLDERS),
                 ('reference_variant', "Other sheets", core.REFERENCE_VARIANT_PLACEHOLDERS),
                 ('object_reference', "Object art", core.OBJECT_REFERENCE_PLACEHOLDERS),
@@ -1522,13 +1523,18 @@ class InteractiveImagesDialog(QDialog):
         self.editors['reference_variant'].setToolTip(
             "The request for a character's other reference sheets (its other outfits and accessories), each drawn "
             "from an earlier sheet, the only image attached.")
+        self.editors['object_profile'].setToolTip(
+            "The request for the profile of a glossary entry that is not a character (its entry type has no gender "
+            "field: an item, a place...). A reply of just the word unspecified marks the entry \"Not a visible "
+            "thing\": no sheet is made for it.")
         self.editors['object_reference'].setToolTip(
             "The request for the reference sheet of a glossary entry that is not a character (an item, a place...): "
-            "Auto Expand Profiles draws it before a picture that shows the object; it has no profile, the glossary "
-            "description is its description.")
+            "Auto Expand Profiles draws it before a picture that shows the object, when its type is selected; "
+            "{character_profile} is its object profile.")
         self.prompt_tabs = tabs
         self._tab_labels = {'planner': "Planner", 'image': "Image", 'image_system': "Image system", 'gif': "GIF",
-                            'profile': "Character profile", 'reference': "Character art",
+                            'profile': "Character profile", 'object_profile': "Object profile",
+                            'reference': "Character art",
                             'reference_variant': "Other sheets", 'object_reference': "Object art", 'css': "CSS"}
         layout.addWidget(tabs, 2)
         reset_row = QHBoxLayout()
@@ -1901,8 +1907,8 @@ class InteractiveImagesDialog(QDialog):
         """Reset All to Defaults: every prompt tab and the art style get the built-in texts, after a warning; the
         profile is saved (images per chapter and the Auto limit stay)."""
         if not self._confirm(self, "Reset All to Defaults",
-                             f"Replace every prompt (Planner, Image, Image system, GIF, Character profile, Character "
-                             f"art, Other sheets, Object art, CSS) and the art style of the '{self.profiles.selected_name()}' profile with the "
+                             f"Replace every prompt (Planner, Image, Image system, GIF, Character profile, Object "
+                             f"profile, Character art, Other sheets, Object art, CSS) and the art style of the '{self.profiles.selected_name()}' profile with the "
                              f"built-in ones and save the profile?\n\nYour current texts are lost."):
             return False
         defaults = core.builtin_profile_texts(1)
@@ -2089,11 +2095,14 @@ PORTRAIT = (96, 128)
 STYLE_REFERENCE_THUMB = (176, 92)
 #: The art slot of a card that has no image at all.
 NO_IMAGE_HINT = "Add your art first, or Generate"
-AUTO_EXPAND_TOOLTIP = ("Before a chapter picture is drawn, every character in it, and every glossary entry of the "
-                       "chosen types that its scene mentions with a character, that has no reference picture yet "
-                       "first gets its profile (an object has none) and its first reference sheet, made like "
-                       "Generate profile / Generate art, so the picture is drawn with it. Pictures drawn at the same "
-                       "time that need the same entry wait for it and make it once.")
+AUTO_EXPAND_TOOLTIP = ("Before a chapter picture is drawn, every character in it (Characters = every glossary entry "
+                       "type with \"Include gender field\" on) that has no reference picture yet first gets its "
+                       "profile and its first reference sheet, made like Generate profile / Generate art, so the "
+                       "picture is drawn with it. All or Custom also do this for the other types (objects: an "
+                       "object profile, then an object sheet). An object of a type that is not selected gets no "
+                       "sheet: when the scene mentions it next to a character, the most recent picture of the "
+                       "book that shows it is attached. Pictures drawn at the same time that need the same entry "
+                       "wait for it and make it once.")
 REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
 #: A card's profile box is saved this long after the typing stops (ms).
 PROFILE_AUTOSAVE_MS = 800
@@ -2582,6 +2591,16 @@ class CharacterCard(QFrame):
         head.addWidget(self.status)
         self.state = self._label("", 'card_quiet')
         head.addWidget(self.state)
+        # an object entry whose profile said it cannot be seen: no sheet is made for it until the mark is cleared
+        self.not_visible = self._label(core.NOT_VISIBLE_LABEL, 'card_status')
+        self.not_visible.setToolTip(core.NOT_VISIBLE_TOOLTIP)
+        self.not_visible.hide()
+        head.addWidget(self.not_visible)
+        self.ask_again_btn = _button(core.NOT_VISIBLE_CLEAR_LABEL, 'default',
+                                     "Clear the \"" + core.NOT_VISIBLE_LABEL + "\" mark: the next Auto Expand "
+                                     "Profiles or Generate profile asks the text model about this entry again")
+        self.ask_again_btn.hide()
+        head.addWidget(self.ask_again_btn)
         # Priority, its slider and its value stay together on a line
         priority = QWidget()
         priority_row = QHBoxLayout(priority)
@@ -2642,6 +2661,7 @@ class CharacterCard(QFrame):
 
         self.narrator_cb.toggled.connect(lambda checked: editor.set_narrator(self.name, checked))
         self.priority_slider.valueChanged.connect(self._on_priority)
+        self.ask_again_btn.clicked.connect(lambda: editor.clear_not_visible(self.name))
         self.profile_btn.clicked.connect(lambda: editor.generate(self.name, 'profile'))
         self.art_btn.clicked.connect(lambda: editor.generate(self.name, 'art'))
         self.more_art_btn.clicked.connect(lambda: editor.generate(self.name, ADDITIONAL_ART_STEP))
@@ -2826,7 +2846,7 @@ class CharacterCard(QFrame):
         self._busy = bool(busy)
         if self._busy:
             self.editor.park_focus(self)   # a disabled button's focus must not scroll the list to another widget
-        for button in (self.profile_btn, self.art_btn, self.narrator_cb, self.priority_slider):
+        for button in (self.profile_btn, self.art_btn, self.narrator_cb, self.priority_slider, self.ask_again_btn):
             button.setEnabled(not busy)
         self._show_more_art()
         self._show_art_history()
@@ -2929,6 +2949,9 @@ class CharacterCard(QFrame):
             self.state.setText("profile: unsaved changes")
         else:
             self.state.setText(core.profile_state_text(profile))
+        unseen = core.is_not_visible(refs, self.name)
+        self.not_visible.setVisible(unseen)
+        self.ask_again_btn.setVisible(unseen)
         self._button_labels = ("Regenerate profile" if profile else "Generate profile",
                                "Regenerate art" if drawn else "Generate art")
         self._art_tip = ("Draw the reference sheets again (one per outfit and accessory variant, up to "
@@ -3222,7 +3245,7 @@ class ReferencesEditor(QWidget):
         self.auto_expand_cb.setToolTip(AUTO_EXPAND_TOOLTIP)
         expand_row.addWidget(self.auto_expand_cb)
         self.interactive_images_auto_expand_mode_var = core.coerce_setting(
-            'interactive_images_auto_expand_mode', config.get('interactive_images_auto_expand_mode', 'all'))
+            'interactive_images_auto_expand_mode', config.get('interactive_images_auto_expand_mode', 'characters'))
         self.interactive_images_auto_expand_custom_types_var = core.coerce_setting(
             'interactive_images_auto_expand_custom_types', config.get('interactive_images_auto_expand_custom_types', []))
         self.auto_expand_types_row = glossary_entry_types_row(
@@ -3873,6 +3896,17 @@ class ReferencesEditor(QWidget):
             return
         core.set_character_priority(self.refs, name, value)
         self.save()
+
+    def clear_not_visible(self, name):
+        """A card's **Ask again**: the "Not a visible thing" mark of ``name`` is cleared (stored at once), so Auto
+        Expand Profiles and Generate profile ask the text model about it again."""
+        if self._running or not self.output_dir:
+            return False
+        if not core.set_not_visible(self.refs, name, False):
+            return False
+        self.save()
+        self._render()
+        return True
 
     # ---- the glossary characters picked by hand -------------------------------------------------------
     def _sync_pick(self, settings=None):
