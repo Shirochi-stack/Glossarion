@@ -40,3 +40,4 @@ uuid.workspace = true
 [dev-dependencies]
 glossarion-translator = { path = "../glossarion-translator", features = ["embedded-tokenizers"] }
 tempfile = "3"
+zip.workspace = true
