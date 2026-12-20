@@ -273,7 +273,8 @@ describe("Glossarion Setup screens", () => {
     expect(document.activeElement?.textContent).toBe("Get started");
     click("Get started");
     await screen.findByRole("radiogroup", { name: "App" });
-    expect(document.activeElement?.textContent).toBe("Next");
+    // the focus moves in an effect after the screen renders (a slow CI runner can check before it)
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("Next"));
   });
 
   it("the folder screen sums up what will be installed and its download", async () => {
