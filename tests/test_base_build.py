@@ -240,11 +240,15 @@ def test_setup_workflow_names_the_installer_b_glossarion_setup_without_a_sidecar
     path = ROOT / ".github" / "workflows" / "build-setup.yml"
     text = path.read_text(encoding="utf-8")
     wf = yaml.safe_load(text)
-    assert 'echo "asset=B_Glossarion_Setup_v${version}${hf}.exe"' in wf["jobs"]["prepare"]["steps"][1]["run"]
+    run = wf["jobs"]["prepare"]["steps"][1]["run"]
+    assert 'echo "asset=B_Glossarion_Setup_v${version}${hf}.exe"' in run
+    assert 'echo "macos_asset=B_Glossarion_Setup_v${version}${hf}_MAC.dmg"' in run
+    assert 'echo "linux_asset=B_Glossarion_Setup_v${version}${hf}_Linux.AppImage"' in run
     assert "generate_update_metadata.py" not in text and ".sha256.json" not in text.split("\nname:", 1)[1]
     assert "S_Glossarion" not in text
     attach = next(s for s in wf["jobs"]["update-release"]["steps"] if s.get("uses") == "./.github/actions/update-tag-release")
-    assert attach["with"]["files"].split() == ["B_Glossarion_Setup_v*.exe"]
+    assert attach["with"]["files"].split() == ["B_Glossarion_Setup_v*.exe", "B_Glossarion_Setup_v*_MAC.dmg",
+                                               "B_Glossarion_Setup_v*_Linux.AppImage"]
 
 
 def test_workflow_runs_only_when_its_files_change():

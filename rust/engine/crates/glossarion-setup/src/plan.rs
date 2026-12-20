@@ -25,7 +25,7 @@ pub struct PackageChoice {
     pub id: String,
     pub title: String,
     pub purpose: String,
-    /// mandatory / recommended / optional (GPU acceleration is recommended with an NVIDIA card)
+    /// mandatory / recommended / optional
     pub group: String,
     pub size: u64,
     pub size_text: String,
@@ -39,12 +39,17 @@ pub struct PackageChoice {
     pub replaces: Vec<String>,
     #[serde(default)]
     pub items: Vec<ItemSize>,
-    /// Change packages: this one is installed now (it stays ticked)
+    /// Already on this computer with nothing left to download (Rust: the data folder holds it; Change
+    /// packages: installed now). Shown as "Installed", never with a size.
     #[serde(default)]
     pub installed: bool,
     /// "NVIDIA GeForce RTX 4070" on the GPU package when the card was found
     #[serde(default)]
     pub note: String,
+    /// Another build of that package (`gpu` of `pytorch`): the screen shows the two as one entry with a
+    /// CPU / GPU choice, the base package chosen by default.
+    #[serde(default)]
+    pub variant_of: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -79,6 +84,18 @@ fn app_choice(app: AppId, app_size: u64) -> PackageChoice {
         items: vec![],
         installed: false,
         note: String::new(),
+        variant_of: String::new(),
+    }
+}
+
+/// Default ticks: Recommended, a variant only when it is what this computer already has (then not its base).
+fn default_ticks(packages: &mut [PackageChoice]) {
+    for p in packages.iter_mut().filter(|p| !p.locked) {
+        p.ticked = if p.variant_of.is_empty() { p.group == "recommended" } else { p.installed };
+    }
+    let chosen_variants: Vec<String> = packages.iter().filter(|p| p.ticked && !p.variant_of.is_empty()).map(|p| p.variant_of.clone()).collect();
+    for p in packages.iter_mut().filter(|p| chosen_variants.contains(&p.id)) {
+        p.ticked = false;
     }
 }
 
@@ -100,16 +117,15 @@ pub fn pyside_list(app_size: u64, manifest: &Manifest, gpu: Option<&str>) -> Pac
             None if e.delegate == "local_voice" => (e.approx_size, true),
             None => continue,
         };
-        let nvidia = e.recommended_with_nvidia && gpu.is_some();
-        let group = if nvidia { "recommended".to_string() } else { e.group.clone() };
         packages.push(PackageChoice {
-            ticked: group == "recommended",
-            group,
+            ticked: false,
+            group: e.group.clone(),
             size,
             size_text: format_size(size),
             approx,
             locked: false,
-            note: if nvidia { gpu.unwrap_or("").to_string() } else { String::new() },
+            note: if e.id == "gpu" { gpu.unwrap_or("").to_string() } else { String::new() },
+            variant_of: e.variant_of,
             id: e.id,
             title: e.title,
             purpose: e.purpose,
@@ -119,6 +135,7 @@ pub fn pyside_list(app_size: u64, manifest: &Manifest, gpu: Option<&str>) -> Pac
             installed: false,
         });
     }
+    default_ticks(&mut packages);
     PackageList { app: AppId::Pyside6, app_size, packages, groups: groups(), gpu_name: gpu.map(String::from), note: String::new() }
 }
 
@@ -148,24 +165,28 @@ pub fn rust_list(app_size: u64, data_dir: &Path) -> PackageList {
         let items: Vec<ItemSize> =
             st.items.iter().filter(|i| !i.installed && i.size > 0).map(|i| ItemSize { name: i.name.clone(), size: i.size }).collect();
         let size: u64 = items.iter().map(|i| i.size).sum();
-        let nvidia = def.id == "gpu" && gpu.is_some();
+        // already in the data folder (the Rust app downloaded it): "Installed", not "0 B"; part of it there:
+        // only what is left counts
+        let installed = st.state == packages::STATE_INSTALLED && st.included_in.is_none();
         list.push(PackageChoice {
             id: st.id,
             title: st.title,
             purpose: st.purpose,
-            ticked: st.group == "recommended",
+            ticked: false,
             group: st.group,
             size,
-            size_text: format_size(size),
+            size_text: if installed { String::new() } else { format_size(size) },
             approx: false,
             locked: false,
             needs_any: vec![],
             replaces: if def.id == "gpu" { vec!["pytorch".into()] } else { vec![] },
             items,
-            installed: false,
-            note: if nvidia { gpu.clone().unwrap_or_default() } else { String::new() },
+            installed,
+            note: if def.id == "gpu" { gpu.clone().unwrap_or_default() } else { String::new() },
+            variant_of: st.variant_of.unwrap_or_default(),
         });
     }
+    default_ticks(&mut list);
     PackageList { app: AppId::Rust, app_size, packages: list, groups: groups(), gpu_name: gpu, note: String::new() }
 }
 
@@ -180,6 +201,9 @@ pub fn mark_installed(list: &mut PackageList, installed: &[String]) {
     for p in list.packages.iter_mut().filter(|p| !p.locked) {
         p.installed = installed.contains(&p.id);
         p.ticked = p.installed;
+        if p.installed {
+            p.size_text.clear();
+        }
     }
 }
 
@@ -196,7 +220,7 @@ pub struct Resolution {
 }
 
 /// Apply the catalog's rules to `chosen`: a package that needs PyTorch brings PyTorch (CPU) with it unless
-/// GPU acceleration is chosen; GPU acceleration replaces PyTorch (CPU). The total counts every file once
+/// PyTorch (GPU) is chosen; PyTorch (GPU) replaces PyTorch (CPU). The total counts every file once
 /// and, for the app + packages, includes the app's own download.
 pub fn resolve_selection(list: &PackageList, chosen: &[String]) -> Resolution {
     let by_id = |id: &str| list.packages.iter().find(|p| p.id == id);
@@ -293,8 +317,11 @@ mod tests {
         assert_eq!(l.packages[0].id, "app");
         assert!(l.packages[0].locked && l.packages[0].ticked);
         assert_eq!((g("manga").group.as_str(), g("manga").ticked), ("recommended", true));
-        assert_eq!((g("gpu").group.as_str(), g("gpu").ticked), ("optional", false));
-        assert!(!g("pytorch").ticked && !g("argos").ticked);
+        // one PyTorch entry in Recommended: CPU ticked, the GPU build its unticked choice
+        assert_eq!((g("pytorch").group.as_str(), g("pytorch").ticked), ("recommended", true));
+        assert_eq!((g("gpu").group.as_str(), g("gpu").ticked, g("gpu").variant_of.as_str()), ("recommended", false, "pytorch"));
+        assert_eq!(g("gpu").title, "PyTorch (GPU)");
+        assert!(!g("argos").ticked);
         // the words are the catalog's
         assert_eq!(g("manga").title, "Manga translation");
         assert!(g("manga").purpose.starts_with("OCR, bubble detection"));
@@ -306,13 +333,73 @@ mod tests {
     }
 
     #[test]
-    fn an_nvidia_card_ticks_gpu_acceleration_and_names_the_card() {
+    fn an_nvidia_card_names_the_card_but_cpu_stays_the_default() {
         let l = pyside_list(1, &manifest(), Some("NVIDIA GeForce RTX 4070"));
         let gpu = l.packages.iter().find(|p| p.id == "gpu").unwrap();
-        assert_eq!((gpu.group.as_str(), gpu.ticked), ("recommended", true));
+        assert_eq!((gpu.group.as_str(), gpu.ticked), ("recommended", false));
         assert_eq!(gpu.note, "NVIDIA GeForce RTX 4070");
         assert_eq!(l.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4070"));
-        assert_eq!(l.packages.iter().find(|p| p.id == "pytorch").unwrap().ticked, false);
+        assert!(l.packages.iter().find(|p| p.id == "pytorch").unwrap().ticked);
+    }
+
+    #[test]
+    fn what_this_computer_has_is_installed_not_zero_bytes() {
+        let choice = |id: &str, variant_of: &str, installed: bool| PackageChoice {
+            id: id.into(),
+            title: id.into(),
+            purpose: String::new(),
+            group: "recommended".into(),
+            size: 0,
+            size_text: String::new(),
+            approx: false,
+            ticked: false,
+            locked: false,
+            needs_any: vec![],
+            replaces: vec![],
+            items: vec![],
+            installed,
+            note: String::new(),
+            variant_of: variant_of.into(),
+        };
+        // the GPU build is here: it is the ticked choice, not the CPU one
+        let mut p = vec![choice("manga", "", true), choice("pytorch", "", false), choice("gpu", "pytorch", true)];
+        default_ticks(&mut p);
+        assert_eq!(p.iter().map(|c| c.ticked).collect::<Vec<_>>(), [true, false, true]);
+        // nothing here: CPU
+        let mut p = vec![choice("pytorch", "", false), choice("gpu", "pytorch", false)];
+        default_ticks(&mut p);
+        assert_eq!(p.iter().map(|c| c.ticked).collect::<Vec<_>>(), [true, false]);
+        // Change packages: an installed package shows no size
+        let mut l = pyside_list(1, &manifest(), None);
+        mark_installed(&mut l, &["manga".to_string()]);
+        let manga = l.packages.iter().find(|p| p.id == "manga").unwrap();
+        assert!(manga.installed && manga.size_text.is_empty());
+    }
+
+    #[test]
+    fn a_rust_package_already_in_the_data_folder_is_installed() {
+        use glossarion_translator::{compute::Device, torch_deps, torch_runner};
+        let tmp = tempfile::tempdir().unwrap();
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let Some(cpu) = torch_deps::torch_asset_for(os, arch, Device::Cpu) else { return };
+        let before = rust_list(1, tmp.path());
+        let pt = before.packages.iter().find(|p| p.id == "pytorch").unwrap();
+        assert!(!pt.installed && pt.size > 0 && !pt.size_text.is_empty() && pt.ticked);
+        // the Rust app already downloaded CPU libtorch and its runner into the data folder
+        let dir = torch_deps::asset_dir(tmp.path(), cpu);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installed.json"), b"{}").unwrap();
+        std::fs::write(dir.join(torch_deps::core_library(cpu.os)), b"core").unwrap();
+        if let Some(shim) = torch_runner::shim_for(cpu.os, cpu.arch) {
+            std::fs::write(dir.join(shim.file), vec![0u8; shim.size as usize]).unwrap();
+        }
+        let after = rust_list(1, tmp.path());
+        let pt = after.packages.iter().find(|p| p.id == "pytorch").unwrap();
+        assert!(pt.installed && pt.ticked, "{pt:?}");
+        assert_eq!((pt.size, pt.size_text.as_str()), (0, ""));
+        // nothing is fetched for it
+        let r = resolve_selection(&after, &["pytorch".to_string()]);
+        assert_eq!(r.total, 1);
     }
 
     #[test]
@@ -364,7 +451,7 @@ mod tests {
         assert_eq!(r.ids, ["pytorch", "argos"]);
         assert!(r.notes[0].contains("needs PyTorch (CPU)"));
         assert_eq!(r.total, (100 + 175 + 59) << 20);
-        // GPU acceleration replaces PyTorch and serves what needs it
+        // PyTorch (GPU) replaces PyTorch (CPU) and serves what needs it
         let r = resolve_selection(&l, &ids(&["argos", "pytorch", "gpu", "manga"]));
         assert_eq!(r.ids, ["gpu", "manga", "argos"]);
         assert!(r.notes.iter().any(|n| n.contains("replaces PyTorch (CPU)")));
@@ -402,6 +489,7 @@ mod tests {
             items,
             installed: false,
             note: String::new(),
+            variant_of: String::new(),
         };
         let l = PackageList {
             app: AppId::Rust,

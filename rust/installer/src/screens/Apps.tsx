@@ -119,7 +119,7 @@ export function AppsScreen({
                 )}
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="text-[17px] font-semibold">{app?.title ?? card.id}</span>
-                  {card.recommended && <span className="rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-fg)]">Recommended</span>}
+                  {card.recommended && ok && <span className="rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-fg)]">Recommended</span>}
                 </div>
                 <p className="text-[12.5px] text-muted">{card.tagline}</p>
                 <ul className="mt-3 list-disc space-y-1 pl-4 text-[12.5px] leading-snug text-fg/90">

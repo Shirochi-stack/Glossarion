@@ -9,7 +9,17 @@
 # with the size and SHA-256 the release publishes (GitHub's asset digest; no .sha256.json sidecar is uploaded). The installer itself is NOT code signed: Windows SmartScreen
 # warns on first run ("More info", then "Run anyway"); the installer page and the release notes say so.
 #
-#   prepare --> windows (tests, build, checks, smoke start) --> update-release (v* tags only)
+#   prepare --+-- windows (tests, build, checks, smoke start) --+-- update-release (v* tags only)
+#             +-- macos (macos-26, universal dmg, smoke start) ---+
+#             +-- linux (ubuntu-22.04, AppImage, xvfb smoke) -----+
+#
+# macOS and Linux (same Tauri app; PySide6 shows as not available there, Setup installs Flet and Rust):
+#
+#   B_Glossarion_Setup_v<ver>_MAC.dmg          artifact B_Glossarion-Setup-MAC (universal "Glossarion Setup.app")
+#   B_Glossarion_Setup_v<ver>_Linux.AppImage   artifact B_Glossarion-Setup-Linux (glibc 2.35+)
+#
+# Neither is signed or notarized. On macOS the user opens the app with right-click > Open the first time;
+# Setup then removes the quarantine flag only from the app files it downloaded and verified itself.
 #
 # Triggers: a v* tag push and a manual dispatch (rebuild N names the file ..._hotfixN.exe, as the other builds),
 # plus pull requests that touch rust/installer, the setup crate or this file (built, nothing uploaded to a release).
@@ -60,6 +70,8 @@ jobs:
     outputs:
       build_version: ${{ steps.meta.outputs.build_version }}
       asset: ${{ steps.meta.outputs.asset }}
+      macos_asset: ${{ steps.meta.outputs.macos_asset }}
+      linux_asset: ${{ steps.meta.outputs.linux_asset }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -86,6 +98,8 @@ jobs:
           {
             echo "build_version=$version"
             echo "asset=B_Glossarion_Setup_v${version}${hf}.exe"
+            echo "macos_asset=B_Glossarion_Setup_v${version}${hf}_MAC.dmg"
+            echo "linux_asset=B_Glossarion_Setup_v${version}${hf}_Linux.AppImage"
           } | tee -a "$GITHUB_OUTPUT"
 
   windows:
@@ -192,12 +206,232 @@ jobs:
           retention-days: 7
 
   # ==========================================================================
+  # macos: universal (arm64 + x86_64) "Glossarion Setup.app" in a dmg, like build-rust.yml's macOS job
+  # ==========================================================================
+  macos:
+    name: macOS build (Glossarion Setup, universal)
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      ASSET: ${{ needs.prepare.outputs.macos_asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust/installer/src-tauri -> target
+            rust/engine -> target
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            rust/installer/package-lock.json
+            rust/desktop/package-lock.json
+
+      - name: npm ci (installer and desktop)
+        run: |
+          (cd rust/desktop && npm ci --no-audit --no-fund)
+          (cd rust/installer && npm ci --no-audit --no-fund)
+
+      - name: Version files match src/app_version.py
+        working-directory: rust/installer
+        run: node scripts/sync-version.mjs --check
+
+      # On a Mac the install tests open a real dmg (hdiutil attach, ditto, quarantine flag removed, detach)
+      - name: Engine tests (setup crate, update crate)
+        run: cargo test --manifest-path rust/engine/Cargo.toml -p glossarion-setup -p glossarion-update
+
+      - name: Shell tests (command line, folder checks)
+        run: |
+          (cd rust/installer && npm run build)
+          cargo test --manifest-path rust/installer/src-tauri/Cargo.toml --lib
+
+      # tauri.conf.json keeps bundling off for the Windows exe (--no-bundle); the dmg turns it on here
+      - name: tauri build (universal dmg)
+        working-directory: rust/installer
+        run: npx tauri build --target universal-apple-darwin --bundles dmg --config '{"bundle":{"active":true}}'
+
+      - name: Package the release file
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(rust/installer/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if [ "${#dmgs[@]}" -ne 1 ]; then echo "::error::expected one dmg, found ${#dmgs[@]}"; exit 1; fi
+          mkdir -p dist-setup
+          cp "${dmgs[0]}" "dist-setup/$ASSET"
+          bin=rust/installer/src-tauri/target/universal-apple-darwin/release/glossarion-setup
+          lipo -info "$bin"
+          lipo -archs "$bin" | grep -q arm64
+          lipo -archs "$bin" | grep -q x86_64
+          ls -la dist-setup
+          # the dmg holds the app; the app downloads everything it installs (no ONNX Runtime or libtorch inside)
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist-setup/$ASSET" >/dev/null
+          { find "$mnt" -maxdepth 4 -print 2>/dev/null || true; } | sed "s|^$mnt|dmg:|"
+          app_bin="$mnt/Glossarion Setup.app/Contents/MacOS/glossarion-setup"
+          ok=1
+          if [ ! -f "$app_bin" ]; then ok=0; echo "::error::the dmg has no Glossarion Setup.app/Contents/MacOS/glossarion-setup"; fi
+          if [ "$ok" = 1 ]; then
+            otool -L -arch all "$app_bin" | tee dylibs.txt
+            if grep -Ei 'libtorch|libc10|onnxruntime' dylibs.txt; then ok=0; echo "::error::the installer loads libtorch or ONNX Runtime"; fi
+            if grep -aq 'inference_session\.cc' "$app_bin"; then ok=0; echo "::error::ONNX Runtime is linked into the installer"; fi
+            if grep -aq 'torch/csrc/' "$app_bin"; then ok=0; echo "::error::libtorch is linked into the installer"; fi
+          fi
+          hdiutil detach "$mnt" >/dev/null
+          [ "$ok" = 1 ] || exit 1
+          echo "macOS: $ASSET $(stat -f %z "dist-setup/$ASSET") bytes (universal binary $(stat -f %z "$bin") bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The window must open: the app copied out of the dmg, started on a folder with nothing installed
+      - name: Smoke start
+        run: |
+          set -euo pipefail
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist-setup/$ASSET" >/dev/null
+          ditto "$mnt/Glossarion Setup.app" "$RUNNER_TEMP/Glossarion Setup.app"
+          hdiutil detach "$mnt" >/dev/null
+          "$RUNNER_TEMP/Glossarion Setup.app/Contents/MacOS/glossarion-setup" --install-base "$RUNNER_TEMP/setup-smoke" > smoke.log 2>&1 &
+          pid=$!
+          sleep 15
+          if ! kill -0 "$pid" 2>/dev/null; then cat smoke.log; echo "::error::the installer exited within 15 seconds of starting"; exit 1; fi
+          kill "$pid" || true
+          cat smoke.log
+          echo "The installer window stayed open."
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: B_Glossarion-Setup-MAC
+          path: dist-setup/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================================================
+  # linux: an AppImage (ubuntu-22.04 for a wide glibc range, like build-rust.yml), xvfb smoke start
+  # ==========================================================================
+  linux:
+    name: Linux build (Glossarion Setup, AppImage)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      ASSET: ${{ needs.prepare.outputs.linux_asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Tauri system packages (and xvfb for the smoke start)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libdbus-1-dev pkg-config build-essential file patchelf xvfb xauth dbus-x11
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust/installer/src-tauri -> target
+            rust/engine -> target
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            rust/installer/package-lock.json
+            rust/desktop/package-lock.json
+
+      - name: npm ci (installer and desktop)
+        run: |
+          (cd rust/desktop && npm ci --no-audit --no-fund)
+          (cd rust/installer && npm ci --no-audit --no-fund)
+
+      - name: Version files match src/app_version.py
+        working-directory: rust/installer
+        run: node scripts/sync-version.mjs --check
+
+      # On Linux the install tests write real menu entries and run the installed binary
+      - name: Engine tests (setup crate, update crate)
+        run: cargo test --manifest-path rust/engine/Cargo.toml -p glossarion-setup -p glossarion-update
+
+      - name: Shell tests (command line, folder checks)
+        run: |
+          (cd rust/installer && npm run build)
+          cargo test --manifest-path rust/installer/src-tauri/Cargo.toml --lib
+
+      - name: tauri build (AppImage)
+        working-directory: rust/installer
+        env:
+          NO_STRIP: 'true'
+        run: npx tauri build --bundles appimage --config '{"bundle":{"active":true}}'
+
+      - name: Package the release file
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(rust/installer/src-tauri/target/release/bundle/appimage/*.AppImage)
+          if [ "${#images[@]}" -ne 1 ]; then echo "::error::expected one AppImage, found ${#images[@]}"; exit 1; fi
+          mkdir -p dist-setup
+          cp "${images[0]}" "dist-setup/$ASSET"
+          chmod 755 "dist-setup/$ASSET"
+          ls -la dist-setup
+          # the AppImage holds the installer; it downloads everything it installs
+          (cd dist-setup && "./$ASSET" --appimage-extract >/dev/null)
+          find dist-setup/squashfs-root -maxdepth 3 | sed 's|^dist-setup/squashfs-root|AppImage:|' | sort
+          bin=dist-setup/squashfs-root/usr/bin/glossarion-setup
+          test -f "$bin" || { echo "::error::the AppImage has no usr/bin/glossarion-setup"; exit 1; }
+          if grep -aq 'inference_session\.cc' "$bin"; then echo "::error::ONNX Runtime is linked into the installer"; exit 1; fi
+          if grep -aq 'torch/csrc/' "$bin"; then echo "::error::libtorch is linked into the installer"; exit 1; fi
+          readelf -d "$bin" | grep NEEDED | tee needed.txt
+          if grep -Ei 'libtorch|libc10|onnxruntime|libcuda|libcublas|libcudnn' needed.txt; then echo "::error::the installer links libtorch, ONNX Runtime or CUDA"; exit 1; fi
+          echo "Linux: $ASSET $(stat -c %s "dist-setup/$ASSET") bytes (binary $(stat -c %s "$bin") bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -rf dist-setup/squashfs-root
+
+      # The window must open and stay open on a folder that has nothing installed
+      - name: Smoke start (xvfb)
+        run: |
+          set -uo pipefail
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          code=0
+          xvfb-run -a dbus-run-session -- timeout 20 "dist-setup/$ASSET" --install-base "$RUNNER_TEMP/setup-smoke" > smoke.log 2>&1 || code=$?
+          cat smoke.log
+          if [ "$code" -ne 124 ]; then echo "::error::the installer exited with $code before the timeout"; exit 1; fi
+          echo "The installer window stayed open for 20 s."
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: B_Glossarion-Setup-Linux
+          path: dist-setup/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================================================
   # update-release: v* tags only; attach the files to the tag's existing release (never creates one)
   # ==========================================================================
   update-release:
     name: Update the tag's release (Glossarion Setup)
-    needs: [prepare, windows]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.windows.result == 'success' }}
+    needs: [prepare, windows, macos, linux]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.prepare.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -212,7 +446,7 @@ jobs:
       - name: Download the built files
         uses: actions/download-artifact@v8
         with:
-          pattern: B_Glossarion-Setup-*
+          pattern: '?_Glossarion-Setup-*'
           path: release-files
 
       # gh release view gate, then gh release upload --clobber (shared with build-mobile.yml / Flet Mini / Rust)
@@ -222,4 +456,6 @@ jobs:
           tag: ${{ github.ref_name }}
           files: |
             B_Glossarion_Setup_v*.exe
+            B_Glossarion_Setup_v*_MAC.dmg
+            B_Glossarion_Setup_v*_Linux.AppImage
           what: Glossarion Setup file

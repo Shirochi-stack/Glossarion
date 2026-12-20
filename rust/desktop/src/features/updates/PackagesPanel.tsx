@@ -3,8 +3,9 @@
 // (src/runtime_packages.py). Engine: glossarion-translator/src/packages.rs over the existing download
 // code (manga_deps.rs, torch_deps.rs, runtime_data.rs); routes /api/packages* (runtime_deps.rs).
 // "Manga translation" is the same background download as the Manga tab's "Download dependencies"
-// screen (MangaDepsGate), so either one shows its progress.
-import { useCallback, useEffect, useState } from "react";
+// screen (MangaDepsGate), so either one shows its progress. PyTorch (CPU) and its GPU build (`gpu`,
+// variant_of "pytorch") are one "PyTorch" entry with a CPU / GPU choice, CPU chosen unless GPU is here.
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Download, Lock, Trash2, X } from "lucide-react";
 import type { PackageStatus, PackagesStatus } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
@@ -40,12 +41,35 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function PackageRow({ pkg, busy, onInstall, onCancel, onRemove }: {
+/** The title of the entry that holds a package and its other builds (runtime_packages.CHOICE_TITLES). */
+export const CHOICE_TITLES: Record<string, string> = { pytorch: "PyTorch" };
+
+/** runtime_packages.choice_entries: a variant goes inside its base package's entry; one that is not available here is left out. */
+export function choiceEntries(packages: PackageStatus[]): Array<{ base: PackageStatus; options: PackageStatus[] }> {
+  const ids = new Set(packages.map((p) => p.id));
+  return packages
+    .filter((p) => !(p.variant_of && ids.has(p.variant_of)))
+    .map((base) => ({ base, options: [base, ...packages.filter((v) => v.variant_of === base.id && v.state !== "unavailable")] }));
+}
+
+/** runtime_packages.chosen_variant: the build that is downloading or here, else the base package (CPU). */
+export function chosenVariant(options: PackageStatus[]): string {
+  const running = options.find((o) => o.progress.running);
+  if (running) return running.id;
+  const here = options.find((o) => (o.state === "installed" || o.state === "built_in") && !o.included_in);
+  return (here ?? options[0]).id;
+}
+
+function PackageRow({ pkg, busy, onInstall, onCancel, onRemove, title, choice }: {
   pkg: PackageStatus;
   busy: boolean;
   onInstall: () => void;
   onCancel: () => void;
   onRemove: () => void;
+  /** The entry's title when it holds a choice ("PyTorch"). */
+  title?: string;
+  /** The CPU / GPU radio buttons. */
+  choice?: ReactNode;
 }) {
   const [confirm, setConfirm] = useState(false);
   const p = pkg.progress;
@@ -56,11 +80,11 @@ function PackageRow({ pkg, busy, onInstall, onCancel, onRemove }: {
   const badge = pkg.state === "installed" || pkg.state === "built_in" ? "text-ok" : pkg.state === "unavailable" ? "text-muted" : "text-fg/80";
 
   return (
-    <li className="py-3" aria-label={pkg.title}>
+    <li className="py-3" aria-label={title ?? pkg.title}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline gap-2 text-[13px]">
-            <span className="font-medium text-fg">{pkg.title}</span>
+            <span className="font-medium text-fg">{title ?? pkg.title}</span>
             <span className={`text-[11.5px] font-medium ${badge}`} data-testid={`state-${pkg.id}`}>
               {pkg.locked && <Lock size={11} className="mr-1 inline align-[-1px]" />}
               {pkg.label}
@@ -68,6 +92,7 @@ function PackageRow({ pkg, busy, onInstall, onCancel, onRemove }: {
             {pkg.size_text && <span className="tabular-nums text-[11.5px] text-muted">{pkg.size_text}</span>}
           </div>
           <p className="mt-0.5 text-[11.5px] leading-snug text-muted">{pkg.purpose}</p>
+          {choice}
           {pkg.state === "missing" && pkg.items.length > 0 && (
             <ul className="mt-1 space-y-0.5" aria-label={`${pkg.title} downloads`}>
               {pkg.items.map((i) => (
@@ -130,6 +155,8 @@ export function PackagesPanel() {
   const api = useWorkspace((s) => s.api);
   const [data, setData] = useState<PackagesStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // the CPU / GPU choice the user made (base id -> chosen id)
+  const [picked, setPicked] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     if (!api) return;
@@ -175,22 +202,55 @@ export function PackagesPanel() {
         </div>
       )}
       {data?.groups.map(([group, title]) => {
-        const rows = data.packages.filter((p) => p.group === group);
-        if (rows.length === 0) return null;
+        const entries = choiceEntries(data.packages).filter((e) => e.base.group === group);
+        if (entries.length === 0) return null;
         return (
           <div key={group} className="mt-3">
             <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">{title}</div>
             <ul className="divide-y divide-[var(--hairline)]" aria-label={title}>
-              {rows.map((pkg) => (
-                <PackageRow
-                  key={pkg.id}
-                  pkg={pkg}
-                  busy={!!data.busy && data.busy !== pkg.id}
-                  onInstall={act(() => api!.installPackage(pkg.id))}
-                  onCancel={act(() => api!.cancelPackage(pkg.id))}
-                  onRemove={act(() => api!.removePackage(pkg.id))}
-                />
-              ))}
+              {entries.map(({ base, options }) => {
+                const runningId = options.find((o) => o.progress.running)?.id;
+                const chosen = runningId ?? picked[base.id] ?? chosenVariant(options);
+                const pkg = options.find((o) => o.id === chosen) ?? base;
+                const entryTitle = options.length > 1 ? CHOICE_TITLES[base.id] ?? base.title : undefined;
+                const choice = options.length > 1 ? (
+                  <div role="radiogroup" aria-label={`${entryTitle} build`} className="mt-1.5 flex flex-wrap gap-1.5">
+                    {options.map((o) => (
+                      <label
+                        key={o.id}
+                        className={`flex cursor-pointer items-center gap-1.5 rounded-[7px] border px-2 py-1 text-[12px] ${
+                          o.id === pkg.id ? "border-accent/40 bg-accent-soft" : "border-hairline bg-field"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name={`choice-${base.id}`}
+                          value={o.id}
+                          checked={o.id === pkg.id}
+                          disabled={!!runningId}
+                          onChange={() => setPicked((p) => ({ ...p, [base.id]: o.id }))}
+                          className="accent-[var(--accent)]"
+                          aria-label={o.title}
+                        />
+                        <span className="text-fg">{o.title}</span>
+                        {o.variant_of && data.gpu_name && <span className="text-[11px] text-muted">{data.gpu_name} found</span>}
+                      </label>
+                    ))}
+                  </div>
+                ) : undefined;
+                return (
+                  <PackageRow
+                    key={base.id}
+                    pkg={pkg}
+                    title={entryTitle}
+                    choice={choice}
+                    busy={!!data.busy && data.busy !== pkg.id}
+                    onInstall={act(() => api!.installPackage(pkg.id))}
+                    onCancel={act(() => api!.cancelPackage(pkg.id))}
+                    onRemove={act(() => api!.removePackage(pkg.id))}
+                  />
+                );
+              })}
             </ul>
           </div>
         );

@@ -14,7 +14,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QMainWindow, QPushButton, QTabWidget
+from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QMainWindow, QPushButton, QRadioButton, QTabWidget
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -78,8 +78,8 @@ def test_rows_are_grouped_with_purpose_state_size_and_their_own_buttons(make_pan
     main = threading.get_ident()
     assert backend.calls and all(thread != main for name, thread, _ in backend.calls if name == 'statuses')
     assert group_ids(panel, 'mandatory') == ['app']
-    assert group_ids(panel, 'recommended') == ['manga']
-    assert group_ids(panel, 'optional') == ['gpu', 'pytorch', 'huggingface', 'qa_truncation', 'argos', 'local_voice']
+    assert group_ids(panel, 'recommended') == ['manga', 'pytorch', 'gpu']
+    assert group_ids(panel, 'optional') == ['huggingface', 'qa_truncation', 'argos', 'local_voice']
     titles = [panel.findChild(QGroupBox, f'packages_group_{g}').title() for g in rp.GROUPS]
     assert titles == ['Mandatory', 'Recommended', 'Optional']
     assert text_of(panel, 'packages_intro') == rp.PACKAGES_INTRO
@@ -105,14 +105,34 @@ def test_rows_are_grouped_with_purpose_state_size_and_their_own_buttons(make_pan
     assert not any(isinstance(w, QPushButton) and w.text() == 'Install selected' for w in panel.findChildren(QPushButton))
 
 
-def test_gpu_shows_as_recommended_when_an_nvidia_card_is_found(make_panel):
+def test_pytorch_is_one_entry_with_a_cpu_or_gpu_choice_cpu_by_default(make_panel):
     panel = make_panel(FakeBackend(nvidia='NVIDIA GeForce RTX 4070'))
-    assert group_ids(panel, 'recommended') == ['manga', 'gpu']
-    purposes = [label.text() for label in panel.findChildren(QLabel, 'package_purpose')]
-    assert 'Recommended: NVIDIA GeForce RTX 4070 found.' in purposes
+    radio = lambda i: panel.findChild(QRadioButton, f'package_radio_{i}')
+    assert text_of(panel, 'package_choice_title_pytorch') == 'PyTorch'
+    assert radio('pytorch').text() == 'PyTorch (CPU)' and radio('gpu').text() == 'PyTorch (GPU)'
+    # the card is named beside the GPU choice, but CPU stays chosen
+    assert text_of(panel, 'package_gpu_found_gpu') == 'NVIDIA GeForce RTX 4070 found'
+    assert radio('pytorch').isChecked() and not radio('gpu').isChecked()
+    assert panel._rows['pytorch'].isVisibleTo(panel) and not panel._rows['gpu'].isVisibleTo(panel)
+    assert button(panel, 'install', 'pytorch').isVisibleTo(panel)
+    # choosing GPU shows its row: its size and Install
+    radio('gpu').setChecked(True)
+    assert panel._rows['gpu'].isVisibleTo(panel) and not panel._rows['pytorch'].isVisibleTo(panel)
+    assert button(panel, 'install', 'gpu').isVisibleTo(panel)
     plain = make_panel(FakeBackend())
-    assert 'gpu' in group_ids(plain, 'optional')
-    assert not any('Recommended:' in label.text() for label in plain.findChildren(QLabel, 'package_purpose'))
+    assert plain.findChild(QLabel, 'package_gpu_found_gpu') is None
+    # where there is no GPU build (macOS) the entry is PyTorch (CPU) alone
+    mac = make_panel(FakeBackend(states={'gpu': 'unavailable'}))
+    assert mac.findChild(QRadioButton, 'package_radio_gpu') is None and 'gpu' not in mac._rows
+    assert text_of(mac, 'package_title_pytorch') == 'PyTorch (CPU)'
+
+
+def test_the_entry_opens_on_the_build_that_is_here(make_panel):
+    panel = make_panel(FakeBackend(states={'gpu': 'installed'}))
+    assert panel.findChild(QRadioButton, 'package_radio_gpu').isChecked()
+    assert list(panel._rows['gpu'].buttons) == ['remove']
+    # PyTorch (CPU) is part of the GPU build: no Install beside it
+    assert not panel._rows['pytorch'].buttons
 
 
 def test_install_asks_with_what_comes_with_it_then_shows_progress_on_its_row(make_panel, monkeypatch):

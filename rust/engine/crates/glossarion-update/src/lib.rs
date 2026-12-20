@@ -569,13 +569,30 @@ mod tests {
             "R_Glossarion_Rust_v9.15.30_hotfix_Linux.zip",
             "R_Glossarion_Rust_vX_Linux.zip",
             "R_Glossarion_Rust_v9.15.30_Linux.zip.sha256",
-            // the setup installer and the PySide6 folder build are never the Rust app's update
+            // Glossarion Setup (build-setup.yml) installs apps; it is never an update of this one
             "B_Glossarion_Setup_v9.15.30.exe",
+            "B_Glossarion_Setup_v9.15.30_MAC.dmg",
+            "B_Glossarion_Setup_v9.15.30_Linux.AppImage",
+            "B_Glossarion_Setup_v9.15.30_hotfix1_MAC.dmg",
             "S_Glossarion_Setup_v9.15.30.exe",
-            "Glossarion_v9.15.30_Lite.zip",
             "Glossarion_v9.15.30.zip",
         ] {
             assert_eq!(parse_asset_name(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_setup_files_are_never_offered_as_an_update() {
+        let releases = vec![release(
+            "v9.15.31",
+            &[
+                "B_Glossarion_Setup_v9.15.31.exe",
+                "B_Glossarion_Setup_v9.15.31_MAC.dmg",
+                "B_Glossarion_Setup_v9.15.31_Linux.AppImage",
+            ],
+        )];
+        for platform in Platform::ALL {
+            assert!(select_update(&releases, "9.15.30", 0, platform).is_none(), "{platform:?}");
         }
     }
 
