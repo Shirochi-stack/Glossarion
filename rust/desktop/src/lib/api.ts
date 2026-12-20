@@ -471,6 +471,11 @@ export interface SdlxliffRowIssue {
 export interface SdlxliffReviewRow {
   row_index: number;
   tag_label: string;
+  /** PySide6's per-entry HTML counter of each side (`p`, `p(2)`, `h2(2)`; `text(N)` for untagged text; empty when that side is missing). */
+  source_tag_label?: string;
+  target_tag_label?: string;
+  /** The translation is text outside any paragraph/heading tag (often leaked model reasoning). */
+  untagged?: boolean;
   source: string;
   target: string;
   target_original: string;
@@ -963,6 +968,9 @@ export interface QaParagraph {
   source: string;
   translation: string;
   issues: QaIssue[];
+  source_tag_label?: string;
+  target_tag_label?: string;
+  untagged?: boolean;
 }
 
 export interface QaDiffData {

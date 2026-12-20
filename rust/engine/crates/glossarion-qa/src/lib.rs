@@ -2,7 +2,7 @@ use anyhow::Result;
 use glossarion_core::glossary::GlossaryTerm;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -71,7 +71,19 @@ pub struct QaParagraph {
     pub source: String,
     pub translation: String,
     pub issues: Vec<QaIssue>,
+    /// The per-entry HTML counter of PySide6's review (`p`, `p(2)`, `h2`, ...) of the source and
+    /// translated side; `text(N)` for untagged text, `""` for a missing side or a plain-text file.
+    #[serde(default)]
+    pub source_tag_label: String,
+    #[serde(default)]
+    pub target_tag_label: String,
+    /// The row is translated text outside any paragraph/heading tag (see `html_segments`).
+    #[serde(default)]
+    pub untagged: bool,
 }
+
+/// The issue label of an untagged text row (Rust, PySide6 and Flet show the same words).
+pub const UNTAGGED_TEXT_LABEL: &str = "untagged text";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QaDiffData {
@@ -323,6 +335,164 @@ pub fn split_paragraphs(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// One review entry of an HTML chapter: a paragraph/heading block, or a run of text that sits
+/// outside every block (a bare text node between blocks, or text in a wrapper such as `<span>`,
+/// `<td>` or `<pre>` that the block split does not cover). Leaked model reasoning often lands
+/// there, so the Output Review shows it as its own entry. Offsets are byte offsets in the raw file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlSegment {
+    /// Lower-case block tag (`p`, `h2`, ...); `""` for untagged text.
+    pub tag: String,
+    pub untagged: bool,
+    /// The cleaned text (tags stripped, entities decoded, whitespace collapsed).
+    pub text: String,
+    /// The range a single-entry edit replaces: a block's inner HTML, or an untagged run's text
+    /// from its first to its last non-blank character (edits stay in place, unwrapped).
+    pub inner: (usize, usize),
+    /// A block's outer HTML range (the same as `inner` for untagged text).
+    pub outer: (usize, usize),
+}
+
+/// Inline tags that stay part of an untagged text run; any other tag ends the run.
+fn is_inline_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "span" | "em" | "strong" | "i" | "b" | "u" | "a" | "font" | "small" | "big" | "sup" | "sub"
+            | "s" | "strike" | "mark" | "code" | "ruby" | "rt" | "rp" | "abbr" | "cite" | "q"
+            | "del" | "ins" | "kbd" | "var" | "br" | "wbr" | "bdi" | "bdo" | "tt"
+    )
+}
+
+fn tag_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^</?\s*([A-Za-z][A-Za-z0-9:_-]*)").unwrap())
+}
+
+fn clean_segment_text(html: &str) -> String {
+    let stripped = tag_strip_re().replace_all(html, " ");
+    html_unescape(&stripped)
+        .chars()
+        .filter(|&c| !matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{00AD}'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Untagged text runs of `gap` (a stretch of HTML between two blocks), `base` = its offset in raw.
+fn push_untagged_runs(gap: &str, base: usize, out: &mut Vec<HtmlSegment>) {
+    // (first non-blank text byte, end of last non-blank text byte) of the current run
+    let mut run: Option<(usize, usize)> = None;
+    let flush = |run: &mut Option<(usize, usize)>, out: &mut Vec<HtmlSegment>| {
+        if let Some((s, e)) = run.take() {
+            let text = clean_segment_text(&gap[s..e]);
+            if !text.is_empty() {
+                out.push(HtmlSegment {
+                    tag: String::new(),
+                    untagged: true,
+                    text,
+                    inner: (base + s, base + e),
+                    outer: (base + s, base + e),
+                });
+            }
+        }
+    };
+    let mut pos = 0usize;
+    let add_text = |run: &mut Option<(usize, usize)>, start: usize, end: usize| {
+        let piece = &gap[start..end];
+        let trimmed_start = piece.len() - piece.trim_start().len();
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let s = start + trimmed_start;
+        let e = s + trimmed.len();
+        *run = Some(match *run {
+            Some((rs, _)) => (rs, e),
+            None => (s, e),
+        });
+    };
+    for m in tag_strip_re().find_iter(gap) {
+        add_text(&mut run, pos, m.start());
+        let name = tag_name_re()
+            .captures(m.as_str())
+            .map(|c| c[1].to_ascii_lowercase())
+            .unwrap_or_default();
+        if !is_inline_tag(&name) {
+            flush(&mut run, out);
+        }
+        pos = m.end();
+    }
+    add_text(&mut run, pos, gap.len());
+    flush(&mut run, out);
+}
+
+/// Split an HTML chapter into review entries in document order: every non-empty
+/// `<p>/<h1-6>/<div>/<li>/<blockquote>` block plus every untagged text run between them.
+/// `<head>`, `<style>`, `<script>` and comments are skipped. A document with no block at all
+/// (plain text) yields only untagged runs; callers keep their plain-text handling for it.
+pub fn html_segments(raw: &str) -> Vec<HtmlSegment> {
+    let (body_start, body_end) = body_inner_re()
+        .captures(raw)
+        .and_then(|c| c.get(1))
+        .map(|m| (m.start(), m.end()))
+        .unwrap_or((0, raw.len()));
+    // blank out non-body parts with spaces of the same byte length so offsets stay valid
+    let mut masked = raw[body_start..body_end].to_string();
+    let ranges: Vec<(usize, usize)> = non_body_re()
+        .find_iter(&masked)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    for (s, e) in ranges {
+        masked.replace_range(s..e, &" ".repeat(e - s));
+    }
+    let mut out = Vec::new();
+    let mut prev = 0usize;
+    for cap in block_re().captures_iter(&masked) {
+        let (Some(outer), Some(inner)) = (cap.get(0), cap.get(1)) else { continue };
+        push_untagged_runs(&masked[prev..outer.start()], body_start + prev, &mut out);
+        prev = outer.end();
+        let text = clean_segment_text(inner.as_str());
+        if text.is_empty() {
+            continue;
+        }
+        let tag = tag_name_re()
+            .captures(outer.as_str())
+            .map(|c| c[1].to_ascii_lowercase())
+            .unwrap_or_default();
+        out.push(HtmlSegment {
+            tag,
+            untagged: false,
+            text,
+            inner: (body_start + inner.start(), body_start + inner.end()),
+            outer: (body_start + outer.start(), body_start + outer.end()),
+        });
+    }
+    push_untagged_runs(&masked[prev..], body_start + prev, &mut out);
+    out
+}
+
+/// PySide6's per-entry HTML counter (`_annotate_review_tag_labels`): the tag name, with its
+/// 1-based ordinal from the second one on (`p`, `p(2)`, `h2(2)`); `<p>` and `<li>` share one
+/// counter. Untagged text counts on its own as `text`, `text(2)`, ...
+pub fn segment_tag_labels(segments: &[HtmlSegment]) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    segments
+        .iter()
+        .map(|s| {
+            let tag = if s.untagged { "text" } else { s.tag.as_str() };
+            let key = if matches!(tag, "p" | "li") { "p/li" } else { tag };
+            let n = counts.entry(key).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                tag.to_string()
+            } else {
+                format!("{tag}({n})")
+            }
+        })
+        .collect()
 }
 
 fn is_character_category(cat: &str) -> bool {
@@ -949,8 +1119,40 @@ pub fn analyze_chapter_diff(
     glossary: &[GlossaryTerm],
     opts: &QaScanOptions,
 ) -> QaDiffData {
-    let src_paras = split_paragraphs(source_html);
-    let tr_paras = split_paragraphs(translated_html);
+    // HTML chapters split into review entries (blocks + untagged text runs, see `html_segments`);
+    // a document without any block keeps the plain-text paragraph split.
+    let segments_or_plain = |raw: &str| -> (Vec<String>, Vec<String>, Vec<HtmlSegment>) {
+        let segs = html_segments(raw);
+        if segs.iter().any(|s| !s.untagged) {
+            let labels = segment_tag_labels(&segs);
+            let blocks = segs.iter().filter(|s| !s.untagged).map(|s| s.text.clone()).collect();
+            (blocks, labels, segs)
+        } else {
+            (split_paragraphs(raw), Vec::new(), Vec::new())
+        }
+    };
+    let (src_paras, src_labels, src_segs) = segments_or_plain(source_html);
+    let (tr_paras, tr_labels, tr_segs) = segments_or_plain(translated_html);
+    // block number (1-based) -> its segment number (1-based)
+    let block_positions = |segs: &[HtmlSegment]| -> Vec<usize> {
+        segs.iter()
+            .enumerate()
+            .filter(|(_, s)| !s.untagged)
+            .map(|(i, _)| i + 1)
+            .collect()
+    };
+    let src_block_seg = block_positions(&src_segs);
+    let tr_block_seg = block_positions(&tr_segs);
+    let src_label_of = |block: usize| -> String {
+        if block == 0 {
+            return String::new();
+        }
+        src_block_seg
+            .get(block - 1)
+            .and_then(|&seg| src_labels.get(seg - 1))
+            .cloned()
+            .unwrap_or_default()
+    };
     let src_joined = src_paras.join("\n");
 
     let include_soft = opts.strict_terms || opts.mode == QaScanMode::GlossaryOnly;
@@ -993,7 +1195,58 @@ pub fn analyze_chapter_diff(
         })
         .collect();
 
-    let aligned = align_paragraphs(&src_paras, &tr_paras, &anchor_terms);
+    let block_rows = align_paragraphs(&src_paras, &tr_paras, &anchor_terms);
+
+    // Put each untagged translated text run in as its own row, in document order, and turn the
+    // rows' translated block numbers into segment numbers (what `apply_paragraph_fix_range` and
+    // the tag labels count).
+    let mut aligned: Vec<AlignedRow> = Vec::with_capacity(block_rows.len() + tr_segs.len());
+    let mut untagged_rows: Vec<bool> = Vec::with_capacity(block_rows.len() + tr_segs.len());
+    {
+        let to_seg = |block: usize| -> usize {
+            if block == 0 || tr_block_seg.is_empty() {
+                block
+            } else {
+                tr_block_seg.get(block - 1).copied().unwrap_or(block)
+            }
+        };
+        // (segment number, translated blocks before it, text) of each untagged run
+        let runs: Vec<(usize, usize, String)> = tr_segs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.untagged)
+            .map(|(i, s)| (i + 1, tr_segs[..i].iter().filter(|b| !b.untagged).count(), s.text.clone()))
+            .collect();
+        let mut next_run = 0usize;
+        let mut emit_untagged = |upto: usize, aligned: &mut Vec<AlignedRow>, flags: &mut Vec<bool>| {
+            while let Some((seg, blocks_before, text)) = runs.get(next_run) {
+                if *blocks_before > upto {
+                    break;
+                }
+                aligned.push(AlignedRow {
+                    src_start: 0,
+                    src_end: 0,
+                    tr_start: *seg,
+                    tr_end: *seg,
+                    source: String::new(),
+                    translation: text.clone(),
+                });
+                flags.push(true);
+                next_run += 1;
+            }
+        };
+        for mut row in block_rows {
+            if row.tr_start > 0 {
+                // the runs that come before this row's first translated block
+                emit_untagged(row.tr_start - 1, &mut aligned, &mut untagged_rows);
+            }
+            row.tr_start = to_seg(row.tr_start);
+            row.tr_end = to_seg(row.tr_end);
+            aligned.push(row);
+            untagged_rows.push(false);
+        }
+        emit_untagged(usize::MAX, &mut aligned, &mut untagged_rows);
+    }
 
     // Precompute normalized text + stems per aligned row for fast window & chapter checks.
     let row_tr_meta: Vec<(String, String, Vec<String>)> = aligned
@@ -1189,6 +1442,22 @@ pub fn analyze_chapter_diff(
             });
         }
 
+        // 4b. Text outside every paragraph/heading tag (often leaked model reasoning)
+        let untagged = untagged_rows.get(r_idx).copied().unwrap_or(false);
+        if untagged {
+            issue_seq += 1;
+            p_issues.push(QaIssue {
+                id: format!("untagged-{issue_seq}"),
+                paragraph: para_num,
+                category: "untagged_text".into(),
+                label: UNTAGGED_TEXT_LABEL.into(),
+                token: String::new(),
+                expected: String::new(),
+                severity: "high".into(),
+                reason: "Text outside any paragraph or heading tag".into(),
+            });
+        }
+
         all_issues.extend(p_issues.clone());
         paragraphs.push(QaParagraph {
             index: para_num,
@@ -1198,6 +1467,13 @@ pub fn analyze_chapter_diff(
             source: src,
             translation: tr,
             issues: p_issues,
+            source_tag_label: src_label_of(row.src_start),
+            target_tag_label: if row.tr_start > 0 {
+                tr_labels.get(row.tr_start - 1).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            },
+            untagged,
         });
     }
 
@@ -1591,24 +1867,20 @@ pub fn apply_paragraph_fix_range(
     let end_index = end_index.max(start_index);
     let raw = std::fs::read_to_string(trans_path)?;
 
-    // Collect (outer_start, outer_end, inner_start, inner_end) for non-empty blocks
-    let mut blocks: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for cap in block_re().captures_iter(&raw) {
-        let Some(outer_m) = cap.get(0) else { continue };
-        let Some(inner_m) = cap.get(1) else { continue };
-        let stripped = tag_strip_re().replace_all(inner_m.as_str(), "");
-        if stripped.split_whitespace().next().is_some() {
-            blocks.push((
-                outer_m.start(),
-                outer_m.end(),
-                inner_m.start(),
-                inner_m.end(),
-            ));
-        }
-    }
-
-    if !blocks.is_empty() && start_index >= 1 && end_index <= blocks.len() {
-        let count = end_index - start_index + 1;
+    // The review entries (`html_segments`, the numbering `analyze_chapter_diff` uses): non-empty
+    // blocks plus untagged text runs. An untagged run is edited in place, without a wrapper; a
+    // multi-entry range only touches its blocks.
+    let segs = html_segments(&raw);
+    let has_blocks = segs.iter().any(|s| !s.untagged);
+    if has_blocks && start_index >= 1 && end_index <= segs.len() {
+        let single = start_index == end_index;
+        // (outer_start, outer_end, inner_start, inner_end)
+        let blocks: Vec<(usize, usize, usize, usize)> = segs[start_index - 1..end_index]
+            .iter()
+            .filter(|s| single || !s.untagged)
+            .map(|s| (s.outer.0, s.outer.1, s.inner.0, s.inner.1))
+            .collect();
+        let count = blocks.len().max(1);
         let lines: Vec<String> = new_text
             .lines()
             .map(|l| l.trim())
@@ -1622,7 +1894,7 @@ pub fn apply_paragraph_fix_range(
 
         let mut updated = raw.clone();
         if count == 1 {
-            let (_, _, inner_s, inner_e) = blocks[start_index - 1];
+            let (_, _, inner_s, inner_e) = blocks[0];
             let escaped = new_text
                 .trim()
                 .replace('&', "&amp;")
@@ -1632,7 +1904,7 @@ pub fn apply_paragraph_fix_range(
         } else if lines.len() >= count {
             // Replace each block in-place right-to-left so earlier byte offsets remain valid
             for offset in (0..count).rev() {
-                let (_, _, inner_s, inner_e) = blocks[start_index - 1 + offset];
+                let (_, _, inner_s, inner_e) = blocks[offset];
                 let seg = if offset + 1 == count {
                     lines[offset..].join(" ")
                 } else {
@@ -1643,10 +1915,10 @@ pub fn apply_paragraph_fix_range(
         } else {
             // User merged a 1:2 split into fewer lines: remove extra trailing blocks right-to-left
             for offset in (1..count).rev() {
-                let (outer_s, outer_e, _, _) = blocks[start_index - 1 + offset];
+                let (outer_s, outer_e, _, _) = blocks[offset];
                 updated.replace_range(outer_s..outer_e, "");
             }
-            let (_, _, inner_s, inner_e) = blocks[start_index - 1];
+            let (_, _, inner_s, inner_e) = blocks[0];
             let merged = lines.join(" ");
             updated.replace_range(inner_s..inner_e, &merged);
         }
@@ -2196,6 +2468,92 @@ mod tests {
         assert!(merged.contains("<p>Combined paragraph.</p>"));
         assert!(!merged.contains("Edited second."));
         assert!(merged.contains("<p>Tail.</p>"));
+    }
+
+    /// Chapter 386 "请假条" of the user report: the model's reasoning sits between `</p>` and `<h2>`.
+    const LEAKED_SOURCE: &str =
+        "<html><body><h2>请假条</h2><p>请假一天，明天恢复正常更新！！！！</p></body></html>";
+    const LEAKED_REASONING: &str = "Wait, em dash rule: no em dash unless genuine interruption. Better use comma. Let me redo: \"Taking one day off, normal updates resume tomorrow!!!!\" Actually I must output only the translated text. Let me give the final version with comma.";
+
+    fn leaked_translation(wrap: (&str, &str)) -> String {
+        format!(
+            "<html><head><title>t</title></head><body>\n<h2>Leave Note</h2>\n<p>Taking one day off \u{2014} normal updates resume tomorrow!!!!</p>\n{}{}{}\n<h2>Leave Note</h2>\n<p>Taking one day off, normal updates resume tomorrow!!!!</p>\n</body></html>",
+            wrap.0, LEAKED_REASONING, wrap.1
+        )
+    }
+
+    #[test]
+    fn html_segments_keep_untagged_text_in_order() {
+        let html = leaked_translation(("", ""));
+        let segs = html_segments(&html);
+        let texts: Vec<(&str, bool)> = segs.iter().map(|s| (s.text.as_str(), s.untagged)).collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("Leave Note", false),
+                ("Taking one day off \u{2014} normal updates resume tomorrow!!!!", false),
+                (LEAKED_REASONING, true),
+                ("Leave Note", false),
+                ("Taking one day off, normal updates resume tomorrow!!!!", false),
+            ]
+        );
+        assert_eq!(segment_tag_labels(&segs), vec!["h2", "p", "text", "h2(2)", "p(2)"]);
+        // the head's <title> is never an entry; an untagged range is exactly the text
+        let s = &segs[2];
+        assert_eq!(&html[s.inner.0..s.inner.1], LEAKED_REASONING.replace('"', "\""));
+        // a <span> directly under <body> is untagged text too; a <div> is a block
+        let span = html_segments(&leaked_translation(("<span>", "</span>")));
+        assert!(span[2].untagged && span[2].text == LEAKED_REASONING);
+        let div = html_segments(&leaked_translation(("<div>", "</div>")));
+        assert!(!div[2].untagged && div[2].tag == "div" && div[2].text == LEAKED_REASONING);
+    }
+
+    #[test]
+    fn review_diff_shows_untagged_text_as_its_own_row() {
+        for wrap in [("", ""), ("<span>", "</span>")] {
+            let html = leaked_translation(wrap);
+            let d = analyze_chapter_diff("386", "386.html", LEAKED_SOURCE, &html, &[], &QaScanOptions::default());
+            let rows: Vec<(&str, bool)> =
+                d.paragraphs.iter().map(|p| (p.translation.as_str(), p.untagged)).collect();
+            let leaked = rows.iter().position(|r| r.0 == LEAKED_REASONING).expect("leaked text row");
+            assert!(rows[leaked].1, "{rows:?}");
+            // in document order: after the first note, before the second "Leave Note"
+            assert!(rows[..leaked].iter().any(|r| r.0.contains('\u{2014}')), "{rows:?}");
+            assert!(rows[leaked + 1..].iter().any(|r| r.0.contains("Taking one day off,")), "{rows:?}");
+            let p = &d.paragraphs[leaked];
+            assert_eq!(p.target_tag_label, "text");
+            assert!(p.source.is_empty() && p.source_tag_label.is_empty());
+            assert!(p.issues.iter().any(|i| i.category == "untagged_text" && i.label == UNTAGGED_TEXT_LABEL));
+            assert_eq!(d.paragraphs[0].target_tag_label, "h2");
+            assert_eq!(d.paragraphs[0].source_tag_label, "h2");
+        }
+    }
+
+    #[test]
+    fn editing_an_untagged_row_writes_it_back_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("386.html");
+        let html = leaked_translation(("", ""));
+        std::fs::write(&path, &html).unwrap();
+        let d = analyze_chapter_diff("386", "", LEAKED_SOURCE, &html, &[], &QaScanOptions::default());
+        let row = d.paragraphs.iter().find(|p| p.untagged).unwrap();
+        // the untagged run is segment 3; edit it: replaced where it is, no wrapper added
+        assert_eq!((row.tr_index, row.tr_end), (3, 3));
+        let updated = apply_paragraph_fix_range(&path, row.tr_index, row.tr_end, "Fixed & short").unwrap();
+        assert!(updated.contains("resume tomorrow!!!!</p>\nFixed &amp; short\n<h2>Leave Note</h2>"), "{updated}");
+        assert!(!updated.contains("Wait, em dash"));
+        // the block rows after it still edit their own blocks
+        let d = analyze_chapter_diff("386", "", LEAKED_SOURCE, &updated, &[], &QaScanOptions::default());
+        let last = d.paragraphs.iter().rfind(|p| p.translation.contains("Taking one day off,")).unwrap();
+        let updated = apply_paragraph_fix_range(&path, last.tr_index, last.tr_end, "Leave Note\nDone.").unwrap();
+        assert!(updated.contains("<p>Done.</p>") && updated.contains("Fixed &amp; short"), "{updated}");
+        // emptying the untagged row removes the leaked text
+        let d = analyze_chapter_diff("386", "", LEAKED_SOURCE, &updated, &[], &QaScanOptions::default());
+        let row = d.paragraphs.iter().find(|p| p.untagged).unwrap();
+        let updated = apply_paragraph_fix_range(&path, row.tr_index, row.tr_end, "").unwrap();
+        assert!(!updated.contains("Fixed"));
+        let d = analyze_chapter_diff("386", "", LEAKED_SOURCE, &updated, &[], &QaScanOptions::default());
+        assert!(!d.paragraphs.iter().any(|p| p.untagged));
     }
 
     #[test]

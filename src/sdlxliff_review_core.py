@@ -1499,13 +1499,158 @@ class SdlxliffAutogenMixin:
         return stats
 
 
+# Text of a translated chapter that sits outside every review unit (a bare text node between
+# blocks, or text in a <span>/<div>/<td> wrapper) is where leaked model reasoning often lands.
+# The reviewer wraps each such run in this marker element while a piece is loaded, so it is an
+# ordinary editable unit (Cards/Compact rows, Notepad); the marker never reaches the disk
+# (`_unwrap_untagged_review_text` runs on every write), so an edit stays bare text in place.
+UNTAGGED_TEXT_TAG = "untagged-text"
+#: The words the review shows for such a unit (the Rust GUI shows the same).
+UNTAGGED_TEXT_LABEL = "untagged text"
+_UNTAGGED_SKIP_TAGS = frozenset({
+    "head", "title", "script", "style", "svg", "math", "textarea", "template", "noscript",
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", UNTAGGED_TEXT_TAG,
+})
+_UNTAGGED_INLINE_TAGS = frozenset({
+    "span", "em", "strong", "i", "b", "u", "a", "font", "small", "big", "sup", "sub", "s",
+    "strike", "mark", "code", "ruby", "rt", "rp", "abbr", "cite", "q", "del", "ins", "kbd",
+    "var", "br", "wbr", "bdi", "bdo", "tt",
+})
+_UNTAGGED_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "image", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+})
+_UNTAGGED_MARKER_RE = re.compile(rf"</?{UNTAGGED_TEXT_TAG}>")
+
+
+def _untagged_text_spans(html_text):
+    """(start, end) offsets of every text run outside the review's text units, in order."""
+    from html.parser import HTMLParser
+
+    text = str(html_text or "")
+    line_starts = [0]
+    for match in re.finditer("\n", text):
+        line_starts.append(match.end())
+    spans = []
+
+    class _Scanner(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack = []      # open elements: (name, skips_text)
+            self.run = None      # [start, end] of the current run
+
+        def _offset(self):
+            line, col = self.getpos()
+            return line_starts[line - 1] + col
+
+        def _inside_unit(self):
+            return any(skip for _name, skip in self.stack)
+
+        def _flush(self):
+            if self.run is not None:
+                spans.append(tuple(self.run))
+                self.run = None
+
+        def _text(self, start, raw):
+            if self._inside_unit():
+                return
+            stripped = raw.strip()
+            if not stripped:
+                return
+            begin = start + (len(raw) - len(raw.lstrip()))
+            end = begin + len(stripped)
+            if self.run is None:
+                self.run = [begin, end]
+            else:
+                self.run[1] = end
+
+        def handle_starttag(self, tag, attrs):
+            name = tag.lower()
+            if name not in _UNTAGGED_INLINE_TAGS:
+                self._flush()
+            if name in _UNTAGGED_VOID_TAGS:
+                return
+            # an unclosed <p> ends where the next block starts, as HTML parsers close it
+            if name not in _UNTAGGED_INLINE_TAGS and self.stack and self.stack[-1][0] == "p":
+                self.stack.pop()
+            classes = {
+                value.casefold()
+                for key, raw in attrs
+                if key == "class" and raw
+                for value in raw.split()
+            }
+            skips = name in _UNTAGGED_SKIP_TAGS or (name == "div" and "u" in classes)
+            self.stack.append((name, skips))
+
+        def handle_startendtag(self, tag, attrs):
+            if tag.lower() not in _UNTAGGED_INLINE_TAGS:
+                self._flush()
+
+        def handle_endtag(self, tag):
+            name = tag.lower()
+            if name not in _UNTAGGED_INLINE_TAGS:
+                self._flush()
+            for depth in range(len(self.stack) - 1, -1, -1):
+                if self.stack[depth][0] == name:
+                    del self.stack[depth:]
+                    break
+
+        def handle_data(self, data):
+            self._text(self._offset(), data)
+
+        def handle_entityref(self, name):
+            start = self._offset()
+            self._text(start, text[start:start + len(name) + 2])
+
+        def handle_charref(self, name):
+            start = self._offset()
+            self._text(start, text[start:start + len(name) + 3])
+
+    scanner = _Scanner()
+    try:
+        scanner.feed(text)
+        scanner.close()
+    except Exception:
+        return []
+    scanner._flush()
+    # entities that decode to blanks only (&nbsp;) are no text either
+    return [
+        (start, end) for start, end in spans
+        if html_lib.unescape(text[start:end]).replace("\xa0", " ").strip()
+    ]
+
+
+def _wrap_untagged_review_text(html_text):
+    """Wrap each text run outside the review's units in the in-memory UNTAGGED_TEXT_TAG marker.
+
+    A document without any real unit (plain text) is returned unchanged.
+    """
+    text = str(html_text or "")
+    if "<" not in text or not re.search(r"<(?:h[1-6]|p|li)\b", text, re.IGNORECASE):
+        return text
+    for start, end in reversed(_untagged_text_spans(text)):
+        text = (
+            f"{text[:start]}<{UNTAGGED_TEXT_TAG}>{text[start:end]}"
+            f"</{UNTAGGED_TEXT_TAG}>{text[end:]}"
+        )
+    return text
+
+
+def _unwrap_untagged_review_text(html_text):
+    """Drop the in-memory UNTAGGED_TEXT_TAG markers; their (edited) text stays in place."""
+    text = str(html_text or "")
+    if UNTAGGED_TEXT_TAG not in text:
+        return text
+    return _UNTAGGED_MARKER_RE.sub("", text)
+
+
 class SdlxliffReviewCoreMixin:
     """The widget-free half of SDLXLIFFReviewDialog (see the module docstring)."""
 
     # List containers are excluded so their child text is not counted twice.
     # Each <li> is a standalone unit, while a void <hr> is represented as a
     # paragraph-like ***** separator so it consumes the correct row/ordinal.
-    TEXT_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "hr")
+    TEXT_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "hr", UNTAGGED_TEXT_TAG)
     THEME = {
         "bg": "#1e1e1e",
         "panel": "#2d2d2d",
@@ -3992,7 +4137,9 @@ class SdlxliffReviewCoreMixin:
             counts[counter_key] += 1
             ordinal = counts[counter_key]
             unit["tag_ordinal"] = ordinal
-            unit["tag_label"] = tag if ordinal == 1 else f"{tag}({ordinal})"
+            # text outside every unit counts on its own as text, text(2), ...
+            shown = "text" if tag == UNTAGGED_TEXT_TAG else tag
+            unit["tag_label"] = shown if ordinal == 1 else f"{shown}({ordinal})"
         return units
 
     @staticmethod
@@ -4943,6 +5090,8 @@ class SdlxliffReviewCoreMixin:
                     include_user_added_indexes=True,
                 )
             )
+            # text outside every unit becomes an (in-memory) unit of its own
+            target_html = _wrap_untagged_review_text(target_html)
             manual_untranslated = _is_manual_untranslated_sdlxliff(path)
             manual_editing = (
                 manual_untranslated
@@ -5136,6 +5285,8 @@ class SdlxliffReviewCoreMixin:
                 )
                 if translator_note:
                     reason = "translator note"
+                if tgt is not None and tgt.get("tag") == UNTAGGED_TEXT_TAG:
+                    reason = UNTAGGED_TEXT_LABEL
                 if src is not None and tgt is not None and src.get("tag") != tgt.get("tag"):
                     status, reason = self._tag_mismatch_status(src.get("tag"), tgt.get("tag"))
                 if status == "red":
@@ -5979,6 +6130,9 @@ class SdlxliffReviewCoreMixin:
                 )
                 if translator_note:
                     return f"TN({translator_note.group(1)})"
+        if target_tag == UNTAGGED_TEXT_TAG and target_label:
+            # text outside every unit keeps its own counter: text, text(2), ...
+            return target_label
         if source_tag and target_tag:
             return source_label if source_label == target_label else f"{source_label} -> {target_label}"
         elif source_tag:
@@ -6910,9 +7064,11 @@ class SdlxliffReviewCoreMixin:
                 break
         if target_element is None:
             raise ValueError("SDLXLIFF target element not found")
+        # the untagged-text markers live in memory only (the returned HTML keeps them)
+        disk_html = _unwrap_untagged_review_text(target_html)
         for child in list(target_element):
             target_element.remove(child)
-        target_element.text = target_html
+        target_element.text = disk_html
         if user_added_target_indexes is not None:
             stored_indexes = sorted({
                 int(value)
@@ -6977,7 +7133,7 @@ class SdlxliffReviewCoreMixin:
         output_path = self._output_path_for_piece(piece)
         if output_path:
             with open(output_path, "w", encoding="utf-8") as f:
-                f.write(target_html)
+                f.write(disk_html)
         if was_manual_untranslated:
             _clear_manual_untranslated_sdlxliff(root)
             tree.write(sidecar_path, encoding="utf-8", xml_declaration=True)

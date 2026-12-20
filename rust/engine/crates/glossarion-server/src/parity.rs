@@ -1600,6 +1600,10 @@ fn build_sdlxliff_piece_with_key(
             json!({
                 "row_index": r_idx,
                 "tag_label": format!("¶{}", p.index),
+                // PySide6's per-entry HTML counter (p, p(2), h2(2), text for untagged text)
+                "source_tag_label": p.source_tag_label,
+                "target_tag_label": p.target_tag_label,
+                "untagged": p.untagged,
                 "source": p.source,
                 "target": p.translation,
                 "target_original": p.translation,

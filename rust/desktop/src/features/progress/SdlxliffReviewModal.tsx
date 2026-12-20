@@ -7,6 +7,7 @@ import type {
 } from "../../lib/api";
 import { revealPath } from "../../lib/platform";
 import { initialReviewView, twoColumnLayoutEnabled, TWO_COLUMN_LAYOUT_KEY } from "../../lib/reviewLayout";
+import { htmlCounterLabel, htmlCounterParts } from "../../lib/reviewHtmlCounter";
 import { useSettings } from "../../state/settings";
 
 function escapeRegExp(s: string): string {
@@ -312,6 +313,31 @@ function MtSettingsPanel({ api, onStatus }: { api: Api; onStatus: (message: stri
   );
 }
 
+/** The words of the untagged text badge (the engine's issue label, `UNTAGGED_TEXT_LABEL`). */
+const UNTAGGED_TEXT = "untagged text";
+
+/** PySide6's per-entry HTML counter in the side column, its `(N)` ordinal drawn smaller. */
+function HtmlCounter({ row }: { row: SdlxliffReviewRow }) {
+  const label = htmlCounterLabel(row);
+  return (
+    <span
+      data-testid="sdl-html-counter"
+      title={`HTML: ${label}`}
+      className="mt-1 max-w-full truncate font-mono text-[10.5px] font-medium leading-none"
+    >
+      {htmlCounterParts(label).map((part, i) =>
+        part.ordinal ? (
+          <span key={i} className="text-[8.5px]">
+            {part.text}
+          </span>
+        ) : (
+          <span key={i}>{part.text}</span>
+        ),
+      )}
+    </span>
+  );
+}
+
 type ViewMode = "cards" | "compact" | "notepad";
 type StatusFilter = "all" | "green" | "yellow" | "purple" | "red";
 
@@ -554,6 +580,18 @@ export function SdlxliffReviewModal({
 
   const notepadDirty = !!piece && notepadDraft !== piece.notepad_text;
 
+  // Untagged text (outside any paragraph/heading tag) is flagged above the Notepad's plain text
+  const untaggedRows = useMemo(() => (piece?.rows ?? []).filter((r) => r.untagged), [piece]);
+  const notepadRef = useRef<HTMLTextAreaElement>(null);
+  const selectInNotepad = (text: string) => {
+    const el = notepadRef.current;
+    if (!el || !text) return;
+    const at = notepadDraft.indexOf(text);
+    if (at < 0) return;
+    el.focus();
+    el.setSelectionRange(at, at + text.length);
+  };
+
   return (
     <div
       className={`fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm ${maximized ? "p-0" : "p-2"}`}
@@ -782,7 +820,34 @@ export function SdlxliffReviewModal({
                       {notepadSaving ? "Saving…" : notepadSaved ? "Saved" : "Save Notepad (⌘S)"}
                     </button>
                   </div>
+                  {untaggedRows.length > 0 && (
+                    <div
+                      data-testid="sdl-notepad-untagged"
+                      className="flex flex-col gap-1.5 rounded-[8px] border border-amber-500/35 bg-amber-500/8 px-3 py-2 text-[12px]"
+                    >
+                      <span className="text-amber-400">
+                        Text outside any tag in this chapter (click to select it below):
+                      </span>
+                      {untaggedRows.map((row) => (
+                        <button
+                          key={row.row_index}
+                          type="button"
+                          onClick={() => selectInNotepad(row.target)}
+                          className="flex min-w-0 items-center gap-2 text-left hover:opacity-90"
+                        >
+                          <span className="shrink-0 font-mono text-[11.5px] font-semibold text-rose-500">
+                            {row.tag_label} {htmlCounterLabel(row)}
+                          </span>
+                          <span className="shrink-0 rounded-[6px] border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11.5px] font-semibold text-amber-400">
+                            {UNTAGGED_TEXT}
+                          </span>
+                          <span className="truncate text-fg/85">{row.target}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <textarea
+                    ref={notepadRef}
                     value={notepadDraft}
                     onChange={(e) => setNotepadDraft(e.target.value)}
                     className="h-full w-full flex-1 resize-none rounded-[10px] border border-hairline bg-field p-5 text-[14.5px] leading-[1.8] text-fg outline-none focus:border-accent"
@@ -810,23 +875,30 @@ export function SdlxliffReviewModal({
                           {/* Tag Badge */}
                           <div
                             title={row.reason || row.status}
-                            className={`flex w-12 shrink-0 flex-col items-center justify-center font-mono text-[12px] font-semibold ${
+                            className={`flex w-16 shrink-0 flex-col items-center justify-center font-mono text-[12px] font-semibold ${
                               STATUS_TEXT[row.status] ?? "text-muted"
                             }`}
                           >
                             <span>{row.tag_label}</span>
+                            <HtmlCounter row={row} />
                             <span className={`mt-1.5 h-2 w-2 rounded-full ${STATUS_DOT[row.status] ?? "bg-muted"}`} />
                           </div>
 
                           {/* Source + Editable Target + MT Preview */}
                           <div className="flex min-w-0 flex-1 flex-col gap-2">
                             <div className="whitespace-pre-wrap text-[13px] leading-relaxed text-fg/85">
-                              <HighlightedSource
-                                text={row.source}
-                                tokens={(row.issues ?? [])
-                                  .filter((i) => i.category === "glossary" && i.token)
-                                  .map((i) => i.token)}
-                              />
+                              {row.untagged && !row.source ? (
+                                <span className="italic text-muted">
+                                  (no source text: this output text sits outside any tag)
+                                </span>
+                              ) : (
+                                <HighlightedSource
+                                  text={row.source}
+                                  tokens={(row.issues ?? [])
+                                    .filter((i) => i.category === "glossary" && i.token)
+                                    .map((i) => i.token)}
+                                />
+                              )}
                             </div>
                             <AutoGrowTextarea
                               compact={compact}

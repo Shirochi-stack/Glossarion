@@ -210,6 +210,56 @@ CLASS_REF_EDITS = {
     "_stale_review_sidecar_outputs": [("RetranslationMixin.", "SdlxliffAutogenMixin.", 1)],
 }
 
+#: Owner fix 2026-12-21 (untagged text in the review): the approved edits of moved methods.
+UNTAGGED_TEXT_EDITS = {
+    "_annotate_review_tag_labels": [(
+        '            unit["tag_label"] = tag if ordinal == 1 else f"{tag}({ordinal})"\n',
+        '            # text outside every unit counts on its own as text, text(2), ...\n'
+        '            shown = "text" if tag == UNTAGGED_TEXT_TAG else tag\n'
+        '            unit["tag_label"] = shown if ordinal == 1 else f"{shown}({ordinal})"\n',
+    )],
+    "_build_piece": [
+        (
+            '            manual_untranslated = _is_manual_untranslated_sdlxliff(path)\n',
+            '            # text outside every unit becomes an (in-memory) unit of its own\n'
+            '            target_html = _wrap_untagged_review_text(target_html)\n'
+            '            manual_untranslated = _is_manual_untranslated_sdlxliff(path)\n',
+        ),
+        (
+            '                if translator_note:\n                    reason = "translator note"\n',
+            '                if translator_note:\n                    reason = "translator note"\n'
+            '                if tgt is not None and tgt.get("tag") == UNTAGGED_TEXT_TAG:\n'
+            '                    reason = UNTAGGED_TEXT_LABEL\n',
+        ),
+    ],
+    "_tag_label_text": [(
+        '        if source_tag and target_tag:\n',
+        '        if target_tag == UNTAGGED_TEXT_TAG and target_label:\n'
+        '            # text outside every unit keeps its own counter: text, text(2), ...\n'
+        '            return target_label\n'
+        '        if source_tag and target_tag:\n',
+    )],
+    "_write_piece_target_html": [
+        (
+            '        for child in list(target_element):\n            target_element.remove(child)\n'
+            '        target_element.text = target_html\n',
+            '        # the untagged-text markers live in memory only (the returned HTML keeps them)\n'
+            '        disk_html = _unwrap_untagged_review_text(target_html)\n'
+            '        for child in list(target_element):\n            target_element.remove(child)\n'
+            '        target_element.text = disk_html\n',
+        ),
+        (
+            '                f.write(target_html)\n',
+            '                f.write(disk_html)\n',
+        ),
+    ],
+}
+#: ... and of the TEXT_TAGS constant (frozen module text 846-925).
+UNTAGGED_TEXT_TAGS_EDIT = (
+    '    TEXT_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "hr")\n',
+    '    TEXT_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "hr", UNTAGGED_TEXT_TAG)\n',
+)
+
 _EDITOR_BLOCK = (
     "        try:\n"
     "            if isinstance(editor, QPlainTextEdit) and not editor.isReadOnly():\n"
@@ -276,6 +326,11 @@ def _expected_moved(frozen, name):
             "            and not self._is_in_review_target_script(source_text)\n"
             "        ):\n"
         ))
+    # owner fix 2026-12-21: text outside every unit (leaked model reasoning between blocks) is
+    # its own in-memory "untagged-text" unit, labelled text(N); the marker never reaches disk.
+    for old, new in UNTAGGED_TEXT_EDITS.get(name, ()):
+        assert src.count(old) == 1, (name, old)
+        src = src.replace(old, new)
     for method, var in (("_inject_machine_translation_to_target", "translated"),
                         ("_undo_all_target_edits", "original")):
         if name == method:
@@ -300,7 +355,11 @@ def test_moved_autogen_methods_are_verbatim(name, frozen_methods, core_methods):
 def test_module_helpers_and_constants_are_verbatim():
     source = _source("sdlxliff_review_core")
     for start, end in ((342, 668), (714, 737), (739, 745), (846, 925), (9378, 9397), (14979, 14990)):
-        assert _frozen_text(start, end) in source, (start, end)
+        frozen = _frozen_text(start, end) + ("\n" if (start, end) == (846, 925) else "")
+        if (start, end) == (846, 925):
+            assert frozen.count(UNTAGGED_TEXT_TAGS_EDIT[0]) == 1
+            frozen = frozen.replace(*UNTAGGED_TEXT_TAGS_EDIT)
+        assert frozen.rstrip("\n") in source, (start, end)
 
 
 def test_split_helpers_hold_the_frozen_blocks(core_methods):
@@ -913,3 +972,78 @@ def test_mobile_session_api(workspace_root, tmp_path, monkeypatch):
     session.undo_row(idx, 1)
     assert "This is the first sentence." in (work / "out" / "Novel" / "response_chapter0001.html").read_text(
         encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Untagged text (owner fix 2026-12-21): chapter 386 "请假条", the model's reasoning leaked
+# between </p> and <h2>; the review must show it as its own entry and edit it in place.
+# ---------------------------------------------------------------------------
+
+UNTAGGED_LEAK = (
+    'Wait, em dash rule: no em dash unless genuine interruption. Better use comma. Let me redo: '
+    '"Taking one day off, normal updates resume tomorrow!!!!" Actually I must output only the '
+    'translated text. Let me give the final version with comma.'
+)
+UNTAGGED_SOURCE = _html("<h2>请假条</h2><p>请假一天，明天恢复正常更新！！！！</p>")
+
+
+def _untagged_target(open_tag="", close_tag=""):
+    return _html(
+        "\n<h2>Leave Note</h2>\n<p>Taking one day off \u2014 normal updates resume tomorrow!!!!</p>\n"
+        f"{open_tag}{UNTAGGED_LEAK}{close_tag}\n"
+        "<h2>Leave Note</h2>\n<p>Taking one day off, normal updates resume tomorrow!!!!</p>\n"
+    )
+
+
+@pytest.mark.parametrize("wrap", [("", ""), ("<span>", "</span>"), ("<div>", "</div>")])
+def test_untagged_text_is_wrapped_in_memory_and_unwrapped_exactly(wrap):
+    target = _untagged_target(*wrap)
+    wrapped = core._wrap_untagged_review_text(target)
+    assert wrapped.count(f"<{core.UNTAGGED_TEXT_TAG}>") == 1
+    assert f"<{core.UNTAGGED_TEXT_TAG}>{UNTAGGED_LEAK}</{core.UNTAGGED_TEXT_TAG}>" in wrapped
+    assert core._unwrap_untagged_review_text(wrapped) == target
+    # already wrapped, plain text and a document whose text is all in units stay as they are
+    assert core._wrap_untagged_review_text(wrapped) == wrapped
+    assert core._wrap_untagged_review_text("just text") == "just text"
+    assert core._wrap_untagged_review_text(UNTAGGED_SOURCE) == UNTAGGED_SOURCE
+
+
+def test_review_shows_untagged_text_as_its_own_row_and_edits_it_in_place(tmp_path):
+    from sdlxliff_sidecar_writer import _write_html_sdlxliff_sidecar
+
+    pl.make_epub(tmp_path / "Novel.epub", [("chapter0386.xhtml", UNTAGGED_SOURCE)])
+    out = tmp_path / "out" / "Novel"
+    out.mkdir(parents=True)
+    name = "response_chapter0386.html"
+    target = _untagged_target()
+    (out / name).write_text(target, encoding="utf-8")
+    _write_html_sdlxliff_sidecar(str(out), name, {"original_basename": "chapter0386.xhtml"},
+                                 UNTAGGED_SOURCE, target, raise_errors=True, record_freshness=False)
+    (out / "translation_progress.json").write_text(json.dumps({
+        "version": "2.1", "chapter_chunks": {}, "chapters": {"386": {
+            "actual_num": 386, "content_hash": "h", "output_file": name, "status": "completed",
+            "original_basename": "chapter0386.xhtml", "last_updated": 1000.0}}}), encoding="utf-8")
+
+    def rows():
+        session = core.open_sdlxliff_review(str(out), dict(CONFIG), source_path=str(tmp_path / "Novel.epub"))
+        return session, session.pieces[0]["rows"]
+
+    session, before = rows()
+    targets = [row["target"] for row in before]
+    leak = targets.index(UNTAGGED_LEAK)
+    assert targets[:leak] == ["Leave Note", "Taking one day off \u2014 normal updates resume tomorrow!!!!"]
+    assert targets[leak + 1:] == ["Leave Note", "Taking one day off, normal updates resume tomorrow!!!!"]
+    row = before[leak]
+    assert row["target_tag"] == core.UNTAGGED_TEXT_TAG and row["target_tag_label"] == "text"
+    assert (row["status"], row["reason"]) == ("red", core.UNTAGGED_TEXT_LABEL)
+    assert [r["target_tag_label"] for r in before] == ["h2", "p", "text", "h2(2)", "p(2)"]
+    assert core.SdlxliffReviewCoreMixin._tag_label_text("", row["target_tag"], "", "text") == "text"
+
+    session.save_row(0, leak, "Fixed & short")
+    disk = (out / name).read_text(encoding="utf-8")
+    assert "resume tomorrow!!!!</p>\nFixed &amp; short\n<h2>Leave Note</h2>" in disk
+    assert core.UNTAGGED_TEXT_TAG not in disk and "Wait, em dash" not in disk
+    for sidecar in out.rglob("*.sdlxliff"):
+        assert core.UNTAGGED_TEXT_TAG not in sidecar.read_text(encoding="utf-8")
+    _, after = rows()
+    assert [r["target"] for r in after][leak] == "Fixed & short"
