@@ -329,7 +329,7 @@ def record_replaced(glossary_path: Any, before_entries: Iterable[Any], after_ent
     """Keep the descriptions ``after_entries`` lost from ``before_entries`` (a deduplication, a merge or a
     refinement of the glossary at ``glossary_path``): each entry whose description changed keeps its old one, and
     each entry that was dropped gives its description to the entry it was merged into (``dedup_log``'s
-    ``{"kept", "dropped"}`` raw names, else the same raw name). Only entries of the selected types, only with the
+    ``{"kept", "dropped"}`` raw names and the optional ``"replaced"`` one, else the same raw name). Only entries of the selected types, only with the
     tracker on. The tracker is locked and written once. Returns how many descriptions were kept."""
     if not glossary_path or not tracking_enabled(settings):
         return 0
@@ -347,10 +347,13 @@ def record_replaced(glossary_path: Any, before_entries: Iterable[Any], after_ent
     kept_for: Dict[str, str] = {}
     for item in dedup_log or ():
         if isinstance(item, Mapping):
-            dropped = tracker_key(item.get("dropped"))
             kept = tracker_key(item.get("kept"))
-            if dropped and kept and dropped != kept:
-                kept_for.setdefault(dropped, kept)
+            # "dropped": the row folded in; "replaced": the row a preferred duplicate replaced (its raw name can
+            # differ from the kept one)
+            for name in (item.get("dropped"), item.get("replaced")):
+                dropped = tracker_key(name)
+                if dropped and kept and dropped != kept:
+                    kept_for.setdefault(dropped, kept)
     pending = []
     for entry in before:
         old_text = _norm(entry.get("description"))

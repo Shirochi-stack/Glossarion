@@ -890,6 +890,11 @@ LABEL_FIXES = {
 
 # U9: tooltips of desktop controls the generator saw no tooltip for (copied from the control). Display only.
 TOOLTIP_OVERRIDES = {
+    # Glossary Refinement › Description tracker: its entry-type dropdown and Custom types (taxonomy.json words)
+    "glossary_description_tracker_mode": (
+        "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
+        "Include gender field on), All, or Custom."),
+    "glossary_description_tracker_custom_types": "The entry types Custom keeps earlier descriptions of.",
     # Other Settings › Text to Speech Reasoning (the prompt editors carry no tooltip; their notes are labels)
     "tts_reasoning_paragraph_prompt": (
         "Sent once per clip in Per paragraph mode; {text} becomes the paragraph. The request holds this prompt "

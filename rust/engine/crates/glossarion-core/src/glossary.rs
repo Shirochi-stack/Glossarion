@@ -1634,7 +1634,19 @@ impl GlossaryStore {
     }
 
     pub fn deduplicate_fuzzy(&self, book_id: &str, threshold: f64) -> Result<usize> {
+        self.deduplicate_fuzzy_logged(book_id, threshold).map(|(removed, _)| removed)
+    }
+
+    /// [`Self::deduplicate`] that also returns the `(kept, dropped)` raw names of each row it folded into an earlier
+    /// one (the Description tracker gives the dropped row's description to the kept row; PySide6 `dedup_log`).
+    pub fn deduplicate_logged(&self, book_id: &str) -> Result<(usize, Vec<(String, String)>)> {
+        self.deduplicate_fuzzy_logged(book_id, 0.90)
+    }
+
+    /// [`Self::deduplicate_fuzzy`] with the `(kept, dropped)` raw names ([`Self::deduplicate_logged`]).
+    pub fn deduplicate_fuzzy_logged(&self, book_id: &str, threshold: f64) -> Result<(usize, Vec<(String, String)>)> {
         let all = self.list(book_id)?;
+        let mut folded: Vec<(String, String)> = Vec::new();
         let cfg = self.settings();
         let dedup = crate::glossary_rules::DedupSettings::from_config(&cfg);
         let dup_cfg = crate::glossary_rules::DuplicateConfig::from_config(&cfg, threshold);
@@ -1652,7 +1664,7 @@ impl GlossaryStore {
                 continue;
             }
             let alias_key = crate::glossary_rules::alias_raw_key(&cleaned);
-            let dup = kept.iter().any(|(kn, kc, kt)| {
+            let dup = kept.iter().find(|(kn, kc, kt)| {
                 if kn == &norm {
                     return true;
                 }
@@ -1672,13 +1684,14 @@ impl GlossaryStore {
                     && dup_cfg.similarity_for_types(kc.trim(), cleaned.trim(), &kt.category, &t.category)
                         >= dup_cfg.threshold
             });
-            if dup {
+            if let Some((_, _, kt)) = dup {
+                folded.push((kt.source.clone(), t.source.clone()));
                 to_delete.push(t.id);
             } else {
                 kept.push((norm, cleaned, t));
             }
         }
-        self.delete_many(&to_delete)
+        Ok((self.delete_many(&to_delete)?, folded))
     }
 
     /// 6-tier script-aware glossary matcher over plain text extracted from chapter HTML.

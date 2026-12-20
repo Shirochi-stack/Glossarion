@@ -6496,7 +6496,7 @@ def _filter_cjk_script_entries(glossary, dedup_log=None):
 
 def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_path=None,
                            gender_tracker=None, history_operation=None, history_context="",
-                           history_path=None):
+                           history_path=None, chapter=None, description_settings=None):
     """
     Skip entries with duplicate raw names and translated names using 2-pass deduplication.
     
@@ -6516,6 +6516,10 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
             caller's context ("Glossary extraction - batch 3/12 dedup").
         history_path: the glossary file whose history gets the pass (default glossary_path; a
             .json output means the .csv saved beside it, glossary_history.glossary_file_for).
+        chapter: the chapter being deduplicated, when there is one (the Description tracker notes it with the
+            descriptions it keeps).
+        description_settings: the Description tracker settings (a config dict) when the caller does not run with
+            them in os.environ (an editor tool of the Flet app); None = os.environ.
 
     Returns:
         list: Deduplicated entries (when dry_run=False)
@@ -6572,7 +6576,8 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
             history_before = glossary_history.dedup_snapshot(history_path, glossary)
         except Exception:
             history_before = None
-    description_before = _description_tracker_snapshot(glossary, dry_run, history_path or glossary_path)
+    description_before = _description_tracker_snapshot(glossary, dry_run, history_path or glossary_path,
+                                                       description_settings)
     glossary = _skip_identical_entries(glossary, dedup_log)
     if len(glossary) != original_count:
         print(f"[Dedup] ⏭️ Skip identical entries: {original_count - len(glossary)} removed (translated = raw)")
@@ -6626,32 +6631,36 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
         glossary_history.record_dedup(history_path, history_before, final_results,
                                       operation=history_operation, context=history_context)
     if description_before is not None:
-        _record_dedup_descriptions(history_path or glossary_path, description_before, final_results, dedup_log)
+        _record_dedup_descriptions(history_path or glossary_path, description_before, final_results, dedup_log,
+                                   chapter=chapter, settings=description_settings)
     return final_results
 
 
-def _description_tracker_snapshot(glossary, dry_run, glossary_path):
-    """Copies of the entries a deduplication starts from, when the Description tracker is on and the glossary file
-    is known (None otherwise): what :func:`_record_dedup_descriptions` compares the result with."""
+def _description_tracker_snapshot(glossary, dry_run, glossary_path, settings=None):
+    """Copies of the entries a deduplication starts from, when the Description tracker is on (``settings``, else
+    os.environ) and the glossary file is known (None otherwise): what :func:`_record_dedup_descriptions` compares
+    the result with."""
     if dry_run or not glossary_path:
         return None
     try:
         import description_tracking
-        if not description_tracking.tracking_enabled():
+        if not description_tracking.tracking_enabled(settings):
             return None
     except Exception:
         return None
     return [dict(entry) for entry in glossary or () if isinstance(entry, dict)]
 
 
-def _record_dedup_descriptions(glossary_path, before, after, dedup_log):
-    """Keep the descriptions a deduplication dropped in the glossary's Description tracker."""
+def _record_dedup_descriptions(glossary_path, before, after, dedup_log, chapter=None, settings=None):
+    """Keep the descriptions a deduplication dropped in the glossary's Description tracker (with ``chapter`` when
+    the caller knows it; ``settings``: the tracker settings, None = os.environ)."""
     try:
         import description_tracking
         import glossary_history
         kept = description_tracking.record_replaced(
             glossary_history.glossary_file_for(glossary_path), before, after, source='dedup',
-            dedup_log=dedup_log, entry_types=get_custom_entry_types())
+            dedup_log=dedup_log, entry_types=get_custom_entry_types(), chapter=chapter,
+            settings=dict(settings) if isinstance(settings, dict) else None)
         if kept:
             print(f"[Dedup] 📝 Description tracker: kept {kept} earlier description(s)")
     except Exception as exc:
@@ -7392,6 +7401,9 @@ def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, d
                         dedup_log.append({
                             "pass": 1, "action": "replaced",
                             "kept": replacement_raw, "dropped": raw_name,
+                            # the raw name of the entry it replaced (the Description tracker hands that
+                            # entry's description on to the kept one when the names differ)
+                            "replaced": best_match,
                             "score": round(best_score, 4),
                             "reason": _dedup_preference_reason(current_score, existing_score)
                         })
@@ -7484,7 +7496,7 @@ def _skip_translated_name_duplicates(glossary, dedup_log=None):
                 if dedup_log is not None:
                     dedup_log.append({
                         "pass": 2, "action": "replaced",
-                        "kept": replacement_raw, "dropped": raw_name,
+                        "kept": replacement_raw, "dropped": raw_name, "replaced": existing_raw,
                         "translation": replacement_translated,
                         "reason": _dedup_preference_reason(current_score, existing_score)
                     })
@@ -11644,7 +11656,8 @@ def main(log_callback=None, stop_callback=None):
                     glossary.extend(data)
                     glossary[:] = skip_duplicate_entries(
                         glossary, glossary_path=args.output, history_operation="dedup_extraction",
-                        history_context=f"Glossary extraction – chapter {_chap_num} dedup (sequential)")
+                        history_context=f"Glossary extraction – chapter {_chap_num} dedup (sequential)",
+                        chapter=_chap_num)
                     current_extracted_entry_updates.setdefault(int(idx), list(data or []))
                     completed.append(idx)
                     

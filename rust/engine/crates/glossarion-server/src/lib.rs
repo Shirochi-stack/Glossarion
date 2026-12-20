@@ -3141,11 +3141,27 @@ async fn deduplicate_glossary(
     } else {
         None
     };
-    let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
+    // the Description tracker keeps the descriptions of the rows Remove Duplicates drops (PySide6
+    // skip_duplicate_entries(glossary_path=...) -> _record_dedup_descriptions)
+    let description_tracker = glossarion_core::description_tracker::TrackerSettings::from_map(
+        &st.config.get_all().unwrap_or_default(),
+    )
+    .enabled;
+    let descriptions_before = match (&pass_before, description_tracker) {
+        (_, false) => None,
+        (Some(terms), true) => Some(terms.clone()),
+        (None, true) => Some(st.glossary.list(&book_id).unwrap_or_default()),
+    };
+    let (removed, folded) = st.glossary.deduplicate_logged(&book_id).unwrap_or_default();
     if let Some(before) = &pass_before {
         let after = st.glossary.list(&book_id).unwrap_or_default();
         let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
         let _ = glossary_history::record_dedup(&gpath, &info, before, &after, &st.config);
+    }
+    if let Some(before) = &descriptions_before {
+        use glossarion_translator::glossary_engine::{record_replaced_descriptions, tracked_rows};
+        let after = st.glossary.list(&book_id).unwrap_or_default();
+        record_replaced_descriptions(&st.config, &gpath, &tracked_rows(before), &tracked_rows(&after), "dedup", None, &folded);
     }
     if let Some(ref dir) = out_dir {
         let _ = st.glossary.export_book_files(&book_id, dir);
@@ -4443,6 +4459,86 @@ mod tests {
             .unwrap();
         assert_eq!(qa["flagged_count"], 0);
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remove_duplicates_keeps_the_dropped_descriptions_in_the_description_tracker() {
+        // PySide6: the editor's Remove Duplicates -> skip_duplicate_entries(glossary_path=...) records them
+        let tmp = tempfile::tempdir().unwrap();
+        let token = "tok".to_string();
+        let (addr, server_task) = start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .expect("start_server");
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let tracker_files = || -> Vec<std::path::PathBuf> {
+            let mut out = Vec::new();
+            let mut stack = vec![tmp.path().to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if glossarion_core::description_tracker::is_tracker_file(&p.to_string_lossy()) {
+                        out.push(p);
+                    }
+                }
+            }
+            out
+        };
+        let add = |source: &'static str, note: &'static str| {
+            let client = client.clone();
+            let (base, token) = (base.clone(), token.clone());
+            async move {
+                client
+                    .post(format!("{base}/api/glossary/entry"))
+                    .bearer_auth(&token)
+                    .json(&json!({"book_id": "global",
+                                  "entry": {"source": source, "translation": "Mira", "category": "character", "note": note}}))
+                    .send()
+                    .await
+                    .unwrap();
+            }
+        };
+        let dedupe = || {
+            let client = client.clone();
+            let (base, token) = (base.clone(), token.clone());
+            async move {
+                let v: Value = client
+                    .post(format!("{base}/api/glossary/deduplicate"))
+                    .bearer_auth(&token)
+                    .json(&json!({"book_id": "global"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                v["removed"].as_u64().unwrap_or(0)
+            }
+        };
+        // tracker off: nothing is written
+        add("미라", "a young mage").await;
+        add("미라님", "a child").await;
+        assert_eq!(dedupe().await, 1);
+        assert!(tracker_files().is_empty());
+        // tracker on: the honorific spelling's description goes to the row it was folded into
+        client
+            .patch(format!("{base}/api/config"))
+            .bearer_auth(&token)
+            .json(&json!({"glossary_description_tracker": true}))
+            .send()
+            .await
+            .unwrap();
+        add("미라님", "an orphan").await;
+        assert_eq!(dedupe().await, 1);
+        let files = tracker_files();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let tracker = glossarion_core::description_tracker::load_tracker(&files[0]);
+        let previous = glossarion_core::description_tracker::previous_descriptions(&tracker, "미라", "a young mage");
+        assert_eq!(previous, vec!["an orphan"]);
+        assert_eq!(tracker["entries"]["미라"]["previous"][0]["source"], "dedup");
         server_task.abort();
     }
 

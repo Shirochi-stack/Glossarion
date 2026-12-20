@@ -1,6 +1,6 @@
 """Interactive Images Generate profile reads the Description tracker: with it on, the entry's earlier descriptions go
-into ``{glossary_entry}`` of the character and object profile prompts as the editable ``previous_descriptions_line``
-placeholder text (data, no fixed sentence); the card and art texts are unchanged."""
+into ``{glossary_entry}`` of the character and object profile prompts as an extra ``previous_descriptions`` column of
+the entry line (data, no added sentence); the card and art texts are unchanged."""
 
 import interactive_images_core as core
 import interactive_images_runner as runner
@@ -20,11 +20,12 @@ def _seed(out, raw, *texts, current="x"):
     return path
 
 
-def test_the_placeholder_text_is_registered_and_editable():
-    assert core.placeholder_default('previous_descriptions_line') == 'Earlier descriptions of {name}: {descriptions}'
-    assert core.PLACEHOLDER_TEXT_TOKENS['previous_descriptions_line'] == ('name', 'descriptions')
+def test_no_placeholder_text_is_added():
+    # the earlier descriptions are a column of the entry line, not a built-in sentence
     names = [item['name'] for item in core.placeholder_text_defs()]
-    assert names.index('previous_descriptions_line') == names.index('glossary_entry_line') + 1
+    assert 'previous_descriptions_line' not in names
+    assert 'previous_descriptions_line' not in core.PLACEHOLDER_TEXT_TOKENS
+    assert core.PREVIOUS_DESCRIPTIONS_FIELD == dt.FIELD
 
 
 def test_entries_get_previous_descriptions_only_with_the_tracker_on(tmp_path):
@@ -38,15 +39,20 @@ def test_entries_get_previous_descriptions_only_with_the_tracker_on(tmp_path):
     assert mira[core.PREVIOUS_DESCRIPTIONS_KEY] == ['a child']
 
 
-def test_profile_entry_text_adds_the_line_and_the_card_text_stays():
+def test_profile_entry_text_adds_the_column_and_the_card_text_stays():
     settings = core.settings_from_config({})
     entries = [{'type': 'character', 'raw_name': 'm', 'translated_name': 'Mira', 'description': 'a young mage',
                 core.PREVIOUS_DESCRIPTIONS_KEY: ['a child', 'an orphan']}]
     assert core.character_entry_text(entries, 'Mira', settings) == 'Mira: a young mage'
     assert core.profile_entry_text(entries, 'Mira', settings) == (
-        'Mira: a young mage\nEarlier descriptions of Mira: a child | an orphan')
-    empty = core.settings_from_config({core.PLACEHOLDER_TEXTS_KEY: {'previous_descriptions_line': ''}})
-    assert core.profile_entry_text(entries, 'Mira', empty) == 'Mira: a young mage'
+        'Mira: a young mage | previous_descriptions: a child | an orphan')
+    # a folded-in name's row carries its own column; no description = just the column
+    lead = {'type': 'character', 'raw_name': 'm', 'translated_name': 'Mira', 'description': '',
+            core.PREVIOUS_DESCRIPTIONS_KEY: ['a child'],
+            core.SAME_CHARACTER_ENTRIES: [{'raw_name': 'mm', 'translated_name': 'Mimi', 'description': 'a nickname',
+                                           core.PREVIOUS_DESCRIPTIONS_KEY: ['a pet name', 'a nickname']}]}
+    assert core.profile_entry_text([lead], 'Mira', settings) == (
+        'Mira: previous_descriptions: a child\nMimi: a nickname | previous_descriptions: a pet name')
     plain = [dict(entries[0])]
     plain[0].pop(core.PREVIOUS_DESCRIPTIONS_KEY)
     assert core.profile_entry_text(plain, 'Mira', settings) == 'Mira: a young mage'
@@ -67,10 +73,11 @@ def test_character_and_object_profile_requests_carry_the_earlier_descriptions(tm
     asks = [rig.fleet.text(r) for r in rig.fleet.of('text', runner.PROFILE_CONTEXT)]
     mira = next(t for t in asks if 'Describe how Mira' in t or 'Mira' in t.split('\n')[0])
     lantern = next(t for t in asks if 'Describe how Lantern' in t)
-    assert 'Earlier descriptions of Mira: a child' in mira
-    assert 'Earlier descriptions of Lantern: an oil lamp' in lantern
+    assert '| previous_descriptions: a child' in mira
+    assert 'previous_descriptions: an oil lamp' in lantern
     # tracker off: nothing extra
     rig2 = Rig(delay=0.01)
     runner.build_character_references(_config(**ALL), str(out), ['Mira'], client_factory=rig2.fleet.factory,
                                       log=lambda *_a: None, steps=('profile',), regenerate=True)
-    assert all('Earlier descriptions' not in rig2.fleet.text(r) for r in rig2.fleet.of('text', runner.PROFILE_CONTEXT))
+    assert all('previous_descriptions' not in rig2.fleet.text(r)
+               for r in rig2.fleet.of('text', runner.PROFILE_CONTEXT))

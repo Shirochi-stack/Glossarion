@@ -974,7 +974,7 @@ mod tests {
         cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
         let v = placeholders_json(&cfg);
         let items = v["items"].as_array().unwrap();
-        assert_eq!(items.len(), 16);
+        assert_eq!(items.len(), 15);
         assert!(items.iter().all(|i| i["name"] != "bogus"));
         let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
         assert_eq!(item("narrator_line")["text"], "{name} is I.");

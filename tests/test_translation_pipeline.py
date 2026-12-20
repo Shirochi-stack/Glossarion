@@ -255,12 +255,15 @@ EDITS = {
     "_auto_load_glossary_after_extraction": [
         ("                            or stem_lower.endswith('_gender_tracker')\n",
          "                            or stem_lower.endswith('_gender_tracker')\n"
-         "                            or _is_relations_tracker_file(fn)\n", 1),
+         "                            or _is_relations_tracker_file(fn)\n"
+         # 2026-12-20 nor is the Description tracker's *_description_tracker.json
+         "                            or _is_description_tracker_file(fn)\n", 1),
     ],
     "_get_glossary_dir_candidates": [
         ("                        or stem_cf.endswith('_gender_tracker')\n",
          "                        or stem_cf.endswith('_gender_tracker')\n"
-         "                        or _is_relations_tracker_file(fn)\n", 1),
+         "                        or _is_relations_tracker_file(fn)\n"
+         "                        or _is_description_tracker_file(fn)\n", 1),
     ],
     # 2026-11-25: an EPUB under another extension (or a Windows short name) is renamed / expanded
     "_windows_supported_input_path": [(

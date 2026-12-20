@@ -167,6 +167,41 @@ def test_merge_csv_entries_records_the_replaced_row(monkeypatch, tmp_path):
     os.remove(dt.tracker_path_for_glossary(glossary))
     GM._merge_csv_entries(new, existing, False, "korean")
     assert not os.path.exists(dt.tracker_path_for_glossary(glossary))
+    # a one-chapter merge notes its chapter (a run over several chapters notes none)
+    GM._merge_csv_entries(new, existing, False, "korean", record_path=glossary,
+                          chapter=GM._single_chapter_number([{"actual_chapter_num": 7}]))
+    tracker = dt.load_tracker(dt.tracker_path_for_glossary(glossary))
+    assert tracker["entries"]["민지"]["previous"][0]["chapter"] == 7
+    assert GM._single_chapter_number([{"num": 3}, {"num": 4}]) is None
+    assert GM._single_chapter_number([{"chapter_index": 4}]) == 5
+    assert GM._single_chapter_number([]) is None and GM._single_chapter_number(["text"]) is None
+
+
+def test_a_replaced_entry_under_another_raw_name_hands_on_its_description(monkeypatch, tmp_path):
+    # dedup_log "replaced": the existing row a preferred duplicate replaced, when the kept raw name differs
+    _on(monkeypatch)
+    glossary = str(tmp_path / "Book_glossary.csv")
+    before = [_char("민지", "A village girl"), _char("김민지", "A knight now")]
+    after = [_char("김민지", "A knight now")]
+    log = [{"pass": 1, "action": "replaced", "kept": "김민지", "dropped": "김민지", "replaced": "민지"}]
+    assert dt.record_replaced(glossary, before, after, source="dedup", dedup_log=log, chapter=2) == 1
+    tracker = dt.load_tracker(dt.tracker_path_for_glossary(glossary))
+    assert dt.previous_descriptions(tracker, "김민지") == ["A village girl"]
+    assert tracker["entries"]["김민지"]["previous"][0]["chapter"] == 2
+
+
+def test_skip_duplicate_entries_reads_the_given_settings_and_chapter(tmp_path):
+    # the Flet editor runs Remove Duplicates without the job's os.environ: the settings come from its config
+    import extract_glossary_from_epub as eg
+    glossary = str(tmp_path / "Book_glossary.csv")
+    entries = [_char("김민지", "Short"), _char("김민지", "A much longer description of the swordswoman")]
+    eg.skip_duplicate_entries([dict(e) for e in entries], glossary_path=glossary)
+    assert not os.path.exists(dt.tracker_path_for_glossary(glossary))   # env off, no settings
+    eg.skip_duplicate_entries([dict(e) for e in entries], glossary_path=glossary, chapter=9,
+                              description_settings={"glossary_description_tracker": True})
+    tracker = dt.load_tracker(dt.tracker_path_for_glossary(glossary))
+    assert len(dt.previous_descriptions(tracker, "김민지")) == 1
+    assert tracker["entries"]["김민지"]["previous"][0]["chapter"] == 9
 
 
 # ---- sidecar exclusions ----------------------------------------------------------------------------------------

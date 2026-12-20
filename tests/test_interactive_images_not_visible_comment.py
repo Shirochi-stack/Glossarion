@@ -25,6 +25,11 @@ def test_parse_not_visible_reply_shapes():
                   '{"appearance": "a brass lamp", "comment": ""}', 'unspecified details'):
         assert core.parse_not_visible_reply(reply) == (False, ''), reply
     assert core.object_profile_unspecified('{"appearance": "unspecified", "comment": "c"}')
+    # the prompt's own words without the braces
+    assert core.parse_not_visible_reply('"appearance": "unspecified", "comment": "A clan \\"surname\\"."') == (
+        True, 'A clan "surname".')
+    assert core.parse_not_visible_reply('"appearance": "Unspecified."') == (True, '')
+    assert core.parse_not_visible_reply('"appearance": "a brass lamp", "comment": "x"') == (False, '')
 
 
 def test_the_comment_is_stored_loaded_and_cleared_with_the_mark(tmp_path):

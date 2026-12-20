@@ -1239,7 +1239,8 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                     with open(on_disk_path, 'r', encoding='utf-8') as f:
                         on_disk_content = f.read()
                     all_csv_lines = _merge_csv_entries(all_csv_lines, on_disk_content, strip_honorifics, language,
-                                                       record_path=_merge_record_path(output_dir))
+                                                       record_path=_merge_record_path(output_dir),
+                                                       chapter=_single_chapter_number(chapters))
                     print("📑 Merged with existing on-disk glossary")
                 except Exception as e:
                     print(f"⚠️ Failed to merge with existing on-disk glossary: {e}")
@@ -1455,7 +1456,8 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
              # Create a mini-CSV for memory entries
              mem_csv = [_build_header()] + all_glossary_entries
              csv_lines = _merge_csv_entries(csv_lines, '\n'.join(mem_csv), strip_honorifics, language,
-                                           record_path=_merge_record_path(output_dir))
+                                           record_path=_merge_record_path(output_dir),
+                                           chapter=_single_chapter_number(chapters))
 
         # Merge with any provided existing glossary AND on-disk glossary to avoid overwriting
         on_disk_path = os.path.join(output_dir, "glossary.csv")
@@ -1476,11 +1478,13 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
         # Also merge the main on-disk glossary if it was present at start
         if existing_glossary_content:
             csv_lines = _merge_csv_entries(csv_lines, existing_glossary_content, strip_honorifics, language,
-                                           record_path=_merge_record_path(output_dir))
+                                           record_path=_merge_record_path(output_dir),
+                                           chapter=_single_chapter_number(chapters))
         for src in merge_sources:
             before_merge_count = len(csv_lines)
             csv_lines = _merge_csv_entries(csv_lines, src, strip_honorifics, language,
-                                           record_path=_merge_record_path(output_dir))
+                                           record_path=_merge_record_path(output_dir),
+                                           chapter=_single_chapter_number(chapters))
             print(f"📑 DEBUG: Merged source. Count: {before_merge_count} -> {len(csv_lines)}")
         
         # Apply filter mode to final results
@@ -6574,8 +6578,24 @@ def _merge_record_path(output_dir):
     return _dedup_history_for(output_dir, "")[0]
 
 
-def _record_merge_descriptions(record_path, new_csv_lines, dropped_lines):
-    """Keep the descriptions of the existing rows a merge replaced by new rows of the same raw name."""
+def _single_chapter_number(chapters):
+    """The chapter number of a run over exactly one chapter (its ``actual_chapter_num``, else ``num``, else its
+    ``chapter_index`` + 1); None for several chapters or none (the Description tracker then records no chapter)."""
+    if not isinstance(chapters, (list, tuple)) or len(chapters) != 1 or not isinstance(chapters[0], dict):
+        return None
+    chapter = chapters[0]
+    number = chapter.get('actual_chapter_num', chapter.get('num'))
+    if number in (None, '') and chapter.get('chapter_index') is not None:
+        try:
+            number = int(chapter['chapter_index']) + 1
+        except (TypeError, ValueError):
+            number = None
+    return None if number in (None, '') else number
+
+
+def _record_merge_descriptions(record_path, new_csv_lines, dropped_lines, chapter=None):
+    """Keep the descriptions of the existing rows a merge replaced by new rows of the same raw name (with
+    ``chapter`` when the merge is one chapter's)."""
     if not record_path or not dropped_lines:
         return
     columns = ['type', 'raw_name', 'translated_name', 'gender', 'description']
@@ -6594,16 +6614,18 @@ def _record_merge_descriptions(record_path, new_csv_lines, dropped_lines):
         import description_tracking
         after = [as_entry(line) for line in new_csv_lines if line.strip() and not _is_glossary_header(line)]
         kept = description_tracking.record_replaced(record_path, [as_entry(line) for line in dropped_lines], after,
-                                                    source='merge')
+                                                    source='merge', chapter=chapter)
         if kept:
             print(f"📑 Description tracker: kept {kept} earlier description(s)")
     except Exception as exc:
         print(f"⚠️ Description tracker not updated: {exc}")
 
 
-def _merge_csv_entries(new_csv_lines, existing_glossary, strip_honorifics, language, record_path=None):
+def _merge_csv_entries(new_csv_lines, existing_glossary, strip_honorifics, language, record_path=None,
+                       chapter=None):
     """Merge CSV entries with existing glossary with stop flag checks. ``record_path``: the glossary whose
-    Description tracker keeps the descriptions of the existing rows the new rows replace (None = none kept)."""
+    Description tracker keeps the descriptions of the existing rows the new rows replace (None = none kept);
+    ``chapter``: the chapter merged, when it is one (:func:`_single_chapter_number`)."""
     
     # Check stop flag at start
     if is_stop_requested():
@@ -6705,7 +6727,7 @@ def _merge_csv_entries(new_csv_lines, existing_glossary, strip_honorifics, langu
         elif record_path:
             replaced_lines.append(line)
     
-    _record_merge_descriptions(record_path, final_lines, replaced_lines)
+    _record_merge_descriptions(record_path, final_lines, replaced_lines, chapter)
     print(f"📑 Merged {added_count} entries from existing glossary")
     return final_lines
 

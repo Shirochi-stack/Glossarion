@@ -246,10 +246,19 @@ pub fn refinement_cell(tracker: &Value, raw_name: &str, current: &str) -> String
     previous_descriptions(tracker, raw_name, current).join(SEPARATOR)
 }
 
+/// True when the tracker keeps any earlier description (PySide6 `has_entries`).
+pub fn has_entries(tracker: &Value) -> bool {
+    tracker
+        .get("entries")
+        .and_then(Value::as_object)
+        .is_some_and(|e| e.values().any(|s| s.get("previous").and_then(Value::as_array).is_some_and(|p| !p.is_empty())))
+}
+
 /// Keep the descriptions `after` lost from `before` (a deduplication, a merge or a refinement of the glossary at
-/// `glossary_path`): each row whose description changed keeps its old one under the same raw name. Only rows for
-/// which `selected(type)` holds. The tracker is locked and written once. Returns how many descriptions were kept
-/// (PySide6 `record_replaced`, without the fuzzy-dedup hop log).
+/// `glossary_path`): each row whose description changed keeps its old one, and each row that was dropped gives its
+/// description to the row it was merged into (`merged_into`'s `(kept, dropped)` raw names, followed hop by hop,
+/// else the same raw name). Only rows for which `selected(type)` holds. The tracker is locked and written once.
+/// Returns how many descriptions were kept (PySide6 `record_replaced` with its `dedup_log`).
 pub fn record_replaced(
     glossary_path: &Path,
     before: &[TrackedRow],
@@ -257,7 +266,15 @@ pub fn record_replaced(
     source: &str,
     chapter: Option<i64>,
     selected: &dyn Fn(&str) -> bool,
+    merged_into: &[(String, String)],
 ) -> Result<usize, String> {
+    let mut kept_for: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (kept, dropped) in merged_into {
+        let (kept, dropped) = (tracker_key(kept), tracker_key(dropped));
+        if !kept.is_empty() && !dropped.is_empty() && kept != dropped {
+            kept_for.entry(dropped).or_insert(kept);
+        }
+    }
     let mut pending: Vec<(&TrackedRow, String)> = Vec::new();
     for row in before {
         let old_text = norm(&row.description);
@@ -269,7 +286,18 @@ pub fn record_replaced(
         if same_name.iter().any(|a| same(&a.description, &old_text)) {
             continue; // still the description of a row of that name
         }
-        let Some(target) = same_name.first().copied() else { continue };
+        let mut target = same_name.first().copied();
+        // a dropped row: the row it was merged into
+        let (mut hop, mut seen) = (key.clone(), std::collections::HashSet::new());
+        while target.is_none() && seen.insert(hop.clone()) {
+            let Some(next) = kept_for.get(&hop) else { break };
+            hop = next.clone();
+            target = after.iter().find(|a| a.key() == hop);
+        }
+        let Some(target) = target else { continue };
+        if same(&target.description, &old_text) {
+            continue;
+        }
         let kind = if target.kind.trim().is_empty() { &row.kind } else { &target.kind };
         if !selected(kind) {
             continue;
@@ -345,15 +373,32 @@ mod tests {
         let g = dir.path().join("glossary.csv");
         let before = vec![row("Mira", "character", "a child"), row("Lamp", "item", "old lamp"), row("Kael", "character", "same")];
         let after = vec![row("Mira", "character", "a young mage"), row("Lamp", "item", "new lamp"), row("Kael", "character", "same")];
-        let n = record_replaced(&g, &before, &after, "refinement", None, &|k: &str| k == "character").unwrap();
+        let n = record_replaced(&g, &before, &after, "refinement", None, &|k: &str| k == "character", &[]).unwrap();
         assert_eq!(n, 1);
         let t = load_tracker(&tracker_path_for_glossary(&g));
         assert_eq!(previous_descriptions(&t, "Mira", ""), vec!["a child"]);
         assert!(previous_descriptions(&t, "Lamp", "").is_empty());
         // a description that came back leaves the earlier ones
         let back = vec![row("Mira", "character", "a child")];
-        record_replaced(&g, &after[..1], &back, "update", None, &|_k: &str| true).unwrap();
+        record_replaced(&g, &after[..1], &back, "update", None, &|_k: &str| true, &[]).unwrap();
         let t = load_tracker(&tracker_path_for_glossary(&g));
         assert_eq!(previous_descriptions(&t, "Mira", ""), vec!["a young mage"]);
+    }
+
+    #[test]
+    fn a_dropped_row_gives_its_description_to_the_row_it_was_merged_into() {
+        // PySide6 test_dedup_log_hop: a fuzzy dedup folded Mirra into Mira (and Mirah into Mirra)
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join("glossary.csv");
+        let before = vec![row("Mira", "character", "a young mage"), row("Mirra", "character", "a child"),
+                          row("Mirah", "character", "an orphan")];
+        let after = vec![row("Mira", "character", "a young mage")];
+        // without the pairs nothing is kept (no row of those names is left)
+        assert_eq!(record_replaced(&g, &before, &after, "dedup", None, &|_k: &str| true, &[]).unwrap(), 0);
+        let pairs = vec![("Mira".to_string(), "Mirra".to_string()), ("Mirra".to_string(), "Mirah".to_string())];
+        assert_eq!(record_replaced(&g, &before, &after, "dedup", Some(4), &|_k: &str| true, &pairs).unwrap(), 2);
+        let t = load_tracker(&tracker_path_for_glossary(&g));
+        assert_eq!(previous_descriptions(&t, "Mira", "a young mage"), vec!["a child", "an orphan"]);
+        assert_eq!(t["entries"]["mira"]["previous"][0]["chapter"], json!(4));
     }
 }

@@ -257,7 +257,9 @@ MOVED_BLOCKS = {
         ("self.current_glossary_data = skip_duplicate_entries(", "return skip_duplicate_entries("),
         ("    self.current_glossary_data,\n", "    data,\n"),
         ("glossary_path=self.editor_file_entry.text(),", "glossary_path=glossary_path,"),
-        ("gender_tracker=getattr(self, 'current_gender_tracker_data', None),", "gender_tracker=gender_tracker,"),
+        # 2026-12-20 the Description tracker reads the editor's config (the Flet app has no tool env)
+        ("gender_tracker=getattr(self, 'current_gender_tracker_data', None),",
+         "gender_tracker=gender_tracker,\n        description_settings=settings,"),
     ]),
     "remove_duplicate_entries_fallback": (9296, 9306, 20, 4, [("self.current_glossary_data", "data")]),
     "duplicate_detection_info_text": (9322, 9326, 16, 4, []),

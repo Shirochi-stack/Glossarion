@@ -61,3 +61,33 @@ def test_refinement_tab_places_the_rows_and_locks_them_with_the_toggle(iso, tmp_
         store._saver.close()
 
     asyncio.run(scenario())
+
+
+def test_editor_remove_duplicates_keeps_the_dropped_description(tmp_path, monkeypatch):
+    """Glossary editor › Remove Duplicates runs without the job's os.environ: it reads the toggle from the live
+    config (also when it was turned on after the glossary was opened) and writes <book>_description_tracker.json."""
+    import description_tracking as dt
+    from glossarion_mobile.services.glossary import GlossaryService
+
+    for name in (dt.ENV_ENABLE, dt.ENV_MODE, dt.ENV_CUSTOM_TYPES):
+        monkeypatch.delenv(name, raising=False)
+    rows = ("type,raw_name,translated_name,gender,description\n"
+            "character,미라,Mira,female,a child\ncharacter,미라,Mira,female,a young mage\n")
+    off_path, on_path = tmp_path / "Off_glossary.csv", tmp_path / "Book_glossary.csv"
+    off_path.write_text(rows, encoding="utf-8")
+    on_path.write_text(rows, encoding="utf-8")
+    store: dict = {}
+    service = GlossaryService(config=store)
+    # toggle off: duplicates go, nothing is kept
+    off = service.open_document(str(off_path))
+    assert service.remove_duplicates(off).changed
+    assert not Path(dt.tracker_path_for_glossary(str(off_path))).exists()
+    # toggle on after the editor opened the glossary
+    doc = service.open_document(str(on_path))
+    store[TOGGLE] = True
+    report = service.remove_duplicates(doc)
+    assert report is not None and report.changed
+    tracker_path = Path(dt.tracker_path_for_glossary(str(on_path)))
+    assert tracker_path.name == "Book_description_tracker.json" and tracker_path.exists()
+    kept = dt.previous_descriptions(dt.load_tracker(str(tracker_path)), "미라")
+    assert len(kept) == 1 and kept[0] in ("a child", "a young mage")

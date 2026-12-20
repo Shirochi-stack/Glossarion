@@ -338,7 +338,7 @@ pub fn upgrade_old_art_style(text: String) -> String {
 }
 
 /// The editable placeholder texts and their defaults (PySide6 `placeholder_text_defs`).
-const PLACEHOLDER_DEFAULTS: [(&str, &str); 16] = [
+const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
     ("character_gender", "{name} ({gender})"),
     ("gender_male", "male"),
     ("gender_female", "female"),
@@ -354,7 +354,6 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 16] = [
     ("style_reference", STYLE_REFERENCE_TEXT),
     ("reference_line", DEFAULT_REFERENCE_LINE),
     ("glossary_entry_line", "{name}: {description}"),
-    ("previous_descriptions_line", "Earlier descriptions of {name}: {descriptions}"),
     ("gender_line", "Gender: {gender}"),
     ("character_profile_line", "{name}: {profile}"),
     ("narrator_line", "{name} tells the story: \"I\" and \"my\" in the passages are {name}."),
@@ -424,11 +423,6 @@ pub fn placeholder_text_defs() -> Vec<PlaceholderTextDef> {
                 "and the {glossary_entry} of the character profile and reference prompts. ",
                 "Tokens: {name}, {description}. An entry without a description is just its name."
             ),
-            "previous_descriptions_line" => concat!(
-                "{glossary_entry} of the character and object profile prompts gets this line when the Description ",
-                "tracker kept earlier descriptions of the entry; otherwise the line is left out. Tokens: {name}, ",
-                "{descriptions} (oldest first, separated by ' | ')."
-            ),
             "gender_line" => concat!(
                 "{gender} in the character profile prompt when the character's gender is confidently known ",
                 "(Include gender on; the glossary and the Relations & Gender Tracker agree); otherwise its ",
@@ -463,7 +457,6 @@ pub fn placeholder_text_defs() -> Vec<PlaceholderTextDef> {
             "character_gender" => &["name", "gender"],
             "reference_line" => &["n", "name"],
             "glossary_entry_line" => &["name", "description"],
-            "previous_descriptions_line" => &["name", "descriptions"],
             "gender_line" => &["gender"],
             "character_profile_line" => &["name", "profile"],
             "narrator_line" => &["name"],
@@ -2292,37 +2285,40 @@ pub fn attach_previous_descriptions(entries: &mut [GEntry], cfg: &Map<String, Va
     count
 }
 
-/// The `previous_descriptions_line` text of `name` ('' when there are none or the text is empty).
-pub fn previous_descriptions_line_text(s: &Settings, name: &str, descriptions: &[String]) -> String {
-    let items: Vec<String> = descriptions.iter().map(|d| norm_space(d)).filter(|d| !d.is_empty()).collect();
-    let template = s.placeholder_text("previous_descriptions_line");
-    if items.is_empty() || template.trim().is_empty() {
-        return String::new();
-    }
-    fill_placeholders(&template, &[("name", name.to_string()), ("descriptions", items.join(" | "))], &[]).trim().to_string()
-}
+/// The name of the extra column the earlier descriptions go in (the column glossary refinement sends; PySide6
+/// `PREVIOUS_DESCRIPTIONS_FIELD`).
+pub const PREVIOUS_DESCRIPTIONS_FIELD: &str = "previous_descriptions";
 
-/// `{glossary_entry}` of the profile prompts: `entry_text` (the entry's glossary lines) plus the
-/// `previous_descriptions_line` of each of the entry's rows the Description tracker kept earlier descriptions of
-/// (PySide6 `profile_entry_text`).
-pub fn profile_entry_text_of(found: &[&GEntry], name: &str, entry_text: &str, s: &Settings) -> String {
-    let mut lines: Vec<String> = if entry_text.is_empty() { Vec::new() } else { vec![entry_text.to_string()] };
-    for e in found {
-        let rows = std::iter::once((name.to_string(), &e.previous)).chain(e.linked_previous.iter().map(|(n, p)| (n.clone(), p)));
-        for (label, previous) in rows {
-            let line = previous_descriptions_line_text(s, &label, previous);
-            if !line.is_empty() && !lines.contains(&line) {
-                lines.push(line);
-            }
+/// `description` plus the extra `previous_descriptions` column when `previous` (the Description tracker's earlier
+/// descriptions, oldest first) has any: `a young mage | previous_descriptions: a child | an orphan`. Data only, the
+/// column's name and values (joined with ' | ', each once, never the current description); no added words (PySide6
+/// `description_with_previous`).
+pub fn description_with_previous(description: &str, previous: &[String]) -> String {
+    let current = norm_space(description);
+    let mut items: Vec<String> = Vec::new();
+    for item in previous {
+        let text = norm_space(item);
+        if !text.is_empty() && fold(&text) != fold(&current) && items.iter().all(|i| fold(i) != fold(&text)) {
+            items.push(text);
         }
     }
-    lines.join("\n")
+    if items.is_empty() {
+        return current;
+    }
+    let column = format!("{PREVIOUS_DESCRIPTIONS_FIELD}: {}", items.join(" | "));
+    if current.is_empty() { column } else { format!("{current} | {column}") }
+}
+
+/// `{glossary_entry}` of the profile prompts: the entry's glossary lines whose descriptions also carry the
+/// `previous_descriptions` column of the rows the Description tracker kept earlier descriptions of (PySide6
+/// `profile_entry_text`).
+pub fn profile_entry_text_of(found: &[&GEntry], name: &str, s: &Settings) -> String {
+    entry_text_with(found, name, s, true)
 }
 
 /// [`profile_entry_text_of`] of `name` in `entries`.
 pub fn profile_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> String {
-    let found = character_entries(entries, name);
-    profile_entry_text_of(&found, name, &entry_text_of(&found, name, s), s)
+    profile_entry_text_of(&character_entries(entries, name), name, s)
 }
 
 pub fn load_relations_tracker(cfg: &Map<String, Value>, out_dir: &Path) -> Option<Value> {
@@ -3340,15 +3336,34 @@ pub fn character_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> Str
 }
 
 fn entry_text_of(found: &[&GEntry], name: &str, s: &Settings) -> String {
+    entry_text_with(found, name, s, false)
+}
+
+/// [`entry_text_of`]; `previous_column`: each line's description also carries the row's `previous_descriptions`
+/// column ([`description_with_previous`]; the profile prompts).
+fn entry_text_with(found: &[&GEntry], name: &str, s: &Settings, previous_column: bool) -> String {
     let Some(first) = found.first() else {
         return String::new();
     };
     let entry = found.iter().find(|e| !norm_space(&e.description).is_empty()).unwrap_or(first);
-    let mut lines = vec![glossary_entry_line(name, &entry.description, s)];
+    let description = if previous_column {
+        // the earlier descriptions of every row of that name go with the one line the name gets
+        let previous: Vec<String> = found.iter().flat_map(|e| e.previous.iter().cloned()).collect();
+        description_with_previous(&entry.description, &previous)
+    } else {
+        entry.description.clone()
+    };
+    let mut lines = vec![glossary_entry_line(name, &description, s)];
     // the character's other names (same-character links): their glossary lines too
     for e in found {
         for (other, description) in &e.linked {
-            let line = glossary_entry_line(other, description, s);
+            let description = if previous_column {
+                let previous = e.linked_previous.iter().find(|(n, _)| n == other).map(|(_, p)| p.as_slice()).unwrap_or(&[]);
+                description_with_previous(description, previous)
+            } else {
+                description.clone()
+            };
+            let line = glossary_entry_line(other, &description, s);
             if !lines.contains(&line) {
                 lines.push(line);
             }
@@ -3441,7 +3456,21 @@ pub fn parse_not_visible_reply(reply: &str) -> (bool, String) {
         return (true, String::new());
     }
     let Ok(data) = extract_json_object(reply) else {
-        return (false, String::new());
+        // the prompt's own words without the braces: "appearance": "unspecified", "comment": "..."
+        static APPEARANCE: OnceLock<Regex> = OnceLock::new();
+        static COMMENT: OnceLock<Regex> = OnceLock::new();
+        if !rx(&APPEARANCE, r#"(?i)"appearance"\s*:\s*"\s*unspecified\s*[.。]?\s*""#).is_match(reply) {
+            return (false, String::new());
+        }
+        let comment = rx(&COMMENT, r#"(?is)"comment"\s*:\s*"((?:[^"\\]|\\.)*)""#)
+            .captures(reply)
+            .map(|c| {
+                let raw = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
+            })
+            .map(|c| norm_space(&c))
+            .unwrap_or_default();
+        return (true, comment);
     };
     match data.get("appearance") {
         Some(Value::String(appearance)) if bare_unspecified(appearance) => {
@@ -6911,8 +6940,7 @@ impl Ctx<'_> {
             let requests: Vec<(String, String, Vec<ImageAttachment>)> = wanted
                 .iter()
                 .map(|name| {
-                    let entry_text =
-                        profile_entry_text_of(&index.entries_of(name), name, &index.entry_text(name, &self.s), &self.s);
+                    let entry_text = profile_entry_text_of(&index.entries_of(name), name, &self.s);
                     let narrator_text =
                         if self.refs.is_narrator(name) { narrator_line_text(&self.s, name) } else { String::new() };
                     let found = passages.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -9208,6 +9236,11 @@ mod tests {
         assert_eq!(parse_not_visible_reply(reply), (true, "The family name of the clan.".to_string()));
         let thing = r#"{"appearance": {"shape": "unspecified", "size": "small"}, "comment": "old"}"#;
         assert_eq!(parse_not_visible_reply(thing), (false, String::new()));
+        // the prompt's words without the braces
+        let loose = "\"appearance\": \"unspecified\", \"comment\": \"A clan \\\"surname\\\".\"";
+        assert_eq!(parse_not_visible_reply(loose), (true, "A clan \"surname\".".to_string()));
+        assert_eq!(parse_not_visible_reply("\"appearance\": \"Unspecified.\""), (true, String::new()));
+        assert_eq!(parse_not_visible_reply("\"appearance\": \"a brass lamp\", \"comment\": \"x\""), (false, String::new()));
         assert!(!object_profile_unspecified("a brass lamp") && object_profile_unspecified(reply));
         let mut refs = References::default();
         assert!(refs.set_not_visible_with_comment("Lantern", "A clan name."));
@@ -9240,7 +9273,16 @@ mod tests {
         mira.previous = vec!["a child".into(), "an orphan".into()];
         let entries = vec![mira.clone()];
         assert_eq!(character_entry_text(&entries, "Mira", &s), "Mira: a young mage");
-        assert_eq!(profile_entry_text(&entries, "Mira", &s), "Mira: a young mage\nEarlier descriptions of Mira: a child | an orphan");
+        assert_eq!(profile_entry_text(&entries, "Mira", &s), "Mira: a young mage | previous_descriptions: a child | an orphan");
+        // a linked name's row carries its own column; an entry without a description gets just the column
+        let mut lead = entry("character", "Mira", "m", "female", "");
+        lead.previous = vec!["a child".into()];
+        lead.linked = vec![("Mimi".into(), "a nickname".into())];
+        lead.linked_previous = vec![("Mimi".into(), vec!["a pet name".into(), "a nickname".into()])];
+        assert_eq!(
+            profile_entry_text(&[lead], "Mira", &s),
+            "Mira: previous_descriptions: a child\nMimi: a nickname | previous_descriptions: a pet name"
+        );
         mira.previous.clear();
         assert_eq!(profile_entry_text(&[mira], "Mira", &s), "Mira: a young mage");
         // the tracker file feeds `previous` only while the toggle is on
@@ -9250,7 +9292,7 @@ mod tests {
             raw_name: "m".into(), translated_name: "Mira".into(), kind: "character".into(), description: "a young mage".into(),
         };
         let before = vec![glossarion_core::description_tracker::TrackedRow { description: "a child".into(), ..row.clone() }];
-        glossarion_core::description_tracker::record_replaced(&g, &before, &[row], "dedup", None, &|_k: &str| true).unwrap();
+        glossarion_core::description_tracker::record_replaced(&g, &before, &[row], "dedup", None, &|_k: &str| true, &[]).unwrap();
         let mut rows = vec![entry("character", "Mira", "m", "female", "a young mage")];
         assert_eq!(attach_previous_descriptions(&mut rows, &Map::new(), tmp.path()), 0);
         let on = json!({"glossary_description_tracker": true});
@@ -9267,7 +9309,7 @@ mod tests {
             [
                 "character_gender", "gender_male", "gender_female", "image_subjects_characters",
                 "image_subjects_backgrounds", "image_subjects_both", "style_reference", "reference_line",
-                "glossary_entry_line", "previous_descriptions_line", "gender_line", "character_profile_line", "narrator_line",
+                "glossary_entry_line", "gender_line", "character_profile_line", "narrator_line",
                 "priority_characters", "sheet_outfit_bare", "sheet_outfit_with"
             ]
         );

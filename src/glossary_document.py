@@ -2247,10 +2247,10 @@ def _records_dedup_pass(remove):
     import functools
 
     @functools.wraps(remove)
-    def wrapper(data, glossary_path, gender_tracker, disable_honorifics_filter):
+    def wrapper(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=None):
         import glossary_history
         before = glossary_history.dedup_snapshot(glossary_path, data)
-        result = remove(data, glossary_path, gender_tracker, disable_honorifics_filter)
+        result = remove(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=settings)
         if before is not None:
             glossary_history.record_dedup(glossary_path, before, result, operation="dedup_editor",
                                           context="Glossary Editor – Remove Duplicates")
@@ -2259,12 +2259,13 @@ def _records_dedup_pass(remove):
 
 
 @_records_dedup_pass
-def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honorifics_filter):
+def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=None):
     """Remove Duplicates with the Balanced/Full extractor's dedup engine (skip_duplicate_entries).
 
     Sets GLOSSARY_DISABLE_HONORIFICS_FILTER like the desktop editor. Raises ImportError when
     the extractor is unavailable (callers fall back to
-    :func:`remove_duplicate_entries_fallback`).
+    :func:`remove_duplicate_entries_fallback`). ``settings``: the config the Description tracker reads (its
+    toggle and entry types; None = os.environ), so the descriptions it drops are kept.
     """
     from extract_glossary_from_epub import skip_duplicate_entries, remove_honorifics
 
@@ -2275,6 +2276,7 @@ def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honori
         data,
         glossary_path=glossary_path,
         gender_tracker=gender_tracker,
+        description_settings=settings,
     )
 
 
@@ -4211,6 +4213,7 @@ class GlossaryDocument:
                 self.path,
                 getattr(self, 'current_gender_tracker_data', None),
                 self.config.get('glossary_disable_honorifics_filter', False),
+                settings=self.config,
             )
             duplicates_removed = original_count - len(self.current_glossary_data)
             if duplicates_removed > 0:

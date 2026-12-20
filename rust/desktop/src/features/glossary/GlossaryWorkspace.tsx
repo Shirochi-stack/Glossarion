@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
 import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
-import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { ConfirmModal, SelectDropdown, SettingControl, Toggle } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { GenderStatus, GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
@@ -84,7 +84,12 @@ export function GlossaryWorkspace() {
       setWorkspace: s.setWorkspace,
     })),
   );
-  const { config, setValue, goTo } = useSettings();
+  const { config, setValue, goTo, flat } = useSettings();
+  // the taxonomy row of the Description tracker's Custom types (its Settings control, reused in Glossary Refinement)
+  const descriptionTypesMeta = useMemo(
+    () => (flat ?? []).find((m) => m.key === "glossary_description_tracker_custom_types"),
+    [flat],
+  );
   const [columnWidths, setColumnWidths] = useState<(number | null)[]>([null, null, null]);
   const columnsTemplate = gridTemplate(columnWidths);
   const startColumnResize = (index: number, e: ReactPointerEvent<HTMLSpanElement>) => {
@@ -1577,16 +1582,13 @@ export function GlossaryWorkspace() {
                   { value: "custom", label: "Custom" },
                 ]}
               />
-              {config.glossary_description_tracker_mode === "custom" && (
-                <input
-                  type="text"
-                  aria-label="Custom Description tracker entry types"
-                  placeholder="Entry types, separated by commas"
-                  className="w-full rounded-[8px] border border-hairline bg-field px-2.5 py-1.5 text-[12.5px] text-fg"
-                  defaultValue={Array.isArray(config.glossary_description_tracker_custom_types)
-                    ? (config.glossary_description_tracker_custom_types as string[]).join(", ") : ""}
-                  onBlur={(e) => setValue("glossary_description_tracker_custom_types",
-                    e.currentTarget.value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))}
+              {/* the Custom types: the same control Settings › Glossary gives this key (taxonomy "tags") */}
+              {config.glossary_description_tracker_mode === "custom" && descriptionTypesMeta && (
+                <SettingControl
+                  meta={descriptionTypesMeta}
+                  value={config.glossary_description_tracker_custom_types}
+                  onChange={(v) => setValue("glossary_description_tracker_custom_types", v)}
+                  locked={!config.glossary_description_tracker}
                 />
               )}
             </div>

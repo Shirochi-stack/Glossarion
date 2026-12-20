@@ -1192,6 +1192,7 @@ class GlossaryService:
         return self._saved_box(doc, doc.clean_empty_fields())
 
     def remove_duplicates(self, doc: Any) -> Optional[OpReport]:
+        self.sync_description_tracker_settings(doc)  # the dropped descriptions go to the Description tracker
         with self.exclusive():
             return self._saved_box(doc, doc.remove_duplicates())
 
@@ -1372,6 +1373,19 @@ class GlossaryService:
                 config.pop(key, None)
             else:
                 config[key] = value
+
+    def sync_description_tracker_settings(self, doc: Any) -> None:
+        """The Description tracker settings as they are now (its toggle, entry types and Custom types) into the
+        document's config: Remove Duplicates reads them there (``remove_duplicate_entries(settings=doc.config)``),
+        since a tool runs without the job's os.environ."""
+        dt = self.core.module("description_tracking")
+        config = getattr(doc, "config", None)
+        if dt is None or not isinstance(config, dict):
+            return
+        # an unset key is its default here, never a stale os.environ value
+        for key, default in ((dt.CONFIG_ENABLE, False), (dt.CONFIG_MODE, dt.DEFAULT_MODE), (dt.CONFIG_CUSTOM_TYPES, [])):
+            value = self.cfg(key, None)
+            config[key] = default if value is None else value
 
     def _ask_continue(self, title: Any, text: Optional[str] = None) -> bool:
         if text is None:  # called as ask_continue(text) by a shared function

@@ -3687,8 +3687,6 @@ _CHARACTER_GENDER_TEXT = '{name} ({gender})'
 _REFERENCE_LINE_TEXT = DEFAULTS[REFERENCE_LINE_KEY]
 _GLOSSARY_ENTRY_LINE_TEXT = '{name}: {description}'
 _GENDER_LINE_TEXT = 'Gender: {gender}'
-# the entry's earlier descriptions kept by the Description tracker (glossary refinement settings)
-_PREVIOUS_DESCRIPTIONS_LINE_TEXT = 'Earlier descriptions of {name}: {descriptions}'
 _PROFILE_LINE_TEXT = '{name}: {profile}'
 _NARRATOR_LINE_TEXT = '{name} tells the story: "I" and "my" in the passages are {name}.'
 # owner-approved wording (2026-12-18)
@@ -3744,10 +3742,6 @@ def placeholder_text_defs():
          'note': ("One line of {glossary_entries} in the image prompt per glossary entry relevant to the picture, "
                   "and the {glossary_entry} of the character profile and reference prompts. "
                   "Tokens: {name}, {description}. An entry without a description is just its name.")},
-        {'name': 'previous_descriptions_line', 'default': _PREVIOUS_DESCRIPTIONS_LINE_TEXT,
-         'note': ("{glossary_entry} of the character and object profile prompts gets this line when the "
-                  "Description tracker kept earlier descriptions of the entry; otherwise the line is left out. "
-                  "Tokens: {name}, {descriptions} (oldest first, separated by ' | ').")},
         {'name': 'gender_line', 'default': _GENDER_LINE_TEXT,
          'note': ("{gender} in the character profile prompt when the character's gender is confidently known "
                   "(Include gender on; the glossary and the Relations & Gender Tracker agree); otherwise its "
@@ -3773,8 +3767,7 @@ def placeholder_text_defs():
 
 #: The ``{tokens}`` a placeholder text may contain (the editors list them next to the text).
 PLACEHOLDER_TEXT_TOKENS = {'character_gender': ('name', 'gender'), 'reference_line': ('n', 'name'),
-                           'glossary_entry_line': ('name', 'description'),
-                           'previous_descriptions_line': ('name', 'descriptions'), 'gender_line': ('gender',),
+                           'glossary_entry_line': ('name', 'description'), 'gender_line': ('gender',),
                            'character_profile_line': ('name', 'profile'), 'narrator_line': ('name',),
                            'priority_characters': ('names',), 'sheet_outfit_bare': ('outfit',),
                            'sheet_outfit_with': ('outfit', 'accessories')}
@@ -4617,19 +4610,26 @@ def character_entries(entries, name):
     return list(_spelling_index(entries).get(folded, ()))
 
 
-def character_entry_text(entries, name, settings):
+def character_entry_text(entries, name, settings, previous_column=False):
     """``{glossary_entry}``: the character's glossary line (the entry with a description wins); '' when the
     glossary has no such entry (or the line text is empty). A character whose other names were folded into it
-    (:func:`merge_same_character_entries`) gets one more line per other name's glossary entry."""
+    (:func:`merge_same_character_entries`) gets one more line per other name's glossary entry. ``previous_column``:
+    each line's description also carries the entry's ``previous_descriptions`` column
+    (:func:`description_with_previous`; the profile prompts, :func:`profile_entry_text`)."""
     found = character_entries(entries, name)
     if not found:
         return ''
     entry = next((e for e in found if _norm_space(e.get('description'))), found[0])
-    line = glossary_entry_line(name, entry.get('description'), settings)
+    description = entry.get('description')
+    if previous_column:
+        # the earlier descriptions of every row of that name go with the one line the name gets
+        description = description_with_previous(
+            description, [item for e in found for item in (e.get(PREVIOUS_DESCRIPTIONS_KEY) or ())])
+    line = glossary_entry_line(name, description, settings)
     if not line:
         return ''
     lines = [line]
-    for other in folded_entry_lines(found, settings):
+    for other in folded_entry_lines(found, settings, previous_column):
         if other not in lines:
             lines.append(other)
     return '\n'.join(lines)
@@ -4638,37 +4638,32 @@ def character_entry_text(entries, name, settings):
 #: the key :func:`load_glossary_entries` gives an entry for the earlier descriptions the Description tracker kept
 #: (a list, oldest first; the underscore keeps it out of glossary writes)
 PREVIOUS_DESCRIPTIONS_KEY = '_previous_descriptions'
+#: the name of the extra column the earlier descriptions go in (``description_tracking.FIELD``, the column glossary
+#: refinement sends)
+PREVIOUS_DESCRIPTIONS_FIELD = 'previous_descriptions'
 
 
-def previous_descriptions_line_text(settings, name, descriptions):
-    """The ``previous_descriptions_line`` placeholder text with ``{name}`` and ``{descriptions}`` (joined with
-    ' | '); '' when there are none or the text is empty."""
-    descriptions = [d for d in (_norm_space(item) for item in descriptions or ()) if d]
-    template = placeholder_text(settings, 'previous_descriptions_line')
-    if not descriptions or not template.strip():
-        return ''
-    return fill_placeholders(template, {'name': name, 'descriptions': ' | '.join(descriptions)}).strip()
+def description_with_previous(description, previous):
+    """``description`` plus the extra ``previous_descriptions`` column when ``previous`` (the Description tracker's
+    earlier descriptions, oldest first) has any: ``a young mage | previous_descriptions: a child | an orphan``. Data
+    only, the column's name and values (joined with ' | ', each once, never the current description); no added
+    words."""
+    current = _norm_space(description)
+    items = []
+    for item in previous or ():
+        text = _norm_space(item)
+        if text and text.casefold() != current.casefold() and all(text.casefold() != i.casefold() for i in items):
+            items.append(text)
+    if not items:
+        return current
+    column = PREVIOUS_DESCRIPTIONS_FIELD + ': ' + ' | '.join(items)
+    return current + ' | ' + column if current else column
 
 
 def profile_entry_text(entries, name, settings):
-    """``{glossary_entry}`` of the profile prompts: :func:`character_entry_text` plus, for each of the entry's
-    glossary rows the Description tracker kept earlier descriptions of, its ``previous_descriptions_line``."""
-    text = character_entry_text(entries, name, settings)
-    lines = [text] if text else []
-    rows = []
-    for entry in character_entries(entries, name):
-        rows.append((name, entry))
-        for other in entry.get(SAME_CHARACTER_ENTRIES) or ():
-            if isinstance(other, dict):
-                rows.append((_norm_space(other.get('translated_name') or other.get('raw_name')) or name, other))
-    for label, entry in rows:
-        previous = entry.get(PREVIOUS_DESCRIPTIONS_KEY)
-        if not previous:
-            continue
-        line = previous_descriptions_line_text(settings, label, previous)
-        if line and line not in lines:
-            lines.append(line)
-    return '\n'.join(lines)
+    """``{glossary_entry}`` of the profile prompts: :func:`character_entry_text` whose lines also carry the
+    ``previous_descriptions`` column of the rows the Description tracker kept earlier descriptions of."""
+    return character_entry_text(entries, name, settings, previous_column=True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -4754,6 +4749,12 @@ NOT_VISIBLE_TOOLTIP = ("The profile reply said this is not something that can be
 NOT_VISIBLE_COMMENTS_KEY = 'not_visible_comments'
 
 
+#: a reply with ``"appearance": "unspecified"`` that is no JSON object (the braces left out)
+_APPEARANCE_UNSPECIFIED_RE = re.compile(r'"appearance"\s*:\s*"\s*unspecified\s*[.。]?\s*"', re.IGNORECASE)
+#: the ``"comment"`` string of such a reply (JSON escapes kept for json.loads)
+_COMMENT_RE = re.compile(r'"comment"\s*:\s*"((?:[^"\\]|\\.)*)"', re.IGNORECASE | re.DOTALL)
+
+
 def _bare_unspecified(text):
     """True when ``text`` is just the word ``unspecified``: case-insensitive, ignoring surrounding quotes, a final
     full stop and whitespace."""
@@ -4777,7 +4778,18 @@ def parse_not_visible_reply(reply):
     try:
         data = extract_json_object(reply)
     except PlanError:
-        return False, ''
+        # the prompt's own words without the braces: "appearance": "unspecified", "comment": "..."
+        text = str(reply or '')
+        if not _APPEARANCE_UNSPECIFIED_RE.search(text):
+            return False, ''
+        found = _COMMENT_RE.search(text)
+        if not found:
+            return True, ''
+        try:
+            comment = json.loads('"' + found.group(1) + '"')
+        except ValueError:
+            comment = found.group(1)
+        return True, _norm_space(comment)
     appearance = data.get('appearance')
     if isinstance(appearance, str) and _bare_unspecified(appearance):
         comment = data.get('comment')
@@ -5171,13 +5183,17 @@ def merge_same_character_entries(entries, tracker):
     return [entry for position, entry in enumerate(out) if position not in dropped]
 
 
-def folded_entry_lines(found, settings):
-    """The glossary lines of the other names folded into the entries ``found`` (:data:`SAME_CHARACTER_ENTRIES`)."""
+def folded_entry_lines(found, settings, previous_column=False):
+    """The glossary lines of the other names folded into the entries ``found`` (:data:`SAME_CHARACTER_ENTRIES`);
+    ``previous_column``: with each one's ``previous_descriptions`` column (:func:`description_with_previous`)."""
     lines = []
     for entry in found or ():
         for other in entry.get(SAME_CHARACTER_ENTRIES) or ():
             name = _norm_space(other.get('translated_name') or other.get('raw_name'))
-            line = glossary_entry_line(name, other.get('description'), settings) if name else ''
+            description = other.get('description')
+            if previous_column:
+                description = description_with_previous(description, other.get(PREVIOUS_DESCRIPTIONS_KEY))
+            line = glossary_entry_line(name, description, settings) if name else ''
             if line and line not in lines:
                 lines.append(line)
     return lines
