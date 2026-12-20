@@ -3,22 +3,23 @@
 #
 #   1. Build src/translator_Base.spec (Python 3.12, folder build). It also writes the pins of everything it
 #      bundles: src/dist/Glossarion_packages_base_cp312-win_amd64.txt.
-#   2. Zip the folder as B_Glossarion_Base_v<ver>.zip (one top folder, before any package is installed).
+#   2. Zip the folder as Glossarion_v<ver>_Lite.zip (Glossarion_v<ver>_hotfixN_Lite.zip with rebuild N; one top
+#      folder, before any package is installed).
 #   3. Generate Glossarion_packages_manifest_cp312-win_amd64.json against those pins
-#      (src/build_packages_manifest.py --base) and its .sha256.json sidecar (tools/generate_update_metadata.py,
-#      the format update_core verifies), and copy the manifest beside the exe.
+#      (src/build_packages_manifest.py --base) and copy the manifest beside the exe. No .sha256.json sidecars: the
+#      readers (update_core, the setup installer) check GitHub's own asset digest and the exact size.
 #   4. Install the CPU packages (manga, pytorch, huggingface, qa_truncation, argos) into the built app's own
 #      packages folder through the frozen exe (--package-install) and run its --package-selftest: every package
 #      must import and pass its smoke test inside the frozen app (tools/base_package_test.py). Any failure fails
 #      the job. The GPU package is in the manifest but not installed here (no NVIDIA card on the runner).
 #
-# Artifacts: B_Glossarion-Base-Windows (the zip), Glossarion-packages-manifest-cp312-win_amd64 (manifest, sidecar,
-# base pins), base-package-test-records (the JSON of each step, also on failure).
+# Artifacts: Glossarion-Lite-Windows (the zip), Glossarion-packages-manifest-cp312-win_amd64 (manifest, base pins),
+# base-package-test-records (the JSON of each step, also on failure).
 #
 # Release: on a v* tag push, or by hand / from another workflow with release_tag, the update-release job attaches
-# B_Glossarion_Base_v<ver>.zip, its .sha256.json, Glossarion_packages_manifest_cp312-win_amd64.json and its
-# .sha256.json to the EXISTING release of that tag (.github/actions/update-tag-release: --clobber, never creates a
-# release). Pull requests and main pushes only build and test.
+# Glossarion_v<ver>_Lite.zip and Glossarion_packages_manifest_cp312-win_amd64.json to the EXISTING release of that
+# tag (.github/actions/update-tag-release: --clobber, never creates a release). Pull requests and main pushes only
+# build and test.
 
 name: Build Windows Base (runtime packages)
 
@@ -31,6 +32,10 @@ on:
         description: 'Attach the built files to the existing release of this tag (for example v9.16.0). Empty: build and test only.'
         required: false
         default: ''
+      rebuild:
+        description: Same-version rebuild counter (0-99; hotfix1 = 1, the zip is named Glossarion_v<ver>_hotfix1_Lite.zip)
+        required: false
+        default: '0'
   workflow_call:
     inputs:
       release_tag:
@@ -38,6 +43,11 @@ on:
         required: false
         type: string
         default: ''
+      rebuild:
+        description: Same-version rebuild counter (0-99; the zip is named ..._hotfixN_Lite.zip)
+        required: false
+        type: string
+        default: '0'
   push:
     tags: ['v*']
     branches: [main]
@@ -79,7 +89,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # The sidecars and the manifest carry the version of this checkout: refuse a release tag that is not it
+      # The zip name and the manifest carry the version of this checkout: refuse a release tag that is not it
       - name: Check the release tag matches this build
         if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/') }}
         shell: pwsh
@@ -158,26 +168,27 @@ jobs:
           echo "BASE_PINS=$((Resolve-Path $pins).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # Zipped before any package is installed into the folder: the release file is the bare base app
-      - name: Zip the base folder (B_Glossarion_Base_v<ver>.zip)
+      - name: Zip the base folder (Glossarion_v<ver>_Lite.zip)
         shell: pwsh
+        env:
+          IN_REBUILD: ${{ inputs.rebuild }}
         run: |
+          $version = (Select-String -Path src/app_version.py -Pattern '^APP_VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $rebuild = if ($env:IN_REBUILD) { $env:IN_REBUILD } else { '0' }
+          if ($rebuild -notmatch '^\d{1,2}$') { echo "::error title=Invalid input::rebuild must be a number 0-99 (got '$rebuild')"; exit 1 }
+          $hf = if ([int]$rebuild -gt 0) { "_hotfix$([int]$rebuild)" } else { '' }
           New-Item -ItemType Directory -Force release-files | Out-Null
-          $zip = "release-files\B_$env:BASE_NAME.zip"
+          $zip = "release-files\Glossarion_v$version${hf}_Lite.zip"
           Compress-Archive -Path $env:BASE_APP -DestinationPath $zip -CompressionLevel Optimal
           echo ("{0}: {1:N0} MB" -f $zip, ((Get-Item $zip).Length / 1MB))
-          # The sidecar update_core verifies (name, exact size, sha256, tag), published beside the zip
-          python tools/generate_update_metadata.py $zip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package manifest (cp312-win_amd64) and its checksum sidecar
+      - name: Package manifest (cp312-win_amd64)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force packages-manifest | Out-Null
           python src/build_packages_manifest.py --target $env:PACKAGES_TARGET --base "$env:BASE_PINS" --out packages-manifest/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $manifest = "packages-manifest/Glossarion_packages_manifest_$env:PACKAGES_TARGET.json"
-          python tools/generate_update_metadata.py $manifest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item $env:BASE_PINS packages-manifest/
           Copy-Item $manifest $env:BASE_APP
           echo "PACKAGES_MANIFEST=$((Resolve-Path $manifest).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -195,10 +206,8 @@ jobs:
         if: ${{ !cancelled() }}   # also when the package test failed: the build it ran on
         uses: actions/upload-artifact@v4
         with:
-          name: B_Glossarion-Base-Windows
-          path: |
-            release-files/B_Glossarion_Base_*.zip
-            release-files/B_Glossarion_Base_*.zip.sha256.json
+          name: Glossarion-Lite-Windows
+          path: release-files/Glossarion_v*_Lite.zip
           if-no-files-found: error
 
       - name: Upload the package manifest
@@ -239,15 +248,17 @@ jobs:
       - name: Download the built files
         uses: actions/download-artifact@v4
         with:
-          pattern: '{B_Glossarion-Base-Windows,Glossarion-packages-manifest-cp312-win_amd64}'
+          pattern: '{Glossarion-Lite-Windows,Glossarion-packages-manifest-cp312-win_amd64}'
           path: release-files
 
+      # No .sha256.json sidecar is uploaded (GitHub's asset digest is the published SHA-256); the exclude keeps
+      # any sidecar out (Glossarion_packages_manifest_*.json would also match <manifest>.json.sha256.json)
       - name: Attach them to the existing release
         uses: ./.github/actions/update-tag-release
         with:
           tag: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
           files: |
-            B_Glossarion_Base_*.zip
-            B_Glossarion_Base_*.zip.sha256.json
+            Glossarion_v*_Lite.zip
             Glossarion_packages_manifest_*.json
-          what: Base zip and package manifest
+          exclude: '*.sha256.json'
+          what: Lite zip and package manifest

@@ -1,18 +1,19 @@
 # Glossarion Setup: the Windows installer (rust/installer, a Tauri v2 app over the engine crate
 # rust/engine/crates/glossarion-setup; docs/SETUP_INSTALLER_PLAN.md). One small exe, no Python:
 #
-#   S_Glossarion_Setup_v<ver>.exe   artifact S_Glossarion-Setup-Windows (the exe and its .sha256.json sidecar)
+#   B_Glossarion_Setup_v<ver>.exe   artifact B_Glossarion-Setup-Windows (the exe; B_ sorts it to the top of the
+#                                   release's files)
 #
 # It lets the user pick PySide6, Flet or Rust, tick packages, and downloads the chosen app from the release
-# (B_Glossarion_Base_v<ver>.zip, X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip or R_Glossarion_Rust_v<ver>_Windows_x64.zip)
-# with the size and SHA-256 the release publishes. The installer itself is NOT code signed: Windows SmartScreen
+# (Glossarion_v<ver>_Lite.zip, X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip or R_Glossarion_Rust_v<ver>_Windows_x64.zip)
+# with the size and SHA-256 the release publishes (GitHub's asset digest; no .sha256.json sidecar is uploaded). The installer itself is NOT code signed: Windows SmartScreen
 # warns on first run ("More info", then "Run anyway"); the installer page and the release notes say so.
 #
 #   prepare --> windows (tests, build, checks, smoke start) --> update-release (v* tags only)
 #
 # Triggers: a v* tag push and a manual dispatch (rebuild N names the file ..._hotfixN.exe, as the other builds),
 # plus pull requests that touch rust/installer, the setup crate or this file (built, nothing uploaded to a release).
-# This workflow never creates a release. On a v* tag push its update-release job attaches the exe and its sidecar to
+# This workflow never creates a release. On a v* tag push its update-release job attaches the exe to
 # the release that already exists for that tag (gh release upload --clobber, .github/actions/update-tag-release,
 # shared with build-mobile.yml); without one it uploads nothing. Every run keeps the files as run artifacts for 7 days.
 
@@ -84,7 +85,7 @@ jobs:
           if [ "$rebuild" -gt 0 ]; then hf="_hotfix$rebuild"; fi
           {
             echo "build_version=$version"
-            echo "asset=S_Glossarion_Setup_v${version}${hf}.exe"
+            echo "asset=B_Glossarion_Setup_v${version}${hf}.exe"
           } | tee -a "$GITHUB_OUTPUT"
 
   windows:
@@ -99,11 +100,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Python (checksum sidecar)
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -161,7 +157,6 @@ jobs:
           test -f "$exe" || { echo "::error::$exe was not built"; ls -la rust/installer/src-tauri/target/release; exit 1; }
           mkdir -p dist-setup
           cp "$exe" "dist-setup/$ASSET"
-          python tools/generate_update_metadata.py "dist-setup/$ASSET"
           ls -la dist-setup
           # The installer downloads everything it installs: no ONNX Runtime, libtorch or CUDA inside or imported
           if grep -aq 'inference_session\.cc' "$exe"; then echo "::error::ONNX Runtime is linked into the installer"; exit 1; fi
@@ -191,10 +186,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: S_Glossarion-Setup-Windows
-          path: |
-            dist-setup/${{ env.ASSET }}
-            dist-setup/${{ env.ASSET }}.sha256.json
+          name: B_Glossarion-Setup-Windows
+          path: dist-setup/${{ env.ASSET }}
           if-no-files-found: error
           retention-days: 7
 
@@ -219,7 +212,7 @@ jobs:
       - name: Download the built files
         uses: actions/download-artifact@v8
         with:
-          pattern: S_Glossarion-Setup-*
+          pattern: B_Glossarion-Setup-*
           path: release-files
 
       # gh release view gate, then gh release upload --clobber (shared with build-mobile.yml / Flet Mini / Rust)
@@ -228,6 +221,5 @@ jobs:
         with:
           tag: ${{ github.ref_name }}
           files: |
-            S_Glossarion_Setup_v*.exe
-            S_Glossarion_Setup_v*.exe.sha256.json
+            B_Glossarion_Setup_v*.exe
           what: Glossarion Setup file

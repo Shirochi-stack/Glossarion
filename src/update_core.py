@@ -43,7 +43,9 @@ class UpdateCoreMixin:
     """Release checks without a GUI (see the module docstring for the host contract)."""
 
     # No minimum size: an update is any listed installer of this app (``_installable_asset_name``: never a json
-    # manifest or a .sha256.json sidecar) with a published SHA-256 and its exact published size.
+    # manifest or a .sha256.json sidecar) with a published SHA-256 and its exact published size. On GitHub that is
+    # the asset's own ``digest`` (GitHub releases carry no sidecars since v9.15.35); the GitLab mirror publishes a
+    # ``.sha256.json`` sidecar per file (.gitlab/*.py). Either one is enough (``_prepare_update_asset``).
 
     @classmethod
     def _eligible_update_asset(cls, asset):
@@ -195,9 +197,7 @@ class UpdateCoreMixin:
             return False
         if cls._is_rust_asset(asset_name):
             return False
-        # the setup installer (S_Glossarion_Setup_v<ver>.exe, docs/SETUP_INSTALLER_PLAN.md) installs an app; it is
-        # never an update for a running one
-        if re.sub(r'[\s.\-]+', '_', os.path.basename(name_lower)).startswith(('s_glossarion', 'glossarion_setup')):
+        if cls._is_setup_installer(asset_name):
             return False
         if cls._is_base_zip(asset_name):
             return True   # the Base folder build's own update (offered to a running Base app only: _offered_asset_name)
@@ -205,11 +205,23 @@ class UpdateCoreMixin:
             return False
         return True
 
+    @staticmethod
+    def _is_setup_installer(asset_name: str) -> bool:
+        """The setup installer (``B_Glossarion_Setup_v<ver>[_hotfixN].exe``, before v9.15.35 ``S_Glossarion_Setup_``,
+        docs/SETUP_INSTALLER_PLAN.md) installs an app; it is never an update for a running one."""
+        name = re.sub(r'[\s.\-]+', '_', os.path.basename(str(asset_name or '')).lower())
+        return name.startswith('s_glossarion') or 'glossarion_setup' in name
+
+    #: The Windows Base folder build (build-windows-base.yml): ``Glossarion_v<ver>[_hotfixN]_Lite.zip``; the
+    #: name before v9.15.35, ``B_Glossarion_Base_v<ver>[_hotfixN].zip``, is still read (no published release has it).
+    #: Never the Structured folder zip (``Glossarion_v<ver>.zip``), a Lite exe or a Linux zip.
+    _BASE_ZIP = re.compile(r'(?:glossarion_v\d+(?:\.\d+)*(?:_hotfix\d+)?_lite|b_glossarion_base_v\d+(?:\.\d+)*'
+                           r'(?:_hotfix\d+)?)\.zip', re.I)
+
     @classmethod
     def _is_base_zip(cls, asset_name: str) -> bool:
-        """``B_Glossarion_Base_v<ver>.zip``: the Windows Base folder build (build-windows-base.yml)."""
-        name = re.sub(r'[\s.\-]+', '_', os.path.basename(str(asset_name or '')).lower())
-        return name.startswith('b_glossarion_base') and str(asset_name).lower().endswith('.zip')
+        """``Glossarion_v<ver>[_hotfixN]_Lite.zip``: the Windows Base folder build (``_BASE_ZIP``)."""
+        return bool(cls._BASE_ZIP.fullmatch(os.path.basename(str(asset_name or ''))))
 
     def _running_variant(self) -> str:
         return str(getattr(self, '_build_variant', '') or '') or self._detect_build_variant()
@@ -224,9 +236,11 @@ class UpdateCoreMixin:
     @staticmethod
     def _asset_variant(asset_name: str) -> str:
         """The build variant a PySide release file carries (the Update dialog's label): OmegaLite,
-        SuperLite, TurboLite, NoCuda (Manga), Lite, Heavy (H_Glossarion Heavy), Base (B_Glossarion_Base, the
-        setup installer's folder build), Standard, else the file name."""
+        SuperLite, TurboLite, NoCuda (Manga), Lite, Heavy (H_Glossarion Heavy), Base (Glossarion_v<ver>_Lite.zip,
+        the setup installer's folder build), Standard, else the file name."""
         fname_lower = str(asset_name or '').lower()
+        if UpdateCoreMixin._is_base_zip(asset_name):
+            return "Base"   # before the 'lite' test: Glossarion_v<ver>_Lite.zip is the folder build, not the Lite exe
         if 'heavy' in fname_lower or fname_lower.startswith('h_'):
             return "Heavy"
         if 'glossarion_base' in fname_lower or fname_lower.startswith('b_'):
@@ -758,7 +772,7 @@ class UpdateCoreMixin:
 
     @classmethod
     def _base_update_plan(cls, update_zip, current_exe, pid):
-        """The Base folder build (``B_Glossarion_Base_v<ver>.zip``: one top folder holding the exe, ``_internal`` and
+        """The Base folder build (``Glossarion_v<ver>_Lite.zip``: one top folder holding the exe, ``_internal`` and
         the bundled package manifest) updating itself in place. The verified zip is unpacked into a staging folder
         inside the app folder (same drive, so each swap is a rename) and the hand-off script
         (``update_glossarion.bat`` beside the exe) is written. Once this process (``pid``) has exited it moves each

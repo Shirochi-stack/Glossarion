@@ -182,7 +182,8 @@ def test_workflow_builds_tests_and_uploads_the_base():
     assert "pyinstaller --clean -y translator_Base.spec" in text
     assert "pip install -r requirements-base.txt" in text
     assert "build_packages_manifest.py --target $env:PACKAGES_TARGET --base" in text
-    assert "tools/generate_update_metadata.py $manifest" in text
+    assert "generate_update_metadata.py" not in text   # no .sha256.json sidecars: GitHub's asset digest
+    assert 'Glossarion_v$version${hf}_Lite.zip' in text
     assert "tools/base_package_test.py run" in text
     assert text.index("Compress-Archive") < text.index("base_package_test.py run")  # zipped before any install
     assert wf["env"]["PACKAGES_TARGET"] == "cp312-win_amd64"
@@ -190,12 +191,46 @@ def test_workflow_builds_tests_and_uploads_the_base():
     cpu = [p.id for p in runtime_packages.CATALOG if not p.locked and not p.delegate and p.id != "gpu"]
     assert wf["env"]["CPU_PACKAGES"].split() == cpu
     uploads = {s["with"]["name"]: s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact")}
-    assert set(uploads) == {"B_Glossarion-Base-Windows", "Glossarion-packages-manifest-cp312-win_amd64",
+    assert set(uploads) == {"Glossarion-Lite-Windows", "Glossarion-packages-manifest-cp312-win_amd64",
                             "base-package-test-records"}
-    assert uploads["B_Glossarion-Base-Windows"]["with"]["path"] == "release-files/B_Glossarion_Base_*.zip"
+    assert uploads["Glossarion-Lite-Windows"]["with"]["path"] == "release-files/Glossarion_v*_Lite.zip"
     assert uploads["base-package-test-records"]["if"] == "always()"
     assert wf["permissions"] == {"contents": "read"}
     assert "release create" not in WORKFLOW.read_text(encoding="utf-8")
+
+
+def test_release_job_attaches_the_lite_zip_and_manifest_without_sidecars():
+    import fnmatch
+    import yaml
+    wf = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = wf["jobs"]["update-release"]["steps"]
+    attach = next(s for s in steps if s.get("uses") == "./.github/actions/update-tag-release")
+    patterns = attach["with"]["files"].split()
+    assert patterns == ["Glossarion_v*_Lite.zip", "Glossarion_packages_manifest_*.json"]
+    assert attach["with"]["exclude"] == "*.sha256.json"
+    download = next(s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact"))
+    assert download["with"]["pattern"] == "{Glossarion-Lite-Windows,Glossarion-packages-manifest-cp312-win_amd64}"
+
+    def uploaded(name):
+        return (any(fnmatch.fnmatchcase(name, p) for p in patterns)
+                and not fnmatch.fnmatchcase(name, attach["with"]["exclude"]))
+    assert uploaded("Glossarion_v9.15.35_Lite.zip") and uploaded("Glossarion_v9.15.35_hotfix2_Lite.zip")
+    assert uploaded("Glossarion_packages_manifest_cp312-win_amd64.json")
+    for name in ("Glossarion_v9.15.35_Lite.zip.sha256.json", "Glossarion_packages_manifest_cp312-win_amd64.json.sha256.json",
+                 "Glossarion_packages_base_cp312-win_amd64.txt", "Glossarion_v9.15.35.zip"):
+        assert not uploaded(name), name
+
+
+def test_setup_workflow_names_the_installer_b_glossarion_setup_without_a_sidecar():
+    import yaml
+    path = ROOT / ".github" / "workflows" / "build-setup.yml"
+    text = path.read_text(encoding="utf-8")
+    wf = yaml.safe_load(text)
+    assert 'echo "asset=B_Glossarion_Setup_v${version}${hf}.exe"' in wf["jobs"]["prepare"]["steps"][1]["run"]
+    assert "generate_update_metadata.py" not in text and ".sha256.json" not in text.split("\nname:", 1)[1]
+    assert "S_Glossarion" not in text
+    attach = next(s for s in wf["jobs"]["update-release"]["steps"] if s.get("uses") == "./.github/actions/update-tag-release")
+    assert attach["with"]["files"].split() == ["B_Glossarion_Setup_v*.exe"]
 
 
 def test_workflow_runs_only_when_its_files_change():
@@ -219,7 +254,7 @@ def test_flet_mini_workflow_generates_the_cp313_manifest():
     assert names.index("Build, check, smoke-run and package") < names.index(step["name"])
     assert "base_package_test.py pins src/mobile/build/site-packages" in step["run"]
     assert "build_packages_manifest.py --target cp313-win_amd64 --base" in step["run"]
-    assert "generate_update_metadata.py" in step["run"]
+    assert "generate_update_metadata.py" not in step["run"]   # no sidecar: GitHub's asset digest
 
 
 # ---- tools/base_package_test.py ------------------------------------------------------------------------------------

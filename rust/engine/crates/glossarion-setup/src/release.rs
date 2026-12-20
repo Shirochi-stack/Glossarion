@@ -1,7 +1,8 @@
 //! Finding the release and each app's file, and the checksum rule of `update_core.py`
 //! (`_prepare_update_asset`): a file is only downloaded when the release publishes its exact size and
 //! SHA-256, through GitHub's `digest` and/or the `<file>.sha256.json` sidecar (schema 1, same tag, same
-//! name, same size). No checksum, no download.
+//! name, same size). No checksum, no download. GitHub releases carry no sidecars since v9.15.35 (the
+//! digest is enough); the GitLab mirror and older releases still have them.
 //!
 //! Test overrides (never set by users): `--feed URL` reads `releases.json` (or `latest.json`) under a
 //! loopback `http://127.0.0.1:PORT/` instead of the GitHub API, and `--release-tag vX.Y.Z` picks that
@@ -120,10 +121,14 @@ fn numbered(name: &str, prefix: &str, suffix: &str) -> Option<(String, u32)> {
     Some((version.to_string(), hotfix))
 }
 
-/// The (version, hotfix) of `name` when it is `app`'s Windows file.
+/// The (version, hotfix) of `name` when it is `app`'s Windows file. PySide6: the Base folder build
+/// `Glossarion_v<ver>[_hotfixN]_Lite.zip` (never the Structured `Glossarion_v<ver>.zip` or the one-file Lite
+/// exe); its name before v9.15.35, `B_Glossarion_Base_v<ver>[_hotfixN].zip`, is still read.
 pub fn parse_app_asset(name: &str, app: AppId) -> Option<(String, u32)> {
     match app {
-        AppId::Pyside6 => numbered(name, "B_Glossarion_Base_v", ".zip"),
+        AppId::Pyside6 => {
+            numbered(name, "Glossarion_v", "_Lite.zip").or_else(|| numbered(name, "B_Glossarion_Base_v", ".zip"))
+        }
         AppId::Flet => numbered(name, "X_Glossarion_Flet_Mini_v", "_Windows_x64.zip"),
         AppId::Rust => {
             let p = glossarion_update::parse_asset_name(name)?;
@@ -287,31 +292,60 @@ mod tests {
         let r = release(
             "v9.15.35",
             &[
-                "B_Glossarion_Base_v9.15.35.zip",
-                "B_Glossarion_Base_v9.15.35_hotfix2.zip",
-                "B_Glossarion_Base_v9.15.35_hotfix10.zip",
-                "B_Glossarion_Base_v9.15.35.zip.sha256.json",
+                "B_Glossarion_Setup_v9.15.35.exe",
+                "Glossarion_v9.15.35_Lite.zip",
+                "Glossarion_v9.15.35_hotfix2_Lite.zip",
+                "Glossarion_v9.15.35_hotfix10_Lite.zip",
+                "Glossarion_v9.15.35_Lite.zip.sha256.json",
+                "Glossarion_v9.15.35.zip",
+                "L_Glossarion_Lite.v9.15.35.exe",
                 "X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip",
                 "X_Glossarion_Flet_Mini_v9.15.35_Linux.zip",
                 "R_Glossarion_Rust_v9.15.35_Windows_x64.zip",
                 "R_Glossarion_Rust_v9.15.35_MAC.dmg",
                 "Glossarion_v9.15.35.exe",
-                "B_Glossarion_Base_v9.15.99.zip",
+                "Glossarion_v9.15.99_Lite.zip",
             ],
         );
-        assert_eq!(app_asset(&r, AppId::Pyside6).unwrap().name, "B_Glossarion_Base_v9.15.35_hotfix10.zip");
+        assert_eq!(app_asset(&r, AppId::Pyside6).unwrap().name, "Glossarion_v9.15.35_hotfix10_Lite.zip");
         assert_eq!(app_asset(&r, AppId::Flet).unwrap().name, "X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip");
         assert_eq!(app_asset(&r, AppId::Rust).unwrap().name, "R_Glossarion_Rust_v9.15.35_Windows_x64.zip");
-        let none = release("v9.15.35", &["Glossarion_v9.15.35.exe"]);
+        // the Structured folder zip, the one-file Lite exe, the setup exe and the TurboLite exe are no app file
+        let none = release(
+            "v9.15.35",
+            &[
+                "Glossarion_v9.15.35.exe",
+                "Glossarion_v9.15.35.zip",
+                "L_Glossarion_Lite.v9.15.35.exe",
+                "L_Glossarion_TurboLite.v9.15.35.exe",
+                "B_Glossarion_Setup_v9.15.35.exe",
+                "Glossarion_v9.15.35_hotfix_Lite.zip",
+                "Glossarion_v9.15.35_Lite_Linux.zip",
+            ],
+        );
         assert!(AppId::ALL.iter().all(|a| app_asset(&none, *a).is_none()));
     }
 
     #[test]
+    fn the_lite_zip_name_and_the_old_base_name_both_parse() {
+        let p = |n| parse_app_asset(n, AppId::Pyside6);
+        assert_eq!(p("Glossarion_v9.15.35_Lite.zip"), Some(("9.15.35".into(), 0)));
+        assert_eq!(p("Glossarion_v9.15.35_hotfix3_Lite.zip"), Some(("9.15.35".into(), 3)));
+        assert_eq!(p("B_Glossarion_Base_v9.15.35.zip"), Some(("9.15.35".into(), 0)));
+        assert_eq!(p("B_Glossarion_Base_v9.15.35_hotfix1.zip"), Some(("9.15.35".into(), 1)));
+        for not_it in ["Glossarion_v9.15.35.zip", "Glossarion_v9.15.35_Lite.zip.sha256.json", "B_Glossarion_Setup_v9.15.35.exe"] {
+            assert_eq!(p(not_it), None, "{not_it}");
+        }
+        assert_eq!(parse_app_asset("Glossarion_v9.15.35_Lite.zip", AppId::Flet), None);
+        assert_eq!(parse_app_asset("Glossarion_v9.15.35_Lite.zip", AppId::Rust), None);
+    }
+
+    #[test]
     fn the_newest_release_with_an_app_file_wins_unless_a_tag_is_named() {
-        let mut draft = release("v9.15.37", &["B_Glossarion_Base_v9.15.37.zip"]);
+        let mut draft = release("v9.15.37", &["Glossarion_v9.15.37_Lite.zip"]);
         draft.draft = true;
         let empty = release("v9.15.36", &["Glossarion_v9.15.36.exe"]);
-        let good = release("v9.15.35", &["B_Glossarion_Base_v9.15.35.zip"]);
+        let good = release("v9.15.35", &["Glossarion_v9.15.35_Lite.zip"]);
         let old = release("v9.15.30", &["B_Glossarion_Base_v9.15.30.zip"]);
         let all = vec![draft, empty, good, old];
         assert_eq!(pick_release(&all, None).unwrap().tag_name, "v9.15.35");
@@ -328,17 +362,22 @@ mod tests {
     #[test]
     fn the_checksum_rule_is_update_cores() {
         let hash = "ab".repeat(32);
-        let r = release("v9.15.35", &["B_Glossarion_Base_v9.15.35.zip"]);
-        let name = "B_Glossarion_Base_v9.15.35.zip";
+        let r = release("v9.15.35", &["Glossarion_v9.15.35_Lite.zip"]);
+        let name = "Glossarion_v9.15.35_Lite.zip";
         let a = &r.assets[0];
         let ok = verify_metadata(&Feed::Github, &r, a, Some(&sidecar("v9.15.35", name, 10, &hash))).unwrap();
         assert_eq!((ok.size, ok.sha256.as_str()), (10, hash.as_str()));
         // no checksum anywhere: blocked
         assert!(verify_metadata(&Feed::Github, &r, a, None).unwrap_err().contains("no published SHA-256"));
-        // GitHub's own digest is enough
+        // GitHub's own digest is enough (GitHub releases carry no sidecars since v9.15.35)
         let mut d = a.clone();
-        d.digest = Some(format!("sha256:{hash}"));
-        assert!(verify_metadata(&Feed::Github, &r, &d, None).is_ok());
+        d.digest = Some(format!("sha256:{}", hash.to_ascii_uppercase()));
+        let by_digest = verify_metadata(&Feed::Github, &r, &d, None).unwrap();
+        assert_eq!((by_digest.size, by_digest.sha256.as_str()), (10, hash.as_str()));
+        // a digest without a size is still refused
+        let mut sizeless = d.clone();
+        sizeless.size = 0;
+        assert!(verify_metadata(&Feed::Github, &r, &sizeless, None).unwrap_err().contains("exact published size"));
         // a sidecar that disagrees with it, the tag, the name or the size is refused
         let other = "cd".repeat(32);
         assert!(verify_metadata(&Feed::Github, &r, &d, Some(&sidecar("v9.15.35", name, 10, &other))).is_err());
@@ -349,7 +388,7 @@ mod tests {
         assert!(verify_metadata(&Feed::Github, &r, a, Some(b"not json")).is_err());
         // a file from elsewhere or with a path in its name is refused
         let mut foreign = a.clone();
-        foreign.browser_download_url = "https://evil.example/B_Glossarion_Base_v9.15.35.zip".into();
+        foreign.browser_download_url = "https://evil.example/Glossarion_v9.15.35_Lite.zip".into();
         assert!(verify_metadata(&Feed::Github, &r, &foreign, Some(&sidecar("v9.15.35", name, 10, &hash))).is_err());
         let mut slashed = a.clone();
         slashed.name = "../x.zip".into();

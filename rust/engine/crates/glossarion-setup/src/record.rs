@@ -192,7 +192,7 @@ mod tests {
             app: AppId::Pyside6,
             version: "9.15.35".into(),
             tag: "v9.15.35".into(),
-            asset: "B_Glossarion_Base_v9.15.35.zip".into(),
+            asset: "Glossarion_v9.15.35_Lite.zip".into(),
             exe: "Glossarion.exe".into(),
             packages: vec!["manga".into()],
             shortcuts,

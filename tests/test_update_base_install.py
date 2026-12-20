@@ -1,4 +1,4 @@
-"""The Base folder build (B_Glossarion_Base_v<ver>.zip, build-windows-base.yml) updating itself in place:
+"""The Base folder build (Glossarion_v<ver>_Lite.zip, build-windows-base.yml) updating itself in place:
 update_core stages the verified zip and writes the Windows hand-off; the swap runs for real under cmd on Windows."""
 import os
 from pathlib import Path
@@ -48,7 +48,7 @@ def _installed(tmp_path):
 
 def test_plan_swaps_program_files_only_and_the_exe_last(tmp_path):
     app = _installed(tmp_path)
-    update = _zip(tmp_path / 'B_Glossarion_Base_v9.16.0.zip',
+    update = _zip(tmp_path / 'Glossarion_v9.16.0_Lite.zip',
                   _new_build(**{'packages/should_not_ship.txt': b'x', 'config.json': b'{"overwrite": 1}'}))
     plan = UpdateCoreMixin._base_update_plan(str(update), str(app / OLD_EXE), 4242)
     targets = [os.path.basename(t) for _s, t in plan['swaps']]
@@ -70,7 +70,7 @@ def test_plan_swaps_program_files_only_and_the_exe_last(tmp_path):
 ])
 def test_plan_refuses_a_zip_that_is_not_a_base_build(tmp_path, members, why):
     app = _installed(tmp_path)
-    update = _zip(tmp_path / 'B_Glossarion_Base_v9.16.0.zip', members)
+    update = _zip(tmp_path / 'Glossarion_v9.16.0_Lite.zip', members)
     with pytest.raises(UpdateVerificationError, match=why):
         UpdateCoreMixin._base_update_plan(str(update), str(app / OLD_EXE), 4242)
     assert [p for p in app.iterdir() if p.name.startswith('.glossarion-update-')] == []
@@ -80,7 +80,7 @@ def test_plan_refuses_a_zip_that_is_not_a_base_build(tmp_path, members, why):
 @pytest.mark.skipif(os.name != 'nt', reason='the Base build and its hand-off are Windows batch')
 def test_real_handoff_replaces_the_program_and_keeps_packages_and_settings(tmp_path):
     app = _installed(tmp_path)
-    update = _zip(tmp_path / 'B_Glossarion_Base_v9.16.0.zip', _new_build())
+    update = _zip(tmp_path / 'Glossarion_v9.16.0_Lite.zip', _new_build())
     shutil_zip = app / update.name
     shutil_zip.write_bytes(update.read_bytes())   # the app downloads the zip beside its exe
     plan = UpdateCoreMixin._base_update_plan(str(shutil_zip), str(app / OLD_EXE), 4_000_000)
@@ -106,10 +106,15 @@ def test_setup_install_record_follows_the_new_exe_name(tmp_path):
     record = {'schema_version': 1, 'app': 'pyside6', 'version': '9.15.0', 'tag': 'v9.15.0',
               'asset': 'B_Glossarion_Base_v9.15.0.zip', 'exe': OLD_EXE, 'packages': ['manga'], 'shortcuts': [str(app / 'gone.lnk')]}
     (app / 'glossarion_install.json').write_text(json.dumps(record), encoding='utf-8')
-    UpdateCoreMixin._repoint_setup_install(str(app), str(app / NEW_EXE), 'B_Glossarion_Base_v9.16.0.zip')
+    UpdateCoreMixin._repoint_setup_install(str(app), str(app / NEW_EXE), 'Glossarion_v9.16.0_Lite.zip')
     after = json.loads((app / 'glossarion_install.json').read_text(encoding='utf-8'))
     assert (after['exe'], after['version'], after['tag']) == (NEW_EXE, '9.16.0', 'v9.16.0')
+    assert after['asset'] == 'Glossarion_v9.16.0_Lite.zip'
     assert after['packages'] == ['manga']
+    # a hotfix zip keeps the release's version (the _hotfixN comes after it)
+    UpdateCoreMixin._repoint_setup_install(str(app), str(app / NEW_EXE), 'Glossarion_v9.16.1_hotfix2_Lite.zip')
+    after = json.loads((app / 'glossarion_install.json').read_text(encoding='utf-8'))
+    assert (after['version'], after['tag'], after['asset']) == ('9.16.1', 'v9.16.1', 'Glossarion_v9.16.1_hotfix2_Lite.zip')
     # no record (not made by the installer): nothing is created
     other = tmp_path / 'Other'
     other.mkdir()

@@ -62,7 +62,7 @@ SPEC_APP_NAMES = {
     "translator_lite_mac_intel_NoCuda.spec": f"N_Glossarion_NoCuda_{VERSION_TAG}_MAC_Intel",
     "translator_NoCuda.spec": f"N_Glossarion_NoCuda {VERSION_TAG}",
     "translator_TurboLite.spec": f"L_Glossarion_TurboLite {VERSION_TAG}",
-    # Folder build for the setup installer; released zipped as B_Glossarion_Base_<tag>.zip
+    # Folder build for the setup installer; released zipped as Glossarion_<tag>_Lite.zip
     "translator_Base.spec": f"Glossarion_Base_{VERSION_TAG}",
 }
 

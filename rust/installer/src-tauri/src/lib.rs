@@ -1,4 +1,4 @@
-//! Glossarion Setup (S_Glossarion_Setup_v<ver>.exe): the window over the `glossarion-setup` crate. The
+//! Glossarion Setup (B_Glossarion_Setup_v<ver>.exe): the window over the `glossarion-setup` crate. The
 //! commands below are all the screens call; the install logic, its checks and its tests live in the crate.
 //!
 //! Command line (the first two are for tests, never needed by users):

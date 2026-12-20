@@ -1980,7 +1980,7 @@ else:
 Build (from src):
     py -3.12 -m PyInstaller --clean -y translator_Base.spec
 Output: dist/Glossarion_Base_v<ver>/ (the exe and _internal/) and dist/Glossarion_packages_base_cp312-win_amd64.txt.
-The release ships the folder zipped as B_Glossarion_Base_v<ver>.zip (.github/workflows/build-windows-base.yml, which
+The release ships the folder zipped as Glossarion_v<ver>_Lite.zip (.github/workflows/build-windows-base.yml, which
 also builds the package manifest against the pins file, installs the CPU packages into the built app and runs its
 --package-selftest).
 

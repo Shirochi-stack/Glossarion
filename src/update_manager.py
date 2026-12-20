@@ -1889,7 +1889,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
                         and self._asset_platform(a['name']) == 'linux'])
         if self._running_variant() == 'Base':   # a Base app is offered its own zip only
             return len([a for a in assets if self._offered_asset_name(a['name'])])
-        # the setup installer (S_Glossarion_Setup_*.exe) is no update file, so it is not a choice either
+        # the setup installer (B_Glossarion_Setup_*.exe, earlier S_Glossarion_Setup_*.exe) is no update file, so it is not a choice either
         return len([a for a in assets if a['name'].lower().endswith(('.exe', '.dmg'))
                     and self._installable_asset_name(a['name'])])
 
@@ -1911,7 +1911,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
         os._exit(0)
 
     def _install_base_update(self, update_file):
-        """Frozen Windows Base build: the verified B_Glossarion_Base zip replaces the program files of this app folder
+        """Frozen Windows Base build: the verified Glossarion_v<ver>_Lite.zip replaces the program files of this app folder
         (packages and config.json stay). update_core stages it and writes the hand-off script; it runs detached
         once this process exits (swap each entry, remove the old exe and the zip, start the new exe). The
         installed packages the new release's manifest changed show as "Update" in the Packages tab on the next start."""

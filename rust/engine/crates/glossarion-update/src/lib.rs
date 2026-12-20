@@ -569,6 +569,11 @@ mod tests {
             "R_Glossarion_Rust_v9.15.30_hotfix_Linux.zip",
             "R_Glossarion_Rust_vX_Linux.zip",
             "R_Glossarion_Rust_v9.15.30_Linux.zip.sha256",
+            // the setup installer and the PySide6 Base folder build are never the Rust app's update
+            "B_Glossarion_Setup_v9.15.30.exe",
+            "S_Glossarion_Setup_v9.15.30.exe",
+            "Glossarion_v9.15.30_Lite.zip",
+            "Glossarion_v9.15.30.zip",
         ] {
             assert_eq!(parse_asset_name(other), None, "{other}");
         }

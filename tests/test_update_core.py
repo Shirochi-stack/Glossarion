@@ -74,21 +74,85 @@ def test_no_minimum_update_size_is_left():
 
 @pytest.mark.parametrize('name,variant', [('H_Glossarion_Heavy_v9.16.0.exe', 'Heavy'),
     ('H_Glossarion Heavy v9.16.0.exe', 'Heavy'), ('Glossarion_v9.16.0.exe', 'Standard'),
-    ('N_Glossarion_NoCuda_v9.16.0.exe', 'NoCuda (Manga)'), ('B_Glossarion_Base_v9.16.0.zip', 'Base'),
-    ('Glossarion_Base_v9.16.0.exe', 'Base')])
+    ('N_Glossarion_NoCuda_v9.16.0.exe', 'NoCuda (Manga)'), ('Glossarion_v9.16.0_Lite.zip', 'Base'),
+    ('Glossarion_v9.16.0_hotfix2_Lite.zip', 'Base'), ('B_Glossarion_Base_v9.16.0.zip', 'Base'),
+    ('Glossarion_Base_v9.16.0.exe', 'Base'), ('L_Glossarion_Lite.v9.16.0.exe', 'Lite'),
+    ('L_Glossarion_TurboLite.v9.16.0.exe', 'TurboLite')])
 def test_heavy_release_files_are_their_own_variant(name, variant):
     assert UpdateCoreMixin._asset_variant(name) == variant
 
 
-@pytest.mark.parametrize('name', ['S_Glossarion_Setup_v9.16.0.exe', 'Glossarion_Setup_v9.16.0.exe',
+@pytest.mark.parametrize('name', ['B_Glossarion_Setup_v9.16.0.exe', 'B_Glossarion_Setup_v9.16.0_hotfix1.exe',
+                                  'S_Glossarion_Setup_v9.16.0.exe', 'Glossarion_Setup_v9.16.0.exe',
                                   'Glossarion_packages_manifest_cp312-win_amd64.json',
-                                  'Glossarion_v9.16.0.exe.sha256.json'])
+                                  'Glossarion_v9.16.0.exe.sha256.json', 'Glossarion_v9.16.0_Lite.zip.sha256.json'])
 def test_setup_installer_and_manifests_are_never_updates(name):
     assert not UpdateCoreMixin._eligible_update_asset({'name': name, 'size': 10_000_000})
 
 
+@pytest.mark.parametrize('name,is_base', [
+    ('Glossarion_v9.15.35_Lite.zip', True), ('Glossarion_v9.15.35_hotfix2_Lite.zip', True),
+    ('glossarion_v9.15.35_lite.zip', True), ('B_Glossarion_Base_v9.15.35.zip', True),   # the pre-v9.15.35 name
+    ('B_Glossarion_Base_v9.15.35_hotfix1.zip', True),
+    ('Glossarion_v9.15.35.zip', False),                     # the Structured full folder build
+    ('L_Glossarion_Lite.v9.15.35.exe', False), ('L_Glossarion_Lite v9.15.35.exe', False),
+    ('L_Glossarion_TurboLite.v9.15.35.exe', False), ('Glossarion_v9.15.35_TurboLite.zip', False),
+    ('Z_Glossarion_Lite_v9.15.35_Linux.zip', False), ('Glossarion_v9.15.35_Lite_Linux.zip', False),
+    ('X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip', False), ('R_Glossarion_Rust_v9.15.35_Windows_x64.zip', False),
+    ('Glossarion_v9.15.35_Lite.zip.sha256.json', False), ('Glossarion_v9.15.35_hotfix_Lite.zip', False),
+    ('B_Glossarion_Setup_v9.15.35.exe', False)])
+def test_the_lite_zip_is_the_base_folder_build_and_nothing_else(name, is_base):
+    assert UpdateCoreMixin._is_base_zip(name) is is_base
+
+
+# One Windows release as it ships from v9.15.35 (GitHub turns spaces into dots), no sidecars
+V35_ASSETS = ['B_Glossarion_Setup_v9.15.35.exe', 'Glossarion.v9.15.35.exe', 'Glossarion_v9.15.35.zip',
+              'Glossarion_v9.15.35_Lite.zip', 'H_Glossarion.Heavy.v9.15.35.exe', 'L_Glossarion_Lite.v9.15.35.exe',
+              'L_Glossarion_TurboLite.v9.15.35.exe', 'N_Glossarion_NoCuda.v9.15.35.exe',
+              'X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip', 'R_Glossarion_Rust_v9.15.35_Windows_x64.zip',
+              'Glossarion_packages_manifest_cp312-win_amd64.json', 'Z_Glossarion_v9.15.35_Linux.zip']
+
+
+@pytest.mark.parametrize('variant,picked', [('Base', 'Glossarion_v9.15.35_Lite.zip'),
+    ('Lite', 'L_Glossarion_Lite.v9.15.35.exe'), ('TurboLite', 'L_Glossarion_TurboLite.v9.15.35.exe'),
+    ('Standard', 'Glossarion.v9.15.35.exe'), ('Heavy', 'H_Glossarion.Heavy.v9.15.35.exe'),
+    ('NoCuda', 'N_Glossarion_NoCuda.v9.15.35.exe')])
+def test_each_running_build_is_offered_its_own_file_of_the_new_release(variant, picked):
+    class Checker(UpdateCoreMixin):
+        _detect_platform = staticmethod(lambda: 'windows')
+        _detect_arch = staticmethod(lambda: 'x64')
+    checker = Checker()
+    checker._build_variant = variant
+    release = {'assets': [{'name': n, 'size': 1_000_000} for n in V35_ASSETS]}
+    assert checker._pick_update_asset(release)['name'] == picked
+    offered = [n for n in V35_ASSETS if checker._compatible_update_asset({'name': n})]
+    if variant == 'Base':
+        assert offered == ['Glossarion_v9.15.35_Lite.zip']   # never an exe that would half-replace its folder
+    else:
+        assert 'Glossarion_v9.15.35_Lite.zip' not in offered and picked in offered
+    for never in ('B_Glossarion_Setup_v9.15.35.exe', 'Glossarion_v9.15.35.zip', 'Glossarion_packages_manifest_cp312-win_amd64.json',
+                  'X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip', 'R_Glossarion_Rust_v9.15.35_Windows_x64.zip'):
+        assert never not in offered
+
+
+def test_a_github_digest_without_a_sidecar_verifies_the_lite_zip():
+    """GitHub releases carry no .sha256.json sidecars from v9.15.35: the asset's own digest and size are enough."""
+    checker = HeadlessUpdateChecker(SimpleNamespace(config={}, save_config=lambda **kw: None), '9.15.34',
+                                    build_variant='Base')
+    name, digest = 'Glossarion_v9.15.35_Lite.zip', 'ab' * 32
+    url = 'https://github.com/Shirochi-stack/Glossarion/releases/download/v9.15.35/' + name
+    asset = {'name': name, 'size': 134_000_000, 'digest': 'sha256:' + digest.upper(), 'browser_download_url': url}
+    release = {'tag_name': 'v9.15.35', '_provider': 'github', 'assets': [asset]}
+    prepared = checker._prepare_update_asset(asset, release)
+    assert (prepared['_sha256'], prepared['size']) == (digest, 134_000_000)
+    # neither a digest nor a sidecar: still blocked
+    bare = {k: v for k, v in asset.items() if k != 'digest'}
+    with pytest.raises(Exception, match='no published SHA-256'):
+        checker._prepare_update_asset(bare, {**release, 'assets': [bare]})
+
+
 def test_base_zip_is_an_update_for_a_running_base_app_only(monkeypatch):
-    zip_asset = {'name': 'B_Glossarion_Base_v9.16.0.zip', 'size': 134_000_000}
+    zip_asset = {'name': 'Glossarion_v9.16.0_Lite.zip', 'size': 134_000_000}
     assert UpdateCoreMixin._eligible_update_asset(zip_asset)
     assert UpdateCoreMixin._asset_platform(zip_asset['name']) == 'windows'
 
@@ -97,7 +161,7 @@ def test_base_zip_is_an_update_for_a_running_base_app_only(monkeypatch):
             self._build_variant = variant
         _detect_platform = staticmethod(lambda: 'windows')
         _detect_arch = staticmethod(lambda: 'x64')
-    names = ['B_Glossarion_Base_v9.16.0.zip', 'Glossarion_v9.16.0.exe', 'N_Glossarion_NoCuda_v9.16.0.exe']
+    names = ['Glossarion_v9.16.0_Lite.zip', 'Glossarion_v9.16.0.exe', 'N_Glossarion_NoCuda_v9.16.0.exe']
     release = {'assets': [{'name': n, 'size': 1_000_000} for n in names]}
     base, standard = Checker('Base'), Checker('Standard')
     assert [n for n in names if base._compatible_update_asset({'name': n})] == names[:1]
@@ -108,7 +172,8 @@ def test_base_zip_is_an_update_for_a_running_base_app_only(monkeypatch):
 
 @pytest.mark.parametrize('exe,variant', [(r'C:\Apps\H_Glossarion Heavy v9.16.0.exe', 'Heavy'),
     (r'C:\Users\me\AppData\Local\Glossarion\Glossarion_Base_v9.16.0.exe', 'Base'),
-    (r'C:\Apps\Glossarion v9.16.0.exe', 'Standard')])
+    (r'C:\Apps\Glossarion v9.16.0.exe', 'Standard'), (r'C:\Apps\L_Glossarion_Lite v9.16.0.exe', 'Lite'),
+    (r'C:\Apps\L_Glossarion_TurboLite v9.16.0.exe', 'TurboLite')])
 def test_running_heavy_build_is_detected(monkeypatch, exe, variant):
     monkeypatch.setattr(sys, 'frozen', True, raising=False)
     monkeypatch.setattr(sys, 'executable', exe)

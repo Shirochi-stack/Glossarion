@@ -1,5 +1,5 @@
 //! The install end to end against a fake release feed: a local HTTP server that serves releases.json, the
-//! files, the `.sha256.json` sidecars, honours Range requests and can cut a download in half. The
+//! files with GitHub-style digests (or `.sha256.json` sidecars), honours Range requests and can cut a download in half. The
 //! "installed app" is a tiny exe compiled by the test (tests/fixtures/fake_glossarion.rs) that answers
 //! `--package-install` like the real one.
 
@@ -134,10 +134,21 @@ async fn file(State(s): State<Arc<Srv>>, AxPath((tag, fname)): AxPath<(String, S
     rb.body(Body::from_stream(stream)).unwrap()
 }
 
+/// How the feed publishes a file's SHA-256.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chk {
+    /// GitHub's asset `digest` only (GitHub releases since v9.15.35: no sidecars)
+    Digest,
+    /// a `<file>.sha256.json` sidecar only (the GitLab mirror, older releases)
+    Sidecar,
+    /// neither
+    Nothing,
+}
+
 struct Rel {
     tag: &'static str,
-    /// (file name, bytes, with sidecar)
-    files: Vec<(String, Vec<u8>, bool)>,
+    /// (file name, bytes, how its checksum is published)
+    files: Vec<(String, Vec<u8>, Chk)>,
 }
 
 struct Feeder {
@@ -156,11 +167,15 @@ async fn serve_with(releases: Vec<Rel>, cut_once: Option<&str>, slow: bool, corr
     let mut json = Vec::new();
     for r in &releases {
         let mut assets = Vec::new();
-        for (name, bytes, side) in &r.files {
+        for (name, bytes, chk) in &r.files {
             let key = format!("{}__{}", r.tag, name);
             files.insert(key.clone(), bytes.clone());
-            assets.push(serde_json::json!({"name": name, "size": bytes.len(), "browser_download_url": format!("{base}dl/{}/{name}", r.tag)}));
-            if *side {
+            let mut asset = serde_json::json!({"name": name, "size": bytes.len(), "browser_download_url": format!("{base}dl/{}/{name}", r.tag)});
+            if *chk == Chk::Digest {
+                asset["digest"] = serde_json::json!(format!("sha256:{}", sha(bytes)));
+            }
+            assets.push(asset);
+            if *chk == Chk::Sidecar {
                 let sc = serde_json::to_vec(&serde_json::json!({"schema_version": 1, "tag": r.tag, "name": name, "size": bytes.len(), "sha256": sha(bytes)})).unwrap();
                 let sname = format!("{name}.sha256.json");
                 let skey = format!("{}__{}", r.tag, sname);
@@ -199,19 +214,32 @@ fn manifest_json() -> Vec<u8> {
     .unwrap()
 }
 
-const BASE_ZIP: &str = "B_Glossarion_Base_v9.15.35.zip";
+const BASE_ZIP: &str = "Glossarion_v9.15.35_Lite.zip";
 const MANIFEST: &str = "Glossarion_packages_manifest_cp312-win_amd64.json";
 
+/// A release as GitHub serves it from v9.15.35: the asset digests, no sidecars, the setup exe and the
+/// Structured / one-file builds beside the app files.
 fn pyside_release(tag: &'static str, filler: usize) -> Rel {
     Rel {
         tag,
         files: vec![
-            (BASE_ZIP.to_string(), app_zip("Glossarion_Base_v9.15.35", "Glossarion.exe", filler), true),
-            (MANIFEST.to_string(), manifest_json(), true),
-            ("X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip".to_string(), app_zip("Flet_Mini", "Glossarion Flet Mini.exe", 1000), true),
-            ("R_Glossarion_Rust_v9.15.35_Windows_x64.zip".to_string(), app_zip("Glossarion_Rust", "glossarion-rust.exe", 1000), true),
+            (BASE_ZIP.to_string(), app_zip("Glossarion_Base_v9.15.35", "Glossarion.exe", filler), Chk::Digest),
+            (MANIFEST.to_string(), manifest_json(), Chk::Digest),
+            ("X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip".to_string(), app_zip("Flet_Mini", "Glossarion Flet Mini.exe", 1000), Chk::Digest),
+            ("R_Glossarion_Rust_v9.15.35_Windows_x64.zip".to_string(), app_zip("Glossarion_Rust", "glossarion-rust.exe", 1000), Chk::Digest),
+            ("B_Glossarion_Setup_v9.15.35.exe".to_string(), b"setup".to_vec(), Chk::Digest),
+            ("Glossarion_v9.15.35.zip".to_string(), app_zip("Glossarion_v9.15.35", "Glossarion v9.15.35.exe", 1000), Chk::Digest),
+            ("L_Glossarion_Lite.v9.15.35.exe".to_string(), b"lite".to_vec(), Chk::Digest),
         ],
     }
+}
+
+/// The same files with `.sha256.json` sidecars and no digests (the GitLab mirror, releases before v9.15.35).
+fn with_sidecars(mut rel: Rel) -> Rel {
+    for f in &mut rel.files {
+        f.2 = Chk::Sidecar;
+    }
+    rel
 }
 
 struct Sandbox {
@@ -325,7 +353,7 @@ async fn the_apps_package_error_reaches_the_screen_and_a_first_install_leaves_no
 
 #[tokio::test]
 async fn a_checksum_mismatch_is_refused_and_nothing_is_kept() {
-    // the sidecar describes the real file; the server hands out the same size with one byte changed
+    // the digest describes the real file; the server hands out the same size with one byte changed
     let feed = serve_with(vec![pyside_release("v9.15.35", 1000)], None, false, Some(BASE_ZIP)).await;
     let sb = sandbox(&feed, None);
     let req = request(&sb, AppId::Pyside6, &[]);
@@ -339,7 +367,7 @@ async fn a_checksum_mismatch_is_refused_and_nothing_is_kept() {
 #[tokio::test]
 async fn a_release_without_a_checksum_is_not_downloaded() {
     let mut rel = pyside_release("v9.15.35", 1000);
-    rel.files[0].2 = false; // no sidecar for the app file, and no GitHub digest in this feed
+    rel.files[0].2 = Chk::Nothing; // no sidecar and no GitHub digest for the app file
     let feed = serve(vec![rel], None, false).await;
     let sb = sandbox(&feed, None);
     let req = request(&sb, AppId::Pyside6, &[]);
@@ -347,6 +375,17 @@ async fn a_release_without_a_checksum_is_not_downloaded() {
     let err = run_install(&sb.env, &req, report, CancellationToken::new()).await.unwrap_err();
     assert!(err.contains("no published SHA-256"), "{err}");
     assert_eq!(feed.srv.bytes_sent.load(Ordering::SeqCst), 0, "nothing was downloaded");
+}
+
+#[tokio::test]
+async fn a_release_with_sidecars_and_no_digests_still_installs() {
+    let feed = serve(vec![with_sidecars(pyside_release("v9.15.35", 1000))], None, false).await;
+    let sb = sandbox(&feed, None);
+    let req = request(&sb, AppId::Pyside6, &[]);
+    let (report, _) = collect();
+    let done = run_install(&sb.env, &req, report, CancellationToken::new()).await.unwrap();
+    assert_eq!(done.version, "9.15.35");
+    assert_eq!(record::read_record(&req.folder).unwrap().asset, BASE_ZIP);
 }
 
 #[tokio::test]
@@ -406,7 +445,8 @@ async fn each_app_gets_its_own_zip_and_flet_has_nothing_to_add() {
 
 #[tokio::test]
 async fn the_release_tag_override_picks_that_release_and_a_missing_one_is_an_error() {
-    let mut old = pyside_release("v9.15.30", 1000);
+    // the old release: the pre-v9.15.35 Base zip name and sidecars instead of digests
+    let mut old = with_sidecars(pyside_release("v9.15.30", 1000));
     old.files[0].0 = "B_Glossarion_Base_v9.15.30.zip".into();
     old.files[1].0 = MANIFEST.into();
     let new = pyside_release("v9.15.35", 1000);

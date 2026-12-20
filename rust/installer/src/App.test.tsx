@@ -88,7 +88,7 @@ describe("Glossarion Setup screens", () => {
       app: "pyside6", folder: "C:\\Apps\\Glossarion", packages: ["manga", "qa_truncation"],
       desktop_shortcut: true, start_menu_shortcut: true, packages_only: false,
     });
-    emit({ stage: "download", step: 2, steps: 5, title: "Downloading Glossarion (PySide6)", file: "B_Glossarion_Base_v9.15.35.zip", done: 50 * 1024 * 1024, total: 134 * 1024 * 1024, speed: 11.4 * 1024 * 1024, note: "", retrying: false });
+    emit({ stage: "download", step: 2, steps: 5, title: "Downloading Glossarion (PySide6)", file: "Glossarion_v9.15.35_Lite.zip", done: 50 * 1024 * 1024, total: 134 * 1024 * 1024, speed: 11.4 * 1024 * 1024, note: "", retrying: false });
     expect(await screen.findByText("Downloading Glossarion (PySide6)")).toBeTruthy();
     expect(screen.getByText("11 MB/s")).toBeTruthy();
     expect(screen.getByText("50 MB of 134 MB")).toBeTruthy();
