@@ -10,7 +10,7 @@ const app = (id: AppChoice["id"], title: string, file: string, mb: number): AppC
 });
 
 const APPS: AppChoice[] = [
-  app("pyside6", "PySide6", "Glossarion_v9.15.35_Lite.zip", 134),
+  app("pyside6", "PySide6", "Glossarion_v9.15.35.zip", 366),
   app("flet", "Flet", "X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip", 96),
   app("rust", "Rust", "R_Glossarion_Rust_v9.15.35_Windows_x64.zip", 14),
 ];
@@ -108,7 +108,7 @@ export const sampleApi: Api = {
       const p: Progress = {
         stage: s, step: stage + 1, steps: stages.length,
         title: s === "download" ? `Downloading Glossarion (${request.app})` : s === "packages" ? "Installing Manga translation" : s === "extract" ? "Unpacking" : s === "shortcuts" ? "Making shortcuts" : "Looking up the release",
-        file: s === "download" ? "Glossarion_v9.15.35_Lite.zip" : "", done: s === "release" || s === "shortcuts" ? 0 : done, total: s === "release" || s === "shortcuts" ? 0 : total,
+        file: s === "download" ? "Glossarion_v9.15.35.zip" : "", done: s === "release" || s === "shortcuts" ? 0 : done, total: s === "release" || s === "shortcuts" ? 0 : total,
         speed: 11.4 * MB, note: "", retrying: false,
       };
       progressHandlers.forEach((h) => h(p));

@@ -244,7 +244,7 @@ jobs:
 
       # The runtime packages manifest of Flet Mini for Windows (runtime_packages, target cp313-win_amd64): every
       # package resolved against the versions the build bundles (src/mobile/build/site-packages; those wheels are
-      # left out). No .sha256.json sidecar: on GitHub update_core checks the asset's own digest. No self-test here (the PySide6 Base build
+      # left out). No .sha256.json sidecar: on GitHub update_core checks the asset's own digest. No self-test here (the PySide6 folder build
       # tests the packages, .github/workflows/build-windows-base.yml).
       - name: Set up Python 3.13 (package manifest)
         uses: actions/setup-python@v5

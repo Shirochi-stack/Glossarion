@@ -75,19 +75,21 @@ class UpdateCoreMixin:
     def _detect_build_variant(self) -> str:
         """Detect which build variant is currently running from the exe filename.
         
-        Returns one of: 'OmegaLite', 'SuperLite', 'TurboLite', 'Lite', 'NoCuda', 'Heavy', 'Base', 'Standard'
+        Returns one of: 'OmegaLite', 'SuperLite', 'TurboLite', 'Lite', 'NoCuda', 'Heavy', 'Base', 'Standard'.
+        'Base' is the Windows folder build (translatoronefileoff.spec, released as Glossarion_v<ver>.zip, the setup
+        installer's PySide6 app): its exe has the one-file Standard name, so it is told apart by its folder.
         """
         try:
             if getattr(sys, 'frozen', False):
                 exe_name = os.path.basename(sys.executable).lower()
+                if self._is_folder_build(sys.executable):
+                    return 'Base'
             else:
                 # Dev mode: check APP_NAME from the running spec if available
                 exe_name = ''
 
             if 'heavy' in exe_name or exe_name.startswith('h_'):
                 return 'Heavy'
-            elif 'glossarion_base' in exe_name or exe_name.startswith('b_'):
-                return 'Base'   # the folder build for the setup installer (translator_Base.spec)
             elif 'omegalite' in exe_name:
                 return 'OmegaLite'
             elif 'superlite' in exe_name:
@@ -102,6 +104,21 @@ class UpdateCoreMixin:
                 return 'Standard'
         except Exception:
             return 'Standard'  # Safe default
+
+    @staticmethod
+    def _is_folder_build(executable) -> bool:
+        """A frozen Windows folder (onedir) build: the exe sits beside its ``_internal`` folder and PyInstaller unpacked
+        nothing (``sys._MEIPASS`` is that folder; a one-file exe's is a temporary ``_MEI...`` folder)."""
+        try:
+            exe = os.path.abspath(str(executable))
+            if not exe.lower().endswith('.exe'):
+                return False
+            internal = os.path.join(os.path.dirname(exe), '_internal')
+            meipass = getattr(sys, '_MEIPASS', None)
+            return (os.path.isdir(internal) and bool(meipass)
+                    and os.path.normcase(os.path.abspath(meipass)) == os.path.normcase(internal))
+        except Exception:
+            return False
 
     @staticmethod
     def _detect_arch() -> str:
@@ -191,7 +208,8 @@ class UpdateCoreMixin:
     @classmethod
     def _installable_asset_name(cls, asset_name: str) -> bool:
         """A PySide desktop installer or package: an installable suffix, never a Flet Mini or Glossarion Rust
-        file, and a .zip only for Linux (the Windows Structured zip and other zips are not installers)."""
+        file or the setup installer, and a .zip only for Linux or the Windows folder build (Glossarion_v<ver>.zip,
+        offered to a running folder app only)."""
         name_lower = str(asset_name or '').lower()
         if not name_lower.endswith(cls.INSTALLABLE_SUFFIXES) or cls._is_flet_mini_asset(asset_name):
             return False
@@ -212,23 +230,22 @@ class UpdateCoreMixin:
         name = re.sub(r'[\s.\-]+', '_', os.path.basename(str(asset_name or '')).lower())
         return name.startswith('s_glossarion') or 'glossarion_setup' in name
 
-    #: The Windows Base folder build (build-windows-base.yml): ``Glossarion_v<ver>[_hotfixN]_Lite.zip``; the
-    #: name before v9.15.35, ``B_Glossarion_Base_v<ver>[_hotfixN].zip``, is still read (no published release has it).
-    #: Never the Structured folder zip (``Glossarion_v<ver>.zip``), a Lite exe or a Linux zip.
-    _BASE_ZIP = re.compile(r'(?:glossarion_v\d+(?:\.\d+)*(?:_hotfix\d+)?_lite|b_glossarion_base_v\d+(?:\.\d+)*'
-                           r'(?:_hotfix\d+)?)\.zip', re.I)
+    #: The PySide6 base: the standard Windows folder build (translatoronefileoff.spec, build-windows-base.yml),
+    #: ``Glossarion_v<ver>[_hotfixN].zip``. Never a Linux zip (``Z_Glossarion_v<ver>_Linux.zip``), Flet Mini
+    #: (``X_...``), Rust (``R_...``) or any other suffixed zip.
+    _BASE_ZIP = re.compile(r'glossarion_v\d+(?:\.\d+)*(?:_hotfix\d+)?\.zip', re.I)
 
     @classmethod
     def _is_base_zip(cls, asset_name: str) -> bool:
-        """``Glossarion_v<ver>[_hotfixN]_Lite.zip``: the Windows Base folder build (``_BASE_ZIP``)."""
+        """``Glossarion_v<ver>[_hotfixN].zip``: the Windows folder build (``_BASE_ZIP``)."""
         return bool(cls._BASE_ZIP.fullmatch(os.path.basename(str(asset_name or ''))))
 
     def _running_variant(self) -> str:
         return str(getattr(self, '_build_variant', '') or '') or self._detect_build_variant()
 
     def _offered_asset_name(self, asset_name: str) -> bool:
-        """An installable file this running build can take as its update: a Base app takes only the Base zip
-        (a Standard exe would leave its folder half replaced); every other build never sees the Base zip."""
+        """An installable file this running build can take as its update: a folder (Base) app takes only the folder
+        zip (an exe would leave its folder half replaced); every one-file build never sees that zip."""
         if not self._installable_asset_name(asset_name):
             return False
         return self._is_base_zip(asset_name) == (self._running_variant() == 'Base')
@@ -236,15 +253,13 @@ class UpdateCoreMixin:
     @staticmethod
     def _asset_variant(asset_name: str) -> str:
         """The build variant a PySide release file carries (the Update dialog's label): OmegaLite,
-        SuperLite, TurboLite, NoCuda (Manga), Lite, Heavy (H_Glossarion Heavy), Base (Glossarion_v<ver>_Lite.zip,
-        the setup installer's folder build), Standard, else the file name."""
+        SuperLite, TurboLite, NoCuda (Manga), Lite, Heavy (H_Glossarion Heavy), Base (Glossarion_v<ver>.zip,
+        the folder build), Standard, else the file name."""
         fname_lower = str(asset_name or '').lower()
         if UpdateCoreMixin._is_base_zip(asset_name):
-            return "Base"   # before the 'lite' test: Glossarion_v<ver>_Lite.zip is the folder build, not the Lite exe
+            return "Base"   # before the first-letter test: Glossarion_v<ver>.zip would read as Standard
         if 'heavy' in fname_lower or fname_lower.startswith('h_'):
             return "Heavy"
-        if 'glossarion_base' in fname_lower or fname_lower.startswith('b_'):
-            return "Base"
         if 'omegalite' in fname_lower:
             return "OmegaLite"
         if 'superlite' in fname_lower:
@@ -772,8 +787,8 @@ class UpdateCoreMixin:
 
     @classmethod
     def _base_update_plan(cls, update_zip, current_exe, pid):
-        """The Base folder build (``Glossarion_v<ver>_Lite.zip``: one top folder holding the exe, ``_internal`` and
-        the bundled package manifest) updating itself in place. The verified zip is unpacked into a staging folder
+        """The Windows folder build (``Glossarion_v<ver>.zip``: one top folder ``Glossarion_v<ver>/`` holding the exe
+        ``Glossarion v<ver>.exe`` and ``_internal``) updating itself in place. The verified zip is unpacked into a staging folder
         inside the app folder (same drive, so each swap is a rename) and the hand-off script
         (``update_glossarion.bat`` beside the exe) is written. Once this process (``pid``) has exited it moves each
         top-level entry of the new build over its old one (the old one is put back when a move fails) and starts
@@ -790,9 +805,9 @@ class UpdateCoreMixin:
                 raise UpdateVerificationError('The Base update zip must hold exactly one folder.')
             root = os.path.join(staging, folders[0])
             exes = [name for name in os.listdir(root) if name.lower().endswith('.exe')
-                    and 'glossarion_base' in name.lower() and os.path.isfile(os.path.join(root, name))]
+                    and 'glossarion' in name.lower() and os.path.isfile(os.path.join(root, name))]
             if len(exes) != 1 or not cls._safe_asset_name(exes[0]):
-                raise UpdateVerificationError('The Base update zip must hold exactly one Glossarion Base exe.')
+                raise UpdateVerificationError('The Base update zip must hold exactly one Glossarion exe.')
             if not os.path.isdir(os.path.join(root, '_internal')):
                 raise UpdateVerificationError('The Base update zip has no _internal folder.')
             keep = {name.casefold() for name in cls.BASE_KEEP}
@@ -814,7 +829,7 @@ class UpdateCoreMixin:
 
     @staticmethod
     def _repoint_setup_install(directory, new_exe_path, zip_name):
-        """The Base exe's name carries the version, so an in-place update changes it. When the setup installer made
+        """The folder build's exe name carries the version, so an in-place update changes it. When the setup installer made
         this folder (``glossarion_install.json``), point its record and its Desktop / Start menu shortcuts at the new
         exe, so they keep working. Best effort: never raises, never touches anything but that record and the
         ``.lnk`` files it lists. Returns the number of shortcuts changed."""

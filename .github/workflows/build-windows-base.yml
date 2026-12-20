@@ -1,10 +1,13 @@
-# Glossarion Base: the small Windows folder build the setup installer installs (src/translator_Base.spec,
-# docs/SETUP_INSTALLER_PLAN.md phase 1), its runtime packages manifest, and the package test:
+# The PySide6 base: the standard Windows folder build (src/translatoronefileoff.spec), which the setup installer
+# installs for PySide6 and a folder app updates itself from (docs/SETUP_INSTALLER_PLAN.md), its runtime packages
+# manifest, and the package test:
 #
-#   1. Build src/translator_Base.spec (Python 3.12, folder build). It also writes the pins of everything it
-#      bundles: src/dist/Glossarion_packages_base_cp312-win_amd64.txt.
-#   2. Zip the folder as Glossarion_v<ver>_Lite.zip (Glossarion_v<ver>_hotfixN_Lite.zip with rebuild N; one top
-#      folder, before any package is installed).
+#   1. Build src/translatoronefileoff.spec (Python 3.12, folder build: QtWebEngine, WeasyPrint and the rest of the
+#      standard build, plus the manga scripts and what a downloaded package needs). It also writes the pins of
+#      everything it bundles: src/dist/Glossarion_packages_base_cp312-win_amd64.txt.
+#   2. Zip the folder as Glossarion_v<ver>.zip (Glossarion_v<ver>_hotfixN.zip with rebuild N): one top folder
+#      Glossarion_v<ver>/ holding the exe and _internal, deflate, before any package is installed. This zip is the
+#      release's Glossarion_v<ver>.zip, so the shipped build is the one the manifest was made from.
 #   3. Generate Glossarion_packages_manifest_cp312-win_amd64.json against those pins
 #      (src/build_packages_manifest.py --base) and copy the manifest beside the exe. No .sha256.json sidecars: the
 #      readers (update_core, the setup installer) check GitHub's own asset digest and the exact size.
@@ -13,17 +16,17 @@
 #      must import and pass its smoke test inside the frozen app (tools/base_package_test.py). Any failure fails
 #      the job. The GPU package is in the manifest but not installed here (no NVIDIA card on the runner).
 #
-# Artifacts: Glossarion-Lite-Windows (the zip), Glossarion-packages-manifest-cp312-win_amd64 (manifest, base pins),
+# Artifacts: Glossarion-Windows-folder (the zip), Glossarion-packages-manifest-cp312-win_amd64 (manifest, base pins),
 # base-package-test-records (the JSON of each step, also on failure).
 #
 # Release: on a v* tag push, or by hand / from another workflow with release_tag, the update-release job attaches
-# Glossarion_v<ver>_Lite.zip and Glossarion_packages_manifest_cp312-win_amd64.json to the EXISTING release of that
-# tag (.github/actions/update-tag-release: --clobber, never creates a release). Pull requests and main pushes only
-# build and test.
+# Glossarion_v<ver>.zip and Glossarion_packages_manifest_cp312-win_amd64.json to the EXISTING release of that tag
+# (.github/actions/update-tag-release: --clobber, never creates a release). Pull requests and main pushes only build
+# and test.
 
 name: Build Windows Base (runtime packages)
 
-# About 1 GB of downloads per run: only by hand, from another workflow, or when a file the Base build or its
+# About 1 GB of downloads per run: only by hand, from another workflow, or when a file the folder build or its
 # package test is made from changes (push to main, pull requests). Keep the two path lists the same.
 on:
   workflow_dispatch:
@@ -33,7 +36,7 @@ on:
         required: false
         default: ''
       rebuild:
-        description: Same-version rebuild counter (0-99; hotfix1 = 1, the zip is named Glossarion_v<ver>_hotfix1_Lite.zip)
+        description: Same-version rebuild counter (0-99; hotfix1 = 1, the zip is named Glossarion_v<ver>_hotfix1.zip)
         required: false
         default: '0'
   workflow_call:
@@ -44,7 +47,7 @@ on:
         type: string
         default: ''
       rebuild:
-        description: Same-version rebuild counter (0-99; the zip is named ..._hotfixN_Lite.zip)
+        description: Same-version rebuild counter (0-99; the zip is named Glossarion_v<ver>_hotfixN.zip)
         required: false
         type: string
         default: '0'
@@ -54,7 +57,8 @@ on:
     paths:
       - src/runtime_packages.py
       - src/build_packages_manifest.py
-      - src/translator_Base.spec
+      - src/translatoronefileoff.spec
+      - src/spec_slim.py
       - requirements-base.txt
       - tools/base_package_test.py
       - .github/workflows/build-windows-base.yml
@@ -62,7 +66,8 @@ on:
     paths:
       - src/runtime_packages.py
       - src/build_packages_manifest.py
-      - src/translator_Base.spec
+      - src/translatoronefileoff.spec
+      - src/spec_slim.py
       - requirements-base.txt
       - tools/base_package_test.py
       - .github/workflows/build-windows-base.yml
@@ -150,14 +155,14 @@ jobs:
           pip install pyinstaller
           pip install -r requirements-base.txt
 
-      - name: Build with PyInstaller (translator_Base.spec)
+      - name: Build with PyInstaller (translatoronefileoff.spec)
         shell: pwsh
         run: |
           cd src
-          pyinstaller --clean -y translator_Base.spec
+          pyinstaller --clean -y translatoronefileoff.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $apps = @(Get-ChildItem dist -Directory -Filter 'Glossarion_Base_*')
-          if ($apps.Count -ne 1) { echo "::error title=Base build::expected one Glossarion_Base_* folder"; exit 1 }
+          $apps = @(Get-ChildItem dist -Directory -Filter 'Glossarion_v*')
+          if ($apps.Count -ne 1) { echo "::error title=Base build::expected one Glossarion_v* folder"; exit 1 }
           $pins = "dist\Glossarion_packages_base_$env:PACKAGES_TARGET.txt"
           if (-not (Test-Path $pins)) { echo "::error title=Base build::$pins was not written"; exit 1 }
           $app = $apps[0]
@@ -168,7 +173,7 @@ jobs:
           echo "BASE_PINS=$((Resolve-Path $pins).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # Zipped before any package is installed into the folder: the release file is the bare base app
-      - name: Zip the base folder (Glossarion_v<ver>_Lite.zip)
+      - name: Zip the folder build (Glossarion_v<ver>.zip)
         shell: pwsh
         env:
           IN_REBUILD: ${{ inputs.rebuild }}
@@ -178,7 +183,8 @@ jobs:
           if ($rebuild -notmatch '^\d{1,2}$') { echo "::error title=Invalid input::rebuild must be a number 0-99 (got '$rebuild')"; exit 1 }
           $hf = if ([int]$rebuild -gt 0) { "_hotfix$([int]$rebuild)" } else { '' }
           New-Item -ItemType Directory -Force release-files | Out-Null
-          $zip = "release-files\Glossarion_v$version${hf}_Lite.zip"
+          if ($env:BASE_NAME -ne "Glossarion_v$version") { echo "::error title=Base build::the folder is $env:BASE_NAME, not Glossarion_v$version"; exit 1 }
+          $zip = "release-files\Glossarion_v$version${hf}.zip"
           Compress-Archive -Path $env:BASE_APP -DestinationPath $zip -CompressionLevel Optimal
           echo ("{0}: {1:N0} MB" -f $zip, ((Get-Item $zip).Length / 1MB))
 
@@ -206,8 +212,8 @@ jobs:
         if: ${{ !cancelled() }}   # also when the package test failed: the build it ran on
         uses: actions/upload-artifact@v4
         with:
-          name: Glossarion-Lite-Windows
-          path: release-files/Glossarion_v*_Lite.zip
+          name: Glossarion-Windows-folder
+          path: release-files/Glossarion_v*.zip
           if-no-files-found: error
 
       - name: Upload the package manifest
@@ -231,7 +237,7 @@ jobs:
   # run this workflow again with release_tag once it exists); same-named files are replaced (--clobber).
   # ---------------------------------------------------------------------------------------------
   update-release:
-    name: Update the tag's release (Base zip + package manifest)
+    name: Update the tag's release (folder build zip + package manifest)
     needs: base
     if: ${{ success() && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/')) }}
     runs-on: ubuntu-24.04
@@ -248,7 +254,7 @@ jobs:
       - name: Download the built files
         uses: actions/download-artifact@v4
         with:
-          pattern: '{Glossarion-Lite-Windows,Glossarion-packages-manifest-cp312-win_amd64}'
+          pattern: '{Glossarion-Windows-folder,Glossarion-packages-manifest-cp312-win_amd64}'
           path: release-files
 
       # No .sha256.json sidecar is uploaded (GitHub's asset digest is the published SHA-256); the exclude keeps
@@ -258,7 +264,7 @@ jobs:
         with:
           tag: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
           files: |
-            Glossarion_v*_Lite.zip
+            Glossarion_v*.zip
             Glossarion_packages_manifest_*.json
           exclude: '*.sha256.json'
-          what: Lite zip and package manifest
+          what: folder build zip and package manifest

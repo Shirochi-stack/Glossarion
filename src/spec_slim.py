@@ -177,7 +177,7 @@ def slim_analysis(a, label, extra=None):
     print(f"  Binaries: {before[0]} -> {len(a.binaries)}, data files: {before[1]} -> {len(a.datas)}")
 
 
-# ---- Base build (translator_Base.spec): what it bundles, for the runtime packages ----
+# ---- The Windows folder build (translatoronefileoff.spec, the PySide6 base): what it bundles, for the runtime packages ----
 
 def _canonical(name):
     import re

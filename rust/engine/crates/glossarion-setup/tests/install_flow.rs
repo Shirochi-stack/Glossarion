@@ -214,21 +214,24 @@ fn manifest_json() -> Vec<u8> {
     .unwrap()
 }
 
-const BASE_ZIP: &str = "Glossarion_v9.15.35_Lite.zip";
+/// The PySide6 base: the standard folder build, one top folder `Glossarion_v<ver>/` holding `Glossarion v<ver>.exe`.
+const BASE_ZIP: &str = "Glossarion_v9.15.35.zip";
+const BASE_EXE: &str = "Glossarion v9.15.35.exe";
 const MANIFEST: &str = "Glossarion_packages_manifest_cp312-win_amd64.json";
 
 /// A release as GitHub serves it from v9.15.35: the asset digests, no sidecars, the setup exe and the
-/// Structured / one-file builds beside the app files.
+/// one-file builds beside the app files.
 fn pyside_release(tag: &'static str, filler: usize) -> Rel {
     Rel {
         tag,
         files: vec![
-            (BASE_ZIP.to_string(), app_zip("Glossarion_Base_v9.15.35", "Glossarion.exe", filler), Chk::Digest),
+            (BASE_ZIP.to_string(), app_zip("Glossarion_v9.15.35", BASE_EXE, filler), Chk::Digest),
             (MANIFEST.to_string(), manifest_json(), Chk::Digest),
             ("X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip".to_string(), app_zip("Flet_Mini", "Glossarion Flet Mini.exe", 1000), Chk::Digest),
             ("R_Glossarion_Rust_v9.15.35_Windows_x64.zip".to_string(), app_zip("Glossarion_Rust", "glossarion-rust.exe", 1000), Chk::Digest),
             ("B_Glossarion_Setup_v9.15.35.exe".to_string(), b"setup".to_vec(), Chk::Digest),
-            ("Glossarion_v9.15.35.zip".to_string(), app_zip("Glossarion_v9.15.35", "Glossarion v9.15.35.exe", 1000), Chk::Digest),
+            ("Glossarion.v9.15.35.exe".to_string(), b"standard".to_vec(), Chk::Digest),
+            ("Z_Glossarion_v9.15.35_Linux.zip".to_string(), app_zip("linux", "Glossarion", 1000), Chk::Digest),
             ("L_Glossarion_Lite.v9.15.35.exe".to_string(), b"lite".to_vec(), Chk::Digest),
         ],
     }
@@ -288,12 +291,12 @@ async fn pyside6_installs_resumes_a_cut_download_and_runs_the_apps_own_package_i
     let done = run_install(&sb.env, &req, report, CancellationToken::new()).await.unwrap();
 
     // extracted without the zip's top folder, exe found, the record written last
-    let exe_name = if cfg!(windows) { "Glossarion.exe" } else { "Glossarion.exe" };
+    let exe_name = BASE_EXE;
     assert!(req.folder.join(exe_name).is_file());
     assert!(req.folder.join("_internal").join("data.bin").is_file());
     assert_eq!(done.version, "9.15.35");
     let rec = record::read_record(&req.folder).unwrap();
-    assert_eq!((rec.app, rec.exe.as_str(), rec.tag.as_str()), (AppId::Pyside6, "Glossarion.exe", "v9.15.35"));
+    assert_eq!((rec.app, rec.exe.as_str(), rec.tag.as_str()), (AppId::Pyside6, BASE_EXE, "v9.15.35"));
     // argos needs PyTorch: it comes with it; order is the plan's
     assert_eq!(rec.packages, ["pytorch", "manga", "argos"]);
     assert!(done.warnings.iter().any(|w| w.contains("needs PyTorch (CPU)")));
@@ -411,7 +414,7 @@ async fn cancel_stops_the_download_and_the_next_run_resumes_it() {
     run_install(&sb.env, &req, report, CancellationToken::new()).await.unwrap();
     let ranges = feed.srv.ranges.lock().unwrap().clone();
     assert!(ranges.iter().any(|(n, r)| n.ends_with(BASE_ZIP) && r.is_some_and(|r| r >= have)), "{ranges:?}");
-    assert!(req.folder.join("Glossarion.exe").is_file());
+    assert!(req.folder.join(BASE_EXE).is_file());
 }
 
 #[tokio::test]
@@ -420,7 +423,7 @@ async fn each_app_gets_its_own_zip_and_flet_has_nothing_to_add() {
     let sb = sandbox(&feed, None);
     let client = glossarion_setup::release::api_client();
     for (app, file, exe) in [
-        (AppId::Pyside6, BASE_ZIP, "Glossarion.exe"),
+        (AppId::Pyside6, BASE_ZIP, BASE_EXE),
         (AppId::Flet, "X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip", "Glossarion Flet Mini.exe"),
         (AppId::Rust, "R_Glossarion_Rust_v9.15.35_Windows_x64.zip", "glossarion-rust.exe"),
     ] {
@@ -445,9 +448,9 @@ async fn each_app_gets_its_own_zip_and_flet_has_nothing_to_add() {
 
 #[tokio::test]
 async fn the_release_tag_override_picks_that_release_and_a_missing_one_is_an_error() {
-    // the old release: the pre-v9.15.35 Base zip name and sidecars instead of digests
+    // the old release: sidecars instead of digests
     let mut old = with_sidecars(pyside_release("v9.15.30", 1000));
-    old.files[0].0 = "B_Glossarion_Base_v9.15.30.zip".into();
+    old.files[0].0 = "Glossarion_v9.15.30.zip".into();
     old.files[1].0 = MANIFEST.into();
     let new = pyside_release("v9.15.35", 1000);
     let feed = serve(vec![new, old], None, false).await;
@@ -456,7 +459,7 @@ async fn the_release_tag_override_picks_that_release_and_a_missing_one_is_an_err
     assert_eq!(resolve(&client, &sb.env, AppId::Pyside6).await.unwrap().tag, "v9.15.35");
     let sb30 = sandbox(&feed, Some("v9.15.30"));
     let r = resolve(&client, &sb30.env, AppId::Pyside6).await.unwrap();
-    assert_eq!((r.tag.as_str(), r.app_file.name.as_str()), ("v9.15.30", "B_Glossarion_Base_v9.15.30.zip"));
+    assert_eq!((r.tag.as_str(), r.app_file.name.as_str()), ("v9.15.30", "Glossarion_v9.15.30.zip"));
     let none = sandbox(&feed, Some("v1.2.3"));
     assert!(resolve(&client, &none.env, AppId::Pyside6).await.unwrap_err().contains("not found"));
 }
@@ -503,7 +506,7 @@ async fn change_packages_adds_and_removes_without_downloading_the_app_again() {
     assert_eq!(done.packages, ["pytorch", "argos"]);
     let rec = record::read_record(&req.folder).unwrap();
     assert_eq!(rec.packages, ["pytorch", "argos"]);
-    assert!(req.folder.join("Glossarion.exe").is_file());
+    assert!(req.folder.join(BASE_EXE).is_file());
     let args = std::fs::read_to_string(req.folder.join("fake_args.txt")).unwrap();
     assert!(args.starts_with("--package-install\npytorch\nargos"), "{args}");
     let stages: Vec<String> = log.lock().unwrap().iter().map(|p| p.stage.clone()).collect();

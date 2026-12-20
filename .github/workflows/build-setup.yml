@@ -5,7 +5,7 @@
 #                                   release's files)
 #
 # It lets the user pick PySide6, Flet or Rust, tick packages, and downloads the chosen app from the release
-# (Glossarion_v<ver>_Lite.zip, X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip or R_Glossarion_Rust_v<ver>_Windows_x64.zip)
+# (Glossarion_v<ver>.zip, X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip or R_Glossarion_Rust_v<ver>_Windows_x64.zip)
 # with the size and SHA-256 the release publishes (GitHub's asset digest; no .sha256.json sidecar is uploaded). The installer itself is NOT code signed: Windows SmartScreen
 # warns on first run ("More info", then "Run anyway"); the installer page and the release notes say so.
 #

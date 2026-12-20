@@ -1026,10 +1026,11 @@ def _spec_list(source, name):
 
 
 def test_the_specs_ship_the_setup_everywhere_and_the_local_voice_only_in_the_pytorch_nocuda_builds():
-    # Base (the setup installer's folder build) offers the local voice once PyTorch is installed as a package
-    local_specs = {'translator_NoCuda.spec', 'translator_linux_NoCuda.spec', 'translator_Base.spec'}
+    # the Windows folder build (the setup installer's PySide6 app) offers the local voice once PyTorch is
+    # installed as a package
+    local_specs = {'translator_NoCuda.spec', 'translator_linux_NoCuda.spec', 'translatoronefileoff.spec'}
     specs = sorted(SRC.glob('translator*.spec'))
-    assert len(specs) == 15
+    assert len(specs) == 14
     for spec in specs:
         source = spec.read_text(encoding='utf-8')
         files = [Path(entry[0]).stem for entry in _spec_list(source, 'app_files')]

@@ -47,7 +47,7 @@ describe("Glossarion Setup screens", () => {
     expect(cards.map((c) => c.getAttribute("aria-label"))).toEqual(["PySide6", "Flet", "Rust"]);
     expect(within(group).getByText("Recommended")).toBeTruthy();
     expect(cards[0].getAttribute("aria-checked")).toBe("true");
-    expect(within(cards[0]).getByText("134 MB")).toBeTruthy();
+    expect(within(cards[0]).getByText("366 MB")).toBeTruthy();
     click("Next");
 
     // Packages: mandatory locked, recommended ticked (manga + GPU, the card is named), optional not
@@ -61,12 +61,12 @@ describe("Glossarion Setup screens", () => {
     expect(screen.getByText("NVIDIA GeForce RTX 4070 found")).toBeTruthy();
     expect(sw("Offline translator").getAttribute("aria-checked")).toBe("false");
     expect(screen.getByText(/OCR, bubble detection and cleaning/)).toBeTruthy();
-    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("2.2 GB"));
+    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("2.4 GB"));
 
     // with GPU acceleration off, a package that needs PyTorch brings it and the total says so
     fireEvent.click(sw("NVIDIA GPU acceleration"));
     fireEvent.click(sw("QA truncation check"));
-    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("422 MB"));
+    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("654 MB"));
     expect(screen.getByText("QA truncation check needs PyTorch (CPU), which is added.")).toBeTruthy();
     expect(screen.getByText("added, it is needed")).toBeTruthy();
     click("Next");
@@ -88,7 +88,7 @@ describe("Glossarion Setup screens", () => {
       app: "pyside6", folder: "C:\\Apps\\Glossarion", packages: ["manga", "qa_truncation"],
       desktop_shortcut: true, start_menu_shortcut: true, packages_only: false,
     });
-    emit({ stage: "download", step: 2, steps: 5, title: "Downloading Glossarion (PySide6)", file: "Glossarion_v9.15.35_Lite.zip", done: 50 * 1024 * 1024, total: 134 * 1024 * 1024, speed: 11.4 * 1024 * 1024, note: "", retrying: false });
+    emit({ stage: "download", step: 2, steps: 5, title: "Downloading Glossarion (PySide6)", file: "Glossarion_v9.15.35.zip", done: 50 * 1024 * 1024, total: 134 * 1024 * 1024, speed: 11.4 * 1024 * 1024, note: "", retrying: false });
     expect(await screen.findByText("Downloading Glossarion (PySide6)")).toBeTruthy();
     expect(screen.getByText("11 MB/s")).toBeTruthy();
     expect(screen.getByText("50 MB of 134 MB")).toBeTruthy();

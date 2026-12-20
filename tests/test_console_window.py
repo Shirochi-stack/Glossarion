@@ -20,8 +20,7 @@ if SRC not in sys.path:
 import console_window  # noqa: E402
 
 WINDOWS_SPECS = ("translator.spec", "translator_Heavy.spec", "translator_NoCuda.spec",
-                 "translator_TurboLite.spec", "translator_lite.spec", "translatoronefileoff.spec",
-                 "translator_Base.spec")
+                 "translator_TurboLite.spec", "translator_lite.spec", "translatoronefileoff.spec")
 
 
 @pytest.fixture

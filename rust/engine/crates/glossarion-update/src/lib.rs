@@ -358,7 +358,7 @@ fn entry_name<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
 }
 
 /// Extract a whole zip into `dest_dir`. When every entry sits under one top folder (the release zips
-/// are made that way: `Glossarion_Base_v9.15.35/...`), that folder is dropped so the files land
+/// are made that way: `Glossarion_v9.15.35/...`), that folder is dropped so the files land
 /// directly in `dest_dir`. Entries with a path that escapes `dest_dir` are refused (the zip's own
 /// `enclosed_name` check), as are links. `on_file(done, total)` gets the number of files written so
 /// far and the number of files in the zip; `cancelled` is polled between files (`Err("Cancelled")`).
@@ -569,7 +569,7 @@ mod tests {
             "R_Glossarion_Rust_v9.15.30_hotfix_Linux.zip",
             "R_Glossarion_Rust_vX_Linux.zip",
             "R_Glossarion_Rust_v9.15.30_Linux.zip.sha256",
-            // the setup installer and the PySide6 Base folder build are never the Rust app's update
+            // the setup installer and the PySide6 folder build are never the Rust app's update
             "B_Glossarion_Setup_v9.15.30.exe",
             "S_Glossarion_Setup_v9.15.30.exe",
             "Glossarion_v9.15.30_Lite.zip",

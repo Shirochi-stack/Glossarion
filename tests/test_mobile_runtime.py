@@ -333,9 +333,7 @@ U5_SHARED_MODULES = (
     "glossary_progress_core",
 )
 #: Specs that deliberately do not bundle epub_library (it drags in Chromium WebEngine).
-#: translator_Base.spec (the setup installer's folder build) is derived from translator_lite.spec.
-LITE_WITHOUT_EPUB_LIBRARY = ("translator_lite.spec", "translator_TurboLite.spec", "translator_linux_TurboLite.spec",
-                             "translator_Base.spec")
+LITE_WITHOUT_EPUB_LIBRARY = ("translator_lite.spec", "translator_TurboLite.spec", "translator_linux_TurboLite.spec")
 
 # U6: GlossaryManager_GUI keeps thin wrappers over glossary_document (the Glossary Editor and the
 # prompt-profile config helpers), translator_gui over glossary_files (editor backups, delete /
@@ -387,8 +385,9 @@ U9_IMPORTERS = {
 # 7e767a19 ("auth"): the Mac NoCuda specs ship the manga stack as modules too (full manga tier)
 MANGA_FULL_SPECS = ("translator_Heavy.spec", "translator_NoCuda.spec", "translator_linux_NoCuda.spec",
                     "translator_lite_mac_NoCuda.spec", "translator_lite_mac_intel_NoCuda.spec",
-                    # Base ships the manga scripts; onnxruntime / OpenCV come from the manga runtime package
-                    "translator_Base.spec")
+                    # the Windows folder build (the setup installer's PySide6 app) ships the manga scripts;
+                    # onnxruntime / OpenCV come from the manga runtime package
+                    "translatoronefileoff.spec")
 MANGA_FILES_ONLY_SPECS = ()
 #: Manga module -> the U8 cores it imports at module level.
 U8_IMPORTERS = {
@@ -407,7 +406,7 @@ def _spec_list(source, name):
 
 def test_u1_shared_modules_are_packaged_in_every_spec():
     specs = sorted(SRC_DIR.glob("translator*.spec"))
-    assert len(specs) == 15, [p.name for p in specs]
+    assert len(specs) == 14, [p.name for p in specs]
     for spec in specs:
         source = spec.read_text(encoding="utf-8")
         files = [Path(entry[0]).stem for entry in _spec_list(source, "app_files")]
@@ -479,7 +478,7 @@ def test_u8_manga_modules_follow_the_manga_spec_tiers():
     module those tiers ship imports a U8 core at module level (a lite build that shipped
     manga_integration would flip translator_gui's find_spec gate and then fail on cv2)."""
     specs = sorted(SRC_DIR.glob("translator*.spec"))
-    assert len(specs) == 15, [p.name for p in specs]
+    assert len(specs) == 14, [p.name for p in specs]
     assert {p.name for p in specs} >= set(MANGA_FULL_SPECS + MANGA_FILES_ONLY_SPECS)
     gate = 'importlib.util.find_spec("manga_integration")'
     assert gate in (SRC_DIR / "translator_gui.py").read_text(encoding="utf-8-sig")

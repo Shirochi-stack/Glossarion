@@ -1,6 +1,8 @@
-"""Glossarion Base (src/translator_Base.spec): the setup installer's folder build whose heavy libraries come from
-runtime_packages, its spec helpers (spec_slim.bundled_distributions / dist_info_entries), the package test driver
-(tools/base_package_test.py) and the CI workflow (.github/workflows/build-windows-base.yml)."""
+"""The PySide6 base: the standard Windows folder build (src/translatoronefileoff.spec, released as
+Glossarion_v<ver>.zip) that the setup installer installs and whose heavy libraries come from runtime_packages, its
+spec helpers (spec_slim.bundled_distributions / dist_info_entries), the package test driver
+(tools/base_package_test.py) and the CI workflow (.github/workflows/build-windows-base.yml). The separate Lite-derived
+translator_Base.spec is retired: it had no QtWebEngine (web previews) and no package to add it back."""
 import ast
 import importlib.util
 import json
@@ -12,7 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-BASE_SPEC = SRC / "translator_Base.spec"
+BASE_SPEC = SRC / "translatoronefileoff.spec"
 WORKFLOW = ROOT / ".github" / "workflows" / "build-windows-base.yml"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -52,15 +54,20 @@ def _base_source():
 
 # ---- the spec ------------------------------------------------------------------------------------------------------
 
-def test_base_is_a_windows_folder_build_named_glossarion_base():
+def test_base_is_the_standard_windows_folder_build():
     source = _base_source()
-    assert "\nONE_FILE = False" in source.replace("\r\n", "\n")
-    assert 'APP_NAME = get_spec_app_name("translator_Base.spec")' in source
+    text = source.replace("\r\n", "\n")
+    assert "\nONE_FILE = False" in text
+    assert 'APP_NAME = get_spec_app_name("translator.spec")' in source
+    # the folder (and so the zip's one top folder) is Glossarion_v<ver>, the exe "Glossarion v<ver>.exe"
+    assert "name=APP_NAME.replace(' ', '_')," in text
     import app_version
-    name = app_version.get_spec_app_name("translator_Base.spec")
-    assert name == f"Glossarion_Base_{app_version.VERSION_TAG}" and " " not in name
+    name = app_version.get_spec_app_name("translator.spec")
+    assert name == f"Glossarion {app_version.VERSION_TAG}"
     # a plain name: the title shows "Glossarion v<ver>", not an edition label
     assert app_version.get_runtime_package_label(name + ".exe") == ""
+    assert "translator_Base.spec" not in app_version.SPEC_APP_NAMES
+    assert not (SRC / "translator_Base.spec").exists()
     ast.parse(source)
     data = BASE_SPEC.read_bytes()
     assert data.count(b"\r\n") in (0, data.count(b"\n"))
@@ -68,7 +75,7 @@ def test_base_is_a_windows_folder_build_named_glossarion_base():
 
 def test_runtime_packages_ships_in_every_spec_and_the_generator_in_none():
     specs = sorted(SRC.glob("translator*.spec"))
-    assert len(specs) == 15 and BASE_SPEC in specs
+    assert len(specs) == 14 and BASE_SPEC in specs
     for spec in specs:
         source = spec.read_text(encoding="utf-8")
         files = [Path(entry[0]).stem for entry in _spec_list(source, "app_files")]
@@ -88,8 +95,12 @@ def test_base_ships_the_manga_scripts_and_the_local_voice_but_not_their_librarie
                  "ImageRenderer", "manga_settings_dialog", "hayai_ocr", "halgakos_local_voice",
                  "halgakos_voice_worker"):
         assert files.count(name) == 1 and modules.count(name) == 1, name
-    assert "epub_library" not in files and "epub_library" not in modules  # Lite-derived: no QtWebEngine
+    # the standard build's own contents stay: the Library / web previews (QtWebEngine) and PDF export (WeasyPrint)
+    assert files.count("epub_library") == 1 and modules.count("epub_library") == 1
     text = source.replace("\r\n", "\n")
+    for kept in ("PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "weasyprint"):
+        assert kept not in set(_spec_list(source, "excludes")), kept
+    assert "Qt6WebEngineCore" not in text and "msys2_bin" in text
     assert "(os.path.join('local_voice', 'halgakos.wav'), 'local_voice')" in text
     assert "datas.append(('Halgakos_NoChibi.png', '.'))" in text
     excludes = set(_spec_list(source, "excludes"))
@@ -116,8 +127,8 @@ def test_base_writes_its_pins_and_ships_the_metadata():
     text = _base_source().replace("\r\n", "\n")
     assert "bundled_distributions(a)" in text and "dist_info_entries(_base_dists)" in text
     assert 'f"Glossarion_packages_base_{_runtime_packages.current_target()}.txt"' in text
-    # after slim_analysis: the pins describe what really ships
-    assert text.index("slim_analysis(a, 'BASE'") < text.index("bundled_distributions(a)") < text.index("pyz = PYZ(")
+    # after the last filter of the analysis: the pins describe what really ships
+    assert text.rindex("a.pure = [") < text.index("bundled_distributions(a)") < text.index("pyz = PYZ(")
 
 
 def test_bundled_distributions_finds_dists_with_a_file_in_the_build(tmp_path):
@@ -179,11 +190,14 @@ def test_workflow_builds_tests_and_uploads_the_base():
     python = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/setup-python"))
     assert python["with"]["python-version"] == "3.12"
     text = "\n".join(str(s.get("run", "")) for s in job["steps"])
-    assert "pyinstaller --clean -y translator_Base.spec" in text
+    assert "pyinstaller --clean -y translatoronefileoff.spec" in text
     assert "pip install -r requirements-base.txt" in text
     assert "build_packages_manifest.py --target $env:PACKAGES_TARGET --base" in text
     assert "generate_update_metadata.py" not in text   # no .sha256.json sidecars: GitHub's asset digest
-    assert 'Glossarion_v$version${hf}_Lite.zip' in text
+    # the release's Glossarion_v<ver>.zip: one top folder Glossarion_v<ver>/ (the spec's COLLECT name)
+    assert 'Glossarion_v$version${hf}.zip' in text and "-Filter 'Glossarion_v*'" in text
+    assert 'if ($env:BASE_NAME -ne "Glossarion_v$version")' in text
+    assert "Compress-Archive -Path $env:BASE_APP " in text
     assert "tools/base_package_test.py run" in text
     assert text.index("Compress-Archive") < text.index("base_package_test.py run")  # zipped before any install
     assert wf["env"]["PACKAGES_TARGET"] == "cp312-win_amd64"
@@ -191,33 +205,33 @@ def test_workflow_builds_tests_and_uploads_the_base():
     cpu = [p.id for p in runtime_packages.CATALOG if not p.locked and not p.delegate and p.id != "gpu"]
     assert wf["env"]["CPU_PACKAGES"].split() == cpu
     uploads = {s["with"]["name"]: s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact")}
-    assert set(uploads) == {"Glossarion-Lite-Windows", "Glossarion-packages-manifest-cp312-win_amd64",
+    assert set(uploads) == {"Glossarion-Windows-folder", "Glossarion-packages-manifest-cp312-win_amd64",
                             "base-package-test-records"}
-    assert uploads["Glossarion-Lite-Windows"]["with"]["path"] == "release-files/Glossarion_v*_Lite.zip"
+    assert uploads["Glossarion-Windows-folder"]["with"]["path"] == "release-files/Glossarion_v*.zip"
     assert uploads["base-package-test-records"]["if"] == "always()"
     assert wf["permissions"] == {"contents": "read"}
     assert "release create" not in WORKFLOW.read_text(encoding="utf-8")
 
 
-def test_release_job_attaches_the_lite_zip_and_manifest_without_sidecars():
+def test_release_job_attaches_the_folder_zip_and_manifest_without_sidecars():
     import fnmatch
     import yaml
     wf = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     steps = wf["jobs"]["update-release"]["steps"]
     attach = next(s for s in steps if s.get("uses") == "./.github/actions/update-tag-release")
     patterns = attach["with"]["files"].split()
-    assert patterns == ["Glossarion_v*_Lite.zip", "Glossarion_packages_manifest_*.json"]
+    assert patterns == ["Glossarion_v*.zip", "Glossarion_packages_manifest_*.json"]
     assert attach["with"]["exclude"] == "*.sha256.json"
     download = next(s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact"))
-    assert download["with"]["pattern"] == "{Glossarion-Lite-Windows,Glossarion-packages-manifest-cp312-win_amd64}"
+    assert download["with"]["pattern"] == "{Glossarion-Windows-folder,Glossarion-packages-manifest-cp312-win_amd64}"
 
     def uploaded(name):
         return (any(fnmatch.fnmatchcase(name, p) for p in patterns)
                 and not fnmatch.fnmatchcase(name, attach["with"]["exclude"]))
-    assert uploaded("Glossarion_v9.15.35_Lite.zip") and uploaded("Glossarion_v9.15.35_hotfix2_Lite.zip")
+    assert uploaded("Glossarion_v9.15.35.zip") and uploaded("Glossarion_v9.15.35_hotfix2.zip")
     assert uploaded("Glossarion_packages_manifest_cp312-win_amd64.json")
-    for name in ("Glossarion_v9.15.35_Lite.zip.sha256.json", "Glossarion_packages_manifest_cp312-win_amd64.json.sha256.json",
-                 "Glossarion_packages_base_cp312-win_amd64.txt", "Glossarion_v9.15.35.zip"):
+    for name in ("Glossarion_v9.15.35.zip.sha256.json", "Glossarion_packages_manifest_cp312-win_amd64.json.sha256.json",
+                 "Glossarion_packages_base_cp312-win_amd64.txt"):
         assert not uploaded(name), name
 
 
@@ -234,13 +248,13 @@ def test_setup_workflow_names_the_installer_b_glossarion_setup_without_a_sidecar
 
 
 def test_workflow_runs_only_when_its_files_change():
-    """About 1 GB per run: by hand, from another workflow, or when a file the Base build is made from changes."""
+    """About 1 GB per run: by hand, from another workflow, or when a file the folder build is made from changes."""
     import yaml
     wf = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     on = wf.get("on", wf.get(True))
     assert set(on) == {"workflow_dispatch", "workflow_call", "push", "pull_request"}
-    paths = {"src/runtime_packages.py", "src/build_packages_manifest.py", "src/translator_Base.spec",
-             "requirements-base.txt", "tools/base_package_test.py", ".github/workflows/build-windows-base.yml"}
+    paths = {"src/runtime_packages.py", "src/build_packages_manifest.py", "src/translatoronefileoff.spec",
+             "src/spec_slim.py", "requirements-base.txt", "tools/base_package_test.py", ".github/workflows/build-windows-base.yml"}
     assert set(on["pull_request"]["paths"]) == paths == set(on["push"]["paths"])
     assert on["push"]["branches"] == ["main"]
 
