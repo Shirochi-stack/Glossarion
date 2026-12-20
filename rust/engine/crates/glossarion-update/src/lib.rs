@@ -428,6 +428,13 @@ pub fn extract_all(
         }
         let mut out = std::fs::File::create(&out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
         std::io::copy(&mut entry, &mut out).map_err(|e| format!("{}: {e}", out_path.display()))?;
+        // Keep a Unix file mode (the executable bit of a Linux or macOS binary), like the Python updater does.
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|e| format!("{}: {e}", out_path.display()))?;
+        }
         written += 1;
         on_file(written, total);
     }

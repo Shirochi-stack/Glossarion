@@ -51,7 +51,7 @@ fn app_zip(top: &str, exe_name: &str, filler: usize) -> Vec<u8> {
         let mut zw = zip::ZipWriter::new(&mut buf);
         let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zw.add_directory(format!("{top}/"), o).unwrap();
-        zw.start_file(format!("{top}/{exe_name}"), o).unwrap();
+        zw.start_file(format!("{top}/{exe_name}"), o.unix_permissions(0o755)).unwrap();
         zw.write_all(fake_exe_bytes()).unwrap();
         zw.start_file(format!("{top}/_internal/data.bin"), o).unwrap();
         let mut x = 12345u32;
