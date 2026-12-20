@@ -1,13 +1,14 @@
-"""The runtime packages test of a built Glossarion Base (translator_Base.spec), and the base pins of a site folder.
+"""The runtime packages test of a built Glossarion folder build (translatoronefileoff.spec, the PySide6 base), and the
+base pins of a site folder.
 
-    python tools/base_package_test.py run --app src/dist/Glossarion_Base_v9.15.34 --manifest M.json \\
+    python tools/base_package_test.py run --app src/dist/Glossarion_v9.15.35 --manifest M.json \\
         --packages manga pytorch huggingface qa_truncation argos --records records/
     python tools/base_package_test.py pins src/mobile/build/site-packages --out base.txt
 
 ``run`` drives the frozen exe through its ``--package-*`` flags (runtime_packages.handle_package_flags; a windowed
 build has no stdout, so every step writes its JSON to ``--package-out``):
 
-1. ``--package-list``: the app is there and none of the tested packages is built in (Base bundles none of them).
+1. ``--package-list``: the app is there and none of the tested packages is built in (the base bundles none of them).
 2. ``--package-install``: downloads the packages from the manifest into the app's own packages folder.
 3. ``--package-list``: each tested package is now installed.
 4. ``--package-selftest``: each one imports and runs its smoke test inside the frozen app.

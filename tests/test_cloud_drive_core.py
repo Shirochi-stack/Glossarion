@@ -1251,10 +1251,10 @@ def _spec_list(source, name):
 
 
 def test_new_modules_are_in_every_pyinstaller_spec():
-    """GUI-free shared modules: both blocks of all 15 specs (the compile hook in the core desktop
+    """GUI-free shared modules: both blocks of all 14 specs (the compile hook in the core desktop
     modules imports them, also in the Lite builds that leave epub_library out)."""
     specs = sorted(SRC.glob("translator*.spec"))
-    assert len(specs) == 15
+    assert len(specs) == 14
     for spec_path in specs:
         source = spec_path.read_text(encoding="utf-8")
         files = [Path(entry[0]).stem for entry in _spec_list(source, "app_files")]

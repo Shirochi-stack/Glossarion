@@ -712,7 +712,7 @@ def _spec_list(source, name):
 
 def test_every_spec_ships_the_multi_instance_modules():
     specs = sorted(SRC_DIR.glob("translator*.spec"))
-    assert len(specs) == 15   # 14 editions + translator_Base.spec
+    assert len(specs) == 14   # the 14 editions
     for spec in specs:
         source = spec.read_text(encoding="utf-8")
         files = [Path(entry[0]).stem for entry in _spec_list(source, "app_files")]

@@ -358,7 +358,7 @@ fn entry_name<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
 }
 
 /// Extract a whole zip into `dest_dir`. When every entry sits under one top folder (the release zips
-/// are made that way: `Glossarion_Base_v9.15.35/...`), that folder is dropped so the files land
+/// are made that way: `Glossarion_v9.15.35/...`), that folder is dropped so the files land
 /// directly in `dest_dir`. Entries with a path that escapes `dest_dir` are refused (the zip's own
 /// `enclosed_name` check), as are links. `on_file(done, total)` gets the number of files written so
 /// far and the number of files in the zip; `cancelled` is polled between files (`Err("Cancelled")`).

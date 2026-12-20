@@ -42,7 +42,10 @@ never triggers a bypass through another provider. Partial files are removed.
 
 ## Required release assets
 
-Publish each final binary and its matching `<binary filename>.sha256.json` asset.
+On GitHub the asset's own `digest` (`sha256:<hex>`) and its size are the published SHA-256 and size;
+GitHub releases carry no `.sha256.json` sidecars since v9.15.35. On the GitLab mirror publish each final
+binary and its matching `<binary filename>.sha256.json` asset (`.gitlab/*.py` do this). The updater accepts
+either, and refuses a file with neither.
 The sidecar format is:
 
 ```json

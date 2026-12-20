@@ -4,7 +4,7 @@ Status: draft plan for the owner to review (2026-12-19). Nothing is built yet.
 
 ## What the user gets
 
-One small file in the release, **`S_Glossarion_Setup_v<ver>.exe`** (the 22nd asset). It:
+One small file in the release, **`B_Glossarion_Setup_v<ver>.exe`** (the 22nd asset; until v9.15.35 it was named `S_Glossarion_Setup_v<ver>.exe`, now `B_` sorts it to the top of the release's files). It:
 
 1. Lets the user pick a GUI (**PySide6**, **Flet** or **Rust**), with real screenshots of each side by side.
 2. Lists packages in three groups, each with a plain-language "what it's for" line and its download size:
@@ -39,11 +39,11 @@ So the installer only helps once a small base app can **load these packages from
 ## Phase 1: runtime packages inside the apps (no installer yet)
 
 **1. Package catalog.**
-- A `packages_manifest.json` release asset, generated in CI and covered by the existing `.sha256.json` sidecar check.
+- A `packages_manifest.json` release asset, generated in CI and checked like an update file (on GitHub its asset `digest`; GitHub releases carry no `.sha256.json` sidecars since v9.15.35).
 - Each package has: id, title, "what it's for" text, group (mandatory, recommended or optional), the GUIs and platforms it applies to, and the exact wheel URLs with sha256 and sizes.
 - Rust's ONNX and libtorch pins move into the same manifest, so one list drives all three GUIs and the installer.
 
-**2. A PySide6 base build.**
+**2. A PySide6 base build.** Owner decision 2026-12-20: the base is the standard Windows folder build (`src/translatoronefileoff.spec`, released as `Glossarion_v<ver>.zip`, about 366 MB), not a separate Lite-derived build. The Lite base (`translator_Base.spec`, now removed) left out the web previews (QtWebEngine) and PDF export (WeasyPrint), and no package could add them back. The standard build keeps both and gained what a downloaded package needs (below).
 - **Folder build, not one exe.** Today the single exe unpacks itself to a new temp folder every launch, and Windows locks loaded files. A folder install under `%LOCALAPPDATA%\Glossarion` avoids both problems and lets packages sit beside the app.
 - **Keep the standard-library pieces torch and scipy need.** The Lite specs strip `unittest`, `doctest` and `numpy.testing`, and those can't come from wheels later.
 - **Bundle nothing a package also provides.** A bundled copy would win over the downloaded one, so either leave it out or pin the identical version (numpy, protobuf, typing_extensions).
@@ -78,7 +78,7 @@ So the installer only helps once a small base app can **load these packages from
   5. Download and install progress, with resume.
   6. Done, with a Launch button.
 - **Art:** new Halgakos pictures for the installer, generated with Codex. The GUI previews are real screenshots taken with the existing screenshot recipes.
-- **Release:** `S_Glossarion_Setup_v<ver>.exe` becomes the 22nd asset, built by its own GitHub workflow.
+- **Release:** `B_Glossarion_Setup_v<ver>.exe` becomes the 22nd asset, built by its own GitHub workflow.
 
 ## Order of work and size
 
@@ -101,8 +101,8 @@ Each step is its own PR: tested, with screenshots for all three GUIs, merged int
 
 Done on `feat/setup-installer` (Python side and CI only; the installer app itself is `rust/installer`, a separate part):
 
-- **Release assets.** `.github/workflows/build-windows-base.yml` now has an `update-release` job. On a `v*` tag push, or when run by hand (or from another workflow) with `release_tag`, it attaches `B_Glossarion_Base_v<ver>.zip` and its `.sha256.json`, `Glossarion_packages_manifest_cp312-win_amd64.json` and its `.sha256.json` to the **existing** release of that tag (`.github/actions/update-tag-release`, `--clobber`, never creates a release; it only runs when the build and the package test passed). Pull requests and main pushes still only build and test. If the tag has no release yet when the job runs, it writes a notice; run the workflow again with `release_tag` once the release exists. With `release_tag` the run checks the tag is the version of the checked-out source.
-- **Base update path.** An installed Base app (`Glossarion_Base_v<ver>.exe` in its folder under `%LOCALAPPDATA%\Glossarion`) updates through the normal Update Manager: it is offered only the `B_` zip (and no other build is offered that zip). After the SHA-256 check, `update_core._base_update_plan` unpacks the zip into a staging folder inside the app folder and writes the same hand-off batch the other builds use. When the app has exited the batch moves each top-level entry of the new build over the old one (`_internal` first, the exe last, an old entry is put back if its move fails), starts the new exe and removes the old exe, the zip and the staging folder. The `packages` folder, `config.json` and any other file in the app folder are never touched, so installed packages and settings stay.
+- **Release assets.** `.github/workflows/build-windows-base.yml` now has an `update-release` job. On a `v*` tag push, or when run by hand (or from another workflow) with `release_tag`, it builds `src/translatoronefileoff.spec` and attaches its zip `Glossarion_v<ver>.zip` (one top folder `Glossarion_v<ver>/` with the exe and `_internal`; `Glossarion_v<ver>_hotfixN.zip` with `rebuild` N; the zip CI made the manifest from and tested, so upload CI's) and `Glossarion_packages_manifest_cp312-win_amd64.json` (no `.sha256.json` sidecars: GitHub's asset `digest` is the published SHA-256) to the **existing** release of that tag (`.github/actions/update-tag-release`, `--clobber`, never creates a release; it only runs when the build and the package test passed). Pull requests and main pushes still only build and test. If the tag has no release yet when the job runs, it writes a notice; run the workflow again with `release_tag` once the release exists. With `release_tag` the run checks the tag is the version of the checked-out source.
+- **Base update path.** An installed folder app (`Glossarion v<ver>.exe` beside its `_internal` folder, for example under `%LOCALAPPDATA%\Glossarion`; `update_core` tells it from the one-file exe of the same name by that folder) updates through the normal Update Manager: it is offered only `Glossarion_v<ver>.zip` (and no one-file build is offered that zip). After the SHA-256 check, `update_core._base_update_plan` unpacks the zip into a staging folder inside the app folder and writes the same hand-off batch the other builds use. When the app has exited the batch moves each top-level entry of the new build over the old one (`_internal` first, the exe last, an old entry is put back if its move fails), starts the new exe and removes the old exe, the zip and the staging folder. The `packages` folder, `config.json` and any other file in the app folder are never touched, so installed packages and settings stay.
 - **Packages after an update.** The new build brings its own `Glossarion_packages_manifest_cp312-win_amd64.json` beside the exe; a manifest cached for the old version is ignored. A package whose wheels the new manifest changed shows as **Update** in the Packages tab (`runtime_packages` status `outdated`).
 - **Tests.** `tests/test_update_base_install.py` (plan, refusals, a real hand-off run under cmd) and `tests/test_update_core.py` (which build is offered which file).
 - **Release notes.** `docs/release_notes_setup_snippet.md`.
