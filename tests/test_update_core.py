@@ -81,10 +81,30 @@ def test_heavy_release_files_are_their_own_variant(name, variant):
 
 
 @pytest.mark.parametrize('name', ['S_Glossarion_Setup_v9.16.0.exe', 'Glossarion_Setup_v9.16.0.exe',
+                                  'B_Glossarion_Setup_v9.16.0.exe', 'B_Glossarion_Setup_v9.16.0_MAC.dmg',
+                                  'B_Glossarion_Setup_v9.16.0_Linux.AppImage',
+                                  'B_Glossarion_Setup_v9.16.0_hotfix1_MAC.dmg',
                                   'Glossarion_packages_manifest_cp312-win_amd64.json',
                                   'Glossarion_v9.16.0.exe.sha256.json'])
 def test_setup_installer_and_manifests_are_never_updates(name):
     assert not UpdateCoreMixin._eligible_update_asset({'name': name, 'size': 10_000_000})
+
+
+@pytest.mark.parametrize('platform,arch,expected', [('macos', 'arm64', 'L_Glossarion_Lite_v9.16.0_MAC.dmg'),
+                                                    ('linux', 'x64', 'Z_Glossarion_v9.16.0_Linux.zip')])
+def test_mac_and_linux_setup_files_are_never_picked_as_the_update(platform, arch, expected):
+    class Checker(UpdateCoreMixin):
+        def __init__(self):
+            self._build_variant = 'Lite' if platform == 'macos' else 'Standard'
+        _detect_platform = staticmethod(lambda: platform)
+        _detect_arch = staticmethod(lambda: arch)
+    names = ['B_Glossarion_Setup_v9.16.0_MAC.dmg', 'B_Glossarion_Setup_v9.16.0_Linux.AppImage', expected]
+    release = {'assets': [{'name': n, 'size': 1_000_000} for n in names]}
+    checker = Checker()
+    assert [n for n in names if checker._compatible_update_asset({'name': n})] == [expected]
+    assert checker._pick_update_asset(release)['name'] == expected
+    only_setup = {'assets': [{'name': n, 'size': 1_000_000} for n in names[:2]]}
+    assert checker._pick_update_asset(only_setup) is None
 
 
 def test_base_zip_is_an_update_for_a_running_base_app_only(monkeypatch):

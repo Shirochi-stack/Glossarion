@@ -9,11 +9,15 @@
 //!   extraction, the packages (PySide6: the installed app's own `--package-install`; Rust: the engine's
 //!   `packages.rs`), shortcuts and the install record.
 //! * [`record`]: the install record, finding earlier installs, uninstalling.
+//! * [`os`]: the system Setup installs for (Windows, macOS, Linux; Apple silicon or Intel), its install
+//!   folder and menu folder. macOS gets the apps' dmg (the `.app` copied out of it), Linux the Flet zip
+//!   and the Rust AppImage with an application-menu entry; PySide6 is Windows only.
 //!
 //! The installer never runs Python and has no copy of the download or verify code.
 
 pub mod catalog;
 pub mod install;
+pub mod os;
 pub mod plan;
 pub mod record;
 pub mod release;

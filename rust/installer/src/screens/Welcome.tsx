@@ -30,7 +30,7 @@ export function WelcomeScreen({ info, onNext }: { info: SetupInfo; onNext: () =>
             </li>
           ))}
         </ul>
-        {!info.windows && <p className="mt-4 text-[13px] text-warn">Setup installs for Windows only for now.</p>}
+        {info.os !== "windows" && <p className="mt-4 text-[13px] text-muted">On {info.os === "macos" ? "macOS" : "Linux"}, Setup installs the Flet and Rust apps. PySide6 is for Windows only for now.</p>}
         {info.test_source && <p className="mt-4 text-[12px] text-warn">Test source in use: files come from a local test feed.</p>}
         <button className={`${PRIMARY_BUTTON} mt-7 px-8 py-3 text-[15px]`} onClick={onNext} autoFocus>
           Get started

@@ -195,9 +195,10 @@ class UpdateCoreMixin:
             return False
         if cls._is_rust_asset(asset_name):
             return False
-        # the setup installer (S_Glossarion_Setup_v<ver>.exe, docs/SETUP_INSTALLER_PLAN.md) installs an app; it is
-        # never an update for a running one
-        if re.sub(r'[\s.\-]+', '_', os.path.basename(name_lower)).startswith(('s_glossarion', 'glossarion_setup')):
+        # the setup installer (S_/B_Glossarion_Setup_v<ver>.exe, _MAC.dmg, _Linux.AppImage; docs/SETUP_INSTALLER_PLAN.md)
+        # installs an app; it is never an update for a running one
+        if re.sub(r'[\s.\-]+', '_', os.path.basename(name_lower)).startswith(
+                ('s_glossarion', 'glossarion_setup', 'b_glossarion_setup')):
             return False
         if cls._is_base_zip(asset_name):
             return True   # the Base folder build's own update (offered to a running Base app only: _offered_asset_name)

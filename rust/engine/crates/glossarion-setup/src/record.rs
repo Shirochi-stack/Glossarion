@@ -44,9 +44,15 @@ pub fn write_record(folder: &Path, record: &InstallRecord) -> Result<(), String>
     std::fs::rename(&tmp, record_path(folder)).map_err(|e| e.to_string())
 }
 
-/// `%LOCALAPPDATA%\Glossarion` (no admin rights needed); `GLOSSARION_SETUP_BASE` and `--install-base` replace it.
+/// `%LOCALAPPDATA%\Glossarion`, `~/Applications/Glossarion` (macOS) or `~/.local/share/Glossarion` (Linux): no
+/// admin rights needed (`os::default_base_for`); `GLOSSARION_SETUP_BASE` and `--install-base` replace it.
 pub fn default_base() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Glossarion")
+    crate::os::default_base_for(
+        crate::os::Target::current().os,
+        dirs::home_dir().as_deref(),
+        dirs::data_local_dir().as_deref(),
+        dirs::data_dir().as_deref(),
+    )
 }
 
 /// The installs under `base` (`base/<App>/glossarion_install.json`).

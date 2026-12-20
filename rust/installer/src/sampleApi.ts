@@ -72,7 +72,7 @@ let timer: ReturnType<typeof setInterval> | null = null;
 export const sampleApi: Api = {
   setupInfo: async () => ({
     version: "9.15.35", base: "C:\\Users\\You\\AppData\\Local\\Glossarion", gpu_name: "NVIDIA GeForce RTX 4070",
-    existing: [], uninstall_folder: null, test_source: false, windows: true,
+    existing: [], uninstall_folder: null, test_source: false, windows: true, os: "windows",
   }),
   listApps: async () => APPS,
   listPackages: async (id, installed) => {

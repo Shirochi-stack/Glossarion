@@ -4,13 +4,15 @@
 //! Command line (the first two are for tests, never needed by users):
 //!   --feed http://127.0.0.1:PORT/   read releases.json / latest.json and the files from a local test feed
 //!   --release-tag v9.15.35          install that release instead of the newest
-//!   --install-base DIR              the folder the app folders go under (default %LOCALAPPDATA%\Glossarion)
+//!   --install-base DIR              the folder the app folders go under (default %LOCALAPPDATA%\Glossarion,
+//!                                   ~/Applications/Glossarion on macOS, ~/.local/share/Glossarion on Linux)
 //!   --uninstall DIR                 open on the Uninstall screen for that install (the "Uninstall Glossarion"
 //!                                   shortcut runs this)
 //!
 //! Events: `setup://progress` (a `Progress` per tick) and `setup://finished` (`Finished`).
 
 use glossarion_setup::install::{self, Env, InstallDone, InstallRequest, Progress, Reporter, Resolved};
+use glossarion_setup::os::Os;
 use glossarion_setup::plan::{self, PackageList, Resolution};
 use glossarion_setup::record::{self, InstallRecord, UninstallOutcome, UninstallPreview};
 use glossarion_setup::release::{self, Feed};
@@ -126,6 +128,8 @@ pub struct SetupInfo {
     /// A test feed or release tag is in use (the screens say so)
     pub test_source: bool,
     pub windows: bool,
+    /// `windows`, `macos` or `linux` (the shortcut choices and folder words differ)
+    pub os: Os,
 }
 
 #[tauri::command]
@@ -133,7 +137,7 @@ fn setup_info(state: Shared<'_>) -> SetupInfo {
     let existing = record::find_installs(&state.base)
         .into_iter()
         .map(|(folder, rec): (PathBuf, InstallRecord)| ExistingInstall {
-            exe_exists: folder.join(install::installed_exe(&folder, rec.app, &rec.exe)).is_file(),
+            exe_exists: folder.join(install::installed_exe(&folder, rec.app, &rec.exe, state.env.target.os)).exists(),
             app: rec.app,
             folder: folder.display().to_string(),
             version: rec.version,
@@ -148,6 +152,7 @@ fn setup_info(state: Shared<'_>) -> SetupInfo {
         uninstall_folder: state.args.uninstall.as_ref().map(|p| p.display().to_string()),
         test_source: state.args.feed.is_some() || state.args.tag.is_some(),
         windows: cfg!(windows),
+        os: state.env.target.os,
     }
 }
 
@@ -246,7 +251,7 @@ fn check_folder(app: AppId, path: String) -> FolderCheck {
 pub fn check_folder_for(app: AppId, path: &Path) -> FolderCheck {
     let bad = |message: &str| FolderCheck { ok: false, kind: "bad", message: message.into() };
     if path.as_os_str().is_empty() || !path.is_absolute() {
-        return bad("Type the full path of a folder, like C:\\Glossarion.");
+        return bad(if cfg!(windows) { "Type the full path of a folder, like C:\\Glossarion." } else { "Type the full path of a folder, like /home/you/Glossarion." });
     }
     if let Some(rec) = record::read_record(path) {
         return if rec.app == app {
@@ -352,9 +357,22 @@ fn cancel_install(state: Shared<'_>) {
 fn launch_app(folder: String) -> Result<(), String> {
     let folder = PathBuf::from(folder);
     let rec = record::read_record(&folder).ok_or("Nothing is installed in that folder.")?;
-    let exe = folder.join(install::installed_exe(&folder, rec.app, &rec.exe));
-    let mut cmd = std::process::Command::new(&exe);
+    let os = glossarion_setup::os::Target::current().os;
+    let exe = folder.join(install::installed_exe(&folder, rec.app, &rec.exe, os));
+    // macOS: the app is a .app folder, opened through Launch Services
+    let mut cmd = if os == Os::Macos {
+        let mut c = std::process::Command::new("open");
+        c.arg(&exe);
+        c
+    } else {
+        std::process::Command::new(&exe)
+    };
     cmd.current_dir(&folder);
+    // Linux: Setup runs as an AppImage, whose start script points library and data paths into its own
+    // mount; the app must not inherit them
+    if os == Os::Linux {
+        clean_appimage_env(&mut cmd);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -362,6 +380,29 @@ fn launch_app(folder: String) -> Result<(), String> {
         cmd.creation_flags(0x0000_0208);
     }
     cmd.spawn().map(|_| ()).map_err(|e| format!("Could not start {}: {e}", exe.display()))
+}
+
+/// The AppImage variables to drop, and path lists to strip of the AppImage's mount (`$APPDIR`).
+const APPIMAGE_VARS: &[&str] = &["APPDIR", "APPIMAGE", "ARGV0", "OWD", "GDK_PIXBUF_MODULE_FILE", "GDK_PIXBUF_MODULEDIR", "GIO_MODULE_DIR", "GIO_EXTRA_MODULES", "GSETTINGS_SCHEMA_DIR", "GTK_PATH", "GTK_DATA_PREFIX", "GTK_EXE_PREFIX", "GTK_IM_MODULE_FILE", "PYTHONHOME", "PYTHONPATH", "PERLLIB", "QT_PLUGIN_PATH"];
+
+/// The value of a `:`-separated path list without the entries under `appdir` (`None`: nothing left).
+pub fn strip_appdir(value: &str, appdir: &str) -> Option<String> {
+    let kept: Vec<&str> = value.split(':').filter(|p| !p.is_empty() && !p.starts_with(appdir)).collect();
+    (!kept.is_empty()).then(|| kept.join(":"))
+}
+
+fn clean_appimage_env(cmd: &mut std::process::Command) {
+    let Some(appdir) = std::env::var("APPDIR").ok().filter(|a| a.len() > 1) else { return };
+    for (key, value) in std::env::vars() {
+        if APPIMAGE_VARS.contains(&key.as_str()) {
+            cmd.env_remove(&key);
+        } else if value.contains(&appdir) {
+            match strip_appdir(&value, &appdir) {
+                Some(v) => cmd.env(&key, v),
+                None => cmd.env_remove(&key),
+            };
+        }
+    }
 }
 
 #[tauri::command]
@@ -378,7 +419,8 @@ fn uninstall_preview(folder: String) -> UninstallPreview {
 #[tauri::command]
 fn run_uninstall(folder: String) -> Result<UninstallOutcome, String> {
     let folder = PathBuf::from(folder);
-    let me = std::env::current_exe().ok();
+    // only Windows cannot delete a running file (macOS and Linux remove the Setup copy with the folder)
+    let me = if cfg!(windows) { std::env::current_exe().ok() } else { None };
     let out = record::uninstall(&folder, me.as_deref())?;
     if let (Some(left), Some(_)) = (&out.self_exe_left, &me) {
         record::schedule_self_delete(Path::new(left), &folder);
@@ -476,6 +518,15 @@ mod tests {
         let same = check_folder_for(AppId::Flet, &new);
         assert!(same.ok && same.kind == "same_app");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_launched_app_does_not_inherit_setups_appimage_paths() {
+        let appdir = "/tmp/.mount_SetupAb12";
+        assert_eq!(strip_appdir("/tmp/.mount_SetupAb12/usr/lib:/usr/lib", appdir).as_deref(), Some("/usr/lib"));
+        assert_eq!(strip_appdir("/tmp/.mount_SetupAb12/usr/share:/usr/local/share:/usr/share", appdir).as_deref(), Some("/usr/local/share:/usr/share"));
+        assert_eq!(strip_appdir("/tmp/.mount_SetupAb12/usr/lib", appdir), None);
+        assert!(APPIMAGE_VARS.contains(&"APPDIR") && APPIMAGE_VARS.contains(&"APPIMAGE"));
     }
 
     fn tempfile_dir() -> PathBuf {
