@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
 import { CategoryIcon } from "../../components/icons";
@@ -15,6 +15,7 @@ import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
 import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
+import { CARD_GAP, cardGridLayout } from "./settingsGrid";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
 
@@ -79,7 +80,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
       data-setting={meta.key}
       aria-disabled={dimmed || undefined}
       className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${dimmed ? "opacity-50" : ""} ${
-        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(240px,420px)_minmax(0,1fr)] items-center gap-x-6 gap-y-2"
+        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(160px,420px)_minmax(auto,1fr)] items-center gap-x-6 gap-y-2"
       }`}
     >
       <div className="min-w-0 flex-1">
@@ -94,7 +95,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
           </div>
         )}
       </div>
-      <div className={wide ? "w-full" : "min-w-0 justify-self-start"}>
+      <div className={wide ? "w-full" : "justify-self-start"}>
         <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
       </div>
     </div>
@@ -107,6 +108,8 @@ function Card({
   collapsible = false,
   defaultOpen = true,
   forceOpen = false,
+  inGrid = false,
+  style,
   children,
 }: {
   title?: string;
@@ -114,13 +117,16 @@ function Card({
   collapsible?: boolean;
   defaultOpen?: boolean;
   forceOpen?: boolean;
+  /** In a [`SettingsCardGrid`]: the grid's gap spaces the cards, not a bottom margin. */
+  inGrid?: boolean;
+  style?: React.CSSProperties;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const isOpen = forceOpen || !collapsible || open;
 
   return (
-    <section className="surface-card mb-4 overflow-hidden rounded-[12px]">
+    <section className={`surface-card ${inGrid ? "min-w-0" : "mb-4"} overflow-hidden rounded-[12px]`} style={style}>
       {title && (
         collapsible ? (
           <button
@@ -149,6 +155,37 @@ function Card({
       )}
       {isOpen && <div className="divide-y divide-[var(--hairline)]">{children}</div>}
     </section>
+  );
+}
+
+/**
+ * The setting cards of a page, in reading order (left to right, then down), in as many columns as the width
+ * fits; the last card spans what its row leaves, so no column sits empty. The column count follows the
+ * container's width only, so it holds still while scrolling (rows' content-visibility heights don't matter).
+ */
+function SettingsCardGrid({ count, children }: { count: number; children: (lastSpan: number) => React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    setWidth(el.clientWidth);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const { columns, lastSpan } = cardGridLayout(width, count);
+  return (
+    <div
+      ref={ref}
+      data-testid="settings-card-grid"
+      data-columns={columns}
+      className="grid items-start"
+      style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: CARD_GAP }}
+    >
+      {children(lastSpan)}
+    </div>
   );
 }
 
@@ -572,7 +609,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             )}
           </div>
         </header>
-        <div className="flex-1 overflow-y-auto px-7 py-5" data-testid="settings-scroll">
+        <div className="flex-1 overflow-y-auto px-7 py-5 [scrollbar-gutter:stable]" data-testid="settings-scroll">
           <div className="w-full">
             {showAbout ? <AboutPanel /> : <>
             {showModelPanel && (
@@ -630,8 +667,8 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             {results ? (
               <SearchResults results={results} />
             ) : (
-              <div className="2xl:columns-2 2xl:gap-4 [&>section]:break-inside-avoid">
-              {shownGroups.map((g, idx) => {
+              <SettingsCardGrid count={shownGroups.length}>
+              {(lastSpan) => shownGroups.map((g, idx) => {
                 const hasFocused = !!focusKey && g.items.some((m) => m.key === focusKey);
                 return (
                   <Card
@@ -641,6 +678,8 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                     collapsible={shownGroups.length > 1 && Boolean(g.title)}
                     defaultOpen={idx < 2 || g.items.length <= 6}
                     forceOpen={hasFocused}
+                    inGrid
+                    style={idx === shownGroups.length - 1 && lastSpan > 1 ? { gridColumn: `span ${lastSpan}` } : undefined}
                   >
                     {/* the Description tracker's entry types (TOGGLED_TYPE_ROWS) */}
                     {g.items
@@ -649,7 +688,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                   </Card>
                 );
               })}
-              </div>
+              </SettingsCardGrid>
             )}
             </>}
           </div>
