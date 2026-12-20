@@ -461,6 +461,14 @@ struct AiCheckerSetup {
     thinking_budget: Option<u32>,
 }
 
+/// What a character card's own job does (Interactive Images).
+enum CardWork {
+    /// Add additional art (`sheet` None) or Regenerate sheet (from...) of one card.
+    Sheets { name: String, sheet: Option<(String, Option<String>)> },
+    /// Generate profile / Generate art / Add additional art of one or several (the selected) cards.
+    References { names: Vec<String>, step: crate::interactive_images::CardStep },
+}
+
 struct ActiveRun {
     info: JobInfo,
     cancel: CancellationToken,
@@ -1676,7 +1684,19 @@ impl JobEngine {
     /// **Add additional art** of one character card as its own job (progress: sheets; Stop cancels
     /// it like any job).
     pub fn submit_additional_art_job(&self, book_id_or_path: String, name: String) -> Result<JobInfo> {
-        self.submit_card_art_job(book_id_or_path, name, None)
+        self.submit_card_art_job(book_id_or_path, CardWork::Sheets { name, sheet: None })
+    }
+
+    /// **Generate profile / Generate art / Add additional art** of one or several character cards (the selected
+    /// ones) as one job: one request per entry, in parallel (batch mode decides how many at a time), each result
+    /// saved as it arrives; Stop cancels it like any job.
+    pub fn submit_card_references_job(
+        &self,
+        book_id_or_path: String,
+        names: Vec<String>,
+        step: crate::interactive_images::CardStep,
+    ) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, CardWork::References { names, step })
     }
 
     /// **Regenerate sheet** (from…) of one card picture as its own job: the drawn sheet `rel` of
@@ -1688,16 +1708,11 @@ impl JobEngine {
         rel: String,
         parent_rel: Option<String>,
     ) -> Result<JobInfo> {
-        self.submit_card_art_job(book_id_or_path, name, Some((rel, parent_rel)))
+        self.submit_card_art_job(book_id_or_path, CardWork::Sheets { name, sheet: Some((rel, parent_rel)) })
     }
 
-    /// A card's art job: Add additional art (`sheet` None) or Regenerate sheet.
-    fn submit_card_art_job(
-        &self,
-        book_id_or_path: String,
-        name: String,
-        sheet: Option<(String, Option<String>)>,
-    ) -> Result<JobInfo> {
+    /// A card's art job: Add additional art, Regenerate sheet, or Generate profile / art of the selected cards.
+    fn submit_card_art_job(&self, book_id_or_path: String, work: CardWork) -> Result<JobInfo> {
         let book = self
             .db
             .get_book(&book_id_or_path)?
@@ -1708,16 +1723,23 @@ impl JobEngine {
         let job_id = Uuid::new_v4().to_string();
         let info = JobInfo {
             id: job_id.clone(),
-            kind: if sheet.is_some() { "interactive_images_regenerate_sheet" } else { "interactive_images_additional_art" }.into(),
+            kind: match &work {
+                CardWork::Sheets { sheet: Some(_), .. } => "interactive_images_regenerate_sheet",
+                CardWork::Sheets { sheet: None, .. } => "interactive_images_additional_art",
+                CardWork::References { .. } => "interactive_images_references",
+            }
+            .into(),
             state: "running".into(),
-            phase: format!(
-                "{}: {name}",
-                if sheet.is_some() {
-                    crate::interactive_images_art::REGENERATE_SHEET_LABEL
-                } else {
-                    crate::interactive_images::ADDITIONAL_ART_LABEL
+            phase: match &work {
+                CardWork::Sheets { name, sheet: Some(_) } => {
+                    format!("{}: {name}", crate::interactive_images_art::REGENERATE_SHEET_LABEL)
                 }
-            ),
+                CardWork::Sheets { name, sheet: None } => {
+                    format!("{}: {name}", crate::interactive_images::ADDITIONAL_ART_LABEL)
+                }
+                CardWork::References { names, step } if names.len() == 1 => format!("{}: {}", step.label(), names[0]),
+                CardWork::References { names, step } => format!("{}: {} entries", step.label(), names.len()),
+            },
             inputs: vec![book.output_folder.clone()],
             progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
             started: Utc::now().timestamp_millis() as f64 / 1000.0,
@@ -1745,11 +1767,16 @@ impl JobEngine {
                 let percent = if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 };
                 engine.update_job_progress(&jid, JobProgress { completed: done, total, failed, percent, eta_seconds: None });
             };
-            let res = match sheet {
-                Some((rel, parent)) => {
+            let res = match work {
+                CardWork::Sheets { name, sheet: Some((rel, parent)) } => {
                     crate::interactive_images::regenerate_sheet(&env, &name, &rel, parent, progress).await
                 }
-                None => crate::interactive_images::build_additional_art(&env, &name, progress).await,
+                CardWork::Sheets { name, sheet: None } => {
+                    crate::interactive_images::build_additional_art(&env, &name, progress).await
+                }
+                CardWork::References { names, step } => {
+                    crate::interactive_images::build_card_references(&env, &names, step, progress).await
+                }
             }
             .and_then(|r| if r.no_image_model.is_empty() { Ok(()) } else { Err(anyhow!(r.no_image_model)) });
             engine.finish_job(&job_id, res);

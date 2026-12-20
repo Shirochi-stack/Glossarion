@@ -87,8 +87,10 @@ PROMPT_FIELDS = (
     ("image_system", "Image system prompt (optional)", None, "ix-image-system-card"),
     ("css", "CSS prompt (New from prompt)", "CSS_PLACEHOLDERS", "ix-css-card"),
     ("profile", "Character profile prompt", "PROFILE_PLACEHOLDERS", "ix-char-profile-card"),
+    ("object_profile", "Object profile prompt", "OBJECT_PROFILE_PLACEHOLDERS", "ix-object-profile-card"),
     ("reference", "Character art prompt", "REFERENCE_PLACEHOLDERS", "ix-char-art-card"),
     ("reference_variant", "Other sheets prompt", "REFERENCE_VARIANT_PLACEHOLDERS", "ix-char-art-variant-card"),
+    ("object_reference", "Object art prompt", "OBJECT_REFERENCE_PLACEHOLDERS", "ix-object-art-card"),
     ("gif", "GIF prompt (video model; GIFs / Mixed)", "GIF_PLACEHOLDERS", "ix-gif-card"),
 )
 #: the Characters tab's filter: the Settings pages' tiles of these schema keys (entry types, custom types, minimum
@@ -97,8 +99,14 @@ FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_referenc
                "interactive_images_reference_min_chars", "interactive_images_reference_max_characters",
                "interactive_images_profile_max_passages", "interactive_images_reference_sheets",
                "interactive_images_reference_sheets_sent", "interactive_images_reference_auto",
+               "interactive_images_auto_expand", "interactive_images_auto_expand_mode",
+               "interactive_images_auto_expand_custom_types",
                "interactive_images_skip_unspecified_art", "interactive_images_skip_without_glossary")
 SKIP_KEY = "interactive_images_skip_without_glossary"
+#: the entry-type dropdowns and the Custom types control that belongs to each; the Auto Expand switch greys its pair
+TYPE_MODE_CUSTOM = (("interactive_images_reference_mode", "interactive_images_reference_custom_types"),
+                    ("interactive_images_auto_expand_mode", "interactive_images_auto_expand_custom_types"))
+TYPE_TILE_KEYS = frozenset(key for pair in TYPE_MODE_CUSTOM for key in pair) | {"interactive_images_auto_expand"}
 #: "Run after each translation" (the chat Plan card's Interactive Images ON / OFF button writes it too)
 AUTO_KEY = "interactive_images_auto_after_translation"
 #: "Skip range" (blank / 3 / 3-7): the Settings page's own tile (``tiles.CountRangeTile``, the delay field's rules)
@@ -130,6 +138,8 @@ ART_TIP_NEW = ("Draw the reference sheets from the profile (one per outfit and a
 ART_TIP_AGAIN = ("Draw the reference sheets again (one per outfit and accessory variant, up to Reference sheets per "
                  "character); the pictures Glossarion drew before are replaced, yours stay")
 PICK_GENDER_TEXTS = ("All genders", "Unknown")   # the Pick characters gender dropdown (desktop PICK_GENDER_TEXTS)
+SELECT_TIP = ("Tick several entries, then Generate profile / Generate art on any ticked card makes them all at "
+              "once (parallel requests in batch mode)")
 CARD_OPEN_TIP = "Show the profile, the pictures and the other buttons"
 CARD_FOLD_TIP = "Fold this character"
 #: the Art style reference thumbnail (width, height): the built-in pictures are wide turnarounds
@@ -535,6 +545,11 @@ class _CharacterCard:
         ctx, n = screen.ctx, name
         muted, small = ft.Colors.ON_SURFACE_VARIANT, ft.TextThemeStyle.LABEL_SMALL
         self.chevron = ft.Text("▸", tooltip=CARD_OPEN_TIP, key=f"ix-ref-chevron-{n}")
+        # the multi-select box (desktop Ctrl / Shift click): ticked cards are generated together
+        self.select = ft.Checkbox(value=False, tooltip=SELECT_TIP, key=f"ix-ref-select-{n}",
+                                  on_change=lambda e: screen.set_selected(n, bool(e.control.value)))
+        self.profile_base = "Generate profile"
+        self.art_base = "Generate art"
         self.face = ft.Container(width=FOLDED_PICTURE[0], height=FOLDED_PICTURE[1], alignment=ft.Alignment.CENTER,
                                  border_radius=tokens.RADII["chip"], bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
                                  key=f"ix-ref-face-{n}")
@@ -542,6 +557,15 @@ class _CharacterCard:
         self.note = ft.Text("", theme_style=small, color=ft.Colors.ORANGE, visible=False, key=f"ix-ref-note-{n}")
         self.status = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-status-{n}")
         self.state = ft.Text("", theme_style=small, color=muted, key=f"ix-ref-state-{n}")
+        # "Not a visible thing": the object profile reply said it cannot be seen; Ask again clears the mark
+        core_ = _core()
+        self.not_visible = ft.Text(core_.NOT_VISIBLE_LABEL, theme_style=small, color=ft.Colors.ORANGE, visible=False,
+                                   tooltip=core_.NOT_VISIBLE_TOOLTIP, key=f"ix-ref-not-visible-{n}")
+        self.ask_again_button = ft.TextButton(
+            content=core_.NOT_VISIBLE_CLEAR_LABEL, visible=False, key=f"ix-ref-ask-again-{n}",
+            tooltip=(f"Clear the \"{core_.NOT_VISIBLE_LABEL}\" mark: the next Auto Expand Profiles or Generate "
+                     "profile asks the text model about this entry again"),
+            on_click=lambda e: ctx.spawn(screen.clear_not_visible(n)))
         self.narrator = ft.Checkbox(
             label='Narrator ("I")', key=f"ix-ref-narrator-{n}",
             tooltip=("This character tells the story in the first person: its profile also reads the paragraphs "
@@ -575,13 +599,13 @@ class _CharacterCard:
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
+                      self.not_visible, self.ask_again_button, priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
                       self.undo_art_button, self.redo_art_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.row = ft.Container(
             content=ft.Row([
-                self.chevron, self.face,
+                self.select, self.chevron, self.face,
                 ft.Column([top, ft.Row([self.entry_text, self.entry_more], wrap=True, spacing=tokens.SPACING["xs"],
                                        run_spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                           spacing=tokens.SPACING["xxs"], tight=True, expand=True),
@@ -610,13 +634,17 @@ class _CharacterCard:
         status = "working…" if n in screen.working else ""
         self.status.value, self.status.visible = status, bool(status)
         self.state.value = screen._profile_state(n)
+        unseen = core.is_not_visible(screen.refs, n)
+        self.not_visible.visible = self.ask_again_button.visible = unseen
+        self.ask_again_button.disabled = busy or reason is not None
         self.narrator.value = core.is_narrator(screen.refs, n)
         self.narrator.disabled = busy
         self._show_priority_value(core.character_priority(screen.refs, n))
         self.priority.disabled = busy
         has_profile = core.get_profile(screen.refs, n) is not None
-        self.profile_button.content = "Regenerate profile" if has_profile else "Generate profile"
-        self.art_button.content = "Regenerate art" if self.drawn else "Generate art"
+        self.profile_base = "Regenerate profile" if has_profile else "Generate profile"
+        self.art_base = "Regenerate art" if self.drawn else "Generate art"
+        self.show_selection(push=False)
         for button in (self.profile_button, self.art_button):
             # the Generate buttons wait for the job service and a free queue
             button.disabled = reason is not None
@@ -629,6 +657,22 @@ class _CharacterCard:
         self.refresh_pictures()
         if self.details is not None:
             self.refresh_details()
+
+    def show_selection(self, *, push: bool = True) -> None:
+        """The box follows the screen's selection; a ticked card's buttons name how many are generated at once
+        (``core.batch_button_text``: "Generate profile (3)")."""
+        core = _core()
+        picked = self.screen.selected
+        count = len(picked) if self.name in picked else 0
+        self.select.value = self.name in picked
+        self.profile_button.content = core.batch_button_text(self.profile_base, count)
+        self.art_button.content = core.batch_button_text(self.art_base, count)
+        self.control.border = ft.Border.all(2, ft.Colors.PRIMARY) if self.name in picked else None
+        if push:
+            try:
+                self.screen.ctx.push(self.select, self.profile_button, self.art_button, self.control)
+            except RuntimeError:   # a card a later render froze: the next render shows it
+                log.debug("the selection of %s is frozen", self.name)
 
     def _refresh_more_art(self, reason: Optional[str], settings: Any) -> None:
         """**Add additional art** (desktop ``CharacterCard``): shown when Glossarion drew art of this character, on
@@ -997,6 +1041,7 @@ class InteractiveImagesScreen(Screen):
         tile = getattr(self, "filter_tiles", {}).get(SKIP_KEY)
         if tile is not None:
             tile.refresh()
+        self._sync_type_tiles()
         for range_key in (SKIP_RANGE_KEY, GIF_SKIP_RANGE_KEY):
             tile = getattr(self, "range_tiles", {}).get(range_key)
             if tile is not None:
@@ -1799,6 +1844,8 @@ class InteractiveImagesScreen(Screen):
         self.cards_folder = ""
         self.working = set()
         self.card_states: dict = {}
+        self.selected: set = set()   # the ticked cards (multi-select Generate profile / Generate art)
+        self.card_order: list = []
         self.refs_job: Optional[str] = None
         self.refs_loading = False
         self.refs_folder = ""   # the folder the cards were last drawn for
@@ -1812,6 +1859,7 @@ class InteractiveImagesScreen(Screen):
         filter_tiles, self.filter_tiles = schema_tiles(self.ctx, FILTER_KEYS)
         for tile in self.filter_tiles.values():
             self._follow_tile(tile)
+        self._sync_type_tiles(push=False)
         # the glossary characters picked by hand (the book's references.json; desktop ☑ Pick characters…)
         self.pick_editor: Any = None
         self.pick_button = ft.FilledTonalButton(content="☑ Pick characters…", key="ix-pick",
@@ -1821,6 +1869,15 @@ class InteractiveImagesScreen(Screen):
                                                    "picture again. Profiles and pictures already made stay.",
                                            on_click=lambda e: self.ctx.spawn(self.clear_pick()))
         self.pick_note = hint_text("", key="ix-pick-note")
+        # multi-select: the bar over the cards (desktop: Ctrl / Shift click)
+        self.selection_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_MEDIUM, key="ix-selection-text")
+        self.select_all_button = ft.TextButton(content="Select all shown", key="ix-select-all",
+                                               on_click=lambda e: self.select_all())
+        self.clear_selection_button = ft.TextButton(content="Clear selection", key="ix-select-clear", visible=False,
+                                                    on_click=lambda e: self.clear_selection())
+        self.selection_bar = ft.Row([self.selection_text, self.select_all_button, self.clear_selection_button],
+                                    wrap=True, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                    key="ix-selection-bar")
         self.characters_top = [
             card("Which characters", [
                 hint_text("Characters come from the glossary translation uses. Entry types, the minimum letters in "
@@ -1840,6 +1897,7 @@ class InteractiveImagesScreen(Screen):
                 self.refs_note,
                 ft.Row([self.generate_button, self.redraw_button, self.stop_button], wrap=True, spacing=8),
                 self.refs_status,
+                self.selection_bar,
                 ft.Row([self.name_field,
                         ft.IconButton(icon=ft.Icons.ADD, tooltip="+ Character", size_constraints=HIT_TARGET,
                                       on_click=lambda e: self.ctx.spawn(self.add_character()), key="ix-ref-add")],
@@ -1952,9 +2010,26 @@ class InteractiveImagesScreen(Screen):
                 self._render_refs()
                 if getattr(tile, "key", "") == SKIP_KEY:
                     self.sync_from_config()   # the Models tab's Run switch follows
+                if getattr(tile, "key", "") in TYPE_TILE_KEYS:
+                    self._sync_type_tiles()
             return stored
 
         tile.apply = apply_and_render
+
+    def _sync_type_tiles(self, *, push: bool = True) -> None:
+        """The Auto Expand type dropdown is greyed while Auto Expand Profiles is off (its Settings lock reason); a
+        Custom types control shows only while its dropdown says Custom (desktop ``glossary_entry_types_row``)."""
+        tiles = getattr(self, "filter_tiles", {})
+        values = _core().settings_values(self.ctx.config_snapshot())
+        for mode_key, custom_key in TYPE_MODE_CUSTOM:
+            mode, custom = tiles.get(mode_key), tiles.get(custom_key)
+            if mode is not None:
+                mode.refresh(push=push)
+            if custom is not None:
+                custom.refresh(push=push)
+                custom.control.visible = str(values.get(mode_key, "")).lower() == "custom"
+                if push:
+                    self.ctx.push(custom.control)
 
     def character_settings(self) -> Any:
         return _core().settings_from_config(self.ctx.config_snapshot())
@@ -2210,7 +2285,9 @@ class InteractiveImagesScreen(Screen):
                 card.set_open(False, push=False)
         rows = self.card_rows()
         wanted = {name for name, _note in rows}
-        dropped = [name for name in self.cards if name not in wanted]
+        self.card_order = [name for name, _note in rows]
+        self.selected &= wanted   # a card the filter drops leaves the selection
+        dropped =[name for name in self.cards if name not in wanted]
         if dropped and folder == self.refs_folder:
             self.flush_profiles(dropped)   # a card that leaves keeps what was typed in it
         for name in dropped:
@@ -2228,7 +2305,43 @@ class InteractiveImagesScreen(Screen):
                 card.set_open(True, push=False)
             self.card_states[name] = card.state
             controls.append(card.control)
+        self._show_selection_bar(push=False)   # the page push that follows sends it
         return controls
+
+    # ---- multi-select ---------------------------------------------------------------------------------
+
+    def _show_selection_bar(self, *, push: bool = True) -> None:
+        count = len(self.selected)
+        self.selection_text.value = (f"{count} selected" if count else
+                                     "Tick cards to make several profiles or pictures at once")
+        self.clear_selection_button.visible = count > 0
+        self.select_all_button.disabled = not self.card_order
+        if push:
+            self.ctx.push(self.selection_text, self.select_all_button, self.clear_selection_button)
+
+    def _selection_changed(self) -> None:
+        for card in self.cards.values():
+            card.show_selection()
+        self._show_selection_bar()
+
+    def set_selected(self, name: str, value: bool) -> None:
+        """A card's box: it joins or leaves the selection."""
+        if name not in self.cards:
+            return
+        (self.selected.add if value else self.selected.discard)(name)
+        self._selection_changed()
+
+    def select_all(self) -> None:
+        self.selected = set(self.card_order)
+        self._selection_changed()
+
+    def clear_selection(self) -> None:
+        self.selected = set()
+        self._selection_changed()
+
+    def selected_in_order(self) -> list:
+        """The ticked cards in card order (``core.selection_in_order``)."""
+        return _core().selection_in_order(self.card_order, self.selected)
 
     def set_card_open(self, name: str, value: bool) -> Any:
         """Open (unfold) or fold a character's card (a tap on its row); the open part is built the first time."""
@@ -2427,6 +2540,16 @@ class InteractiveImagesScreen(Screen):
         core.set_character_priority(self.refs, name, round(float(value or 0)))
         await self._save_refs()
 
+    async def clear_not_visible(self, name: str) -> None:
+        """A card's **Ask again**: the "Not a visible thing" mark of ``name`` is cleared and stored at once, so Auto
+        Expand Profiles and Generate profile ask the text model about it again."""
+        core = _core()
+        if not self._need_book() or self.watch.active() is not None:
+            return
+        if not core.set_not_visible(self.refs, name, False):
+            return
+        await self._save_refs()
+
     async def set_narrator(self, name: str, checked: bool) -> None:
         """A card's Narrator box: ``name`` becomes the book's narrator (the other boxes clear), or none."""
         if not self._need_book():
@@ -2485,23 +2608,29 @@ class InteractiveImagesScreen(Screen):
         (``step`` ``additional_art``) draws only the planned sheets not drawn yet, from the first sheet."""
         if not self._need_book():
             return None
-        if step == _core().ADDITIONAL_ART_STEP:
-            card = self.cards.get(name)
-            if card is not None and card.more_art_button.disabled:
+        core = _core()
+        # a ticked card's button works on every ticked card: one request each, in parallel (batch mode)
+        names = self.selected_in_order() if name in self.selected and len(self.selected) > 1 else [name]
+        if step == core.ADDITIONAL_ART_STEP:
+            names = [n for n in names if not (self.cards.get(n) is not None and self.cards[n].more_art_button.disabled)]
+            if not names:
                 return None
-            return await self.generate_references([name], (step,), False)
+            return await self.generate_references(names, (step,), False)
         await self.save_drafts()   # what is being typed is yours before anything is replaced
         if step == "profile":
-            profile = _core().get_profile(self.refs, name)
-            if profile and profile["source"] == "edited":
-                answer = await ask(self.ctx, "Regenerate profile",
-                                   f"{name}'s profile is your own text. Replace it with a new one?",
+            edited = core.edited_profile_names(self.refs, names)
+            if edited:
+                text = (f"{edited[0]}'s profile is your own text. Replace it with a new one?" if len(edited) == 1
+                        else f"{len(edited)} of these profiles are your own text ({', '.join(edited)}). Replace them "
+                             f"with new ones?")
+                answer = await ask(self.ctx, "Regenerate profile", text,
                                    [("replace", "Replace", "destructive"), ("cancel", "Cancel", "text")],
                                    key="ix-ref-regenerate")
                 if answer != "replace":
                     return None
-            self.drafts.pop(name, None)
-        return await self.generate_references([name], (step,), True)
+            for n in names:
+                self.drafts.pop(n, None)
+        return await self.generate_references(names, (step,), True)
 
     async def generate_references(self, names: Optional[Sequence[str]], steps: Sequence[str],
                                   regenerate: bool = False, sheets: Optional[dict] = None) -> Optional[str]:

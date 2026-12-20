@@ -18716,6 +18716,85 @@
               "visible_rule": null
             },
             {
+              "key": "interactive_images_auto_expand",
+              "label": "Auto Expand Profiles",
+              "tooltip": "Before a chapter picture is drawn, every character in it (Characters = every glossary entry type with \"Include gender field\" on) that has no reference picture yet first gets its profile and its first reference sheet, made like Generate profile / Generate art, so the picture is drawn with it. All or Custom also do this for the other types (objects: an object profile, then an object sheet). An object of a type that is not selected gets no sheet: when the scene mentions it next to a character, the most recent picture of the book that shows it is attached. Pictures drawn at the same time that need the same entry wait for it and make it once.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Interactive Images",
+              "section": "other.meta_data",
+              "group": "Which Characters",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "interactive_images_auto_expand_mode",
+              "label": "Auto Expand Profiles Entry Types",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "characters",
+              "choices": [
+                [
+                  "characters",
+                  "Characters"
+                ],
+                [
+                  "all",
+                  "All"
+                ],
+                [
+                  "custom",
+                  "Custom"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Interactive Images",
+              "section": "other.meta_data",
+              "group": "Which Characters",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "interactive_images_auto_expand_custom_types",
+              "label": "Custom Auto Expand Profiles Entry Types",
+              "tooltip": "",
+              "type": "list",
+              "widget": "tags",
+              "managed_by": "",
+              "default": [],
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Interactive Images",
+              "section": "other.meta_data",
+              "group": "Which Characters",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "interactive_images_reference_max_characters",
               "label": "Max Characters",
               "tooltip": "At most this many characters (in glossary order) get a profile and a picture; each costs one text and one image request. 0 = no cap.",

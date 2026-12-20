@@ -472,6 +472,12 @@ export const PROFILE_AUTOSAVE_MS = 800;
 /** The profile box tooltip (PySide6 PROFILE_BOX_TOOLTIP, without the Qt-only undo note). */
 const PROFILE_BOX_TIP =
   "Saved as your own a moment after you stop typing (the model will not overwrite it unless you regenerate it).";
+/** The "Not a visible thing" mark, its button and its tooltip (the engine sends them; PySide6 core.NOT_VISIBLE_*). */
+export const NOT_VISIBLE_LABEL = "Not a visible thing";
+export const NOT_VISIBLE_CLEAR_LABEL = "Ask again";
+export const NOT_VISIBLE_TOOLTIP =
+  "The profile reply said this is not something that can be seen, so Auto Expand Profiles makes no sheet for it " +
+  "and its glossary line stays text. Ask again clears the mark.";
 /** The card's Priority slider tooltip (PySide6 PRIORITY_TOOLTIP, verbatim). */
 export const PRIORITY_TOOLTIP =
   "Priority 0-5 (this book): the planner lists higher-priority characters first and is asked to " +
@@ -485,6 +491,76 @@ export function profileStateText(c: InteractiveCharacter, draft?: string): strin
   if (draft !== undefined && draft !== c.profile) return "profile: unsaved changes";
   const base = c.profile_source ? `Profile: ${c.profile_source}${c.profile_updated ? ` · ${c.profile_updated}` : ""}` : "No profile yet";
   return `${base}${c.appearance_unspecified ? NO_APPEARANCE_NOTE : ""}`;
+}
+
+/** What a card's Generate buttons do (the engine's CardStep). */
+export type GenerateStep = "profile" | "art" | "additional";
+
+const foldName = (name: string) => name.replace(/\s+/g, " ").trim().toLowerCase();
+
+/** `selected` names that are still in `order` (the cards' order), in that order, each once (PySide6 core.selection_in_order). */
+export function selectionInOrder(order: string[], selected: Iterable<string>): string[] {
+  const wanted = new Set([...selected].map(foldName));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const name of order) {
+    const key = foldName(name);
+    if (wanted.has(key) && !seen.has(key)) {
+      seen.add(key);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+/** The names from `anchor` to `target` in `order`, both included, either direction: a Shift click (PySide6 core.range_selection). */
+export function rangeSelection(order: string[], anchor: string, target: string): string[] {
+  if (!order.includes(target)) return [];
+  if (!order.includes(anchor)) return [target];
+  const [low, high] = [order.indexOf(anchor), order.indexOf(target)].sort((a, b) => a - b);
+  return order.slice(low, high + 1);
+}
+
+/** The `names` whose profile is your own text (a Generate profile replaces it only after you agree). */
+export function editedProfileNames(characters: InteractiveCharacter[], names: string[]): string[] {
+  return names.filter((n) => {
+    const c = characters.find((x) => x.name === n);
+    return !!c && !!c.profile.trim() && c.profile_source === "edited";
+  });
+}
+
+/** A card button's label while `count` entries are selected (1 or less: its own label; PySide6 core.batch_button_text). */
+export function batchButtonText(base: string, count: number): string {
+  return count <= 1 ? base : `${base} (${count})`;
+}
+
+/** The selection bar's text (PySide6 ReferencesEditor._sync_selection, verbatim). */
+export function selectionText(count: number): string {
+  return `${count} selected: Generate profile or Generate art on any of them works on all ${count}`
+    + `${count > 1 ? ", in parallel (batch mode)" : ""}. Ctrl click ticks a card, Shift click a range.`;
+}
+
+/** The question before a Generate profile replaces profiles that are your own text (PySide6 generate / generate_selected). */
+export function regenerateProfileQuestion(names: string[], edited: string[]): string {
+  if (names.length === 1) return `${names[0]}'s profile is your own text. Replace it with a new one?`;
+  return `${edited.length} of the ${names.length} selected profile(s) are your own text (${edited.slice(0, 5).join(", ")}`
+    + `${edited.length > 5 ? "…" : ""}). Replace them with new ones?`;
+}
+
+/** A card's Generate buttons' tooltips (PySide6 CharacterCard._art_tip / _show_button_labels). */
+function generateTips(drawn: boolean, count: number): { profile: string; art: string } {
+  if (count > 1) {
+    return {
+      profile: `Write the profile of the ${count} selected entries, in parallel with batch mode (one request each)`,
+      art: `Draw the reference sheets of the ${count} selected entries, in parallel with batch mode (one request each)`,
+    };
+  }
+  return {
+    profile: "",
+    art: drawn
+      ? "Draw the reference sheets again (one per outfit and accessory variant, up to Reference sheets per character); the pictures Glossarion drew before are replaced, yours stay"
+      : "Draw the reference sheets from the profile (one per outfit and accessory variant, up to Reference sheets per character)",
+  };
 }
 
 /** The card button that draws the planned sheets a character with drawn art has not got yet (PySide6 ADDITIONAL_ART_LABEL). */
@@ -520,6 +596,8 @@ export function additionalArtTooltip(hasProfile: boolean, count: number): string
 /** A card's own job: Add additional art (`stopping` once Stop was pressed). */
 export interface CardJob {
   name: string;
+  /** Every card of a batch job (Generate profile / art of the selected cards); absent for a one-card job. */
+  names?: string[];
   id: string;
   stopping: boolean;
 }
@@ -571,6 +649,17 @@ interface CardProps {
   status: string;
   onAdditionalArt: (name: string) => void;
   onStop: () => void;
+  /** This card is ticked for a batch action; `selectedCount`: how many are ticked (0 when none or this one is not). */
+  selected: boolean;
+  selectedCount: number;
+  /** A Ctrl / Meta click or the checkbox ticks the card; a Shift click ticks the range from the last one. */
+  onSelect: (name: string, how: "toggle" | "range") => void;
+  /** Generate profile / Generate art: this card, or every selected card when it is one of them. */
+  onGenerate: (name: string, step: GenerateStep) => void;
+  /** The words of the "Not a visible thing" mark, its Ask again button and its tooltip. */
+  notVisibleLabel: string;
+  notVisibleClear: string;
+  notVisibleTip: string;
 }
 
 /**
@@ -580,7 +669,8 @@ interface CardProps {
  * The unfolded part is only built while it is open.
  */
 const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onPicture,
-  onReorder, onArt, sheets, job, busy, status, onAdditionalArt, onStop }: CardProps) {
+  onReorder, onArt, sheets, job, busy, status, onAdditionalArt, onStop, selected, selectedCount, onSelect, onGenerate,
+  notVisibleLabel, notVisibleClear, notVisibleTip }: CardProps) {
   // Add additional art: shown with drawn art; on while its profile plans sheets not drawn yet and no job runs
   const hasProfile = !!c.profile.trim();
   const extra = additionalArtCount(c, sheets);
@@ -591,11 +681,22 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
   const thumbSrc = c.thumb ? pic(c.thumb, c.thumb_version ?? "") : "";
   const toggle = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest("button, input, label, a, textarea")) return;
-    onToggle(c.name);
+    // Ctrl / Meta click ticks the card, Shift click ticks the range; a plain click folds it
+    if (e.ctrlKey || e.metaKey) onSelect(c.name, "toggle");
+    else if (e.shiftKey) onSelect(c.name, "range");
+    else onToggle(c.name);
   };
+  const count = selected ? selectedCount : 0;
+  const tips = generateTips(c.has_drawn_art || c.drawn_images.length > 0, count);
   return (
-    <div className="rounded-[8px] border border-hairline px-2.5 py-2" data-testid={`card-${c.name}`} data-card={c.name}>
-      <div className="flex cursor-pointer items-start gap-2" onClick={toggle} data-testid={`card-row-${c.name}`}>
+    <div className={`rounded-[8px] border px-2.5 py-2 ${selected ? "border-accent bg-card-hover" : "border-hairline"}`}
+      data-testid={`card-${c.name}`} data-card={c.name} data-selected={selected ? "true" : "false"}>
+      <div className="flex cursor-pointer items-start gap-2" onClick={toggle} data-testid={`card-row-${c.name}`}
+        onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}>
+        <input type="checkbox" className="mt-1 accent-[var(--accent)]" aria-label={`Select ${c.name}`} checked={selected}
+          title="Tick several entries to run Generate profile or Generate art on all of them at once (Ctrl click a card ticks it, Shift click a range)"
+          data-testid={`select-${c.name}`} onChange={() => undefined}
+          onClick={(e) => onSelect(c.name, e.shiftKey ? "range" : "toggle")} />
         <button type="button" className="mt-0.5 w-4 shrink-0 text-[12px] text-muted hover:text-fg" aria-expanded={open}
           aria-label={`${open ? "Fold" : "Unfold"} ${c.name}`} title={open ? CHEVRON_TIPS.open : CHEVRON_TIPS.folded}
           onClick={() => onToggle(c.name)}>
@@ -608,6 +709,19 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
             {c.gender && <span className="text-[12px] text-muted" data-testid={`gender-${c.name}`}>{c.gender}</span>}
             <span className="flex-1" />
             <span className="text-[11.5px] text-muted" data-testid={`profile-state-${c.name}`}>{profileStateText(c, draft)}</span>
+            {c.not_visible && (
+              <>
+                <span className="rounded-[6px] border border-hairline px-1.5 py-0.5 text-[11.5px] text-accent" title={notVisibleTip}
+                  data-testid={`not-visible-${c.name}`}>
+                  {notVisibleLabel}
+                </span>
+                <button type="button" className={BTN} disabled={busy} data-testid={`ask-again-${c.name}`}
+                  title={`Clear the "${notVisibleLabel}" mark: the next Auto Expand Profiles or Generate profile asks the text model about this entry again`}
+                  onClick={() => void edit({ folder: bookRef, action: "clear_not_visible", name: c.name })}>
+                  {notVisibleClear}
+                </button>
+              </>
+            )}
             <label className="flex items-center gap-1.5 text-[11.5px] text-muted" title={PRIORITY_TOOLTIP}>
               Priority
               <input type="range" min={0} max={MAX_PRIORITY} step={1} className="w-[72px] accent-[var(--accent)]"
@@ -622,11 +736,19 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
                   : { folder: bookRef, action: "set_narrator" })} />
               Narrator (&quot;I&quot;)
             </label>
+            <button type="button" className="rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
+              disabled={busy} title={tips.profile} data-testid={`generate-profile-${c.name}`} onClick={() => onGenerate(c.name, "profile")}>
+              {batchButtonText(hasProfile ? "Regenerate profile" : "Generate profile", count)}
+            </button>
+            <button type="button" className="rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
+              disabled={busy} title={tips.art} data-testid={`generate-art-${c.name}`} onClick={() => onGenerate(c.name, "art")}>
+              {batchButtonText(c.has_drawn_art || c.drawn_images.length > 0 ? "Regenerate art" : "Generate art", count)}
+            </button>
             {c.has_drawn_art && (
               <button type="button" className="rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
                 disabled={!hasProfile || extra === 0 || busy} title={additionalArtTooltip(hasProfile, extra)}
                 data-testid={`additional-art-${c.name}`} onClick={() => onAdditionalArt(c.name)}>
-                {ADDITIONAL_ART_LABEL}
+                {batchButtonText(ADDITIONAL_ART_LABEL, count)}
               </button>
             )}
             <button type="button" className={BTN} disabled={!c.can_undo || busy} title={c.undo_tip || "Nothing to undo"}
@@ -658,6 +780,8 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
   && a.onReorder === b.onReorder && a.onArt === b.onArt
   && a.sheets === b.sheets && a.job === b.job && a.busy === b.busy && a.status === b.status
   && a.onAdditionalArt === b.onAdditionalArt && a.onStop === b.onStop
+  && a.selected === b.selected && a.selectedCount === b.selectedCount && a.onSelect === b.onSelect && a.onGenerate === b.onGenerate
+  && a.notVisibleLabel === b.notVisibleLabel && a.notVisibleClear === b.notVisibleClear && a.notVisibleTip === b.notVisibleTip
   && JSON.stringify(a.c) === JSON.stringify(b.c));
 
 /**
@@ -666,7 +790,8 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
  * "profile: unsaved changes" only while a save is pending.
  */
 function CardDetails({ c, draft, bookRef, pictures, drawnCount, onDraft, edit, addPicture, pic, onPicture, onReorder }: Omit<CardProps,
-  "open" | "onToggle" | "sheets" | "job" | "busy" | "status" | "onAdditionalArt" | "onStop" | "onArt"> & {
+  "open" | "onToggle" | "sheets" | "job" | "busy" | "status" | "onAdditionalArt" | "onStop" | "onArt" | "selected" | "selectedCount"
+  | "onSelect" | "onGenerate" | "notVisibleLabel" | "notVisibleClear" | "notVisibleTip"> & {
   pictures: InteractivePicture[];
   drawnCount: number;
 }) {
@@ -873,12 +998,20 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const [renaming, setRenaming] = useState<{ name: string; pic: InteractivePicture } | null>(null);
   const [deleting, setDeleting] = useState<Array<{ name: string; rel: string; label: string }> | null>(null);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  // the cards ticked for a batch Generate (Ctrl / Shift click, or the checkbox), and the last one ticked (a Shift click's start)
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const anchor = useRef("");
+  // Generate profile on profiles that are your own text asks first
+  const [confirmGen, setConfirmGen] = useState<{ names: string[]; edited: string[] } | null>(null);
 
   useEffect(() => {
     if (!bookRef) return;
     setError("");
     setExpanded(new Set());
     setDrafts({});
+    setSelected(new Set());
     api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, [api, bookRef]);
 
@@ -943,29 +1076,66 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const cardsRef = useRef<HTMLDivElement>(null);
   useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
   // a card's job: Add additional art, Regenerate sheet (from…)
-  const startCardJob = useCallback(async (name: string, start: () => Promise<JobInfo>) => {
+  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>) => {
     // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
     // wherever the focus would go next (PySide6 ReferencesEditor.park_focus)
     cardsRef.current?.focus({ preventScroll: true });
-    setStatus(name, CARD_WORKING_TEXT);
+    for (const n of names) setStatus(n, CARD_WORKING_TEXT);
     try {
       // the job reads Reference sheets per character from the stored settings
       const flush = useSettings.getState().flushNow;
       if (typeof flush === "function") await flush();
       const job = await start();
-      setCardJob({ name, id: job.id, stopping: false });
+      setCardJob({ name: names[0], names: names.length > 1 ? names : undefined, id: job.id, stopping: false });
       setError("");
     } catch (e) {
-      setStatus(name, "");
+      for (const n of names) setStatus(n, "");
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [setStatus]);
-  const startAdditionalArt = useCallback((name: string) => {
-    void startCardJob(name, () => api.interactiveAdditionalArt(bookRef, name));
+  /** The entries a card's Generate button works on: every selected card when it is one of them, else just it. */
+  const generateNames = useCallback((name: string) => {
+    const order = (refsRef.current?.characters ?? []).map((c) => c.name);
+    const picked = selectionInOrder(order, selectedRef.current);
+    return picked.length > 1 && picked.includes(name) ? picked : [name];
+  }, []);
+  /** One job for all `names`: one request each, in parallel with batch mode, each result saved as it arrives. */
+  const runGenerate = useCallback((names: string[], step: GenerateStep) => {
+    if (step === "profile") {
+      setDrafts((d) => { const n = { ...d }; for (const x of names) delete n[x]; return n; });
+    }
+    void startCardJob(names, () => api.interactiveGenerate(bookRef, names, step));
   }, [api, bookRef, startCardJob]);
+  const onGenerate = useCallback((name: string, step: GenerateStep) => {
+    const names = generateNames(name);
+    if (step === "profile") {
+      const edited = editedProfileNames(refsRef.current?.characters ?? [], names);
+      if (edited.length) { setConfirmGen({ names, edited }); return; }
+    }
+    runGenerate(names, step);
+  }, [generateNames, runGenerate]);
+  const onSelect = useCallback((name: string, how: "toggle" | "range") => {
+    const order = (refsRef.current?.characters ?? []).map((c) => c.name);
+    setSelected((s) => {
+      if (how === "range") {
+        const range = rangeSelection(order, anchor.current, name);
+        if (!anchor.current) anchor.current = name;
+        return new Set([...s, ...range]);
+      }
+      const n = new Set(s);
+      if (!n.delete(name)) n.add(name);
+      anchor.current = name;
+      return n;
+    });
+  }, []);
+  const startAdditionalArt = useCallback((name: string) => {
+    const names = generateNames(name);
+    if (names.length > 1) runGenerate(names, "additional");
+    else void startCardJob([name], () => api.interactiveAdditionalArt(bookRef, name));
+  }, [api, bookRef, startCardJob, generateNames, runGenerate]);
   /** Regenerate sheet: the drawn sheet `rel` again (from `parent`, which becomes its parent: Regenerate sheet from…). */
   const startSheetJob = useCallback((name: string, rel: string, parent?: string) => {
-    void startCardJob(name, () => api.interactiveRegenerateSheet(bookRef, name, rel, parent));
+    void startCardJob([name], () => api.interactiveRegenerateSheet(bookRef, name, rel, parent));
   }, [api, bookRef, startCardJob]);
   const onArt = useCallback((name: string, step: "undo" | "redo") => {
     // the button may turn off: park the focus first (PySide6 park_focus)
@@ -982,7 +1152,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   }, [api]);
   useEffect(() => {
     if (!cardJob) return;
-    const { id, name } = cardJob;
+    const { id } = cardJob;
+    const worked = cardJob.names ?? [cardJob.name];
     let live = true;
     const tick = async () => {
       let job;
@@ -995,7 +1166,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       if (!live || !job || !["done", "failed", "stopped"].includes(job.state)) return;
       live = false;
       setCardJob(null);
-      setStatus(name, job.state === "done" ? "done" : job.state === "stopped" ? "stopped" : "failed (see the log)");
+      for (const n of worked) setStatus(n, job.state === "done" ? "done" : job.state === "stopped" ? "stopped" : "failed (see the log)");
       api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
     };
     const timer = setInterval(() => void tick(), JOB_POLL_MS);
@@ -1003,6 +1174,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, bookRef, cardJob?.id]);
   const sheets = referenceSheetsSetting(config.interactive_images_reference_sheets);
+  // the ticked cards that are still in the list, in the cards' order
+  const selectedNames = selectionInOrder((refs?.characters ?? []).map((c) => c.name), selected);
 
   // the settings column's first box: Pick characters (once the book's references are loaded), then the settings
   const whichBox = (pickRow?: React.ReactNode) => (pickRow || whichCharacters) && (
@@ -1212,6 +1385,14 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           </button>
         </div>
         {error && <p className="mt-2 text-[12.5px] text-danger">{error}</p>}
+        {selectedNames.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg" data-testid="selection-bar">
+            <span data-testid="selection-text">
+              {cardJob?.names && cardJob.names.length > 1 ? `Working on ${cardJob.names.length} selected entries…` : selectionText(selectedNames.length)}
+            </span>
+            <button type="button" className={BTN} onClick={() => setSelected(new Set())}>Clear selection</button>
+          </div>
+        )}
         {/* the cards' own scroll on wide windows; focusable only so a card button that turns off can park the focus */}
         <div ref={cardsRef} tabIndex={-1} className="mt-3 min-h-0 flex-1 space-y-1.5 outline-none [overflow-anchor:none] @4xl:overflow-y-auto @4xl:pr-1"
           data-testid="character-cards">
@@ -1219,8 +1400,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
               onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic}
               onPicture={onPicture} onReorder={onReorder} onArt={onArt}
-              sheets={sheets} job={cardJob?.name === c.name ? cardJob : undefined} busy={busy} status={statuses[c.name] ?? ""}
-              onAdditionalArt={startAdditionalArt} onStop={stopCardJob} />
+              sheets={sheets} job={cardJob && (cardJob.names ?? [cardJob.name]).includes(c.name) ? cardJob : undefined} busy={busy}
+              status={statuses[c.name] ?? ""} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
+              selected={selectedNames.includes(c.name)} selectedCount={selectedNames.length} onSelect={onSelect}
+              onGenerate={onGenerate} notVisibleLabel={refs.not_visible_label ?? NOT_VISIBLE_LABEL}
+              notVisibleClear={refs.not_visible_clear_label ?? NOT_VISIBLE_CLEAR_LABEL}
+              notVisibleTip={refs.not_visible_tooltip ?? NOT_VISIBLE_TOOLTIP} />
           ))}
         </div>
         {galleryOpen && (
@@ -1244,6 +1429,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
               void edit({ folder: bookRef, action: "rename_picture", name, rel: p.rel, text });
             }} />
         )}
+        <ConfirmModal open={!!confirmGen} title={confirmGen && confirmGen.names.length > 1 ? "Regenerate profiles" : "Regenerate profile"}
+          confirmLabel="Replace" message={confirmGen ? regenerateProfileQuestion(confirmGen.names, confirmGen.edited) : ""}
+          onCancel={() => setConfirmGen(null)}
+          onConfirm={() => { const g = confirmGen; setConfirmGen(null); if (g) runGenerate(g.names, "profile"); }} />
         <ConfirmModal open={!!deleting} danger confirmLabel="Delete"
           title={deleting?.length === 1 ? (findPic(deleting[0].name, deleting[0].rel)?.drawn === false ? "Delete image" : "Delete sheet") : "Delete pictures"}
           message={deleting ? pictureDeleteConfirmation(deleting.map((d) => [d.name, d.label] as [string, string])) : ""}

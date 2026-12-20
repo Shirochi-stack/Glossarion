@@ -247,6 +247,18 @@ def configured_entry_types(config, custom_entry_types=None):
 BUILTIN_ENTRY_TYPES = ('character', 'terms')
 
 
+#: The entry types a config without ``custom_entry_types`` has (the Glossary Manager's Entry Type Configuration
+#: defaults): "Include gender field" is on for character, titles and nicknames only.
+DEFAULT_ENTRY_TYPES = {
+    'character': {'enabled': True, 'has_gender': True},
+    'terms': {'enabled': True, 'has_gender': False},
+    'surnames': {'enabled': True, 'has_gender': False},
+    'titles': {'enabled': True, 'has_gender': True},
+    'locations': {'enabled': True, 'has_gender': False},
+    'nicknames': {'enabled': True, 'has_gender': True},
+}
+
+
 def normalize_legacy_entry_types(custom_entry_types):
     """Legacy ``term`` -> ``terms`` in *custom_entry_types* (in place; returned).
 

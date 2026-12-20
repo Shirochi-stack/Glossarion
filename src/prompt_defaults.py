@@ -148,6 +148,26 @@ Arms relaxed at the sides, legs straight, simple hands with five fingers each.
 Change only what this sheet wears: {sheet_outfit}
 {reference_list}"""
 
+# The reference sheet of a glossary entry that is not a character (an item, a place...: Auto Expand Profiles): the
+# glossary description is its description, so there is no profile. The wording is the owner's proposal of 2026-12-20.
+DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT = """Art style: {art_style}
+Object reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.
+{glossary_entry}
+Appearance: {character_profile}
+{reference_list}"""
+
+# The profile of a glossary entry that is not a character (Auto Expand Profiles, Generate profile on an object): what
+# it looks like, from the passages that mention it. A reply of just "unspecified" marks the entry "Not a visible
+# thing". The wording is the owner's, approved 2026-12-20.
+DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT = """Describe how {character_name} looks, for an illustrator. It is an object, not a person.
+If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply with only the word unspecified.
+{glossary_entry}
+Passages from the novel that mention {character_name}:
+{passages}
+Otherwise reply with only this JSON object, filled in:
+{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}
+Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" is any visible feature that identifies it at a glance; "comment" is anything else about it."""
+
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}
 Style these classes: {css_classes}
 It is read page by page in e-book readers: keep boxes, tables and pictures on one page.

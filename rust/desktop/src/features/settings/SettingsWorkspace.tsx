@@ -24,8 +24,11 @@ function isWide(meta: SettingMeta, value: unknown): boolean {
   return /prompt|template|pattern/i.test(meta.key) || (typeof value === "string" && (value.length > 72 || value.includes("\n")));
 }
 
-/** `stacked`: the control goes under its label (a narrow column, such as Interactive Images' settings column). */
-const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false }: { meta: SettingMeta; crumb?: string; stacked?: boolean }) {
+/**
+ * `stacked`: the control goes under its label (a narrow column, such as Interactive Images' settings column).
+ * `dimmed`: greyed and not editable (its toggle is off), without the lock icon of a setting another one locks.
+ */
+const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimmed = false }: { meta: SettingMeta; crumb?: string; stacked?: boolean; dimmed?: boolean }) {
   const value = useSettings((s) => s.valueOf(meta));
   const info = useSettings((s) => s.state[meta.key]);
   const focused = useSettings((s) => s.focusKey === meta.key);
@@ -46,7 +49,8 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false }: { 
     <div
       ref={ref}
       data-setting={meta.key}
-      className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${
+      aria-disabled={dimmed || undefined}
+      className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${dimmed ? "opacity-50" : ""} ${
         wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(240px,420px)_minmax(0,1fr)] items-center gap-x-6 gap-y-2"
       }`}
     >
@@ -63,7 +67,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false }: { 
         )}
       </div>
       <div className={wide ? "w-full" : "min-w-0 justify-self-start"}>
-        <SettingControl meta={meta} value={value} locked={locked} onChange={(v) => setValue(meta.key, v)} />
+        <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
       </div>
     </div>
   );
@@ -563,7 +567,15 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             {showInteractivePanel && (
               <InteractiveImagesPanel whichCharacters={whichCharacters && {
                 title: whichCharacters.title,
-                rows: whichCharacters.items.map((m) => <SettingRow key={m.key} meta={m} stacked />),
+                // the custom entry types of Auto Expand Profiles show only while its dropdown says Custom; both are greyed
+                // while its toggle is off (PySide6 greys the types row)
+                rows: whichCharacters.items
+                  .filter((m) => m.key !== "interactive_images_auto_expand_custom_types" || config.interactive_images_auto_expand_mode === "custom")
+                  .map((m) => (
+                    <SettingRow key={m.key} meta={m} stacked
+                      dimmed={config.interactive_images_auto_expand === false
+                        && (m.key === "interactive_images_auto_expand_mode" || m.key === "interactive_images_auto_expand_custom_types")} />
+                  )),
               }} />
             )}
             {showContextModePanel && (

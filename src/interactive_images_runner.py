@@ -755,18 +755,30 @@ def _sheet_targets(refs, name, sheet_jobs):
 
 
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
-                      probe, stop_event, log, on_progress, result, batch, skip_rules, text_model, sheet_jobs=None):
+                      probe, stop_event, log, on_progress, result, batch, skip_rules, text_model, sheet_jobs=None,
+                      refs=None, lock=None, expand=False):
     """The character step on shared clients (used by :func:`build_character_references` and by the run).
 
     For each name (None = the glossary characters the settings select): the profile when it has none (or
     ``regenerate``), then the reference image when it has no image at all (or ``regenerate``, which replaces only
     the pictures Glossarion drew). An edited profile and a character with images of its own are kept unless
     ``regenerate``. A failure is that character's: logged, counted, the next character goes on. ``_Stop`` ends the
-    whole step."""
-    refs = core.load_references(output_dir)
+    whole step.
+
+    A glossary entry that is not a character (:func:`core.is_object_entry`: its entry type has no gender field) gets
+    the object profile prompt and is drawn with the object reference sheet prompt, one sheet. A reply of just
+    "unspecified" to the object profile marks the entry "Not a visible thing" (:data:`core.NOT_VISIBLE_KEY`): no
+    profile, no sheet, and a run that names no entries never asks again (a card's own button does). ``refs`` /
+    ``lock``: the run's own references and the lock that guards them (Auto Expand Profiles makes entries while
+    chapter pictures read them; None = load the book's own). ``expand``: Auto Expand Profiles' call: every entry
+    gets its first sheet only."""
+    if refs is None:
+        refs = core.load_references(output_dir)
+    lock = lock if lock is not None else threading.RLock()
     # Generate all missing and a run (no names given) draw no picture of a character whose profile gives no
     # appearance; a card's own button names its character and draws it anyway
-    skip_unspecified = names is None and settings.skip_unspecified_art
+    implicit = names is None
+    skip_unspecified = implicit and settings.skip_unspecified_art
     if names is None:
         names = core.selected_reference_characters(entries, settings, refs)   # glossary ones, then hand-added
     else:
@@ -775,24 +787,30 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
 
     plan = []
     for name in names:
-        user_images, drawn = core.character_images(refs, name)
-        need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
-        # a character without art gets every reference sheet the profile plans (its outfits and accessories, up to
-        # Reference sheets per character); one with any art (yours, or sheets Glossarion drew) gets none unless you
-        # asked again: only Add additional art adds the sheets it has not got yet
-        need_art = 'art' in steps and (regenerate or not (user_images or drawn))
-        if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
-            need_art = True
-        if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
-            need_art = True
-        if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
-                core.profile_text(refs, name)):
-            need_art = False
-            log(f"👤 Interactive Images: no reference image of {name}: the profile gives no appearance")
+        with lock:
+            user_images, drawn = core.character_images(refs, name)
+            need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
+            if implicit and core.is_not_visible(refs, name):
+                need_profile = False   # "Not a visible thing": never asked again (a card's own button asks anyway)
+            # a character without art gets every reference sheet the profile plans (its outfits and accessories, up
+            # to Reference sheets per character); one with any art (yours, or sheets Glossarion drew) gets none
+            # unless you asked again: only Add additional art adds the sheets it has not got yet
+            need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+            if implicit and core.is_not_visible(refs, name):
+                need_art = False
+            if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
+                need_art = True
+            if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
+                need_art = True
+            if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
+                    core.profile_text(refs, name)):
+                need_art = False
+                log(f"👤 Interactive Images: no reference image of {name}: the profile gives no appearance")
         if need_profile or need_art:
             plan.append((name, need_profile, need_art))
         else:
-            result.skipped += 1
+            with lock:
+                result.skipped += 1
             _notify(on_progress, name, 'skip', None)
     if not plan:
         return result
@@ -809,7 +827,6 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                                       settings.profile_max_passages, count_tokens=_token_counter(text_model),
                                       budget=budget // 2 if budget else 0, narrator=core.narrator_name(refs))
 
-    lock = threading.Lock()
     # the Art style reference setting's picture (None, or a missing own image: nothing is attached)
     style_reference = core.style_reference_file(settings, output_dir, refs) if any(art for _n, _p, art in plan) else None
     if style_reference and not refs.get('style'):
@@ -827,10 +844,14 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         done = False
         if need_profile:
             try:
-                prompt = core.profile_request_text(
-                    settings, name, entry_text, core.gender_line_text(genders.get(name), settings),
-                    passages.get(name, []),
-                    core.narrator_line_text(settings, name) if core.is_narrator(refs, name) else '')
+                if core.is_object_entry(entries, name, settings.entry_types or None):
+                    # not a character: what the object looks like (a reply of "unspecified" = not a visible thing)
+                    prompt = core.object_profile_request_text(settings, name, entry_text, passages.get(name, []))
+                else:
+                    prompt = core.profile_request_text(
+                        settings, name, entry_text, core.gender_line_text(genders.get(name), settings),
+                        passages.get(name, []),
+                        core.narrator_line_text(settings, name) if core.is_narrator(refs, name) else '')
                 # the user's own pictures of the character go with the same prompt (no added words); a model that
                 # takes no images rejects the request and the profile is asked for again without them
                 parts = _profile_image_parts(output_dir, refs, name, settings, log)
@@ -852,11 +873,24 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                         reply = ask(prompt)
                 else:
                     reply = ask(prompt)
+                is_object = core.is_object_entry(entries, name, settings.entry_types or None)
+                if is_object and core.object_profile_unspecified(reply):
+                    # not something that can be seen (a surname, a title, a concept): no profile, no sheet, never
+                    # asked again until the mark is cleared; its glossary line stays text
+                    with lock:
+                        core.set_not_visible(refs, name)
+                        save()
+                        result.skipped += 1
+                    log(f"👤 Interactive Images: {name} is not a visible thing: no profile and no reference image")
+                    _notify(on_progress, name, 'skip', None)
+                    return
                 text = core.normalize_profile_reply(reply)
                 if not text:
                     raise RuntimeError("the text model returned no profile")
                 with lock:
                     core.set_profile(refs, core.lookup_name(refs.get('profiles', {}), name) or name, text, 'auto')
+                    if is_object:
+                        core.set_not_visible(refs, name, False)   # it was asked again and is a thing after all
                     save()
                     result.profiles += 1
                 log(f"👤 Interactive Images: profile of {name} written ({len(passages.get(name, []))} passage(s))")
@@ -894,6 +928,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         then each sheet from the sheet it is drawn from, a level at a time; with batch mode (image requests in
         parallel) the sheets of one level are requested together. Returns (any drawn, any failed)."""
         targets = {}   # Regenerate sheet: sheet id -> the picture it replaces
+        is_object = core.is_object_entry(entries, name, settings.entry_types or None)   # no gender field: object sheet
         with lock:
             profile = core.profile_text(refs, name)
             before = core.art_state(refs, name)   # the whole change is one art undo step
@@ -928,7 +963,9 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                 by_id.update({sheet['id']: sheet for sheet in sheets_plan})
                 label = core.ART_STEP_SHEET
             else:
-                sheets = core.sheet_plan(profile, settings.reference_sheets)
+                # an object has one sheet, and Auto Expand Profiles draws only a character's first one
+                sheets = core.sheet_plan('' if is_object else profile,
+                                         1 if (expand or is_object) else settings.reference_sheets)
                 have = {} if regenerate else core.planned_drawn_sheets(refs, name, sheets)
                 order = {sheet['id']: index for index, sheet in enumerate(sheets)}
                 by_id = {sheet['id']: sheet for sheet in sheets}
@@ -973,7 +1010,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     parent_label = core.picture_name(refs, files[parent_id]) or (
                         by_id.get(parent_id) or core.sheet_info(refs, files[parent_id]) or {}).get('label') or ''
                 picked = [(f"{name} ({parent_label})" if parent_label else name, files[parent_id])]
-            prompt = core.reference_request_text(settings, name, entry_text, profile, picked, sheet)
+            prompt = core.reference_request_text(settings, name, entry_text, profile, picked, sheet, obj=is_object)
             content = [{'type': 'text', 'text': prompt}]
             for _other, rel in picked:
                 full = os.path.join(folder, rel)
@@ -1169,6 +1206,102 @@ def regenerate_sheet(config, output_dir, name, rel, parent_rel=None, **kwargs):
                                       sheets={name: {rel: parent_rel}}, **kwargs)
 
 
+class _AutoExpander:
+    """Auto Expand Profiles for one run: before a chapter picture is drawn, every scene character and every glossary
+    entry of a selected type its scene prompt mentions with a character that has no picture yet first gets its profile
+    (an object: the object profile) and its first reference sheet, made by the same code as Generate profile /
+    Generate art (:func:`_build_references`), saved into the run's own ``refs`` like a picked character's. An object
+    entry of a type that is not selected gets no sheet: the picture is shown a gallery picture of it (:meth:`gallery`).
+
+    Pictures are drawn in parallel: the work of one entry is done once (:class:`core.EntryFlights`). The picture that
+    asks first makes it; the others that need the same entry wait for that work and go on with its result. An entry
+    whose sheet failed is not tried again: the pictures draw without it. A stop ends every wait."""
+
+    def __init__(self, config, settings, output_dir, entries, tracker, refs, clients, dispatcher, probe, stop_event,
+                 text_model, batch, skip_rules):
+        self.config, self.settings, self.output_dir = config, settings, output_dir
+        self.entries, self.tracker, self.refs = entries, tracker, refs
+        self.clients, self.dispatcher, self.probe = clients, dispatcher, probe
+        self.stop_event, self.text_model, self.batch, self.skip_rules = stop_event, text_model, batch, skip_rules
+        self.lock = threading.RLock()   # guards ``refs`` (the chapter pictures read it while entries are made)
+        self.flights = core.EntryFlights()
+
+    def prepare(self, scene, scene_prompt, max_refs, log):
+        """Make what the picture needs, wait for what another picture is making, and return the names the picture's
+        references are chosen from (:func:`core.select_references`): ``scene`` and the mentioned entries."""
+        with self.lock:
+            attach, missing = core.auto_expand_plan(self.entries, self.refs, scene, scene_prompt, self.settings,
+                                                    max_refs)
+        if len(missing) > 1:
+            with ThreadPoolExecutor(max_workers=len(missing), thread_name_prefix='ii-expand') as pool:
+                futures = [pool.submit(self._ensure, name, is_object, log) for name, is_object in missing]
+                stopped = None
+                for future in futures:
+                    try:
+                        future.result()
+                    except _Stop as stop:
+                        stopped = stop
+                if stopped is not None:
+                    raise stopped
+        else:
+            for name, is_object in missing:
+                self._ensure(name, is_object, log)
+        return attach
+
+    def gallery(self, scene, scene_prompt, attach, exclude, log, label=''):
+        """``[(name, picture)]``: for each object the scene prompt mentions next to a character that gets no sheet of
+        its own (its type is not selected) and has no picture of its own, the most recent earlier gallery picture
+        whose scene prompt names it (:func:`core.gallery_picture`; ``exclude``: the picture being drawn). An object
+        no gallery picture shows stays text only (its glossary line)."""
+        with self.lock:
+            names = core.gallery_object_names(self.entries, self.refs, scene, scene_prompt, self.settings, attach)
+        found = []
+        for name in names:
+            rel = core.gallery_picture(self.output_dir, name, exclude)
+            if rel:
+                found.append((name, rel))
+                log(f"🖼 Interactive Images: {label}{name} is shown by the gallery picture {rel}")
+        return found
+
+    def _ensure(self, name, is_object, log):
+        _check_stop(self.stop_event)
+        try:
+            made, ran = self.flights.run(name, lambda: self._make(name, is_object, log),
+                                         check_stop=lambda: _check_stop(self.stop_event))
+        except _Stop:
+            raise
+        except Exception as exc:   # an unexpected failure is this entry's: the picture goes on without it
+            _check_stop(self.stop_event)
+            log(f"⚠️ Interactive Images: Auto Expand Profiles: {name} could not be made ({exc}); the picture goes on "
+                f"without it")
+            return False
+        if not ran:
+            with self.lock:
+                unseen = core.is_not_visible(self.refs, name)
+            log(f"⏳ Interactive Images: the picture waited for the profile and sheet of {name}, made by another "
+                f"picture" + ("" if made else "; it is not a visible thing, the picture goes on without it" if unseen
+                              else "; it failed, the picture goes on without it"))
+        return made
+
+    def _make(self, name, is_object, log):
+        log(f"✨ Interactive Images: Auto Expand Profiles: {name} has no picture, making its "
+            f"profile and reference sheet first")
+        result = ReferenceBuildResult()
+        _build_references(self.config, self.settings, self.output_dir, [name], False, ('profile', 'art'), self.entries,
+                          self.tracker, self.clients, self.dispatcher, self.probe, self.stop_event, log, None, result,
+                          self.batch, self.skip_rules, self.text_model, refs=self.refs, lock=self.lock, expand=True)
+        _check_stop(self.stop_event)   # a stop ends the step quietly: end this picture's work too
+        with self.lock:
+            made = not core.lacks_reference_picture(self.refs, name)
+            unseen = core.is_not_visible(self.refs, name)
+        if not made and unseen:
+            return False   # "Not a visible thing": logged by the profile step, no sheet by design
+        if not made:
+            log(f"⚠️ Interactive Images: Auto Expand Profiles: no reference sheet of {name} was made"
+                + (f" ({result.errors[0]})" if result.errors else '') + "; the pictures that need it go on without it")
+        return made
+
+
 def _book_compiled(output_dir):
     try:
         return any(name.lower().endswith(('.epub', '.pdf')) for name in os.listdir(output_dir))
@@ -1346,6 +1479,16 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         except Exception as exc:
             log(f"⚠️ Interactive Images: the character step failed: {exc}")
 
+    # Auto Expand Profiles: the pictures make the profile and first sheet of what they show that has none (one
+    # piece of work per entry, however many pictures need it); it works on this run's own references
+    expander = None
+    if wants_images and settings.auto_expand and not stop_event.is_set():
+        expander = _AutoExpander(config, settings, output_dir, entries, tracker, refs, clients, dispatcher, probe,
+                                 stop_event, text_model, batch, skip_rules)
+        types = ', '.join(settings.auto_expand_custom_types) if settings.auto_expand_mode == 'custom' else \
+            settings.auto_expand_mode
+        log(f"✨ Interactive Images: Auto Expand Profiles is on ({types or 'no type'})")
+
     def handle(chapter, chapter_log):
         """One chapter, start to finish; a failure stays this chapter's. True when the run was stopped."""
         with result_lock:
@@ -1374,7 +1517,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
                                   text_model, image_model, css_classes, (names, entries, tracker), name_map, refs,
                                   max_refs, count_tokens, budget, stop_event, chapter_log, on_progress, notify_lock,
                                   batch, probe, mentions=(mentions, skip_unmentioned), media=chapter_media_kind,
-                                  video_model=video_model)
+                                  video_model=video_model, expander=expander)
         except Exception as exc:
             if isinstance(exc, _Stop) or stop_event.is_set():   # also a request Stop cancelled: not a failure
                 ipc.set_status(path, chapter.key, 'pending', 'stopped')
@@ -1687,11 +1830,11 @@ def _check_stop(stop_event):
 def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher, text_model, image_model,
                  css_classes, characters, name_map, refs, max_refs, count_tokens, budget, stop_event, log,
                  on_progress, notify_lock=None, batch=None, probe=None, mentions=None, media='image',
-                 video_model=''):
+                 video_model='', expander=None):
     """``mentions``: ``(MentionMatcher, skip_unmentioned)`` -- who the chapter text mentions, for Auto and for
     Skip chapters with no glossary; None = neither applies (``settings.per_chapter`` images, no skip).
     ``media``: ``'image'`` or ``'gif'`` (GIF mode: each picture is a video clip converted to a GIF, by
-    ``video_model``)."""
+    ``video_model``). ``expander``: the run's :class:`_AutoExpander` (Auto Expand Profiles; None = off)."""
     gif_mode = media == "gif"
 
     names, entries, tracker = characters
@@ -1836,7 +1979,18 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             record['scene'] = scene
             # a video route takes at most one image: the first reference goes along (the image model made it)
             # each character's own images, then up to "Sheets sent per character" of its sheets in plan order
-            picked = core.select_references(refs, scene, 1 if gif_mode else max_refs, settings.reference_sheets_sent)
+            limit = 1 if gif_mode else max_refs
+            if expander is not None:
+                # Auto Expand Profiles: what the picture shows that has no picture yet is made first (or waited for,
+                # when another picture is making it); then its references are chosen with the others
+                shown = expander.prepare(scene, item.prompt, limit, log)
+                # an object of a type that is not selected: its most recent gallery picture, after the characters'
+                drawn_now = [core.image_filename(chapter.position, k, ext) for ext in ('png', 'jpg', 'webp')]
+                gallery = expander.gallery(scene, item.prompt, shown, drawn_now, log, f"{chapter.key} image {k}: ")
+                with expander.lock:
+                    picked = core.select_references(refs, shown, limit, settings.reference_sheets_sent, extra=gallery)
+            else:
+                picked = core.select_references(refs, scene, limit, settings.reference_sheets_sent)
             record['refs'] = [rel for _name, rel in picked]
             ratio = core.pick_aspect_ratio(settings, chapter.position, k)
             record['aspect_ratio'] = ratio

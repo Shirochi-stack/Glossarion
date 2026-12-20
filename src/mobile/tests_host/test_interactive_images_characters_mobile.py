@@ -574,8 +574,10 @@ def test_profile_tab_has_the_three_character_prompt_cards_with_their_placeholder
         screen, _ctx, store, _jobs = _screen(tmp_path, folder, settings=True)
         try:
             keys = [c.key for c in screen.prompt_cards.controls]
-            assert keys[-4:-1] == ["ix-char-profile-card", "ix-char-art-card", "ix-char-art-variant-card"]
-            assert [f[0] for f in _ix().PROMPT_FIELDS][-4:-1] == ["profile", "reference", "reference_variant"]
+            assert keys[-6:-1] == ["ix-char-profile-card", "ix-object-profile-card", "ix-char-art-card", "ix-char-art-variant-card",
+                                   "ix-object-art-card"]
+            assert [f[0] for f in _ix().PROMPT_FIELDS][-6:-1] == ["profile", "object_profile", "reference", "reference_variant",
+                                                                   "object_reference"]
             for field, placeholders in (("profile", core.PROFILE_PLACEHOLDERS), ("reference", core.REFERENCE_PLACEHOLDERS),
                                         ("reference_variant", core.REFERENCE_VARIANT_PLACEHOLDERS)):
                 editor = screen.edit_prompt(field)

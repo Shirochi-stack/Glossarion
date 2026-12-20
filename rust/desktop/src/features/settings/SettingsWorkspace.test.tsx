@@ -109,4 +109,52 @@ describe("Settings workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: /Switch to/ }));
     expect(document.documentElement.dataset.theme).not.toBe(before);
   });
+
+  it("Auto Expand Profiles: Characters by default, the types greyed while it is off, the custom types only for Custom", async () => {
+    const row = (o: Partial<SettingMeta> & { key: string; label: string }) =>
+      meta({ category: "output", subtab: "Interactive Images", group: "Which Characters", ...o });
+    const interactive: Taxonomy = {
+      total: 3,
+      hidden: [],
+      categories: [{ id: "output", title: "Output", icon: "settings", subtabs: [{ title: "Interactive Images", settings: [
+        row({ key: "interactive_images_auto_expand", label: "Auto Expand Profiles", default: true }),
+        row({ key: "interactive_images_auto_expand_mode", label: "Auto Expand Profiles Entry Types", type: "choice", default: "characters",
+          choices: [["characters", "Characters"], ["all", "All"], ["custom", "Custom"]] }),
+        row({ key: "interactive_images_auto_expand_custom_types", label: "Custom Auto Expand Profiles Entry Types", type: "list", widget: "tags", default: [] }),
+      ] }] }],
+    };
+    const api = {
+      taxonomy: async () => interactive,
+      config: async () => ({ config: {}, state: {}, path: "x" }),
+      backups: async () => ({ backups: [] }),
+      patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
+      interactiveStyles: vi.fn(async () => ({ enabled: false, active: "", default: "", class_vocabulary: [], presets: [] })),
+      interactivePrompts: vi.fn(async () => ({ prompts: [] })),
+    } as unknown as Api;
+    useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "" });
+    await useSettings.getState().init(api);
+    useSettings.getState().setCategory("output", "Interactive Images");
+    render(<AppShell />);
+    const rowOf = (key: string) => document.querySelector(`[data-setting="${key}"]`) as HTMLElement | null;
+    const tab = (name: string) => within(rowOf("interactive_images_auto_expand_mode")!).getByRole("tab", { name }) as HTMLButtonElement;
+    await waitFor(() => expect(rowOf("interactive_images_auto_expand_mode")).toBeTruthy());
+    // the default is Characters (every type with a gender field), not All
+    expect(tab("Characters").getAttribute("aria-selected")).toBe("true");
+    expect(tab("All").getAttribute("aria-selected")).toBe("false");
+    // the custom types show only for Custom
+    expect(rowOf("interactive_images_auto_expand_custom_types")).toBeNull();
+    fireEvent.click(tab("Custom"));
+    await waitFor(() => expect(rowOf("interactive_images_auto_expand_custom_types")).toBeTruthy());
+    expect(tab("Custom").disabled).toBe(false);
+    expect(rowOf("interactive_images_auto_expand_mode")!.getAttribute("aria-disabled")).toBeNull();
+    // toggle off: the dropdown and the custom types are greyed and cannot be changed
+    fireEvent.click(screen.getByRole("switch", { name: "Auto Expand Profiles" }));
+    await waitFor(() => expect(rowOf("interactive_images_auto_expand_mode")!.getAttribute("aria-disabled")).toBe("true"));
+    expect(rowOf("interactive_images_auto_expand_custom_types")!.getAttribute("aria-disabled")).toBe("true");
+    expect(tab("All").disabled).toBe(true);
+    // back on: usable again
+    fireEvent.click(screen.getByRole("switch", { name: "Auto Expand Profiles" }));
+    await waitFor(() => expect(rowOf("interactive_images_auto_expand_mode")!.getAttribute("aria-disabled")).toBeNull());
+    expect(tab("All").disabled).toBe(false);
+  });
 });

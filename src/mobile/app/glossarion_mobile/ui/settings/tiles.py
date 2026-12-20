@@ -1590,7 +1590,8 @@ class EntryTypePickerTile(ListSettingTile):
 ENTRY_TYPES_KEY = "custom_entry_types"
 ENTRY_TYPE_PICKER_KEYS = frozenset({"glossary_refinement_selected_types", "emergency_glossary_compliance_custom_types",
                                     "compress_glossary_strict_matching_custom_types",
-                                    "interactive_images_reference_custom_types"})
+                                    "interactive_images_reference_custom_types",
+                                    "interactive_images_auto_expand_custom_types"})
 CUSTOM_FIELDS_KEY = "custom_glossary_fields"
 
 

@@ -577,6 +577,8 @@ export interface InteractiveCharacter {
   narrator?: boolean;
   /** The JSON profile gives no appearance (every detail but the age is "unspecified"). */
   appearance_unspecified?: boolean;
+  /** An object entry whose profile reply was just "unspecified": "Not a visible thing", no sheet until Ask again. */
+  not_visible?: boolean;
   /** The glossary text the requests get: the character's line plus one per same-character linked name. */
   entry?: string;
   /** The glossary gender ("Female", "Male"…), '' when none is given or the entries disagree. */
@@ -663,6 +665,10 @@ export interface InteractiveReferences {
   characters: InteractiveCharacter[];
   /** The book's narrator ("I"), or null. */
   narrator?: string | null;
+  /** The words of the "Not a visible thing" mark, its button and its tooltip (the engine's, the same in every GUI). */
+  not_visible_label?: string;
+  not_visible_clear_label?: string;
+  not_visible_tooltip?: string;
   style: string[];
   book_images: string[];
   style_book: string | null;
@@ -1594,7 +1600,7 @@ export class Api {
     folder: string;
     action:
       | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book"
-      | "set_pick" | "clear_pick" | "set_narrator" | "set_priority"
+      | "set_pick" | "clear_pick" | "set_narrator" | "set_priority" | "clear_not_visible"
       // the art edits (each one ↶ Undo art step)
       | "delete_picture" | "rename_picture" | "move_picture" | "set_picture_order" | "undo_art" | "redo_art";
     /** set_pick: the ticked names. */
@@ -1621,6 +1627,15 @@ export class Api {
     this.request<JobInfo>("/api/interactive-images/additional-art", {
       method: "POST",
       body: JSON.stringify({ folder, name }),
+    });
+  /**
+   * Generate profile / Generate art / Add additional art of one card or all the selected cards at once (one job, one
+   * request per entry, in parallel with batch mode, each result saved as it arrives).
+   */
+  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional") =>
+    this.request<JobInfo>("/api/interactive-images/generate", {
+      method: "POST",
+      body: JSON.stringify({ folder, names, step }),
     });
   /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
   interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>

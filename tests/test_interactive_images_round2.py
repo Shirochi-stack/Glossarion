@@ -261,7 +261,7 @@ def book(tmp_path):
 
 
 CONFIG = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
-          'interactive_images_reference_auto': False}   # these tests count the chapter requests only
+          'interactive_images_reference_auto': False, 'interactive_images_auto_expand': False}   # these tests count the chapter requests only
 
 
 def test_confident_genders_reach_the_planner_and_the_image_prompt(book):
@@ -388,7 +388,7 @@ def test_no_request_text_literals_remain_in_the_runner_and_core():
     core_source = (SRC / 'interactive_images_core.py').read_text(encoding='utf-8')
     assert "or 'art style'" not in source and "or 'art style'" not in core_source
     # the only place the default wording lives is the placeholder default
-    assert core.placeholder_default('style_reference') == "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours"
+    assert core.placeholder_default('style_reference') == "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
 
 
 # ---------------------------------------------------------------------------------------------

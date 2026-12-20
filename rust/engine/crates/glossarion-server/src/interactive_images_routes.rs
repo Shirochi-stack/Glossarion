@@ -39,6 +39,7 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/references", post(references_route))
         .route("/api/interactive-images/references/edit", post(references_edit_route))
         .route("/api/interactive-images/additional-art", post(additional_art_route))
+        .route("/api/interactive-images/generate", post(generate_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
         .route("/api/interactive-images/gallery", post(gallery_route))
         .route("/api/interactive-images/picture", get(picture_route))
@@ -80,6 +81,14 @@ pub(crate) fn prompt_fields() -> Vec<(&'static str, &'static str, String, &'stat
             &["character_name", "glossary_entry", "gender", "passages"],
         ),
         (
+            // PySide6's "Object profile" tab: what a glossary entry that is not a character looks like; a reply of
+            // just "unspecified" marks it "Not a visible thing"
+            "interactive_images_object_profile_prompt",
+            "Object profile",
+            ii::DEFAULT_OBJECT_PROFILE_PROMPT.to_string(),
+            &["character_name", "glossary_entry", "passages"],
+        ),
+        (
             "interactive_images_reference_prompt",
             "Reference picture prompt",
             ii::DEFAULT_REFERENCE_PROMPT.to_string(),
@@ -92,6 +101,14 @@ pub(crate) fn prompt_fields() -> Vec<(&'static str, &'static str, String, &'stat
             "Other reference sheets prompt",
             ii::DEFAULT_REFERENCE_VARIANT_PROMPT.to_string(),
             &["art_style", "character_name", "glossary_entry", "character_profile", "sheet_outfit", "reference_list"],
+        ),
+        (
+            // PySide6's "Object art" tab: the reference sheet of a glossary entry that is not a character
+            // (Auto Expand Profiles, a card's Generate art on an item)
+            "interactive_images_object_reference_prompt",
+            "Object art",
+            ii::DEFAULT_OBJECT_REFERENCE_PROMPT.to_string(),
+            &["art_style", "character_name", "glossary_entry", "character_profile", "reference_list"],
         ),
         (
             "interactive_images_css_prompt",
@@ -227,6 +244,16 @@ fn references_json(
                 .filter(|(n, _)| !listed.contains(&n.to_lowercase()))
                 .map(|(n, _)| (n.clone(), false)),
         )
+        // an entry marked "Not a visible thing" has no picture and no profile but keeps a card to clear the mark on
+        .chain(
+            refs.not_visible
+                .iter()
+                .filter(|n| {
+                    let folded = n.to_lowercase();
+                    !listed.contains(&folded) && !refs.profiles.iter().any(|(p, _)| p.to_lowercase() == folded)
+                })
+                .map(|n| (n.clone(), false)),
+        )
         .map(|(name, _)| {
             let (user, drawn) = refs.character_images(&name);
             let profile = refs.profile(&name);
@@ -263,6 +290,8 @@ fn references_json(
                 // the card's Priority slider (0 = none, 5 = most important)
                 "priority": refs.character_priority(&name),
                 "narrator": refs.is_narrator(&name),
+                // the card's "Not a visible thing" mark (its Ask again button clears it)
+                "not_visible": refs.is_not_visible(&name),
                 // the card's "no appearance given" (PySide6 profile_state_text)
                 "appearance_unspecified": ii::appearance_unspecified(&profile.map(|p| p.text.clone()).unwrap_or_default()),
                 // the card's glossary text (PySide6 character_entry_text: a line per linked name)
@@ -295,6 +324,10 @@ fn references_json(
             "state": ii::pick_state_text(entries, &s, refs),
         },
         "characters": characters,
+        // the words of the "Not a visible thing" mark and its button, the same in every GUI
+        "not_visible_label": ii::NOT_VISIBLE_LABEL,
+        "not_visible_clear_label": ii::NOT_VISIBLE_CLEAR_LABEL,
+        "not_visible_tooltip": ii::NOT_VISIBLE_TOOLTIP,
         "narrator": refs.narrator_name(),
         "style": refs.style,
         "book_images": books,
@@ -328,7 +361,7 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
 }
 
 /// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
-/// remove_character, set_style_book, set_pick, clear_pick, set_narrator, set_priority, and the art
+/// remove_character, set_style_book, set_pick, clear_pick, set_narrator, clear_not_visible, set_priority, and the art
 /// edits of [`art_edit`]). Answers with the references after the edit.
 async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
@@ -400,6 +433,12 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
             // clear); no name clears it
             "set_narrator" => refs.set_narrator(character.as_deref()),
             // a card's Priority slider: 0 removes it, at most 5
+            // a card's Ask again: the "Not a visible thing" mark is cleared (the next Auto Expand Profiles or Generate
+            // profile asks the text model about the entry again)
+            "clear_not_visible" => {
+                let who = character.ok_or("A character name is needed")?;
+                refs.set_not_visible(&who, false);
+            }
             "set_priority" => {
                 let who = character.ok_or("A character name is needed")?;
                 let value = body.get("value").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
@@ -557,6 +596,32 @@ async fn additional_art_route(State(st): State<AppState>, headers: HeaderMap, Js
     }
 }
 
+/// **Generate profile / Generate art / Add additional art** of one card or of all the selected cards at once
+/// (`folder`, `names`, `step`: `profile` | `art` | `additional`): one job, one request per entry, in parallel (batch
+/// mode decides how many at a time), each result saved as it arrives. Answers with the job; its progress, the Stop
+/// (`/api/jobs/stop`) and the end are those of any job.
+async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let names: Vec<String> = body
+        .get("names")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(|n| ii::norm_space(n)).filter(|n| !n.is_empty()).collect())
+        .unwrap_or_default();
+    let Some(step) = body.get("step").and_then(Value::as_str).and_then(ii::CardStep::parse) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The step is profile, art or additional");
+    };
+    if names.is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
+    }
+    match st.jobs.submit_card_references_job(folder, names, step) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
 /// A picture for the editors' thumbnails: `rel` inside `Interactive_Images/` (`references/...`),
 /// or (`book=1`) relative to the output folder (the book's own pictures), or (`builtin=VALUE`) a
 /// built-in art-style picture.
@@ -612,7 +677,12 @@ async fn prompts_route(State(st): State<AppState>, headers: HeaderMap) -> Respon
     let prompts: Vec<Value> = prompt_fields()
         .into_iter()
         .map(|(key, label, default, placeholders)| {
-            let value = cfg.get(key).and_then(Value::as_str).map(String::from).unwrap_or_else(|| default.clone());
+            // a stored copy of an earlier built-in text reads as the current one (an edited text stays)
+            let value = cfg
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|stored| ii::upgrade_prompt(key, stored.to_string()))
+                .unwrap_or_else(|| default.clone());
             json!({"key": key, "label": label, "default": default, "value": value, "placeholders": placeholders})
         })
         .collect();
@@ -760,7 +830,18 @@ mod tests {
     #[test]
     fn prompt_defaults_are_the_engine_texts() {
         let fields = prompt_fields();
-        assert_eq!(fields.len(), 8);
+        assert_eq!(fields.len(), 10);
+        let object = fields.iter().find(|f| f.0 == "interactive_images_object_reference_prompt").unwrap();
+        assert_eq!((object.1, &object.2), ("Object art", &ii::DEFAULT_OBJECT_REFERENCE_PROMPT.to_string()));
+        assert!(object.3.iter().all(|p| object.2.contains(&format!("{{{p}}}"))));
+        assert!(object.3.contains(&"character_profile"));
+        let profile = fields.iter().find(|f| f.0 == "interactive_images_object_profile_prompt").unwrap();
+        assert_eq!((profile.1, &profile.2), ("Object profile", &ii::DEFAULT_OBJECT_PROFILE_PROMPT.to_string()));
+        assert_eq!(profile.3, &["character_name", "glossary_entry", "passages"]);
+        assert!(profile.3.iter().all(|p| profile.2.contains(&format!("{{{p}}}"))));
+        // it sits right after the character profile, like PySide6's tabs
+        let at = |key: &str| fields.iter().position(|f| f.0 == key).unwrap();
+        assert_eq!(at("interactive_images_object_profile_prompt"), at("interactive_images_profile_prompt") + 1);
         let gif = fields.iter().find(|f| f.0 == "interactive_images_gif_prompt").unwrap();
         assert_eq!(gif.2, ii::DEFAULT_GIF_PROMPT);
         assert!(gif.3.iter().all(|p| gif.2.contains(&format!("{{{p}}}"))));
@@ -772,6 +853,37 @@ mod tests {
         assert!(planner.3.iter().all(|p| planner.2.contains(&format!("{{{p}}}"))));
         let css_prompt = fields.iter().find(|f| f.0 == "interactive_images_css_prompt").unwrap();
         assert!(css_prompt.2.contains("{user_request}") && css_prompt.2.contains("{css_classes}"));
+    }
+
+    #[test]
+    fn a_not_a_visible_thing_has_a_card_with_the_mark_and_the_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", "Tall.");
+        refs.set_not_visible("Lantern", true);
+        let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &[]);
+        let marks: Vec<(String, bool)> = v["characters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap().to_string(), c["not_visible"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(marks, vec![("Mira".to_string(), false), ("Lantern".to_string(), true)]);
+        assert_eq!(v["not_visible_label"], "Not a visible thing");
+        assert_eq!(v["not_visible_clear_label"], "Ask again");
+        assert_eq!(v["not_visible_tooltip"], ii::NOT_VISIBLE_TOOLTIP);
+        // a profile written later (it is a thing after all) leaves one card
+        refs.set_profile("Lantern", "A paper lantern.");
+        let v = references_json(tmp.path(), &tmp.path().join("book.epub"), &refs, &Map::new(), &[]);
+        assert_eq!(v["characters"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_stored_first_pass_object_prompt_is_listed_as_the_current_text() {
+        let old = ii::upgrade_prompt("interactive_images_object_reference_prompt", ii::OLD_OBJECT_REFERENCE_PROMPT.to_string());
+        assert_eq!(old, ii::DEFAULT_OBJECT_REFERENCE_PROMPT);
+        let mine = "Draw {character_name}.".to_string();
+        assert_eq!(ii::upgrade_prompt("interactive_images_object_reference_prompt", mine.clone()), mine);
     }
 
     #[test]
