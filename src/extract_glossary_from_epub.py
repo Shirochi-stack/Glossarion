@@ -6572,6 +6572,7 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
             history_before = glossary_history.dedup_snapshot(history_path, glossary)
         except Exception:
             history_before = None
+    description_before = _description_tracker_snapshot(glossary, dry_run, history_path or glossary_path)
     glossary = _skip_identical_entries(glossary, dedup_log)
     if len(glossary) != original_count:
         print(f"[Dedup] ⏭️ Skip identical entries: {original_count - len(glossary)} removed (translated = raw)")
@@ -6624,7 +6625,37 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
         import glossary_history
         glossary_history.record_dedup(history_path, history_before, final_results,
                                       operation=history_operation, context=history_context)
+    if description_before is not None:
+        _record_dedup_descriptions(history_path or glossary_path, description_before, final_results, dedup_log)
     return final_results
+
+
+def _description_tracker_snapshot(glossary, dry_run, glossary_path):
+    """Copies of the entries a deduplication starts from, when the Description tracker is on and the glossary file
+    is known (None otherwise): what :func:`_record_dedup_descriptions` compares the result with."""
+    if dry_run or not glossary_path:
+        return None
+    try:
+        import description_tracking
+        if not description_tracking.tracking_enabled():
+            return None
+    except Exception:
+        return None
+    return [dict(entry) for entry in glossary or () if isinstance(entry, dict)]
+
+
+def _record_dedup_descriptions(glossary_path, before, after, dedup_log):
+    """Keep the descriptions a deduplication dropped in the glossary's Description tracker."""
+    try:
+        import description_tracking
+        import glossary_history
+        kept = description_tracking.record_replaced(
+            glossary_history.glossary_file_for(glossary_path), before, after, source='dedup',
+            dedup_log=dedup_log, entry_types=get_custom_entry_types())
+        if kept:
+            print(f"[Dedup] 📝 Description tracker: kept {kept} earlier description(s)")
+    except Exception as exc:
+        print(f"[Dedup] ⚠️ Description tracker not updated: {exc}")
 
 
 def _skip_raw_name_duplicates(glossary, fuzzy_threshold, use_rapidfuzz, dedup_log=None, stats=None):
@@ -9088,6 +9119,9 @@ def main(log_callback=None, stop_callback=None):
         "GLOSSARY_REFINEMENT_SKIP_DEDUPE": "1" if config.get("glossary_refinement_skip_dedupe", False) else "0",
         "GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION": "1" if config.get("glossary_refinement_wait_for_completion", False) else "0",
         "GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE": "1" if config.get("glossary_refinement_reopen_on_source_change", False) else "0",
+        "GLOSSARY_DESCRIPTION_TRACKER": "1" if config.get("glossary_description_tracker", False) else "0",
+        "GLOSSARY_DESCRIPTION_TRACKER_MODE": config.get("glossary_description_tracker_mode", "characters"),
+        "GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES": ",".join(config.get("glossary_description_tracker_custom_types", []) or []),
     }
     for _env_key, _env_value in refinement_env_defaults.items():
         if os.getenv(_env_key) is None:

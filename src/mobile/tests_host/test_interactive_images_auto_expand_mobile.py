@@ -221,7 +221,7 @@ def test_the_object_profile_prompt_is_an_editable_prompt_with_the_owner_default(
             import prompt_defaults
 
             text = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
-            assert len(text) == 675 and text.startswith("Describe how {character_name} looks, for an illustrator.")
+            assert len(text) == 690 and text.startswith("Describe how {character_name} looks, for an illustrator.")
             assert screen.profiles.builtin_texts("Default")["object_profile"] == text
             assert screen.profiles.texts["object_profile"] == text
             assert screen._stage("object_profile", "My object {character_name}") is None
@@ -237,7 +237,7 @@ def test_the_object_profile_prompt_is_an_editable_prompt_with_the_owner_default(
 def test_a_marked_entry_shows_not_a_visible_thing_and_ask_again_clears_the_mark(tmp_path):
     folder = _chars()._book_with_references(tmp_path)
     refs = core.load_references(str(folder))
-    assert core.set_not_visible(refs, "Greyhaven", True)
+    assert core.set_not_visible(refs, "Greyhaven", True, "The name of a town gate.")
     core.save_references(str(folder), refs)
 
     async def scenario():
@@ -250,11 +250,16 @@ def test_a_marked_entry_shows_not_a_visible_thing_and_ask_again_clears_the_mark(
             assert card.not_visible.value == core.NOT_VISIBLE_LABEL == "Not a visible thing"
             assert card.not_visible.visible and card.ask_again_button.visible
             assert card.ask_again_button.content == core.NOT_VISIBLE_CLEAR_LABEL
+            # the profile reply's comment shows next to the mark (and in its tooltip)
+            assert card.not_visible_comment.visible and card.not_visible_comment.value == "The name of a town gate."
+            assert "The name of a town gate." in card.not_visible.tooltip
             assert not screen.cards["Tomas"].not_visible.visible and not screen.cards["Tomas"].ask_again_button.visible
+            assert not screen.cards["Tomas"].not_visible_comment.visible
             await screen.clear_not_visible("Greyhaven")
             assert not core.is_not_visible(core.load_references(str(folder)), "Greyhaven")
             assert not screen.cards["Greyhaven"].not_visible.visible
             assert not screen.cards["Greyhaven"].ask_again_button.visible
+            assert not screen.cards["Greyhaven"].not_visible_comment.visible
         finally:
             screen.dispose()
 

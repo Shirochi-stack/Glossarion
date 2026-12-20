@@ -1099,6 +1099,15 @@ def load_references(output_dir):
                 marked.append(_norm_space(item))
         if marked:
             refs[NOT_VISIBLE_KEY] = marked
+            comments = data.get(NOT_VISIBLE_COMMENTS_KEY)
+            if isinstance(comments, dict):
+                # the reply's "comment" of each of those entries
+                folded = {item.casefold() for item in marked}
+                kept = {_norm_space(k): _norm_space(v) for k, v in comments.items()
+                        if isinstance(k, str) and isinstance(v, str) and _norm_space(v)
+                        and _norm_space(k).casefold() in folded}
+                if kept:
+                    refs[NOT_VISIBLE_COMMENTS_KEY] = kept
     if isinstance(data.get(PRIORITY_KEY), dict):
         # the characters' priority (1..5; absent = 0, no priority)
         priority = {}
@@ -3508,6 +3517,30 @@ def upgrade_old_object_reference_prompt(text):
     return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT if str(text) == OLD_OBJECT_REFERENCE_PROMPT else text
 
 
+#: the object profile default of 9.15.35 (a bare "unspecified" reply for a thing that cannot be seen, which lost the
+#: comment): a stored copy of it gets the current default
+PRIOR_OBJECT_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n'
+    'If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply '
+    'with only the word unspecified.\n'
+    '{glossary_entry}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Otherwise reply with only this JSON object, filled in:\n'
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+
+
+def upgrade_old_object_profile_prompt(text):
+    """A stored object profile prompt that is an earlier default (:data:`PRIOR_OBJECT_PROFILE_PROMPT`, line endings
+    and trailing whitespace ignored) becomes the current default; any text the user edited stays as it is."""
+    import prompt_defaults as pd
+
+    norm = '\n'.join(line.rstrip() for line in str(text).replace('\r\n', '\n').strip().split('\n'))
+    return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT if norm == PRIOR_OBJECT_PROFILE_PROMPT else text
+
+
 #: the reference-art default before the ``{reference_list}`` line
 PRIOR_DEFAULT_REFERENCE_PROMPT = (
     "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain "
@@ -3536,6 +3569,8 @@ def settings_from_config(config):
             value = upgrade_old_profile_prompt(value)
         if value is not None and key == 'interactive_images_object_reference_prompt':
             value = upgrade_old_object_reference_prompt(value)
+        if value is not None and key == 'interactive_images_object_profile_prompt':
+            value = upgrade_old_object_profile_prompt(value)
         return default if value is None else str(value)
 
     def nonblank(key, default):
@@ -3652,6 +3687,8 @@ _CHARACTER_GENDER_TEXT = '{name} ({gender})'
 _REFERENCE_LINE_TEXT = DEFAULTS[REFERENCE_LINE_KEY]
 _GLOSSARY_ENTRY_LINE_TEXT = '{name}: {description}'
 _GENDER_LINE_TEXT = 'Gender: {gender}'
+# the entry's earlier descriptions kept by the Description tracker (glossary refinement settings)
+_PREVIOUS_DESCRIPTIONS_LINE_TEXT = 'Earlier descriptions of {name}: {descriptions}'
 _PROFILE_LINE_TEXT = '{name}: {profile}'
 _NARRATOR_LINE_TEXT = '{name} tells the story: "I" and "my" in the passages are {name}.'
 # owner-approved wording (2026-12-18)
@@ -3707,6 +3744,10 @@ def placeholder_text_defs():
          'note': ("One line of {glossary_entries} in the image prompt per glossary entry relevant to the picture, "
                   "and the {glossary_entry} of the character profile and reference prompts. "
                   "Tokens: {name}, {description}. An entry without a description is just its name.")},
+        {'name': 'previous_descriptions_line', 'default': _PREVIOUS_DESCRIPTIONS_LINE_TEXT,
+         'note': ("{glossary_entry} of the character and object profile prompts gets this line when the "
+                  "Description tracker kept earlier descriptions of the entry; otherwise the line is left out. "
+                  "Tokens: {name}, {descriptions} (oldest first, separated by ' | ').")},
         {'name': 'gender_line', 'default': _GENDER_LINE_TEXT,
          'note': ("{gender} in the character profile prompt when the character's gender is confidently known "
                   "(Include gender on; the glossary and the Relations & Gender Tracker agree); otherwise its "
@@ -3732,7 +3773,8 @@ def placeholder_text_defs():
 
 #: The ``{tokens}`` a placeholder text may contain (the editors list them next to the text).
 PLACEHOLDER_TEXT_TOKENS = {'character_gender': ('name', 'gender'), 'reference_line': ('n', 'name'),
-                           'glossary_entry_line': ('name', 'description'), 'gender_line': ('gender',),
+                           'glossary_entry_line': ('name', 'description'),
+                           'previous_descriptions_line': ('name', 'descriptions'), 'gender_line': ('gender',),
                            'character_profile_line': ('name', 'profile'), 'narrator_line': ('name',),
                            'priority_characters': ('names',), 'sheet_outfit_bare': ('outfit',),
                            'sheet_outfit_with': ('outfit', 'accessories')}
@@ -4593,6 +4635,42 @@ def character_entry_text(entries, name, settings):
     return '\n'.join(lines)
 
 
+#: the key :func:`load_glossary_entries` gives an entry for the earlier descriptions the Description tracker kept
+#: (a list, oldest first; the underscore keeps it out of glossary writes)
+PREVIOUS_DESCRIPTIONS_KEY = '_previous_descriptions'
+
+
+def previous_descriptions_line_text(settings, name, descriptions):
+    """The ``previous_descriptions_line`` placeholder text with ``{name}`` and ``{descriptions}`` (joined with
+    ' | '); '' when there are none or the text is empty."""
+    descriptions = [d for d in (_norm_space(item) for item in descriptions or ()) if d]
+    template = placeholder_text(settings, 'previous_descriptions_line')
+    if not descriptions or not template.strip():
+        return ''
+    return fill_placeholders(template, {'name': name, 'descriptions': ' | '.join(descriptions)}).strip()
+
+
+def profile_entry_text(entries, name, settings):
+    """``{glossary_entry}`` of the profile prompts: :func:`character_entry_text` plus, for each of the entry's
+    glossary rows the Description tracker kept earlier descriptions of, its ``previous_descriptions_line``."""
+    text = character_entry_text(entries, name, settings)
+    lines = [text] if text else []
+    rows = []
+    for entry in character_entries(entries, name):
+        rows.append((name, entry))
+        for other in entry.get(SAME_CHARACTER_ENTRIES) or ():
+            if isinstance(other, dict):
+                rows.append((_norm_space(other.get('translated_name') or other.get('raw_name')) or name, other))
+    for label, entry in rows:
+        previous = entry.get(PREVIOUS_DESCRIPTIONS_KEY)
+        if not previous:
+            continue
+        line = previous_descriptions_line_text(settings, label, previous)
+        if line and line not in lines:
+            lines.append(line)
+    return '\n'.join(lines)
+
+
 # ---------------------------------------------------------------------------------------------
 # Auto Expand Profiles: a chapter picture first makes the missing profile and reference sheet of what it shows
 # ---------------------------------------------------------------------------------------------
@@ -4612,13 +4690,10 @@ def entry_types_from_config(config):
 
 def _entry_type_key(kind, entry_types):
     """The key of ``entry_types`` that glossary type ``kind`` names (case-insensitive; ``terms`` also matches the
-    entry type ``term`` and the other way round), or None."""
-    folded = {str(k).strip().lower(): k for k in entry_types or ()}
-    kind = str(kind or '').strip().lower()
-    for candidate in (kind, kind[:-1] if kind.endswith('s') else kind + 's'):
-        if candidate in folded:
-            return folded[candidate]
-    return None
+    entry type ``term`` and the other way round), or None (``glossary_document.entry_type_key``)."""
+    import glossary_document as gd
+
+    return gd.entry_type_key(kind, entry_types)
 
 
 def is_character_kind(kind, entry_types=None):
@@ -4626,16 +4701,10 @@ def is_character_kind(kind, entry_types=None):
     configuration (``entry_types``: :func:`entry_types_from_config`; None = the Glossary Manager's defaults:
     character, titles and nicknames; terms, surnames and locations are not; a type you added counts as you set
     it). A type the configuration does not list is a character only when it is ``character``; no type at all is
-    ``character``."""
+    ``character`` (``glossary_document.entry_type_has_gender``)."""
     import glossary_document as gd
 
-    if entry_types is None:
-        entry_types = gd.DEFAULT_ENTRY_TYPES
-    kind = str(kind or '').strip().lower() or 'character'
-    key = _entry_type_key(kind, entry_types)
-    if key is None:
-        key = 'character' if kind.rstrip('s') == 'character' else kind
-    return gd.editor_entry_has_gender({'type': key}, entry_types)
+    return gd.entry_type_has_gender(kind, entry_types)
 
 
 def entry_kind(entries, name):
@@ -4680,11 +4749,15 @@ NOT_VISIBLE_TOOLTIP = ("The profile reply said this is not something that can be
                        "sheet for it and its glossary line stays text. Ask again clears the mark.")
 
 
-def object_profile_unspecified(reply):
-    """True when an object profile reply is just the word ``unspecified``: case-insensitive, ignoring surrounding
-    quotes, a final full stop and whitespace. A JSON profile whose fields say unspecified is not (it is a thing
-    with no details given)."""
-    text = str(reply or '').strip()
+#: ``references.json`` key of the comments of the "Not a visible thing" entries (``{name: comment}``): the
+#: ``"comment"`` of a profile reply whose ``"appearance"`` was ``"unspecified"``
+NOT_VISIBLE_COMMENTS_KEY = 'not_visible_comments'
+
+
+def _bare_unspecified(text):
+    """True when ``text`` is just the word ``unspecified``: case-insensitive, ignoring surrounding quotes, a final
+    full stop and whitespace."""
+    text = str(text or '').strip()
     while True:
         cut = text.strip().strip('"\'`“”‘’«»')
         cut = cut[:-1] if cut.endswith(('.', '。')) else cut
@@ -4694,6 +4767,39 @@ def object_profile_unspecified(reply):
     return text.strip().casefold() == UNSPECIFIED
 
 
+def parse_not_visible_reply(reply):
+    """``(not visible, comment)`` of an object profile reply. A JSON object (code fences tolerated) whose
+    ``"appearance"`` is the string ``unspecified`` is not visible, with its ``"comment"``; so is the bare word
+    ``unspecified`` (the reply of the earlier prompt, no comment). A JSON profile whose fields say unspecified is
+    visible (a thing with no details given): ``(False, '')``."""
+    if _bare_unspecified(reply):
+        return True, ''
+    try:
+        data = extract_json_object(reply)
+    except PlanError:
+        return False, ''
+    appearance = data.get('appearance')
+    if isinstance(appearance, str) and _bare_unspecified(appearance):
+        comment = data.get('comment')
+        return True, _norm_space(comment) if isinstance(comment, str) else ''
+    return False, ''
+
+
+def object_profile_unspecified(reply):
+    """True when an object profile reply says the entry is not something that can be seen
+    (:func:`parse_not_visible_reply`)."""
+    return parse_not_visible_reply(reply)[0]
+
+
+def not_visible_comment(refs, name):
+    """The stored comment of "Not a visible thing" entry ``name`` ('' when none)."""
+    folded = _norm_space(name).casefold()
+    for key, value in ((refs or {}).get(NOT_VISIBLE_COMMENTS_KEY) or {}).items():
+        if _norm_space(key).casefold() == folded:
+            return str(value or '')
+    return ''
+
+
 def is_not_visible(refs, name):
     """True when ``name`` is marked "Not a visible thing" in the book's references."""
     stored = (refs or {}).get(NOT_VISIBLE_KEY) or ()
@@ -4701,13 +4807,36 @@ def is_not_visible(refs, name):
     return bool(folded) and any(_norm_space(item).casefold() == folded for item in stored)
 
 
-def set_not_visible(refs, name, flag=True):
-    """Mark (``flag``) or un-mark ``name`` as "Not a visible thing" in ``refs`` (mutated; the caller saves). Returns
-    True when ``refs`` changed."""
+def _set_not_visible_comment(refs, name, comment):
+    """Store (non-empty ``comment``) or remove ``name``'s "Not a visible thing" comment. Returns True on a change."""
+    stored = refs.get(NOT_VISIBLE_COMMENTS_KEY)
+    stored = dict(stored) if isinstance(stored, dict) else {}
+    before = dict(stored)
+    for key in [k for k in stored if _norm_space(k).casefold() == name.casefold()]:
+        stored.pop(key)
+    comment = _norm_space(comment)
+    if comment and name:
+        stored[name] = comment
+    if stored:
+        refs[NOT_VISIBLE_COMMENTS_KEY] = stored
+    else:
+        refs.pop(NOT_VISIBLE_COMMENTS_KEY, None)
+    return stored != before
+
+
+def set_not_visible(refs, name, flag=True, comment=''):
+    """Mark (``flag``, with the reply's ``comment``) or un-mark ``name`` as "Not a visible thing" in ``refs``
+    (mutated; the caller saves). Un-marking also removes the comment. Returns True when ``refs`` changed."""
     name = _norm_space(name)
     had = is_not_visible(refs, name)
-    if flag and (had or not name):
+    if flag and not name:
         return False
+    if flag and had:
+        return _set_not_visible_comment(refs, name, comment)
+    if not flag:
+        _set_not_visible_comment(refs, name, '')
+    else:
+        _set_not_visible_comment(refs, name, comment)
     stored = [item for item in (refs.get(NOT_VISIBLE_KEY) or ()) if _norm_space(item).casefold() != name.casefold()]
     if flag:
         stored.append(name)
@@ -5458,6 +5587,7 @@ class InteractiveImagesProfiles(_profiles_base()):
                 cleaned['reference'] = migrate_reference_prompt(cleaned['reference'])
         cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
         cleaned['object_reference'] = upgrade_old_object_reference_prompt(cleaned.get('object_reference', ''))
+        cleaned['object_profile'] = upgrade_old_object_profile_prompt(cleaned.get('object_profile', ''))
         cleaned['art_style'] = upgrade_old_art_style(cleaned.get('art_style', ''))
         return cleaned
 
@@ -5552,6 +5682,32 @@ def glossary_resolver(config):
         return None
 
 
+def attach_previous_descriptions(entries, glossary_path, config=None):
+    """With the Description tracker on (``config``, else the environment), each entry the tracker beside
+    ``glossary_path`` kept earlier descriptions of gets them under :data:`PREVIOUS_DESCRIPTIONS_KEY` (oldest first,
+    never its current description). ``entries`` are changed in place; returns how many got any."""
+    if not glossary_path or not entries:
+        return 0
+    try:
+        import description_tracking as dt
+    except Exception:
+        return 0
+    settings = dict(config) if hasattr(config, 'keys') else None
+    if not dt.tracking_enabled(settings):
+        return 0
+    tracker = dt.load_tracker(dt.tracker_path_for_glossary(str(glossary_path)))
+    count = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        previous = dt.previous_descriptions(tracker, entry.get('raw_name') or entry.get('translated_name'),
+                                            entry.get('description') or '')
+        if previous:
+            entry[PREVIOUS_DESCRIPTIONS_KEY] = previous
+            count += 1
+    return count
+
+
 def load_glossary_entries(output_dir, path=None, owner=None, config=None):
     """The entries of the book's glossary (``path``, else :func:`find_book_glossary`). With the Relations Tracker on
     (``config``, else the owner's config, else the environment) the names its tracker links as one character are
@@ -5567,6 +5723,7 @@ def load_glossary_entries(output_dir, path=None, owner=None, config=None):
         return []
     if config is None and owner is not None:
         config = getattr(owner, 'config', None)
+    attach_previous_descriptions(entries, path, config)
     try:
         return merge_same_character_entries(entries, same_character_tracker(path, config))
     except Exception:

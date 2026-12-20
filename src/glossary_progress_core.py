@@ -3320,6 +3320,9 @@ def run_manual_glossary_refinement(
         'GLOSSARY_REFINEMENT_CHUNKING_MODE': options.chunking_mode or 'all',
         'GLOSSARY_REFINEMENT_SKIP_DEDUPE': '1' if config.get('glossary_refinement_skip_dedupe', False) else '0',
         'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if config.get('glossary_refinement_reopen_on_source_change', False) else '0',
+        'GLOSSARY_DESCRIPTION_TRACKER': '1' if config.get('glossary_description_tracker', False) else '0',
+        'GLOSSARY_DESCRIPTION_TRACKER_MODE': config.get('glossary_description_tracker_mode', 'characters'),
+        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(config.get('glossary_description_tracker_custom_types', []) or []),
         'GLOSSARY_OUTPUT_LEGACY_JSON': '1' if config.get('glossary_output_legacy_json', False) else '0',
     }
     # The current Output Token Limit / compression factor, set at run start as a glossary

@@ -1215,6 +1215,40 @@ def _record_refinement_relations(entries: List[Dict], field: str, output_path: s
             entry.pop(key, None)
 
 
+def _refinement_description_field(output_path: Optional[str]) -> str:
+    """The ``previous_descriptions`` column refinement sends from the Description tracker sidecar of the glossary
+    at ``output_path``: its name while the tracker is on and keeps any earlier description, else ''."""
+    import description_tracking
+    if not output_path or not description_tracking.tracking_enabled():
+        return ""
+    tracker = description_tracking.load_tracker(description_tracking.tracker_path_for_glossary(output_path))
+    return description_tracking.FIELD if description_tracking.has_entries(tracker) else ""
+
+
+def _with_previous_descriptions(entries: List[Dict], output_path: str) -> List[Dict]:
+    """Copies of ``entries`` whose ``previous_descriptions`` column holds the earlier descriptions the tracker kept
+    (oldest first, joined with ' | '), for the selected entry types only (empty otherwise)."""
+    import description_tracking
+    tracker = description_tracking.load_tracker(description_tracking.tracker_path_for_glossary(output_path))
+    result = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        row = {key: value for key, value in entry.items() if key != description_tracking.FIELD}
+        row[description_tracking.FIELD] = (description_tracking.refinement_cell(tracker, entry)
+                                           if description_tracking.type_selected(entry.get("type")) else "")
+        result.append(row)
+    return result
+
+
+def _strip_previous_descriptions(entries: List[Dict]) -> List[Dict]:
+    """``entries`` without the ``previous_descriptions`` column (it is never saved in the glossary file)."""
+    import description_tracking
+    for entry in entries or []:
+        description_tracking.strip_field(entry)
+    return entries
+
+
 def _render_prompt_placeholders(prompt_text: str, columns: List[str], entry_type: str, chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None, entry_types=None) -> str:
     if not prompt_text:
         return ""
@@ -1726,6 +1760,9 @@ def refine_glossary_entries(
     # With the Relations Tracker on, the relations column is sent filled from the tracker sidecar (the glossary
     # file never holds it) and the links refinement adds are recorded back (_record_refinement_relations).
     relations_field = _refinement_relations_field(output_path)
+    # With the Description tracker on, the earlier descriptions it kept go along as one more column (data only;
+    # the reply's copy of it is dropped before the glossary is rebuilt)
+    description_field = _refinement_description_field(output_path)
     effective_plan = plan
     plan_types_lc = {
         _refinement_type_key(entry_type)
@@ -1734,14 +1771,18 @@ def refine_glossary_entries(
     if (
         effective_plan is None
         or relations_field
+        or description_field
         or plan_types_lc != {_refinement_type_key(entry_type) for entry_type in selected_types}
         or _canonical_refinement_mode(getattr(effective_plan, "chunking_mode", "")) != canonical_mode
     ):
         target_chunk_count = options.target_chunk_count
-        if target_chunk_count is None and relations_field and plan is not None:
+        if target_chunk_count is None and (relations_field or description_field) and plan is not None:
             target_chunk_count = getattr(plan, "requested_chunk_count", None)
+        plan_entries = _with_tracker_relations(glossary, relations_field, output_path) if relations_field else glossary
+        if description_field:
+            plan_entries = _with_previous_descriptions(plan_entries, output_path)
         effective_plan = plan_refinement(
-            _with_tracker_relations(glossary, relations_field, output_path) if relations_field else glossary,
+            plan_entries,
             selected_types=selected_types,
             chunking_mode=canonical_mode,
             chapter_splitter=chapter_splitter,
@@ -1959,7 +2000,7 @@ def refine_glossary_entries(
                         entry for entry in parsed
                         if isinstance(entry, dict) and _refinement_type_key(entry.get("type", "")) in allowed_types_lc
                     ]
-                    parsed = _strip_inactive_description(parsed)
+                    parsed = _strip_previous_descriptions(_strip_inactive_description(parsed))
                 except (TypeError, ValueError):
                     parsed = []
                 error = None
@@ -2380,9 +2421,23 @@ def refine_glossary_entries(
             dedupe_fn, rebuilt, history_path, operation="dedup_refinement",
             context=f"Glossary refinement – final merge dedup ({', '.join(refined_by_type)})")
         rebuilt = _strip_inactive_description(rebuilt)
+    _record_refinement_descriptions(history_path or output_path, original_glossary, rebuilt, log)
     if stopped:
         _record_refinement_stop(history_path, original_glossary, rebuilt, refined_by_type, selected_types)
     return rebuilt
+
+
+def _record_refinement_descriptions(glossary_path, before, after, log=print) -> None:
+    """Keep the descriptions refinement rewrote or dropped in the glossary's Description tracker (when it is on)."""
+    if not glossary_path:
+        return
+    try:
+        import description_tracking
+        kept = description_tracking.record_replaced(glossary_path, before, after, source="refinement")
+        if kept:
+            log(f"📝 Description tracker: kept {kept} earlier description(s) refinement replaced.")
+    except Exception as exc:
+        log(f"⚠️ Description tracker not updated: {exc}")
 
 
 def _record_refinement_stop(history_path, before, after, refined_by_type, selected_types) -> None:

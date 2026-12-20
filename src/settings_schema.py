@@ -362,6 +362,8 @@ FALLBACK_PATTERNS = (
 )
 # Explicit key -> section placements (curated; win over everything else).
 SECTION_OVERRIDES = {
+    # the Description tracker row's Custom types (edited by the row's Configure… dialog)
+    "glossary_description_tracker_custom_types": "glossary.refinement",
     "model": "main.model",
     "api_key": "main.model",
     "active_profile": "main.prompt",
@@ -666,6 +668,8 @@ CHOICES_OVERRIDES = {
     # the Interactive Images character list's entry types: the same Characters / All / Custom row
     "interactive_images_reference_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
     "interactive_images_auto_expand_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
+    # Glossary Refinement › Description tracker: the entry types whose earlier descriptions are kept
+    "glossary_description_tracker_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
     "glossary_name_check_mode": (("auto", "Auto-fix"), ("review", "Review first")),  # name_check_mode_combo
     # GlossaryManager_GUI relations_history_mode_combo (_RELATIONS_HISTORY_MODES / _RELATIONS_HISTORY_LABELS)
     "glossary_relations_history_mode": (("previous", "Previous one only"), ("full", "Full history"),
@@ -1043,6 +1047,8 @@ LABEL_OVERRIDES = {
     "interactive_images_auto_expand": "Auto Expand Profiles",
     "interactive_images_auto_expand_mode": "Auto Expand Profiles entry types",
     "interactive_images_auto_expand_custom_types": "Custom Auto Expand Profiles entry types",
+    "glossary_description_tracker_mode": "Description tracker entry types",
+    "glossary_description_tracker_custom_types": "Custom Description tracker entry types",
     "interactive_images_reference_mode": "Character entry types",
     "interactive_images_reference_custom_types": "Custom character entry types",
     "interactive_images_reference_min_chars": "Minimum letters in the name",

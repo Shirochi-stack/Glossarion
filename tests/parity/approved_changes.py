@@ -7253,6 +7253,37 @@ _STREAMING_DIALOG = [(f"os.environ.get('{env}', '0')", f"os.environ.get('{env}',
      '"tokens and reasoning in the log during batch mode. On by default.</p></qt>"'),
 ]
 
+
+# 2026-12-20 Description tracker (glossary_description_tracker / GLOSSARY_DESCRIPTION_TRACKER, off;
+# glossary_description_tracker_mode / GLOSSARY_DESCRIPTION_TRACKER_MODE, characters;
+# glossary_description_tracker_custom_types / GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES, []): the three env rows go
+# right after the "Reopen completed types" row of each env list; (row + next row's start) -> (row + new rows + next
+# row's start), so it applies once and is a no-op where the rows exist.
+def _description_tracker_pairs(indent, dict_style, follower):
+    pad = " " * indent
+    reopen_value = ("'1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0'")
+    rows = (
+        ("GLOSSARY_DESCRIPTION_TRACKER", "'1' if self.config.get('glossary_description_tracker', False) else '0'"),
+        ("GLOSSARY_DESCRIPTION_TRACKER_MODE", "self.config.get('glossary_description_tracker_mode', 'characters')"),
+        ("GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES",
+         "','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])"),
+    )
+
+    def line(name, value):
+        return f"{pad}'{name}': {value},\n" if dict_style else f"{pad}('{name}', {value}),\n"
+
+    reopen = line("GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE", reopen_value)
+    return (reopen + pad + follower, reopen + "".join(line(n, v) for n, v in rows) + pad + follower)
+
+
+_DESCRIPTION_TRACKER_PAIRS = [
+    _description_tracker_pairs(12, True, "'APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_pairs(12, False, "('APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_pairs(16, False, "('GLOSSARY_DISABLE_HONORIFICS_FILTER'"),
+]
+_DESCRIPTION_TRACKER_ROWS = {"src/run_env.py": _DESCRIPTION_TRACKER_PAIRS,
+                             "src/translator_gui.py": _DESCRIPTION_TRACKER_PAIRS}
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9199,6 +9230,15 @@ APPROVED = (
                  "self._glossary_header_cursor = HeaderResizeCursor(self.glossary_tree.header())\n"),
             ],
         },
+        "values": {},
+    },
+    {
+        "date": "2026-12-20",
+        "what": "New Glossary Refinement setting 'Description tracker' (glossary_description_tracker, off) with its "
+                "entry types (glossary_description_tracker_mode, characters; glossary_description_tracker_custom_types, "
+                "[]): the descriptions dedup, merges and refinement replace are kept in a *_description_tracker.json "
+                "sidecar; refinement gets them as a previous_descriptions column, Generate profile in its context",
+        "source": _DESCRIPTION_TRACKER_ROWS,
         "values": {},
     },
 )

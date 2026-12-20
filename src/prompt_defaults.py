@@ -157,15 +157,15 @@ Appearance: {character_profile}
 {reference_list}"""
 
 # The profile of a glossary entry that is not a character (Auto Expand Profiles, Generate profile on an object): what
-# it looks like, from the passages that mention it. A reply of just "unspecified" marks the entry "Not a visible
-# thing". The wording is the owner's, approved 2026-12-20.
+# it looks like, from the passages that mention it. A reply whose "appearance" is "unspecified" marks the entry "Not
+# a visible thing" and keeps its "comment". The wording is the owner's, approved 2026-12-20.
 DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT = """Describe how {character_name} looks, for an illustrator. It is an object, not a person.
-If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply with only the word unspecified.
 {glossary_entry}
 Passages from the novel that mention {character_name}:
 {passages}
-Otherwise reply with only this JSON object, filled in:
+Reply with only this JSON object, filled in:
 {"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}
+If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, write "appearance": "unspecified" and still fill in "comment".
 Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" is any visible feature that identifies it at a glance; "comment" is anything else about it."""
 
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}

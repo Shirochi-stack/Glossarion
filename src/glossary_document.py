@@ -259,6 +259,32 @@ DEFAULT_ENTRY_TYPES = {
 }
 
 
+def entry_type_key(kind, entry_types):
+    """The key of ``entry_types`` that glossary type ``kind`` names (case-insensitive; ``terms`` also matches the
+    entry type ``term`` and the other way round), or None."""
+    folded = {str(k).strip().lower(): k for k in entry_types or ()}
+    kind = str(kind or '').strip().lower()
+    for candidate in (kind, kind[:-1] if kind.endswith('s') else kind + 's'):
+        if candidate in folded:
+            return folded[candidate]
+    return None
+
+
+def entry_type_has_gender(kind, entry_types=None):
+    """True when glossary entry type ``kind`` has "Include gender field" on in the glossary's entry-type
+    configuration (``entry_types``; None = :data:`DEFAULT_ENTRY_TYPES`: character, titles and nicknames; terms,
+    surnames and locations are not; a type you added counts as you set it). A type the configuration does not list
+    is a character only when it is ``character``; no type at all is ``character``. The "Characters" choice of the
+    Auto Expand Profiles and Description tracker entry-type filters."""
+    if entry_types is None:
+        entry_types = DEFAULT_ENTRY_TYPES
+    kind = str(kind or '').strip().lower() or 'character'
+    key = entry_type_key(kind, entry_types)
+    if key is None:
+        key = 'character' if kind.rstrip('s') == 'character' else kind
+    return editor_entry_has_gender({'type': key}, entry_types)
+
+
 def normalize_legacy_entry_types(custom_entry_types):
     """Legacy ``term`` -> ``terms`` in *custom_entry_types* (in place; returned).
 

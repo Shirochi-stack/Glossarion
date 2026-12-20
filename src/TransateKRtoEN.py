@@ -13875,29 +13875,51 @@ def _is_relations_tracker_file(name):
     return relations_tracking.is_tracker_file(name)
 
 
-def _copy_relations_tracker_with_glossary(source_glossary, target_glossary):
-    """Copy the Relations Tracker sidecar of ``source_glossary`` next to its copy.
-
-    Does nothing when the source has no tracker or the copy already has one.
-    """
+def _is_description_tracker_file(name):
+    """True for a Description tracker sidecar (never a glossary)."""
     try:
+        from glossary_paths import is_description_tracker_file
+    except Exception:
+        return False
+    return is_description_tracker_file(name)
+
+
+def _copy_relations_tracker_with_glossary(source_glossary, target_glossary):
+    """Copy the Relations Tracker and Description tracker sidecars of ``source_glossary`` next to its copy.
+
+    Does nothing for a sidecar the source does not have or the copy already has. Returns the copied
+    relations tracker's path (None when it was not copied).
+    """
+    copied = {}
+
+    def _relations():
         import relations_tracking
-        source_tracker = relations_tracking.tracker_path_for_glossary(source_glossary)
-        target_tracker = relations_tracking.tracker_path_for_glossary(target_glossary)
-        if (
-            not source_tracker
-            or not target_tracker
-            or not os.path.isfile(source_tracker)
-            or os.path.exists(target_tracker)
-            or os.path.abspath(source_tracker) == os.path.abspath(target_tracker)
-        ):
-            return None
-        shutil.copy(source_tracker, target_tracker)
-        print(f"📑 Copied relations tracker to output: {os.path.basename(target_tracker)}")
-        return target_tracker
-    except Exception as e:
-        print(f"⚠️ Failed to copy relations tracker: {e}")
-        return None
+        return relations_tracking
+
+    def _descriptions():
+        import description_tracking
+        return description_tracking
+
+    for label, module_name, load in (("relations tracker", "relations_tracking", _relations),
+                                     ("description tracker", "description_tracking", _descriptions)):
+        try:
+            module = load()
+            source_tracker = module.tracker_path_for_glossary(source_glossary)
+            target_tracker = module.tracker_path_for_glossary(target_glossary)
+            if (
+                not source_tracker
+                or not target_tracker
+                or not os.path.isfile(source_tracker)
+                or os.path.exists(target_tracker)
+                or os.path.abspath(source_tracker) == os.path.abspath(target_tracker)
+            ):
+                continue
+            shutil.copy(source_tracker, target_tracker)
+            print(f"📑 Copied {label} to output: {os.path.basename(target_tracker)}")
+            copied[module_name] = target_tracker
+        except Exception as e:
+            print(f"⚠️ Failed to copy {label}: {e}")
+    return copied.get("relations_tracking")
 
 
 def _merged_chapter_num_end(chapter_nums):
@@ -13973,6 +13995,7 @@ def find_glossary_file(
                 and not stem_cf.endswith("_gender_tracker")
                 and not stem_cf.endswith("_glossary_history")
                 and not _is_relations_tracker_file(path)
+                and not _is_description_tracker_file(path)
             )
         except Exception:
             return False
@@ -14016,6 +14039,7 @@ def find_glossary_file(
                         or stem_cf.endswith("_gender_tracker")
                         or stem_cf.endswith("_glossary_history")
                         or _is_relations_tracker_file(name)
+                        or _is_description_tracker_file(name)
                     ):
                         continue
                     if preferred and stem_cf in preferred:
@@ -27675,6 +27699,8 @@ def main(log_callback=None, stop_callback=None):
                         'GLOSSARY_GENDER_NOISE_THRESHOLD', 'GLOSSARY_GENDER_TRACKING_BIAS',
                         'GLOSSARY_ENABLE_RELATIONS_TRACKER', 'GLOSSARY_RELATIONS_HISTORY_MODE', 'GLOSSARY_RELATIONS_FIELD', 'GLOSSARY_PLACEHOLDER_TEXTS',
                         'GLOSSARY_MINIMAL_INCLUDE_RELATIONS',
+                        'GLOSSARY_DESCRIPTION_TRACKER', 'GLOSSARY_DESCRIPTION_TRACKER_MODE',
+                        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES',
                         'GLOSSARY_PARTIAL_RATIO_GENDER_ONLY', 'GLOSSARY_ALIAS_AWARE_NAME_MATCHING',
                         'GLOSSARY_ALIAS_AWARE_GENDER_ONLY',
                         # Match GUI batching settings
@@ -28275,6 +28301,7 @@ def main(log_callback=None, stop_callback=None):
                                     or stem_lower.endswith('_gender_tracker')
                                     or stem_lower.endswith('_glossary_history')
                                     or _is_relations_tracker_file(fn)
+                                    or _is_description_tracker_file(fn)
                                 ):
                                     continue
                                 if _preextracted_glossary_matches_input(fp, input_path):

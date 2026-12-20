@@ -3245,6 +3245,14 @@ class GlossaryManagerMixin:
                     reopen_on_source_change = self.glossary_refinement_reopen_on_source_change_checkbox.isChecked()
                     self.config['glossary_refinement_reopen_on_source_change'] = bool(reopen_on_source_change)
                     self.glossary_refinement_reopen_on_source_change_var = bool(reopen_on_source_change)
+                if hasattr(self, 'glossary_description_tracker_checkbox'):
+                    description_tracker = self.glossary_description_tracker_checkbox.isChecked()
+                    self.config['glossary_description_tracker'] = bool(description_tracker)
+                    self.glossary_description_tracker_var = bool(description_tracker)
+                    self.config['glossary_description_tracker_mode'] = str(
+                        getattr(self, 'glossary_description_tracker_mode_var', 'characters') or 'characters')
+                    self.config['glossary_description_tracker_custom_types'] = list(
+                        getattr(self, 'glossary_description_tracker_custom_types_var', []) or [])
 
                 # Gender tracker false-positive controls
                 if hasattr(self, 'gender_noise_threshold_slider'):
@@ -8082,6 +8090,36 @@ Do not stop after the glossary."""
             "completed. You can still refine them manually from the Glossary Progress Manager."
         ))
         layout.addWidget(self.glossary_refinement_reopen_on_source_change_checkbox)
+
+        # Description tracker: keeps the descriptions dedup / merges / refinement replaced (it also feeds
+        # Interactive Images, so it stays usable while refinement itself is off)
+        tracker_row = QWidget()
+        tracker_layout = QHBoxLayout(tracker_row)
+        tracker_layout.setContentsMargins(0, 0, 0, 0)
+        tracker_layout.setSpacing(10)
+        self.glossary_description_tracker_checkbox = self._create_styled_checkbox("Description tracker")
+        self.glossary_description_tracker_checkbox.setObjectName('glossary_description_tracker_checkbox')
+        self.glossary_description_tracker_checkbox.setChecked(
+            bool(self.config.get('glossary_description_tracker', False))
+        )
+        self.glossary_description_tracker_checkbox.setToolTip(_wrapped_tooltip_html(
+            "Keeps the descriptions that deduplication, merges and refinement replaced in "
+            "<book>_description_tracker.json. Refinement gets them as an extra previous_descriptions column, "
+            "and Interactive Images Generate profile gets them in its context. Uses more tokens."
+        ))
+        tracker_layout.addWidget(self.glossary_description_tracker_checkbox)
+        from other_settings import glossary_entry_types_row
+        self.glossary_description_tracker_types_row = glossary_entry_types_row(
+            self, lambda: getattr(self, '_glossary_dialog', None) or parent, 'glossary_description_tracker_mode',
+            'glossary_description_tracker_custom_types', state=self,
+            types=lambda: list(getattr(self, 'custom_entry_types', None) or {}),
+            style_combo=self._apply_halgakos_combo_icons, margin=0, title="Custom Description Tracker Types",
+            prompt="Keep earlier descriptions for these entry types:")
+        self.glossary_description_tracker_types_row.setObjectName('glossary_description_tracker_types_row')
+        tracker_layout.addWidget(self.glossary_description_tracker_types_row, 1)
+        self.glossary_description_tracker_types_row.setEnabled(self.glossary_description_tracker_checkbox.isChecked())
+        self.glossary_description_tracker_checkbox.toggled.connect(self.glossary_description_tracker_types_row.setEnabled)
+        layout.addWidget(tracker_row)
 
         options_box = QGroupBox("Refinement Scope")
         options_layout = QVBoxLayout(options_box)

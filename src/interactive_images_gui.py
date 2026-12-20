@@ -2596,6 +2596,12 @@ class CharacterCard(QFrame):
         self.not_visible.setToolTip(core.NOT_VISIBLE_TOOLTIP)
         self.not_visible.hide()
         head.addWidget(self.not_visible)
+        # the profile reply's comment about it (why it is not a visible thing), small and muted next to the mark
+        self.not_visible_comment = self._label("", 'card_quiet')
+        self.not_visible_comment.setObjectName('not_visible_comment')
+        self.not_visible_comment.setWordWrap(True)
+        self.not_visible_comment.hide()
+        head.addWidget(self.not_visible_comment)
         self.ask_again_btn = _button(core.NOT_VISIBLE_CLEAR_LABEL, 'default',
                                      "Clear the \"" + core.NOT_VISIBLE_LABEL + "\" mark: the next Auto Expand "
                                      "Profiles or Generate profile asks the text model about this entry again")
@@ -2951,6 +2957,10 @@ class CharacterCard(QFrame):
             self.state.setText(core.profile_state_text(profile))
         unseen = core.is_not_visible(refs, self.name)
         self.not_visible.setVisible(unseen)
+        comment = core.not_visible_comment(refs, self.name) if unseen else ''
+        self.not_visible_comment.setText(comment)
+        self.not_visible_comment.setVisible(bool(comment))
+        self.not_visible.setToolTip(core.NOT_VISIBLE_TOOLTIP + ("\n\n" + comment if comment else ""))
         self.ask_again_btn.setVisible(unseen)
         self._button_labels = ("Regenerate profile" if profile else "Generate profile",
                                "Regenerate art" if drawn else "Generate art")
