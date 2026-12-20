@@ -10,7 +10,7 @@ One small file in the release, **`S_Glossarion_Setup_v<ver>.exe`** (the 22nd ass
 2. Lists packages in three groups, each with a plain-language "what it's for" line and its download size:
    - **Mandatory** (locked on): the chosen app itself.
    - **Recommended** (ticked by default): for example Manga support.
-   - **Optional**: for example NVIDIA GPU acceleration, the offline translator, the QA truncation check.
+   - **Optional**: for example the offline translator, the QA truncation check.
 3. Downloads and installs only what was ticked, then opens the app.
 
 Later, the **Update Manager in Settings** gets a **Packages** tab with the same list, to add or remove packages. The **Manga panel** in PySide6 and Flet shows the same "download what's missing" screen Rust already has, instead of "Manga translation modules not found."
@@ -73,7 +73,7 @@ So the installer only helps once a small base app can **load these packages from
 - **Screens:**
   1. Welcome, with Halgakos.
   2. Pick your app: three cards with real screenshots, what each one is best for, and a Recommended badge.
-  3. Packages, in three groups (mandatory, recommended, optional). It detects an NVIDIA GPU and, if one is present, ticks GPU acceleration as recommended, with the size shown.
+  3. Packages, in three groups (mandatory, recommended, optional). PyTorch is one Recommended entry with the choice PyTorch (CPU) / PyTorch (GPU), CPU chosen by default; a detected NVIDIA card is named beside the GPU choice. A package already on the computer shows "Installed" instead of a size.
   4. Install folder and shortcuts.
   5. Download and install progress, with resume.
   6. Done, with a Launch button.

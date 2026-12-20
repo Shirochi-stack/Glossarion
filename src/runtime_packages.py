@@ -131,7 +131,9 @@ class Package:
     platforms: tuple = ("windows", "linux", "macos")
     approx_size: int = 0
     priority: int = 50
-    recommended_with_nvidia: bool = False
+    #: another build of that package, offered as a choice beside it (``gpu`` is the GPU build of ``pytorch``): every
+    #: GUI shows the two as one "PyTorch" entry with a CPU / GPU choice, the base package chosen by default
+    variant_of: str = ""
     #: "" = wheels from the manifest; "local_voice" = tts_voice_setup does the work; "app" = the app itself
     delegate: str = ""
 
@@ -147,11 +149,11 @@ CATALOG: List[Package] = [
             "OCR, bubble detection and cleaning with ONNX models (onnxruntime, OpenCV, RapidOCR).",
             "recommended", modules=("onnxruntime", "cv2", "rapidocr_onnxruntime"), approx_size=120 * _MB,
             priority=60),
-    Package("gpu", "NVIDIA GPU acceleration",
+    Package("gpu", "PyTorch (GPU)",
             "CUDA PyTorch and onnxruntime-gpu, so the manga models and the local voice run on an NVIDIA card.",
-            "optional", modules=("torch",), replaces=("pytorch",), platforms=("windows", "linux"),
-            approx_size=3000 * _MB, priority=10, recommended_with_nvidia=True),
-    Package("pytorch", "PyTorch (CPU)", "For the PyTorch bubble detector and inpainter models.", "optional",
+            "recommended", modules=("torch",), replaces=("pytorch",), platforms=("windows", "linux"),
+            approx_size=3000 * _MB, priority=10, variant_of="pytorch"),
+    Package("pytorch", "PyTorch (CPU)", "For the PyTorch bubble detector and inpainter models.", "recommended",
             modules=("torch",), conflicts=("gpu",), approx_size=250 * _MB, priority=20),
     Package("huggingface", "Hugging Face models",
             "RT-DETR detector and Qwen-Image-Edit cleaning (transformers, diffusers).", "optional",
@@ -839,9 +841,49 @@ def nvidia_gpu() -> str:
 
 
 def effective_group(package: Package) -> str:
-    if package.recommended_with_nvidia and package.group == "optional" and nvidia_gpu():
-        return "recommended"
+    """The package's group (an NVIDIA card no longer moves anything: PyTorch (CPU) is the default choice)."""
     return package.group
+
+
+# ---- one entry, two builds: PyTorch (CPU) / PyTorch (GPU) -----------------------------------------------------------
+
+#: the title of the entry that holds a package and its variants (``pytorch`` + ``gpu``)
+CHOICE_TITLES = {"pytorch": "PyTorch"}
+#: next to the GPU choice when the driver names a card: "NVIDIA GeForce RTX 4090 found"
+GPU_FOUND_NOTE = "{gpu} found"
+
+
+def variants_of(package_id: str) -> List[str]:
+    """The ids of the packages offered as other builds of ``package_id`` (``["gpu"]`` for ``pytorch``)."""
+    return [p.id for p in CATALOG if p.variant_of == package_id]
+
+
+def choice_entries(statuses_list: Sequence[PackageStatus]) -> List[tuple]:
+    """``statuses`` as the GUIs list them: ``(base, [base, variant...])`` per entry, catalog order, a variant listed
+    with its base package and not on its own. A variant that cannot be installed here (``unavailable``: macOS has no
+    CUDA) is left out of the choice; a package without variants is ``(status, [status])``."""
+    by_id = {s.id: s for s in statuses_list}
+    out: List[tuple] = []
+    for st in statuses_list:
+        try:
+            package = get_package(st.id)
+        except PackageError:
+            out.append((st, [st]))
+            continue
+        if package.variant_of and package.variant_of in by_id:
+            continue
+        options = [st] + [by_id[v] for v in variants_of(st.id)
+                          if v in by_id and by_id[v].state != STATE_UNAVAILABLE]
+        out.append((st, options))
+    return out
+
+
+def chosen_variant(options: Sequence[PackageStatus]) -> str:
+    """The choice an entry starts on: the build that is here (installed or built in), else the base package (CPU)."""
+    for st in options:
+        if st.present and not st.included_in:
+            return st.id
+    return options[0].id if options else ""
 
 
 def _try_manifest(manifest: Optional[Manifest]) -> Optional[Manifest]:

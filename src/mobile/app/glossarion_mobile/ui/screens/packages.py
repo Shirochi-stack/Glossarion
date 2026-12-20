@@ -2,7 +2,9 @@
 
 The same list as the PySide6 Update Manager's Packages tab and the setup installer (``runtime_packages``): the
 groups Mandatory / Recommended / Optional, each package with its "what it is for" line, its state (Built in /
-Installed / Not installed / Not available here), its download size, and Install / Update / Remove. Installing
+Installed / Not installed / Not available here), its download size, and Install / Update / Remove. PyTorch (CPU)
+and its GPU build are one "PyTorch" entry with the radio choice PyTorch (CPU) / PyTorch (GPU) (CPU unless the GPU
+build is here; "NVIDIA GeForce RTX 4090 found" beside GPU), the chosen build's row below it. Installing
 shows what will be downloaded first (and what is added or replaced with it), then a progress bar with Cancel; a
 package that is in use finishes at the next start ("Restart Glossarion to finish.").
 
@@ -72,6 +74,8 @@ class PackagesSection:
         self.screen = screen
         self.service = service
         self.statuses: Optional[list] = None
+        self.gpu = ""  # the NVIDIA card's name, read with the statuses
+        self.choices: dict = {}  # the CPU / GPU choice made here (base id -> chosen id)
         self.loading = False
         self.bar: Optional[ft.ProgressBar] = None
         self.line: Optional[ft.Text] = None
@@ -90,6 +94,7 @@ class PackagesSection:
         self.loading = True
         try:
             self.statuses = await self.screen.io(self.service.statuses)
+            self.gpu = await self.screen.io(self.service.gpu_name)
         except Exception as exc:
             log.exception("reading the package states failed")
             self.statuses = []
@@ -130,14 +135,16 @@ class PackagesSection:
             controls.append(ft.Text(service.restart_note, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                     weight=ft.FontWeight.W_600, key=f"packages-restart-{n}"))
         titles = dict(getattr(module, "GROUP_TITLES", {}) or {})
+        entries = _words().choice_entries(self.statuses or [])
         for group in getattr(module, "GROUPS", ()) or ():
-            members = [s for s in self.statuses or [] if s.group == group]
+            members = [(base, options) for base, options in entries if base.group == group]
             if not members:
                 continue
             controls.append(ft.Container(content=section_title(titles.get(group, group)),
                                          padding=ft.Padding.only(top=6), key=f"packages-group-{group}-{n}"))
-            for st in members:
-                controls.append(self._row(st, n, phone))
+            for base, options in members:
+                controls.append(self._choice_row(base, options, n, phone) if len(options) > 1
+                                else self._row(base, n, phone))
         self.control.content = card_section("Packages", controls, subtitle=None if phone else _words().PACKAGES_INTRO,
                                             key=f"packages-card-{n}")
 
@@ -145,7 +152,45 @@ class PackagesSection:
     def _note(text: str, key: Optional[str] = None) -> ft.Text:
         return ft.Text(text, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT, key=key)
 
-    def _row(self, st: Any, n: int, phone: bool) -> ft.Control:
+    def _chosen(self, base: Any, options: list) -> str:
+        """The build an entry shows: the one that is here, else the choice made here, else the base (CPU)."""
+        ids = [o.id for o in options]
+        here = _words().chosen_variant(options)
+        if any(o.present and not o.included_in for o in options):
+            return here
+        picked = self.choices.get(base.id)
+        return picked if picked in ids else here
+
+    def _pick(self, base_id: str, package_id: str) -> None:
+        self.choices[base_id] = package_id
+        self.render()
+        self.screen.push(self.control)
+
+    def _choice_row(self, base: Any, options: list, n: int, phone: bool) -> ft.Control:
+        """PyTorch: the title, the radio choice of its builds, then the chosen build's own row."""
+        words = _words()
+        chosen = self._chosen(base, options)
+        shown = next(o for o in options if o.id == chosen)
+        radios: list[ft.Control] = []
+        for o in options:
+            radio = ft.Radio(value=o.id, label=o.title, disabled=self.service.busy, key=f"packages-radio-{o.id}-{n}")
+            if o.id != base.id and self.gpu:
+                radio = ft.Row([radio, self._note(words.GPU_FOUND_NOTE.format(gpu=self.gpu), f"packages-gpu-found-{n}")],
+                               spacing=tokens.SPACING["sm"], tight=True,
+                               vertical_alignment=ft.CrossAxisAlignment.CENTER)
+            radios.append(radio)
+        group = ft.RadioGroup(
+            value=chosen,
+            content=ft.Column(radios, spacing=0, tight=True),
+            on_change=lambda e, b=base.id: self._pick(b, str(e.control.value or b)),
+            key=f"packages-choice-{base.id}-{n}",
+        )
+        title = ft.Text(words.CHOICE_TITLES.get(base.id, base.title), theme_style=ft.TextThemeStyle.BODY_MEDIUM,
+                        weight=ft.FontWeight.W_600, key=f"packages-choice-title-{base.id}-{n}")
+        return ft.Column([title, group, self._row(shown, n, phone, show_title=False)], spacing=2, tight=True,
+                         key=f"packages-entry-{base.id}-{n}")
+
+    def _row(self, st: Any, n: int, phone: bool, show_title: bool = True) -> ft.Control:
         from glossarion_mobile.ui.tools.manga.common import option_chip
 
         busy = self.service.busy
@@ -154,7 +199,8 @@ class PackagesSection:
         if st.size_text and st.state == "missing":
             chip_row.append(self._note(st.size_text, f"packages-size-{st.id}-{n}"))
         lines: list[ft.Control] = [
-            ft.Text(st.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, weight=ft.FontWeight.W_600),
+            *([ft.Text(st.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, weight=ft.FontWeight.W_600)]
+              if show_title else []),
             self._note(st.purpose),
             ft.Row(chip_row, spacing=tokens.SPACING["sm"], wrap=True,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
