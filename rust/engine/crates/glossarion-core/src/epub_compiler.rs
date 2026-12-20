@@ -22,7 +22,8 @@ pub struct CompileChapter {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EpubBuildOptions {
-    /// `force_ncx_only`: EPUB 2 style navigation (`toc.ncx` only, no `nav.xhtml`).
+    /// `force_ncx_only`: navigation from `toc.ncx` only, no `nav.xhtml` (the package stays EPUB 3.0,
+    /// as PySide6's ebooklib writer always writes it).
     pub force_ncx_only: bool,
     /// `epub_layout_mode`: `auto`, `epub2` (chapters in `OEBPS/Text/`) or `epub3` (flat `OEBPS/`).
     pub layout_mode: String,
@@ -496,8 +497,9 @@ fn use_text_folder(layout_mode: &str, source_epub: Option<&Path>) -> bool {
 
 const DEFAULT_CSS: &[u8] = b"body { font-family: Georgia, serif; line-height: 1.65; margin: 1.2em; }\nh1, h2 { font-family: sans-serif; }\np { margin: 0 0 0.9em 0; }\n";
 
-/// Compile chapters (and optional cover) into an EPUB archive (EPUB 3, or EPUB 2 style navigation
-/// with `force_ncx_only`).
+/// Compile chapters (and optional cover) into an EPUB 3.0 archive. Like PySide6 (ebooklib always writes
+/// `<package version="3.0">` with `dcterms:modified`), the layout mode and `force_ncx_only` only choose
+/// the folder layout and whether `nav.xhtml` is written; `toc.ncx` is always there.
 pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
     let opts = &req.options;
     if let Some(parent) = req.output_path.parent() {
@@ -714,9 +716,9 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         let cover_name = format!("cover.{ext}");
         zip.start_file(format!("OEBPS/{cover_name}"), deflated)?;
         zip.write_all(&bytes)?;
-        let props = if ncx_only { "" } else { " properties=\"cover-image\"" };
+        // PySide6 `_set_cover_image_metadata`: the cover-image property and the `cover` meta both
         cover_manifest = format!(
-            "    <item id=\"cover-image\" href=\"{cover_name}\" media-type=\"{mime}\"{props}/>\n"
+            "    <item id=\"cover-image\" href=\"{cover_name}\" media-type=\"{mime}\" properties=\"cover-image\"/>\n"
         );
         cover_meta = "    <meta name=\"cover\" content=\"cover-image\"/>\n".into();
         cover_file_name = Some(cover_name);
@@ -934,14 +936,13 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
             extra_meta.push_str(&format!("    <dc:subject>{}</dc:subject>\n", xml_escape(s)));
         }
     }
-    let (version, modified_meta, nav_item) = if ncx_only {
-        ("2.0", String::new(), "")
+    // Always an EPUB 3.0 package with dcterms:modified, as PySide6's ebooklib writer; NCX-only
+    // navigation only leaves out nav.xhtml.
+    let modified_meta = format!("    <meta property=\"dcterms:modified\">{modified}</meta>\n");
+    let nav_item = if ncx_only {
+        ""
     } else {
-        (
-            "3.0",
-            format!("    <meta property=\"dcterms:modified\">{modified}</meta>\n"),
-            "    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n",
-        )
+        "    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n"
     };
     let interactive_item = if interactive_css.is_some() {
         "    <item id=\"css_glossarion_interactive\" href=\"glossarion_interactive.css\" media-type=\"text/css\"/>\n"
@@ -950,7 +951,7 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
     };
     let opf = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="{version}" unique-identifier="pub-id">
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="pub-id">urn:uuid:{uid}</dc:identifier>
     <dc:title>{}</dc:title>
@@ -1183,7 +1184,7 @@ mod tests {
         compile_epub(&sample_request(ncx.clone(), EpubBuildOptions::default())).unwrap();
         let archive = zip::ZipArchive::new(File::open(&ncx).unwrap()).unwrap();
         assert!(archive.file_names().all(|n| n.unwrap() != "OEBPS/nav.xhtml"));
-        assert!(read_entry(&ncx, "OEBPS/content.opf").unwrap().contains("version=\"2.0\""));
+        assert!(read_entry(&ncx, "OEBPS/content.opf").unwrap().contains("version=\"3.0\""));
 
         let v3 = tmp.path().join("v3.epub");
         let opts = EpubBuildOptions {
@@ -1195,6 +1196,67 @@ mod tests {
         assert!(read_entry(&v3, "OEBPS/nav.xhtml").is_some());
         assert!(read_entry(&v3, "OEBPS/content.opf").unwrap().contains("version=\"3.0\""));
         assert!(validate_epub_path(&v3).valid);
+    }
+
+    /// A two-chapter source EPUB: EPUB 2 (`version="2.0"`, `Text/` chapters, `toc.ncx`) or EPUB 3
+    /// (`version="3.0"`, flat chapters, `nav.xhtml`).
+    fn source_epub(path: &Path, epub3: bool) {
+        let mut z = ZipWriter::new(File::create(path).unwrap());
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        z.start_file("mimetype", stored).unwrap();
+        z.write_all(b"application/epub+zip").unwrap();
+        z.start_file("META-INF/container.xml", stored).unwrap();
+        z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+        let (version, dir, nav) = if epub3 {
+            ("3.0", "", "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>")
+        } else {
+            ("2.0", "Text/", "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>")
+        };
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="{version}" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Book</dc:title><dc:language>zh</dc:language><dc:identifier id="uid">x</dc:identifier></metadata><manifest>{nav}<item id="c1" href="{dir}chapter1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="{dir}chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#
+        );
+        z.start_file("OEBPS/content.opf", stored).unwrap();
+        z.write_all(opf.as_bytes()).unwrap();
+        for i in 1..=2 {
+            z.start_file(format!("OEBPS/{dir}chapter{i}.xhtml"), stored).unwrap();
+            z.write_all(format!("<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>C{i}</title></head><body><p>{i}</p></body></html>").as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    /// The same matrix as PySide6's compile (`EPUB_LAYOUT_MODE` × `FORCE_NCX_ONLY` on an EPUB 2 and an
+    /// EPUB 3 source): the package is always EPUB 3.0 with `dcterms:modified` and `toc.ncx`; the
+    /// layout mode only picks the `Text/` folder (auto: the source's `Text/` chapters), and
+    /// `nav.xhtml` is written unless navigation is NCX-only (forced, or the `Text/` layout).
+    #[test]
+    fn package_is_epub3_for_every_layout_like_pyside() {
+        let tmp = tempfile::tempdir().unwrap();
+        for src_epub3 in [false, true] {
+            let src = tmp.path().join(format!("src{}.epub", if src_epub3 { 3 } else { 2 }));
+            source_epub(&src, src_epub3);
+            for mode in ["auto", "epub2", "epub3"] {
+                for force_ncx in [true, false] {
+                    let out = tmp.path().join(format!("o_{src_epub3}_{mode}_{force_ncx}.epub"));
+                    let mut req = sample_request(
+                        out.clone(),
+                        EpubBuildOptions { layout_mode: mode.into(), force_ncx_only: force_ncx, ..Default::default() },
+                    );
+                    req.source_epub = Some(src.clone());
+                    compile_epub(&req).unwrap();
+                    let case = format!("source EPUB {} / {mode} / force_ncx_only {force_ncx}", if src_epub3 { 3 } else { 2 });
+                    let opf = read_entry(&out, "OEBPS/content.opf").unwrap();
+                    assert!(opf.contains("<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\""), "{case}: {opf}");
+                    assert!(opf.contains("<meta property=\"dcterms:modified\">"), "{case}");
+                    assert!(read_entry(&out, "OEBPS/toc.ncx").is_some(), "{case}");
+                    let text_dir = mode == "epub2" || (mode == "auto" && !src_epub3);
+                    assert_eq!(read_entry(&out, "OEBPS/Text/chapter_0001.xhtml").is_some(), text_dir, "{case}");
+                    let nav = !(force_ncx || text_dir);
+                    assert_eq!(read_entry(&out, "OEBPS/nav.xhtml").is_some(), nav, "{case}");
+                    assert_eq!(opf.contains("properties=\"nav\""), nav, "{case}");
+                    assert!(validate_epub_path(&out).valid, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1246,6 +1308,8 @@ mod tests {
         let ncx = read_entry(&out, "OEBPS/toc.ncx").unwrap();
         assert_eq!(ncx.matches("<navPoint").count(), 1);
         assert!(read_entry(&out, "OEBPS/Text/cover.xhtml").unwrap().contains("../cover.png"));
+        // NCX-only navigation keeps the EPUB 3 cover-image property (PySide6 `_set_cover_image_metadata`)
+        assert!(read_entry(&out, "OEBPS/content.opf").unwrap().contains("properties=\"cover-image\""));
         assert_eq!(crate::epub::inspect_epub(&out).unwrap().spine.len(), 3);
     }
 
