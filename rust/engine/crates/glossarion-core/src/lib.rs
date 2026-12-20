@@ -1,6 +1,7 @@
 pub mod book_formats;
 pub mod config;
 pub mod db;
+pub mod description_tracker;
 pub mod epub;
 pub mod epub_compiler;
 pub mod epub_package;

@@ -292,6 +292,8 @@ fn references_json(
                 "narrator": refs.is_narrator(&name),
                 // the card's "Not a visible thing" mark (its Ask again button clears it)
                 "not_visible": refs.is_not_visible(&name),
+                // the profile reply's "comment" of a "Not a visible thing" entry ('' when none)
+                "not_visible_comment": refs.not_visible_comment(&name),
                 // the card's "no appearance given" (PySide6 profile_state_text)
                 "appearance_unspecified": ii::appearance_unspecified(&profile.map(|p| p.text.clone()).unwrap_or_default()),
                 // the card's glossary text (PySide6 character_entry_text: a line per linked name)
@@ -972,7 +974,7 @@ mod tests {
         cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
         let v = placeholders_json(&cfg);
         let items = v["items"].as_array().unwrap();
-        assert_eq!(items.len(), 15);
+        assert_eq!(items.len(), 16);
         assert!(items.iter().all(|i| i["name"] != "bogus"));
         let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
         assert_eq!(item("narrator_line")["text"], "{name} is I.");

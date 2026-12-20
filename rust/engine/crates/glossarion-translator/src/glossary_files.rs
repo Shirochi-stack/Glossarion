@@ -106,6 +106,7 @@ pub fn glossary_dir_candidates(dir: &Path) -> Vec<(String, usize, PathBuf)> {
                 || stem.ends_with("glossary_progress")
                 || stem.ends_with("_gender_tracker")
                 || is_relations_tracker_file(&name)
+                || glossarion_core::description_tracker::is_tracker_file(&name)
                 || stem.ends_with("_glossary_history")
             {
                 continue;

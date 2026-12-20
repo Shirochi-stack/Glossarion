@@ -293,6 +293,8 @@ fn harvest_terms_for_mode(
     let history_before: Option<Vec<glossarion_core::glossary::GlossaryTerm>> = history
         .filter(|_| glossary_history::is_enabled(&settings))
         .map(|_| glossary.list(&book.id).unwrap_or_default());
+    // The Description tracker keeps the descriptions the merge replaces.
+    let descriptions_before = description_tracker_on(&settings).then(|| glossary.list(&book.id).unwrap_or_default());
 
     for term in &parsed.terms {
         match glossary.upsert_or_merge(&book.id, term, chapter_label, fuzzy_threshold) {
@@ -314,6 +316,11 @@ fn harvest_terms_for_mode(
     if let (Some(info), Some(before_terms)) = (history, history_before.as_deref()) {
         let after_terms = glossary.list(&book.id).unwrap_or_default();
         glossary_history::record_dedup(&book_glossary_csv(book), info, before_terms, &after_terms, &settings);
+    }
+    if let Some(before_terms) = &descriptions_before {
+        let after_terms = glossary.list(&book.id).unwrap_or_default();
+        let chapter = chapter_label.trim().parse::<i64>().ok();
+        record_replaced_descriptions(&settings, &book_glossary_csv(book), before_terms, &after_terms, "merge", chapter);
     }
 
     let total = glossary
@@ -1853,6 +1860,63 @@ fn apply_refinement_rule_placeholders(prompt: &str, config: &ConfigStore) -> Str
     glossarion_core::glossary_prompt::apply_relations_linking_placeholder(&prompt, &settings)
 }
 
+/// True when the Description tracker (Glossary Refinement settings) is on.
+fn description_tracker_on(config: &ConfigStore) -> bool {
+    use glossarion_core::description_tracker as dt;
+    dt::TrackerSettings::from_map(&config.get_all().unwrap_or_default()).enabled
+}
+
+/// `description_tracking.record_replaced`: keep in the Description tracker the descriptions `after` lost from
+/// `before` for the selected entry types (Characters = the types with "Include gender field" on, the Interactive
+/// Images / Glossary Compliance filter otherwise). Errors are logged, never fatal.
+fn record_replaced_descriptions<B, A>(
+    config: &ConfigStore,
+    glossary_path: &Path,
+    before: &[B],
+    after: &[A],
+    source: &str,
+    chapter: Option<i64>,
+) -> usize
+where
+    for<'a> &'a B: Into<glossarion_core::description_tracker::TrackedRow>,
+    for<'a> &'a A: Into<glossarion_core::description_tracker::TrackedRow>,
+{
+    use glossarion_core::description_tracker as dt;
+    let cfg = config.get_all().unwrap_or_default();
+    let settings = dt::TrackerSettings::from_map(&cfg);
+    if !settings.enabled {
+        return 0;
+    }
+    let types = glossarion_core::glossary_output::entry_types_from_value(cfg.get("custom_entry_types"));
+    let selected = |kind: &str| -> bool {
+        if settings.mode == "characters" {
+            crate::interactive_images::is_character_kind(kind, &types)
+        } else {
+            crate::interactive_images::entry_type_allowed(kind, &settings.mode, &settings.custom_types)
+        }
+    };
+    let before: Vec<dt::TrackedRow> = before.iter().map(Into::into).collect();
+    let after: Vec<dt::TrackedRow> = after.iter().map(Into::into).collect();
+    match dt::record_replaced(glossary_path, &before, &after, source, chapter, &selected) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("description tracker: {e}");
+            0
+        }
+    }
+}
+
+/// `_with_previous_descriptions`: with the Description tracker on, every refinement row carries the extra
+/// `previous_descriptions` column (its earlier descriptions, data only; the glossary file never holds it).
+fn with_previous_descriptions(terms: &mut [glossarion_core::glossary::GlossaryTerm], glossary_path: &Path) {
+    use glossarion_core::description_tracker as dt;
+    let tracker = dt::load_tracker(&dt::tracker_path_for_glossary(glossary_path));
+    for t in terms {
+        let cell = dt::refinement_cell(&tracker, &t.source, &t.note);
+        t.extra.insert(dt::FIELD.to_string(), cell);
+    }
+}
+
 /// `_with_tracker_relations`: the relations column `field` of every entry holds what the glossary's
 /// Relations Tracker knows (empty when nothing).
 fn with_tracker_relations(
@@ -2502,6 +2566,10 @@ pub async fn run_glossary_refinement(
 
     if let Some(field) = &relations_field {
         with_tracker_relations(&mut to_refine, field, &prompt_settings, &gpath);
+    }
+    let description_tracker = description_tracker_on(config);
+    if description_tracker {
+        with_previous_descriptions(&mut to_refine, &gpath);
     }
 
     // Group entries by canonical category key while preserving display label
@@ -3168,6 +3236,13 @@ pub async fn run_glossary_refinement(
             t.extra.retain(|k, _| !prompt_settings.is_relations_field(k));
         }
     }
+    if description_tracker {
+        // nor is the previous_descriptions column; the descriptions refinement replaced are kept
+        for t in &mut refined_terms {
+            t.extra.remove(glossarion_core::description_tracker::FIELD);
+        }
+        record_replaced_descriptions(config, &gpath, &existing, &refined_terms, "refinement", None);
+    }
 
     // Persist per-type refinement completion/failure records with output identity hashes
     for (t_key, display) in &display_by_key {
@@ -3209,9 +3284,13 @@ pub async fn run_glossary_refinement(
         0
     } else {
         // the final merge's dedup is a pass of the diff history
-        let pass_before = tracking.then(|| glossary.list(&book.id).unwrap_or_default());
+        let pass_before = (tracking || description_tracker).then(|| glossary.list(&book.id).unwrap_or_default());
         let removed = glossary.deduplicate(&book.id).unwrap_or(0);
-        if let Some(before) = &pass_before {
+        if let (true, Some(before)) = (description_tracker, &pass_before) {
+            let after = glossary.list(&book.id).unwrap_or_default();
+            record_replaced_descriptions(config, &gpath, before, &after, "dedup", None);
+        }
+        if let (true, Some(before)) = (tracking, &pass_before) {
             let after = glossary.list(&book.id).unwrap_or_default();
             let info = PassInfo::dedup(
                 "dedup_refinement",
