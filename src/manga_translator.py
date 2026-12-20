@@ -5252,7 +5252,7 @@ class MangaTranslator:
                 ocr_results = []
                 
                 # Special handling for manga-ocr / hayai-ocr (crop recognizers: need region detection first)
-                if self.ocr_provider in ('manga-ocr', 'hayai-ocr'):
+                if self.ocr_provider in ('manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
                     # IMPORTANT: Initialize fresh results list
                     ocr_results = []
                     
@@ -6134,7 +6134,7 @@ class MangaTranslator:
             # Check if bubble detection is enabled
             if ocr_settings.get('bubble_detection_enabled', True):
                 # Build list of providers that should skip merging
-                skip_merge_providers = ['rapidocr', 'manga-ocr', 'hayai-ocr', 'Qwen2-VL', 'custom-api', 'easyocr', 'paddleocr', 'doctr']
+                skip_merge_providers = ['rapidocr', 'manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl', 'Qwen2-VL', 'custom-api', 'easyocr', 'paddleocr', 'doctr']
                 
                 # If RT-DETR guidance is enabled for cloud providers, they also skip merging
                 # (they use full-image OCR + RT-DETR matching, so results are already aligned to bubbles)

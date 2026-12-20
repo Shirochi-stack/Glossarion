@@ -79,6 +79,12 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       choice("rapidocr", "RapidOCR"),
       choice("manga-ocr", "manga-ocr", { download_bytes: 444 * MB }),
       choice("hayai-ocr", "Hayai OCR"),
+      choice("qota-ocr", "Qota-OCR (Korean + CJK, about 27 MB)", { download_bytes: 27 * MB }),
+      choice("ppocrv5-korean", "PP-OCRv5 Korean (about 13 MB)", { download_bytes: 13 * MB }),
+      choice("paddleocr-vl", "PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)", {
+        available: false,
+        reason: "PaddleOCR-VL needs llama.cpp, which has no CPU build for this machine (Intel Macs). Choose Qota-OCR or PP-OCRv5 Korean instead.",
+      }),
       choice("Qwen2-VL", "Qwen2-VL", { available: false, reason: "Needs PyTorch; no ONNX export" }),
       choice("easyocr", "EasyOCR", { available: false, reason: "Needs PyTorch" }),
       choice("doctr", "DocTR", { download_bytes: 101 * MB }),
@@ -423,6 +429,25 @@ describe("Manga Studio", () => {
 
     fireEvent.click(within(dialog).getByRole("switch", { name: "Skip inpainting" }));
     await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ manga_skip_inpainting: true }));
+  });
+
+  it("lists the Korean crop readers after Hayai OCR, PaddleOCR-VL disabled with its reason", async () => {
+    const { api } = makeApi();
+    mount(api);
+    fireEvent.click(await screen.findByRole("button", { name: "Manga Options" }));
+    const dialog = await screen.findByRole("dialog", { name: "Manga Options" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "OCR provider" }));
+    await screen.findByRole("option", { name: /Hayai OCR/ });
+    const names = screen.getAllByRole("option").map((o) => o.textContent ?? "");
+    const at = names.findIndex((n) => n.startsWith("Hayai OCR"));
+    expect(names[at + 1]).toContain("Qota-OCR (Korean + CJK, about 27 MB)");
+    expect(names[at + 2]).toContain("PP-OCRv5 Korean (about 13 MB)");
+    expect(names[at + 3]).toContain("PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)");
+    const vl = screen.getByRole("option", { name: /PaddleOCR-VL/ }) as HTMLButtonElement;
+    expect(vl.disabled).toBe(true);
+    expect(vl.textContent).toContain("no CPU build for this machine (Intel Macs)");
+    fireEvent.click(screen.getByRole("option", { name: /^Qota-OCR/ }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ manga_ocr_provider: "qota-ocr" }));
   });
 
   it("the dependency screen lists only the returned items and opens the studio once the options need nothing local", async () => {

@@ -8,7 +8,7 @@ use crate::events::EventBus;
 use crate::manga::{MangaBubble, MangaPageTranslation};
 use crate::manga_render as render;
 use crate::manga_settings::{MangaSettings, OCR_UNAVAILABLE_MARKER};
-use crate::manga_ocr_local::{HayaiOcr, RapidOcr};
+use crate::manga_ocr_local::{HayaiOcr, LineOcr, RapidOcr};
 use crate::manga_vision::{Detection, Detector, Inpainter, MangaModels, MangaOcr};
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -184,6 +184,17 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
             }
         }
     }
+    // PaddleOCR-VL: GGUF files on the downloaded llama.cpp server (started on the first read)
+    if crate::manga_options::uses_paddleocr_vl(s) {
+        if let Some(reason) = crate::manga_ocr_vl::unsupported_reason() {
+            models.notes.push(format!("{reason} Reading text with the vision model instead"));
+        } else {
+            match crate::manga_ocr_vl::PaddleOcrVl::load(data_dir) {
+                Ok(o) => models.paddle_vl = Some(Arc::new(o)),
+                Err(err) => models.notes.push(format!("PaddleOCR-VL not loaded: {err}; reading text with the vision model instead")),
+            }
+        }
+    }
     if !crate::manga_options::needs_runtime(s) {
         return models;
     }
@@ -232,6 +243,23 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
                 }
             } else {
                 models.notes.push("Hayai OCR is not installed; reading text with the vision model instead".into());
+            }
+        }
+        provider @ ("qota-ocr" | "ppocrv5-korean") => {
+            let ids = crate::manga_options::ocr_models(s);
+            let name = if provider == "qota-ocr" { "Qota-OCR" } else { "PP-OCRv5 Korean" };
+            if ids.iter().all(|id| installed(*id)) {
+                let loaded = if provider == "qota-ocr" {
+                    LineOcr::load_qota(&path(ids[0], 0), &path(ids[1], 0), &path(ids[1], 1))
+                } else {
+                    LineOcr::load_ppocrv5_korean(&path(ids[0], 0), &path(ids[1], 0), &path(ids[1], 1))
+                };
+                match loaded {
+                    Ok(o) => models.line_ocr = Some(Arc::new(o)),
+                    Err(err) => models.notes.push(format!("{name} not loaded: {err}")),
+                }
+            } else {
+                models.notes.push(format!("{name} is not installed; reading text with the vision model instead"));
             }
         }
         "rapidocr" => {
@@ -301,7 +329,7 @@ fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
         .map(|id| format!("{id}={}", crate::manga::model_installed(data_dir, id)))
         .collect();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         data_dir.display(),
         crate::manga_options::custom_detector(s).then(|| s.custom_detector_path()).unwrap_or(""),
         s.detector_type,
@@ -309,6 +337,12 @@ fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
         s.local_inpaint_method,
         crate::manga_options::user_inpaint_model(s).unwrap_or(""),
         installed.join(","),
+        // PaddleOCR-VL also needs its llama.cpp build
+        if crate::manga_options::uses_paddleocr_vl(s) {
+            format!("llama={}", crate::manga_ocr_vl::installed_server(data_dir).is_some())
+        } else {
+            String::new()
+        },
         // YOLOv8: the runner, FP16 (quantize_models) and the detection cap are fixed at load
         if crate::manga_options::uses_yolo(s) {
             format!(
@@ -709,6 +743,8 @@ enum LocalReader {
     MangaOcr(Arc<MangaOcr>),
     Hayai(Arc<HayaiOcr>),
     Rapid(Arc<RapidOcr>),
+    Line(Arc<LineOcr>),
+    PaddleVl(Arc<crate::manga_ocr_vl::PaddleOcrVl>),
     DocTr(Arc<crate::manga_ocr_doctr::DocTr>),
 }
 
@@ -718,18 +754,25 @@ impl LocalReader {
             Self::MangaOcr(o) => o.recognize(crop),
             Self::Hayai(o) => o.recognize(crop),
             Self::Rapid(o) => o.recognize(crop),
+            Self::Line(o) => o.recognize(crop),
+            Self::PaddleVl(o) => o.recognize(crop),
             Self::DocTr(o) => o.recognize(crop),
         }
     }
 }
 
-/// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR, DocTR), a cloud OCR
+/// Read the text of every region: a local model (Manga OCR, Hayai OCR, Qota-OCR, PP-OCRv5 Korean,
+/// PaddleOCR-VL, RapidOCR, DocTR), a cloud OCR
 /// API (Google Cloud Vision, Azure) or the vision model.
 async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection], concurrency: Option<usize>, roi_enhance: bool) -> Vec<String> {
     let s = env.settings;
     let (w, h) = img.dimensions();
     let local: Option<LocalReader> = if let Some(o) = env.models.hayai.clone() {
         Some(LocalReader::Hayai(o))
+    } else if let Some(o) = env.models.line_ocr.clone() {
+        Some(LocalReader::Line(o))
+    } else if let Some(o) = env.models.paddle_vl.clone() {
+        Some(LocalReader::PaddleVl(o))
     } else if let Some(o) = env.models.rapid.clone() {
         Some(LocalReader::Rapid(o))
     } else if let Some(o) = env.models.doctr.clone() {

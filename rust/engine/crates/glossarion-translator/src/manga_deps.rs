@@ -580,6 +580,22 @@ fn torch_runner_item(data_dir: &Path) -> DepItem {
     }
 }
 
+/// The llama.cpp CPU build PaddleOCR-VL's server runs on (`manga_ocr_vl.rs`).
+fn llama_item(data_dir: &Path) -> DepItem {
+    let installed = crate::manga_ocr_vl::installed_server(data_dir).is_some();
+    DepItem {
+        id: "llama_cpp".into(),
+        name: format!("llama.cpp {} (llama-server, CPU)", crate::manga_ocr_vl::LLAMA_BUILD),
+        description: match (crate::manga_ocr_vl::unsupported_reason(), crate::manga_ocr_vl::current_llama_asset()) {
+            (Some(reason), _) => reason,
+            (None, Some(a)) => format!("Serves PaddleOCR-VL on this computer (official ggml-org build, {}).", a.archive),
+            (None, None) => String::new(),
+        },
+        installed,
+        download_bytes: crate::manga_ocr_vl::llama_download_bytes(data_dir),
+    }
+}
+
 fn model_items(data_dir: &Path, settings: &MangaSettings) -> Vec<DepItem> {
     let models = crate::manga::list_manga_models(data_dir);
     crate::manga_options::required_models(settings)
@@ -618,11 +634,16 @@ fn status_with(data_dir: &Path, settings: &MangaSettings, always_runtime: bool) 
     if needs_torch {
         items.push(torch_runner_item(data_dir));
     }
+    let needs_llama = crate::manga_options::uses_paddleocr_vl(settings);
+    if needs_llama {
+        items.push(llama_item(data_dir));
+    }
     items.extend(model_items(data_dir, settings));
     let supported = current_ort_asset().is_some();
     let torch_ok = !needs_torch || crate::torch_runner::unsupported_reason().is_none();
+    let llama_ok = !needs_llama || crate::manga_ocr_vl::unsupported_reason().is_none();
     DepsStatus {
-        installed: (supported || !needs_runtime) && torch_ok && items.iter().all(|i| i.installed),
+        installed: (supported || !needs_runtime) && torch_ok && llama_ok && items.iter().all(|i| i.installed),
         supported,
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         ort_version: ORT_VERSION.into(),
@@ -761,6 +782,11 @@ async fn install_all(
             return Err(anyhow!(reason));
         }
     }
+    if crate::manga_options::uses_paddleocr_vl(settings) {
+        if let Some(reason) = crate::manga_ocr_vl::unsupported_reason() {
+            return Err(anyhow!(reason));
+        }
+    }
     let total: u64 = st.download_bytes;
     let mut base: u64 = 0;
     inst.update(|p| {
@@ -777,6 +803,11 @@ async fn install_all(
         let mut on_bytes = |done: u64| inst.update(|p| p.done_bytes = start + done);
         if item.id == "onnxruntime" {
             install_ort(&client, data_dir, cancel, &mut on_bytes, &|phase: &str| {
+                inst.update(|p| p.phase = phase.into());
+            })
+            .await?;
+        } else if item.id == "llama_cpp" {
+            crate::manga_ocr_vl::install_llama(&client, data_dir, cancel, &mut on_bytes, &|phase: &str| {
                 inst.update(|p| p.phase = phase.into());
             })
             .await?;
@@ -1218,6 +1249,29 @@ mod tests {
         ]);
         let ids: Vec<String> = status(tmp.path(), &s).items.into_iter().map(|i| i.id).collect();
         assert_eq!(ids, vec!["onnxruntime", "hayai_ocr", "aot_onnx"]);
+
+        // the Korean crop readers: the PP-OCRv6 detector and their reader
+        for (provider, reader) in [("qota-ocr", "qota_ocr"), ("ppocrv5-korean", "ppocr_korean_rec")] {
+            let s = settings_with(&[
+                ("manga_ocr_provider", serde_json::Value::from(provider)),
+                ("manga_inpaint_method", serde_json::Value::from("api")),
+            ]);
+            let ids: Vec<String> = status(tmp.path(), &s).items.into_iter().map(|i| i.id).collect();
+            assert_eq!(ids, vec!["onnxruntime", "rtdetr", "ppocr_manga_det", reader]);
+        }
+
+        // PaddleOCR-VL with no detector: llama.cpp and the GGUF files, no ONNX Runtime
+        let s = settings_with(&[
+            ("manga_ocr_provider", serde_json::Value::from("paddleocr-vl")),
+            ("manga_inpaint_method", serde_json::Value::from("api")),
+            ("manga_settings.ocr.bubble_detection_enabled", serde_json::Value::Bool(false)),
+        ]);
+        let st = status(tmp.path(), &s);
+        let ids: Vec<&str> = st.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["llama_cpp", "paddleocr_vl"]);
+        assert!(!st.installed);
+        assert_eq!(st.items[1].download_bytes, 935_768_736 + 881_770_560);
+        assert_eq!(st.items[0].download_bytes, crate::manga_ocr_vl::current_llama_asset().map(|a| a.size).unwrap_or(0));
 
         // image edit cleaning + cloud OCR + no detector: nothing to download, the studio opens
         let s = settings_with(&[

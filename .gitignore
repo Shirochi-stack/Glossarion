@@ -284,6 +284,7 @@ tests/**
 !tests/test_manga_text_style.py
 !tests/test_manga_format_toolbar.py
 !tests/test_manga_models.py
+!tests/test_manga_kpage_ocr.py
 # Manga renderer: auto font size keeps text inside the bubble / box drawn on the page
 !tests/test_manga_bubble_fit.py
 !tests/test_manga_inpaint_wait.py

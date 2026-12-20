@@ -381,6 +381,9 @@ OCR_PROVIDERS = (
     ("rapidocr", "⚡ RapidOCR (Fast & Local)"),
     ("manga-ocr", "🇯🇵 Manga OCR (Japanese)"),
     ("hayai-ocr", "🌏 Hayai OCR (CJK, Local)"),
+    ("qota-ocr", "Qota-OCR (Korean + CJK, about 27 MB)"),
+    ("ppocrv5-korean", "PP-OCRv5 Korean (about 13 MB)"),
+    ("paddleocr-vl", "PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)"),
     ("Qwen2-VL", "🇰🇷 Qwen2-VL (Korean)"),
     ("easyocr", "🌏 EasyOCR (Multi-lang)"),
     ("paddleocr", "🐼 PaddleOCR"),
@@ -587,9 +590,35 @@ def ocr_provider_rows(config: Mapping[str, Any], *, mobile: Optional[bool] = Non
                     if effective_setting(cfg, P_BUBBLE_DETECTION, True)
                     else "Enable AI bubble detection: Hayai OCR reads bubble crops")
             rows.append(_model_backed_row(value, label, status, what))
+        elif value in ("qota-ocr", "ppocrv5-korean", "paddleocr-vl"):
+            # the kpage novel OCR models, reading each detected bubble crop (desktop ocr_manager)
+            if value == "paddleocr-vl":
+                # a llama-server on desktop, the app's own llama.cpp engine here (paddleocr_vl)
+                available = core_attr("paddleocr_vl", "available")
+                reason = available() if callable(available) else "Not in this build"
+                if reason and mobile:
+                    continue  # not in this build: not listed (U12 item 1)
+                if reason:
+                    rows.append(OptionRow(value, label, "unavailable", "Not on this machine", reason))
+                    continue
+            elif rapidocr_reason() or not ocr_model_ids(value):
+                continue  # not in this build: not listed (U12 item 1)
+            status = (_combined_model_status([model_status(i) for i in ocr_model_ids(value)])
+                      if model_status is not None else None)
+            what = (LOCAL_MODEL_OCR_WHAT[value] if effective_setting(cfg, P_BUBBLE_DETECTION, True)
+                    else "Enable AI bubble detection: this model reads bubble crops")
+            rows.append(_model_backed_row(value, label, status, what))
         else:
             rows.append(OptionRow(value, label, "ready", "Ready"))
     return rows
+
+
+#: The sub-line of the kpage OCR model rows (what the model reads; it downloads on first use).
+LOCAL_MODEL_OCR_WHAT = {
+    "qota-ocr": "Reads each detected bubble on this device · Korean mixed with Japanese, Chinese, English",
+    "ppocrv5-korean": "Reads each detected bubble on this device · Korean",
+    "paddleocr-vl": "Reads each detected bubble with PaddleOCR-VL on llama.cpp · slow without a GPU",
+}
 
 
 def ocr_model_ids(provider: str) -> list:

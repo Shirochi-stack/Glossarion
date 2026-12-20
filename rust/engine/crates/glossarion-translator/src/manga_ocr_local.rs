@@ -4,6 +4,8 @@
 //!   SigLIP2 NaFlex vision encoder and a causal decoder with a KV cache that read one region crop.
 //! * [`RapidOcr`]: RapidOCR with the PP-OCR manga / Korean models (`rapidocr`, `RapidOCRProvider`):
 //!   DB text detection, line crops and CTC recognition of every line of a region crop.
+//! * [`LineOcr`]: Qota-OCR (`qota-ocr`) and PP-OCRv5 Korean (`ppocrv5-korean`): RapidOCR's detector
+//!   and one recognizer, the lines joined by [`join_lines`].
 
 use anyhow::{anyhow, Result};
 use image::{imageops::FilterType, RgbImage};
@@ -1040,6 +1042,19 @@ impl Recognizer {
         })
     }
 
+    /// A recognizer whose CTC classes are given whole (index 0 the blank), e.g. Qota-OCR's
+    /// `character_list`.
+    fn load_with_labels(model: &Path, labels: Vec<String>) -> Result<Self> {
+        let session = build_session(model)?;
+        let input = first_input(&session);
+        Ok(Self {
+            session: Mutex::new(session),
+            input,
+            labels,
+            bgr: true,
+        })
+    }
+
     /// A recognizer whose characters are in the model's metadata (`character`, one per line), as
     /// rapidocr reads them for its own models (`OrtInferSession.get_character_list`).
     fn load_with_metadata(model: &Path, bgr: bool) -> Result<Self> {
@@ -1247,6 +1262,35 @@ impl RapidOcr {
         out
     }
 
+    /// The image of one detected line as the recognizer reads it: a vertical line (at least 1.5 times
+    /// as high as wide) turned 90 degrees counter-clockwise, as rapidocr does, then put upright by the
+    /// classifier when the engine has one.
+    fn line_image(&self, crop: &RgbImage, b: [u32; 4]) -> Result<RgbImage> {
+        let line = image::imageops::crop_imm(crop, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
+        let line = if line.height() as f32 / line.width().max(1) as f32 >= 1.5 {
+            image::imageops::rotate270(&line)
+        } else {
+            line
+        };
+        match &self.classifier {
+            Some(cls) => cls.upright(line),
+            None => Ok(line),
+        }
+    }
+
+    /// Every detected line of a crop with its box and the first recognizer's read (text, score).
+    fn read_lines(&self, crop: &RgbImage) -> Result<Vec<([u32; 4], String, f32)>> {
+        let mut out = Vec::new();
+        if crop.width() == 0 || crop.height() == 0 {
+            return Ok(out);
+        }
+        for b in self.detect_lines(crop)? {
+            let (text, score) = self.recognizers[0].read(&self.line_image(crop, b)?)?;
+            out.push((b, text, score));
+        }
+        Ok(out)
+    }
+
     /// The text of one region crop: its lines read, those under 0.5 dropped, joined with no separator
     /// (what PySide6 does for ja / zh / ko when it joins the lines of an RT-DETR block).
     pub fn recognize(&self, crop: &image::RgbImage) -> Result<String> {
@@ -1262,18 +1306,7 @@ impl RapidOcr {
         };
         let mut images: Vec<RgbImage> = Vec::new();
         for b in self.detect_lines(crop)? {
-            let line = image::imageops::crop_imm(crop, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
-            // a vertical line is read turned 90 degrees counter-clockwise, as rapidocr does
-            let line = if line.height() as f32 / line.width().max(1) as f32 >= 1.5 {
-                image::imageops::rotate270(&line)
-            } else {
-                line
-            };
-            let line = match &self.classifier {
-                Some(cls) => cls.upright(line)?,
-                None => line,
-            };
-            images.push(line);
+            images.push(self.line_image(crop, b)?);
         }
         let first = &self.recognizers[0];
         let mut reads: Vec<(String, f32)> = Vec::with_capacity(images.len());
@@ -1311,6 +1344,119 @@ impl RapidOcr {
             }
         }
         Ok(out.trim().to_string())
+    }
+}
+
+// =============================================================================================
+// Qota-OCR / PP-OCRv5 Korean: one recognizer on the PP-OCRv6 manga detector's lines, joined
+// =============================================================================================
+
+/// Lines read less surely than this are dropped before joining (the Python side's threshold too).
+const LINE_JOIN_MIN_SCORE: f32 = 0.5;
+
+/// The CTC classes of Qota-OCR's `preprocessor_config.json`: its `character_list` as it is (index
+/// 0 the blank, the last entry the space).
+pub(crate) fn parse_qota_character_list(text: &str) -> Result<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| anyhow!("bad Qota-OCR preprocessor_config.json: {e}"))?;
+    let list = v
+        .get("character_list")
+        .and_then(|l| l.as_array())
+        .ok_or_else(|| anyhow!("Qota-OCR preprocessor_config.json has no character_list"))?;
+    let labels: Vec<String> = list
+        .iter()
+        .map(|c| c.as_str().map(String::from).ok_or_else(|| anyhow!("Qota-OCR character_list holds a non-string")))
+        .collect::<Result<_>>()?;
+    if labels.len() < 10 {
+        return Err(anyhow!("Qota-OCR character_list is too small ({} entries)", labels.len()));
+    }
+    if labels.last().map(String::as_str) != Some(" ") {
+        return Err(anyhow!("Qota-OCR character_list does not end with the space"));
+    }
+    Ok(labels)
+}
+
+/// True for ASCII letters / digits and Hangul syllables: the characters a line join puts a space
+/// next to.
+fn joins_with_space(c: char) -> bool {
+    c.is_ascii_alphanumeric() || ('\u{AC00}'..='\u{D7A3}').contains(&c)
+}
+
+/// One region's text from its read lines (`box [x0, y0, x1, y1]`, text, score), the rules the
+/// Python side uses too:
+/// 1. lines scoring under 0.5 or with no text are dropped;
+/// 2. vertical when more than half the kept lines are at least 1.5 times as high as wide: ordered by
+///    the box's right edge, right to left; otherwise by top, then left;
+/// 3. neighbours are joined with one space when the end of the first or the start of the second is an
+///    ASCII letter / digit or a Hangul syllable, else with nothing;
+/// 4. confidence is the mean score of the kept lines. No kept line: `None`.
+pub(crate) fn join_lines(lines: &[([u32; 4], String, f32)]) -> Option<(String, f64)> {
+    let mut kept: Vec<([u32; 4], &str, f32)> = lines
+        .iter()
+        .map(|(b, t, s)| (*b, t.trim(), *s))
+        .filter(|(_, t, s)| *s >= LINE_JOIN_MIN_SCORE && !t.is_empty())
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let tall = kept
+        .iter()
+        .filter(|(b, _, _)| (b[3].saturating_sub(b[1])) as f64 >= 1.5 * (b[2].saturating_sub(b[0])) as f64)
+        .count();
+    if tall * 2 > kept.len() {
+        kept.sort_by(|a, b| b.0[2].cmp(&a.0[2]));
+    } else {
+        kept.sort_by_key(|(b, _, _)| (b[1], b[0]));
+    }
+    let mut text = String::new();
+    for (_, t, _) in &kept {
+        if let (Some(prev), Some(next)) = (text.chars().last(), t.chars().next()) {
+            if joins_with_space(prev) || joins_with_space(next) {
+                text.push(' ');
+            }
+        }
+        text.push_str(t);
+    }
+    let confidence = kept.iter().map(|(_, _, s)| *s as f64).sum::<f64>() / kept.len() as f64;
+    Some((text, confidence))
+}
+
+/// Qota-OCR (`qota-ocr`) and PP-OCRv5 Korean (`ppocrv5-korean`): the PP-OCRv6 manga detector finds the
+/// lines of a region crop (RapidOCR's detector and settings), one PP-OCR recognizer reads each and
+/// [`join_lines`] makes the region's text.
+pub struct LineOcr {
+    rapid: RapidOcr,
+}
+
+impl LineOcr {
+    /// PP-OCRv5 Korean: the registered Korean reader (`inference.onnx` + its `inference.yml`).
+    pub fn load_ppocrv5_korean(det: &Path, rec: &Path, yml: &Path) -> Result<Self> {
+        Ok(Self { rapid: RapidOcr::load(det, &[(rec.to_path_buf(), yml.to_path_buf())])? })
+    }
+
+    /// Qota-OCR: its `model.onnx` with the classes of its `preprocessor_config.json`.
+    pub fn load_qota(det: &Path, model: &Path, config: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(config).map_err(|e| anyhow!("cannot read {}: {e}", config.display()))?;
+        let labels = parse_qota_character_list(&text)?;
+        let det_session = build_session(det)?;
+        let det_input = first_input(&det_session);
+        Ok(Self {
+            rapid: RapidOcr {
+                det: Mutex::new(det_session),
+                det_input,
+                recognizers: vec![Recognizer::load_with_labels(model, labels)?],
+                params: PPOCR_PARAMS,
+                classifier: None,
+            },
+        })
+    }
+
+    /// The region's text and confidence, `None` when no line was read surely enough.
+    pub fn recognize_scored(&self, crop: &RgbImage) -> Result<Option<(String, f64)>> {
+        Ok(join_lines(&self.rapid.read_lines(crop)?))
+    }
+
+    pub fn recognize(&self, crop: &RgbImage) -> Result<String> {
+        Ok(self.recognize_scored(crop)?.map(|(t, _)| t).unwrap_or_default())
     }
 }
 
@@ -1627,5 +1773,113 @@ mod tests {
         assert!(!korean_read_wins("?", 0.99, 0.6));
         assert!(!korean_read_wins("안녕", 0.5, 0.6));
         assert!(!korean_read_wins("안abc", 0.95, 0.6));
+    }
+
+    fn line(b: [u32; 4], t: &str, s: f32) -> ([u32; 4], String, f32) {
+        (b, t.to_string(), s)
+    }
+
+    #[test]
+    fn join_lines_horizontal_top_then_left_with_hangul_spaces() {
+        // given out of order: second row first, then the two halves of the first row
+        let lines = vec![
+            line([10, 50, 200, 80], "반가워요", 0.9),
+            line([120, 10, 200, 40], "세요", 0.8),
+            line([10, 10, 100, 40], "안녕하", 0.7),
+        ];
+        let (text, conf) = join_lines(&lines).unwrap();
+        assert_eq!(text, "안녕하 세요 반가워요");
+        assert!((conf - 0.8).abs() < 1e-6, "{conf}");
+    }
+
+    #[test]
+    fn join_lines_vertical_right_to_left_without_spaces_for_kana() {
+        // three tall columns (height >= 1.5 x width) and one short line: vertical
+        let lines = vec![
+            line([10, 0, 30, 100], "です", 0.9),
+            line([70, 0, 90, 100], "こんにちは", 0.9),
+            line([40, 0, 60, 100], "世界", 0.9),
+            line([0, 110, 90, 130], "。", 0.9),
+        ];
+        let (text, _) = join_lines(&lines).unwrap();
+        // ordered by right edge, descending: 90, 90 (stable: detection order), 60, 30
+        assert_eq!(text, "こんにちは。世界です");
+    }
+
+    #[test]
+    fn join_lines_spaces_around_ascii_and_drops_weak_or_empty_lines() {
+        let lines = vec![
+            line([0, 0, 50, 20], "OK", 0.95),
+            line([0, 30, 50, 50], "！", 0.9),
+            line([0, 60, 50, 80], "noise", 0.49),
+            line([0, 90, 50, 110], "   ", 0.99),
+            line([0, 120, 50, 140], "你好", 0.85),
+            line([0, 150, 50, 170], "吗", 0.8),
+        ];
+        let (text, conf) = join_lines(&lines).unwrap();
+        // "OK" + "！": space (ASCII letter before); "！" + "你好": nothing; "你好" + "吗": nothing
+        assert_eq!(text, "OK ！你好吗");
+        assert!((conf - (0.95 + 0.9 + 0.85 + 0.8) / 4.0).abs() < 1e-6);
+        // a digit after a CJK line also gets a space
+        let (text, _) = join_lines(&[line([0, 0, 50, 20], "第", 0.9), line([0, 30, 50, 50], "3", 0.9)]).unwrap();
+        assert_eq!(text, "第 3");
+        assert_eq!(join_lines(&[line([0, 0, 9, 9], "x", 0.2)]), None);
+        assert_eq!(join_lines(&[]), None);
+    }
+
+    #[test]
+    fn join_lines_needs_more_than_half_tall_for_vertical() {
+        // two tall, two wide: not more than half, so top-then-left
+        let lines = vec![
+            line([100, 0, 110, 50], "B", 0.9),
+            line([0, 0, 10, 50], "A", 0.9),
+            line([0, 60, 50, 70], "C", 0.9),
+            line([0, 80, 50, 90], "D", 0.9),
+        ];
+        assert_eq!(join_lines(&lines).unwrap().0, "A B C D");
+    }
+
+    #[test]
+    fn qota_character_list_is_the_ctc_classes() {
+        let mut chars = vec!["blank".to_string()];
+        chars.extend(["가", "나", "다", "a", "b", "c", "1", "2", "あ"].iter().map(|s| s.to_string()));
+        chars.push(" ".into());
+        let json = serde_json::json!({"character_list": chars, "rec_image_shape": [3, 48, 320]}).to_string();
+        let labels = parse_qota_character_list(&json).unwrap();
+        assert_eq!(labels, chars);
+        assert_eq!(labels[0], "blank");
+        assert_eq!(labels.last().unwrap(), " ");
+        // decoding uses the list as it is: index 1 is the first character
+        let probs = [0.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            .iter()
+            .chain([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8].iter())
+            .copied()
+            .collect::<Vec<f32>>();
+        assert_eq!(ctc_decode(&probs, 2, 11, &labels).0, "가 ");
+        assert!(parse_qota_character_list(r#"{"character_list": ["blank", "a"]}"#).is_err());
+        assert!(parse_qota_character_list(r#"{"other": []}"#).is_err());
+        let no_space = serde_json::json!({"character_list": ["b","1","2","3","4","5","6","7","8","9","x"]}).to_string();
+        assert!(parse_qota_character_list(&no_space).is_err());
+    }
+
+    /// The real Qota-OCR files on a crop: set GLOSSARION_TEST_ORT_LIB, GLOSSARION_TEST_MANGA_MODELS
+    /// (a folder holding the catalog files of ppocr_manga_det and qota_ocr under their catalog names)
+    /// and GLOSSARION_TEST_QOTA_IMAGE.
+    #[test]
+    #[ignore = "needs GLOSSARION_TEST_ORT_LIB, GLOSSARION_TEST_MANGA_MODELS and GLOSSARION_TEST_QOTA_IMAGE"]
+    fn qota_reads_a_real_crop() {
+        let lib = std::env::var("GLOSSARION_TEST_ORT_LIB").expect("GLOSSARION_TEST_ORT_LIB");
+        let models = PathBuf::from(std::env::var("GLOSSARION_TEST_MANGA_MODELS").expect("GLOSSARION_TEST_MANGA_MODELS"));
+        crate::manga_deps::load_ort_library_for_tests(Path::new(&lib)).unwrap();
+        let f = |id: &str, i: usize| models.join(crate::manga::model_spec(id).unwrap().files[i].filename);
+        let img = image::open(std::env::var("GLOSSARION_TEST_QOTA_IMAGE").unwrap()).unwrap().to_rgb8();
+        let qota = LineOcr::load_qota(&f("ppocr_manga_det", 0), &f("qota_ocr", 0), &f("qota_ocr", 1)).unwrap();
+        let read = qota.recognize_scored(&img).unwrap();
+        println!("Qota-OCR read: {read:?}");
+        if let Ok(()) = std::env::var("GLOSSARION_TEST_KOR_TOO").map(|_| ()) {
+            let kor = LineOcr::load_ppocrv5_korean(&f("ppocr_manga_det", 0), &f("ppocr_korean_rec", 0), &f("ppocr_korean_rec", 1)).unwrap();
+            println!("PP-OCRv5 Korean read: {:?}", kor.recognize_scored(&img).unwrap());
+        }
+        assert!(read.is_some());
     }
 }

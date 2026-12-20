@@ -232,20 +232,21 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
             },
         ],
     },
-    // PP-OCRv6 manga: the very files PySide6 pins (`manga_models._PPOCR_MANGA_REVISION`, v0.2: same
-    // names, sizes and SHA-256). PySide6's commit id is gone upstream, but its files are still in the
-    // repo's history at de0e793 (the last commit before the v0.3 rename).
+    // PP-OCRv6 manga. The detector is repinned with PySide6 to det/manga_det.onnx at d658389 (the
+    // repo's history was rewritten; PySide6's earlier revision is gone). The reader and dictionary
+    // stay on the v0.2 files at de0e793 (still downloadable on 2026-12-20).
     ModelSpec {
         id: "ppocr_manga_det",
         name: "RapidOCR manga text detector (PP-OCRv6)",
         role: "ocr",
         variant: "rapidocr",
         description: "Finds the text lines for RapidOCR's Japanese / Chinese and Korean readers.",
+        // Repinned with PySide6 to the current det/manga_det.onnx (same detection settings).
         files: &[ModelFile {
-            filename: "ppocr_manga_det_v0.2.onnx",
-            url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/de0e793da4e213f4b13c738204fe2a832f16d57c/det/manga_det_v0.2.onnx",
-            size: 1_816_954,
-            sha256: "d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978",
+            filename: "ppocr_manga_det.onnx",
+            url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
+            size: 1_816_958,
+            sha256: "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172",
         }],
     },
     ModelSpec {
@@ -335,6 +336,53 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
                 url: "https://github.com/felixdittrich92/OnnxTR/releases/download/v0.7.1/crnn_vgg16_bn-743599aa.onnx",
                 size: 63_213_845,
                 sha256: "743599aa33cb4d254e14f3fe013f1c2a49eaff1329a7ec451844a0caa4f84bc5",
+            },
+        ],
+    },
+    // Qota-OCR (`qota-ocr`): PP-OCRv6_small_rec with Korean added, read like a PP-OCR recognizer on
+    // the lines the PP-OCRv6 manga detector finds. The CTC classes are `character_list` of its
+    // preprocessor_config.json (blank first, space last).
+    ModelSpec {
+        id: "qota_ocr",
+        name: "Qota-OCR reader (PP-OCRv6 small + Korean)",
+        role: "ocr",
+        variant: "qota-ocr",
+        description: "Korean + CJK text recognition (30,244 characters) on the lines the PP-OCRv6 manga detector finds.",
+        files: &[
+            ModelFile {
+                filename: "qota_ocr_model.onnx",
+                url: "https://huggingface.co/atonlee/Qota-OCR/resolve/b3e644a61b307b55d82839016576cbee03670d58/onnx/model.onnx",
+                size: 26_743_431,
+                sha256: "27ccd15d20a753652273a49e36b75530477687738dd503edce5f4e2b819a4d36",
+            },
+            ModelFile {
+                filename: "qota_ocr_preprocessor_config.json",
+                url: "https://huggingface.co/atonlee/Qota-OCR/resolve/b3e644a61b307b55d82839016576cbee03670d58/preprocessor_config.json",
+                size: 333_099,
+                sha256: "fffcd60e1d556f2529efeb026797bbea269951c0f633812852c2aa33aa42e460",
+            },
+        ],
+    },
+    // PaddleOCR-VL 1.8 (`paddleocr-vl`): a vision-language OCR model served by llama.cpp's
+    // llama-server (downloaded with it, `manga_ocr_vl.rs`); not ONNX.
+    ModelSpec {
+        id: "paddleocr_vl",
+        name: "PaddleOCR-VL 1.8 (GGUF + vision projector)",
+        role: "ocr",
+        variant: "paddleocr-vl",
+        description: "Vision-language OCR model, run by a local llama.cpp server on the CPU (slow without a GPU).",
+        files: &[
+            ModelFile {
+                filename: "PaddleOCR-VL-1.8-GGUF.gguf",
+                url: "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/resolve/160d75aebaf1c56c6bd3b8b195e14d2a2b9b52a2/PaddleOCR-VL-1.8-GGUF.gguf",
+                size: 935_768_736,
+                sha256: "01583c92c074f87c87b6b79f40097848fdc79c752eb312dd77dfed4af61414ac",
+            },
+            ModelFile {
+                filename: "PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+                url: "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/resolve/160d75aebaf1c56c6bd3b8b195e14d2a2b9b52a2/PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+                size: 881_770_560,
+                sha256: "7562bdda11508e21e988791409a01b2e65a7e7dd97d8ecd5baec475ec76ab567",
             },
         ],
     },
@@ -1075,6 +1123,8 @@ mod tests {
             ("ppocr_korean_rec", "rapidocr"),
             ("ppocr_builtin", "rapidocr"),
             ("doctr_onnx", "doctr"),
+            ("qota_ocr", "qota-ocr"),
+            ("paddleocr_vl", "paddleocr-vl"),
         ] {
             assert_eq!(model_spec(id).unwrap().variant, provider);
         }
@@ -1091,7 +1141,7 @@ mod tests {
         assert_eq!(
             pins,
             vec![
-                (1_816_954, "d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978"),
+                (1_816_958, "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172"),
                 (21_167_540, "de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888"),
                 (74_947, "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"),
             ]

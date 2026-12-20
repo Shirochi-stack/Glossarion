@@ -2205,13 +2205,19 @@ _RAPIDOCR_REREAD_SCORE = 0.9
 
 
 def _rapidocr_characters(path: str) -> List[str]:
-    """A recognizer's characters: a dict file (one per line) or PaddleX's inference.yml
-    (PostProcess.character_dict)."""
+    """A recognizer's characters: a dict file (one per line), PaddleX's inference.yml
+    (PostProcess.character_dict) or a preprocessor_config.json (character_list)."""
     if path.lower().endswith(('.yml', '.yaml')):
         import yaml  # a rapidocr_onnxruntime dependency
         with open(path, 'r', encoding='utf-8') as fh:
             data = yaml.safe_load(fh)
         return [str(c) for c in data['PostProcess']['character_dict']]
+    if path.lower().endswith('.json'):  # a transformers preprocessor_config.json (Qota-OCR)
+        import json
+        with open(path, 'r', encoding='utf-8') as fh:
+            characters = [str(c) for c in json.load(fh)['character_list']]
+        # entry 0 is the CTC blank and the last the space: the recognizer adds both itself
+        return characters[1:-1] if characters and characters[-1] == ' ' else characters[1:]
     with open(path, 'r', encoding='utf-8') as fh:
         return [line.rstrip('\r\n') for line in fh]
 
@@ -2458,6 +2464,197 @@ class RapidOCRProvider(OCRProvider):
             
         except Exception as e:
             self._log(f"Error in RapidOCR detection: {str(e)}", "error")
+        return results
+
+
+def _joins_with_space(before: str, after: str) -> bool:
+    """Two lines of one bubble join with a space when either side is a Latin letter, a digit or
+    a Hangul syllable (Korean and English separate words); Japanese / Chinese lines join directly."""
+    def spaced(ch: str) -> bool:
+        return (ch.isascii() and ch.isalnum()) or '가' <= ch <= '힣'
+    return bool(before) and bool(after) and (spaced(before[-1]) or spaced(after[0]))
+
+
+def join_crop_lines(lines, min_score: float = _RAPIDOCR_MIN_SCORE):
+    """One text for a bubble crop from its RapidOCR ``[box, text, score]`` lines: lines below
+    ``min_score`` dropped; vertical text (most boxes at least 1.5x as tall as wide) read right to
+    left, other text top to bottom then left to right; joined by ``_joins_with_space``. Returns
+    (text, mean score), ('', 0.0) when nothing is left. The Rust engine joins the same way."""
+    kept = []
+    for line in lines or ():
+        text = str(line[1] or '').strip()
+        if not text or float(line[2]) < min_score:
+            continue
+        xs = [float(p[0]) for p in line[0]]
+        ys = [float(p[1]) for p in line[0]]
+        kept.append((min(xs), min(ys), max(xs), max(ys), text, float(line[2])))
+    if not kept:
+        return '', 0.0
+    tall = sum(1 for x0, y0, x1, y1, _t, _s in kept if (y1 - y0) >= 1.5 * (x1 - x0))
+    if tall * 2 > len(kept):
+        kept.sort(key=lambda k: -k[2])
+    else:
+        kept.sort(key=lambda k: (k[1], k[0]))
+    text = kept[0][4]
+    for item in kept[1:]:
+        text += (' ' if _joins_with_space(text, item[4]) else '') + item[4]
+    return text, sum(k[5] for k in kept) / len(kept)
+
+
+class _RegistryModelsMixin:
+    """Model files from the manga_models registry (``specs_for_ocr_provider(PROVIDER)``):
+    pinned, resumable, sha256-verified, downloaded on first load."""
+
+    PROVIDER = ''
+
+    def model_specs(self):
+        import manga_models
+        return manga_models.specs_for_ocr_provider(self.PROVIDER)
+
+    def models_downloaded(self) -> bool:
+        try:
+            import manga_models
+            specs = self.model_specs()
+            return bool(specs) and all(manga_models.is_installed(spec) for spec in specs)
+        except Exception:
+            return False
+
+    def _download_models(self, kwargs) -> dict:
+        """registry key -> path of every model file, the missing ones downloaded first
+        (``progress_callback(percent, downloaded_mb, total_mb, speed_mb)``)."""
+        import manga_models
+        paths = {}
+        for spec in self.model_specs():
+            if not manga_models.is_installed(spec):
+                self._log(f"📥 Downloading {spec.title} ({manga_models.format_size(spec.size)})...")
+            paths[spec.key] = manga_models.download(
+                spec, cancel=self._check_stop,
+                progress=manga_models.legacy_progress(kwargs.get('progress_callback')))
+        return paths
+
+
+class LineOCRProvider(_RegistryModelsMixin, RapidOCRProvider):
+    """Qota-OCR ('qota-ocr') or PP-OCRv5 Korean ('ppocrv5-korean'): a PP-OCR line recognizer
+    behind the PP-OCRv6 manga text detector, on RapidOCR's engine (build_ppocr_engine). Crop-based
+    like Hayai OCR: each bubble crop's lines are found, read and joined into one text
+    (join_crop_lines). The same models the kpage novel OCR offers; downloaded on first load."""
+
+    def __init__(self, provider: str, log_callback=None):
+        super().__init__(log_callback)
+        import manga_models
+        self.PROVIDER = provider
+        self._model_set = manga_models.LINE_OCR_PROVIDERS[provider]
+
+    def _model_sets(self, kwargs) -> List[str]:  # always this provider's detector + recognizer
+        return [self._model_set]
+
+    def load_model(self, **kwargs) -> bool:
+        if self.is_loaded and self.model is not None:
+            return True
+        if not self.is_installed and not self.check_installation():
+            self.last_error = "RapidOCR not installed"
+            self._log(self.last_error, "error")
+            return False
+        try:
+            self._download_models(kwargs)
+        except Exception as e:
+            self.last_error = str(e)
+            self._log(f"❌ Failed to download the {self.PROVIDER} model: {e}", "error")
+            return False
+        return super().load_model(**kwargs)
+
+    def detect_text(self, image: np.ndarray, **kwargs) -> List[OCRResult]:
+        """The text of the region passed in (a bubble crop, or the whole image), one result."""
+        results = []
+        if self._check_stop():
+            return results
+        try:
+            if (not self.is_loaded or self.model is None) and not self.load_model(**kwargs):
+                return results
+            if image is None or image.size == 0:
+                return results
+            if image.ndim == 2:
+                image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+            elif image.shape[2] == 4:
+                image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+            engine = self._engine(self._model_set)
+            lines = [list(line) for line in (engine(image)[0] or [])]  # PP-OCR models take BGR
+            _rapidocr_scores(engine, lines)
+            text, confidence = join_crop_lines(lines)
+            if text:
+                h, w = image.shape[:2]
+                result = OCRResult(text=text, bbox=(0, 0, w, h), confidence=float(confidence),
+                                   vertices=[(0, 0), (w, 0), (w, h), (0, h)])
+                result.confidence_scored = True  # the model's own score, not the caller's threshold
+                results.append(result)
+                self._log(f"✅ Detected text: {text[:50]}...")
+        except Exception as e:
+            self._log(f"❌ Error in {self.PROVIDER}: {str(e)}", "error")
+        return results
+
+
+class PaddleOCRVLProvider(_RegistryModelsMixin, OCRProvider):
+    """PaddleOCR-VL 1.8 ('paddleocr-vl'): a vision-language OCR model (GGUF) served by a local
+    llama.cpp server (paddleocr_vl). Reads each bubble crop whole. Desktop machines with a llama.cpp
+    CPU build only; model files (about 1.8 GB) and llama.cpp download on first load."""
+
+    PROVIDER = 'paddleocr-vl'
+
+    def check_installation(self) -> bool:
+        try:
+            import requests  # noqa: F401
+            import paddleocr_vl
+        except ImportError:
+            return False
+        reason = paddleocr_vl.available()
+        if reason:
+            self.last_error = reason
+            return False
+        self.is_installed = True
+        return True
+
+    def install(self, progress_callback=None) -> bool:
+        return self.check_installation()
+
+    def load_model(self, **kwargs) -> bool:
+        if self.is_loaded and self.model is not None and self.model.alive():
+            return True
+        if not self.check_installation():
+            self._log(f"❌ {self.last_error or 'PaddleOCR-VL is not available'}", "error")
+            return False
+        try:
+            import paddleocr_vl
+            paths = self._download_models(kwargs)
+            self.model = paddleocr_vl.shared(paths, log=self._log, stop=self._check_stop)
+            self.is_loaded = True
+            self._log("✅ PaddleOCR-VL loaded")
+            return True
+        except Exception as e:
+            self.last_error = str(e)
+            self._log(f"❌ Failed to load PaddleOCR-VL: {str(e)}", "error")
+            return False
+
+    def detect_text(self, image: np.ndarray, **kwargs) -> List[OCRResult]:
+        """The text of the region passed in (a bubble crop, or the whole image), one result."""
+        results = []
+        if self._check_stop():
+            return results
+        try:
+            if (not self.is_loaded or self.model is None or not self.model.alive()) and not self.load_model(**kwargs):
+                return results
+            if image is None or image.size == 0:
+                return results
+            ok, png = cv2.imencode('.png', image)
+            if not ok:
+                return results
+            text = self.model.read_png(png.tobytes())
+            if text:
+                h, w = image.shape[:2]
+                results.append(OCRResult(text=text, bbox=(0, 0, w, h), confidence=1.0,
+                                         vertices=[(0, 0), (w, 0), (w, h), (0, h)]))
+                self._log(f"✅ Detected text: {text[:50]}...")
+        except Exception as e:
+            self._log(f"❌ Error in PaddleOCR-VL: {str(e)}", "error")
         return results
 
 
@@ -2838,6 +3035,9 @@ class OCRManager:
             'paddleocr': PaddleOCRProvider(log_callback),
             'doctr': DocTROCRProvider(log_callback),
             'rapidocr': RapidOCRProvider(log_callback),
+            'qota-ocr': LineOCRProvider('qota-ocr', log_callback),
+            'ppocrv5-korean': LineOCRProvider('ppocrv5-korean', log_callback),
+            'paddleocr-vl': PaddleOCRVLProvider(log_callback),
             'Qwen2-VL': Qwen2VL(log_callback),
             'azure': AzureComputerVisionProvider(log_callback),
             'azure-document-intelligence': AzureDocumentIntelligenceProvider(log_callback)
@@ -2915,6 +3115,9 @@ class OCRManager:
                         provider.is_loaded = False
                 except Exception:
                     pass
+            vl = sys.modules.get('paddleocr_vl')  # its llama.cpp server runs per process
+            if vl is not None:
+                vl.release()
             hayai = sys.modules.get('hayai_ocr')  # its sessions are cached per process
             if hayai is not None:
                 hayai.release()

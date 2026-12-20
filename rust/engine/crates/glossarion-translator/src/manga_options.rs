@@ -139,10 +139,18 @@ pub fn ocr_models(s: &MangaSettings) -> Vec<&'static str> {
     match s.ocr_provider.trim().to_ascii_lowercase().as_str() {
         "manga-ocr" => vec!["manga_ocr_onnx"],
         "hayai-ocr" => vec!["hayai_ocr"],
+        "qota-ocr" => vec!["ppocr_manga_det", "qota_ocr"],
+        "ppocrv5-korean" => vec!["ppocr_manga_det", "ppocr_korean_rec"],
+        "paddleocr-vl" => vec![crate::manga_ocr_vl::MODEL_ID],
         "rapidocr" => rapidocr_models(s),
         "doctr" => vec!["doctr_onnx"],
         _ => Vec::new(),
     }
+}
+
+/// True when the OCR provider is PaddleOCR-VL (its GGUF files run on a downloaded llama.cpp server).
+pub fn uses_paddleocr_vl(s: &MangaSettings) -> bool {
+    s.ocr_provider.trim().eq_ignore_ascii_case("paddleocr-vl")
 }
 
 /// True when the cleaning step runs a local inpainting model.
@@ -214,10 +222,15 @@ pub fn required_models(s: &MangaSettings) -> Vec<&'static str> {
     out
 }
 
+/// True when a catalog model runs on ONNX Runtime (not the TorchScript exports or PaddleOCR-VL's GGUF).
+pub fn is_onnx_model(id: &str) -> bool {
+    model_spec(id).is_some_and(|s| s.files.iter().any(|f| f.filename.ends_with(".onnx")))
+}
+
 /// True when the settings need ONNX Runtime (a local ONNX model or the user's own detector or
 /// inpainting model file).
 pub fn needs_runtime(s: &MangaSettings) -> bool {
-    required_models(s).iter().any(|id| !is_torchscript_model(id))
+    required_models(s).iter().any(|id| is_onnx_model(id))
         || custom_detector(s)
         || user_inpaint_model(s).is_some()
 }
@@ -444,6 +457,21 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
         choice(d, "rapidocr", "RapidOCR (fast & local)", &rapid, Some("PP-OCR manga / Korean models on ONNX Runtime.")),
         choice(d, "manga-ocr", "Manga OCR (Japanese)", &["manga_ocr_onnx"], Some("ONNX export of manga-ocr (PySide6 runs it on PyTorch).")),
         choice(d, "hayai-ocr", "Hayai OCR (CJK, local)", &["hayai_ocr"], Some("Japanese / Chinese / Korean / English bubble OCR on ONNX Runtime.")),
+        choice(
+            d,
+            "qota-ocr",
+            "Qota-OCR (Korean + CJK, about 27 MB)",
+            &["ppocr_manga_det", "qota_ocr"],
+            Some("PP-OCRv6 small reader with Korean added, on the lines the PP-OCRv6 manga detector finds (ONNX Runtime)."),
+        ),
+        choice(
+            d,
+            "ppocrv5-korean",
+            "PP-OCRv5 Korean (about 13 MB)",
+            &["ppocr_manga_det", "ppocr_korean_rec"],
+            Some("PaddleOCR's Korean PP-OCRv5 reader on the lines the PP-OCRv6 manga detector finds (ONNX Runtime)."),
+        ),
+        paddleocr_vl_choice(d),
         unavailable("Qwen2-VL", "Qwen2-VL (Korean)", QWEN2VL_REASON),
         unavailable("easyocr", "EasyOCR (multi-language)", EASYOCR_REASON),
         choice(
@@ -532,6 +560,29 @@ fn yolo_choice(data_dir: &Path) -> OptionChoice {
     let mut c = choice(data_dir, "yolo", label, &[], Some("PySide6's ultralytics detectors, run as TorchScript exports on the PyTorch download."));
     // the shim of an older PyTorch download comes with Download dependencies
     c.download_bytes = crate::torch_runner::runner_download_bytes(data_dir);
+    c
+}
+
+pub const PADDLEOCR_VL_LABEL: &str = "PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)";
+
+/// PaddleOCR-VL: its GGUF files plus the llama.cpp build of this machine; disabled where llama.cpp has
+/// no CPU build (Intel Macs).
+fn paddleocr_vl_choice(data_dir: &Path) -> OptionChoice {
+    paddleocr_vl_choice_for(data_dir, crate::manga_ocr_vl::unsupported_reason())
+}
+
+fn paddleocr_vl_choice_for(data_dir: &Path, unsupported: Option<String>) -> OptionChoice {
+    if let Some(reason) = unsupported {
+        return unavailable("paddleocr-vl", PADDLEOCR_VL_LABEL, &reason);
+    }
+    let mut c = choice(
+        data_dir,
+        "paddleocr-vl",
+        PADDLEOCR_VL_LABEL,
+        &[crate::manga_ocr_vl::MODEL_ID],
+        Some("Vision-language OCR (GGUF) on a local llama.cpp server, downloaded with it. Reads each bubble whole."),
+    );
+    c.download_bytes += crate::manga_ocr_vl::llama_download_bytes(data_dir);
     c
 }
 
@@ -695,6 +746,21 @@ mod tests {
         assert_eq!(required_models(&s), vec!["rtdetr", "hayai_ocr"]);
         let s = settings(&[("manga_ocr_provider", Value::from("manga-ocr"))]);
         assert!(required_models(&s).contains(&"manga_ocr_onnx"));
+        // Qota-OCR / PP-OCRv5 Korean: the PP-OCRv6 detector (shared with the RT-DETR crops) + one reader
+        let s = settings(&[("manga_ocr_provider", Value::from("qota-ocr")), ("manga_inpaint_method", Value::from("api"))]);
+        assert_eq!(required_models(&s), vec!["rtdetr", "ppocr_manga_det", "qota_ocr"]);
+        let s = settings(&[("manga_ocr_provider", Value::from("ppocrv5-korean")), ("manga_inpaint_method", Value::from("api"))]);
+        assert_eq!(required_models(&s), vec!["rtdetr", "ppocr_manga_det", "ppocr_korean_rec"]);
+        // PaddleOCR-VL: GGUF only; ONNX Runtime only for the detector
+        let s = settings(&[("manga_ocr_provider", Value::from("paddleocr-vl")), ("manga_inpaint_method", Value::from("api"))]);
+        assert_eq!(required_models(&s), vec!["rtdetr", "paddleocr_vl"]);
+        assert!(uses_paddleocr_vl(&s) && needs_runtime(&s) && !is_onnx_model("paddleocr_vl"));
+        let s = settings(&[
+            ("manga_ocr_provider", Value::from("paddleocr-vl")),
+            ("manga_inpaint_method", Value::from("api")),
+            ("manga_settings.ocr.bubble_detection_enabled", Value::Bool(false)),
+        ]);
+        assert!(!needs_runtime(&s));
         let s = settings(&[("manga_ocr_provider", Value::from("rapidocr")), ("rapidocr_language", Value::from("korean"))]);
         assert_eq!(ocr_models(&s), vec!["ppocr_manga_det", "ppocr_korean_rec"]);
         // default hints ja / ko / zh: manga + korean readers
@@ -775,6 +841,32 @@ mod tests {
             assert_eq!(c.available, c.reason.is_none(), "{}", c.value);
         }
         assert!(view.ocr_providers.iter().any(|c| c.value == "hayai-ocr" && c.available));
+        // the three Korean-capable crop readers follow Hayai OCR, with their exact labels
+        let pos = |v: &str| view.ocr_providers.iter().position(|c| c.value == v).unwrap();
+        let labels: Vec<(&str, &str)> = view.ocr_providers[pos("hayai-ocr") + 1..=pos("hayai-ocr") + 3]
+            .iter()
+            .map(|c| (c.value.as_str(), c.label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("qota-ocr", "Qota-OCR (Korean + CJK, about 27 MB)"),
+                ("ppocrv5-korean", "PP-OCRv5 Korean (about 13 MB)"),
+                ("paddleocr-vl", "PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)"),
+            ]
+        );
+        let qota = &view.ocr_providers[pos("qota-ocr")];
+        assert!(qota.available);
+        assert_eq!(qota.download_bytes, 1_816_958 + 26_743_431 + 333_099);
+        let kor = &view.ocr_providers[pos("ppocrv5-korean")];
+        assert_eq!(kor.models, vec!["ppocr_manga_det", "ppocr_korean_rec"]);
+        assert_eq!(kor.download_bytes, 1_816_958 + 13_418_787 + 96_039);
+        let vl = &view.ocr_providers[pos("paddleocr-vl")];
+        assert_eq!(vl.available, crate::manga_ocr_vl::unsupported_reason().is_none());
+        if vl.available {
+            let llama = crate::manga_ocr_vl::current_llama_asset().unwrap().size;
+            assert_eq!(vl.download_bytes, 935_768_736 + 881_770_560 + llama);
+        }
         assert!(view.ocr_providers.iter().any(|c| c.value == "doctr" && c.available));
         assert!(view.rapidocr_languages.iter().any(|c| c.value == "builtin" && c.available));
         for m in USER_FILE_INPAINT_METHODS {
@@ -784,6 +876,22 @@ mod tests {
         assert!(view.local_model_file.is_none(), "the default anime model has no file row");
         assert!(view.download_bytes > 0);
         assert_eq!(view.values["manga_inpaint_method"], Value::from("local"));
+    }
+
+    #[test]
+    fn paddleocr_vl_is_disabled_where_llama_cpp_has_no_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reason = crate::manga_ocr_vl::unsupported_reason_for("macos", "x86_64");
+        let c = paddleocr_vl_choice_for(tmp.path(), reason);
+        assert!(!c.available && c.models.is_empty() && c.download_bytes == 0);
+        assert_eq!(c.label, PADDLEOCR_VL_LABEL);
+        assert_eq!(
+            c.reason.as_deref(),
+            Some("PaddleOCR-VL needs llama.cpp, which has no CPU build for this machine (Intel Macs). Choose Qota-OCR or PP-OCRv5 Korean instead.")
+        );
+        let c = paddleocr_vl_choice_for(tmp.path(), None);
+        assert!(c.available && c.reason.is_none());
+        assert_eq!(c.models, vec!["paddleocr_vl"]);
     }
 
     #[test]

@@ -94,6 +94,8 @@ modules = [
   "manga_models", "google_vision_rest", "azure_document_intelligence_rest",
   # The Hayai OCR provider's onnxruntime recognizer (ocr_manager imports it on load).
   "hayai_ocr",
+  # PaddleOCR-VL's llama.cpp server (the 'paddleocr-vl' OCR provider; desktop machines only).
+  "paddleocr_vl",
   # Library cloud shared core (moved out of services/share_providers so the desktop Library uses the
   # same code): share-link providers, Google Drive OAuth / REST client, and the Drive sync planner +
   # worker the mobile DONE hook runs. (library_cloud is the desktop's store and stays out.)
