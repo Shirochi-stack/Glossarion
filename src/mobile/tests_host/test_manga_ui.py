@@ -241,8 +241,12 @@ def test_ocr_provider_rows_follow_the_desktop_status_rules(tmp_path, monkeypatch
     monkeypatch.setitem(sys.modules, "azure.ai.vision.imageanalysis", _module("azure.ai.vision.imageanalysis"))
     monkeypatch.setitem(sys.modules, "pyclipper", None)  # RapidOCR without its geometry wheels
     rows = {r.value: r for r in svc.ocr_provider_rows({}, mobile=True)}
-    # U12 item 1: PyTorch-only providers and those not in this build are not listed on mobile
-    assert list(rows) == ["custom-api", "google", "azure", "azure-document-intelligence", "hayai-ocr"]
+    # U12 item 1: PyTorch-only providers and those not in this build are not listed on mobile. Qota-OCR
+    # and PP-OCRv5 Korean need RapidOCR (no pyclipper here); PaddleOCR-VL is listed where the app's
+    # llama.cpp engine reads images
+    vl_reason = svc.core_attr("paddleocr_vl", "available")
+    vl = ["paddleocr-vl"] if vl_reason is not None and vl_reason() is None else []
+    assert list(rows) == ["custom-api", "google", "azure", "azure-document-intelligence", "hayai-ocr", *vl]
     assert rows["custom-api"].status == "ready"
     assert rows["google"].status == "needs_key" and "REST" in rows["google"].detail
     assert rows["azure"].status == "needs_key"
