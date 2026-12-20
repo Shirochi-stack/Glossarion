@@ -1,22 +1,26 @@
 import { useEffect, useState } from "react";
 import { Toggle } from "@desktop/components/controls";
 import { FileDown, Package } from "lucide-react";
-import type { Api, FolderCheck, PackageList, Resolution } from "../api";
+import type { Api, FolderCheck, Os, PackageList, Resolution } from "../api";
 import { HALGAKOS } from "../art";
 import type { Wizard } from "../state";
 import { Page, BUTTON, PRIMARY_BUTTON } from "../ui";
 
 const TITLES = { pyside6: "PySide6", flet: "Flet", rust: "Rust" } as const;
+const MENU_LABEL: Record<Os, string> = { windows: "Start menu shortcut", linux: "Applications menu entry", macos: "" };
 
-/** Screen 4: the install folder and the shortcuts. */
+/** Screen 4: the install folder and the shortcuts (Windows: Desktop and Start menu; Linux: Desktop and the
+ * applications menu; macOS: none, the app sits in the user's Applications folder). */
 export function FolderScreen({
   api,
+  os = "windows",
   wiz,
   onChange,
   onBack,
   onNext,
 }: {
   api: Api;
+  os?: Os;
   wiz: Wizard;
   onChange: (p: Partial<Wizard>) => void;
   onBack: () => void;
@@ -88,16 +92,22 @@ export function FolderScreen({
       <p className={`mt-1.5 min-h-[18px] text-[12px] ${check && !check.ok ? "text-danger" : "text-muted"}`} role={check && !check.ok ? "alert" : undefined}>
         {check?.message}
       </p>
-      <div className="mt-5 space-y-3.5 rounded-[12px] border border-hairline bg-card p-4">
-        <div className="flex items-center gap-3">
-          <Toggle label="Desktop shortcut" checked={wiz.desktopShortcut} onChange={(v) => onChange({ desktopShortcut: v })} />
-          <span className="text-[13px]">Desktop shortcut</span>
+      {os === "macos" ? (
+        <p className="mt-5 rounded-[12px] border border-hairline bg-card p-4 text-[13px] text-muted">
+          The app goes into your own Applications folder, where Launchpad and Spotlight find it. To repair or remove it later, open Setup again.
+        </p>
+      ) : (
+        <div className="mt-5 space-y-3.5 rounded-[12px] border border-hairline bg-card p-4">
+          <div className="flex items-center gap-3">
+            <Toggle label="Desktop shortcut" checked={wiz.desktopShortcut} onChange={(v) => onChange({ desktopShortcut: v })} />
+            <span className="text-[13px]">Desktop shortcut</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <Toggle label={MENU_LABEL[os]} checked={wiz.startMenuShortcut} onChange={(v) => onChange({ startMenuShortcut: v })} />
+            <span className="text-[13px]">{MENU_LABEL[os]} (with an Uninstall entry)</span>
+          </div>
         </div>
-        <div className="flex items-center gap-3">
-          <Toggle label="Start menu shortcut" checked={wiz.startMenuShortcut} onChange={(v) => onChange({ startMenuShortcut: v })} />
-          <span className="text-[13px]">Start menu shortcut (with an Uninstall entry)</span>
-        </div>
-      </div>
+      )}
       {!wiz.packagesOnly && (
         <section aria-label="Summary" className="mt-5 rounded-[12px] border border-hairline bg-card p-4">
           <h2 className="mb-2.5 text-[12px] font-semibold uppercase tracking-wide text-muted">Ready to install</h2>

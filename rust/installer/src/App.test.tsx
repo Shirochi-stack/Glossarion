@@ -5,7 +5,7 @@ import type { Api, Finished, Progress, SetupInfo } from "./api";
 import { sampleApi } from "./sampleApi";
 
 const info = (over: Partial<SetupInfo> = {}): SetupInfo => ({
-  version: "9.15.35", base: "C:\\Glossarion", gpu_name: "NVIDIA GeForce RTX 4070", existing: [], uninstall_folder: null, test_source: false, windows: true, ...over,
+  version: "9.15.35", base: "C:\\Glossarion", gpu_name: "NVIDIA GeForce RTX 4070", existing: [], uninstall_folder: null, test_source: false, windows: true, os: "windows", ...over,
 });
 
 function fakeApi(over: Partial<Api> = {}) {
@@ -293,5 +293,48 @@ describe("Glossarion Setup screens", () => {
     await screen.findByText("Glossarion is installed");
     expect(screen.getByRole("img", { name: "Halgakos cheering" })).toBeTruthy();
     expect(document.activeElement?.textContent).toBe("Launch Glossarion");
+  });
+
+  /** The app list Setup gets on macOS / Linux: PySide6 greyed with the engine's reason. */
+  const notOnThisSystem = (os: "macOS" | "Linux") => async () =>
+    (await sampleApi.listApps()).map((a) =>
+      a.id === "pyside6" ? { ...a, available: false, reason: `Not available on ${os} yet. The PySide6 app is built for Windows only.`, file: "", size: 0, size_text: "" } : a,
+    );
+
+  it("on macOS PySide6 is greyed with its reason, Flet is chosen and no shortcuts are offered", async () => {
+    const { api } = fakeApi({ setupInfo: async () => info({ os: "macos", windows: false, base: "/Users/ann/Applications/Glossarion" }), listApps: notOnThisSystem("macOS") });
+    render(<App api={api} />);
+    expect(await screen.findByText(/Setup installs the Flet and Rust apps/)).toBeTruthy();
+    click("Get started");
+    const group = await screen.findByRole("radiogroup", { name: "App" });
+    const pyside = within(group).getByRole("radio", { name: "PySide6" }) as HTMLButtonElement;
+    expect(pyside.disabled).toBe(true);
+    expect(within(pyside).getByText("Not available on macOS yet. The PySide6 app is built for Windows only.")).toBeTruthy();
+    expect(within(group).queryByText("Recommended")).toBeNull();
+    await waitFor(() => expect(within(group).getByRole("radio", { name: "Flet" }).getAttribute("aria-checked")).toBe("true"));
+    expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false);
+    click("Next");
+    await screen.findByText(/nothing to add here/);
+    click("Next");
+    await screen.findByLabelText("Install folder");
+    expect(screen.getByText(/your own Applications folder/)).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: "Desktop shortcut" })).toBeNull();
+  });
+
+  it("on Linux the menu entry replaces the Start menu shortcut", async () => {
+    const { api } = fakeApi({ setupInfo: async () => info({ os: "linux", windows: false }), listApps: notOnThisSystem("Linux") });
+    render(<App api={api} />);
+    await screen.findByText("Welcome to Glossarion");
+    click("Get started");
+    const group = await screen.findByRole("radiogroup", { name: "App" });
+    expect(within(group).getByText("Not available on Linux yet. The PySide6 app is built for Windows only.")).toBeTruthy();
+    fireEvent.click(within(group).getByRole("radio", { name: "Rust" }));
+    click("Next");
+    await screen.findByText("Choose what to add");
+    click("Next");
+    await screen.findByLabelText("Install folder");
+    expect(screen.getByRole("switch", { name: "Desktop shortcut" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Applications menu entry" })).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: "Start menu shortcut" })).toBeNull();
   });
 });
