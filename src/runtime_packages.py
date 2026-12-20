@@ -849,8 +849,11 @@ def effective_group(package: Package) -> str:
 
 #: the title of the entry that holds a package and its variants (``pytorch`` + ``gpu``)
 CHOICE_TITLES = {"pytorch": "PyTorch"}
-#: next to the GPU choice when the driver names a card: "NVIDIA GeForce RTX 4090 found"
+#: on its own line below the choice when the driver names a card: "NVIDIA GeForce RTX 4090 found"
 GPU_FOUND_NOTE = "{gpu} found"
+#: the first choice of an entry: none of its builds (choosing it where a build is here offers that build's Remove)
+NONE_CHOICE = "none"
+NONE_LABEL = "None"
 
 
 def variants_of(package_id: str) -> List[str]:
@@ -880,10 +883,15 @@ def choice_entries(statuses_list: Sequence[PackageStatus]) -> List[tuple]:
 
 def chosen_variant(options: Sequence[PackageStatus]) -> str:
     """The choice an entry starts on: the build that is here (installed or built in), else the base package (CPU)."""
+    return present_variant(options) or (options[0].id if options else "")
+
+
+def present_variant(options: Sequence[PackageStatus]) -> str:
+    """The build of an entry that is here (installed or built in, not only inside another build), else ``""``."""
     for st in options:
         if st.present and not st.included_in:
             return st.id
-    return options[0].id if options else ""
+    return ""
 
 
 def _try_manifest(manifest: Optional[Manifest]) -> Optional[Manifest]:

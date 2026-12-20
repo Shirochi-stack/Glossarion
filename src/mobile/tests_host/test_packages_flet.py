@@ -428,7 +428,12 @@ def test_pytorch_is_one_entry_with_a_cpu_or_gpu_choice():
         assert "PyTorch" in texts and "NVIDIA GeForce RTX 4090 found" in texts
         group = _find(control, "packages-choice-pytorch-")[0]
         assert group.value == "pytorch"  # CPU by default, even with an NVIDIA card
-        assert [r.label for r in _find(control, "packages-radio-")] == ["PyTorch (CPU)", "PyTorch (GPU)"]
+        assert [r.label for r in _find(control, "packages-radio-")] == ["None", "PyTorch (CPU)", "PyTorch (GPU)"]
+        # the card is named on its own line below the choice, not beside a radio
+        entry = _find(control, "packages-entry-pytorch-")[0]
+        keys = [getattr(c, "key", "") or "" for c in entry.controls]
+        assert keys.index(next(k for k in keys if k.startswith("packages-gpu-found-"))) == \
+            keys.index(next(k for k in keys if k.startswith("packages-choice-pytorch-"))) + 1
         assert _find(control, "packages-install-pytorch-") and not _find(control, "packages-install-gpu-")
         assert not _find(control, "packages-row-gpu-")
         # choosing GPU shows its row (its line, size and Install) in the same entry
@@ -437,6 +442,47 @@ def test_pytorch_is_one_entry_with_a_cpu_or_gpu_choice():
         assert _find(control, "packages-choice-pytorch-")[0].value == "gpu"
         assert _find(control, "packages-install-gpu-") and not _find(control, "packages-install-pytorch-")
         assert rp.get_package("gpu").purpose in _texts(control)
+        # None with nothing here: no row, nothing to install or remove
+        group = _find(control, "packages-choice-pytorch-")[0]
+        group.on_change(types.SimpleNamespace(control=types.SimpleNamespace(value="none")))
+        control = section.control
+        assert _find(control, "packages-choice-pytorch-")[0].value == "none"
+        assert not _find(control, "packages-row-pytorch-") and not _find(control, "packages-row-gpu-")
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+@needs_core
+def test_none_offers_the_remove_of_the_build_that_is_here_and_asks_first():
+    from glossarion_mobile.services.packages import PackageService
+
+    rp = importlib.import_module("runtime_packages")
+    module = FakeModule(rp)
+    module.installed = ["pytorch"]
+    service = PackageService(module)
+
+    async def scenario():
+        screen, ctx = _screen(service)
+        screen.get_body()
+        section = screen.packages
+        await section.refresh()
+        group = _find(section.control, "packages-choice-pytorch-")[0]
+        assert group.value == "pytorch"
+        group.on_change(types.SimpleNamespace(control=types.SimpleNamespace(value="none")))
+        control = section.control
+        assert _find(control, "packages-choice-pytorch-")[0].value == "none"
+        # the radio removes nothing; the row of the build that is here has only its Remove
+        assert module.removed == []
+        assert _find(control, "packages-remove-pytorch-")
+        assert not _find(control, "packages-install-pytorch-") and not _find(control, "packages-install-gpu-")
+        ctx.extras["answers"] = ["cancel"]
+        await section.remove("pytorch")
+        assert module.removed == [] and ctx.extras["asked"][-1][0] == "Remove PyTorch (CPU)?"
+        # a reload keeps None (its Remove is still on offer)
+        await section.refresh()
+        assert _find(section.control, "packages-choice-pytorch-")[0].value == "none"
         screen.dispose()
 
     asyncio.run(scenario())

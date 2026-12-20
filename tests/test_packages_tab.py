@@ -109,10 +109,14 @@ def test_pytorch_is_one_entry_with_a_cpu_or_gpu_choice_cpu_by_default(make_panel
     panel = make_panel(FakeBackend(nvidia='NVIDIA GeForce RTX 4070'))
     radio = lambda i: panel.findChild(QRadioButton, f'package_radio_{i}')
     assert text_of(panel, 'package_choice_title_pytorch') == 'PyTorch'
+    assert radio('none').text() == 'None'
     assert radio('pytorch').text() == 'PyTorch (CPU)' and radio('gpu').text() == 'PyTorch (GPU)'
-    # the card is named beside the GPU choice, but CPU stays chosen
-    assert text_of(panel, 'package_gpu_found_gpu') == 'NVIDIA GeForce RTX 4070 found'
-    assert radio('pytorch').isChecked() and not radio('gpu').isChecked()
+    # the card is named on its own line below the choice, but CPU stays chosen
+    assert text_of(panel, 'package_gpu_found_pytorch') == 'NVIDIA GeForce RTX 4070 found'
+    entry = panel._choice_rows[0]
+    found = panel.findChild(QLabel, 'package_gpu_found_pytorch')
+    assert found.parentWidget() is entry and found.y() > radio('gpu').y()
+    assert radio('pytorch').isChecked() and not radio('gpu').isChecked() and not radio('none').isChecked()
     assert panel._rows['pytorch'].isVisibleTo(panel) and not panel._rows['gpu'].isVisibleTo(panel)
     assert button(panel, 'install', 'pytorch').isVisibleTo(panel)
     # choosing GPU shows its row: its size and Install
@@ -120,11 +124,36 @@ def test_pytorch_is_one_entry_with_a_cpu_or_gpu_choice_cpu_by_default(make_panel
     assert panel._rows['gpu'].isVisibleTo(panel) and not panel._rows['pytorch'].isVisibleTo(panel)
     assert button(panel, 'install', 'gpu').isVisibleTo(panel)
     plain = make_panel(FakeBackend())
-    assert plain.findChild(QLabel, 'package_gpu_found_gpu') is None
+    assert plain.findChild(QLabel, 'package_gpu_found_pytorch') is None
+    # None with no build here: no row, nothing to install or remove
+    plain.findChild(QRadioButton, 'package_radio_none').setChecked(True)
+    assert not any(r.isVisibleTo(plain) for r in plain._choice_rows[0].rows.values())
+    assert plain._choice_rows[0].none_row is None
     # where there is no GPU build (macOS) the entry is PyTorch (CPU) alone
     mac = make_panel(FakeBackend(states={'gpu': 'unavailable'}))
     assert mac.findChild(QRadioButton, 'package_radio_gpu') is None and 'gpu' not in mac._rows
     assert text_of(mac, 'package_title_pytorch') == 'PyTorch (CPU)'
+
+
+def test_none_offers_the_remove_of_the_build_that_is_here_and_asks_first(make_panel, monkeypatch):
+    backend = FakeBackend(states={'pytorch': 'installed'})
+    panel = make_panel(backend)
+    radio = lambda i: panel.findChild(QRadioButton, f'package_radio_{i}')
+    assert radio('pytorch').isChecked()
+    asked = []
+    monkeypatch.setattr(panel, '_confirm', lambda title, text, action: asked.append((title, action)) or False)
+    radio('none').setChecked(True)
+    entry = panel._choice_rows[0]
+    assert not any(r.isVisibleTo(panel) for r in entry.rows.values())
+    assert entry.none_row.isVisibleTo(panel) and list(entry.none_row.buttons) == ['remove']
+    # the radio removes nothing by itself; Remove asks the usual question
+    assert not asked and not any(c[0] == 'remove' for c in backend.calls)
+    QTest.mouseClick(panel.findChild(QPushButton, 'package_remove_none_pytorch'), Qt.LeftButton)
+    assert asked == [(rp.remove_question('pytorch', panel._title)[0], 'Remove')]
+    assert not any(c[0] == 'remove' for c in backend.calls)
+    # choosing CPU again hides the None row
+    radio('pytorch').setChecked(True)
+    assert not entry.none_row.isVisibleTo(panel) and entry.rows['pytorch'].isVisibleTo(panel)
 
 
 def test_the_entry_opens_on_the_build_that_is_here(make_panel):
