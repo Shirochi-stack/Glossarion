@@ -538,12 +538,25 @@ def test_real_catalog_ids_groups_and_words():
     assert set(bpm.PACKAGE_REQUIREMENTS) == {p.id for p in rp.CATALOG if not p.delegate}
 
 
-def test_gpu_is_recommended_with_an_nvidia_card(monkeypatch):
-    gpu = rp.get_package("gpu")
-    monkeypatch.setattr(rp, "nvidia_gpu", lambda: "NVIDIA GeForce RTX 4090")
-    assert rp.effective_group(gpu) == "recommended"
-    monkeypatch.setattr(rp, "nvidia_gpu", lambda: "")
-    assert rp.effective_group(gpu) == "optional"
+def test_pytorch_cpu_and_gpu_are_one_recommended_choice_cpu_first(monkeypatch):
+    gpu, cpu = rp.get_package("gpu"), rp.get_package("pytorch")
+    assert (gpu.title, gpu.variant_of, cpu.title, cpu.variant_of) == ("PyTorch (GPU)", "pytorch", "PyTorch (CPU)", "")
+    assert rp.variants_of("pytorch") == ["gpu"] and rp.variants_of("manga") == []
+    # an NVIDIA card no longer moves anything
+    for card in ("NVIDIA GeForce RTX 4090", ""):
+        monkeypatch.setattr(rp, "nvidia_gpu", lambda card=card: card)
+        assert rp.effective_group(gpu) == rp.effective_group(cpu) == "recommended"
+    st = lambda i, state="missing", **kw: rp.PackageStatus(i, rp.get_package(i).title, "", "recommended", state, **kw)
+    entries = rp.choice_entries([st("manga"), st("gpu"), st("pytorch")])
+    assert [(b.id, [o.id for o in opts]) for b, opts in entries] == [("manga", ["manga"]), ("pytorch", ["pytorch", "gpu"])]
+    assert rp.chosen_variant(entries[1][1]) == "pytorch"
+    # the GPU build is here: the entry opens on it (PyTorch (CPU) shows as part of it)
+    here = rp.choice_entries([st("gpu", "installed"), st("pytorch", "installed", included_in="gpu")])
+    assert rp.chosen_variant(here[0][1]) == "gpu"
+    # no GPU build on this system (macOS): PyTorch (CPU) alone
+    mac = rp.choice_entries([st("gpu", "unavailable"), st("pytorch")])
+    assert [(b.id, [o.id for o in opts]) for b, opts in mac] == [("pytorch", ["pytorch"])]
+    assert rp.GPU_FOUND_NOTE.format(gpu="NVIDIA GeForce RTX 4090") == "NVIDIA GeForce RTX 4090 found"
 
 
 def test_targets_and_asset_names():
@@ -824,7 +837,7 @@ def test_install_and_remove_questions_are_the_words_every_gui_shows():
         "Install Hugging Face models?",
         "Downloads 300 MB. Hugging Face models needs PyTorch (CPU), so that is installed too.")
     gpu = rp.InstallPlan(ids=["gpu"], replaced=["pytorch"], total_bytes=3 * 1024 ** 3)
-    assert rp.install_question(gpu) == ("Install NVIDIA GPU acceleration?",
+    assert rp.install_question(gpu) == ("Install PyTorch (GPU)?",
                                         "Downloads 3.0 GB. PyTorch (CPU) is removed.")
     assert rp.remove_question("argos") == ("Remove Offline translator?", rp.REMOVE_TEXT)
     assert rp.install_question(plan, lambda i: i.upper())[0] == "Install HUGGINGFACE?"

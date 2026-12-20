@@ -50,21 +50,35 @@ describe("Glossarion Setup screens", () => {
     expect(within(cards[0]).getByText("134 MB")).toBeTruthy();
     click("Next");
 
-    // Packages: mandatory locked, recommended ticked (manga + GPU, the card is named), optional not
+    // Packages: mandatory locked, recommended ticked (manga + PyTorch on CPU; the card is named by GPU), optional not
     await screen.findByText("Choose what to add");
     await screen.findByText("Manga translation");
     const sw = (name: string) => screen.getByRole("switch", { name }) as HTMLButtonElement;
+    const radio = (name: string) => screen.getByRole("radio", { name }) as HTMLInputElement;
     expect(sw("Glossarion").disabled).toBe(true);
     expect(sw("Glossarion").getAttribute("aria-checked")).toBe("true");
     expect(sw("Manga translation").getAttribute("aria-checked")).toBe("true");
-    expect(sw("NVIDIA GPU acceleration").getAttribute("aria-checked")).toBe("true");
-    expect(screen.getByText("NVIDIA GeForce RTX 4070 found")).toBeTruthy();
+    // one PyTorch entry with a CPU / GPU choice, CPU chosen; no separate GPU row
+    expect(sw("PyTorch").getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByRole("switch", { name: "PyTorch (GPU)" })).toBeNull();
+    expect(radio("PyTorch (CPU)").checked).toBe(true);
+    expect(radio("PyTorch (GPU)").checked).toBe(false);
+    expect(within(screen.getByRole("region", { name: "Recommended" })).getByText("NVIDIA GeForce RTX 4070 found")).toBeTruthy();
     expect(sw("Offline translator").getAttribute("aria-checked")).toBe("false");
     expect(screen.getByText(/OCR, bubble detection and cleaning/)).toBeTruthy();
-    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("2.2 GB"));
+    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("387 MB"));
 
-    // with GPU acceleration off, a package that needs PyTorch brings it and the total says so
-    fireEvent.click(sw("NVIDIA GPU acceleration"));
+    // GPU replaces CPU in the same entry
+    fireEvent.click(radio("PyTorch (GPU)"));
+    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("2.2 GB"));
+    expect(radio("PyTorch (GPU)").checked).toBe(true);
+    expect(screen.getByText(/CUDA PyTorch and onnxruntime-gpu/)).toBeTruthy();
+    fireEvent.click(radio("PyTorch (CPU)"));
+    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("387 MB"));
+
+    // with PyTorch unticked, a package that needs PyTorch brings it and the total says so
+    fireEvent.click(sw("PyTorch"));
+    await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("212 MB"));
     fireEvent.click(sw("QA truncation check"));
     await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("422 MB"));
     expect(screen.getByText("QA truncation check needs PyTorch (CPU), which is added.")).toBeTruthy();
@@ -163,8 +177,10 @@ describe("Glossarion Setup screens", () => {
     await screen.findByText("Manga translation");
     const sw = (name: string) => screen.getByRole("switch", { name }) as HTMLButtonElement;
     expect(sw("Manga translation").getAttribute("aria-checked")).toBe("true");
-    expect(sw("NVIDIA GPU acceleration").getAttribute("aria-checked")).toBe("false");
+    expect(sw("PyTorch").getAttribute("aria-checked")).toBe("false");
     expect(screen.getAllByText("Installed").length).toBe(1);
+    // installed: no size beside it
+    expect(within(screen.getByRole("listitem", { name: "Manga translation" })).queryByText("78 MB")).toBeNull();
     fireEvent.click(sw("Offline translator"));
     click("Install");
     await waitFor(() => expect(api.startInstall).toHaveBeenCalled());
@@ -270,7 +286,7 @@ describe("Glossarion Setup screens", () => {
     await screen.findByText("Manga translation");
     click("Next");
     const summary = await screen.findByRole("region", { name: "Summary" });
-    await waitFor(() => expect(within(summary).getByText(/Manga translation, NVIDIA GPU acceleration/)).toBeTruthy());
+    await waitFor(() => expect(within(summary).getByText(/Manga translation, PyTorch \(CPU\)/)).toBeTruthy());
     expect(within(summary).getByText("PySide6")).toBeTruthy();
     expect(within(summary).getByText(/GB|MB/)).toBeTruthy();
   });

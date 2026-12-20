@@ -204,6 +204,7 @@ class FakeModule:
         self.phone = phone
         for name in ("GROUPS", "GROUP_TITLES", "RESTART_NOTE", "ERR_PHONE", "PackageError", "get_package"):
             setattr(self, name, getattr(rp, name))
+        self.gpu = ""
         self.installed: list = []
         self.removed: list = []
         self.gate: threading.Event = threading.Event()
@@ -211,6 +212,9 @@ class FakeModule:
 
     def on_phone(self):
         return self.phone
+
+    def nvidia_gpu(self):
+        return self.gpu
 
     def statuses(self):
         rp, out = self.rp, []
@@ -330,7 +334,8 @@ def test_section_lists_groups_installs_with_progress_and_removes():
         texts = _texts(section.control)
         assert {"Packages", "Mandatory", "Recommended", "Optional"} <= set(texts)
         for package in rp.CATALOG:
-            assert package.title in texts and package.purpose in texts
+            # the GPU build's line shows when it is chosen in the PyTorch entry
+            assert package.title in texts and (package.purpose in texts) == (package.id != "gpu")
         assert "Built in" in texts and "Not installed" in texts
         assert not _find(section.control, "packages-install-app-") and not _find(section.control, "packages-install-manga-")
         assert _find(section.control, "packages-size-pytorch-")
@@ -398,6 +403,40 @@ def test_section_cancel_shows_the_shared_text():
         assert service.cancelled and service.error == rp.ERR_CANCELLED
         await asyncio.sleep(0.2)
         assert rp.ERR_CANCELLED in _texts(screen.packages.control)
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+@needs_core
+def test_pytorch_is_one_entry_with_a_cpu_or_gpu_choice():
+    from glossarion_mobile.services.packages import PackageService
+
+    rp = importlib.import_module("runtime_packages")
+    module = FakeModule(rp)
+    module.gpu = "NVIDIA GeForce RTX 4090"
+    service = PackageService(module)
+
+    async def scenario():
+        screen, _ctx = _screen(service)
+        screen.get_body()
+        section = screen.packages
+        await section.refresh()
+        control = section.control
+        texts = _texts(control)
+        assert "PyTorch" in texts and "NVIDIA GeForce RTX 4090 found" in texts
+        group = _find(control, "packages-choice-pytorch-")[0]
+        assert group.value == "pytorch"  # CPU by default, even with an NVIDIA card
+        assert [r.label for r in _find(control, "packages-radio-")] == ["PyTorch (CPU)", "PyTorch (GPU)"]
+        assert _find(control, "packages-install-pytorch-") and not _find(control, "packages-install-gpu-")
+        assert not _find(control, "packages-row-gpu-")
+        # choosing GPU shows its row (its line, size and Install) in the same entry
+        group.on_change(types.SimpleNamespace(control=types.SimpleNamespace(value="gpu")))
+        control = section.control
+        assert _find(control, "packages-choice-pytorch-")[0].value == "gpu"
+        assert _find(control, "packages-install-gpu-") and not _find(control, "packages-install-pytorch-")
+        assert rp.get_package("gpu").purpose in _texts(control)
         screen.dispose()
 
     asyncio.run(scenario())

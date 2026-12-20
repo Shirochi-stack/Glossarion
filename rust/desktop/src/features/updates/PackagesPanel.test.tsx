@@ -25,8 +25,8 @@ function list(over: Record<string, Partial<PackageStatus>> = {}, busy: string | 
         { name: "RT-DETR", installed: true, size: 0 },
       ],
     }),
-    pkg("gpu", "NVIDIA GPU acceleration", "recommended", "missing", { size: 5_471_341_025, size_text: "5.1 GB" }),
-    pkg("pytorch", "PyTorch (CPU)", "optional", "installed"),
+    pkg("gpu", "PyTorch (GPU)", "recommended", "missing", { size: 5_471_341_025, size_text: "5.1 GB", variant_of: "pytorch" }),
+    pkg("pytorch", "PyTorch (CPU)", "recommended", "installed"),
     pkg("huggingface", "Hugging Face models", "optional", "unavailable", { installable: false, reason: "Glossarion Rust runs RT-DETR in Manga translation and has no Qwen-Image-Edit cleaning." }),
     pkg("qa_truncation", "QA truncation check", "optional", "missing", { size_text: "86 MB" }),
     pkg("argos", "Offline translator", "optional", "unavailable", { installable: false, reason: "Glossarion Rust has no Argos Translate." }),
@@ -34,7 +34,7 @@ function list(over: Record<string, Partial<PackageStatus>> = {}, busy: string | 
   return {
     packages: rows,
     groups: [["mandatory", "Mandatory"], ["recommended", "Recommended"], ["optional", "Optional"]],
-    nvidia_gpu: true, busy, folder: "/data/deps", restart_note: "Restart Glossarion to finish.",
+    nvidia_gpu: true, gpu_name: "NVIDIA GeForce RTX 4090", busy, folder: "/data/deps", restart_note: "Restart Glossarion to finish.",
   };
 }
 
@@ -81,8 +81,17 @@ describe("PackagesPanel", () => {
     expect(within(mandatory).queryByRole("button")).toBeNull();
     const recommended = screen.getByRole("list", { name: "Recommended" });
     expect(within(recommended).getByText("Manga translation")).toBeTruthy();
-    expect(within(recommended).getByText("NVIDIA GPU acceleration")).toBeTruthy();
     expect(within(recommended).getByText("429 MB")).toBeTruthy();
+    // PyTorch: one entry with a CPU / GPU choice, on the build that is here (CPU)
+    const torch = within(recommended).getByRole("listitem", { name: "PyTorch" });
+    expect(within(recommended).queryByRole("listitem", { name: "PyTorch (GPU)" })).toBeNull();
+    expect((within(torch).getByRole("radio", { name: "PyTorch (CPU)" }) as HTMLInputElement).checked).toBe(true);
+    expect(within(torch).getByText("NVIDIA GeForce RTX 4090 found")).toBeTruthy();
+    expect(within(torch).getByText("Installed")).toBeTruthy();
+    // choosing GPU shows its size and Install
+    fireEvent.click(within(torch).getByRole("radio", { name: "PyTorch (GPU)" }));
+    expect(within(torch).getByText("5.1 GB")).toBeTruthy();
+    expect(within(torch).getByRole("button", { name: "Install" })).toBeTruthy();
     const items = screen.getByRole("list", { name: "Manga translation downloads" });
     expect(within(items).getByText("69 MB")).toBeTruthy();
     expect(within(items).getByText("Installed")).toBeTruthy();
@@ -103,8 +112,8 @@ describe("PackagesPanel", () => {
     expect(await screen.findByRole("progressbar", { name: "Manga translation download" })).toBeTruthy();
     expect(screen.getByText("Manga translation: 45 MB of 97 MB (46%)")).toBeTruthy();
     // other packages wait while one downloads
-    const gpu = screen.getByRole("listitem", { name: "NVIDIA GPU acceleration" });
-    expect((within(gpu).getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(true);
+    const qa = screen.getByRole("listitem", { name: "QA truncation check" });
+    expect((within(qa).getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(within(screen.getByRole("listitem", { name: "Manga translation" })).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(api.cancelPackage).toHaveBeenCalledWith("manga"));
     expect(await screen.findByText(ERR_CANCELLED)).toBeTruthy();
@@ -113,7 +122,7 @@ describe("PackagesPanel", () => {
   it("asks before removing and says when a restart is needed", async () => {
     const api = fakeApi(list());
     render(<PackagesPanel />);
-    const torch = await screen.findByRole("listitem", { name: "PyTorch (CPU)" });
+    const torch = await screen.findByRole("listitem", { name: "PyTorch" });
     fireEvent.click(within(torch).getByRole("button", { name: "Remove" }));
     expect(within(torch).getByText("Remove PyTorch (CPU)?")).toBeTruthy();
     fireEvent.click(within(torch).getByRole("button", { name: "Keep" }));

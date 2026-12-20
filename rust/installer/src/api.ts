@@ -55,6 +55,8 @@ export interface PackageChoice {
   items: { name: string; size: number }[];
   installed: boolean;
   note: string;
+  /** Another build of that package (`gpu` of `pytorch`): one entry with a CPU / GPU choice. */
+  variant_of?: string;
 }
 
 export interface PackageList {

@@ -1114,6 +1114,8 @@ export interface PackageStatus {
   restart_required: boolean;
   reason: string | null;
   progress: MangaDepsProgress;
+  /** Another build of that package (`gpu` of `pytorch`): one "PyTorch" entry with a CPU / GPU choice. */
+  variant_of?: string | null;
 }
 
 export interface PackagesStatus {
@@ -1121,6 +1123,8 @@ export interface PackagesStatus {
   /** [id, title] in display order. */
   groups: Array<[string, string]>;
   nvidia_gpu: boolean;
+  /** The NVIDIA card's name ("NVIDIA GeForce RTX 4090"), shown beside the GPU choice. */
+  gpu_name?: string | null;
   busy: string | null;
   folder: string;
   restart_note: string;

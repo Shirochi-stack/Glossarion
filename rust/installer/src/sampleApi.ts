@@ -30,9 +30,10 @@ function packagesFor(id: AppChoice["id"]): PackageList {
   const gpu = "NVIDIA GeForce RTX 4070";
   const list = [
     base,
-    pkg("manga", "Manga translation", "OCR, bubble detection and cleaning with ONNX models (onnxruntime, OpenCV, RapidOCR).", "recommended", id === "rust" ? 140 : 78),
-    pkg("gpu", "NVIDIA GPU acceleration", "CUDA PyTorch and onnxruntime-gpu, so the manga models and the local voice run on an NVIDIA card.", "recommended", id === "rust" ? 1500 : 2041, { replaces: ["pytorch"], note: gpu }),
-    pkg("pytorch", "PyTorch (CPU)", "For the PyTorch bubble detector and inpainter models.", "optional", 175, { replaces: [] }),
+    // Rust: the data folder already holds the manga files and most of CPU libtorch (an earlier Rust app)
+    pkg("manga", "Manga translation", "OCR, bubble detection and cleaning with ONNX models (onnxruntime, OpenCV, RapidOCR).", "recommended", id === "rust" ? 0 : 78, id === "rust" ? { installed: true, size_text: "" } : {}),
+    pkg("gpu", "PyTorch (GPU)", "CUDA PyTorch and onnxruntime-gpu, so the manga models and the local voice run on an NVIDIA card.", "recommended", id === "rust" ? 1500 : 2041, { replaces: ["pytorch"], note: gpu, ticked: false, variant_of: "pytorch" }),
+    pkg("pytorch", "PyTorch (CPU)", "For the PyTorch bubble detector and inpainter models.", "recommended", id === "rust" ? 0.11 : 175, { replaces: [] }),
     pkg("qa_truncation", "QA truncation check", "Finds silently cut-off chapters in QA Scan (sentence-transformers, scikit-learn).", "optional", 35, { needs_any: ["pytorch", "gpu"] }),
   ];
   if (id === "pyside6") {
@@ -51,7 +52,7 @@ function resolve(list: PackageList, chosen: string[]): Resolution {
   const has = (i: string) => ids.includes(i);
   if (has("gpu") && has("pytorch")) {
     ids.splice(ids.indexOf("pytorch"), 1);
-    notes.push("NVIDIA GPU acceleration replaces PyTorch (CPU), so PyTorch (CPU) is left out.");
+    notes.push("PyTorch (GPU) replaces PyTorch (CPU), so PyTorch (CPU) is left out.");
   }
   for (const id of [...ids]) {
     const p = list.packages.find((x) => x.id === id)!;
