@@ -1142,7 +1142,8 @@ def test_manual_refinement_code_is_verbatim():
          "        'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if config.get('glossary_refinement_reopen_on_source_change', False) else '0',\n"
          "        'GLOSSARY_DESCRIPTION_TRACKER': '1' if config.get('glossary_description_tracker', False) else '0',\n"
          "        'GLOSSARY_DESCRIPTION_TRACKER_MODE': config.get('glossary_description_tracker_mode', 'characters'),\n"
-         "        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(config.get('glossary_description_tracker_custom_types', []) or []),\n", 1),
+         "        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(config.get('glossary_description_tracker_custom_types', []) or []),\n"
+         "        'GLOSSARY_DESCRIPTION_TRACKER_MAX': str(config.get('glossary_description_tracker_max', 3)),\n", 1),
     ])
     assert run_body in funcs["run_manual_glossary_refinement"]
     prepare = _apply_edits(_legacy_lines(18239, 18324, 8, 0), [
