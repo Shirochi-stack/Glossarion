@@ -21,7 +21,6 @@ import math
 import os
 import re
 import shutil
-import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -4856,11 +4855,13 @@ class EntryFlights:
         __slots__ = ('done', 'result', 'error')
 
         def __init__(self):
+            import threading   # here, not at load: the core stays loadable in a subinterpreter
             self.done = threading.Event()
             self.result = False
             self.error = None
 
     def __init__(self):
+        import threading
         self._lock = threading.Lock()
         self._flights = {}
 
