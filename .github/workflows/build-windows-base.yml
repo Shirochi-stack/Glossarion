@@ -13,7 +13,12 @@
 #      the job. The GPU package is in the manifest but not installed here (no NVIDIA card on the runner).
 #
 # Artifacts: B_Glossarion-Base-Windows (the zip), Glossarion-packages-manifest-cp312-win_amd64 (manifest, sidecar,
-# base pins), base-package-test-records (the JSON of each step, also on failure). This workflow never releases.
+# base pins), base-package-test-records (the JSON of each step, also on failure).
+#
+# Release: on a v* tag push, or by hand / from another workflow with release_tag, the update-release job attaches
+# B_Glossarion_Base_v<ver>.zip, its .sha256.json, Glossarion_packages_manifest_cp312-win_amd64.json and its
+# .sha256.json to the EXISTING release of that tag (.github/actions/update-tag-release: --clobber, never creates a
+# release). Pull requests and main pushes only build and test.
 
 name: Build Windows Base (runtime packages)
 
@@ -21,8 +26,20 @@ name: Build Windows Base (runtime packages)
 # package test is made from changes (push to main, pull requests). Keep the two path lists the same.
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Attach the built files to the existing release of this tag (for example v9.16.0). Empty: build and test only.'
+        required: false
+        default: ''
   workflow_call:
+    inputs:
+      release_tag:
+        description: 'Attach the built files to the existing release of this tag. Empty: build and test only.'
+        required: false
+        type: string
+        default: ''
   push:
+    tags: ['v*']
     branches: [main]
     paths:
       - src/runtime_packages.py
@@ -61,6 +78,19 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      # The sidecars and the manifest carry the version of this checkout: refuse a release tag that is not it
+      - name: Check the release tag matches this build
+        if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        env:
+          WANTED_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        run: |
+          $source = 'v' + (Select-String -Path src/app_version.py -Pattern '^APP_VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($source -ne $env:WANTED_TAG) {
+            echo "::error title=Release tag::$env:WANTED_TAG is not the version of this checkout ($source). Run it on the tag's ref."
+            exit 1
+          }
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -135,6 +165,9 @@ jobs:
           $zip = "release-files\B_$env:BASE_NAME.zip"
           Compress-Archive -Path $env:BASE_APP -DestinationPath $zip -CompressionLevel Optimal
           echo ("{0}: {1:N0} MB" -f $zip, ((Get-Item $zip).Length / 1MB))
+          # The sidecar update_core verifies (name, exact size, sha256, tag), published beside the zip
+          python tools/generate_update_metadata.py $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package manifest (cp312-win_amd64) and its checksum sidecar
         shell: pwsh
@@ -163,7 +196,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: B_Glossarion-Base-Windows
-          path: release-files/B_Glossarion_Base_*.zip
+          path: |
+            release-files/B_Glossarion_Base_*.zip
+            release-files/B_Glossarion_Base_*.zip.sha256.json
           if-no-files-found: error
 
       - name: Upload the package manifest
@@ -180,3 +215,39 @@ jobs:
           name: base-package-test-records
           path: base-package-test-records/
           if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------------------------
+  # update-release (v* tag push, or release_tag given): attach the built files to the EXISTING release of the
+  # tag, only when the build and the package test passed. Never creates a release (a notice when there is none:
+  # run this workflow again with release_tag once it exists); same-named files are replaced (--clobber).
+  # ---------------------------------------------------------------------------------------------
+  update-release:
+    name: Update the tag's release (Base zip + package manifest)
+    needs: base
+    if: ${{ success() && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/')) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Only for the shared step .github/actions/update-tag-release (a local action needs the repository)
+      - name: Checkout (shared actions)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
+      - name: Download the built files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '{B_Glossarion-Base-Windows,Glossarion-packages-manifest-cp312-win_amd64}'
+          path: release-files
+
+      - name: Attach them to the existing release
+        uses: ./.github/actions/update-tag-release
+        with:
+          tag: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          files: |
+            B_Glossarion_Base_*.zip
+            B_Glossarion_Base_*.zip.sha256.json
+            Glossarion_packages_manifest_*.json
+          what: Base zip and package manifest

@@ -116,6 +116,41 @@ fn probe_cuda_driver() -> Option<u32> {
     None
 }
 
+/// The first NVIDIA card's name from the same driver (`cuDeviceGetName`, as `tts_voice_setup.nvidia_gpu`
+/// in the Python apps): `None` without a card or driver. The setup installer shows it next to GPU
+/// acceleration. Asked once per process.
+pub fn nvidia_gpu_name() -> Option<String> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| if nvidia_gpus().unwrap_or(0) > 0 { probe_cuda_name() } else { None }).clone()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn probe_cuda_name() -> Option<String> {
+    let lib_name = if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" };
+    // SAFETY: the driver API's plain C functions with valid arguments (the library was opened and
+    // initialised by `probe_cuda_driver`; it stays loaded).
+    unsafe {
+        let lib = libloading::Library::new(lib_name).ok()?;
+        let get: unsafe extern "system" fn(*mut i32, i32) -> i32 = *lib.get(b"cuDeviceGet\0").ok()?;
+        let get_name: unsafe extern "system" fn(*mut u8, i32, i32) -> i32 = *lib.get(b"cuDeviceGetName\0").ok()?;
+        let mut device = 0i32;
+        let mut buf = [0u8; 256];
+        let name = if get(&mut device, 0) == 0 && get_name(buf.as_mut_ptr(), 256, device) == 0 {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).trim().to_string()
+        } else {
+            String::new()
+        };
+        std::mem::forget(lib);
+        Some(if name.is_empty() { "NVIDIA GPU".to_string() } else { name })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn probe_cuda_name() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

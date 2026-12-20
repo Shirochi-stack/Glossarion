@@ -1,0 +1,153 @@
+[
+  {
+    "id": "app",
+    "title": "Glossarion",
+    "purpose": "The app itself.",
+    "group": "mandatory",
+    "needs_any": [],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 0,
+    "recommended_with_nvidia": false,
+    "delegate": "app"
+  },
+  {
+    "id": "manga",
+    "title": "Manga translation",
+    "purpose": "OCR, bubble detection and cleaning with ONNX models (onnxruntime, OpenCV, RapidOCR).",
+    "group": "recommended",
+    "needs_any": [],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 125829120,
+    "recommended_with_nvidia": false,
+    "delegate": ""
+  },
+  {
+    "id": "gpu",
+    "title": "NVIDIA GPU acceleration",
+    "purpose": "CUDA PyTorch and onnxruntime-gpu, so the manga models and the local voice run on an NVIDIA card.",
+    "group": "optional",
+    "needs_any": [],
+    "conflicts": [],
+    "replaces": [
+      "pytorch"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "approx_size": 3145728000,
+    "recommended_with_nvidia": true,
+    "delegate": ""
+  },
+  {
+    "id": "pytorch",
+    "title": "PyTorch (CPU)",
+    "purpose": "For the PyTorch bubble detector and inpainter models.",
+    "group": "optional",
+    "needs_any": [],
+    "conflicts": [
+      "gpu"
+    ],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 262144000,
+    "recommended_with_nvidia": false,
+    "delegate": ""
+  },
+  {
+    "id": "huggingface",
+    "title": "Hugging Face models",
+    "purpose": "RT-DETR detector and Qwen-Image-Edit cleaning (transformers, diffusers).",
+    "group": "optional",
+    "needs_any": [
+      "pytorch",
+      "gpu"
+    ],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 62914560,
+    "recommended_with_nvidia": false,
+    "delegate": ""
+  },
+  {
+    "id": "qa_truncation",
+    "title": "QA truncation check",
+    "purpose": "Finds silently cut-off chapters in QA Scan (sentence-transformers, scikit-learn).",
+    "group": "optional",
+    "needs_any": [
+      "pytorch",
+      "gpu"
+    ],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 83886080,
+    "recommended_with_nvidia": false,
+    "delegate": ""
+  },
+  {
+    "id": "argos",
+    "title": "Offline translator",
+    "purpose": "Argos Translate: a fallback translator that works without internet.",
+    "group": "optional",
+    "needs_any": [
+      "pytorch",
+      "gpu"
+    ],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 62914560,
+    "recommended_with_nvidia": false,
+    "delegate": ""
+  },
+  {
+    "id": "local_voice",
+    "title": "Local voice engine",
+    "purpose": "Reads books aloud with the Halgakos voice on this computer.",
+    "group": "optional",
+    "needs_any": [
+      "pytorch",
+      "gpu"
+    ],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 157286400,
+    "recommended_with_nvidia": false,
+    "delegate": "local_voice"
+  }
+]
