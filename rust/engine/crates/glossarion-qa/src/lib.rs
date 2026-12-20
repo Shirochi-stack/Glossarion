@@ -91,6 +91,11 @@ pub struct QaDiffData {
     pub trans_path: String,
     pub paragraphs: Vec<QaParagraph>,
     pub issues: Vec<QaIssue>,
+    /// The review's per-chapter `S -> T` counter (`review_source_unit_count` / `review_target_unit_count`).
+    #[serde(default)]
+    pub source_unit_count: usize,
+    #[serde(default)]
+    pub target_unit_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -493,6 +498,37 @@ pub fn segment_tag_labels(segments: &[HtmlSegment]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// A chapter's review units: its block texts, the tag label of every segment and the segments
+/// (blocks + untagged text runs, see `html_segments`); a document without any block keeps the
+/// plain-text paragraph split (no labels, no segments).
+fn review_units(raw: &str) -> (Vec<String>, Vec<String>, Vec<HtmlSegment>) {
+    let segs = html_segments(raw);
+    if segs.iter().any(|s| !s.untagged) {
+        let labels = segment_tag_labels(&segs);
+        let blocks = segs.iter().filter(|s| !s.untagged).map(|s| s.text.clone()).collect();
+        (blocks, labels, segs)
+    } else {
+        (split_paragraphs(raw), Vec::new(), Vec::new())
+    }
+}
+
+/// The source side of the Output Review's per-chapter counter (PySide6's sidebar `S -> T`): the
+/// source's non-empty text units (untagged source text is no review entry).
+pub fn review_source_unit_count(source_html: &str) -> usize {
+    review_units(source_html).0.len()
+}
+
+/// The output side of the per-chapter counter: its blocks plus its untagged text runs, which are
+/// review entries of their own (PySide6 counts them the same way).
+pub fn review_target_unit_count(translated_html: &str) -> usize {
+    let (paras, _, segs) = review_units(translated_html);
+    if segs.is_empty() {
+        paras.len()
+    } else {
+        segs.len()
+    }
 }
 
 fn is_character_category(cat: &str) -> bool {
@@ -1119,20 +1155,191 @@ pub fn analyze_chapter_diff(
     glossary: &[GlossaryTerm],
     opts: &QaScanOptions,
 ) -> QaDiffData {
-    // HTML chapters split into review entries (blocks + untagged text runs, see `html_segments`);
-    // a document without any block keeps the plain-text paragraph split.
-    let segments_or_plain = |raw: &str| -> (Vec<String>, Vec<String>, Vec<HtmlSegment>) {
-        let segs = html_segments(raw);
-        if segs.iter().any(|s| !s.untagged) {
-            let labels = segment_tag_labels(&segs);
-            let blocks = segs.iter().filter(|s| !s.untagged).map(|s| s.text.clone()).collect();
-            (blocks, labels, segs)
-        } else {
-            (split_paragraphs(raw), Vec::new(), Vec::new())
-        }
+    analyze_chapter_diff_with(chapter_id, trans_path, source_html, translated_html, glossary, opts, false)
+}
+
+/// [`analyze_chapter_diff`] for the SDLXLIFF Source → Output Review: one row per HTML text unit,
+/// paired by PySide6's review alignment (`_align_review_units`), so a source `<p>` that came back as
+/// `<h2>` + `<p>` shows as two rows (the extra one target-only), as the PySide6 and Flet reviews do.
+/// The chapter's `multiple_headers_*` issue goes to the rows that hold the 2nd and later header.
+pub fn analyze_chapter_review(
+    chapter_id: &str,
+    trans_path: &str,
+    source_html: &str,
+    translated_html: &str,
+    glossary: &[GlossaryTerm],
+    opts: &QaScanOptions,
+) -> QaDiffData {
+    analyze_chapter_diff_with(chapter_id, trans_path, source_html, translated_html, glossary, opts, true)
+}
+
+/// The tag PySide6's review gives a unit (`untagged-text` for untagged text).
+fn review_unit_tag(seg: &HtmlSegment) -> &str {
+    if seg.untagged {
+        "untagged-text"
+    } else {
+        seg.tag.as_str()
+    }
+}
+
+fn is_heading_tag(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+/// PySide6's `_review_units_are_compatible`: same tag, p <-> li, a heading level change, or a
+/// heading <-> p/li change.
+pub fn review_tags_compatible(source_tag: &str, target_tag: &str) -> bool {
+    let block = |t: &str| matches!(t, "p" | "li");
+    source_tag == target_tag
+        || (block(source_tag) && block(target_tag))
+        || (is_heading_tag(source_tag) && is_heading_tag(target_tag))
+        || (is_heading_tag(source_tag) && block(target_tag))
+        || (block(source_tag) && is_heading_tag(target_tag))
+}
+
+fn review_text_key(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A port of PySide6's `_align_review_units` (+ the equal-structure positional pairing of
+/// `_align_review_units_by_dom_position`): `(source unit, target unit)` index pairs in order.
+fn align_review_units(src: &[(&str, &str)], tgt: &[(&str, &str)]) -> Vec<(Option<usize>, Option<usize>)> {
+    if !src.is_empty()
+        && src.len() == tgt.len()
+        && src.iter().zip(tgt).all(|(s, t)| review_tags_compatible(s.0, t.0))
+    {
+        return (0..src.len()).map(|i| (Some(i), Some(i))).collect();
+    }
+    let same = |a: Option<usize>, a_side: &[(&str, &str)], b: Option<usize>, b_side: &[(&str, &str)]| match (a, b) {
+        (Some(a), Some(b)) => review_text_key(a_side[a].1) == review_text_key(b_side[b].1),
+        _ => false,
     };
-    let (src_paras, src_labels, src_segs) = segments_or_plain(source_html);
-    let (tr_paras, tr_labels, tr_segs) = segments_or_plain(translated_html);
+    let is_par = |t: &str| matches!(t, "p" | "li");
+    let mut rows = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut last_src, mut last_tgt, mut last_src_heading): (Option<usize>, Option<usize>, Option<usize>) =
+        (None, None, None);
+    while i < src.len() || j < tgt.len() {
+        if i >= src.len() {
+            rows.push((None, Some(j)));
+            last_tgt = Some(j);
+            j += 1;
+            continue;
+        }
+        if j >= tgt.len() {
+            rows.push((Some(i), None));
+            last_src = Some(i);
+            if is_heading_tag(src[i].0) {
+                last_src_heading = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        let source_remaining = src.len() - i;
+        let target_remaining = tgt.len() - j;
+        if target_remaining > source_remaining {
+            let surplus = target_remaining - source_remaining;
+            let mut hit = false;
+            for look in 1..=surplus.min(tgt.len() - j - 1) {
+                if same(Some(i), src, Some(j + look), tgt) && review_tags_compatible(src[i].0, tgt[j + look].0) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                rows.push((None, Some(j)));
+                last_tgt = Some(j);
+                j += 1;
+                continue;
+            }
+        }
+        if source_remaining > target_remaining {
+            let surplus = source_remaining - target_remaining;
+            let mut hit = false;
+            for look in 1..=surplus.min(src.len() - i - 1) {
+                if same(Some(i + look), src, Some(j), tgt) && review_tags_compatible(src[i + look].0, tgt[j].0) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                rows.push((Some(i), None));
+                last_src = Some(i);
+                if is_heading_tag(src[i].0) {
+                    last_src_heading = Some(i);
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if is_heading_tag(src[i].0)
+            && is_par(tgt[j].0)
+            && source_remaining > target_remaining
+            && i + 1 < src.len()
+            && review_tags_compatible(src[i + 1].0, tgt[j].0)
+        {
+            rows.push((Some(i), None));
+            last_src = Some(i);
+            last_src_heading = Some(i);
+            i += 1;
+            continue;
+        }
+        if is_par(src[i].0)
+            && is_heading_tag(tgt[j].0)
+            && target_remaining > source_remaining
+            && j + 1 < tgt.len()
+            && review_tags_compatible(src[i].0, tgt[j + 1].0)
+        {
+            rows.push((None, Some(j)));
+            last_tgt = Some(j);
+            j += 1;
+            continue;
+        }
+        if source_remaining > target_remaining {
+            let src_is_echo = same(Some(i), src, last_src, src) || same(Some(i), src, last_src_heading, src);
+            let tgt_is_echo = same(Some(j), tgt, last_tgt, tgt);
+            if src_is_echo && !tgt_is_echo {
+                rows.push((Some(i), None));
+                last_src = Some(i);
+                i += 1;
+                continue;
+            }
+        }
+        if target_remaining > source_remaining {
+            let tgt_is_echo = same(Some(j), tgt, last_tgt, tgt);
+            let src_is_echo = same(Some(i), src, last_src, src);
+            if tgt_is_echo && !src_is_echo {
+                rows.push((None, Some(j)));
+                last_tgt = Some(j);
+                j += 1;
+                continue;
+            }
+        }
+        rows.push((Some(i), Some(j)));
+        last_src = Some(i);
+        last_tgt = Some(j);
+        if is_heading_tag(src[i].0) {
+            last_src_heading = Some(i);
+        }
+        i += 1;
+        j += 1;
+    }
+    rows
+}
+
+fn analyze_chapter_diff_with(
+    chapter_id: &str,
+    trans_path: &str,
+    source_html: &str,
+    translated_html: &str,
+    glossary: &[GlossaryTerm],
+    opts: &QaScanOptions,
+    unit_alignment: bool,
+) -> QaDiffData {
+    let (src_paras, src_labels, src_segs) = review_units(source_html);
+    let (tr_paras, tr_labels, tr_segs) = review_units(translated_html);
+    let source_unit_count = src_paras.len();
+    let target_unit_count = if tr_segs.is_empty() { tr_paras.len() } else { tr_segs.len() };
     // block number (1-based) -> its segment number (1-based)
     let block_positions = |segs: &[HtmlSegment]| -> Vec<usize> {
         segs.iter()
@@ -1195,13 +1402,37 @@ pub fn analyze_chapter_diff(
         })
         .collect();
 
+    let mut aligned: Vec<AlignedRow> = Vec::with_capacity(src_paras.len() + tr_paras.len() + tr_segs.len());
+    let mut untagged_rows: Vec<bool> = Vec::with_capacity(aligned.capacity());
+    if unit_alignment && !src_segs.is_empty() && !tr_segs.is_empty() {
+        // The review: one row per text unit, paired as PySide6's review pairs them. Source units are
+        // the source blocks (numbered like `src_paras`); target units are every segment.
+        let src_units: Vec<(&str, &str)> = src_segs
+            .iter()
+            .filter(|s| !s.untagged)
+            .map(|s| (review_unit_tag(s), s.text.as_str()))
+            .collect();
+        let tgt_units: Vec<(&str, &str)> =
+            tr_segs.iter().map(|s| (review_unit_tag(s), s.text.as_str())).collect();
+        for (si, ti) in align_review_units(&src_units, &tgt_units) {
+            let src_no = si.map(|i| i + 1).unwrap_or(0);
+            let tr_no = ti.map(|j| j + 1).unwrap_or(0);
+            aligned.push(AlignedRow {
+                src_start: src_no,
+                src_end: src_no,
+                tr_start: tr_no,
+                tr_end: tr_no,
+                source: si.map(|i| src_units[i].1.to_string()).unwrap_or_default(),
+                translation: ti.map(|j| tgt_units[j].1.to_string()).unwrap_or_default(),
+            });
+            untagged_rows.push(ti.is_some_and(|j| tr_segs[j].untagged));
+        }
+    } else {
     let block_rows = align_paragraphs(&src_paras, &tr_paras, &anchor_terms);
 
     // Put each untagged translated text run in as its own row, in document order, and turn the
     // rows' translated block numbers into segment numbers (what `apply_paragraph_fix_range` and
     // the tag labels count).
-    let mut aligned: Vec<AlignedRow> = Vec::with_capacity(block_rows.len() + tr_segs.len());
-    let mut untagged_rows: Vec<bool> = Vec::with_capacity(block_rows.len() + tr_segs.len());
     {
         let to_seg = |block: usize| -> usize {
             if block == 0 || tr_block_seg.is_empty() {
@@ -1246,6 +1477,7 @@ pub fn analyze_chapter_diff(
             untagged_rows.push(false);
         }
         emit_untagged(usize::MAX, &mut aligned, &mut untagged_rows);
+    }
     }
 
     // Precompute normalized text + stems per aligned row for fast window & chapter checks.
@@ -1500,8 +1732,42 @@ pub fn analyze_chapter_diff(
                 reason: "QA Scanner file check".into(),
             };
             all_issues.push(file_issue.clone());
-            if let Some(first) = paragraphs.first_mut() {
-                first.issues.push(file_issue);
+            // The review shows "N headers found" on the rows that hold the 2nd and later header
+            // (the extra ones), not on the chapter's first row.
+            let extra_header_rows: Vec<usize> = if unit_alignment
+                && file_issue.label.starts_with("multiple_headers")
+            {
+                let mut seen = 0usize;
+                let nth_header: Vec<usize> = tr_segs
+                    .iter()
+                    .map(|s| {
+                        if !s.untagged && is_heading_tag(&s.tag) {
+                            seen += 1;
+                            seen
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                paragraphs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.tr_index > 0 && nth_header.get(p.tr_index - 1).copied().unwrap_or(0) >= 2)
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if extra_header_rows.is_empty() {
+                if let Some(first) = paragraphs.first_mut() {
+                    first.issues.push(file_issue);
+                }
+            } else {
+                for i in extra_header_rows {
+                    let mut issue = file_issue.clone();
+                    issue.paragraph = paragraphs[i].index;
+                    paragraphs[i].issues.push(issue);
+                }
             }
         }
     }
@@ -1570,6 +1836,8 @@ pub fn analyze_chapter_diff(
         trans_path: trans_path.to_string(),
         paragraphs,
         issues: all_issues,
+        source_unit_count,
+        target_unit_count,
     }
 }
 
@@ -2527,6 +2795,64 @@ mod tests {
             assert_eq!(d.paragraphs[0].target_tag_label, "h2");
             assert_eq!(d.paragraphs[0].source_tag_label, "h2");
         }
+    }
+
+    #[test]
+    fn review_rows_pair_units_like_pyside6_and_flag_the_extra_header_row() {
+        let html = leaked_translation(("", ""));
+        let opts = QaScanOptions { checks: Some(checks::QaCheckSettings::default()), ..Default::default() };
+        let d = analyze_chapter_review("386", "386.html", LEAKED_SOURCE, &html, &[], &opts);
+        // PySide6's rows for this chapter: h2, p, text, then the extra h2 + p as output-only rows
+        let rows: Vec<(&str, &str, &str)> = d
+            .paragraphs
+            .iter()
+            .map(|p| (p.source_tag_label.as_str(), p.target_tag_label.as_str(), p.translation.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("h2", "h2", "Leave Note"),
+                ("p", "p", "Taking one day off \u{2014} normal updates resume tomorrow!!!!"),
+                ("", "text", LEAKED_REASONING),
+                ("", "h2(2)", "Leave Note"),
+                ("", "p(2)", "Taking one day off, normal updates resume tomorrow!!!!"),
+            ]
+        );
+        assert_eq!(d.paragraphs[1].source, "请假一天，明天恢复正常更新！！！！");
+        // each row edits its own segment
+        let tr: Vec<(usize, usize)> = d.paragraphs.iter().map(|p| (p.tr_index, p.tr_end)).collect();
+        assert_eq!(tr, vec![(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]);
+        // "2 headers found" sits on the row holding the 2nd header, not on the first row
+        let headers = |i: usize| d.paragraphs[i].issues.iter().any(|x| x.label.starts_with("multiple_headers"));
+        assert!(d.issues.iter().any(|x| x.label.starts_with("multiple_headers")), "{:?}", d.issues);
+        assert!(headers(3), "{:?}", d.paragraphs[3].issues);
+        assert!(!headers(0) && !headers(1) && !headers(4));
+        // the review counter of the chapter list: 2 source units -> 5 output units
+        assert_eq!((d.source_unit_count, d.target_unit_count), (2, 5));
+        assert_eq!(review_source_unit_count(LEAKED_SOURCE), 2);
+        assert_eq!(review_target_unit_count(&html), 5);
+        // the QA Studio diff keeps its own alignment and first-row placement
+        let qa = analyze_chapter_diff("386", "386.html", LEAKED_SOURCE, &html, &[], &opts);
+        assert!(qa.paragraphs[0].issues.iter().any(|x| x.label.starts_with("multiple_headers")));
+    }
+
+    #[test]
+    fn review_alignment_follows_pyside6_rules() {
+        let a = |s: &[(&str, &str)], t: &[(&str, &str)]| align_review_units(s, t);
+        // equal compatible structures pair by position
+        assert_eq!(a(&[("h1", "A"), ("p", "B")], &[("h2", "a"), ("li", "b")]), vec![(Some(0), Some(0)), (Some(1), Some(1))]);
+        // a source heading the output lost: the heading row is source-only
+        assert_eq!(
+            a(&[("h1", "T"), ("p", "x"), ("p", "y")], &[("p", "X"), ("p", "Y")]),
+            vec![(Some(0), None), (Some(1), Some(0)), (Some(2), Some(1))]
+        );
+        // an output heading the source lacks: the heading row is output-only
+        assert_eq!(
+            a(&[("p", "x"), ("p", "y")], &[("h2", "T"), ("p", "X"), ("p", "Y")]),
+            vec![(None, Some(0)), (Some(0), Some(1)), (Some(1), Some(2))]
+        );
+        assert!(review_tags_compatible("p", "li") && review_tags_compatible("h1", "p"));
+        assert!(!review_tags_compatible("p", "untagged-text") && !review_tags_compatible("div", "p"));
     }
 
     #[test]

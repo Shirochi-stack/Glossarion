@@ -575,7 +575,12 @@ export function SdlxliffReviewModal({
   const filteredPieces = useMemo(() => {
     const q = chapterQuery.trim().toLowerCase();
     if (!q) return pieces;
-    return pieces.filter((p) => p.label.toLowerCase().includes(q) || (p.output_name || "").toLowerCase().includes(q));
+    return pieces.filter(
+      (p) =>
+        p.label.toLowerCase().includes(q) ||
+        (p.sidebar_label || "").toLowerCase().includes(q) ||
+        (p.output_name || "").toLowerCase().includes(q),
+    );
   }, [pieces, chapterQuery]);
 
   const notepadDirty = !!piece && notepadDraft !== piece.notepad_text;
@@ -693,13 +698,23 @@ export function SdlxliffReviewModal({
                     key={p.index}
                     type="button"
                     onClick={() => void selectChapter(p.index)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
+                    data-testid="sdl-chapter-entry"
+                    title={p.sidebar_label ? `${p.sidebar_label} ${p.label}` : p.label}
+                    className={`flex w-full flex-col items-stretch gap-0 rounded-[7px] px-2.5 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
                       active
                         ? "bg-accent-soft font-semibold ring-1 ring-accent/40"
                         : "hover:bg-card-hover"
                     } ${STATUS_TEXT[p.status_color] ?? "text-fg"}`}
                   >
-                    <span className="truncate">{p.label}</span>
+                    {/* PySide6's list entry: [OPF position] Ch.N | source units -> output units */}
+                    {p.sidebar_label ? (
+                      <>
+                        <span className="truncate" data-testid="sdl-chapter-counter">{p.sidebar_label}</span>
+                        <span className="truncate text-[10.5px] font-normal opacity-70">{p.label}</span>
+                      </>
+                    ) : (
+                      <span className="truncate">{p.label}</span>
+                    )}
                   </button>
                 );
               })}

@@ -457,6 +457,8 @@ export interface SdlxliffPieceSummary {
   purple_count: number;
   source_count: number;
   target_count: number;
+  /** PySide6's chapter list entry, `[NNN] Ch.N | S -> T` (source units -> output units). */
+  sidebar_label?: string;
   completed: boolean;
 }
 

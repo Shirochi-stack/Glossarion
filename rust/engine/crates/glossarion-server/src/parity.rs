@@ -1283,6 +1283,8 @@ async fn qa_diff(
         trans_path: String::new(),
         paragraphs: Vec::new(),
         issues: Vec::new(),
+        source_unit_count: 0,
+        target_unit_count: 0,
     });
     Json(diff).into_response()
 }
@@ -1399,7 +1401,8 @@ pub(crate) fn build_qa_diff(
     folder: &str,
     chapter_key: &str,
 ) -> glossarion_qa::QaDiffData {
-    build_qa_diff_with_opts(st, folder, chapter_key, false)
+    // the SDLXLIFF review: one row per HTML text unit, paired as the PySide6 review pairs them
+    build_qa_diff_inner(st, folder, chapter_key, false, true)
 }
 
 /// A .txt or .pdf source: the QA Scanner checks such books in text file mode.
@@ -1413,6 +1416,16 @@ fn build_qa_diff_with_opts(
     folder: &str,
     chapter_key: &str,
     strict_terms: bool,
+) -> glossarion_qa::QaDiffData {
+    build_qa_diff_inner(st, folder, chapter_key, strict_terms, false)
+}
+
+fn build_qa_diff_inner(
+    st: &AppState,
+    folder: &str,
+    chapter_key: &str,
+    strict_terms: bool,
+    review: bool,
 ) -> glossarion_qa::QaDiffData {
     let book = st.db.get_book(folder).ok().flatten();
     let trans_path = resolve_chapter_file(st, folder, chapter_key);
@@ -1460,7 +1473,12 @@ fn build_qa_diff_with_opts(
         file_checks: checks,
         ..Default::default()
     };
-    glossarion_qa::analyze_chapter_diff(
+    let analyze = if review {
+        glossarion_qa::analyze_chapter_review
+    } else {
+        glossarion_qa::analyze_chapter_diff
+    };
+    analyze(
         chapter_key,
         &trans_path
             .map(|p| p.to_string_lossy().into_owned())
@@ -1501,6 +1519,204 @@ async fn epub_validate(
 // ---------------------------------------------------------------------------
 // SDLXLIFF Source -> Output Review Modal
 // ---------------------------------------------------------------------------
+/// The last number in a file name (PySide6's `_chapter_number_from_name`), 0 when it has none.
+fn chapter_number_from_name(name: &str) -> u64 {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    stem.split(|c: char| !c.is_ascii_digit())
+        .filter(|d| !d.is_empty())
+        .last()
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0)
+}
+
+/// PySide6's `nonreset_chapter_display_numbers`: once a positive number has appeared, a lower one
+/// (a file-name sequence restart) becomes the previous number + 1.
+fn nonreset_chapter_display_numbers(raw: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(raw.len());
+    let (mut started, mut previous) = (false, 0u64);
+    for &n in raw {
+        let n = if started && n < previous { previous + 1 } else { n };
+        out.push(n);
+        previous = n;
+        started |= n > 0;
+    }
+    out
+}
+
+/// The chapter list entry of the review, as PySide6's `_sidebar_label_for_piece` writes it:
+/// `[OPF position] Ch.chapter | source units -> output units`.
+fn review_sidebar_label(position: usize, chapter: u64, source_count: usize, target_count: usize) -> String {
+    format!("[{position:03}] Ch.{chapter:03} | {source_count} -> {target_count}")
+}
+
+/// A chapter's output file, resolved like `resolve_chapter_file` (without re-listing the chapters).
+fn chapter_output_path(output_folder: &str, ch: &glossarion_core::progress::ChapterProgress) -> Option<PathBuf> {
+    if !ch.output_file.is_empty() {
+        let joined = Path::new(output_folder).join(&ch.output_file);
+        if joined.is_file() {
+            return Some(joined);
+        }
+        let direct = PathBuf::from(&ch.output_file);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    let fallback = Path::new(output_folder).join(format!("chapter_{:04}.html", ch.spine_index + 1));
+    fallback.is_file().then_some(fallback)
+}
+
+/// (modified time, length) of a file, the cache stamp of its counts.
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+type CountCache = std::sync::Mutex<HashMap<String, ((u128, u64), usize)>>;
+
+/// Unit counts by file (and EPUB entry), kept while the file is unchanged: the review rebuilds the
+/// chapter list after every save, and a book has hundreds of chapters.
+fn review_count_cache() -> &'static CountCache {
+    static CACHE: std::sync::OnceLock<CountCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The review's `source -> output` unit counts of every chapter (PySide6's sidebar counter).
+fn review_sidebar_counts(
+    source_path: &str,
+    output_folder: &str,
+    chapters: &[glossarion_core::progress::ChapterProgress],
+) -> Vec<(usize, usize)> {
+    let cache = review_count_cache();
+    let cached = |key: &str, stamp: (u128, u64)| -> Option<usize> {
+        let map = cache.lock().ok()?;
+        map.get(key).filter(|(s, _)| *s == stamp).map(|(_, n)| *n)
+    };
+    let store = |key: String, stamp: (u128, u64), n: usize| {
+        if let Ok(mut map) = cache.lock() {
+            map.insert(key, (stamp, n));
+        }
+    };
+    let epub = Path::new(source_path);
+    let epub_stamp = if epub.is_file() { file_stamp(epub) } else { None };
+    let mut source_counts: Vec<Option<usize>> = vec![None; chapters.len()];
+    let mut from_epub: Vec<usize> = Vec::new();
+    for (i, ch) in chapters.iter().enumerate() {
+        let direct = Path::new(&ch.source_href);
+        if !ch.source_href.is_empty() && direct.is_file() {
+            if let Some(stamp) = file_stamp(direct) {
+                let key = format!("s|{}", ch.source_href);
+                source_counts[i] = Some(cached(&key, stamp).unwrap_or_else(|| {
+                    let n = std::fs::read_to_string(direct)
+                        .map(|h| glossarion_qa::review_source_unit_count(&h))
+                        .unwrap_or(0);
+                    store(key, stamp, n);
+                    n
+                }));
+            }
+        } else if let Some(stamp) = epub_stamp {
+            let key = format!("e|{source_path}|{}", ch.source_href);
+            match cached(&key, stamp) {
+                Some(n) => source_counts[i] = Some(n),
+                None => from_epub.push(i),
+            }
+        }
+    }
+    if let (Some(stamp), false) = (epub_stamp, from_epub.is_empty()) {
+        let hrefs: Vec<&str> = from_epub.iter().map(|&i| chapters[i].source_href.as_str()).collect();
+        let htmls = glossarion_core::epub::read_epub_chapters_html(epub, &hrefs);
+        for (&i, html) in from_epub.iter().zip(htmls) {
+            let n = html.map(|h| glossarion_qa::review_source_unit_count(&h)).unwrap_or(0);
+            store(format!("e|{source_path}|{}", chapters[i].source_href), stamp, n);
+            source_counts[i] = Some(n);
+        }
+    }
+    chapters
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let target = chapter_output_path(output_folder, ch)
+                .and_then(|p| {
+                    let stamp = file_stamp(&p)?;
+                    let key = format!("t|{}", p.display());
+                    Some(cached(&key, stamp).unwrap_or_else(|| {
+                        let n = std::fs::read_to_string(&p)
+                            .map(|h| glossarion_qa::review_target_unit_count(&h))
+                            .unwrap_or(0);
+                        store(key, stamp, n);
+                        n
+                    }))
+                })
+                .unwrap_or(0);
+            (source_counts[i].unwrap_or(0), target)
+        })
+        .collect()
+}
+
+/// The review label of every chapter: `[OPF position] Ch.chapter |` numbers as PySide6's
+/// `_review_label_from_metadata` computes them (the chapter number from the source file name, else
+/// the output file name, never going back once positive).
+fn review_chapter_numbers(chapters: &[glossarion_core::progress::ChapterProgress]) -> Vec<(usize, u64)> {
+    let raw: Vec<u64> = chapters
+        .iter()
+        .map(|ch| match chapter_number_from_name(&ch.source_href) {
+            0 => chapter_number_from_name(&ch.output_file),
+            n => n,
+        })
+        .collect();
+    let numbers = nonreset_chapter_display_numbers(&raw);
+    chapters
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let position = if ch.spine_index >= 0 { ch.spine_index as usize + 1 } else { i + 1 };
+            (position, numbers[i])
+        })
+        .collect()
+}
+
+/// The tag of a review tag label (`h2(2)` -> `h2`, `text(3)` -> `untagged-text`).
+fn review_label_tag(label: &str) -> &str {
+    let tag = label.split('(').next().unwrap_or("").trim();
+    if tag == "text" {
+        "untagged-text"
+    } else {
+        tag
+    }
+}
+
+/// PySide6's `_tag_mismatch_status` for a row whose source and output tags differ: p <-> li is
+/// green, a heading level change and a heading <-> paragraph change are yellow, anything else is a
+/// red "tag mismatch". `None` when the tags match or a side has no tag.
+fn review_tag_mismatch_status(
+    source_label: &str,
+    target_label: &str,
+) -> Option<(&'static str, &'static str)> {
+    let (s, t) = (review_label_tag(source_label), review_label_tag(target_label));
+    if s.is_empty() || t.is_empty() || s == t {
+        return None;
+    }
+    let heading = |x: &str| matches!(x, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+    let block = |x: &str| matches!(x, "p" | "li");
+    Some(if block(s) && block(t) {
+        ("green", "paragraph/list-item text unit")
+    } else if heading(s) && heading(t) {
+        ("yellow", "heading level changed")
+    } else if (heading(s) && block(t)) || (block(s) && heading(t)) {
+        ("yellow", "heading/paragraph tag changed")
+    } else {
+        ("red", "tag mismatch")
+    })
+}
+
 fn build_sdlxliff_piece_with_key(
     st: &AppState,
     folder: &str,
@@ -1514,10 +1730,16 @@ fn build_sdlxliff_piece_with_key(
         .and_then(|k| chapters.iter().position(|c| c.key == k))
         .unwrap_or(index);
     let mut pieces = Vec::with_capacity(chapters.len());
+    let counts = review_sidebar_counts(&book.source_path, &book.output_folder, &chapters);
+    let numbers = review_chapter_numbers(&chapters);
     for (idx, ch) in chapters.iter().enumerate() {
+        let (source_count, target_count) = counts[idx];
+        let (position, chapter) = numbers[idx];
         pieces.push(json!({
             "index": idx,
             "label": ch.title,
+            // PySide6's chapter list entry: `[NNN] Ch.N | source units -> output units`
+            "sidebar_label": review_sidebar_label(position, chapter, source_count, target_count),
             "header": ch.title,
             "output_name": Path::new(&ch.output_file)
                 .file_name()
@@ -1528,8 +1750,8 @@ fn build_sdlxliff_piece_with_key(
             "red_count": if ch.qa_failed { ch.qa_issues.len() } else { 0 },
             "yellow_count": 0,
             "purple_count": 0,
-            "source_count": 0,
-            "target_count": 0,
+            "source_count": source_count,
+            "target_count": target_count,
             "completed": ch.is_done(),
         }));
     }
@@ -1566,8 +1788,19 @@ fn build_sdlxliff_piece_with_key(
                 red_count += 1;
                 ("red", "dropped / empty translation".into())
             } else if s_len == 0 && t_len > 0 {
-                yellow_count += 1;
-                ("yellow", "extra translated paragraph".into())
+                // PySide6's `_row_status`: a row with only one side is red "dropped/added"
+                red_count += 1;
+                ("red", "dropped/added".into())
+            } else if let Some((status, reason)) =
+                review_tag_mismatch_status(&p.source_tag_label, &p.target_tag_label)
+            {
+                // PySide6's `_tag_mismatch_status` (it overrides the text checks)
+                if status == "red" {
+                    red_count += 1;
+                } else if status == "yellow" {
+                    yellow_count += 1;
+                }
+                (status, reason.to_string())
             } else if s_len > 0 {
                 let ratio = t_len as f64 / s_len as f64;
                 let density_off = (s_len < 12 && t_len > 180)
@@ -1647,18 +1880,19 @@ fn build_sdlxliff_piece_with_key(
     } else {
         "green"
     };
-    let target_count = diff
-        .paragraphs
-        .iter()
-        .filter(|p| !p.translation.is_empty())
-        .count();
+    let (source_count, target_count) = (diff.source_unit_count, diff.target_unit_count);
+    let sidebar_label = {
+        let (position, chapter) = review_chapter_numbers(&chapters)[active_idx];
+        review_sidebar_label(position, chapter, source_count, target_count)
+    };
     if let Some(entry) = pieces.get_mut(active_idx) {
         entry["status_color"] = json!(status_color);
         entry["red_count"] = json!(red_count);
         entry["yellow_count"] = json!(yellow_count);
         entry["purple_count"] = json!(purple_count);
-        entry["source_count"] = json!(diff.paragraphs.len());
+        entry["source_count"] = json!(source_count);
         entry["target_count"] = json!(target_count);
+        entry["sidebar_label"] = json!(sidebar_label);
     }
     let notepad_text = diff
         .paragraphs
@@ -1679,8 +1913,9 @@ fn build_sdlxliff_piece_with_key(
         "red_count": red_count,
         "yellow_count": yellow_count,
         "purple_count": purple_count,
-        "source_count": diff.paragraphs.len(),
+        "source_count": source_count,
         "target_count": target_count,
+        "sidebar_label": sidebar_label,
         "completed": active.status == "completed",
         "output_path": diff.trans_path,
         "notepad_html": "",
@@ -2490,4 +2725,72 @@ async fn glossary_history_clear(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     Json(build_glossary_history_view(&st, raw_ref, None)).into_response()
+}
+
+#[cfg(test)]
+mod review_list_tests {
+    use super::*;
+
+    fn chapter(spine: i64, source_href: &str, output_file: &str) -> glossarion_core::progress::ChapterProgress {
+        serde_json::from_value(json!({
+            "book_id": "b", "key": spine.to_string(), "spine_index": spine, "title": "t", "subtitle": "",
+            "source_href": source_href, "output_file": output_file, "status": "completed", "model": "",
+            "chunks": 1, "qa_failed": false, "qa_issues": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn chapter_list_counter_matches_pyside6_for_chapter_386() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().to_string_lossy().into_owned();
+        // chapter 386 "请假条": the source <p> came back as <h2> + <p>, with leaked reasoning
+        // outside any tag in between (PySide6 shows "[001] Ch.386 | 2 -> 5")
+        let source = tmp.path().join("chapter386.xhtml");
+        std::fs::write(&source, "<html><body><h2>请假条</h2><p>请假一天，明天恢复正常更新！！！！</p></body></html>").unwrap();
+        std::fs::write(
+            tmp.path().join("response_chapter0386.html"),
+            "<html><body><h2>Leave Note</h2><p>Taking one day off \u{2014} normal updates resume tomorrow!!!!</p>\n\
+             Wait, I must output only the translated text.\n<h2>Leave Note</h2><p>Taking one day off, normal updates resume tomorrow!!!!</p></body></html>",
+        )
+        .unwrap();
+        let source2 = tmp.path().join("chapter387.xhtml");
+        std::fs::write(&source2, "<p>一</p><p>二</p><p>三</p>").unwrap();
+        std::fs::write(tmp.path().join("response_chapter0387.html"), "<p>One</p><p>Two</p><p>Three</p>").unwrap();
+        let chapters = vec![
+            chapter(0, &source.to_string_lossy(), "response_chapter0386.html"),
+            chapter(1, &source2.to_string_lossy(), "response_chapter0387.html"),
+        ];
+        let counts = review_sidebar_counts("", &out, &chapters);
+        assert_eq!(counts, vec![(2, 5), (3, 3)]);
+        // a second call is served from the cache and gives the same numbers
+        assert_eq!(review_sidebar_counts("", &out, &chapters), counts);
+        let numbers = review_chapter_numbers(&chapters);
+        assert_eq!(numbers, vec![(1, 386), (2, 387)]);
+        let labels: Vec<String> =
+            numbers.iter().zip(&counts).map(|(&(pos, ch), &(s, t))| review_sidebar_label(pos, ch, s, t)).collect();
+        assert_eq!(labels, vec!["[001] Ch.386 | 2 -> 5", "[002] Ch.387 | 3 -> 3"]);
+        // the output changes: the count follows the file
+        std::fs::write(tmp.path().join("response_chapter0387.html"), "<p>One</p><p>Two</p>").unwrap();
+        assert_eq!(review_sidebar_counts("", &out, &chapters)[1], (3, 2));
+    }
+
+    #[test]
+    fn chapter_numbers_never_go_back_once_positive() {
+        assert_eq!(nonreset_chapter_display_numbers(&[0, 0, 1, 2, 1, 2, 10]), vec![0, 0, 1, 2, 3, 4, 10]);
+        assert_eq!(chapter_number_from_name("OEBPS/Text/Section0012_v2.xhtml"), 2);
+        assert_eq!(chapter_number_from_name("cover.xhtml"), 0);
+        let chapters = vec![chapter(4, "cover.xhtml", "response_cover.html"), chapter(-1, "x/ch7.html", "")];
+        assert_eq!(review_chapter_numbers(&chapters), vec![(5, 0), (2, 7)]);
+    }
+
+    #[test]
+    fn tag_mismatch_status_follows_pyside6() {
+        assert_eq!(review_tag_mismatch_status("p", "h2(2)"), Some(("yellow", "heading/paragraph tag changed")));
+        assert_eq!(review_tag_mismatch_status("h1", "h2"), Some(("yellow", "heading level changed")));
+        assert_eq!(review_tag_mismatch_status("p(3)", "li(3)"), Some(("green", "paragraph/list-item text unit")));
+        assert_eq!(review_tag_mismatch_status("p", "div"), Some(("red", "tag mismatch")));
+        assert_eq!(review_tag_mismatch_status("p", "p(2)"), None);
+        assert_eq!(review_tag_mismatch_status("", "h2(2)"), None);
+    }
 }
