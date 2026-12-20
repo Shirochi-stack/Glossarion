@@ -24,6 +24,10 @@ pub use crate::gender_tracking::tracker_key;
 pub const CONFIG_ENABLE: &str = "glossary_description_tracker";
 pub const CONFIG_MODE: &str = "glossary_description_tracker_mode";
 pub const CONFIG_CUSTOM_TYPES: &str = "glossary_description_tracker_custom_types";
+/// "Max previous descriptions": how many earlier descriptions refinement and Generate profile get (the newest; -1 =
+/// all, 0 = none). It never limits what the tracker file keeps.
+pub const CONFIG_MAX: &str = "glossary_description_tracker_max";
+pub const DEFAULT_MAX: i64 = 3;
 pub const MODES: [&str; 3] = ["characters", "all", "custom"];
 pub const DEFAULT_MODE: &str = "characters";
 pub const TRACKER_SUFFIX: &str = "_description_tracker.json";
@@ -85,6 +89,32 @@ impl TrackerSettings {
         let mode = if MODES.contains(&mode.as_str()) { mode } else { DEFAULT_MODE.to_string() };
         Self { enabled: truthy(cfg.get(CONFIG_ENABLE)), mode, custom_types: type_list(cfg.get(CONFIG_CUSTOM_TYPES)) }
     }
+}
+
+/// "Max previous descriptions" of a config map: how many earlier descriptions of an entry refinement and
+/// Interactive Images Generate profile get (-1 = all, 0 = none; unset or unreadable = [`DEFAULT_MAX`]; PySide6
+/// `max_previous`).
+pub fn max_previous(cfg: &Map<String, Value>) -> i64 {
+    let number = match cfg.get(CONFIG_MAX) {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match number {
+        Some(n) if n < 0 => -1,
+        Some(n) => n,
+        None => DEFAULT_MAX,
+    }
+}
+
+/// The newest `limit` of `items` (oldest first, so the last ones), still oldest first; a negative `limit` keeps
+/// them all, 0 none (PySide6 `newest`).
+pub fn newest(mut items: Vec<String>, limit: i64) -> Vec<String> {
+    if limit < 0 {
+        return items;
+    }
+    let keep = (limit as usize).min(items.len());
+    items.split_off(items.len() - keep)
 }
 
 /// `X_glossary.csv` -> `X_description_tracker.json`; `glossary.*` -> `description_tracker.json`.
@@ -241,9 +271,10 @@ pub fn previous_descriptions(tracker: &Value, raw_name: &str, current: &str) -> 
     out
 }
 
-/// The `previous_descriptions` cell of a row: its earlier descriptions joined with `" | "`.
-pub fn refinement_cell(tracker: &Value, raw_name: &str, current: &str) -> String {
-    previous_descriptions(tracker, raw_name, current).join(SEPARATOR)
+/// The `previous_descriptions` cell of a row: its newest `limit` earlier descriptions ([`max_previous`], oldest
+/// first) joined with `" | "`.
+pub fn refinement_cell(tracker: &Value, raw_name: &str, current: &str, limit: i64) -> String {
+    newest(previous_descriptions(tracker, raw_name, current), limit).join(SEPARATOR)
 }
 
 /// True when the tracker keeps any earlier description (PySide6 `has_entries`).
@@ -364,7 +395,35 @@ mod tests {
         let prev = previous_descriptions(&t, "mira", "a young mage");
         assert_eq!(prev.len(), MAX_PREVIOUS);
         assert_eq!(prev[0], "text 2");
-        assert_eq!(refinement_cell(&t, "Mira", "text 9").split(SEPARATOR).count(), MAX_PREVIOUS - 1);
+        assert_eq!(refinement_cell(&t, "Mira", "text 9", -1).split(SEPARATOR).count(), MAX_PREVIOUS - 1);
+    }
+
+    #[test]
+    fn max_previous_and_the_newest_n() {
+        assert_eq!(CONFIG_MAX, "glossary_description_tracker_max");
+        assert_eq!(max_previous(&Map::new()), DEFAULT_MAX);
+        assert_eq!(DEFAULT_MAX, 3);
+        let cfg = |v: Value| json!({ CONFIG_MAX: v }).as_object().unwrap().clone();
+        assert_eq!(max_previous(&cfg(json!(-1))), -1);
+        assert_eq!(max_previous(&cfg(json!(-7))), -1);
+        assert_eq!(max_previous(&cfg(json!(0))), 0);
+        assert_eq!(max_previous(&cfg(json!("5"))), 5);
+        assert_eq!(max_previous(&cfg(json!("x"))), DEFAULT_MAX);
+        let five: Vec<String> = ["one", "two", "three", "four", "five"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(newest(five.clone(), 3), vec!["three", "four", "five"]);
+        assert_eq!(newest(five.clone(), -1), five);
+        assert!(newest(five.clone(), 0).is_empty());
+        assert_eq!(newest(five.clone(), 9), five);
+        // the cell takes the newest N of the five kept, oldest first; the tracker keeps all five
+        let mut t = empty_tracker();
+        let mira = row("Mira", "character", "a young mage");
+        for text in &five {
+            record_previous(&mut t, &mira, text, "dedup", None);
+        }
+        assert_eq!(refinement_cell(&t, "Mira", "a young mage", 3), "three | four | five");
+        assert_eq!(refinement_cell(&t, "Mira", "a young mage", -1), "one | two | three | four | five");
+        assert_eq!(refinement_cell(&t, "Mira", "a young mage", 0), "");
+        assert_eq!(previous_descriptions(&t, "Mira", "a young mage").len(), 5);
     }
 
     #[test]

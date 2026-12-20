@@ -20,6 +20,7 @@ iso = _RT.iso
 TOGGLE = "glossary_description_tracker"
 MODE = "glossary_description_tracker_mode"
 CUSTOM = "glossary_description_tracker_custom_types"
+MAX = "glossary_description_tracker_max"
 ANCHOR = "glossary_refinement_reopen_on_source_change"
 
 
@@ -28,7 +29,9 @@ def test_schema_rows_defaults_and_labels():
     assert schema.spec(TOGGLE).label == "Description tracker" and schema.effective_default(TOGGLE) is False
     assert schema.effective_default(MODE) == "characters"
     assert schema.effective_default(CUSTOM) == []
-    for key in (TOGGLE, MODE, CUSTOM):
+    assert schema.spec(MAX).label == "Max previous descriptions" and schema.effective_default(MAX) == 3
+    assert schema.spec(MAX).type == "int" and schema.spec(MAX).tooltip.endswith("-1 = all. Default 3.")
+    for key in (TOGGLE, MODE, CUSTOM, MAX):
         assert schema.spec(key).section == "glossary.refinement", key
 
 
@@ -48,13 +51,15 @@ def test_refinement_tab_places_the_rows_and_locks_them_with_the_toggle(iso, tmp_
         tab.did_show()
         keys = tab.keys()
         at = keys.index(ANCHOR)
-        assert keys[at + 1:at + 4] == [TOGGLE, MODE, CUSTOM]
+        assert keys[at + 1:at + 5] == [TOGGLE, MODE, CUSTOM, MAX]
         assert isinstance(tab.page.tiles[CUSTOM], EntryTypePickerTile)
-        for key in (MODE, CUSTOM):
+        # Max previous descriptions: a number tile that goes down to -1 (all)
+        assert tab.page.tiles[MAX].bounds()[0] == -1
+        for key in (MODE, CUSTOM, MAX):
             assert tab.page.tiles[key].lock_reason == "Turn on Description tracker first"
         store.set(TOGGLE, True)
         await _RT._settle()
-        for key in (MODE, CUSTOM):
+        for key in (MODE, CUSTOM, MAX):
             tab.page.tiles[key].refresh(push=False)
             assert not tab.page.tiles[key].lock_reason
         tab.dispose()

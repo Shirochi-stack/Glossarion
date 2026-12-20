@@ -665,13 +665,15 @@ REWIRE_SPANS = (
     (1913, 1912, 29), (1915, 1914, 11),
     (1934, 1933, 2),  # Relations Tracker + Minimal Include Relations Column
     (1941, 1940, 6),  # Relations Tracker
+    # 2026-12-20 the Glossary Settings sheet has no spin box rule (Max previous descriptions stays native)
+    (2171, 2183, 1),
     (2371, 2371, 1), (2380, 2380, 1),  # ... the tab loop builds each tab through that helper
     (2454, 2453, 1),  # Minimal Include Relations Column
     (2461, 2460, 1),  # Relations Tracker
     (2524, 2523, 3),  # Minimal Include Relations Column
     (2538, 2537, 3),  # Relations Tracker
     (2599, 2607, 1),  # the refinement type-list read is _checked_glossary_refinement_types (placeholder links)
-    (2626, 2625, 8),  # 2026-12-20 Description tracker: Save All Settings writes its three keys
+    (2626, 2625, 11),  # 2026-12-20 Description tracker: Save All Settings writes its three keys + its maximum
     (2805, 2805, 3),  # ... and marks the window complete once it is built to the end
     (2845, 2850, 1), (2891, 2893, 1), (2963, 2965, 4), (2967, 2977, 1), (2993, 2994, 3), (3093, 3093, 6),
     (3106, 3106, 0),  # the stray second "Additional fields to extract" label (it floated over the box) is gone
@@ -707,7 +709,7 @@ REWIRE_SPANS = (
     (7072, 7071, 119),  # Relations Tracker
     # placeholder links: Single Pass Header Prompt and its hint, glossary refinement line and prompts
     (7200, 7199, 1), (7249, 7248, 1),
-    (7326, 7325, 30),  # 2026-12-20 Description tracker toggle + its entry-types row on the Refinement tab
+    (7326, 7325, 55),  # 2026-12-20 Description tracker toggle + its entry-types row + Max previous descriptions
     # owner 2026-12-13 (surnames off for new users): {surname_tracking_instruction} on the refinement line + tooltip
     # (2026-12-17: + {relations_linking_instruction}, while the Relations Tracker is on)
     (7470, 7470, 1), (7483, 7482, 4),

@@ -39,6 +39,32 @@ def test_entries_get_previous_descriptions_only_with_the_tracker_on(tmp_path):
     assert mira[core.PREVIOUS_DESCRIPTIONS_KEY] == ['a child']
 
 
+def test_max_previous_descriptions_limits_what_generate_profile_gets(tmp_path, monkeypatch):
+    monkeypatch.delenv(dt.ENV_MAX, raising=False)
+    out = _book(tmp_path, chapters=1)
+    path = _seed(out, 'mira_raw', 'one', 'two', 'three', 'four', 'five')
+
+    def previous(**extra):
+        entries = core.load_glossary_entries(str(out), path=str(out / 'glossary.csv'),
+                                             config={'glossary_description_tracker': True, **extra})
+        return next(e for e in entries if e['raw_name'] == 'mira_raw').get(core.PREVIOUS_DESCRIPTIONS_KEY)
+
+    # the newest N, still oldest first; unset = 3
+    assert previous() == ['three', 'four', 'five']
+    assert previous(glossary_description_tracker_max=3) == ['three', 'four', 'five']
+    assert previous(glossary_description_tracker_max=-1) == ['one', 'two', 'three', 'four', 'five']
+    assert previous(glossary_description_tracker_max=0) is None
+    assert previous(glossary_description_tracker_max=9) == ['one', 'two', 'three', 'four', 'five']
+    # the tracker file still keeps all five
+    assert dt.previous_descriptions(dt.load_tracker(path), 'mira_raw', 'x') == ['one', 'two', 'three', 'four', 'five']
+    # and the profile text carries just those
+    entries = core.load_glossary_entries(str(out), path=str(out / 'glossary.csv'),
+                                         config={'glossary_description_tracker': True})
+    mira = next(e for e in entries if e['raw_name'] == 'mira_raw')
+    text = core.profile_entry_text(entries, mira['translated_name'], core.settings_from_config({}))
+    assert text.endswith('| previous_descriptions: three | four | five')
+
+
 def test_profile_entry_text_adds_the_column_and_the_card_text_stays():
     settings = core.settings_from_config({})
     entries = [{'type': 'character', 'raw_name': 'm', 'translated_name': 'Mira', 'description': 'a young mage',

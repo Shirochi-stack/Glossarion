@@ -7284,6 +7284,30 @@ _DESCRIPTION_TRACKER_PAIRS = [
 _DESCRIPTION_TRACKER_ROWS = {"src/run_env.py": _DESCRIPTION_TRACKER_PAIRS,
                              "src/translator_gui.py": _DESCRIPTION_TRACKER_PAIRS}
 
+
+# 2026-12-20 Max previous descriptions (glossary_description_tracker_max / GLOSSARY_DESCRIPTION_TRACKER_MAX, 3): its
+# env row goes right after the Description tracker's custom-types row (applied after the rows above; a no-op where
+# it exists).
+def _description_tracker_max_pairs(indent, dict_style, follower):
+    pad = " " * indent
+    custom = ("GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES",
+              "','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])")
+    new = ("GLOSSARY_DESCRIPTION_TRACKER_MAX", "str(self.config.get('glossary_description_tracker_max', 3))")
+
+    def line(name, value):
+        return f"{pad}'{name}': {value},\n" if dict_style else f"{pad}('{name}', {value}),\n"
+
+    return (line(*custom) + pad + follower, line(*custom) + line(*new) + pad + follower)
+
+
+_DESCRIPTION_TRACKER_MAX_PAIRS = [
+    _description_tracker_max_pairs(12, True, "'APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_max_pairs(12, False, "('APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_max_pairs(16, False, "('GLOSSARY_DISABLE_HONORIFICS_FILTER'"),
+]
+_DESCRIPTION_TRACKER_MAX_ROWS = {"src/run_env.py": _DESCRIPTION_TRACKER_MAX_PAIRS,
+                                 "src/translator_gui.py": _DESCRIPTION_TRACKER_MAX_PAIRS}
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9239,6 +9263,14 @@ APPROVED = (
                 "[]): the descriptions dedup, merges and refinement replace are kept in a *_description_tracker.json "
                 "sidecar; refinement gets them as a previous_descriptions column, Generate profile in its context",
         "source": _DESCRIPTION_TRACKER_ROWS,
+        "values": {},
+    },
+    {
+        "date": "2026-12-20",
+        "what": "New Glossary Refinement setting 'Max previous descriptions' (glossary_description_tracker_max / "
+                "GLOSSARY_DESCRIPTION_TRACKER_MAX, 3; -1 = all, 0 = none): how many of the Description tracker's "
+                "earlier descriptions (the newest) refinement and Generate profile get",
+        "source": _DESCRIPTION_TRACKER_MAX_ROWS,
         "values": {},
     },
 )

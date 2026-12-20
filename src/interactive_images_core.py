@@ -3531,14 +3531,31 @@ PRIOR_OBJECT_PROFILE_PROMPT = (
     'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
     'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
 
+#: a draft of the current default that never shipped ("appearance": "unspecified" written into the one JSON object):
+#: a stored copy of it gets the current default too
+DRAFT_OBJECT_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n'
+    '{glossary_entry}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Reply with only this JSON object, filled in:\n'
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, write '
+    '"appearance": "unspecified" and still fill in "comment".\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+
 
 def upgrade_old_object_profile_prompt(text):
-    """A stored object profile prompt that is an earlier default (:data:`PRIOR_OBJECT_PROFILE_PROMPT`, line endings
-    and trailing whitespace ignored) becomes the current default; any text the user edited stays as it is."""
+    """A stored object profile prompt that is an earlier default (:data:`PRIOR_OBJECT_PROFILE_PROMPT` or
+    :data:`DRAFT_OBJECT_PROFILE_PROMPT`, line endings and trailing whitespace ignored) becomes the current default;
+    any text the user edited stays as it is."""
     import prompt_defaults as pd
 
     norm = '\n'.join(line.rstrip() for line in str(text).replace('\r\n', '\n').strip().split('\n'))
-    return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT if norm == PRIOR_OBJECT_PROFILE_PROMPT else text
+    if norm in (PRIOR_OBJECT_PROFILE_PROMPT, DRAFT_OBJECT_PROFILE_PROMPT):
+        return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
+    return text
 
 
 #: the reference-art default before the ``{reference_list}`` line
@@ -5700,8 +5717,9 @@ def glossary_resolver(config):
 
 def attach_previous_descriptions(entries, glossary_path, config=None):
     """With the Description tracker on (``config``, else the environment), each entry the tracker beside
-    ``glossary_path`` kept earlier descriptions of gets them under :data:`PREVIOUS_DESCRIPTIONS_KEY` (oldest first,
-    never its current description). ``entries`` are changed in place; returns how many got any."""
+    ``glossary_path`` kept earlier descriptions of gets them under :data:`PREVIOUS_DESCRIPTIONS_KEY` (the newest
+    "Max previous descriptions" of them, oldest first, never its current description). ``entries`` are changed in
+    place; returns how many got any."""
     if not glossary_path or not entries:
         return 0
     try:
@@ -5709,15 +5727,16 @@ def attach_previous_descriptions(entries, glossary_path, config=None):
     except Exception:
         return 0
     settings = dict(config) if hasattr(config, 'keys') else None
-    if not dt.tracking_enabled(settings):
+    limit = dt.max_previous(settings)
+    if not dt.tracking_enabled(settings) or limit == 0:
         return 0
     tracker = dt.load_tracker(dt.tracker_path_for_glossary(str(glossary_path)))
     count = 0
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        previous = dt.previous_descriptions(tracker, entry.get('raw_name') or entry.get('translated_name'),
-                                            entry.get('description') or '')
+        previous = dt.newest(dt.previous_descriptions(tracker, entry.get('raw_name') or entry.get('translated_name'),
+                                                      entry.get('description') or ''), limit)
         if previous:
             entry[PREVIOUS_DESCRIPTIONS_KEY] = previous
             count += 1

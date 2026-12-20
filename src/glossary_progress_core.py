@@ -3323,6 +3323,7 @@ def run_manual_glossary_refinement(
         'GLOSSARY_DESCRIPTION_TRACKER': '1' if config.get('glossary_description_tracker', False) else '0',
         'GLOSSARY_DESCRIPTION_TRACKER_MODE': config.get('glossary_description_tracker_mode', 'characters'),
         'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(config.get('glossary_description_tracker_custom_types', []) or []),
+        'GLOSSARY_DESCRIPTION_TRACKER_MAX': str(config.get('glossary_description_tracker_max', 3)),
         'GLOSSARY_OUTPUT_LEGACY_JSON': '1' if config.get('glossary_output_legacy_json', False) else '0',
     }
     # The current Output Token Limit / compression factor, set at run start as a glossary

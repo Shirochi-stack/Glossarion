@@ -221,7 +221,7 @@ def test_the_object_profile_prompt_is_an_editable_prompt_with_the_owner_default(
             import prompt_defaults
 
             text = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
-            assert len(text) == 690 and text.startswith("Describe how {character_name} looks, for an illustrator.")
+            assert len(text) == 720 and text.startswith("Describe how {character_name} looks, for an illustrator.")
             assert screen.profiles.builtin_texts("Default")["object_profile"] == text
             assert screen.profiles.texts["object_profile"] == text
             assert screen._stage("object_profile", "My object {character_name}") is None

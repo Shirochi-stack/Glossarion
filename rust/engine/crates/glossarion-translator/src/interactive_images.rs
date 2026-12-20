@@ -278,8 +278,21 @@ pub const OLD_OBJECT_REFERENCE_PROMPT: &str = concat!(
 /// The profile of a glossary entry that is not a character (its entry type has no gender field): what it looks
 /// like, from the passages that mention it. A reply whose "appearance" is "unspecified" marks the entry "Not a
 /// visible thing" and keeps its "comment" (PySide6 `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the owner's
-/// 690 character text of 2026-12-20 verbatim).
+/// 720 character text of 2026-12-20 verbatim).
 pub const DEFAULT_OBJECT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
+    "{glossary_entry}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n",
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+);
+
+/// A draft of the current default that never shipped (690 characters: "appearance": "unspecified" written into the
+/// one JSON object); a stored copy of it becomes the current default too (PySide6 `DRAFT_OBJECT_PROFILE_PROMPT`).
+pub const DRAFT_OBJECT_PROFILE_PROMPT: &str = concat!(
     "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
     "{glossary_entry}\n",
     "Passages from the novel that mention {character_name}:\n",
@@ -693,11 +706,13 @@ pub fn coerce_type_list(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-/// True when `text` is [`PRIOR_OBJECT_PROFILE_PROMPT`] with CRLF / trailing whitespace differences only.
+/// True when `text` is [`PRIOR_OBJECT_PROFILE_PROMPT`] or [`DRAFT_OBJECT_PROFILE_PROMPT`] with CRLF / trailing
+/// whitespace differences only.
 fn is_prior_object_profile_prompt(text: &str) -> bool {
     let unix = text.replace("\r\n", "\n");
     let lines: Vec<&str> = unix.trim().split('\n').map(str::trim_end).collect();
-    lines.join("\n") == PRIOR_OBJECT_PROFILE_PROMPT
+    let norm = lines.join("\n");
+    norm == PRIOR_OBJECT_PROFILE_PROMPT || norm == DRAFT_OBJECT_PROFILE_PROMPT
 }
 
 pub fn upgrade_prompt(key: &str, text: String) -> String {
@@ -2266,18 +2281,21 @@ impl GEntry {
 /// The book's Relations Tracker (`relations_tracker.json` beside `glossary.csv`) while relations
 /// tracking (`glossary_enable_relations_tracker`) is on; None otherwise.
 /// With the Description tracker on (`cfg`), each entry the tracker beside the book's glossary kept earlier
-/// descriptions of gets them in `previous` (oldest first, never its current description). Returns how many got any
+/// descriptions of gets the newest "Max previous descriptions" of them in `previous` (oldest first, never its
+/// current description). Returns how many got any
 /// (PySide6 `attach_previous_descriptions`).
 pub fn attach_previous_descriptions(entries: &mut [GEntry], cfg: &Map<String, Value>, out_dir: &Path) -> usize {
     use glossarion_core::description_tracker as dt;
-    if entries.is_empty() || !dt::TrackerSettings::from_map(cfg).enabled {
+    // "Max previous descriptions": the newest N (0 = none)
+    let limit = dt::max_previous(cfg);
+    if entries.is_empty() || !dt::TrackerSettings::from_map(cfg).enabled || limit == 0 {
         return 0;
     }
     let tracker = dt::load_tracker(&dt::tracker_path_for_glossary(&out_dir.join("glossary.csv")));
     let mut count = 0;
     for e in entries.iter_mut() {
         let name = if e.raw.trim().is_empty() { &e.translated } else { &e.raw };
-        e.previous = dt::previous_descriptions(&tracker, name, &e.description);
+        e.previous = dt::newest(dt::previous_descriptions(&tracker, name, &e.description), limit);
         if !e.previous.is_empty() {
             count += 1;
         }
@@ -9264,6 +9282,9 @@ mod tests {
         assert_eq!(upgrade_prompt(key, crlf), DEFAULT_OBJECT_PROFILE_PROMPT);
         let edited = format!("{PRIOR_OBJECT_PROFILE_PROMPT}\nMine.");
         assert_eq!(upgrade_prompt(key, edited.clone()), edited);
+        // the 690 character draft that never shipped upgrades too
+        assert_eq!(upgrade_prompt(key, DRAFT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
+        assert_eq!(upgrade_prompt(key, DEFAULT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
     }
 
     #[test]
@@ -9298,6 +9319,40 @@ mod tests {
         let on = json!({"glossary_description_tracker": true});
         assert_eq!(attach_previous_descriptions(&mut rows, on.as_object().unwrap(), tmp.path()), 1);
         assert_eq!(rows[0].previous, vec!["a child"]);
+    }
+
+    #[test]
+    fn generate_profile_gets_the_newest_max_previous_descriptions() {
+        // PySide6 test_max_previous_descriptions_limits_what_generate_profile_gets: 5 kept, -1 / 0 / 3 (unset = 3)
+        use glossarion_core::description_tracker as dt;
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join("glossary.csv");
+        let row = dt::TrackedRow { raw_name: "m".into(), translated_name: "Mira".into(), kind: "character".into(), description: "a young mage".into() };
+        let mut tracker = dt::empty_tracker();
+        for text in ["one", "two", "three", "four", "five"] {
+            dt::record_previous(&mut tracker, &row, text, "dedup", None);
+        }
+        dt::write_tracker(&dt::tracker_path_for_glossary(&g), &mut tracker).unwrap();
+        let previous = |max: Option<i64>| -> Vec<String> {
+            let mut cfg = json!({"glossary_description_tracker": true});
+            if let Some(m) = max {
+                cfg["glossary_description_tracker_max"] = json!(m);
+            }
+            let mut rows = vec![entry("character", "Mira", "m", "female", "a young mage")];
+            attach_previous_descriptions(&mut rows, cfg.as_object().unwrap(), tmp.path());
+            rows.remove(0).previous
+        };
+        assert_eq!(previous(None), vec!["three", "four", "five"]);
+        assert_eq!(previous(Some(3)), vec!["three", "four", "five"]);
+        assert_eq!(previous(Some(-1)), vec!["one", "two", "three", "four", "five"]);
+        assert!(previous(Some(0)).is_empty());
+        // the profile text carries just those; the tracker file keeps all five
+        let s = Settings::from_map(&Map::new());
+        let mut mira = entry("character", "Mira", "m", "female", "a young mage");
+        mira.previous = previous(None);
+        assert_eq!(profile_entry_text(&[mira], "Mira", &s), "Mira: a young mage | previous_descriptions: three | four | five");
+        let kept = dt::load_tracker(&dt::tracker_path_for_glossary(&g));
+        assert_eq!(dt::previous_descriptions(&kept, "m", "a young mage").len(), 5);
     }
 
     #[test]
@@ -10560,11 +10615,12 @@ mod tests {
             "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}"
         );
         assert_eq!(OLD_OBJECT_REFERENCE_PROMPT.chars().count(), 285);
-        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 690);
+        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 720);
+        assert_eq!(DRAFT_OBJECT_PROFILE_PROMPT.chars().count(), 690);
         assert_eq!(PRIOR_OBJECT_PROFILE_PROMPT.chars().count(), 675);
         assert_eq!(
             DEFAULT_OBJECT_PROFILE_PROMPT,
-            "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n{passages}\nReply with only this JSON object, filled in:\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\nIf {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, write \"appearance\": \"unspecified\" and still fill in \"comment\".\nKeep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+            "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n{passages}\nReply with only this JSON object, filled in:\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\nIf {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\nKeep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
         );
         let s = Settings::default();
         assert_eq!(s.object_reference_prompt, DEFAULT_OBJECT_REFERENCE_PROMPT);
@@ -11198,7 +11254,11 @@ mod tests {
         let text = object_profile_request_text(&s, "Silver Key", "Silver Key: a key", &["The silver key shone.".into(), "She took the key.".into()]);
         assert!(text.starts_with("Describe how Silver Key looks, for an illustrator. It is an object, not a person.\nSilver Key: a key\n"));
         assert!(text.contains("\nSilver Key: a key\nPassages from the novel that mention Silver Key:\nThe silver key shone.\nShe took the key.\nReply with only this JSON object"));
-        assert!(text.contains("If Silver Key is not something that can be seen") && text.contains("still fill in \"comment\""));
+        // the not-visible line goes verbatim, its JSON braces kept as written (only known {names} are filled)
+        assert!(text.contains(
+            "\nIf Silver Key is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\n"
+        ));
+        assert!(text.contains("\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n"));
         let bare = object_profile_request_text(&s, "Silver Key", "", &[]);
         assert!(!bare.contains("Silver Key: a key") && bare.contains("not a person.\nPassages from the novel"));
     }

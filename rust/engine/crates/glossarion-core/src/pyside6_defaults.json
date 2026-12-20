@@ -324,6 +324,7 @@
     "glossary_custom_stop_sequences": "",
     "glossary_description_tracker": false,
     "glossary_description_tracker_custom_types": [],
+    "glossary_description_tracker_max": 3,
     "glossary_description_tracker_mode": "characters",
     "glossary_disable_honorifics_filter": false,
     "glossary_duplicate_algorithm": "auto",

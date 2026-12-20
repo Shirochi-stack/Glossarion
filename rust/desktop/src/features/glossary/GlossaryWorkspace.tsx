@@ -90,6 +90,11 @@ export function GlossaryWorkspace() {
     () => (flat ?? []).find((m) => m.key === "glossary_description_tracker_custom_types"),
     [flat],
   );
+  // ... and its Max previous descriptions (the same number control as Settings › Glossary)
+  const descriptionMaxMeta = useMemo(
+    () => (flat ?? []).find((m) => m.key === "glossary_description_tracker_max"),
+    [flat],
+  );
   const [columnWidths, setColumnWidths] = useState<(number | null)[]>([null, null, null]);
   const columnsTemplate = gridTemplate(columnWidths);
   const startColumnResize = (index: number, e: ReactPointerEvent<HTMLSpanElement>) => {
@@ -1590,6 +1595,19 @@ export function GlossaryWorkspace() {
                   onChange={(v) => setValue("glossary_description_tracker_custom_types", v)}
                   locked={!config.glossary_description_tracker}
                 />
+              )}
+              {/* how many of the kept descriptions refinement and Generate profile get (the newest; -1 = all) */}
+              {descriptionMaxMeta && (
+                <div className="flex items-center justify-between gap-3" data-testid="description-tracker-max"
+                  title={descriptionMaxMeta.tooltip}>
+                  <div className="text-[12px] font-medium text-muted">{descriptionMaxMeta.label}</div>
+                  <SettingControl
+                    meta={descriptionMaxMeta}
+                    value={config.glossary_description_tracker_max ?? descriptionMaxMeta.default ?? 3}
+                    onChange={(v) => setValue("glossary_description_tracker_max", v)}
+                    locked={!config.glossary_description_tracker}
+                  />
+                </div>
               )}
             </div>
 

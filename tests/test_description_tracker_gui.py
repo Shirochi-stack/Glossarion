@@ -63,6 +63,43 @@ def test_the_toggle_and_its_entry_types_row_default_off_characters_and_save(gui,
         tab.deleteLater()
 
 
+def test_max_previous_descriptions_sits_under_the_toggle_greyed_with_it_and_saves(gui, monkeypatch):
+    from PySide6.QtWidgets import QSpinBox
+
+    gui.config['glossary_description_tracker_max'] = 5
+    tab = _open_tab(gui)
+    try:
+        spin = gui.glossary_description_tracker_max_spinbox
+        assert type(spin) is QSpinBox and spin.styleSheet() == ""     # the plain native spin box
+        assert (spin.minimum(), spin.value()) == (-1, 5)
+        assert "-1 = all. Default 3." in spin.toolTip()
+        row = tab.findChild(type(spin.parentWidget()), 'glossary_description_tracker_max_row')
+        assert row is spin.parentWidget()
+        # right under the toggle + entry-types row, in the same column
+        layout = tab.layout()
+        widgets = [layout.itemAt(i).widget() for i in range(layout.count())]
+        tracker_row = gui.glossary_description_tracker_checkbox.parentWidget()
+        assert widgets.index(row) == widgets.index(tracker_row) + 1
+        # greyed while the tracker is off, like the entry types
+        assert not row.isEnabled()
+        gui.glossary_description_tracker_checkbox.setChecked(True)
+        assert row.isEnabled()
+        spin.setValue(-1)
+        _save_callback(gui, tab, monkeypatch)()
+        assert saved(gui)['glossary_description_tracker_max'] == -1
+        spin.setValue(0)
+        _save_callback(gui, tab, monkeypatch)()
+        assert saved(gui)['glossary_description_tracker_max'] == 0
+    finally:
+        tab.deleteLater()
+
+
+def test_the_glossary_settings_sheet_has_no_spinbox_rule():
+    source = inspect.getsource(glossary_manager.GlossaryManagerMixin.glossary_manager)
+    sheet = source.split('global_stylesheet = """', 1)[1].split('"""', 1)[0]
+    assert "QSpinBox" not in sheet and "QDoubleSpinBox" not in sheet
+
+
 def test_the_not_visible_card_shows_the_comment(tmp_path):
     import os
 

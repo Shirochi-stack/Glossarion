@@ -166,6 +166,7 @@ TOGGLE_DEPENDENCIES = {
     "glossary_description_tracker_mode": ("glossary_description_tracker", "Turn on Description tracker first"),
     "glossary_description_tracker_custom_types": ("glossary_description_tracker",
                                                   "Turn on Description tracker first"),
+    "glossary_description_tracker_max": ("glossary_description_tracker", "Turn on Description tracker first"),
 }
 
 #: UI_SPEC §4.15 curated sections (U9): ``(id, title, home group, ((sub-heading, keys), ...))``.

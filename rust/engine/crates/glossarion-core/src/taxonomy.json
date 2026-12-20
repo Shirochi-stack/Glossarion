@@ -8046,6 +8046,28 @@
               "visible_rule": null
             },
             {
+              "key": "glossary_description_tracker_max",
+              "label": "Max previous descriptions",
+              "tooltip": "How many earlier descriptions of an entry refinement and Interactive Images Generate profile get, newest first kept. -1 = all. Default 3.",
+              "type": "int",
+              "widget": "int",
+              "managed_by": "",
+              "default": 3,
+              "choices": null,
+              "min": -1,
+              "max": 99,
+              "category": "extraction",
+              "subtab": "Glossary",
+              "section": "glossary.refinement",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "glossary_repetition_penalty",
               "label": "Repetition Penalty",
               "tooltip": "",

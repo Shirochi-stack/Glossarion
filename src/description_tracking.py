@@ -15,7 +15,8 @@ relations tracker's folder and stem rule):
 ``previous`` is oldest first, each distinct text once (whitespace and case ignored), never the entry's current
 description, at most :data:`MAX_PREVIOUS` texts. Glossary refinement sends them as an extra
 ``previous_descriptions`` column and Interactive Images "Generate profile" adds them to the entry's glossary text
-(data only; no added instruction sentences).
+(data only; no added instruction sentences), the newest "Max previous descriptions" of them
+(``glossary_description_tracker_max``, :func:`max_previous`).
 
 Pure stdlib at load (the Interactive Images core imports it inside its functions).
 """
@@ -31,13 +32,18 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 ENV_ENABLE = "GLOSSARY_DESCRIPTION_TRACKER"
 ENV_MODE = "GLOSSARY_DESCRIPTION_TRACKER_MODE"
 ENV_CUSTOM_TYPES = "GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES"
+ENV_MAX = "GLOSSARY_DESCRIPTION_TRACKER_MAX"
 
 CONFIG_ENABLE = "glossary_description_tracker"
 CONFIG_MODE = "glossary_description_tracker_mode"
 CONFIG_CUSTOM_TYPES = "glossary_description_tracker_custom_types"
+CONFIG_MAX = "glossary_description_tracker_max"
 
 MODES = ("characters", "all", "custom")
 DEFAULT_MODE = "characters"
+#: "Max previous descriptions": how many earlier descriptions refinement and Generate profile get (the newest;
+#: -1 = all, 0 = none). It never limits what the tracker file keeps.
+DEFAULT_MAX = 3
 
 TRACKER_SUFFIX = "_description_tracker.json"
 TRACKER_BASENAME = "description_tracker.json"
@@ -58,6 +64,7 @@ _CONFIG_FOR_ENV = {
     ENV_ENABLE: CONFIG_ENABLE,
     ENV_MODE: CONFIG_MODE,
     ENV_CUSTOM_TYPES: CONFIG_CUSTOM_TYPES,
+    ENV_MAX: CONFIG_MAX,
 }
 
 #: This process's lock for description trackers (one load -> modify -> write at a time).
@@ -89,6 +96,26 @@ def _truthy(value: Any) -> bool:
 
 def tracking_enabled(settings: Optional[Mapping[str, Any]] = None) -> bool:
     return _truthy(_setting(settings, ENV_ENABLE))
+
+
+def max_previous(settings: Optional[Mapping[str, Any]] = None) -> int:
+    """"Max previous descriptions": how many earlier descriptions of an entry refinement and Interactive Images
+    Generate profile get (-1 = all, 0 = none; unset or unreadable = :data:`DEFAULT_MAX`)."""
+    value = _setting(settings, ENV_MAX)
+    try:
+        number = int(str(value).strip()) if value is not None and not isinstance(value, bool) else DEFAULT_MAX
+    except (TypeError, ValueError):
+        return DEFAULT_MAX
+    return -1 if number < 0 else number
+
+
+def newest(items: Iterable[Any], limit: int) -> List[Any]:
+    """The newest ``limit`` of ``items`` (oldest first, so the last ones), still oldest first; a negative
+    ``limit`` keeps them all, 0 none."""
+    items = list(items or ())
+    if limit < 0:
+        return items
+    return items[-limit:] if limit else []
 
 
 def _type_list(value: Any) -> List[str]:
@@ -301,10 +328,12 @@ def previous_descriptions(tracker: Optional[Mapping[str, Any]], raw_name: Any, c
     return out
 
 
-def refinement_cell(tracker: Optional[Mapping[str, Any]], entry: Mapping[str, Any]) -> str:
-    """The ``previous_descriptions`` cell of ``entry``: its earlier descriptions joined with ``' | '``."""
-    return SEPARATOR.join(previous_descriptions(tracker, entry.get("raw_name") or entry.get("translated_name"),
-                                                entry.get("description") or ""))
+def refinement_cell(tracker: Optional[Mapping[str, Any]], entry: Mapping[str, Any],
+                    settings: Optional[Mapping[str, Any]] = None) -> str:
+    """The ``previous_descriptions`` cell of ``entry``: its newest :func:`max_previous` earlier descriptions
+    (oldest first) joined with ``' | '``."""
+    return SEPARATOR.join(newest(previous_descriptions(tracker, entry.get("raw_name") or entry.get("translated_name"),
+                                                       entry.get("description") or ""), max_previous(settings)))
 
 
 def has_entries(tracker: Optional[Mapping[str, Any]]) -> bool:

@@ -169,6 +169,7 @@ describe("Settings workspace", () => {
         row({ key: "glossary_description_tracker_mode", label: "Description tracker entry types", type: "choice", default: "characters",
           choices: [["characters", "Characters"], ["all", "All"], ["custom", "Custom"]] }),
         row({ key: "glossary_description_tracker_custom_types", label: "Custom Description tracker entry types", type: "list", widget: "tags", default: [] }),
+        row({ key: "glossary_description_tracker_max", label: "Max previous descriptions", type: "int", widget: "int", default: 3, min: -1, max: 99 }),
       ] }] }],
     };
     const api = {
@@ -188,10 +189,16 @@ describe("Settings workspace", () => {
     // off by default: the dropdown is greyed and the custom types hidden
     expect(rowOf("glossary_description_tracker_mode")!.getAttribute("aria-disabled")).toBe("true");
     expect(rowOf("glossary_description_tracker_custom_types")).toBeNull();
+    // Max previous descriptions: right under the dropdown, greyed with it
+    const order = () => Array.from(document.querySelectorAll("[data-setting]")).map((el) => el.getAttribute("data-setting"));
+    expect(order().indexOf("glossary_description_tracker_max")).toBe(order().indexOf("glossary_description_tracker_mode") + 1);
+    expect(rowOf("glossary_description_tracker_max")!.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(screen.getByRole("switch", { name: "Description tracker" }));
     await waitFor(() => expect(rowOf("glossary_description_tracker_mode")!.getAttribute("aria-disabled")).toBeNull());
+    expect(rowOf("glossary_description_tracker_max")!.getAttribute("aria-disabled")).toBeNull();
     fireEvent.click(tab("Custom"));
     await waitFor(() => expect(rowOf("glossary_description_tracker_custom_types")).toBeTruthy());
     expect(rowOf("glossary_description_tracker_custom_types")!.getAttribute("aria-disabled")).toBeNull();
+    expect(order().indexOf("glossary_description_tracker_max")).toBe(order().indexOf("glossary_description_tracker_custom_types") + 1);
   });
 });

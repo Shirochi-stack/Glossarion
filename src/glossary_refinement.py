@@ -1217,9 +1217,10 @@ def _record_refinement_relations(entries: List[Dict], field: str, output_path: s
 
 def _refinement_description_field(output_path: Optional[str]) -> str:
     """The ``previous_descriptions`` column refinement sends from the Description tracker sidecar of the glossary
-    at ``output_path``: its name while the tracker is on and keeps any earlier description, else ''."""
+    at ``output_path``: its name while the tracker is on and keeps any earlier description, else '' (also while
+    "Max previous descriptions" is 0)."""
     import description_tracking
-    if not output_path or not description_tracking.tracking_enabled():
+    if not output_path or not description_tracking.tracking_enabled() or description_tracking.max_previous() == 0:
         return ""
     tracker = description_tracking.load_tracker(description_tracking.tracker_path_for_glossary(output_path))
     return description_tracking.FIELD if description_tracking.has_entries(tracker) else ""
@@ -1227,7 +1228,8 @@ def _refinement_description_field(output_path: Optional[str]) -> str:
 
 def _with_previous_descriptions(entries: List[Dict], output_path: str) -> List[Dict]:
     """Copies of ``entries`` whose ``previous_descriptions`` column holds the earlier descriptions the tracker kept
-    (oldest first, joined with ' | '), for the selected entry types only (empty otherwise)."""
+    (the newest "Max previous descriptions" of them, oldest first, joined with ' | '), for the selected entry types
+    only (empty otherwise)."""
     import description_tracking
     tracker = description_tracking.load_tracker(description_tracking.tracker_path_for_glossary(output_path))
     result = []

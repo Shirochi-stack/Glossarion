@@ -28,12 +28,14 @@ function isWide(meta: SettingMeta, value: unknown): boolean {
  * A toggle with a Characters / All / Custom entry-type dropdown and its Custom types (the Glossary Compliance row):
  * the Custom types show only while the dropdown says Custom, and the dropdown and the types are greyed while the
  * toggle is off (PySide6 greys the types row). `defaultOn`: the toggle's default when the config has no value.
+ * `extra`: more rows greyed with the toggle (the Description tracker's Max previous descriptions).
  */
-const TOGGLED_TYPE_ROWS: { toggle: string; mode: string; custom: string; defaultOn: boolean }[] = [
+const TOGGLED_TYPE_ROWS: { toggle: string; mode: string; custom: string; defaultOn: boolean; extra?: string[] }[] = [
   { toggle: "interactive_images_auto_expand", mode: "interactive_images_auto_expand_mode",
     custom: "interactive_images_auto_expand_custom_types", defaultOn: true },
   { toggle: "glossary_description_tracker", mode: "glossary_description_tracker_mode",
-    custom: "glossary_description_tracker_custom_types", defaultOn: false },
+    custom: "glossary_description_tracker_custom_types", defaultOn: false,
+    extra: ["glossary_description_tracker_max"] },
 ];
 
 /** False for the Custom types row of a [`TOGGLED_TYPE_ROWS`] entry whose dropdown is not Custom. */
@@ -42,9 +44,9 @@ function typeRowShown(key: string, config: Record<string, unknown>): boolean {
   return !row || config[row.mode] === "custom";
 }
 
-/** True for the dropdown and Custom types rows of a [`TOGGLED_TYPE_ROWS`] entry whose toggle is off. */
+/** True for the dropdown, Custom types and `extra` rows of a [`TOGGLED_TYPE_ROWS`] entry whose toggle is off. */
 function typeRowDimmed(key: string, config: Record<string, unknown>): boolean {
-  const row = TOGGLED_TYPE_ROWS.find((r) => r.mode === key || r.custom === key);
+  const row = TOGGLED_TYPE_ROWS.find((r) => r.mode === key || r.custom === key || !!r.extra?.includes(key));
   if (!row) return false;
   const value = config[row.toggle];
   return !(value === undefined || value === null ? row.defaultOn : Boolean(value));

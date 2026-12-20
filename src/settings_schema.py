@@ -895,6 +895,10 @@ TOOLTIP_OVERRIDES = {
         "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
         "Include gender field on), All, or Custom."),
     "glossary_description_tracker_custom_types": "The entry types Custom keeps earlier descriptions of.",
+    # Glossary Refinement › Max previous descriptions (the spin box's tooltip is built in a variable)
+    "glossary_description_tracker_max": (
+        "How many earlier descriptions of an entry refinement and Interactive Images Generate profile get, newest "
+        "first kept. -1 = all. Default 3."),
     # Other Settings › Text to Speech Reasoning (the prompt editors carry no tooltip; their notes are labels)
     "tts_reasoning_paragraph_prompt": (
         "Sent once per clip in Per paragraph mode; {text} becomes the paragraph. The request holds this prompt "

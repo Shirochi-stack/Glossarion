@@ -1943,21 +1943,26 @@ pub fn record_replaced_descriptions(
 
 /// `_refinement_description_field` + `_with_previous_descriptions`: while the Description tracker keeps any earlier
 /// description, every refinement row carries the extra `previous_descriptions` column, filled for the selected entry
-/// types only (empty otherwise; data only, the glossary file never holds it). Returns whether the column was added
-/// (a tracker with nothing in it adds no column).
+/// types only (empty otherwise; data only, the glossary file never holds it), the newest "Max previous descriptions"
+/// of them. Returns whether the column was added (a tracker with nothing in it, or a maximum of 0, adds no column).
 fn with_previous_descriptions(
     terms: &mut [glossarion_core::glossary::GlossaryTerm],
     glossary_path: &Path,
     cfg: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
     use glossarion_core::description_tracker as dt;
+    let limit = dt::max_previous(cfg);
+    if limit == 0 {
+        return false;
+    }
     let tracker = dt::load_tracker(&dt::tracker_path_for_glossary(glossary_path));
     if !dt::has_entries(&tracker) {
         return false;
     }
     let selected = description_tracker_selector(cfg);
     for t in terms {
-        let cell = if selected(&t.category) { dt::refinement_cell(&tracker, &t.source, &t.note) } else { String::new() };
+        let cell =
+            if selected(&t.category) { dt::refinement_cell(&tracker, &t.source, &t.note, limit) } else { String::new() };
         t.extra.insert(dt::FIELD.to_string(), cell);
     }
     true
@@ -3455,6 +3460,36 @@ mod refinement_tests {
         let all = json!({"glossary_description_tracker": true, "glossary_description_tracker_mode": "all"});
         assert!(with_previous_descriptions(&mut terms, &g, all.as_object().unwrap()));
         assert_eq!(terms[1].extra.get(dt::FIELD).map(|s| s.as_str()), Some("an oil lamp"));
+    }
+
+    #[test]
+    fn refinement_gets_the_newest_max_previous_descriptions() {
+        // PySide6 test_refinement_gets_the_newest_max_previous_descriptions: 5 kept, -1 / 0 / 3 (and unset = 3)
+        use glossarion_core::description_tracker as dt;
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join("glossary.csv");
+        let mira = |d: &str| dt::TrackedRow { raw_name: "m".into(), translated_name: "Mira".into(), kind: "character".into(), description: d.into() };
+        let mut tracker = dt::empty_tracker();
+        for text in ["one", "two", "three", "four", "five"] {
+            dt::record_previous(&mut tracker, &mira("a young mage"), text, "dedup", None);
+        }
+        dt::write_tracker(&dt::tracker_path_for_glossary(&g), &mut tracker).unwrap();
+        let cell = |max: Option<i64>| -> Option<String> {
+            let mut cfg = json!({"glossary_description_tracker": true});
+            if let Some(m) = max {
+                cfg["glossary_description_tracker_max"] = json!(m);
+            }
+            let mut terms = vec![sample_term("character", "m", "Mira", "Female", "a young mage")];
+            with_previous_descriptions(&mut terms, &g, cfg.as_object().unwrap())
+                .then(|| terms[0].extra.get(dt::FIELD).cloned().unwrap_or_default())
+        };
+        assert_eq!(cell(None).as_deref(), Some("three | four | five"));
+        assert_eq!(cell(Some(3)).as_deref(), Some("three | four | five"));
+        assert_eq!(cell(Some(-1)).as_deref(), Some("one | two | three | four | five"));
+        assert_eq!(cell(Some(0)), None); // 0 = no column at all
+        // the tracker file keeps all five whatever the setting
+        let kept = dt::load_tracker(&dt::tracker_path_for_glossary(&g));
+        assert_eq!(dt::previous_descriptions(&kept, "m", "a young mage").len(), 5);
     }
 
     #[test]

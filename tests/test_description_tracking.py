@@ -15,7 +15,7 @@ import pytest
 
 import description_tracking as dt
 
-ENV = (dt.ENV_ENABLE, dt.ENV_MODE, dt.ENV_CUSTOM_TYPES, "GLOSSARY_CUSTOM_ENTRY_TYPES")
+ENV = (dt.ENV_ENABLE, dt.ENV_MODE, dt.ENV_CUSTOM_TYPES, dt.ENV_MAX, "GLOSSARY_CUSTOM_ENTRY_TYPES")
 
 
 @pytest.fixture(autouse=True)
@@ -280,6 +280,53 @@ def test_refinement_sends_previous_descriptions_and_strips_the_echo(monkeypatch,
     assert all("previous_descriptions" not in row for row in refined)
     # the rewrite is kept: "A knight" is now an earlier description
     assert dt.previous_descriptions(dt.load_tracker(tracker_path), "민지") == ["A village girl", "A knight"]
+
+
+def test_max_previous_setting_and_newest():
+    assert dt.CONFIG_MAX == "glossary_description_tracker_max" and dt.ENV_MAX == "GLOSSARY_DESCRIPTION_TRACKER_MAX"
+    assert dt.max_previous() == 3 == dt.DEFAULT_MAX
+    assert dt.max_previous({"glossary_description_tracker_max": -1}) == -1
+    assert dt.max_previous({"glossary_description_tracker_max": -5}) == -1
+    assert dt.max_previous({"GLOSSARY_DESCRIPTION_TRACKER_MAX": "0"}) == 0
+    assert dt.max_previous({"glossary_description_tracker_max": "x"}) == 3
+    five = ["a", "b", "c", "d", "e"]
+    assert dt.newest(five, 3) == ["c", "d", "e"]
+    assert dt.newest(five, -1) == five and dt.newest(five, 0) == [] and dt.newest(five, 9) == five
+
+
+def _seed_five(glossary):
+    tracker_path = dt.tracker_path_for_glossary(glossary)
+    tracker = dt.empty_tracker()
+    for text in ("one", "two", "three", "four", "five"):
+        dt.record_previous(tracker, _char("민지", "A knight"), text, source="dedup")
+    with dt.tracker_guard(tracker_path):
+        dt.write_tracker(tracker_path, tracker)
+    return tracker_path
+
+
+@pytest.mark.parametrize("limit, cell", [
+    (None, "three | four | five"),
+    ("3", "three | four | five"),
+    ("-1", "one | two | three | four | five"),
+    ("0", None),
+])
+def test_refinement_gets_the_newest_max_previous_descriptions(monkeypatch, tmp_path, limit, cell):
+    import glossary_refinement as refinement
+
+    _on(monkeypatch)
+    if limit is not None:
+        monkeypatch.setenv(dt.ENV_MAX, limit)
+    glossary = str(tmp_path / "glossary.csv")
+    tracker_path = _seed_five(glossary)
+    if cell is None:
+        # 0 = none: no column at all
+        assert refinement._refinement_description_field(glossary) == ""
+    else:
+        assert refinement._refinement_description_field(glossary) == dt.FIELD
+        (row,) = refinement._with_previous_descriptions([_char("민지", "A knight")], glossary)
+        assert row[dt.FIELD] == cell
+    # the tracker file keeps all five whatever the setting
+    assert len(dt.previous_descriptions(dt.load_tracker(tracker_path), "민지")) == 5
 
 
 def test_refinement_without_the_tracker_sends_no_column(monkeypatch, tmp_path):

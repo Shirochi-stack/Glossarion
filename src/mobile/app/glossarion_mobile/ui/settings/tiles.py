@@ -178,7 +178,8 @@ _POOL_SLUGS: dict = {}
 
 #: Number settings whose schema has no minimum (the desktop control is a free text field) but whose mobile
 #: tiles never go below one (owner: a batch of 0 requests is no batch): the stepper, a typed value, apply.
-MOBILE_MINIMUMS: dict = {"batch_size": 1}
+#: Max previous descriptions: the desktop spin box's own minimum (-1 = all).
+MOBILE_MINIMUMS: dict = {"batch_size": 1, "glossary_description_tracker_max": -1}
 
 #: Keys the desktop writes together with another one (other_settings ``_on_use_toc_ncx_toggle``:
 #: translate_toc_ncx always mirrors use_toc_ncx; ``_on_skip_title_tag_toggle`` keeps the inverse

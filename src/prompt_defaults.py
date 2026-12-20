@@ -165,7 +165,7 @@ Passages from the novel that mention {character_name}:
 {passages}
 Reply with only this JSON object, filled in:
 {"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}
-If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, write "appearance": "unspecified" and still fill in "comment".
+If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {"appearance": "unspecified", "comment": ""}, the comment filled in.
 Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" is any visible feature that identifies it at a glance; "comment" is anything else about it."""
 
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}
