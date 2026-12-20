@@ -108,6 +108,7 @@ describe("KeyPoolsPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: /Add Key/ }));
     fireEvent.click(screen.getByLabelText("Provider"));
     fireEvent.click(screen.getByText(/Ollama Local/));
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen2.5" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Key" }));
     await waitFor(() =>
       expect(addPoolKey).toHaveBeenCalledWith(
@@ -211,11 +212,68 @@ describe("KeyPoolsPanel", () => {
     // A numbered ChatGPT sign-in is keyless.
     fireEvent.click(screen.getByLabelText("Provider"));
     fireEvent.click(screen.getByText(/ChatGPT #2/));
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "gpt-5" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Key" }));
     await waitFor(() =>
       expect(addPoolKey).toHaveBeenCalledWith(
         "multi",
         expect.objectContaining({ provider: "authgpt2", api_key: "" }),
+      ),
+    );
+  });
+
+  it("starts on Auto (from model), needs a model, and keeps a key with no provider on Auto", async () => {
+    const view = makePoolsView();
+    // a key made in PySide6 / Flet: no provider, the model says which one
+    view.pools[0].entries[0].provider = "";
+    view.pools[0].entries[0].model = "deepseek-chat";
+    const addPoolKey = vi.fn(async () => view);
+    const updatePoolKey = vi.fn(async () => view);
+    const api = {
+      keyPools: vi.fn(async () => view),
+      providers: vi.fn(async () => ({
+        providers: [
+          { id: "literouter", name: "LiteRouter", adapter: "openai_compatible", base_url: "https://api.literouter.com/v1", default_models: [], requires_api_key: true },
+          { id: "openai", name: "OpenAI", adapter: "openai_compatible", base_url: "https://api.openai.com/v1", default_models: ["gpt-4o"], requires_api_key: true },
+        ],
+      })),
+      toggleKeyPool: vi.fn(async () => view),
+      addPoolKey,
+      updatePoolKey,
+      deletePoolKey: vi.fn(async () => view),
+      reorderPoolKey: vi.fn(async () => view),
+      testApiKey: vi.fn(async () => ({ ok: true, message: "OK", latency_ms: 10 })),
+      exportKeyPools: vi.fn(async () => ({ pools: {} })),
+      importKeyPools: vi.fn(async () => view),
+      patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
+    } as unknown as Api;
+    useWorkspace.setState({ api, modelItems: [] });
+    useSettings.setState({ api });
+
+    render(<KeyPoolsPanel />);
+    await waitFor(() => expect(screen.getByText("Primary Key")).toBeTruthy());
+
+    // Editing the provider-less key shows Auto and saves it without a provider (never LiteRouter)
+    fireEvent.click(screen.getByRole("button", { name: "Edit Primary Key" }));
+    expect(screen.getByLabelText("Provider").textContent).toContain("Auto (from model)");
+    fireEvent.click(screen.getByRole("button", { name: "Update Key" }));
+    await waitFor(() =>
+      expect(updatePoolKey).toHaveBeenCalledWith("multi", 0, expect.objectContaining({ provider: "", model: "deepseek-chat" })),
+    );
+
+    // A new key starts on Auto too, and is not saved without a model
+    fireEvent.click(screen.getByRole("button", { name: /Add Key/ }));
+    expect(screen.getByLabelText("Provider").textContent).toContain("Auto (from model)");
+    fireEvent.change(screen.getByPlaceholderText("Paste API key…"), { target: { value: "sk-test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Key" }));
+    await waitFor(() => expect(screen.getByText("Please enter a model name")).toBeTruthy());
+    expect(addPoolKey).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "gemini-2.5-flash" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Key" }));
+    await waitFor(() =>
+      expect(addPoolKey).toHaveBeenCalledWith(
+        "multi",
+        expect.objectContaining({ provider: "", model: "gemini-2.5-flash", api_key: "sk-test" }),
       ),
     );
   });

@@ -127,6 +127,7 @@ function ModelOverrideCombobox({
   return (
     <div ref={wrapRef} className="relative">
       <input
+        aria-label="Model"
         placeholder={placeholder}
         value={value}
         onFocus={() => setOpen(true)}
@@ -193,6 +194,12 @@ function ModelOverrideCombobox({
   );
 }
 
+/** The provider choice that stores no provider: the key's provider comes from its model, as in PySide6 and Flet. */
+export const AUTO_PROVIDER = "";
+export const AUTO_PROVIDER_LABEL = "Auto (from model)";
+/** key_pool_service.missing_model_error */
+export const MISSING_MODEL_ERROR = "Please enter a model name";
+
 export function KeyPoolsPanel() {
   const { api, modelItems } = useWorkspace(
     useShallow((s) => ({ api: s.api, modelItems: s.modelItems })),
@@ -206,7 +213,7 @@ export function KeyPoolsPanel() {
   const importInputRef = useRef<HTMLInputElement>(null);
 
   // Add / Edit Key form fields
-  const [provider, setProvider] = useState("literouter");
+  const [provider, setProvider] = useState(AUTO_PROVIDER);
   const [name, setName] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("");
@@ -276,7 +283,7 @@ export function KeyPoolsPanel() {
 
   const resetForm = () => {
     setEditingIndex(null);
-    setProvider("literouter");
+    setProvider(AUTO_PROVIDER);
     setName("");
     setApiKey("");
     setModel("");
@@ -294,7 +301,7 @@ export function KeyPoolsPanel() {
 
   const openEditForm = (entry: PoolKeyEntry) => {
     setEditingIndex(entry.index);
-    setProvider(entry.provider || "literouter");
+    setProvider(entry.provider || AUTO_PROVIDER);
     setName(entry.name || "");
     setApiKey("");
     setModel(entry.model || "");
@@ -324,7 +331,17 @@ export function KeyPoolsPanel() {
     if (!api || !pool) return;
     const isEdit = editingIndex !== null;
     if (!isEdit && !isKeylessProvider && !apiKey.trim()) return;
-    const label = name.trim() || `${selectedProvider?.name ?? (provider === "custom" ? "Custom" : provider)} Key`;
+    // PySide6 / Flet `missing_model_error`: every key needs its model (Auto finds the provider from it)
+    if (!model.trim()) {
+      setNotice(MISSING_MODEL_ERROR);
+      setTimeout(() => setNotice(""), 4000);
+      return;
+    }
+    const label =
+      name.trim() ||
+      (provider === AUTO_PROVIDER
+        ? "Key"
+        : `${selectedProvider?.name ?? (provider === "custom" ? "Custom" : provider)} Key`);
     const parsedTemp = temperature.trim() !== "" && Number.isFinite(Number(temperature)) ? Number(temperature) : null;
     const parsedBudget =
       thinkingBudget.trim() !== "" && Number.isFinite(Number(thinkingBudget))
@@ -590,6 +607,7 @@ export function KeyPoolsPanel() {
                   onChange={setProvider}
                   className="w-full"
                   options={[
+                    { value: AUTO_PROVIDER, label: AUTO_PROVIDER_LABEL },
                     ...providers.map((p) => ({ value: p.id, label: `${p.name} (${p.id})` })),
                     { value: "custom", label: "Custom OpenAI-Compatible Endpoint…" },
                   ]}
@@ -599,7 +617,7 @@ export function KeyPoolsPanel() {
               <label className="space-y-1">
                 <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">Key Label</span>
                 <input
-                  placeholder={`e.g. ${selectedProvider?.name ?? "Custom"} Key #1`}
+                  placeholder={`e.g. ${selectedProvider?.name ?? (provider === "custom" ? "Custom" : "My")} Key #1`}
                   value={name}
                   onMouseDown={(e) => e.stopPropagation()}
                   onChange={(e) => setName(e.target.value)}
@@ -622,13 +640,13 @@ export function KeyPoolsPanel() {
               </label>
 
               <div className="space-y-1">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">Model Override (optional)</span>
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">Model</span>
                 <ModelOverrideCombobox
                   value={model}
                   onChange={setModel}
-                  placeholder={selectedProvider?.default_models?.[0] ? `e.g. ${selectedProvider.default_models[0]}` : "Optional model ID"}
+                  placeholder={selectedProvider?.default_models?.[0] ? `e.g. ${selectedProvider.default_models[0]}` : "Model ID"}
                   suggestions={modelItems
-                    .filter((m) => provider === "custom" || m.provider === provider)
+                    .filter((m) => provider === AUTO_PROVIDER || provider === "custom" || m.provider === provider)
                     .map((m) => m.id)}
                 />
               </div>
