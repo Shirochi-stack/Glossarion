@@ -147,6 +147,16 @@ def test_horizontal_lines_join_top_to_bottom_with_spaces_between_korean_words():
     assert text == "그건 내가 할게. 걱정하지 마!" and score == pytest.approx(0.9)
 
 
+def test_a_line_split_into_boxes_a_few_pixels_apart_reads_left_to_right():
+    # Qota-OCR on a tight crop of "조용한 오후의 도서관": "용" came back 4 px lower than the rest
+    text, _ = ocr_manager.join_crop_lines([
+        [[[60, 8], [290, 6], [290, 32], [60, 34]], "한 오후의 도서관", 0.97],
+        [[[38, 13], [69, 10], [70, 28], [39, 32]], "용", 0.99]])
+    assert text == "용 한 오후의 도서관"
+    two_rows, _ = ocr_manager.join_crop_lines([_line(50, 0, 90, 20, "B"), _line(0, 30, 40, 50, "C"), _line(0, 2, 40, 22, "A")])
+    assert two_rows == "A B C"
+
+
 def test_vertical_lines_join_right_to_left_without_spaces():
     text, _ = ocr_manager.join_crop_lines([_line(10, 0, 30, 100, "まかせて"), _line(50, 0, 70, 120, "大丈夫だよ")])
     assert text == "大丈夫だよまかせて"
@@ -180,7 +190,8 @@ def test_line_provider_reads_a_crop_into_one_result(monkeypatch, provider, model
     reader.is_loaded, reader.model = True, engine
     crop = np.full((60, 90), 255, dtype=np.uint8)  # grey crops become BGR for the PP-OCR models
     results = manager.detect_text(crop, provider)
-    assert built == [model_set] and engine.seen.shape == (60, 90, 3)
+    # grey becomes BGR, and a 9 px margin (15% of the short side, at least 8) goes round the crop
+    assert built == [model_set] and engine.seen.shape == (78, 108, 3)
     assert [(r.text, r.bbox, r.confidence) for r in results] == [("걱정하지 마!", (0, 0, 90, 60), 0.9)]
     assert results[0].confidence_scored is True
 

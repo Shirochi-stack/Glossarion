@@ -175,6 +175,7 @@ jobs:
           tests/test_manga_models.py \
           tests/test_hayai_ocr.py \
           tests/test_manga_kpage_ocr.py \
+          tests/test_manga_ocr_panels.py \
           tests/test_google_vision_rest.py \
           tests/test_update_core.py \
           tests/test_update_linux_install.py \

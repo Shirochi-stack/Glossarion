@@ -2475,6 +2475,23 @@ def _joins_with_space(before: str, after: str) -> bool:
     return bool(before) and bool(after) and (spaced(before[-1]) or spaced(after[0]))
 
 
+def _reading_rows(kept):
+    """Horizontal lines in reading order: boxes that overlap vertically by at least half the shorter
+    one's height share a row (a detector can split one line into boxes a few pixels apart); rows top
+    to bottom, boxes left to right inside a row."""
+    rows = []
+    for item in sorted(kept, key=lambda k: k[1]):
+        for row in rows:
+            overlap = min(row[1], item[3]) - max(row[0], item[1])
+            if overlap >= 0.5 * min(row[1] - row[0], item[3] - item[1]):
+                row[0], row[1] = min(row[0], item[1]), max(row[1], item[3])
+                row[2].append(item)
+                break
+        else:
+            rows.append([item[1], item[3], [item]])
+    return [item for row in rows for item in sorted(row[2], key=lambda k: k[0])]
+
+
 def join_crop_lines(lines, min_score: float = _RAPIDOCR_MIN_SCORE):
     """One text for a bubble crop from its RapidOCR ``[box, text, score]`` lines: lines below
     ``min_score`` dropped; vertical text (most boxes at least 1.5x as tall as wide) read right to
@@ -2494,7 +2511,7 @@ def join_crop_lines(lines, min_score: float = _RAPIDOCR_MIN_SCORE):
     if tall * 2 > len(kept):
         kept.sort(key=lambda k: -k[2])
     else:
-        kept.sort(key=lambda k: (k[1], k[0]))
+        kept = _reading_rows(kept)
     text = kept[0][4]
     for item in kept[1:]:
         text += (' ' if _joins_with_space(text, item[4]) else '') + item[4]
@@ -2578,11 +2595,14 @@ class LineOCRProvider(_RegistryModelsMixin, RapidOCRProvider):
             elif image.shape[2] == 4:
                 image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
             engine = self._engine(self._model_set)
-            lines = [list(line) for line in (engine(image)[0] or [])]  # PP-OCR models take BGR
+            # a margin around tight detector boxes: the line detector misses glyphs touching the edge
+            h, w = image.shape[:2]
+            pad = max(8, round(0.15 * min(h, w)))
+            padded = cv2.copyMakeBorder(image, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+            lines = [list(line) for line in (engine(padded)[0] or [])]  # PP-OCR models take BGR
             _rapidocr_scores(engine, lines)
             text, confidence = join_crop_lines(lines)
             if text:
-                h, w = image.shape[:2]
                 result = OCRResult(text=text, bbox=(0, 0, w, h), confidence=float(confidence),
                                    vertices=[(0, 0), (w, 0), (w, h), (0, h)])
                 result.confidence_scored = True  # the model's own score, not the caller's threshold

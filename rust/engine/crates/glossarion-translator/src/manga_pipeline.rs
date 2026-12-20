@@ -1825,4 +1825,157 @@ mod tests {
         assert!(bands.len() >= 2);
         assert!(bands.iter().all(|(a, b)| b - a <= 2000));
     }
+
+    /// The webtoon test panels (`tests/fixtures/ocr_panels`, lettering drawn by code so every text is
+    /// exact) through the page's own path: `load_models` for the settings, then `detect` (RT-DETR),
+    /// `sort_reading_order` and `read_regions`, as `translate_page` runs them. Each expected region gets
+    /// the texts of the detections whose centre lies in its bubble (its text box grown by 20 px when it
+    /// has none); a region passes when one text, or all of them in order, equal the expected text with
+    /// whitespace ignored. Returns (region id, lang, kind, expected, found, passed) per region.
+    async fn read_ocr_panels(data_dir: &Path, provider: &str) -> Vec<(String, String, String, String, Vec<String>, bool)> {
+        use glossarion_core::db::Db;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/fixtures/ocr_panels");
+        let expected: Value = serde_json::from_str(&std::fs::read_to_string(root.join("expected.json")).unwrap()).unwrap();
+        let config = ConfigStore::new(Db::open_in_memory().unwrap());
+        let mut settings = MangaSettings::load(&config);
+        settings.ocr_provider = provider.to_string();
+        let models = load_models(data_dir, &settings);
+        assert!(models.detector.is_some(), "RT-DETR not loaded: {:?}", models.notes);
+        assert!(
+            models.line_ocr.is_some() || models.paddle_vl.is_some(),
+            "{provider} not loaded: {:?}",
+            models.notes
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = Arc::new(Mutex::new(ProviderRegistry::load(tmp.path().join("providers")).unwrap()));
+        let rotators = crate::dispatch::build_context_rotators(
+            &config,
+            &providers,
+            glossarion_providers::KeyContext::Translation,
+            "test",
+        );
+        let bus = EventBus::new(256);
+        let cancel = CancellationToken::new();
+        let glossary = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let env = PageEnv {
+            config: &config,
+            providers: &providers,
+            rotators: &rotators,
+            bus: &bus,
+            cancel: &cancel,
+            glossary: &glossary,
+            job_id: "ocr-panels",
+            book_id: "ocr-panels",
+            model_spec: "test",
+            data_dir,
+            models: &models,
+            settings: &settings,
+            ram_gate: None,
+        };
+        let squash = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let mut out = Vec::new();
+        for panel in expected["panels"].as_array().unwrap() {
+            let img = image::open(root.join(panel["file"].as_str().unwrap())).unwrap().to_rgb8();
+            let (w, h) = img.dimensions();
+            let mut dets = detect(&env, &img).await.unwrap();
+            sort_reading_order(&mut dets, w, h, settings.is_webtoon(w, h));
+            let texts = read_regions(&env, &img, &dets, None, false).await;
+            for (d, t) in dets.iter().zip(&texts) {
+                println!(
+                    "  {} class {} score {:.2} box [{:.0}, {:.0}, {:.0}, {:.0}] read {t:?}",
+                    panel["file"].as_str().unwrap(),
+                    d.class_id,
+                    d.score,
+                    d.x1,
+                    d.y1,
+                    d.x2,
+                    d.y2
+                );
+            }
+            for r in panel["regions"].as_array().unwrap() {
+                let rect = |v: &Value| -> [f32; 4] {
+                    let a: Vec<f32> = v.as_array().unwrap().iter().map(|n| n.as_f64().unwrap() as f32).collect();
+                    [a[0], a[1], a[0] + a[2], a[1] + a[3]]
+                };
+                let area = if r["bubble_box"].is_null() {
+                    let t = rect(&r["text_box"]);
+                    [t[0] - 20.0, t[1] - 20.0, t[2] + 20.0, t[3] + 20.0]
+                } else {
+                    rect(&r["bubble_box"])
+                };
+                let found: Vec<String> = dets
+                    .iter()
+                    .zip(&texts)
+                    .filter(|(d, t)| {
+                        let (cx, cy) = ((d.x1 + d.x2) / 2.0, (d.y1 + d.y2) / 2.0);
+                        !t.trim().is_empty() && cx >= area[0] && cx <= area[2] && cy >= area[1] && cy <= area[3]
+                    })
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let want = r["text"].as_str().unwrap().to_string();
+                let passed = found.iter().any(|t| squash(t) == squash(&want)) || squash(&found.concat()) == squash(&want);
+                out.push((
+                    r["id"].as_str().unwrap().to_string(),
+                    r["lang"].as_str().unwrap().to_string(),
+                    r["kind"].as_str().unwrap().to_string(),
+                    want,
+                    found,
+                    passed,
+                ));
+            }
+        }
+        println!("{provider}:");
+        println!("  {:<5} {:<3} {:<14} {:<4} {:<32} found", "id", "lng", "kind", "ok", "expected");
+        for (id, lang, kind, want, found, passed) in &out {
+            println!("  {id:<5} {lang:<3} {kind:<14} {:<4} {want:<32} {found:?}", if *passed { "yes" } else { "NO" });
+        }
+        out
+    }
+
+    /// The ids of the regions in `langs` (and not of a kind in `skip_kinds`) that were not read exactly.
+    fn misread_panels(rows: &[(String, String, String, String, Vec<String>, bool)], langs: &[&str], skip_kinds: &[&str]) -> Vec<String> {
+        rows.iter()
+            .filter(|(_, lang, kind, _, _, passed)| langs.contains(&lang.as_str()) && !skip_kinds.contains(&kind.as_str()) && !passed)
+            .map(|(id, ..)| id.clone())
+            .collect()
+    }
+
+    /// Qota-OCR and PP-OCRv5 Korean on the test panels: set GLOSSARION_TEST_ORT_LIB to the ONNX Runtime
+    /// library and GLOSSARION_TEST_MANGA_DATA to a data folder whose `models/manga` holds
+    /// `rtdetr_bubble_v1.onnx`, `ppocr_manga_det.onnx` and the two readers' files (Download dependencies
+    /// puts them there). Every Korean speech bubble must be read exactly. Not asserted: the sound effect
+    /// (Qota-OCR reads 주룩주룩 as 주묵주묵) and the narration boxes, which RT-DETR finds only as empty
+    /// bubbles (class 0), so the page never reads them (both readers read them exactly when given that box).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GLOSSARION_TEST_ORT_LIB and GLOSSARION_TEST_MANGA_DATA"]
+    async fn line_readers_read_the_test_panels() {
+        let lib = std::env::var("GLOSSARION_TEST_ORT_LIB").expect("GLOSSARION_TEST_ORT_LIB");
+        let data = PathBuf::from(std::env::var("GLOSSARION_TEST_MANGA_DATA").expect("GLOSSARION_TEST_MANGA_DATA"));
+        crate::manga_deps::load_ort_library_for_tests(Path::new(&lib)).unwrap();
+        let mut failures = Vec::new();
+        for provider in ["qota-ocr", "ppocrv5-korean"] {
+            let rows = read_ocr_panels(&data, provider).await;
+            let misread = misread_panels(&rows, &["ko"], &["sfx", "narration_box"]);
+            if !misread.is_empty() {
+                failures.push(format!("{provider} misread {misread:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// PaddleOCR-VL on the test panels: GLOSSARION_TEST_ORT_LIB (for RT-DETR) and GLOSSARION_TEST_VL_DATA,
+    /// a data folder whose `models/manga` holds `rtdetr_bubble_v1.onnx`, the two GGUF files and
+    /// `paddleocr-vl/llama.cpp-<build>`. Every Korean and Japanese speech bubble must be read exactly; the
+    /// sound effect (read as 주륙주륙) and the narration boxes (RT-DETR's empty bubbles, never read) are
+    /// only reported.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GLOSSARION_TEST_ORT_LIB and GLOSSARION_TEST_VL_DATA (1.8 GB of downloads)"]
+    async fn paddleocr_vl_reads_the_test_panels() {
+        let lib = std::env::var("GLOSSARION_TEST_ORT_LIB").expect("GLOSSARION_TEST_ORT_LIB");
+        let data = PathBuf::from(std::env::var("GLOSSARION_TEST_VL_DATA").expect("GLOSSARION_TEST_VL_DATA"));
+        crate::manga_deps::load_ort_library_for_tests(Path::new(&lib)).unwrap();
+        let rows = read_ocr_panels(&data, "paddleocr-vl").await;
+        let misread = misread_panels(&rows, &["ko", "ja"], &["sfx", "narration_box"]);
+        assert!(misread.is_empty(), "paddleocr-vl misread {misread:?}");
+    }
 }

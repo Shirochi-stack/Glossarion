@@ -89,13 +89,18 @@ def _tree(name):
 
 def test_registry_shape():
     companions = {key for spec in mm.REGISTRY.values() for key in spec.companions}
-    assert companions and [s.key for s in mm.specs()] == [k for k in mm.REGISTRY if k not in companions]
+    # llama.cpp builds for other machines are hidden (PaddleOCR-VL's server is per machine)
+    here = [k for k, spec in mm.REGISTRY.items() if spec.machine in ("", mm.current_machine())]
+    assert companions and [s.key for s in mm.specs()] == [k for k in here if k not in companions]
     assert {s.kind for s in mm.specs()} == {mm.KIND_DETECTOR, mm.KIND_INPAINTER, mm.KIND_OCR, mm.KIND_NER}
     cache_envs = {mm.KIND_DETECTOR: "BUBBLE_CACHE_DIR", mm.KIND_INPAINTER: "MODEL_CACHE_DIR", mm.KIND_OCR: "ONNX_CACHE_DIR",
                   mm.KIND_NER: "ONNX_CACHE_DIR"}  # the glossary name check's NER model (ner_names)
     for spec in mm.REGISTRY.values():
         assert re.fullmatch(r"[0-9a-f]{64}", spec.sha256), spec.key
-        assert re.fullmatch(r"[0-9a-f]{40}", spec.revision), spec.key  # pinned commit, never 'main'
+        if spec.source_url:  # a GitHub release asset (llama.cpp): its build tag, the sha256 pins the bytes
+            assert re.fullmatch(r"b[0-9]+", spec.revision) and f"/{spec.revision}/" in spec.source_url, spec.key
+        else:
+            assert re.fullmatch(r"[0-9a-f]{40}", spec.revision), spec.key  # pinned commit, never 'main'
         assert spec.cache_env == cache_envs[spec.kind]
     for spec in mm.specs():
         assert spec.size > 1024 * 1024 and spec.title and spec.description
@@ -788,8 +793,10 @@ def test_rapidocr_models_registry():
         assert companion.repo_id == mm.get_spec(key).repo_id and companion.revision == mm.get_spec(key).revision
     for name, keys in mm.RAPIDOCR_MODELS.items():
         assert [mm.get_spec(k).kind for k in keys] == [mm.KIND_OCR] * 2 and not mm.get_spec(keys[0]).companions
-    # the settings choices (desktop combo, mobile tile) are the model sets + auto + builtin
-    assert [v for v, _label in ss.CHOICES_OVERRIDES["rapidocr_language"]] == ["auto", *mm.RAPIDOCR_MODELS, "builtin"]
+    # the settings choices (desktop combo, mobile tile) are the model sets + auto + builtin; Qota-OCR's set
+    # is read only through its own OCR provider (qota-ocr), not as a RapidOCR language
+    sets = [name for name in mm.RAPIDOCR_MODELS if name != mm.LINE_OCR_PROVIDERS[mm.QOTA_OCR_PROVIDER]]
+    assert [v for v, _label in ss.CHOICES_OVERRIDES["rapidocr_language"]] == ["auto", *sets, "builtin"]
 
 
 def test_rapidocr_model_sets_follow_the_language_and_hints():
@@ -1313,7 +1320,8 @@ def test_every_desktop_combo_option_is_covered():
         assert available or reason, option
     providers = [value for value, label in choices("ocr_providers")]
     assert {"custom-api", "rapidocr", "manga-ocr", "hayai-ocr"} <= set(providers)
-    cloud_or_onnx = {"custom-api", "google", "azure", "azure-document-intelligence", "rapidocr", "hayai-ocr"}
+    cloud_or_onnx = {"custom-api", "google", "azure", "azure-document-intelligence", "rapidocr", "hayai-ocr",
+                     "qota-ocr", "ppocrv5-korean", "paddleocr-vl"}  # the last one runs llama.cpp
     for provider in providers:
         available, reason = ss.is_value_available("manga_ocr_provider", provider)
         assert available is (provider in cloud_or_onnx), provider

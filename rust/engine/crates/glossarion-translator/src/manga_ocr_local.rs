@@ -1381,11 +1381,62 @@ fn joins_with_space(c: char) -> bool {
     c.is_ascii_alphanumeric() || ('\u{AC00}'..='\u{D7A3}').contains(&c)
 }
 
+/// Horizontal lines in reading order (the Python side's `_reading_rows`): walked by top, a box joins
+/// the first row whose vertical span overlaps it by at least half the shorter of the two heights (the
+/// row's span grows to take it in), else starts a new row; rows stay in the order they were made (top
+/// to bottom) and the boxes of a row go left to right. A detector can split one line into boxes a few
+/// pixels apart, which a plain (top, left) sort would put on different lines.
+fn reading_rows<T>(mut kept: Vec<([u32; 4], T, f32)>) -> Vec<([u32; 4], T, f32)> {
+    kept.sort_by_key(|(b, _, _)| b[1]);
+    let mut rows: Vec<(f64, f64, Vec<([u32; 4], T, f32)>)> = Vec::new();
+    for item in kept {
+        let (top, bottom) = (item.0[1] as f64, item.0[3] as f64);
+        let row = rows.iter_mut().find(|(r0, r1, _)| {
+            let overlap = r1.min(bottom) - r0.max(top);
+            overlap >= 0.5 * (*r1 - *r0).min(bottom - top)
+        });
+        match row {
+            Some((r0, r1, items)) => {
+                *r0 = r0.min(top);
+                *r1 = r1.max(bottom);
+                items.push(item);
+            }
+            None => rows.push((top, bottom, vec![item])),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|(_, _, mut items)| {
+            items.sort_by_key(|(b, _, _)| b[0]);
+            items
+        })
+        .collect()
+}
+
+/// The margin [`LineOcr`] adds on every side of a region crop before finding its lines (the Python
+/// side's `LineOCRProvider.detect_text`): `max(8, round(0.15 * min(h, w)))` pixels, Python's round.
+fn line_crop_pad(w: u32, h: u32) -> u32 {
+    (round_half_even(0.15 * w.min(h) as f64) as u32).max(8)
+}
+
+/// `crop` with `pad` pixels on every side copied from its nearest edge pixel (cv2 BORDER_REPLICATE).
+fn replicate_pad(crop: &RgbImage, pad: u32) -> RgbImage {
+    let (w, h) = crop.dimensions();
+    if w == 0 || h == 0 || pad == 0 {
+        return crop.clone();
+    }
+    RgbImage::from_fn(w + 2 * pad, h + 2 * pad, |x, y| {
+        let sx = (x as i64 - pad as i64).clamp(0, w as i64 - 1) as u32;
+        let sy = (y as i64 - pad as i64).clamp(0, h as i64 - 1) as u32;
+        *crop.get_pixel(sx, sy)
+    })
+}
+
 /// One region's text from its read lines (`box [x0, y0, x1, y1]`, text, score), the rules the
 /// Python side uses too:
 /// 1. lines scoring under 0.5 or with no text are dropped;
 /// 2. vertical when more than half the kept lines are at least 1.5 times as high as wide: ordered by
-///    the box's right edge, right to left; otherwise by top, then left;
+///    the box's right edge, right to left; otherwise in rows ([`reading_rows`]), top to bottom, each
+///    row left to right;
 /// 3. neighbours are joined with one space when the end of the first or the start of the second is an
 ///    ASCII letter / digit or a Hangul syllable, else with nothing;
 /// 4. confidence is the mean score of the kept lines. No kept line: `None`.
@@ -1405,7 +1456,7 @@ pub(crate) fn join_lines(lines: &[([u32; 4], String, f32)]) -> Option<(String, f
     if tall * 2 > kept.len() {
         kept.sort_by(|a, b| b.0[2].cmp(&a.0[2]));
     } else {
-        kept.sort_by_key(|(b, _, _)| (b[1], b[0]));
+        kept = reading_rows(kept);
     }
     let mut text = String::new();
     for (_, t, _) in &kept {
@@ -1450,9 +1501,15 @@ impl LineOcr {
         })
     }
 
-    /// The region's text and confidence, `None` when no line was read surely enough.
+    /// The region's text and confidence, `None` when no line was read surely enough. The crop gets a
+    /// replicated margin first ([`line_crop_pad`]): on a tight detector box the line detector misses a
+    /// glyph touching the edge.
     pub fn recognize_scored(&self, crop: &RgbImage) -> Result<Option<(String, f64)>> {
-        Ok(join_lines(&self.rapid.read_lines(crop)?))
+        if crop.width() == 0 || crop.height() == 0 {
+            return Ok(None);
+        }
+        let padded = replicate_pad(crop, line_crop_pad(crop.width(), crop.height()));
+        Ok(join_lines(&self.rapid.read_lines(&padded)?))
     }
 
     pub fn recognize(&self, crop: &RgbImage) -> Result<String> {
@@ -1790,6 +1847,36 @@ mod tests {
         let (text, conf) = join_lines(&lines).unwrap();
         assert_eq!(text, "안녕하 세요 반가워요");
         assert!((conf - 0.8).abs() < 1e-6, "{conf}");
+    }
+
+    #[test]
+    fn join_lines_keeps_a_box_split_a_few_pixels_lower_on_its_row() {
+        // the detector's quads [[38,13],[69,10],[70,28],[39,32]] and [[60,8],[290,6],[290,32],[60,34]]:
+        // "용" starts lower than "한 오후" but overlaps it, so it reads first on the same row
+        let lines = vec![line([38, 10, 70, 32], "용", 0.99), line([60, 6, 290, 34], "한 오후", 0.97)];
+        let (text, _) = join_lines(&lines).unwrap();
+        assert_eq!(text, "용 한 오후");
+        // a box under half-overlapping the row starts a new one below it
+        let lines = vec![line([0, 25, 40, 50], "아래", 0.9), line([60, 6, 290, 34], "위", 0.9)];
+        assert_eq!(join_lines(&lines).unwrap().0, "위 아래");
+    }
+
+    #[test]
+    fn line_crops_get_a_replicated_margin() {
+        assert_eq!(line_crop_pad(40, 20), 8);
+        assert_eq!(line_crop_pad(300, 100), 15);
+        assert_eq!(line_crop_pad(330, 170), 26); // 25.5 rounds to even, as Python's round
+        assert_eq!(line_crop_pad(500, 250), 38); // 37.5 -> 38
+        let mut crop = RgbImage::from_pixel(4, 3, image::Rgb([255, 255, 255]));
+        crop.put_pixel(0, 0, image::Rgb([1, 2, 3]));
+        crop.put_pixel(3, 2, image::Rgb([9, 8, 7]));
+        let padded = replicate_pad(&crop, 8);
+        assert_eq!(padded.dimensions(), (20, 19));
+        assert_eq!(*padded.get_pixel(0, 0), image::Rgb([1, 2, 3]));
+        assert_eq!(*padded.get_pixel(8, 3), image::Rgb([1, 2, 3]));
+        assert_eq!(*padded.get_pixel(19, 18), image::Rgb([9, 8, 7]));
+        assert_eq!(*padded.get_pixel(11, 10), image::Rgb([9, 8, 7]));
+        assert_eq!(*padded.get_pixel(9, 8), image::Rgb([255, 255, 255]));
     }
 
     #[test]
