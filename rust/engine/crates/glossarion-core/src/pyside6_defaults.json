@@ -139,7 +139,7 @@
     "azure_api_version": "2025-01-01-preview",
     "batch_group_size": 3,
     "batch_header_prepend_number_pattern": "",
-    "batch_header_prompt": "Translate these chapter titles to {target_lang}.\n- For titles with parenthetical text, translate both the main title and the parenthetical content.\n- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n- Preserve the chapter number format exactly as shown.\nReturn ONLY a JSON object with chapter numbers as keys.\nFormat: {\"1\": \"translated title\", \"2\": \"translated title\"}",
+    "batch_header_prompt": "Translate these chapter titles to {target_lang}.\n- For titles with parenthetical text, translate both the main title and the parenthetical content.\n- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\nReturn ONLY a JSON object with chapter numbers as keys.\nFormat: {\"1\": \"translated title\", \"2\": \"translated title\"}",
     "batch_header_system_prompt": "You are a professional translator specializing in novel chapter titles. You must translate the chapter titles to {target_lang}. Respond with only the translated JSON, nothing else. Maintain the original tone and style while making titles natural in the target language.",
     "batch_size": 5,
     "batch_translate_headers": true,

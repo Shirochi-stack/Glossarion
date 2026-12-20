@@ -259,3 +259,31 @@ def test_an_epub_open_in_another_program_is_overwritten_in_place(tmp_path, monke
     with zipfile.ZipFile(out) as zf:
         assert zf.testzip() is None
     assert os.listdir(tmp_path) == ["book.epub"]
+
+
+def test_batch_header_prompt_default_drops_the_chapter_number_format_line():
+    import metadata_defaults as md
+
+    assert len(md.OLD_BATCH_HEADER_PROMPT) == 420 and len(md.DEFAULT_BATCH_HEADER_PROMPT) == 365
+    assert md.DEFAULT_BATCH_HEADER_PROMPT == md.OLD_BATCH_HEADER_PROMPT.replace(
+        "- Preserve the chapter number format exactly as shown.\n", "")
+    fresh = {}
+    md.ensure_metadata_prompt_defaults(fresh)
+    assert fresh["batch_header_prompt"] == md.DEFAULT_BATCH_HEADER_PROMPT
+
+
+def test_saved_old_batch_header_default_is_upgraded_but_edited_prompts_stay():
+    import metadata_defaults as md
+
+    # config load (ensure_metadata_prompt_defaults): the exact old default, also with CRLF, becomes the new one
+    for saved in (md.OLD_BATCH_HEADER_PROMPT, md.OLD_BATCH_HEADER_PROMPT.replace("\n", "\r\n")):
+        config = {"batch_header_prompt": saved}
+        md.ensure_metadata_prompt_defaults(config)
+        assert config["batch_header_prompt"] == md.DEFAULT_BATCH_HEADER_PROMPT
+    # the new default and any edited text, even one character different, stay as they are
+    for saved in (md.DEFAULT_BATCH_HEADER_PROMPT, md.OLD_BATCH_HEADER_PROMPT + " ", " " + md.OLD_BATCH_HEADER_PROMPT,
+                  md.OLD_BATCH_HEADER_PROMPT.replace("accurately", "faithfully"), ""):
+        config = {"batch_header_prompt": saved}
+        assert md.upgrade_old_batch_header_prompt(config) is False
+        md.ensure_metadata_prompt_defaults(config)
+        assert config["batch_header_prompt"] == saved
