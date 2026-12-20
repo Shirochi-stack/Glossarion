@@ -103,6 +103,40 @@ describe("PackagesPanel", () => {
     expect(screen.getByText("Saved in /data/deps")).toBeTruthy();
   });
 
+  it("None offers the Remove of the build that is here, behind the same question", async () => {
+    const api = fakeApi(list());
+    render(<PackagesPanel />);
+    const torch = await screen.findByRole("listitem", { name: "PyTorch" });
+    const radios = within(torch).getAllByRole("radio").map((r) => r.getAttribute("aria-label"));
+    expect(radios).toEqual(["None", "PyTorch (CPU)", "PyTorch (GPU)"]);
+    const none = within(torch).getByRole("radio", { name: "None" }) as HTMLInputElement;
+    fireEvent.click(none);
+    expect(none.checked).toBe(true);
+    // the radio itself removes nothing
+    expect(api.removePackage).not.toHaveBeenCalled();
+    expect(within(torch).queryByRole("button", { name: "Install" })).toBeNull();
+    fireEvent.click(within(torch).getByRole("button", { name: "Remove" }));
+    expect(within(torch).getByText("Remove PyTorch (CPU)?")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(within(torch).getByRole("button", { name: "Remove" }));
+    });
+    expect(api.removePackage).toHaveBeenCalledWith("pytorch");
+    // nothing is here now: None shows no buttons, only the restart note
+    await waitFor(() => expect(within(torch).queryByRole("button")).toBeNull());
+    expect((within(torch).getByRole("radio", { name: "None" }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("starts on CPU when no build is here, and None then has no buttons", async () => {
+    fakeApi(list({ pytorch: { state: "missing", label: "Not installed", removable: false, installable: true, size_text: "120 MB" } }));
+    render(<PackagesPanel />);
+    const torch = await screen.findByRole("listitem", { name: "PyTorch" });
+    expect((within(torch).getByRole("radio", { name: "PyTorch (CPU)" }) as HTMLInputElement).checked).toBe(true);
+    expect(within(torch).getByRole("button", { name: "Install" })).toBeTruthy();
+    fireEvent.click(within(torch).getByRole("radio", { name: "None" }));
+    expect(within(torch).queryByRole("button")).toBeNull();
+    expect(within(torch).queryByText("120 MB")).toBeNull();
+  });
+
   it("installs with progress and cancels", async () => {
     const api = fakeApi(list());
     render(<PackagesPanel />);

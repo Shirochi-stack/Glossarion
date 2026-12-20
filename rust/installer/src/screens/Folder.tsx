@@ -74,7 +74,8 @@ export function FolderScreen({
       footer={
         <>
           <button className={BUTTON} onClick={onBack}>Back</button>
-          <button className={PRIMARY_BUTTON} onClick={onNext} disabled={!check?.ok}>Install</button>
+          {/* Next starts the install: the Install screen shows its progress */}
+          <button className={PRIMARY_BUTTON} onClick={onNext} disabled={!check?.ok}>Next</button>
         </>
       }
     >

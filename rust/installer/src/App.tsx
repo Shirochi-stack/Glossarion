@@ -125,8 +125,9 @@ export function App({ api: injected }: { api?: Api }) {
           wiz={wiz}
           onChange={(packages) => patch({ packages })}
           onBack={() => go(wiz.packagesOnly ? "manage" : "apps")}
+          // Change packages has no Folder screen: its Next starts the change at once
           onNext={() => (wiz.packagesOnly ? go("progress") : go("folder"))}
-          nextLabel={wiz.packagesOnly ? "Install" : "Next"}
+          nextLabel="Next"
         />
       )}
       {screen === "folder" && (

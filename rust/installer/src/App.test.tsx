@@ -58,9 +58,10 @@ describe("Glossarion Setup screens", () => {
     expect(sw("Glossarion").disabled).toBe(true);
     expect(sw("Glossarion").getAttribute("aria-checked")).toBe("true");
     expect(sw("Manga translation").getAttribute("aria-checked")).toBe("true");
-    // one PyTorch entry with a CPU / GPU choice, CPU chosen; no separate GPU row
-    expect(sw("PyTorch").getAttribute("aria-checked")).toBe("true");
+    // one PyTorch entry with the choice None / CPU / GPU, CPU chosen; no switch, no separate GPU row
+    expect(screen.queryByRole("switch", { name: "PyTorch" })).toBeNull();
     expect(screen.queryByRole("switch", { name: "PyTorch (GPU)" })).toBeNull();
+    expect(radio("None").checked).toBe(false);
     expect(radio("PyTorch (CPU)").checked).toBe(true);
     expect(radio("PyTorch (GPU)").checked).toBe(false);
     expect(within(screen.getByRole("region", { name: "Recommended" })).getByText("NVIDIA GeForce RTX 4070 found")).toBeTruthy();
@@ -76,13 +77,16 @@ describe("Glossarion Setup screens", () => {
     fireEvent.click(radio("PyTorch (CPU)"));
     await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("619 MB"));
 
-    // with PyTorch unticked, a package that needs PyTorch brings it and the total says so
-    fireEvent.click(sw("PyTorch"));
+    // None: no PyTorch; a package that needs PyTorch brings it back on CPU and the total says so
+    fireEvent.click(radio("None"));
     await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("444 MB"));
+    expect(radio("None").checked).toBe(true);
     fireEvent.click(sw("QA truncation check"));
     await waitFor(() => expect(screen.getByText(/Total download/).textContent).toContain("654 MB"));
     expect(screen.getByText("QA truncation check needs PyTorch (CPU), which is added.")).toBeTruthy();
     expect(screen.getByText("added, it is needed")).toBeTruthy();
+    expect(radio("PyTorch (CPU)").checked).toBe(true);
+    expect(radio("None").disabled).toBe(true);
     click("Next");
 
     // Folder: the default, shortcuts on
@@ -90,10 +94,12 @@ describe("Glossarion Setup screens", () => {
     await waitFor(() => expect(input.value).toContain("Glossarion"));
     fireEvent.change(input, { target: { value: "relative" } });
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("full path"));
-    expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(true);
+    // no Install button: Next starts the install
+    expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+    expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.change(input, { target: { value: "C:\\Apps\\Glossarion" } });
-    await waitFor(() => expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(false));
-    click("Install");
+    await waitFor(() => expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false));
+    click("Next");
 
     // Progress: the install starts with the ticks, events move the bar
     await screen.findByText("Installing Glossarion");
@@ -146,10 +152,9 @@ describe("Glossarion Setup screens", () => {
     await screen.findByText("Manga translation");
     click("Next");
     const input = (await screen.findByLabelText("Install folder")) as HTMLInputElement;
-    await waitFor(() => expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false));
     expect(input.value).not.toBe("");
-    await waitFor(() => expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(false));
-    click("Install");
+    click("Next");
     await screen.findByText("Installing Glossarion");
     click("Cancel");
     expect(api.cancelInstall).toHaveBeenCalled();
@@ -177,12 +182,15 @@ describe("Glossarion Setup screens", () => {
     await screen.findByText("Manga translation");
     const sw = (name: string) => screen.getByRole("switch", { name }) as HTMLButtonElement;
     expect(sw("Manga translation").getAttribute("aria-checked")).toBe("true");
-    expect(sw("PyTorch").getAttribute("aria-checked")).toBe("false");
+    // PyTorch is not installed there: the entry is on None
+    expect((screen.getByRole("radio", { name: "None" }) as HTMLInputElement).checked).toBe(true);
     expect(screen.getAllByText("Installed").length).toBe(1);
     // installed: no size beside it
     expect(within(screen.getByRole("listitem", { name: "Manga translation" })).queryByText("78 MB")).toBeNull();
     fireEvent.click(sw("Offline translator"));
-    click("Install");
+    // the last screen of Change packages: Next starts the change
+    expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+    click("Next");
     await waitFor(() => expect(api.startInstall).toHaveBeenCalled());
     expect(api.startInstall).toHaveBeenCalledWith(expect.objectContaining({ folder: existing.folder, packages_only: true, packages: ["manga", "argos"] }));
   });
@@ -302,8 +310,8 @@ describe("Glossarion Setup screens", () => {
     await screen.findByText("Manga translation");
     click("Next");
     await screen.findByRole("region", { name: "Summary" });
-    await waitFor(() => expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(false));
-    click("Install");
+    await waitFor(() => expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false));
+    click("Next");
     await screen.findByText("Installing Glossarion");
     expect(document.activeElement?.textContent).not.toBe("Cancel");
     finish({ ok: true, cancelled: false, error: null, done: { app: "pyside6", folder: "C:\\G", exe: "C:\\G\\g.exe", version: "9.15.35", tag: "v9.15.35", packages: [], shortcuts: [], warnings: [], restart_note: "" } });

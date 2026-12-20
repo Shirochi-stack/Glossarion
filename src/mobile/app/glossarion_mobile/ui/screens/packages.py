@@ -75,7 +75,7 @@ class PackagesSection:
         self.service = service
         self.statuses: Optional[list] = None
         self.gpu = ""  # the NVIDIA card's name, read with the statuses
-        self.choices: dict = {}  # the CPU / GPU choice made here (base id -> chosen id)
+        self.choices: dict = {}  # the None / CPU / GPU choice made here (base id -> chosen id)
         self.loading = False
         self.bar: Optional[ft.ProgressBar] = None
         self.line: Optional[ft.Text] = None
@@ -95,6 +95,11 @@ class PackagesSection:
         try:
             self.statuses = await self.screen.io(self.service.statuses)
             self.gpu = await self.screen.io(self.service.gpu_name)
+            words = _words()
+            for base, options in words.choice_entries(self.statuses or []):
+                # a reload opens an entry on the build that is here (None stays None: its Remove is still on offer)
+                if words.present_variant(options) and self.choices.get(base.id) != words.NONE_CHOICE:
+                    self.choices.pop(base.id, None)
         except Exception as exc:
             log.exception("reading the package states failed")
             self.statuses = []
@@ -153,13 +158,11 @@ class PackagesSection:
         return ft.Text(text, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT, key=key)
 
     def _chosen(self, base: Any, options: list) -> str:
-        """The build an entry shows: the one that is here, else the choice made here, else the base (CPU)."""
-        ids = [o.id for o in options]
-        here = _words().chosen_variant(options)
-        if any(o.present and not o.included_in for o in options):
-            return here
+        """The choice an entry shows: the one made here (None included), else the build that is here, else the
+        base (CPU)."""
+        words = _words()
         picked = self.choices.get(base.id)
-        return picked if picked in ids else here
+        return picked if picked in [words.NONE_CHOICE] + [o.id for o in options] else words.chosen_variant(options)
 
     def _pick(self, base_id: str, package_id: str) -> None:
         self.choices[base_id] = package_id
@@ -167,18 +170,14 @@ class PackagesSection:
         self.screen.push(self.control)
 
     def _choice_row(self, base: Any, options: list, n: int, phone: bool) -> ft.Control:
-        """PyTorch: the title, the radio choice of its builds, then the chosen build's own row."""
+        """PyTorch: the title, the radio choice None / its builds, "<card> found" on its own line, then the chosen
+        build's own row. None shows the Remove of the build that is here (it asks first), or nothing."""
         words = _words()
         chosen = self._chosen(base, options)
-        shown = next(o for o in options if o.id == chosen)
-        radios: list[ft.Control] = []
-        for o in options:
-            radio = ft.Radio(value=o.id, label=o.title, disabled=self.service.busy, key=f"packages-radio-{o.id}-{n}")
-            if o.id != base.id and self.gpu:
-                radio = ft.Row([radio, self._note(words.GPU_FOUND_NOTE.format(gpu=self.gpu), f"packages-gpu-found-{n}")],
-                               spacing=tokens.SPACING["sm"], tight=True,
-                               vertical_alignment=ft.CrossAxisAlignment.CENTER)
-            radios.append(radio)
+        radios: list[ft.Control] = [
+            ft.Radio(value=value, label=label, disabled=self.service.busy, key=f"packages-radio-{value}-{n}")
+            for value, label in [(words.NONE_CHOICE, words.NONE_LABEL)] + [(o.id, o.title) for o in options]
+        ]
         group = ft.RadioGroup(
             value=chosen,
             content=ft.Column(radios, spacing=0, tight=True),
@@ -187,10 +186,19 @@ class PackagesSection:
         )
         title = ft.Text(words.CHOICE_TITLES.get(base.id, base.title), theme_style=ft.TextThemeStyle.BODY_MEDIUM,
                         weight=ft.FontWeight.W_600, key=f"packages-choice-title-{base.id}-{n}")
-        return ft.Column([title, group, self._row(shown, n, phone, show_title=False)], spacing=2, tight=True,
-                         key=f"packages-entry-{base.id}-{n}")
+        parts: list[ft.Control] = [title, group]
+        if self.gpu:
+            parts.append(self._note(words.GPU_FOUND_NOTE.format(gpu=self.gpu), f"packages-gpu-found-{n}"))
+        if chosen == words.NONE_CHOICE:
+            here = words.present_variant(options)
+            if here:
+                parts.append(self._row(next(o for o in options if o.id == here), n, phone, show_title=False,
+                                       only_remove=True))
+        else:
+            parts.append(self._row(next(o for o in options if o.id == chosen), n, phone, show_title=False))
+        return ft.Column(parts, spacing=2, tight=True, key=f"packages-entry-{base.id}-{n}")
 
-    def _row(self, st: Any, n: int, phone: bool, show_title: bool = True) -> ft.Control:
+    def _row(self, st: Any, n: int, phone: bool, show_title: bool = True, only_remove: bool = False) -> ft.Control:
         from glossarion_mobile.ui.tools.manga.common import option_chip
 
         busy = self.service.busy
@@ -209,11 +217,11 @@ class PackagesSection:
             lines.append(self._note(st.reason, f"packages-reason-{st.id}-{n}"))
         actions: list[ft.Control] = []
         if not phone and not st.locked:
-            if st.state == "missing" and st.installable:
+            if st.state == "missing" and st.installable and not only_remove:
                 actions.append(ft.FilledTonalButton(content="Install", icon=ft.Icons.DOWNLOAD, disabled=busy,
                                                     on_click=lambda e, i=st.id: self.screen.spawn(self.install(i)),
                                                     key=f"packages-install-{st.id}-{n}"))
-            if st.state == "installed" and st.outdated:
+            if st.state == "installed" and st.outdated and not only_remove:
                 actions.append(ft.FilledTonalButton(content="Update", icon=ft.Icons.SYSTEM_UPDATE, disabled=busy,
                                                     on_click=lambda e, i=st.id: self.screen.spawn(self.install(i)),
                                                     key=f"packages-update-{st.id}-{n}"))

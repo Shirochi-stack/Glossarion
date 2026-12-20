@@ -73,8 +73,8 @@ So the installer only helps once a small base app can **load these packages from
 - **Screens:**
   1. Welcome, with Halgakos.
   2. Pick your app: three cards with real screenshots, what each one is best for, and a Recommended badge.
-  3. Packages, in three groups (mandatory, recommended, optional). PyTorch is one Recommended entry with the choice PyTorch (CPU) / PyTorch (GPU), CPU chosen by default; a detected NVIDIA card is named beside the GPU choice. A package already on the computer shows "Installed" instead of a size.
-  4. Install folder and shortcuts.
+  3. Packages, in three groups (mandatory, recommended, optional). PyTorch is one Recommended entry with the choice None / PyTorch (CPU) / PyTorch (GPU), CPU chosen by default (None: no PyTorch, unless a ticked package needs it); a detected NVIDIA card is named on its own line below the choice. A package already on the computer shows "Installed" instead of a size.
+  4. Install folder and shortcuts. Next starts the install (no separate Install button).
   5. Download and install progress, with resume.
   6. Done, with a Launch button.
 - **Art:** new Halgakos pictures for the installer, generated with Codex. The GUI previews are real screenshots taken with the existing screenshot recipes.

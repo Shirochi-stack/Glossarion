@@ -2207,17 +2207,18 @@ class _PackageRow(QWidget):
     Install / Update / Remove button its state allows (none for the app itself and what is built in). The row
     being installed shows the progress bar with Cancel."""
 
-    def __init__(self, status, panel, show_title=True):
+    def __init__(self, status, panel, show_title=True, only_remove=False, key=""):
         super().__init__()
         self.status = status
-        self.setObjectName(f"package_row_{status.id}")
+        self._key = key or status.id  # object names; the None choice's Remove row is "none_<base>"
+        self.setObjectName(f"package_row_{self._key}")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 6)
         layout.setSpacing(12)
         lines = QVBoxLayout()
         lines.setSpacing(2)
         title = QLabel(status.title)
-        title.setObjectName(f"package_title_{status.id}")
+        title.setObjectName(f"package_title_{self._key}")
         font = title.font()
         font.setBold(True)
         title.setFont(font)
@@ -2231,19 +2232,19 @@ class _PackageRow(QWidget):
         meta.setSpacing(10)
         color = _PACKAGE_STATE_COLORS.get(status.state, "#b0b0b0")
         self.state_label = QLabel(status.label)
-        self.state_label.setObjectName(f"package_state_{status.id}")
+        self.state_label.setObjectName(f"package_state_{self._key}")
         self.state_label.setStyleSheet(f"color: {color}; border: 1px solid {color}; border-radius: 9px;"
                                        " padding: 1px 8px;")
         meta.addWidget(self.state_label)
         self.size_label = QLabel(status.size_text if status.state == 'missing' else "")
-        self.size_label.setObjectName(f"package_size_{status.id}")
+        self.size_label.setObjectName(f"package_size_{self._key}")
         self.size_label.setStyleSheet("color: #a8a8a8;")
         self.size_label.setVisible(bool(self.size_label.text()))
         meta.addWidget(self.size_label)
         meta.addStretch(1)
         lines.addLayout(meta)
         self.reason_label = QLabel(status.reason or "")
-        self.reason_label.setObjectName(f"package_reason_{status.id}")
+        self.reason_label.setObjectName(f"package_reason_{self._key}")
         self.reason_label.setWordWrap(True)
         self.reason_label.setStyleSheet(f"color: {_PACKAGE_RESTART_COLOR}; font-weight: bold;"
                                         if status.restart_required else "color: #a8a8a8;")
@@ -2258,9 +2259,9 @@ class _PackageRow(QWidget):
         actions.setSpacing(4)
         self.buttons = {}
         if not status.locked:
-            if status.state == 'missing' and status.installable:
+            if status.state == 'missing' and status.installable and not only_remove:
                 self._button(actions, 'install', "Install", lambda: panel.install(status.id))
-            if status.state == 'installed' and status.outdated:
+            if status.state == 'installed' and status.outdated and not only_remove:
                 self._button(actions, 'update', "Update", lambda: panel.install(status.id))
             if status.state == 'installed' and status.removable and not status.included_in:
                 self._button(actions, 'remove', "Remove", lambda: panel.remove(status.id))
@@ -2269,7 +2270,7 @@ class _PackageRow(QWidget):
 
     def _button(self, layout, kind, text, handler):
         button = QPushButton(text)
-        button.setObjectName(f"package_{kind}_{self.status.id}")
+        button.setObjectName(f"package_{kind}_{self._key}")
         button.setStyleSheet(_PACKAGE_BUTTON_STYLES[kind])
         button.setCursor(Qt.PointingHandCursor)
         button.clicked.connect(handler)
@@ -2283,15 +2284,17 @@ class _PackageRow(QWidget):
 
 class _PackageChoiceRow(QWidget):
     """One entry that holds a package and its other builds (``runtime_packages.choice_entries``): PyTorch with the
-    radio choice PyTorch (CPU) / PyTorch (GPU), the GPU one with "NVIDIA GeForce RTX 4090 found" when the driver
-    names a card. Below the choice, the chosen build's own row (purpose, state, size, Install / Remove, progress);
-    the rows of the other builds stay hidden until they are chosen. Like the Flet and Rust entries."""
+    radio choice None / PyTorch (CPU) / PyTorch (GPU), and "NVIDIA GeForce RTX 4090 found" on its own line below
+    when the driver names a card. Below that, the chosen build's own row (purpose, state, size, Install / Remove,
+    progress); the rows of the other builds stay hidden until they are chosen. None shows the Remove of the build
+    that is here (behind the same question), or nothing when no build is here. Like the Flet and Rust entries."""
 
     def __init__(self, base, options, panel, gpu=""):
         super().__init__()
         self.base = base
         self.setObjectName(f"package_choice_{base.id}")
         words = panel.words
+        none = words.NONE_CHOICE
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(2)
@@ -2306,34 +2309,41 @@ class _PackageChoiceRow(QWidget):
         self.group = QButtonGroup(self)
         self.radios = {}
         self.rows = {}
-        for st in options:
-            radio = QRadioButton(st.title)
-            radio.setObjectName(f"package_radio_{st.id}")  # styled by the Update Manager dialog's radio rules
+        for choice_id, text in [(none, words.NONE_LABEL)] + [(st.id, st.title) for st in options]:
+            radio = QRadioButton(text)
+            radio.setObjectName(f"package_radio_{choice_id}")  # styled by the Update Manager dialog's radio rules
             radio.setCursor(Qt.PointingHandCursor)
             self.group.addButton(radio)
-            self.radios[st.id] = radio
+            self.radios[choice_id] = radio
             radios.addWidget(radio)
-            if st.id != base.id and gpu:
-                found = QLabel(words.GPU_FOUND_NOTE.format(gpu=gpu))
-                found.setObjectName(f"package_gpu_found_{st.id}")
-                found.setStyleSheet("color: #a8a8a8;")
-                radios.addWidget(found)
-            radio.toggled.connect(lambda on, i=st.id: on and self.choose(i, remember=True))
+            radio.toggled.connect(lambda on, i=choice_id: on and self.choose(i, remember=True))
         radios.addStretch(1)
         layout.addLayout(radios)
+        if gpu and len(options) > 1:
+            found = QLabel(words.GPU_FOUND_NOTE.format(gpu=gpu))
+            found.setObjectName(f"package_gpu_found_{base.id}")
+            found.setStyleSheet("color: #a8a8a8; font-size: 8.5pt;")
+            layout.addWidget(found)
         for st in options:
             row = _PackageRow(st, panel, show_title=False)
             layout.addWidget(row)
             self.rows[st.id] = row
+        here = words.present_variant(options)
+        self.none_row = None
+        if here:
+            # None where a build is here: that build's Remove (the panel asks first, as for any Remove)
+            self.none_row = _PackageRow(next(st for st in options if st.id == here), panel, show_title=False,
+                                        only_remove=True, key=f"{none}_{base.id}")
+            layout.addWidget(self.none_row)
         self._panel = panel
         chosen = panel._choices.get(base.id)
-        if chosen not in self.rows or any(r.status.present and not r.status.included_in for r in self.rows.values()):
+        if chosen not in self.radios or (here and chosen != none):
             chosen = words.chosen_variant(options)
         self.choose(chosen)
 
     def choose(self, package_id, remember=False):
         """Show ``package_id``'s row (the radio follows); ``remember`` keeps the choice over the next reload."""
-        if package_id not in self.rows:
+        if package_id not in self.radios:
             return
         if remember:
             self._panel._choices[self.base.id] = package_id
@@ -2342,10 +2352,20 @@ class _PackageChoiceRow(QWidget):
             radio.setChecked(True)
         for i, row in self.rows.items():
             row.setVisible(i == package_id)
+        if self.none_row is not None:
+            self.none_row.setVisible(package_id == self._panel.words.NONE_CHOICE)
+
+    def visible_row(self, package_id):
+        """The row of ``package_id`` that is on screen (the None choice's Remove row, or the build's own row)."""
+        if self.none_row is not None and self.none_row.isVisibleTo(self) and self.none_row.status.id == package_id:
+            return self.none_row
+        return self.rows.get(package_id)
 
     def set_enabled(self, enabled):
         for radio in self.radios.values():
             radio.setEnabled(enabled)
+        if self.none_row is not None:
+            self.none_row.set_enabled(enabled)
 
 
 class PackagesPanel(QWidget):
@@ -2520,6 +2540,9 @@ class PackagesPanel(QWidget):
 
     def _row_progress(self):
         row = self._rows.get(self._active)
+        for entry in self._choice_rows:
+            if self._active in entry.rows:
+                row = entry.visible_row(self._active)
         return row.progress if row is not None else None
 
     # -- install / remove --------------------------------------------------------------------------------------

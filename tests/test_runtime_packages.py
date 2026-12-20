@@ -553,6 +553,9 @@ def test_pytorch_cpu_and_gpu_are_one_recommended_choice_cpu_first(monkeypatch):
     # the GPU build is here: the entry opens on it (PyTorch (CPU) shows as part of it)
     here = rp.choice_entries([st("gpu", "installed"), st("pytorch", "installed", included_in="gpu")])
     assert rp.chosen_variant(here[0][1]) == "gpu"
+    # None comes first in the choice; its Remove is for the build that is here, if any
+    assert (rp.NONE_CHOICE, rp.NONE_LABEL) == ("none", "None")
+    assert rp.present_variant(here[0][1]) == "gpu" and rp.present_variant(entries[1][1]) == ""
     # no GPU build on this system (macOS): PyTorch (CPU) alone
     mac = rp.choice_entries([st("gpu", "unavailable"), st("pytorch")])
     assert [(b.id, [o.id for o in opts]) for b, opts in mac] == [("pytorch", ["pytorch"])]
