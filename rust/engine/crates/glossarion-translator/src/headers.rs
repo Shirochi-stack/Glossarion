@@ -33,11 +33,12 @@ pub const DEFAULT_BATCH_HEADER_PROMPT: &str =
     "Translate these chapter titles to {target_lang}.\n\
 - For titles with parenthetical text, translate both the main title and the parenthetical content.\n\
 - Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n\
+- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n\
 Return ONLY a JSON object with chapter numbers as keys.\n\
 Format: {\"1\": \"translated title\", \"2\": \"translated title\"}";
 
-/// The `batch_header_prompt` default up to 9.15.x, with the "Preserve the chapter number format exactly as
-/// shown." line (it kept source chapter numbers untranslated); PySide6 `metadata_defaults.OLD_BATCH_HEADER_PROMPT`.
+/// The `batch_header_prompt` default up to 9.15.x: its "Preserve the chapter number format exactly as shown."
+/// line kept source chapter numbers untranslated; PySide6 `metadata_defaults.OLD_BATCH_HEADER_PROMPT`.
 pub const OLD_BATCH_HEADER_PROMPT: &str =
     "Translate these chapter titles to {target_lang}.\n\
 - For titles with parenthetical text, translate both the main title and the parenthetical content.\n\
@@ -1251,12 +1252,14 @@ mod tests {
     #[test]
     fn the_old_batch_header_default_is_upgraded_and_edited_prompts_stay() {
         assert_eq!(OLD_BATCH_HEADER_PROMPT.chars().count(), 420);
-        assert_eq!(DEFAULT_BATCH_HEADER_PROMPT.chars().count(), 365);
+        assert_eq!(DEFAULT_BATCH_HEADER_PROMPT.chars().count(), 446);
         assert_eq!(
             DEFAULT_BATCH_HEADER_PROMPT,
-            OLD_BATCH_HEADER_PROMPT.replace("- Preserve the chapter number format exactly as shown.\n", "")
+            OLD_BATCH_HEADER_PROMPT.replace(
+                "- Preserve the chapter number format exactly as shown.\n",
+                "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
+            )
         );
-        assert!(!DEFAULT_BATCH_HEADER_PROMPT.contains("Preserve the chapter number"));
         // the exact old default (also with CRLF line endings) becomes the new default
         assert_eq!(upgrade_old_batch_header_prompt(OLD_BATCH_HEADER_PROMPT), DEFAULT_BATCH_HEADER_PROMPT);
         let crlf = OLD_BATCH_HEADER_PROMPT.replace('\n', "\r\n");

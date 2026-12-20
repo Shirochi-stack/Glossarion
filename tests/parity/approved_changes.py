@@ -7308,11 +7308,12 @@ _DESCRIPTION_TRACKER_MAX_PAIRS = [
 _DESCRIPTION_TRACKER_MAX_ROWS = {"src/run_env.py": _DESCRIPTION_TRACKER_MAX_PAIRS,
                                  "src/translator_gui.py": _DESCRIPTION_TRACKER_MAX_PAIRS}
 
-# 2026-12-21 the batch header prompt default (batch_header_prompt / BATCH_HEADER_PROMPT) loses its "- Preserve the
-# chapter number format exactly as shown." line (it kept source chapter numbers untranslated); a saved copy of the
-# exact old default is upgraded on config load (metadata_defaults.upgrade_old_batch_header_prompt).
-_HEADER_NUMBER_LINE = '"- Preserve the chapter number format exactly as shown.\\n"\n'
-_HEADER_NUMBER_LINE_PAIRS = [(" " * pad + _HEADER_NUMBER_LINE, "") for pad in (8, 12, 16, 20)]
+# 2026-12-21 the batch header prompt default (batch_header_prompt / BATCH_HEADER_PROMPT): its line "- Preserve the
+# chapter number format exactly as shown." now ends "entirely in {target_lang}." (it kept source chapter numbers
+# untranslated); a saved copy of the exact old default is upgraded on config load
+# (metadata_defaults.upgrade_old_batch_header_prompt).
+_HEADER_NUMBER_LINE_PAIRS = [('"- Preserve the chapter number format exactly as shown.\\n"',
+                              '"- Preserve the chapter number format exactly as shown entirely in {target_lang}.\\n"')]
 _HEADER_NUMBER_LINE_ROWS = {path: _HEADER_NUMBER_LINE_PAIRS for path in (
     "src/translator_gui.py", "src/run_env.py", "src/metadata_batch_translator.py", "src/metadata_defaults.py")}
 _OLD_BATCH_HEADER_PROMPT = (
@@ -7323,7 +7324,9 @@ _OLD_BATCH_HEADER_PROMPT = (
     "Return ONLY a JSON object with chapter numbers as keys.\n"
     "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"
 )
-_NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace("- Preserve the chapter number format exactly as shown.\n", "")
+_NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace(
+    "- Preserve the chapter number format exactly as shown.\n",
+    "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
 
 APPROVED = (
     {
@@ -9293,7 +9296,8 @@ APPROVED = (
     {
         "date": "2026-12-21",
         "what": "Batch header prompt default (batch_header_prompt / BATCH_HEADER_PROMPT): the line '- Preserve the "
-                "chapter number format exactly as shown.' is removed (it kept source chapter numbers untranslated)",
+                "chapter number format exactly as shown.' now ends 'entirely in {target_lang}.' (it kept source "
+                "chapter numbers untranslated)",
         "source": _HEADER_NUMBER_LINE_ROWS,
         "values": {"batch_header_prompt": (_OLD_BATCH_HEADER_PROMPT, _NEW_BATCH_HEADER_PROMPT)},
     },

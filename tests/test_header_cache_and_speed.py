@@ -261,12 +261,13 @@ def test_an_epub_open_in_another_program_is_overwritten_in_place(tmp_path, monke
     assert os.listdir(tmp_path) == ["book.epub"]
 
 
-def test_batch_header_prompt_default_drops_the_chapter_number_format_line():
+def test_batch_header_prompt_default_keeps_the_chapter_number_entirely_in_the_target_language():
     import metadata_defaults as md
 
-    assert len(md.OLD_BATCH_HEADER_PROMPT) == 420 and len(md.DEFAULT_BATCH_HEADER_PROMPT) == 365
+    assert len(md.OLD_BATCH_HEADER_PROMPT) == 420 and len(md.DEFAULT_BATCH_HEADER_PROMPT) == 446
     assert md.DEFAULT_BATCH_HEADER_PROMPT == md.OLD_BATCH_HEADER_PROMPT.replace(
-        "- Preserve the chapter number format exactly as shown.\n", "")
+        "- Preserve the chapter number format exactly as shown.\n",
+        "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
     fresh = {}
     md.ensure_metadata_prompt_defaults(fresh)
     assert fresh["batch_header_prompt"] == md.DEFAULT_BATCH_HEADER_PROMPT

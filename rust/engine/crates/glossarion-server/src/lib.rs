@@ -214,8 +214,8 @@ impl AppState {
                 let _ = config.patch(&updates);
             }
         }
-        // A saved batch header prompt that is exactly the old default (with the "Preserve the chapter
-        // number format" line) becomes the new default; an edited one stays (metadata_defaults.py).
+        // A saved batch header prompt that is exactly the old default becomes the new default (its
+        // chapter number line now ends "entirely in {target_lang}."); an edited one stays (metadata_defaults.py).
         if let Ok(all) = config.get_all() {
             let updates = glossarion_translator::headers::stored_prompt_migration(&all);
             if !updates.is_empty() {

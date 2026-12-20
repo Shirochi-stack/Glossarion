@@ -9,8 +9,8 @@ exactly the old default (``upgrade_old_batch_header_prompt``). The desktop UI me
 GUI-free; must stay importable on Python 3.10 without Qt.
 """
 
-#: the ``batch_header_prompt`` default up to 9.15.x, with the "Preserve the chapter number format exactly
-#: as shown." line (it kept source chapter numbers untranslated)
+#: the ``batch_header_prompt`` default up to 9.15.x: its "Preserve the chapter number format exactly as
+#: shown." line kept source chapter numbers untranslated
 OLD_BATCH_HEADER_PROMPT = (
     "Translate these chapter titles to {target_lang}.\n"
     "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
@@ -22,7 +22,8 @@ OLD_BATCH_HEADER_PROMPT = (
 
 #: the current ``batch_header_prompt`` default (the one ``ensure_metadata_prompt_defaults`` seeds)
 DEFAULT_BATCH_HEADER_PROMPT = OLD_BATCH_HEADER_PROMPT.replace(
-    "- Preserve the chapter number format exactly as shown.\n", "")
+    "- Preserve the chapter number format exactly as shown.\n",
+    "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
 
 
 def upgrade_old_batch_header_prompt(config):
@@ -70,6 +71,7 @@ def ensure_metadata_prompt_defaults(config):
             "Translate these chapter titles to {target_lang}.\n"
             "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
             "- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n"
+            "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
             "Return ONLY a JSON object with chapter numbers as keys.\n"
             "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"
         )

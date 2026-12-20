@@ -3351,6 +3351,7 @@ class RunEnvMixin:
             "Translate these chapter titles to {target_lang}.\n"
             "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
             "- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n"
+            "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
             "Return ONLY a JSON object with chapter numbers as keys.\n"
             "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"
         ).replace('{target_lang}', output_lang)
