@@ -66,6 +66,12 @@ TAB_KEY_ANCHORS = {
                  ("glossary_enable_relations_tracker", "glossary_relations_history_mode")),),
     # desktop Minimal tab: "Include Relations Column" right under "Include Description Column"
     "minimal": (("include_description", ("include_description", "glossary_minimal_include_relations")),),
+    # desktop Refinement tab: the Description tracker toggle and its entry-types row under "Reopen completed types",
+    # then its "Max previous descriptions"
+    "refinement": (("glossary_refinement_reopen_on_source_change",
+                    ("glossary_refinement_reopen_on_source_change", "glossary_description_tracker",
+                     "glossary_description_tracker_mode", "glossary_description_tracker_custom_types",
+                     "glossary_description_tracker_max")),),
 }
 
 

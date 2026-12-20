@@ -293,7 +293,11 @@ fn harvest_terms_for_mode(
     let history_before: Option<Vec<glossarion_core::glossary::GlossaryTerm>> = history
         .filter(|_| glossary_history::is_enabled(&settings))
         .map(|_| glossary.list(&book.id).unwrap_or_default());
+    // The Description tracker keeps the descriptions the merge replaces.
+    let descriptions_before = description_tracker_on(&settings).then(|| glossary.list(&book.id).unwrap_or_default());
 
+    // the rows each new term was merged into (the Description tracker keeps the description the merge dropped)
+    let mut merged_ids: Vec<(i64, &NewGlossaryTerm)> = Vec::new();
     for term in &parsed.terms {
         match glossary.upsert_or_merge(&book.id, term, chapter_label, fuzzy_threshold) {
             Ok(UpsertOutcome::Added(_)) => {
@@ -302,8 +306,11 @@ fn harvest_terms_for_mode(
                     preview.push(format!("{} → {}", term.source, term.translation));
                 }
             }
-            Ok(UpsertOutcome::Merged(_)) => {
+            Ok(UpsertOutcome::Merged(id)) => {
                 merged += 1;
+                if descriptions_before.is_some() {
+                    merged_ids.push((id, term));
+                }
             }
             Ok(UpsertOutcome::Skipped) | Err(_) => {
                 skipped += 1;
@@ -314,6 +321,29 @@ fn harvest_terms_for_mode(
     if let (Some(info), Some(before_terms)) = (history, history_before.as_deref()) {
         let after_terms = glossary.list(&book.id).unwrap_or_default();
         glossary_history::record_dedup(&book_glossary_csv(book), info, before_terms, &after_terms, &settings);
+    }
+    if let Some(before_terms) = &descriptions_before {
+        let after_terms = glossary.list(&book.id).unwrap_or_default();
+        let chapter = chapter_label.trim().parse::<i64>().ok();
+        // the glossary before the merge plus the new terms that were merged into a row: a new term's description
+        // the merge did not keep goes to the row it was merged into (under another raw name: a fuzzy match)
+        let mut before_rows = tracked_rows(before_terms);
+        let mut merged_into: Vec<(String, String)> = Vec::new();
+        for (id, term) in &merged_ids {
+            before_rows.push((*term).into());
+            if let Some(row) = after_terms.iter().find(|t| t.id == *id) {
+                merged_into.push((row.source.clone(), term.source.clone()));
+            }
+        }
+        record_replaced_descriptions(
+            &settings,
+            &book_glossary_csv(book),
+            &before_rows,
+            &tracked_rows(&after_terms),
+            "merge",
+            chapter,
+            &merged_into,
+        );
     }
 
     let total = glossary
@@ -1853,6 +1883,91 @@ fn apply_refinement_rule_placeholders(prompt: &str, config: &ConfigStore) -> Str
     glossarion_core::glossary_prompt::apply_relations_linking_placeholder(&prompt, &settings)
 }
 
+/// True when the Description tracker (Glossary Refinement settings) is on.
+fn description_tracker_on(config: &ConfigStore) -> bool {
+    use glossarion_core::description_tracker as dt;
+    dt::TrackerSettings::from_map(&config.get_all().unwrap_or_default()).enabled
+}
+
+/// The entry types the Description tracker keeps (PySide6 `description_tracking.type_selected`): Characters = the
+/// types with "Include gender field" on, else the Glossary Compliance / Interactive Images filter (All / Custom).
+pub fn description_tracker_selector(cfg: &serde_json::Map<String, serde_json::Value>) -> impl Fn(&str) -> bool {
+    use glossarion_core::description_tracker as dt;
+    let settings = dt::TrackerSettings::from_map(cfg);
+    let types = glossarion_core::glossary_output::entry_types_from_value(cfg.get("custom_entry_types"));
+    move |kind: &str| -> bool {
+        if settings.mode == "characters" {
+            crate::interactive_images::is_character_kind(kind, &types)
+        } else {
+            crate::interactive_images::entry_type_allowed(kind, &settings.mode, &settings.custom_types)
+        }
+    }
+}
+
+/// Rows as the Description tracker sees them.
+pub fn tracked_rows<T>(items: &[T]) -> Vec<glossarion_core::description_tracker::TrackedRow>
+where
+    for<'a> &'a T: Into<glossarion_core::description_tracker::TrackedRow>,
+{
+    items.iter().map(Into::into).collect()
+}
+
+/// `description_tracking.record_replaced`: keep in the Description tracker the descriptions `after` lost from
+/// `before` for the selected entry types ([`description_tracker_selector`]); `merged_into`: the `(kept, dropped)`
+/// raw names of the rows a dedup or a merge folded into another (PySide6 `dedup_log`). Nothing while the tracker is
+/// off. Errors are logged, never fatal. Shared by the extraction merge, refinement and the Glossary Editor's Remove
+/// Duplicates.
+pub fn record_replaced_descriptions(
+    config: &ConfigStore,
+    glossary_path: &Path,
+    before: &[glossarion_core::description_tracker::TrackedRow],
+    after: &[glossarion_core::description_tracker::TrackedRow],
+    source: &str,
+    chapter: Option<i64>,
+    merged_into: &[(String, String)],
+) -> usize {
+    use glossarion_core::description_tracker as dt;
+    let cfg = config.get_all().unwrap_or_default();
+    if !dt::TrackerSettings::from_map(&cfg).enabled {
+        return 0;
+    }
+    let selected = description_tracker_selector(&cfg);
+    match dt::record_replaced(glossary_path, before, after, source, chapter, &selected, merged_into) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("description tracker: {e}");
+            0
+        }
+    }
+}
+
+/// `_refinement_description_field` + `_with_previous_descriptions`: while the Description tracker keeps any earlier
+/// description, every refinement row carries the extra `previous_descriptions` column, filled for the selected entry
+/// types only (empty otherwise; data only, the glossary file never holds it), the newest "Max previous descriptions"
+/// of them. Returns whether the column was added (a tracker with nothing in it, or a maximum of 0, adds no column).
+fn with_previous_descriptions(
+    terms: &mut [glossarion_core::glossary::GlossaryTerm],
+    glossary_path: &Path,
+    cfg: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    use glossarion_core::description_tracker as dt;
+    let limit = dt::max_previous(cfg);
+    if limit == 0 {
+        return false;
+    }
+    let tracker = dt::load_tracker(&dt::tracker_path_for_glossary(glossary_path));
+    if !dt::has_entries(&tracker) {
+        return false;
+    }
+    let selected = description_tracker_selector(cfg);
+    for t in terms {
+        let cell =
+            if selected(&t.category) { dt::refinement_cell(&tracker, &t.source, &t.note, limit) } else { String::new() };
+        t.extra.insert(dt::FIELD.to_string(), cell);
+    }
+    true
+}
+
 /// `_with_tracker_relations`: the relations column `field` of every entry holds what the glossary's
 /// Relations Tracker knows (empty when nothing).
 fn with_tracker_relations(
@@ -2502,6 +2617,11 @@ pub async fn run_glossary_refinement(
 
     if let Some(field) = &relations_field {
         with_tracker_relations(&mut to_refine, field, &prompt_settings, &gpath);
+    }
+    let description_tracker = description_tracker_on(config);
+    if description_tracker {
+        // the column only while the tracker keeps anything (PySide6 `_refinement_description_field`)
+        with_previous_descriptions(&mut to_refine, &gpath, &config.get_all().unwrap_or_default());
     }
 
     // Group entries by canonical category key while preserving display label
@@ -3168,6 +3288,13 @@ pub async fn run_glossary_refinement(
             t.extra.retain(|k, _| !prompt_settings.is_relations_field(k));
         }
     }
+    if description_tracker {
+        // nor is the previous_descriptions column (the descriptions refinement replaced are kept after the final
+        // merge below)
+        for t in &mut refined_terms {
+            t.extra.remove(glossarion_core::description_tracker::FIELD);
+        }
+    }
 
     // Persist per-type refinement completion/failure records with output identity hashes
     for (t_key, display) in &display_by_key {
@@ -3222,6 +3349,20 @@ pub async fn run_glossary_refinement(
         removed
     };
     let final_count = after_count.saturating_sub(dupes_removed);
+    if description_tracker {
+        // one "refinement" pass: the glossary refinement started from -> the glossary after its final merge dedup
+        // (PySide6 `_record_refinement_descriptions(original_glossary, rebuilt)`)
+        let after = glossary.list(&book.id).unwrap_or_default();
+        record_replaced_descriptions(
+            config,
+            &gpath,
+            &tracked_rows(&existing),
+            &tracked_rows(&after),
+            "refinement",
+            None,
+            &[],
+        );
+    }
     if type_failed_error.is_empty() {
         let _ = glossary.clear_refinement_chunks(&book.id);
     }
@@ -3285,6 +3426,70 @@ mod refinement_tests {
         assert_eq!(parsed[0].source, "火鬃野猪");
         assert_eq!(parsed[0].note, "Fierce beast, tier 2");
         assert_eq!(parsed[1].gender, "Male");
+    }
+
+    #[test]
+    fn the_previous_descriptions_column_goes_only_with_tracker_entries_and_selected_types() {
+        // PySide6 _refinement_description_field / _with_previous_descriptions
+        use glossarion_core::description_tracker as dt;
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join("glossary.csv");
+        let cfg = json!({"glossary_description_tracker": true}).as_object().unwrap().clone();
+        let mut terms = vec![
+            sample_term("character", "미라", "Mira", "Female", "a young mage"),
+            sample_term("terms", "등불", "Lantern", "", "a lamp"),
+        ];
+        let desc = ["description".to_string()];
+        // a tracker with nothing in it: no column at all
+        assert!(!with_previous_descriptions(&mut terms, &g, &cfg));
+        assert!(terms.iter().all(|t| !t.extra.contains_key(dt::FIELD)));
+        assert!(!refinement_columns(&terms, &desc).iter().any(|c| c == dt::FIELD));
+        let rows = |a: &str, b: &str| {
+            vec![
+                dt::TrackedRow { raw_name: "미라".into(), translated_name: "Mira".into(), kind: "character".into(), description: a.into() },
+                dt::TrackedRow { raw_name: "등불".into(), translated_name: "Lantern".into(), kind: "terms".into(), description: b.into() },
+            ]
+        };
+        dt::record_replaced(&g, &rows("a child", "an oil lamp"), &rows("a young mage", "a lamp"), "dedup", None, &|_k: &str| true, &[])
+            .unwrap();
+        // the column is sent, filled only for the selected types (Characters: terms has no gender field)
+        assert!(with_previous_descriptions(&mut terms, &g, &cfg));
+        assert_eq!(terms[0].extra.get(dt::FIELD).map(|s| s.as_str()), Some("a child"));
+        assert_eq!(terms[1].extra.get(dt::FIELD).map(|s| s.as_str()), Some(""));
+        assert!(refinement_columns(&terms, &desc).iter().any(|c| c == dt::FIELD));
+        let all = json!({"glossary_description_tracker": true, "glossary_description_tracker_mode": "all"});
+        assert!(with_previous_descriptions(&mut terms, &g, all.as_object().unwrap()));
+        assert_eq!(terms[1].extra.get(dt::FIELD).map(|s| s.as_str()), Some("an oil lamp"));
+    }
+
+    #[test]
+    fn refinement_gets_the_newest_max_previous_descriptions() {
+        // PySide6 test_refinement_gets_the_newest_max_previous_descriptions: 5 kept, -1 / 0 / 3 (and unset = 3)
+        use glossarion_core::description_tracker as dt;
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join("glossary.csv");
+        let mira = |d: &str| dt::TrackedRow { raw_name: "m".into(), translated_name: "Mira".into(), kind: "character".into(), description: d.into() };
+        let mut tracker = dt::empty_tracker();
+        for text in ["one", "two", "three", "four", "five"] {
+            dt::record_previous(&mut tracker, &mira("a young mage"), text, "dedup", None);
+        }
+        dt::write_tracker(&dt::tracker_path_for_glossary(&g), &mut tracker).unwrap();
+        let cell = |max: Option<i64>| -> Option<String> {
+            let mut cfg = json!({"glossary_description_tracker": true});
+            if let Some(m) = max {
+                cfg["glossary_description_tracker_max"] = json!(m);
+            }
+            let mut terms = vec![sample_term("character", "m", "Mira", "Female", "a young mage")];
+            with_previous_descriptions(&mut terms, &g, cfg.as_object().unwrap())
+                .then(|| terms[0].extra.get(dt::FIELD).cloned().unwrap_or_default())
+        };
+        assert_eq!(cell(None).as_deref(), Some("three | four | five"));
+        assert_eq!(cell(Some(3)).as_deref(), Some("three | four | five"));
+        assert_eq!(cell(Some(-1)).as_deref(), Some("one | two | three | four | five"));
+        assert_eq!(cell(Some(0)), None); // 0 = no column at all
+        // the tracker file keeps all five whatever the setting
+        let kept = dt::load_tracker(&dt::tracker_path_for_glossary(&g));
+        assert_eq!(dt::previous_descriptions(&kept, "m", "a young mage").len(), 5);
     }
 
     #[test]

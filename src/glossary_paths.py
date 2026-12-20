@@ -32,11 +32,30 @@ def is_relations_tracker_file(name) -> bool:
     return _is_relations_tracker_file(name)
 
 
+try:
+    from description_tracking import (
+        TRACKER_SUFFIX as DESCRIPTION_TRACKER_SUFFIX,
+        is_tracker_file as _is_description_tracker_file,
+    )
+except ImportError:  # a bundle without the Description tracker
+    DESCRIPTION_TRACKER_SUFFIX = "_description_tracker.json"
+
+    def _is_description_tracker_file(name):
+        base = os.path.basename(str(name or "")).lower()
+        return base == "description_tracker.json" or base.endswith(DESCRIPTION_TRACKER_SUFFIX)
+
+
+def is_description_tracker_file(name) -> bool:
+    """True for a Description tracker sidecar (``*_description_tracker.json`` / ``description_tracker.json``)."""
+    return _is_description_tracker_file(name)
+
+
 _LEGACY_GLOSSARY_SUFFIXES = (
     "_glossary_progress.json",
     "_glossary_history.json",
     "_gender_tracker.json",
     RELATIONS_TRACKER_SUFFIX,
+    DESCRIPTION_TRACKER_SUFFIX,
     "_glossary.json",
     "_glossary.csv",
     "_glossary.txt",
@@ -51,6 +70,7 @@ _AUTO_GLOSSARY_RENAME_SUFFIXES = (
     "_glossary_progress.json",
     "_gender_tracker.json",
     RELATIONS_TRACKER_SUFFIX,
+    DESCRIPTION_TRACKER_SUFFIX,
     "_glossary_history.json",
 )
 
@@ -227,7 +247,8 @@ def glossary_book_base_from_output(output_path_or_name: str) -> str:
     stem, ext = os.path.splitext(raw_name)
     name = stem if ext.lower() in {".json", ".csv", ".txt", ".md"} else raw_name
     for suffix in ("_glossary_progress", "_glossary_history", "_gender_tracker",
-                   os.path.splitext(RELATIONS_TRACKER_SUFFIX)[0], "_glossary"):
+                   os.path.splitext(RELATIONS_TRACKER_SUFFIX)[0], os.path.splitext(DESCRIPTION_TRACKER_SUFFIX)[0],
+                   "_glossary"):
         if name.lower().endswith(suffix):
             return name[:-len(suffix)] or "book"
     return name or "book"
@@ -410,6 +431,7 @@ def migrate_legacy_glossary_files(shared_glossary_dir: str, book_name: str, logg
         f"{base}_glossary_progress.json",
         f"{base}_gender_tracker.json",
         f"{base}{RELATIONS_TRACKER_SUFFIX}",
+        f"{base}{DESCRIPTION_TRACKER_SUFFIX}",
         f"{base}_glossary_history.json",
     ]
 

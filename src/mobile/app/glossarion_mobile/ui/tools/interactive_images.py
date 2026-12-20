@@ -561,6 +561,9 @@ class _CharacterCard:
         core_ = _core()
         self.not_visible = ft.Text(core_.NOT_VISIBLE_LABEL, theme_style=small, color=ft.Colors.ORANGE, visible=False,
                                    tooltip=core_.NOT_VISIBLE_TOOLTIP, key=f"ix-ref-not-visible-{n}")
+        # the profile reply's comment about it, small and muted next to the mark
+        self.not_visible_comment = ft.Text("", theme_style=small, color=muted, visible=False,
+                                           key=f"ix-ref-not-visible-comment-{n}")
         self.ask_again_button = ft.TextButton(
             content=core_.NOT_VISIBLE_CLEAR_LABEL, visible=False, key=f"ix-ref-ask-again-{n}",
             tooltip=(f"Clear the \"{core_.NOT_VISIBLE_LABEL}\" mark: the next Auto Expand Profiles or Generate "
@@ -599,7 +602,7 @@ class _CharacterCard:
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      self.not_visible, self.ask_again_button, priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
+                      self.not_visible, self.not_visible_comment, self.ask_again_button, priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
                       self.undo_art_button, self.redo_art_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
@@ -636,6 +639,9 @@ class _CharacterCard:
         self.state.value = screen._profile_state(n)
         unseen = core.is_not_visible(screen.refs, n)
         self.not_visible.visible = self.ask_again_button.visible = unseen
+        comment = core.not_visible_comment(screen.refs, n) if unseen else ''
+        self.not_visible_comment.value, self.not_visible_comment.visible = comment, bool(comment)
+        self.not_visible.tooltip = core.NOT_VISIBLE_TOOLTIP + ("\n\n" + comment if comment else "")
         self.ask_again_button.disabled = busy or reason is not None
         self.narrator.value = core.is_narrator(screen.refs, n)
         self.narrator.disabled = busy

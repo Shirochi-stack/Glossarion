@@ -239,6 +239,10 @@ jobs:
           tests/test_interactive_images_sheet_tools_gui.py \
           tests/test_interactive_images_auto_expand.py \
           tests/test_interactive_images_auto_expand_gui.py \
+          tests/test_description_tracking.py \
+          tests/test_description_tracker_gui.py \
+          tests/test_interactive_images_not_visible_comment.py \
+          tests/test_interactive_images_previous_descriptions.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \

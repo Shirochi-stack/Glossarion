@@ -711,10 +711,17 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
             <span className="text-[11.5px] text-muted" data-testid={`profile-state-${c.name}`}>{profileStateText(c, draft)}</span>
             {c.not_visible && (
               <>
-                <span className="rounded-[6px] border border-hairline px-1.5 py-0.5 text-[11.5px] text-accent" title={notVisibleTip}
+                <span className="rounded-[6px] border border-hairline px-1.5 py-0.5 text-[11.5px] text-accent"
+                  title={c.not_visible_comment ? `${notVisibleTip}\n\n${c.not_visible_comment}` : notVisibleTip}
                   data-testid={`not-visible-${c.name}`}>
                   {notVisibleLabel}
                 </span>
+                {c.not_visible_comment && (
+                  <span className="max-w-[260px] truncate text-[11.5px] text-muted" title={c.not_visible_comment}
+                    data-testid={`not-visible-comment-${c.name}`}>
+                    {c.not_visible_comment}
+                  </span>
+                )}
                 <button type="button" className={BTN} disabled={busy} data-testid={`ask-again-${c.name}`}
                   title={`Clear the "${notVisibleLabel}" mark: the next Auto Expand Profiles or Generate profile asks the text model about this entry again`}
                   onClick={() => void edit({ folder: bookRef, action: "clear_not_visible", name: c.name })}>

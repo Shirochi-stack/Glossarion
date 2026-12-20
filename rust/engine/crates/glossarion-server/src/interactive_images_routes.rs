@@ -292,6 +292,8 @@ fn references_json(
                 "narrator": refs.is_narrator(&name),
                 // the card's "Not a visible thing" mark (its Ask again button clears it)
                 "not_visible": refs.is_not_visible(&name),
+                // the profile reply's "comment" of a "Not a visible thing" entry ('' when none)
+                "not_visible_comment": refs.not_visible_comment(&name),
                 // the card's "no appearance given" (PySide6 profile_state_text)
                 "appearance_unspecified": ii::appearance_unspecified(&profile.map(|p| p.text.clone()).unwrap_or_default()),
                 // the card's glossary text (PySide6 character_entry_text: a line per linked name)

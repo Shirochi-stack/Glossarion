@@ -162,6 +162,11 @@ TOGGLE_DEPENDENCIES = {
     "interactive_images_auto_expand_mode": ("interactive_images_auto_expand", "Turn on Auto Expand Profiles first"),
     "interactive_images_auto_expand_custom_types": ("interactive_images_auto_expand",
                                                     "Turn on Auto Expand Profiles first"),
+    # Glossary Refinement: the Description tracker's entry types follow its toggle (as on the desktop)
+    "glossary_description_tracker_mode": ("glossary_description_tracker", "Turn on Description tracker first"),
+    "glossary_description_tracker_custom_types": ("glossary_description_tracker",
+                                                  "Turn on Description tracker first"),
+    "glossary_description_tracker_max": ("glossary_description_tracker", "Turn on Description tracker first"),
 }
 
 #: UI_SPEC §4.15 curated sections (U9): ``(id, title, home group, ((sub-heading, keys), ...))``.

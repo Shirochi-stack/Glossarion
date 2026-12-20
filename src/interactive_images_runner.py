@@ -766,8 +766,9 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     whole step.
 
     A glossary entry that is not a character (:func:`core.is_object_entry`: its entry type has no gender field) gets
-    the object profile prompt and is drawn with the object reference sheet prompt, one sheet. A reply of just
-    "unspecified" to the object profile marks the entry "Not a visible thing" (:data:`core.NOT_VISIBLE_KEY`): no
+    the object profile prompt and is drawn with the object reference sheet prompt, one sheet. An object profile reply
+    whose appearance is "unspecified" marks the entry "Not a visible thing" (:data:`core.NOT_VISIBLE_KEY`, its comment
+    kept under :data:`core.NOT_VISIBLE_COMMENTS_KEY`): no
     profile, no sheet, and a run that names no entries never asks again (a card's own button does). ``refs`` /
     ``lock``: the run's own references and the lock that guards them (Auto Expand Profiles makes entries while
     chapter pictures read them; None = load the book's own). ``expand``: Auto Expand Profiles' call: every entry
@@ -843,13 +844,15 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         entry_text = core.character_entry_text(entries, name, settings)
         done = False
         if need_profile:
+            # the profile prompt's {glossary_entry} also carries the entry's earlier descriptions (Description tracker)
+            profile_entry = core.profile_entry_text(entries, name, settings)
             try:
                 if core.is_object_entry(entries, name, settings.entry_types or None):
                     # not a character: what the object looks like (a reply of "unspecified" = not a visible thing)
-                    prompt = core.object_profile_request_text(settings, name, entry_text, passages.get(name, []))
+                    prompt = core.object_profile_request_text(settings, name, profile_entry, passages.get(name, []))
                 else:
                     prompt = core.profile_request_text(
-                        settings, name, entry_text, core.gender_line_text(genders.get(name), settings),
+                        settings, name, profile_entry, core.gender_line_text(genders.get(name), settings),
                         passages.get(name, []),
                         core.narrator_line_text(settings, name) if core.is_narrator(refs, name) else '')
                 # the user's own pictures of the character go with the same prompt (no added words); a model that
@@ -874,14 +877,16 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                 else:
                     reply = ask(prompt)
                 is_object = core.is_object_entry(entries, name, settings.entry_types or None)
-                if is_object and core.object_profile_unspecified(reply):
+                unseen, comment = core.parse_not_visible_reply(reply) if is_object else (False, '')
+                if unseen:
                     # not something that can be seen (a surname, a title, a concept): no profile, no sheet, never
                     # asked again until the mark is cleared; its glossary line stays text
                     with lock:
-                        core.set_not_visible(refs, name)
+                        core.set_not_visible(refs, name, True, comment)
                         save()
                         result.skipped += 1
-                    log(f"👤 Interactive Images: {name} is not a visible thing: no profile and no reference image")
+                    log(f"👤 Interactive Images: {name} is not a visible thing: no profile and no reference image"
+                        + (f" ({comment})" if comment else ""))
                     _notify(on_progress, name, 'skip', None)
                     return
                 text = core.normalize_profile_reply(reply)

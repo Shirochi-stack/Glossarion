@@ -579,6 +579,8 @@ export interface InteractiveCharacter {
   appearance_unspecified?: boolean;
   /** An object entry whose profile reply was just "unspecified": "Not a visible thing", no sheet until Ask again. */
   not_visible?: boolean;
+  /** The profile reply's "comment" of a "Not a visible thing" entry ('' when none). */
+  not_visible_comment?: string;
   /** The glossary text the requests get: the character's line plus one per same-character linked name. */
   entry?: string;
   /** The glossary gender ("Female", "Male"…), '' when none is given or the entries disagree. */

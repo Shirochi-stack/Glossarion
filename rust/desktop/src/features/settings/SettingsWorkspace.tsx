@@ -25,6 +25,34 @@ function isWide(meta: SettingMeta, value: unknown): boolean {
 }
 
 /**
+ * A toggle with a Characters / All / Custom entry-type dropdown and its Custom types (the Glossary Compliance row):
+ * the Custom types show only while the dropdown says Custom, and the dropdown and the types are greyed while the
+ * toggle is off (PySide6 greys the types row). `defaultOn`: the toggle's default when the config has no value.
+ * `extra`: more rows greyed with the toggle (the Description tracker's Max previous descriptions).
+ */
+const TOGGLED_TYPE_ROWS: { toggle: string; mode: string; custom: string; defaultOn: boolean; extra?: string[] }[] = [
+  { toggle: "interactive_images_auto_expand", mode: "interactive_images_auto_expand_mode",
+    custom: "interactive_images_auto_expand_custom_types", defaultOn: true },
+  { toggle: "glossary_description_tracker", mode: "glossary_description_tracker_mode",
+    custom: "glossary_description_tracker_custom_types", defaultOn: false,
+    extra: ["glossary_description_tracker_max"] },
+];
+
+/** False for the Custom types row of a [`TOGGLED_TYPE_ROWS`] entry whose dropdown is not Custom. */
+function typeRowShown(key: string, config: Record<string, unknown>): boolean {
+  const row = TOGGLED_TYPE_ROWS.find((r) => r.custom === key);
+  return !row || config[row.mode] === "custom";
+}
+
+/** True for the dropdown, Custom types and `extra` rows of a [`TOGGLED_TYPE_ROWS`] entry whose toggle is off. */
+function typeRowDimmed(key: string, config: Record<string, unknown>): boolean {
+  const row = TOGGLED_TYPE_ROWS.find((r) => r.mode === key || r.custom === key || !!r.extra?.includes(key));
+  if (!row) return false;
+  const value = config[row.toggle];
+  return !(value === undefined || value === null ? row.defaultOn : Boolean(value));
+}
+
+/**
  * `stacked`: the control goes under its label (a narrow column, such as Interactive Images' settings column).
  * `dimmed`: greyed and not editable (its toggle is off), without the lock icon of a setting another one locks.
  */
@@ -567,15 +595,10 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             {showInteractivePanel && (
               <InteractiveImagesPanel whichCharacters={whichCharacters && {
                 title: whichCharacters.title,
-                // the custom entry types of Auto Expand Profiles show only while its dropdown says Custom; both are greyed
-                // while its toggle is off (PySide6 greys the types row)
+                // Auto Expand Profiles' entry types (TOGGLED_TYPE_ROWS)
                 rows: whichCharacters.items
-                  .filter((m) => m.key !== "interactive_images_auto_expand_custom_types" || config.interactive_images_auto_expand_mode === "custom")
-                  .map((m) => (
-                    <SettingRow key={m.key} meta={m} stacked
-                      dimmed={config.interactive_images_auto_expand === false
-                        && (m.key === "interactive_images_auto_expand_mode" || m.key === "interactive_images_auto_expand_custom_types")} />
-                  )),
+                  .filter((m) => typeRowShown(m.key, config))
+                  .map((m) => <SettingRow key={m.key} meta={m} stacked dimmed={typeRowDimmed(m.key, config)} />),
               }} />
             )}
             {showContextModePanel && (
@@ -619,7 +642,10 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                     defaultOpen={idx < 2 || g.items.length <= 6}
                     forceOpen={hasFocused}
                   >
-                    {g.items.map((m) => <SettingRow key={m.key} meta={m} />)}
+                    {/* the Description tracker's entry types (TOGGLED_TYPE_ROWS) */}
+                    {g.items
+                      .filter((m) => typeRowShown(m.key, config))
+                      .map((m) => <SettingRow key={m.key} meta={m} dimmed={typeRowDimmed(m.key, config)} />)}
                   </Card>
                 );
               })}

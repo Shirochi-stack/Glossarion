@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
 import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
-import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { ConfirmModal, SelectDropdown, SettingControl, Toggle } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { GenderStatus, GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
@@ -84,7 +84,17 @@ export function GlossaryWorkspace() {
       setWorkspace: s.setWorkspace,
     })),
   );
-  const { config, setValue, goTo } = useSettings();
+  const { config, setValue, goTo, flat } = useSettings();
+  // the taxonomy row of the Description tracker's Custom types (its Settings control, reused in Glossary Refinement)
+  const descriptionTypesMeta = useMemo(
+    () => (flat ?? []).find((m) => m.key === "glossary_description_tracker_custom_types"),
+    [flat],
+  );
+  // ... and its Max previous descriptions (the same number control as Settings › Glossary)
+  const descriptionMaxMeta = useMemo(
+    () => (flat ?? []).find((m) => m.key === "glossary_description_tracker_max"),
+    [flat],
+  );
   const [columnWidths, setColumnWidths] = useState<(number | null)[]>([null, null, null]);
   const columnsTemplate = gridTemplate(columnWidths);
   const startColumnResize = (index: number, e: ReactPointerEvent<HTMLSpanElement>) => {
@@ -1549,6 +1559,56 @@ export function GlossaryWorkspace() {
                 label="Wait for Full Extraction"
                 onChange={(v) => setValue("glossary_refinement_wait_for_completion", v)}
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-fg">Description tracker</div>
+                <div className="text-[11.5px] text-muted">
+                  Keep the descriptions dedup, merges and refinement replaced; refinement and Generate profile get them. Uses more tokens.
+                </div>
+              </div>
+              <Toggle
+                checked={!!config.glossary_description_tracker}
+                label="Description tracker"
+                onChange={(v) => setValue("glossary_description_tracker", v)}
+              />
+            </div>
+            <div className={`space-y-1.5 ${config.glossary_description_tracker ? "" : "pointer-events-none opacity-50"}`}
+              aria-disabled={config.glossary_description_tracker ? undefined : true} data-testid="description-tracker-types">
+              <div className="text-[12px] font-medium text-muted">Description tracker entry types</div>
+              <SelectDropdown
+                label="Description tracker entry types"
+                value={String(config.glossary_description_tracker_mode || "characters")}
+                onChange={(v) => setValue("glossary_description_tracker_mode", v)}
+                options={[
+                  { value: "characters", label: "Characters" },
+                  { value: "all", label: "All" },
+                  { value: "custom", label: "Custom" },
+                ]}
+              />
+              {/* the Custom types: the same control Settings › Glossary gives this key (taxonomy "tags") */}
+              {config.glossary_description_tracker_mode === "custom" && descriptionTypesMeta && (
+                <SettingControl
+                  meta={descriptionTypesMeta}
+                  value={config.glossary_description_tracker_custom_types}
+                  onChange={(v) => setValue("glossary_description_tracker_custom_types", v)}
+                  locked={!config.glossary_description_tracker}
+                />
+              )}
+              {/* how many of the kept descriptions refinement and Generate profile get (the newest; -1 = all) */}
+              {descriptionMaxMeta && (
+                <div className="flex items-center justify-between gap-3" data-testid="description-tracker-max"
+                  title={descriptionMaxMeta.tooltip}>
+                  <div className="text-[12px] font-medium text-muted">{descriptionMaxMeta.label}</div>
+                  <SettingControl
+                    meta={descriptionMaxMeta}
+                    value={config.glossary_description_tracker_max ?? descriptionMaxMeta.default ?? 3}
+                    onChange={(v) => setValue("glossary_description_tracker_max", v)}
+                    locked={!config.glossary_description_tracker}
+                  />
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
