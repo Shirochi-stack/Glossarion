@@ -157,4 +157,41 @@ describe("Settings workspace", () => {
     await waitFor(() => expect(rowOf("interactive_images_auto_expand_mode")!.getAttribute("aria-disabled")).toBeNull());
     expect(tab("All").disabled).toBe(false);
   });
+
+  it("Description tracker: off and Characters by default, the types greyed while it is off, the custom types only for Custom", async () => {
+    const row = (o: Partial<SettingMeta> & { key: string; label: string }) =>
+      meta({ category: "extraction", subtab: "Glossary", section: "glossary.refinement", ...o });
+    const glossary: Taxonomy = {
+      total: 3,
+      hidden: [],
+      categories: [{ id: "extraction", title: "Extraction", icon: "settings", subtabs: [{ title: "Glossary", settings: [
+        row({ key: "glossary_description_tracker", label: "Description tracker", default: false }),
+        row({ key: "glossary_description_tracker_mode", label: "Description tracker entry types", type: "choice", default: "characters",
+          choices: [["characters", "Characters"], ["all", "All"], ["custom", "Custom"]] }),
+        row({ key: "glossary_description_tracker_custom_types", label: "Custom Description tracker entry types", type: "list", widget: "tags", default: [] }),
+      ] }] }],
+    };
+    const api = {
+      taxonomy: async () => glossary,
+      config: async () => ({ config: {}, state: {}, path: "x" }),
+      backups: async () => ({ backups: [] }),
+      patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
+    } as unknown as Api;
+    useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "" });
+    await useSettings.getState().init(api);
+    useSettings.getState().setCategory("extraction", "Glossary");
+    render(<AppShell />);
+    const rowOf = (key: string) => document.querySelector(`[data-setting="${key}"]`) as HTMLElement | null;
+    const tab = (name: string) => within(rowOf("glossary_description_tracker_mode")!).getByRole("tab", { name }) as HTMLButtonElement;
+    await waitFor(() => expect(rowOf("glossary_description_tracker_mode")).toBeTruthy());
+    expect(tab("Characters").getAttribute("aria-selected")).toBe("true");
+    // off by default: the dropdown is greyed and the custom types hidden
+    expect(rowOf("glossary_description_tracker_mode")!.getAttribute("aria-disabled")).toBe("true");
+    expect(rowOf("glossary_description_tracker_custom_types")).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "Description tracker" }));
+    await waitFor(() => expect(rowOf("glossary_description_tracker_mode")!.getAttribute("aria-disabled")).toBeNull());
+    fireEvent.click(tab("Custom"));
+    await waitFor(() => expect(rowOf("glossary_description_tracker_custom_types")).toBeTruthy());
+    expect(rowOf("glossary_description_tracker_custom_types")!.getAttribute("aria-disabled")).toBeNull();
+  });
 });

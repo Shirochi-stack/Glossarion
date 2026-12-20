@@ -247,10 +247,10 @@ describe("InteractiveImagesPanel", () => {
       not_visible_tooltip: "The profile reply said this is not something that can be seen. Ask again clears the mark.",
       characters: [
         refs.characters[0],
-        { name: "Lantern", profile: "", profile_source: "", profile_updated: "", user_images: [], drawn_images: [], not_visible: true },
+        { name: "Lantern", profile: "", profile_source: "", profile_updated: "", user_images: [], drawn_images: [], not_visible: true, not_visible_comment: "The name of a clan." },
       ],
     };
-    const cleared: InteractiveReferences = { ...marked, characters: [marked.characters[0], { ...marked.characters[1], not_visible: false }] };
+    const cleared: InteractiveReferences = { ...marked, characters: [marked.characters[0], { ...marked.characters[1], not_visible: false, not_visible_comment: "" }] };
     api.interactiveReferences.mockImplementation(async () => marked);
     api.editInteractiveReferences.mockImplementation(async () => cleared);
     useSettings.setState({ api: api as unknown as Api });
@@ -259,6 +259,9 @@ describe("InteractiveImagesPanel", () => {
     const mark = await screen.findByTestId("not-visible-Lantern");
     expect(mark.textContent).toBe("Not a visible thing");
     expect(mark.getAttribute("title")).toContain("Ask again clears the mark.");
+    // the profile reply's comment shows next to the mark and in its tooltip
+    expect(screen.getByTestId("not-visible-comment-Lantern").textContent).toBe("The name of a clan.");
+    expect(mark.getAttribute("title")).toContain("The name of a clan.");
     // only the marked entry has it
     expect(screen.queryByTestId("not-visible-Mira")).toBeNull();
     fireEvent.click(screen.getByTestId("ask-again-Lantern"));
@@ -267,6 +270,7 @@ describe("InteractiveImagesPanel", () => {
     );
     await waitFor(() => expect(screen.queryByTestId("not-visible-Lantern")).toBeNull());
     expect(screen.queryByTestId("ask-again-Lantern")).toBeNull();
+    expect(screen.queryByTestId("not-visible-comment-Lantern")).toBeNull();
     // the words are the engine's when it sends none (an older engine): the same ones
     expect(NOT_VISIBLE_LABEL).toBe("Not a visible thing");
     expect(NOT_VISIBLE_CLEAR_LABEL).toBe("Ask again");

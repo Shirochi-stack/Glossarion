@@ -1551,6 +1551,46 @@ export function GlossaryWorkspace() {
               />
             </div>
 
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-fg">Description tracker</div>
+                <div className="text-[11.5px] text-muted">
+                  Keep the descriptions dedup, merges and refinement replaced; refinement and Generate profile get them. Uses more tokens.
+                </div>
+              </div>
+              <Toggle
+                checked={!!config.glossary_description_tracker}
+                label="Description tracker"
+                onChange={(v) => setValue("glossary_description_tracker", v)}
+              />
+            </div>
+            <div className={`space-y-1.5 ${config.glossary_description_tracker ? "" : "pointer-events-none opacity-50"}`}
+              aria-disabled={config.glossary_description_tracker ? undefined : true} data-testid="description-tracker-types">
+              <div className="text-[12px] font-medium text-muted">Description tracker entry types</div>
+              <SelectDropdown
+                label="Description tracker entry types"
+                value={String(config.glossary_description_tracker_mode || "characters")}
+                onChange={(v) => setValue("glossary_description_tracker_mode", v)}
+                options={[
+                  { value: "characters", label: "Characters" },
+                  { value: "all", label: "All" },
+                  { value: "custom", label: "Custom" },
+                ]}
+              />
+              {config.glossary_description_tracker_mode === "custom" && (
+                <input
+                  type="text"
+                  aria-label="Custom Description tracker entry types"
+                  placeholder="Entry types, separated by commas"
+                  className="w-full rounded-[8px] border border-hairline bg-field px-2.5 py-1.5 text-[12.5px] text-fg"
+                  defaultValue={Array.isArray(config.glossary_description_tracker_custom_types)
+                    ? (config.glossary_description_tracker_custom_types as string[]).join(", ") : ""}
+                  onBlur={(e) => setValue("glossary_description_tracker_custom_types",
+                    e.currentTarget.value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))}
+                />
+              )}
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <div className="text-[12px] font-medium text-muted">Entry Types</div>

@@ -619,7 +619,15 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                     defaultOpen={idx < 2 || g.items.length <= 6}
                     forceOpen={hasFocused}
                   >
-                    {g.items.map((m) => <SettingRow key={m.key} meta={m} />)}
+                    {/* the Description tracker's custom types show only for Custom; its dropdown and types are greyed while
+                        its toggle is off (PySide6 greys the types row) */}
+                    {g.items
+                      .filter((m) => m.key !== "glossary_description_tracker_custom_types" || config.glossary_description_tracker_mode === "custom")
+                      .map((m) => (
+                        <SettingRow key={m.key} meta={m}
+                          dimmed={!config.glossary_description_tracker
+                            && (m.key === "glossary_description_tracker_mode" || m.key === "glossary_description_tracker_custom_types")} />
+                      ))}
                   </Card>
                 );
               })}
