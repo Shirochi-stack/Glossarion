@@ -80,7 +80,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
       data-setting={meta.key}
       aria-disabled={dimmed || undefined}
       className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${dimmed ? "opacity-50" : ""} ${
-        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(160px,420px)_minmax(auto,1fr)] items-center gap-x-6 gap-y-2"
+        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(160px,1fr)_auto] items-center gap-x-6 gap-y-2"
       }`}
     >
       <div className="min-w-0 flex-1">
@@ -95,7 +95,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
           </div>
         )}
       </div>
-      <div className={wide ? "w-full" : "justify-self-start"}>
+      <div className={wide ? "w-full" : "justify-self-end"}>
         <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
       </div>
     </div>
