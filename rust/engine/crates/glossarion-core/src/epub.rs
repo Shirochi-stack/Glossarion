@@ -527,6 +527,38 @@ pub fn read_epub_entry_bytes(epub_path: &Path, entry_path: &str) -> Result<Vec<u
     ))
 }
 
+/// Read several chapters out of one EPUB, opening the archive once (same path matching as
+/// [`read_epub_entry_bytes`]); `None` for an entry that is not found.
+pub fn read_epub_chapters_html(epub_path: &Path, entry_paths: &[&str]) -> Vec<Option<String>> {
+    let Ok(file) = File::open(epub_path) else {
+        return vec![None; entry_paths.len()];
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return vec![None; entry_paths.len()];
+    };
+    let names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.into_owned())))
+        .collect();
+    let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    entry_paths
+        .iter()
+        .map(|entry_path| {
+            let needle = entry_path.trim_start_matches('/').to_ascii_lowercase();
+            if needle.is_empty() {
+                return None;
+            }
+            let needle_suffix = format!("/{needle}");
+            let idx = names.iter().position(|n| n == entry_path).or_else(|| {
+                lower.iter().position(|n| *n == needle || n.ends_with(&needle_suffix))
+            })?;
+            let mut entry = archive.by_index(idx).ok()?;
+            let mut out = Vec::new();
+            entry.read_to_end(&mut out).ok()?;
+            Some(String::from_utf8_lossy(&out).to_string())
+        })
+        .collect()
+}
+
 pub fn read_epub_chapter_html(epub_path: &Path, entry_path: &str) -> Result<String> {
     let bytes = read_epub_entry_bytes(epub_path, entry_path)?;
     Ok(String::from_utf8_lossy(&bytes).to_string())
@@ -620,6 +652,24 @@ mod tests {
         assert_eq!(retained_chapter_filename("Text/Chapter_1.5.xhtml", &mut used, true).as_deref(), Some("Chapter_1_5.xhtml"));
         assert_eq!(retained_chapter_filename("Text/Chapter_2.5.xhtml", &mut used, false).as_deref(), Some("Chapter_2.5.xhtml"));
     }
+    #[test]
+    fn reads_several_chapters_with_one_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub = dir.path().join("many.epub");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&epub).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("OEBPS/Text/Ch1.xhtml", opts).unwrap();
+            zw.write_all("<p>一</p>".as_bytes()).unwrap();
+            zw.start_file("OEBPS/Text/ch2.xhtml", opts).unwrap();
+            zw.write_all(b"<p>two</p>").unwrap();
+            zw.finish().unwrap();
+        }
+        let got = read_epub_chapters_html(&epub, &["OEBPS/Text/Ch1.xhtml", "text/ch2.xhtml", "missing.xhtml", ""]);
+        assert_eq!(got, vec![Some("<p>一</p>".to_string()), Some("<p>two</p>".to_string()), None, None]);
+        assert_eq!(read_epub_chapters_html(&dir.path().join("none.epub"), &["a"]), vec![None]);
+    }
+
     #[test]
     fn parses_epub_metadata_and_spine_order() {
         let dir = tempfile::tempdir().unwrap();

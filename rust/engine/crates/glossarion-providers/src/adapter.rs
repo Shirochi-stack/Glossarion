@@ -334,6 +334,13 @@ pub trait ModelProvider: Send + Sync {
         self.complete(req).await
     }
 
+    /// Setup before anything is sent (a local proxy start, a login). The dispatcher runs it
+    /// ahead of `complete_stream`, and any Stop, graceful too, ends it: the request is not in
+    /// flight yet. `complete_stream` must still work without it (it is quick once done).
+    async fn prepare(&self, _req: &CompletionRequest, _on_delta: Option<StreamCallback>) -> Result<()> {
+        Ok(())
+    }
+
     async fn list_models(
         &self,
         api_key: &str,

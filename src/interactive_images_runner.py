@@ -430,13 +430,14 @@ def _set_image_aspect(client, ratio):
 
 
 def configure_image_key_pool(config, log):
-    """The Image Gen / Edit key pool from the config (``image_job``'s own setup)."""
+    """The Image Gen / Edit key pool from the config (``image_job``'s own setup). Art makes no
+    audio: the Audio/TTS pool is set up only by the read-aloud paths (``configure_tts_key_pool``)."""
     try:
         from types import SimpleNamespace
         from image_job import ImageJobMixin
 
         shim = SimpleNamespace(config=config, append_log=log)
-        ImageJobMixin._configure_media_output_key_pools(shim)
+        ImageJobMixin._configure_image_key_pool(shim)
     except Exception as exc:
         log(f"⚠️ Interactive Images: could not set up the image key pool: {exc}")
 

@@ -1822,3 +1822,15 @@ def test_reopened_tool_screens_follow_the_queued_job_of_an_earlier_visit(tmp_pat
         qa.dispose()
 
     asyncio.run(scenario())
+
+def test_sdlxliff_row_tag_label_uses_the_desktop_words():
+    """Flet's reviewer names a one-sided row's tag like PySide6 and Rust (Added h2(2), Empty p(3))."""
+    from glossarion_mobile.ui.tools import sdlxliff
+
+    label = sdlxliff.review_tag_label
+    assert label({"source_tag": "p", "target_tag": "p", "source_tag_label": "p(2)", "target_tag_label": "p(2)"}) == "p(2)"
+    assert label({"source_tag": "p", "target_tag": "h2", "source_tag_label": "p", "target_tag_label": "h2(2)"}) == "p -> h2(2)"
+    assert label({"source_tag": "", "target_tag": "h2", "source_tag_label": "", "target_tag_label": "h2(2)"}) == "Added h2(2)"
+    assert label({"source_tag": "p", "target_tag": "", "source_tag_label": "p(3)", "target_tag_label": ""}) == "Empty p(3)"
+    assert label({"source_tag": "", "target_tag": "untagged-text", "target_tag_label": "text(2)"}) == "text(2)"
+    assert label({}) == ""

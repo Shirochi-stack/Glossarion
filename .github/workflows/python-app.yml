@@ -78,6 +78,7 @@ jobs:
         python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic -rs --junitxml=build/test-results/python.xml \
           tests/test_anti_duplicate_wire.py \
           tests/test_mobile_runtime.py \
+          tests/test_proxy_start_stop.py \
           tests/test_safe_image.py \
           tests/test_cv2_decode_gate.py \
           tests/test_mobile_compat_patches_core.py \
@@ -245,6 +246,7 @@ jobs:
           tests/test_interactive_images_not_visible_comment.py \
           tests/test_interactive_images_previous_descriptions.py \
           tests/test_interactive_images_profile_type.py \
+          tests/test_interactive_images_art_no_tts_pool.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \

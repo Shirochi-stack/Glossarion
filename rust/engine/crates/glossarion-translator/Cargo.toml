@@ -55,4 +55,5 @@ zip.workspace = true
 embedded-tokenizers = []
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"
