@@ -28,6 +28,8 @@ import video_media as vm  # noqa: E402
 with open(os.path.join(ROOT, "tests", "fixtures", "video_media_cases.json"), encoding="utf-8") as _stream:
     CASES = json.load(_stream)
 PROBES = {case["name"]: case for case in CASES["probes"]}
+#: Read at import: other test files of a long pytest run clear the GLOSSARION_ variables.
+DOWNLOAD_FFMPEG = os.environ.get("GLOSSARION_FFMPEG_E2E") == "1"
 
 
 def named(cases):
@@ -378,7 +380,7 @@ def ff(tmp_path_factory):
     backend = vm.FfmpegBackend()
     previous = os.environ.get(rp.PACKAGES_DIR_ENV)
     if not backend.available():
-        if os.environ.get("GLOSSARION_FFMPEG_E2E") != "1":
+        if not DOWNLOAD_FFMPEG:
             pytest.skip("ffmpeg is not installed (set GLOSSARION_FFMPEG_E2E=1 to download it)")
         os.environ[rp.PACKAGES_DIR_ENV] = str(tmp_path_factory.mktemp("packages"))
         rp.install(["ffmpeg"])
