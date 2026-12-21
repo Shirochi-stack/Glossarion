@@ -200,7 +200,7 @@ def test_prompt_source_hook_default_is_the_moved_lines():
     old = EDITS["_run_generative_prompt_mode"][0][0]
     assert "\n".join(line[4:] for line in old.rstrip("\n").split("\n")) in hook
     assert set(methods) == {"_generative_prompt_source", "_run_generative_prompt_mode", "_process_image_file",
-                            "_configure_media_output_key_pools"}
+                            "_configure_media_output_key_pools", "_configure_image_key_pool"}
 
 
 def test_translator_gui_no_longer_defines_the_runners():

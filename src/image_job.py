@@ -250,7 +250,19 @@ class ImageJobMixin:
         """Set up the Image gen/edit and Audio/TTS key pools from the config (env + in-memory pools).
 
         Both runners call it before their request: ``_process_image_file`` (where these lines
-        were) and ``_run_generative_prompt_mode``, which sent with the main key before.
+        were) and ``_run_generative_prompt_mode``, which sent with the main key before. Both can
+        make audio (Output mode "audio"), so both pools are set up here.
+        """
+        self._configure_image_key_pool()
+
+        # Configure Audio / TTS key pool for audio output mode (context "tts").
+        configure_tts_key_pool(self.config, self.append_log)
+
+    def _configure_image_key_pool(self):
+        """Set up the Image gen/edit key pool alone from the config (env + in-memory pool).
+
+        Interactive Images art requests (``interactive_images_runner.configure_image_key_pool``)
+        make no audio, so they set up this pool and leave the Audio/TTS pool alone.
         """
         import json
 
@@ -274,9 +286,6 @@ class ImageJobMixin:
                     self.append_log("[ImageGenEdit] Enabled but no keys configured")
         except Exception:
             pass
-
-        # Configure Audio / TTS key pool for audio output mode (context "tts").
-        configure_tts_key_pool(self.config, self.append_log)
 
     def _process_image_file(self, image_path, combined_output_dir=None):
         """Process a single image file using the direct image translation API with progress tracking"""
