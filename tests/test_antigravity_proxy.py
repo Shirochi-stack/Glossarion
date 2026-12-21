@@ -643,7 +643,7 @@ def test_graceful_stop_aborts_antigravity_429_retry_before_second_post(monkeypat
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_cancel_stream", lambda: None)
 
@@ -676,7 +676,7 @@ def test_antigravity_worker_never_resets_shared_cancel_event(monkeypatch):
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_reset_cancel", lambda: reset_calls.append(True))
     monkeypatch.setattr(unified_api_client, "_antigravity_send", lambda **_kwargs: None)
@@ -710,7 +710,7 @@ def test_antigravity_lifecycle_logs_connect_before_ready_and_progress_after(monk
     events = []
     client._debug_log = lambda message: events.append(message)
 
-    def ensure_running(log_fn=None):
+    def ensure_running(log_fn=None, **_kwargs):
         events.append("proxy_ready")
         return {"running": True}
 
@@ -761,7 +761,7 @@ def test_antigravity_forced_stream_logs_ignore_general_streaming_toggle(monkeypa
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_is_cancelled", lambda: False)
     monkeypatch.setattr(unified_api_client, "_antigravity_send_stream", successful_send)
@@ -785,7 +785,7 @@ def test_antigravity_fresh_request_uses_explicit_lifecycle_cancel_reset(monkeypa
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_send", lambda **_kwargs: None)
 
@@ -821,7 +821,7 @@ def test_antigravity_cancelled_generation_cannot_retry_after_reset(monkeypatch):
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_send", lambda **_kwargs: None)
 
@@ -1100,13 +1100,13 @@ def test_antigravity_zero_prefix_reaches_proxy_without_forced_account(monkeypatc
     monkeypatch.setattr(
         antigravity_proxy,
         "_ensure_proxy_for_request",
-        lambda _log: captured.setdefault("update_checked", True),
+        lambda _log, **_kwargs: captured.setdefault("update_checked", True),
     )
     monkeypatch.setattr(antigravity_proxy, "_ensure_proxy_log_forwarder", lambda _log: None)
     monkeypatch.setattr(
         antigravity_proxy,
         "_ensure_account_slot_available",
-        lambda account_id, *_args: captured.setdefault("account_id", account_id),
+        lambda account_id, *_args, **_kwargs: captured.setdefault("account_id", account_id),
     )
 
     def fake_post(_payload, **kwargs):
@@ -1134,7 +1134,7 @@ def test_antigravity_zero_prefix_reaches_proxy_without_forced_account(monkeypatc
 def test_stream_request_checks_proxy_updater_before_opening_http_stream(monkeypatch):
     calls = []
 
-    def stop_after_update_check(_log):
+    def stop_after_update_check(_log, **_kwargs):
         calls.append("update")
         raise RuntimeError("update-check-sentinel")
 
@@ -1158,7 +1158,7 @@ def test_proxy_request_readiness_propagates_update_failure(monkeypatch):
     monkeypatch.setattr(
         antigravity_proxy,
         "ensure_proxy_running",
-        lambda log_fn=None: {"running": False, "error": "download failed"},
+        lambda log_fn=None, **_kwargs: {"running": False, "error": "download failed"},
     )
 
     with pytest.raises(RuntimeError, match="download failed"):
@@ -1237,7 +1237,7 @@ def test_wait_for_auth_keeps_httpx_stream_open_until_consumer_closes(monkeypatch
     monkeypatch.setattr(
         antigravity_proxy,
         "_wait_for_cancel",
-        lambda _seconds, _generation=None: False,
+        lambda _seconds, _generation=None, _should_stop=None: False,
     )
     monkeypatch.setattr(antigravity_proxy, "_open_auth_browser_once", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(antigravity_proxy, "_proxy_has_accounts", lambda: True)
@@ -1279,7 +1279,7 @@ def test_wait_for_auth_cancel_does_not_launch_retry_post(monkeypatch):
     monkeypatch.setattr(
         antigravity_proxy,
         "_wait_for_cancel",
-        lambda _seconds, _generation=None: (antigravity_proxy.cancel_stream() or True),
+        lambda _seconds, _generation=None, _should_stop=None: (antigravity_proxy.cancel_stream() or True),
     )
     monkeypatch.setattr(
         antigravity_proxy.requests,
@@ -2085,7 +2085,7 @@ def test_antigravity_exhausted_quota_is_not_retried(monkeypatch):
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     calls = []
 

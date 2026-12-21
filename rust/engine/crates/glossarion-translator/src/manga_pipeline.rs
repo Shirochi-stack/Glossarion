@@ -100,6 +100,7 @@ impl PageEnv<'_> {
             base_req: &req,
             max_retries: self.settings.ocr_max_retries.max(1),
             cancel: self.cancel,
+            soft_stop: None,
             bus: Some(self.bus),
             job_id: self.job_id,
             book_id: self.book_id,

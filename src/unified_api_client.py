@@ -30869,9 +30869,8 @@ class UnifiedClient:
         import koboldpull
         model = self._get_active_request_model()
         try:
-            url = koboldpull.ensure_ready(
-                model, 'image',
-                should_stop=lambda: self._is_stop_requested() or os.environ.get('TRANSLATION_CANCELLED') == '1')
+            # Install / server start / model load: nothing is sent yet, so any Stop (graceful too) ends it.
+            url = koboldpull.ensure_ready(model, 'image', should_stop=self._should_abort_retry)
         except koboldpull.KoboldPullCancelled as exc:
             raise UnifiedClientError(str(exc), error_type='cancelled') from exc
         except koboldpull.KoboldPullError as exc:
@@ -31163,7 +31162,8 @@ class UnifiedClient:
             result = send_message_stream(messages, model, temperature, max_tokens,
                                          timeout=self.request_timeout, account_id=slot,
                                          cancel_generation=generation, log_fn=print,
-                                         before_send_callback=provider_started, progress_label=progress_label)
+                                         before_send_callback=provider_started, progress_label=progress_label,
+                                         should_stop=self._should_abort_retry)
             return UnifiedResponse(content=result["content"],
                                    finish_reason=self._normalize_finish_reason(result["finish_reason"]),
                                    usage=result.get("usage"), raw_response=result)
@@ -31173,7 +31173,7 @@ class UnifiedClient:
                 raise
             partial = bool(getattr(exc, "partial_response", False))
             status = getattr(exc, "http_status", None)
-            if is_cancel_generation_cancelled(generation):
+            if is_cancel_generation_cancelled(generation) or getattr(exc, "cancelled", False):
                 kind = "cancelled"
             elif partial or status is None:
                 kind = "autharena_stream_error"
@@ -31276,9 +31276,19 @@ class UnifiedClient:
                 "Connecting to Antigravity proxy..."
             )
 
-        # Auto-launch the proxy if it's not running
+        # Auto-launch the proxy if it's not running. Nothing has been sent yet,
+        # so any Stop (graceful too) ends this wait: it is not an in-flight call.
         if _antigravity_ensure_running is not None:
-            proxy_status = _antigravity_ensure_running(log_fn=print)
+            proxy_status = _antigravity_ensure_running(
+                log_fn=print,
+                should_stop=antigravity_operation_cancelled,
+            )
+            if proxy_status.get("cancelled") or antigravity_operation_cancelled():
+                abort_in_flight_streams_on_hard_stop()
+                raise UnifiedClientError(
+                    "Antigravity: Translation stopped by user",
+                    error_type="cancelled",
+                )
             if not proxy_status.get("running"):
                 error_msg = proxy_status.get("error", "Proxy is not running.")
                 raise UnifiedClientError(
@@ -31370,6 +31380,7 @@ class UnifiedClient:
                     log_stream=log_stream,
                     account_id=account_id,
                     cancel_generation=antigravity_cancel_generation,
+                    should_stop=antigravity_operation_cancelled,
                 )
 
                 content = result.get("content", "")
@@ -32347,16 +32358,25 @@ class UnifiedClient:
                 error_type="config_error",
             )
         try:
+            # Nothing has been sent yet: any Stop ends the proxy start / login wait.
             proxy_status = _authza_ensure_running(
                 log_fn=print,
                 account_id=proxy_account_id,
                 auto_login=True,
+                should_stop=authza_operation_cancelled,
             )
         except Exception as exc:
             raise UnifiedClientError(
                 f"AuthZA GLM proxy could not be started: {exc}",
                 error_type="config_error",
             ) from exc
+        if proxy_status.get("cancelled"):
+            if _authza_cancel_stream is not None:
+                _authza_cancel_stream()
+            raise UnifiedClientError(
+                "AuthZA: Translation stopped by user",
+                error_type="cancelled",
+            )
         if not proxy_status.get("running"):
             error_msg = proxy_status.get("error", "Proxy is not running.")
             raise UnifiedClientError(

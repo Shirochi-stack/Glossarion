@@ -24,6 +24,7 @@ requiring users of the compiled app to install Git or manually update a checkout
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
@@ -2222,17 +2223,56 @@ def is_cancel_generation_cancelled(cancel_generation: Optional[int]) -> bool:
         )
 
 
-def _raise_if_cancelled(cancel_generation: Optional[int] = None) -> None:
+def _stop_requested(
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """Stop of this generation, or the caller's own ``should_stop`` (e.g. a graceful stop)."""
     if is_cancel_generation_cancelled(cancel_generation):
+        return True
+    if should_stop is None:
+        return False
+    try:
+        return bool(should_stop())
+    except Exception:
+        return False
+
+
+def _pre_send_stop_check(
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> Callable[[], bool]:
+    return lambda: _stop_requested(cancel_generation, should_stop)
+
+
+def _raise_if_cancelled(
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> None:
+    if _stop_requested(cancel_generation, should_stop):
         raise RuntimeError("Antigravity: stream cancelled by user")
 
 
-def _wait_for_cancel(timeout: float, cancel_generation: Optional[int] = None) -> bool:
+def _wait_for_cancel(
+    timeout: float,
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> bool:
     """Wait up to *timeout*, returning immediately when cancellation is set."""
-    if is_cancel_generation_cancelled(cancel_generation):
+    if _stop_requested(cancel_generation, should_stop):
         return True
-    _cancel_event.wait(max(0.0, float(timeout)))
-    return is_cancel_generation_cancelled(cancel_generation)
+    if should_stop is None:
+        _cancel_event.wait(max(0.0, float(timeout)))
+        return is_cancel_generation_cancelled(cancel_generation)
+    # ``should_stop`` has no event to wait on: poll it in short slices.
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _stop_requested(cancel_generation, should_stop)
+        _cancel_event.wait(min(0.1, remaining))
+        if _stop_requested(cancel_generation, should_stop):
+            return True
 
 
 def _register_active_response(response: Any) -> None:
@@ -2899,8 +2939,12 @@ def _wait_for_auth(
     prefer_httpx_stream: bool = False,
     min_account_count: int = 1,
     cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ):
-    """Open OAuth and poll until an account is linked or timeout is reached."""
+    """Open OAuth and poll until an account is linked or timeout is reached.
+
+    ``should_stop`` (any Stop, graceful too) ends the wait: nothing is resent yet.
+    """
     _open_auth_browser_once(proxy_url, log_fn)
     _log = log_fn or _log_noop
 
@@ -2911,16 +2955,16 @@ def _wait_for_auth(
 
     elapsed = 0
     while elapsed < max_wait:
-        _raise_if_cancelled(cancel_generation)
-        if _wait_for_cancel(poll_interval, cancel_generation):
-            _raise_if_cancelled(cancel_generation)
+        _raise_if_cancelled(cancel_generation, should_stop)
+        if _wait_for_cancel(poll_interval, cancel_generation, should_stop):
+            _raise_if_cancelled(cancel_generation, should_stop)
         elapsed += poll_interval
 
         if _proxy_account_count() >= max(1, int(min_account_count or 1)):
             _log("Antigravity: account detected, retrying request...")
             retry_resp = None
             try:
-                _raise_if_cancelled(cancel_generation)
+                _raise_if_cancelled(cancel_generation, should_stop)
                 if stream and prefer_httpx_stream and httpx is not None:
                     retry_resp = _HttpxStreamResponseAdapter(
                         _stream_chat_with_httpx(
@@ -2962,8 +3006,12 @@ def _ensure_account_slot_available(
     max_wait: float = 180,
     poll_interval: float = 2,
     cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> None:
-    """Open OAuth and wait until the requested antigravityN/ account slot exists."""
+    """Open OAuth and wait until the requested antigravityN/ account slot exists.
+
+    Nothing has been sent yet, so ``should_stop`` (any Stop, graceful too) ends the wait.
+    """
     if not account_id:
         return
     account_id = int(account_id)
@@ -2979,9 +3027,9 @@ def _ensure_account_slot_available(
 
     elapsed = 0.0
     while elapsed < max_wait:
-        _raise_if_cancelled(cancel_generation)
-        if _wait_for_cancel(poll_interval, cancel_generation):
-            _raise_if_cancelled(cancel_generation)
+        _raise_if_cancelled(cancel_generation, should_stop)
+        if _wait_for_cancel(poll_interval, cancel_generation, should_stop):
+            _raise_if_cancelled(cancel_generation, should_stop)
         elapsed += poll_interval
         if _proxy_account_count() >= account_id:
             _log(f"✅ Antigravity: account slot #{account_id} detected.")
@@ -3241,10 +3289,30 @@ def _running_status(auto_launched: bool, health: Dict[str, Any]) -> Dict[str, An
     return status
 
 
+PROXY_START_STOPPED_ERROR = "Antigravity proxy start stopped by user."
+
+
+@contextlib.contextmanager
+def _proxy_launch_lock_unless_stopped(should_stop: Optional[Callable[[], bool]]):
+    """Hold ``_proxy_launch_lock``; with ``should_stop``, stop waiting for it on a Stop."""
+    if should_stop is None:
+        with _proxy_launch_lock:
+            yield
+        return
+    while not _proxy_launch_lock.acquire(timeout=0.2):
+        if _stop_requested(None, should_stop):
+            raise mobile_runtime.StopRequested()
+    try:
+        yield
+    finally:
+        _proxy_launch_lock.release()
+
+
 def ensure_proxy_running(
     log_fn=None,
     notify_started: bool = True,
     force_update_check: bool = False,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """Ensure the Antigravity proxy is running, auto-launching if needed.
 
@@ -3256,8 +3324,44 @@ def ensure_proxy_running(
     skipping the update-check interval and an earlier failed download of this
     run; the proxy is still only replaced when that revision is newer.
     The result carries the running proxy ``version`` when it is known.
+
+    ``should_stop`` (a request's Stop check): the caller stops waiting as soon as
+    it is true and gets ``{"running": False, "cancelled": True, ...}``, whether
+    the wait is for the launch lock another thread holds, a health check, an
+    update check or the launch itself. A launch already under way (a proxy this
+    call killed for an update) still finishes in the background; one that has
+    not started is skipped.
     """
+    if should_stop is None:
+        return _ensure_proxy_running(log_fn, notify_started, force_update_check, None)
+    try:
+        return mobile_runtime.call_unless_stopped(
+            lambda: _ensure_proxy_running(log_fn, notify_started, force_update_check, should_stop),
+            should_stop,
+            name="AntigravityProxyStart",
+        )
+    except mobile_runtime.StopRequested:
+        return {
+            "running": False,
+            "auto_launched": False,
+            "cancelled": True,
+            "error": PROXY_START_STOPPED_ERROR,
+        }
+
+
+def _ensure_proxy_running(
+    log_fn,
+    notify_started: bool,
+    force_update_check: bool,
+    should_stop: Optional[Callable[[], bool]],
+) -> Dict[str, Any]:
+    """ensure_proxy_running's work; ``should_stop`` is checked before each step that
+    would kill, download or launch, and while waiting for the proxy to answer."""
     global _proxy_process
+
+    def check_stop() -> None:
+        if _stop_requested(None, should_stop):
+            raise mobile_runtime.StopRequested()
 
     _log = log_fn or _log_noop
     if not mobile_runtime.subprocesses_available():
@@ -3270,13 +3374,15 @@ def ensure_proxy_running(
     data_dir = _ensure_proxy_config()
     force_update = False
 
-    with _proxy_launch_lock:
+    with _proxy_launch_lock_unless_stopped(should_stop):
+        check_stop()
         health = check_proxy_health()
         if health.get("healthy"):
             running_version = (health.get("details") or {}).get("version")
             if _cached_runtime_needs_update(
                 data_dir, running_version, force_update_check=force_update_check,
             ):
+                check_stop()  # the running proxy keeps serving; update it on the next request
                 _log("🔄 Antigravity proxy update detected; restarting with the latest fork runtime...")
                 _kill_proxy_by_port(_get_proxy_port())
                 force_update = True
@@ -3285,6 +3391,8 @@ def ensure_proxy_running(
                 return _running_status(False, health)
 
         if "no longer supported" in str(health.get("error", "")).lower():
+            if not force_update:
+                check_stop()
             _log("Antigravity proxy reports an unsupported version; updating the local proxy runtime...")
             _kill_proxy_by_port(_get_proxy_port())
             force_update = True
@@ -3295,6 +3403,7 @@ def ensure_proxy_running(
                 _log("Antigravity proxy process is running, waiting for it to become healthy...")
                 for _ in range(15):
                     time.sleep(2)
+                    check_stop()
                     health = check_proxy_health()
                     if health.get("healthy"):
                         if notify_started:
@@ -3307,6 +3416,8 @@ def ensure_proxy_running(
                 }
             _proxy_process = None
 
+        if not force_update:
+            check_stop()  # nothing was killed: skip the download and launch
         try:
             runtime_dir = _ensure_proxy_runtime(data_dir, log_fn=_log, force_update=force_update)
         except Exception as exc:
@@ -3316,6 +3427,8 @@ def ensure_proxy_running(
                 "error": f"Failed to update Antigravity proxy runtime: {exc}",
             }
 
+        if not force_update:
+            check_stop()
         cmd = _find_proxy_launch_command(runtime_dir)
         if not cmd:
             install = _install_bun_automatically(log_fn=_log)
@@ -3380,6 +3493,7 @@ def ensure_proxy_running(
 
         for _ in range(30):
             time.sleep(1)
+            check_stop()  # the launched proxy keeps starting; the next request waits for it
             if _proxy_process.poll() is not None:
                 _proxy_process = None
                 return {
@@ -3636,9 +3750,14 @@ def logout(log_fn=None) -> int:
 # Send request helpers
 # ---------------------------------------------------------------------------
 
-def _ensure_proxy_for_request(log_fn=None) -> None:
-    """Run the fork update check before every new API request."""
-    status = ensure_proxy_running(log_fn=log_fn)
+def _ensure_proxy_for_request(log_fn=None, should_stop: Optional[Callable[[], bool]] = None) -> None:
+    """Run the fork update check before every new API request.
+
+    Nothing is sent yet: ``should_stop`` (any Stop) ends the wait as a cancel.
+    """
+    status = ensure_proxy_running(log_fn=log_fn, should_stop=should_stop)
+    if status.get("cancelled"):
+        raise RuntimeError("Antigravity: proxy start cancelled by user")
     if not status.get("running"):
         raise RuntimeError(status.get("error") or "Antigravity proxy is not running.")
 
@@ -3946,8 +4065,12 @@ def send_message(
     timeout: float = 300,
     log_fn=None,
     account_id: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Send a non-streaming message to Shirochi-stack/antigravity-proxy."""
+    """Send a non-streaming message to Shirochi-stack/antigravity-proxy.
+
+    ``should_stop`` ends the waits before the send (proxy start, account slot).
+    """
     _raise_if_cancelled()
     proxy_url = get_proxy_url()
     url = f"{proxy_url}{CHAT_COMPLETIONS_ENDPOINT}"
@@ -3958,9 +4081,10 @@ def send_message(
     payload = _payload_for_openai_chat(messages, model, temperature, max_tokens, stream=False)
 
     _log = log_fn or _log_noop
-    _ensure_proxy_for_request(_log)
+    pre_send_stopped = _pre_send_stop_check(capture_cancel_generation(), should_stop)
+    _ensure_proxy_for_request(_log, should_stop=pre_send_stopped)
     _ensure_proxy_log_forwarder(_log)
-    _ensure_account_slot_available(account_id, proxy_url, _log)
+    _ensure_account_slot_available(account_id, proxy_url, _log, should_stop=should_stop)
     headers = _build_headers(account_id)
     _log(f"🚀 Antigravity: sending to {proxy_url} (model={payload['model']})")
     if account_id:
@@ -4228,8 +4352,14 @@ def send_message_stream(
     log_stream: bool = True,
     account_id: Optional[int] = None,
     cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Send a streaming message to Shirochi-stack/antigravity-proxy."""
+    """Send a streaming message to Shirochi-stack/antigravity-proxy.
+
+    ``should_stop``: the caller's Stop check for the waits before anything is sent
+    (proxy start, account slot, account linking); a graceful stop ends them too.
+    Once the stream is open only this request's cancel generation ends it.
+    """
     request_cancel_generation = (
         capture_cancel_generation()
         if cancel_generation is None
@@ -4245,13 +4375,16 @@ def send_message_stream(
     payload = _payload_for_openai_chat(messages, model, temperature, max_tokens, stream=True)
 
     _log = log_fn or _log_noop
-    _ensure_proxy_for_request(_log)
+    _ensure_proxy_for_request(
+        _log, should_stop=_pre_send_stop_check(request_cancel_generation, should_stop),
+    )
     _ensure_proxy_log_forwarder(_log)
     _ensure_account_slot_available(
         account_id,
         proxy_url,
         _log,
         cancel_generation=request_cancel_generation,
+        should_stop=should_stop,
     )
     headers = _build_headers(account_id)
     _log(f"🌊 Antigravity: streaming from {proxy_url} (model={payload['model']})")
@@ -4290,6 +4423,7 @@ def send_message_stream(
                         prefer_httpx_stream=True,
                         min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
                         cancel_generation=request_cancel_generation,
+                        should_stop=should_stop,
                     )
                     if auth_resp is not None:
                         return _consume_openai_stream(
@@ -4339,6 +4473,7 @@ def send_message_stream(
                         prefer_httpx_stream=True,
                         min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
                         cancel_generation=request_cancel_generation,
+                        should_stop=should_stop,
                     )
                     if auth_resp is not None:
                         return _consume_openai_stream(
@@ -4419,6 +4554,7 @@ def send_message_stream(
             request_timeout=timeout,
             min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
             cancel_generation=request_cancel_generation,
+            should_stop=should_stop,
         )
         if auth_resp is not None:
             resp = auth_resp
@@ -4470,6 +4606,7 @@ def send_message_stream(
                 request_timeout=timeout,
                 min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
                 cancel_generation=request_cancel_generation,
+                should_stop=should_stop,
             )
             if auth_resp is not None:
                 return _consume_openai_stream(

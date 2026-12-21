@@ -733,7 +733,7 @@ def test_general_catalog_auto_provisions_api_key_before_poll(monkeypatch):
         lambda _account_id: credential_state["ready"],
     )
 
-    def fake_login(account_id=None, log_fn=None):
+    def fake_login(account_id=None, log_fn=None, should_stop=None):
         login_calls.append(account_id)
         credential_state["ready"] = True
 
