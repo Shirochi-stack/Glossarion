@@ -1157,11 +1157,65 @@ REFERENCE_CHOICES = (
 )
 
 
-#: ``(choice, label, tooltip)``: the menu of a character card's Replace art button
-REPLACE_ART_CHOICES = (
-    ('own', "Your own image…", "Pick a picture file of your own"),
-    ('book', "From the book's images…", "Pick one of the pictures inside the book's own source file"),
-)
+#: ``(choice, label, tooltip)``: the menu of a character card's Replace art button (shared with Flet)
+REPLACE_ART_CHOICES = core.REPLACE_ART_CHOICES
+
+
+class VersionCountPopup(QFrame):
+    """Regenerate art ▾: how many new versions to draw at once (a native spinbox, any count from 1) and Generate.
+    The ▾ toggles it (:meth:`toggle_below`); ``chosen(count)`` on Generate (or Enter)."""
+
+    chosen = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Popup)
+        self.setObjectName("version_count_popup")
+        self.setFrameShape(QFrame.StyledPanel)
+        # by object name only: a QFrame rule would reach the label (a QFrame) and nothing may style the spinbox
+        self.setStyleSheet("#version_count_popup { background-color: #252525; border: 1px solid #5a9fd4; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        row = QHBoxLayout()
+        self.label = QLabel(core.REGENERATE_VERSIONS_LABEL)
+        self.label.setStyleSheet("QLabel { color: white; border: none; background: transparent; }")
+        self.label.setToolTip(core.REGENERATE_VERSIONS_TIP)
+        self.spin = QSpinBox()   # native (no stylesheet reaches it)
+        self.spin.setRange(1, core.MAX_REGENERATE_VERSIONS)
+        self.spin.setValue(1)
+        self.spin.setFixedWidth(96)
+        self.spin.wheelEvent = lambda event: event.ignore()
+        self.spin.setToolTip(core.REGENERATE_VERSIONS_TIP)
+        row.addWidget(self.label)
+        row.addWidget(self.spin)
+        layout.addLayout(row)
+        self.go_btn = _button("🎨 Generate", 'accent', core.REGENERATE_VERSIONS_TIP)
+        self.go_btn.setAutoDefault(False)
+        layout.addWidget(self.go_btn)
+        self.go_btn.clicked.connect(self._go)
+        self.spin.lineEdit().returnPressed.connect(self._go)
+        self.closed_at = 0.0
+
+    def _go(self):
+        count = int(self.spin.value())
+        self.hide()
+        self.chosen.emit(count)
+
+    def hideEvent(self, event):
+        self.closed_at = time.monotonic()
+        super().hideEvent(event)
+
+    def toggle_below(self, widget):
+        """Open under ``widget``; a click while it is open closes it (the click outside has just done so)."""
+        if self.isVisible():
+            self.hide()
+        elif time.monotonic() - self.closed_at >= RatioPopup.TOGGLE_SECONDS:
+            self.adjustSize()
+            self.move(widget.mapToGlobal(widget.rect().bottomLeft()))
+            self.show()
+            self.spin.setFocus()
+            self.spin.selectAll()
+        return self
 
 
 class ReferenceChoicePopup(QFrame):
@@ -2415,10 +2469,17 @@ class BookPictures:
         return deleted
 
     def undo(self, name):
+        """**◀ Previous version**."""
         return self._step(name, core.undo_art)
 
     def redo(self, name):
+        """**Next version ▶**."""
         return self._step(name, core.redo_art)
+
+    def use_version(self, name, index):
+        """**✔ Use this version** (View versions): version ``index`` becomes ``name``'s art. Returns True, or None."""
+        return self._step(name, lambda output_dir, refs, who: core.switch_art_version(output_dir, refs, who, index)
+                          or None)
 
     def _step(self, name, step):
         if not self.output_dir or self.busy():
@@ -2701,16 +2762,31 @@ class CharacterCard(QFrame):
         self.more_art_btn = _button(ADDITIONAL_ART_LABEL, 'accent')
         self.more_art_btn.hide()
         self._more_art = (False, False, 0)   # (shown, has a profile, sheets to draw)
+        # Regenerate art ▾: how many versions to draw at once (the arrow toggles the popup)
+        self.art_versions_btn = _button("▾", 'accent', core.REGENERATE_VERSIONS_TIP)
+        self.art_btn.setStyleSheet(self.art_btn.styleSheet() + ReferenceSplitButton._MAIN_EXTRA)
+        self.art_versions_btn.setStyleSheet(
+            self.art_versions_btn.styleSheet() + " QPushButton { border-top-left-radius: 0; "
+            "border-bottom-left-radius: 0; border-left: 1px solid #1e1e1e; padding: 4px 7px; }")
+        self.art_versions_popup = VersionCountPopup(self)
+        art_pair = QWidget()
+        art_row = QHBoxLayout(art_pair)
+        art_row.setContentsMargins(0, 0, 0, 0)
+        art_row.setSpacing(0)
+        art_row.addWidget(self.art_btn)
+        art_row.addWidget(self.art_versions_btn)
         head.addWidget(self.profile_btn)
-        head.addWidget(self.art_btn)
+        head.addWidget(art_pair)
         head.addWidget(self.more_art_btn)
-        # every art change of this character (drawing, Replace art, a sheet redrawn, deleted, moved or renamed) is
-        # one step back / forward (the last ten are kept)
-        self.undo_art_btn = _button(core.UNDO_ART_LABEL, 'default')
-        self.redo_art_btn = _button(core.REDO_ART_LABEL, 'default')
-        self._art_history = (False, False, False)   # (shown, can undo, can redo)
-        head.addWidget(self.undo_art_btn)
-        head.addWidget(self.redo_art_btn)
+        # the character's art versions: every drawing, Replace art, a sheet redrawn or deleted is a new version at the
+        # end; none is ever dropped (◀ / ▶ switch, View versions shows them all in the Gallery)
+        self.undo_art_btn = _button(core.PREVIOUS_VERSION_LABEL, 'default')
+        self.version_label = self._label("", 'card_quiet')
+        self.redo_art_btn = _button(core.NEXT_VERSION_LABEL, 'default')
+        self.versions_btn = _button(core.VIEW_VERSIONS_LABEL, 'default', core.VIEW_VERSIONS_TIP)
+        self._art_history = (False, False, False)   # (shown, has a previous version, has a next one)
+        for widget in (self.undo_art_btn, self.version_label, self.redo_art_btn, self.versions_btn):
+            head.addWidget(widget)
         column.addWidget(self.head_row)
         entry_row = QHBoxLayout()
         entry_row.setSpacing(6)
@@ -2734,6 +2810,9 @@ class CharacterCard(QFrame):
         self.more_art_btn.clicked.connect(lambda: editor.generate(self.name, ADDITIONAL_ART_STEP))
         self.undo_art_btn.clicked.connect(lambda: editor.undo_art(self.name))
         self.redo_art_btn.clicked.connect(lambda: editor.redo_art(self.name))
+        self.versions_btn.clicked.connect(lambda: editor.view_versions(self.name))
+        self.art_versions_btn.clicked.connect(lambda: self.art_versions_popup.toggle_below(self.art_versions_btn))
+        self.art_versions_popup.chosen.connect(lambda count: editor.generate(self.name, 'art', versions=count))
 
     @staticmethod
     def _label(text, name):
@@ -2872,11 +2951,12 @@ class CharacterCard(QFrame):
         buttons = QHBoxLayout()
         self._add_btn = _button("Add own image…", 'default', "Add a picture of your own as a reference of this character")
         self._replace_btn = ReferenceSplitButton(
-            "🖼 Replace art", 'default', "Use your own picture or one of the book's own pictures instead of the one "
-            "Glossarion drew: the drawn pictures of this character are removed, the picked ones are added",
+            "🖼 Replace art", 'default', "Use your own picture, one of the book's own pictures or one Interactive "
+            "Images already made instead of the one Glossarion drew: the drawn pictures of this character are "
+            "removed, the picked ones are added",
             default=None, choices=REPLACE_ART_CHOICES, arrow_tip="Choose where the picture comes from")
-        self._replace_btn.enabled_provider = lambda choice: choice != 'book' or bool(editor.book_images())
-        self._replace_btn.note_provider = lambda: "" if editor.book_images() else "This book has no pictures of its own"
+        self._replace_btn.enabled_provider = lambda choice: choice not in editor.replace_art_empty()
+        self._replace_btn.note_provider = lambda: core.replace_art_note(editor.replace_art_empty(fresh=True))
         # the rarely used actions: a ⋯ menu (its button opens and closes it)
         self._more_btn = _button("⋯", 'default', "More actions for this character")
         menu = QMenu(self._more_btn)
@@ -2913,30 +2993,35 @@ class CharacterCard(QFrame):
         self._busy = bool(busy)
         if self._busy:
             self.editor.park_focus(self)   # a disabled button's focus must not scroll the list to another widget
-        for button in (self.profile_btn, self.art_btn, self.narrator_cb, self.priority_slider, self.ask_again_btn):
+        for button in (self.profile_btn, self.art_btn, self.art_versions_btn, self.narrator_cb, self.priority_slider,
+                       self.ask_again_btn):
             button.setEnabled(not busy)
+        if busy:
+            self.art_versions_popup.hide()
         self._show_more_art()
         self._show_art_history()
         self._set_details_busy(busy)
 
     def update_art_history(self, refs):
-        """**↶ Undo art** / **↷ Redo art**: shown when the character has pictures or art steps, enabled when there is
-        a step to undo / redo; the tooltips name the change and what it restores."""
-        can_undo, can_redo = core.can_undo_art(refs, self.name), core.can_redo_art(refs, self.name)
-        shown = can_undo or can_redo or bool(core.character_pictures(refs, self.name))
-        self._art_history = (shown, can_undo, can_redo)
-        self.undo_art_btn.setToolTip(core.art_undo_tooltip(refs, self.name))
-        self.redo_art_btn.setToolTip(core.art_redo_tooltip(refs, self.name))
+        """**◀ Previous version** / "v2 / 5" / **Next version ▶** / **View versions**: shown when the character has
+        pictures or other versions, ◀ / ▶ enabled when there is a version that way; the tooltips name it."""
+        index, count = core.art_version_position(refs, self.name)
+        text = core.art_version_text(refs, self.name)
+        self._art_history = (bool(text), index > 0, index < count - 1)
+        self.version_label.setText(text)
+        self.undo_art_btn.setToolTip(core.art_version_tooltip(refs, self.name, -1))
+        self.redo_art_btn.setToolTip(core.art_version_tooltip(refs, self.name, 1))
         self._show_art_history()
 
     def _show_art_history(self):
         shown, can_undo, can_redo = self._art_history
-        for button, can in ((self.undo_art_btn, can_undo), (self.redo_art_btn, can_redo)):
+        for button, can in ((self.undo_art_btn, can_undo), (self.redo_art_btn, can_redo), (self.versions_btn, True)):
             enabled = shown and can and not self._busy
             if not enabled:
                 self.editor.park_focus(button)
             button.setVisible(shown)
             button.setEnabled(enabled)
+        self.version_label.setVisible(shown)
 
     def _picture_menu(self, pos):
         """Right-click a picture: the sheet actions (:func:`build_picture_menu`)."""
@@ -3540,11 +3625,15 @@ class ReferencesEditor(QWidget):
         value = self.style_reference_value()
         custom = value == core.STYLE_REFERENCE_CUSTOM
         book = value == core.STYLE_REFERENCE_BOOK
-        self.style_ref_pick.setText("🖼 Choose picture…" if book else "📁 Choose image…")
-        self.style_ref_pick.setToolTip("Pick which of the book's own pictures is the art style (the first one, "
-                                       "usually the cover, until you pick)" if book
-                                       else "Pick your own art style picture (PNG, JPEG or WebP)")
-        self.style_ref_pick.setVisible(custom or (book and len(self.book_images()) > 1))
+        generated = value == core.STYLE_REFERENCE_GENERATED
+        self.style_ref_pick.setText("🖼 Choose picture…" if book or generated else "📁 Choose image…")
+        self.style_ref_pick.setToolTip(
+            "Pick which of the book's own pictures is the art style (the first one, usually the cover, until you "
+            "pick)" if book else
+            "Pick which of the pictures Interactive Images made for this book is the art style (the first one "
+            "until you pick)" if generated else "Pick your own art style picture (PNG, JPEG or WebP)")
+        self.style_ref_pick.setVisible(custom or (book and len(self.book_images()) > 1)
+                                       or (generated and bool(self.generated_images())))
         path = core.style_reference_choice_path(value, self.style_ref_path, getattr(self, 'output_dir', None),
                                                 getattr(self, 'refs', None))
         pixmap = _portrait(path, STYLE_REFERENCE_THUMB) if path and os.path.isfile(path) else None
@@ -3557,16 +3646,19 @@ class ReferencesEditor(QWidget):
         else:
             self.style_ref_thumb.setPixmap(QPixmap())
             self.style_ref_thumb.setText("No image chosen" if custom and not path else
-                                         "This book has no pictures" if book else "Image not found")
+                                         core.STYLE_REFERENCE_NO_BOOK_IMAGES if book else
+                                         core.STYLE_REFERENCE_NO_GENERATED if generated else "Image not found")
             self.style_ref_thumb.setToolTip(path or "")
 
     def _open_style_reference(self, event=None):
-        """Left click on the thumbnail: the picture opens at full size (the system image viewer)."""
+        """Left click on the thumbnail: the picture opens at full size in the picture viewer (the Gallery's)."""
         if event is not None and event.button() != Qt.LeftButton:
-            return
+            return None
         path = self._style_ref_shown
-        if path and os.path.isfile(path):
-            open_path(path)
+        if not path or not os.path.isfile(path):
+            return None
+        label = f"Art style reference: {core.style_reference_label(self.style_reference_value())}"
+        return self._show_viewer(ipc.viewer_picture(path, label))
 
     def _style_reference_activated(self):
         if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM and not self.style_ref_path:
@@ -3584,6 +3676,20 @@ class ReferencesEditor(QWidget):
             if not picked:
                 return None
             core.set_book_style_image(self.output_dir, self.refs, picked[0])
+            self.save()
+            self._sync_style_reference()
+            return picked[0]
+        if self.style_reference_value() == core.STYLE_REFERENCE_GENERATED:
+            # the Replace art › From generated images… picker (one picture)
+            if not self._need_book():
+                return None
+            items = self.generated_images()
+            picked = pick_book_images(self, [item.path for item in items], labels=[item.caption for item in items],
+                                      title=core.STYLE_REFERENCE_GENERATED_TITLE, multiple=False,
+                                      current=core.generated_style_image(self.output_dir, self.refs))
+            if not picked:
+                return None
+            core.set_generated_style_image(self.output_dir, self.refs, picked[0])
             self.save()
             self._sync_style_reference()
             return picked[0]
@@ -3650,8 +3756,8 @@ class ReferencesEditor(QWidget):
         self._card_names = None
         self._selected_names, self._select_anchor = [], None   # another book: nothing is ticked
         self._render()
-        if self.style_reference_value() == core.STYLE_REFERENCE_BOOK:
-            self._sync_style_reference()   # Book's own image: this book's picture
+        if self.style_reference_value() in (core.STYLE_REFERENCE_BOOK, core.STYLE_REFERENCE_GENERATED):
+            self._sync_style_reference()   # Book's own / Generated image: this book's picture
 
     def glossary_path(self):
         """The glossary translation uses for this book now (the main window's Load Glossary / auto-load / Glossary
@@ -4102,6 +4208,10 @@ class ReferencesEditor(QWidget):
         image = next((item for item in self.picture_items(name) if item.file == rel), None)
         if image is None:
             return None
+        return self._show_viewer(image)
+
+    def _show_viewer(self, image):
+        """The picture viewer (:class:`ImageViewerDialog`, this page its host) on ``image``, kept above this page."""
         viewer = ImageViewerDialog(self, image, None)
         viewer.setAttribute(Qt.WA_DeleteOnClose, True)
         viewer.destroyed.connect(lambda *_a, v=viewer: self._viewers.remove(v) if v in self._viewers else None)
@@ -4124,16 +4234,30 @@ class ReferencesEditor(QWidget):
         return self._start([name], False, (core.REGENERATE_SHEET_STEP,), sheets={name: {rel: parent_rel}})
 
     def undo_art(self, name):
-        """**↶ Undo art**: the character's last art change undone."""
+        """**◀ Previous version**: the character's art before its current version (nothing is dropped)."""
         if self._running:
             return None
         return self.pictures.undo(name)
 
     def redo_art(self, name):
-        """**↷ Redo art**."""
+        """**Next version ▶**."""
         if self._running:
             return None
         return self.pictures.redo(name)
+
+    previous_version, next_version = undo_art, redo_art
+
+    def use_version(self, name, index):
+        """**✔ Use this version** (the Gallery's versions of ``name``): version ``index`` becomes the art."""
+        if self._running:
+            return None
+        return self.pictures.use_version(name, index)
+
+    def view_versions(self, name):
+        """**🖼 View versions**: the Gallery on ``name``'s art versions (pick one there with ✔ Use this version)."""
+        if not self._need_book():
+            return None
+        return open_gallery_dialog(self.owner, self, self.output_dir, versions_of=name, toggle=False)
 
     def book_images(self):
         """The pictures of this book's own source file (:func:`core.book_images`, read once per book)."""
@@ -4145,14 +4269,35 @@ class ReferencesEditor(QWidget):
             self._book_images = cached
         return cached[1]
 
+    def generated_images(self):
+        """The pictures Interactive Images made for this book that Replace art can use
+        (:func:`ipc.generated_pictures`: the Gallery's chapter pictures and drawn sheets), read each time."""
+        if not getattr(self, 'output_dir', None):
+            return []
+        return ipc.generated_pictures(self.output_dir, self.refs)
+
+    def replace_art_empty(self, fresh=False):
+        """The Replace art choices with no pictures to pick (shown off, with the menu's note saying why); ``fresh``
+        reads them again (the menu opening), else the last answer."""
+        if fresh or getattr(self, '_replace_art_empty', None) is None:
+            self._replace_art_empty = {choice for choice, has in (
+                (core.REPLACE_ART_BOOK, self.book_images()), (core.REPLACE_ART_GENERATED, self.generated_images()))
+                if not has}
+        return self._replace_art_empty
+
     def replace_art(self, name, choice='own'):
-        """Replace the pictures Glossarion drew for ``name`` with images of your own (``choice`` 'own') or pictures
-        from the book's source file ('book'); they are never redrawn automatically. Then ask whether the profile
-        should be rewritten from them."""
+        """Replace the pictures Glossarion drew for ``name`` with images of your own (``choice`` 'own'), pictures
+        from the book's source file ('book') or pictures Interactive Images already made ('generated': the
+        Gallery's); they are never redrawn automatically. Then ask whether the profile should be rewritten from them."""
         if not self._need_book() or self._running:
             return False
-        if choice == 'book':
-            paths = pick_book_images(self, self.book_images(), title=f"Replace {name}'s art: the book's images")
+        if choice == core.REPLACE_ART_BOOK:
+            paths = pick_book_images(self, self.book_images(),
+                                     title=core.REPLACE_ART_PICKER_TITLES[choice].format(name=name))
+        elif choice == core.REPLACE_ART_GENERATED:
+            items = self.generated_images()
+            paths = pick_book_images(self, [item.path for item in items], labels=[item.caption for item in items],
+                                     title=core.REPLACE_ART_PICKER_TITLES[choice].format(name=name))
         else:
             paths = self._pick_images()
         if not paths:
@@ -4160,14 +4305,9 @@ class ReferencesEditor(QWidget):
         key = core.lookup_name(self.refs.get('characters', {}), name) or name
         added = []
 
-        def replace(refs):
-            for path in paths:
-                try:
-                    added.append(core.add_reference_image(self.output_dir, refs, path, key))
-                except OSError as exc:
-                    QMessageBox.warning(self, "Reference images", f"Could not copy {path}:\n{exc}")
-            if added:   # the drawn pictures go to the art history (↶ Undo art brings them back)
-                core.remove_generated_images(self.output_dir, refs, name)
+        def replace(refs):   # the drawn pictures go to the art history (◀ Previous version brings them back)
+            added.extend(core.replace_art(self.output_dir, refs, key, paths, on_error=lambda path, exc: (
+                QMessageBox.warning(self, "Reference images", f"Could not copy {path}:\n{exc}"))))
         self.pictures.change(name, core.ART_STEP_REPLACE, replace)
         if not added:
             return False
@@ -4177,7 +4317,7 @@ class ReferencesEditor(QWidget):
         return True
 
     def remove_image(self, name, rel, ask=True):
-        """**Delete sheet…** of one picture (one question; ↶ Undo art brings it back)."""
+        """**Delete sheet…** of one picture (one question; ◀ Previous version brings it back)."""
         if self._running:
             return 0
         return self.pictures.delete([(name, rel)], ask=ask)
@@ -4230,16 +4370,19 @@ class ReferencesEditor(QWidget):
         self._render()
 
     # ---- the model work (a worker thread; Stop ends it after the current request) --------------------
-    def generate(self, name, step):
+    def generate(self, name, step, versions=1):
         """The card buttons: write (or rewrite) the profile, or draw (or redraw) the reference picture. You asked,
         so an existing profile is replaced (after a question when it is your own) and the pictures Glossarion drew
-        are replaced; your own pictures stay."""
+        are replaced (as a new version); your own pictures stay. ``versions`` above 1 (Regenerate art ▾): that many
+        new versions drawn at once, the current art kept until you pick one."""
         if not self._need_book() or self._running:
             return
         self.flush_profiles()
         batch = self.selected_names()
         if len(batch) > 1 and name in batch:
-            return self.generate_selected(batch, step)
+            return self.generate_selected(batch, step, versions)
+        if step == 'art' and versions > 1:
+            return self._start([name], True, ('art',), versions=versions)
         if step == 'profile':
             profile = core.get_profile(self.refs, name)
             if profile and profile['source'] == 'edited' and not _ask(
@@ -4249,7 +4392,7 @@ class ReferencesEditor(QWidget):
         # Add additional art keeps every sheet on hand and draws only the planned ones it has not got yet
         self._start([name], step != ADDITIONAL_ART_STEP, (step,))
 
-    def generate_selected(self, names, step):
+    def generate_selected(self, names, step, versions=1):
         """Generate profile / Generate art (or Add additional art) of every selected card at once: one request each,
         run in parallel by the same step the single button uses (batch mode decides how many at a time), the result
         of each saved as it arrives. Profiles that are your own text are replaced only after one question."""
@@ -4262,7 +4405,9 @@ class ReferencesEditor(QWidget):
                 return False
             for name in names:
                 self._drafts.pop(name, None)
-        started = self._start(names, step != ADDITIONAL_ART_STEP, (step,))
+        many = versions if step == 'art' else 1
+        started = self._start(names, step != ADDITIONAL_ART_STEP, (step,),
+                              **({'versions': many} if many > 1 else {}))
         if started:
             self.status.setText(f"Working on {len(names)} selected entries…")
         return started
@@ -4272,7 +4417,7 @@ class ReferencesEditor(QWidget):
         from the profiles) or 'both'."""
         return self._start(None, False, REFERENCE_STEPS.get(choice, REFERENCE_STEPS['both']))
 
-    def _start(self, names, regenerate, steps, sheets=None):
+    def _start(self, names, regenerate, steps, sheets=None, versions=1):
         if self._running or not self._need_book():
             return False
         # a run (or the Progress Manager's references) works on this book's pictures, or the job of a closed
@@ -4309,7 +4454,8 @@ class ReferencesEditor(QWidget):
                     config, output_dir, names, regenerate=regenerate, steps=steps, stop_event=stop,
                     log=lambda message: _log(owner, message),
                     on_progress=lambda who, status: bridge.progress.emit(who, status), client_factory=factory,
-                    glossary_path=find_glossary() or '', batch=batch, skip_rules=skip_rules, sheets=sheets)
+                    glossary_path=find_glossary() or '', batch=batch, skip_rules=skip_rules, sheets=sheets,
+                    **({'versions': versions} if versions > 1 else {}))
             except Exception as exc:
                 _log(owner, f"❌ Interactive Images characters failed: {exc}\n{traceback.format_exc()}")
                 result = exc
@@ -4878,10 +5024,11 @@ def _image_grid(selection=QAbstractItemView.ExtendedSelection, text_height=62):
 
 
 class BookImagePicker(QDialog):
-    """Pick pictures from the book's own source file (:func:`core.book_images`): Replace art (several) and the
-    Book's own image art style (one). Double-click picks one at once."""
+    """Pick pictures: the book's own source file's (:func:`core.book_images`) for Replace art (several) and the
+    Book's own image art style (one), or the ones Interactive Images made (:func:`ipc.generated_pictures`) for
+    Replace art. ``labels`` (one per path) name the tiles; else the file names. Double-click picks one at once."""
 
-    def __init__(self, paths, parent=None, *, title="The book's images", multiple=True, current=None):
+    def __init__(self, paths, parent=None, *, title="The book's images", multiple=True, current=None, labels=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setStyleSheet(DIALOG_STYLE)
@@ -4893,8 +5040,10 @@ class BookImagePicker(QDialog):
         layout.addWidget(hint)
         self.list = _image_grid(QAbstractItemView.ExtendedSelection if multiple
                                 else QAbstractItemView.SingleSelection, text_height=40)
-        for path in paths:
-            item = QListWidgetItem(_thumbnail(path), os.path.basename(path))
+        labels = list(labels or ())
+        for i, path in enumerate(paths):
+            item = QListWidgetItem(_thumbnail(path), labels[i] if i < len(labels) and labels[i]
+                                   else os.path.basename(path))
             item.setData(Qt.UserRole, path)
             item.setToolTip(path)
             self.list.addItem(item)
@@ -5054,6 +5203,12 @@ class ImageViewerDialog(QDialog):
         # a chapter picture
         self.chapter_btn = _button("📄 Go to chapter", 'info', "Open the chapter file")
         self.fix_btn = _button(f"🛠 {FIX_MENU_ACTION}", 'accent', FIX_TOOLTIP)
+        self.regenerate_image_btn = _button(core.REGENERATE_IMAGE_LABEL, 'accent', core.REGENERATE_IMAGE_TIP)
+        # a regenerated chapter picture's versions (the old pictures are kept)
+        self.previous_version_btn = _button(core.PREVIOUS_VERSION_LABEL, 'default')
+        self.picture_version_label = QLabel("")
+        self.picture_version_label.setStyleSheet("color: #e2e8f0;")
+        self.next_version_btn = _button(core.NEXT_VERSION_LABEL, 'default')
         self.delete_btn = _button("🗑 Delete", 'danger', "Delete this image and its figure in the chapter")
         # a character picture (reference sheet or your own image)
         self.regenerate_btn = _button(f"🔄 {core.REGENERATE_SHEET_LABEL}", 'accent')
@@ -5065,20 +5220,32 @@ class ImageViewerDialog(QDialog):
         self.move_left_btn = _button(f"◀ {core.MOVE_LEFT_LABEL}", 'default', "Move it left on the card (Alt+←)")
         self.move_right_btn = _button(f"{core.MOVE_RIGHT_LABEL} ▶", 'default', "Move it right on the card (Alt+→)")
         self.delete_sheet_btn = _button(f"🗑 {core.DELETE_SHEET_LABEL}", 'danger',
-                                        "Delete it (Delete key; ↶ Undo art on the card brings it back)")
+                                        "Delete it (Delete key; ◀ Previous version on the card brings it back)")
+        # a picture of one of a character's art versions (View versions)
+        self.version_btn = _button(core.USE_VERSION_LABEL, 'accent', "Make this version the character's art")
         close_btn = _button("Close")
-        self.chapter_buttons = (self.chapter_btn, self.fix_btn, self.delete_btn)
+        self.chapter_buttons = (self.chapter_btn, self.fix_btn, self.regenerate_image_btn, self.delete_btn)
+        self.picture_version_widgets = (self.previous_version_btn, self.picture_version_label, self.next_version_btn)
+        buttons.addWidget(self.version_btn)
+        self.version_btn.setFocusPolicy(Qt.NoFocus)
+        self.version_btn.clicked.connect(self.use_version)
         self.sheet_buttons = (self.regenerate_btn, self.regenerate_from_btn, self.rename_btn, self.move_left_btn,
                               self.move_right_btn, self.delete_sheet_btn)
         for button in self.chapter_buttons + self.sheet_buttons:
             buttons.addWidget(button)
         buttons.addStretch(1)
+        for widget in self.picture_version_widgets:
+            buttons.addWidget(widget)
         buttons.addWidget(close_btn)
         layout.addLayout(buttons)
         # the keys are the viewer's: no button takes the focus (an arrow would move it between buttons)
         for button in (self.prev_btn, self.next_btn, self.zoom_out_btn, self.fit_btn, self.actual_btn,
-                       self.zoom_in_btn, close_btn) + self.chapter_buttons + self.sheet_buttons:
+                       self.zoom_in_btn, close_btn, self.previous_version_btn,
+                       self.next_version_btn) + self.chapter_buttons + self.sheet_buttons:
             button.setFocusPolicy(Qt.NoFocus)
+        self.regenerate_image_btn.clicked.connect(self.regenerate_image)
+        self.previous_version_btn.clicked.connect(lambda: self.step_picture_version(-1))
+        self.next_version_btn.clicked.connect(lambda: self.step_picture_version(1))
 
         self.prev_btn.clicked.connect(lambda: self.step(-1))
         self.next_btn.clicked.connect(lambda: self.step(1))
@@ -5318,6 +5485,8 @@ class ImageViewerDialog(QDialog):
         else:
             title = f"{image.file} - {image.caption}{position}"
             detail = [image.caption]
+            if image.picture_version_text:
+                detail.append(image.picture_version_text)
             if image.aspect_ratio:
                 detail.append(f"Ratio {image.aspect_ratio}")
             if image.prompt:
@@ -5327,8 +5496,31 @@ class ImageViewerDialog(QDialog):
         self.position_label.setText(title)
         self.prev_btn.setEnabled(self.index > 0)
         self.next_btn.setEnabled(self.index < count - 1)
-        for button in self.chapter_buttons:
-            button.setVisible(not image.is_sheet)
+        for button in self.chapter_buttons:   # another picture (the Art style reference) has no actions
+            button.setVisible(image.is_chapter_picture)
+        busy = self._busy()
+        can_redraw = callable(getattr(self.gallery, 'regenerate_image', None))
+        self.regenerate_image_btn.setVisible(image.is_chapter_picture and can_redraw)
+        self.regenerate_image_btn.setEnabled(image.media != 'gif' and not busy)
+        self.regenerate_image_btn.setToolTip(
+            busy or ("A GIF is made by the video model: rebuild its chapter instead" if image.media == 'gif'
+                     else core.REGENERATE_IMAGE_TIP))
+        many = image.is_chapter_picture and image.picture_versions > 1
+        for widget in self.picture_version_widgets:
+            widget.setVisible(many)
+        if many:
+            self.picture_version_label.setText(image.picture_version_text)
+            self.previous_version_btn.setEnabled(image.picture_version > 0 and not busy)
+            self.next_version_btn.setEnabled(image.picture_version < image.picture_versions - 1 and not busy)
+            self.previous_version_btn.setToolTip(f"Show v{image.picture_version} in the chapter"
+                                                 if image.picture_version > 0 else "This is the first version")
+            self.next_version_btn.setToolTip(f"Show v{image.picture_version + 2} in the chapter"
+                                             if image.picture_version < image.picture_versions - 1
+                                             else "This is the last version")
+        self.version_btn.setVisible(image.is_version)
+        self.version_btn.setEnabled(image.is_version and not image.current)
+        if image.is_version:
+            self.info.setText(f"v{image.version + 1}: {image.chapter_title}" + (" (current)" if image.current else ''))
         for button in self.sheet_buttons:
             button.setVisible(image.is_sheet)
         if image.is_sheet:
@@ -5375,10 +5567,54 @@ class ImageViewerDialog(QDialog):
             pass
         return result
 
+    def _busy(self):
+        """Why a job cannot start now ('' = it can): another Interactive Images job (or a translation) runs."""
+        owner = getattr(self.gallery, 'owner', None)
+        if owner is None:
+            return ''
+        try:
+            return _refuse_start(owner) or ''
+        except Exception:
+            return ''
+
+    def regenerate_image(self):
+        """**🔄 Regenerate image** (the gallery's job): the picture is drawn again; the old one is kept as a
+        version and the viewer shows the new one when it is done."""
+        redraw = getattr(self.gallery, 'regenerate_image', None)
+        if not self.image.is_chapter_picture or not callable(redraw):
+            return False
+        started = redraw(self.image)
+        try:
+            self._show_details()
+        except RuntimeError:
+            pass
+        return started
+
+    def step_picture_version(self, delta):
+        """◀ Previous version / Next version ▶ of a regenerated chapter picture (the gallery's)."""
+        step = getattr(self.gallery, 'step_picture_version', None)
+        if not self.image.is_chapter_picture or not callable(step):
+            return None
+        return step(self.image, delta)
+
+    def use_version(self):
+        """**✔ Use this version**: the shown picture's version becomes its character's art (the gallery's)."""
+        use = getattr(self.gallery, 'use_version', None)
+        if not self.image.is_version or self.image.current or not callable(use):
+            return None
+        result = use(self.image)
+        try:
+            self.refresh_items()
+        except RuntimeError:
+            pass
+        return result
+
     def _delete(self):
         """Delete a chapter picture (the gallery's question); the next picture of the set is shown."""
         if self.image.is_sheet:
             return self.sheet_action('delete')
+        if not self.image.is_chapter_picture:
+            return False   # another picture (the Art style reference): nothing to delete here
         index = self.index
         if self.gallery.delete_images([self.image]):
             self.deleted.emit(self.image.id)
@@ -5403,11 +5639,14 @@ FIX_MENU_ACTION = "Fix this image…"
 FIX_TOOLTIP = ("Send this picture back to the image model with a fix text (hands, faces, anatomy…) and replace it "
                "with the result")
 FIX_SAVE_TOOLTIP = "Save the text below as one of your presets"
+FIX_KEEP_TOOLTIP = "Keep the text below as this preset's text (a built-in one keeps your text until Reset to default)"
 
 
 class FixImageDialog(QDialog):
     """Fix this image: a preset dropdown (the built-in fixes, then your own), the editable text it fills in, and
-    Fix / Cancel / 💾 Save as preset. The text in the box is the whole request text; the picture goes with it."""
+    Fix / Cancel / 💾 Save / 💾 Save as preset / Reset to default. The text in the box is the whole request text; the
+    picture goes with it. Every preset is editable in place: 💾 Save (and Fix) keep the text as the preset's text, a
+    built-in one as your edit until Reset to default puts its own text back."""
 
     def __init__(self, owner, output_dir, image, parent=None, *, client_factory=None):
         super().__init__(parent)
@@ -5442,9 +5681,13 @@ class FixImageDialog(QDialog):
         self.combo = _house_combo(QComboBox())
         self.combo.setMinimumWidth(240)
         row.addWidget(self.combo, 1)
+        self.keep_btn = _button("💾 Save", 'primary', FIX_KEEP_TOOLTIP)
         self.save_btn = _button("💾 Save as preset…", 'primary', FIX_SAVE_TOOLTIP)
+        self.reset_btn = _button(core.FIX_RESET_LABEL, 'default', core.FIX_RESET_TOOLTIP)
         self.delete_btn = _button("🗑", 'danger', "Delete this preset of yours")
+        row.addWidget(self.keep_btn)
         row.addWidget(self.save_btn)
+        row.addWidget(self.reset_btn)
         row.addWidget(self.delete_btn)
         side.addLayout(row)
         info = QLabel("The text below is the whole request; the picture is sent with it and replaced by the "
@@ -5472,6 +5715,9 @@ class FixImageDialog(QDialog):
         layout.addLayout(buttons)
 
         self.combo.currentTextChanged.connect(self._on_select)
+        self.editor.textChanged.connect(self._update_reset)
+        self.keep_btn.clicked.connect(lambda: self.keep_text())
+        self.reset_btn.clicked.connect(self.reset_preset)
         self.save_btn.clicked.connect(lambda: self.save_preset())
         self.delete_btn.clicked.connect(self.delete_preset)
         self.fix_btn.clicked.connect(self.fix)
@@ -5497,7 +5743,47 @@ class FixImageDialog(QDialog):
     def _on_select(self, name):
         self.editor.setPlainText(core.fix_preset_text(_config(self.owner), name) or '')
         self.delete_btn.setEnabled(bool(name) and not core.is_builtin_fix_preset(name))
+        self._update_reset()
         self._show_note('')
+
+    def _update_reset(self):
+        """Reset to default: a built-in preset whose text (stored or in the box) is not its own."""
+        name = self.preset_name()
+        default = core.fix_preset_default(name)
+        self.reset_btn.setVisible(default is not None)
+        self.reset_btn.setEnabled(default is not None and (self.text() != default
+                                                            or core.is_fix_preset_edited(_config(self.owner), name)))
+
+    def keep_text(self):
+        """**💾 Save**: the text in the box becomes the preset's text (a built-in keeps it as your edit)."""
+        try:
+            changed = core.set_fix_preset_text(_config(self.owner), self.preset_name(), self.text())
+        except ValueError as exc:
+            self._show_note(str(exc))
+            return False
+        if changed:
+            _persist(self.owner)
+        self._update_reset()
+        try:
+            from qt_widget_helpers import flash_saved
+            flash_saved(self.keep_btn)
+        except Exception:
+            pass
+        return True
+
+    def reset_preset(self):
+        """**Reset to default**: the built-in preset gets its own text back (stored and in the box)."""
+        name = self.preset_name()
+        config = _config(self.owner)
+        edited = core.is_fix_preset_edited(config, name)
+        text = core.reset_fix_preset(config, name)
+        if text is None:
+            return False
+        if edited:
+            _persist(self.owner)
+        self.editor.setPlainText(text)
+        self._update_reset()
+        return True
 
     def _show_note(self, text):
         self.note.setText(text)
@@ -5552,8 +5838,15 @@ class FixImageDialog(QDialog):
             self._show_note(refused)
             return False
         config = _config(self.owner)
+        changed = False
         if config.get(core.FIX_LAST_PRESET_KEY) != self.preset_name():
             config[core.FIX_LAST_PRESET_KEY] = self.preset_name()
+            changed = True
+        try:   # the preset keeps the text it was fixed with (a built-in as your edit)
+            changed = core.set_fix_preset_text(config, self.preset_name(), text) or changed
+        except ValueError:
+            pass
+        if changed:
             _persist(self.owner)
         if not start_fix(self.owner, self.output_dir, self.file, text, client_factory=self.client_factory):
             self._show_note("Interactive Images could not start the fix (see the log).")
@@ -5593,6 +5886,8 @@ class InteractiveImagesGalleryDialog(QDialog):
         self.images = []
         self._by_id = {}
         self._viewers = []
+        #: a character whose art versions the Chapter filter offers (a card's View versions; '' = none)
+        self.versions_of = ''
         # the characters' pictures (Reference sheets): renamed, deleted and redrawn like on their cards
         self.pictures = BookPictures(owner, lambda: self.output_dir, self)
         self.setWindowTitle("Interactive Images Gallery")
@@ -5634,8 +5929,13 @@ class InteractiveImagesGalleryDialog(QDialog):
         self.chapter_btn = _button("📄 Go to chapter", 'info', "Open the highlighted image's chapter")
         self.delete_btn = _button("🗑 Delete selected", 'danger',
                                   "Delete the ticked / highlighted images and their figures in the chapters")
+        # a character's art versions (View versions): the highlighted picture's version becomes the card's art
+        self.use_version_btn = _button(core.USE_VERSION_LABEL, 'accent',
+                                       "Make the highlighted picture's version this character's art")
+        self.use_version_btn.hide()
         close_btn = _button("Close")
-        for button in (self.all_btn, self.none_btn, self.view_btn, self.chapter_btn, self.delete_btn):
+        for button in (self.all_btn, self.none_btn, self.view_btn, self.chapter_btn, self.use_version_btn,
+                       self.delete_btn):
             buttons.addWidget(button)
         buttons.addStretch(1)
         buttons.addWidget(close_btn)
@@ -5657,6 +5957,7 @@ class InteractiveImagesGalleryDialog(QDialog):
         self.none_btn.clicked.connect(self.select_none)
         self.view_btn.clicked.connect(lambda: self.open_viewer(self._current_image()))
         self.chapter_btn.clicked.connect(lambda: self.go_to_chapter(self._current_image()))
+        self.use_version_btn.clicked.connect(lambda: self.use_version(self._current_image()))
         self.delete_btn.clicked.connect(self.delete_selected)
         close_btn.clicked.connect(self.close)
         self.reload()
@@ -5665,16 +5966,21 @@ class InteractiveImagesGalleryDialog(QDialog):
     def reload(self):
         """Read the progress file again and rebuild the filters and the grid."""
         ipc.reload_progress(self.model)
-        sheets = ipc.gallery_reference_sheets(self.output_dir)
-        self.images = ipc.gallery_images(self.model) + sheets
+        refs = core.load_references(self.output_dir)
+        sheets = ipc.gallery_reference_sheets(self.output_dir, refs)
+        versions = ipc.gallery_art_versions(self.output_dir, self.versions_of, refs) if self.versions_of else []
+        self.images = ipc.gallery_images(self.model) + sheets + versions
         self._by_id = {image.id: image for image in self.images}
         names = core.character_names(core.load_glossary_entries(self.output_dir, owner=self.owner))
         self._fill_combo(self.character_combo, [(ALL_CHARACTERS, '')] +
                          [(name, name) for name in ipc.gallery_characters(self.images, names)])
-        # "All chapters" is the chapter pictures; the characters' pictures are their own item
+        # "All chapters" is the chapter pictures; the characters' pictures are their own item, and so are the
+        # versions of the character View versions opened the gallery on
         self._fill_combo(self.chapter_combo, [(ALL_CHAPTERS, '')] +
                          [(label, key) for key, label in ipc.gallery_chapters(self.images)] +
-                         ([(ipc.GALLERY_SHEETS_LABEL, ipc.GALLERY_SHEETS_KEY)] if sheets else []))
+                         ([(ipc.GALLERY_SHEETS_LABEL, ipc.GALLERY_SHEETS_KEY)] if sheets else []) +
+                         ([(ipc.gallery_versions_label(self.versions_of), ipc.gallery_versions_key(self.versions_of))]
+                          if self.versions_of else []))
         self.render()
         for viewer in list(self._viewers):
             try:
@@ -5689,6 +5995,28 @@ class InteractiveImagesGalleryDialog(QDialog):
 
     def viewer_characters(self):
         return None   # ↑ / ↓ go from character to character only from a card
+
+    def show_versions(self, name):
+        """**View versions** of a card: the Chapter filter on ``name``'s art versions (every character)."""
+        self.versions_of = core._norm_space(name)
+        self.reload()
+        self.character_combo.setCurrentIndex(0)
+        index = self.chapter_combo.findData(ipc.gallery_versions_key(self.versions_of))
+        if index >= 0:
+            self.chapter_combo.setCurrentIndex(index)
+        return self
+
+    def use_version(self, image):
+        """**✔ Use this version**: ``image``'s version becomes its character's art (the card follows)."""
+        if image is None or not image.is_version or image.current:
+            return None
+        busy = self.pictures.busy()
+        if busy:
+            self._show_note(busy)
+            return None
+        done = self.pictures.use_version(image.character, image.version)
+        self.reload()
+        return done
 
     @staticmethod
     def _fill_combo(combo, rows):
@@ -5769,17 +6097,23 @@ class InteractiveImagesGalleryDialog(QDialog):
     def _update_buttons(self):
         count = len(self.selected_ids())
         self.count_label.setText(f"{self.list.count()} of {len(self.images)} images | {count} selected")
-        self.delete_btn.setEnabled(count > 0)
+        # a version's pictures are never deleted here
+        self.delete_btn.setEnabled(any(not image.is_version for image in self.selected_images()))
         self.view_btn.setEnabled(count > 0 or self.list.currentItem() is not None)
         current = self._current_image()
-        sheet = current is not None and current.is_sheet
+        sheet = current is not None and not current.is_chapter_picture
+        version = current is not None and current.is_version
+        self.use_version_btn.setVisible(bool(self.versions_of))
+        self.use_version_btn.setEnabled(version and not current.current)
+        self.use_version_btn.setToolTip("This is the current version" if version and current.current else
+                                        "Make the highlighted picture's version this character's art")
         self.chapter_btn.setEnabled(self.view_btn.isEnabled() and not sheet)
         self.chapter_btn.setToolTip(ipc.GALLERY_SHEET_NO_CHAPTER if sheet else "Open the highlighted image's chapter")
         self.delete_btn.setText(f"🗑 Delete selected ({count})" if count else "🗑 Delete selected")
 
     # ---- actions ------------------------------------------------------------------------------------
     def go_to_chapter(self, image):
-        if image is None or image.is_sheet:   # a reference sheet has no chapter
+        if image is None or not image.is_chapter_picture:   # a reference sheet (or a version's picture) has none
             return False
         return open_path(os.path.join(self.output_dir, image.key))
 
@@ -5807,12 +6141,22 @@ class InteractiveImagesGalleryDialog(QDialog):
         menu.setStyleSheet(CONTEXT_MENU_STYLE)
         menu.setToolTipsVisible(True)
         actions = {}
+        if image.is_version:   # a picture of one of a character's art versions
+            use = menu.addAction(core.USE_VERSION_LABEL)
+            use.setEnabled(not image.current and not self.pictures.busy())
+            actions[use] = 'use_version'
+            actions[menu.addAction("🔍 Open full size")] = 'view'
+            return menu, actions
         sheet = image.is_sheet
         fix = menu.addAction(f"🛠 {FIX_MENU_ACTION}")
         fix.setEnabled(not sheet and not _refuse_start(self.owner))
         if sheet:
             fix.setToolTip(ipc.GALLERY_SHEET_NO_FIX)
         actions[fix] = 'fix'
+        redraw = menu.addAction(core.REGENERATE_IMAGE_LABEL)
+        redraw.setEnabled(image.is_chapter_picture and image.media != 'gif' and not _refuse_start(self.owner))
+        redraw.setToolTip(ipc.GALLERY_SHEET_NO_FIX if sheet else core.REGENERATE_IMAGE_TIP)
+        actions[redraw] = 'regenerate'
         menu.addSeparator()
         actions[menu.addAction("🔍 Open full size")] = 'view'
         chapter = menu.addAction("📄 Go to chapter")
@@ -5838,31 +6182,61 @@ class InteractiveImagesGalleryDialog(QDialog):
         action = actions.get(chosen) if chosen is not None else None
         if action == 'fix':
             self.fix_image(image)
+        elif action == 'regenerate':
+            self.regenerate_image(image)
         elif action == 'view':
             self.open_viewer(image)
         elif action == 'chapter':
             self.go_to_chapter(image)
         elif action == 'rename':
             self.pictures.rename(image.character, image.file)
+        elif action == 'use_version':
+            self.use_version(image)
         elif action == 'delete':
             self.delete_images([image])
 
     def fix_image(self, image):
         """Open the Fix this image window of ``image`` (a reference sheet is redrawn on its card instead)."""
-        if image is None or image.is_sheet:
+        if image is None or not image.is_chapter_picture:
             return None
         return open_fix_dialog(self.owner, self.output_dir, image, self, client_factory=self.client_factory)
 
+    def regenerate_image(self, image):
+        """**🔄 Regenerate image**: draw the chapter picture again from its own prompt, ratio and references (a job;
+        the old picture is kept as a version). False when it cannot start (another job runs, a GIF, not a picture)."""
+        if image is None or not image.is_chapter_picture or image.media == 'gif':
+            return False
+        return start_regenerate_image(self.owner, self.output_dir, image, client_factory=self.client_factory)
+
+    def step_picture_version(self, image, delta):
+        """◀ Previous version / Next version ▶ of a chapter picture: that version goes into the chapter; the cards
+        and open viewers show it. Returns ``(index, count)`` or None."""
+        if image is None or not image.is_chapter_picture:
+            return None
+        moved = ipc.step_picture_version(self.output_dir, image.file, delta)
+        if moved is not None:
+            self.reload()
+            for viewer in list(self._viewers):
+                try:
+                    if viewer.image.file == image.file:
+                        viewer.refresh_items()
+                except RuntimeError:
+                    pass
+        return moved
+
     def _on_fix_finished(self, output_dir, result):
-        """A fix of this book ended: show the new picture (cards and open viewers) or why it did not change."""
+        """A fix (or Regenerate image) of this book ended: show the new picture (cards and open viewers) or why it
+        did not change."""
         if os.path.normcase(str(output_dir)) != os.path.normcase(str(self.output_dir)):
             return
+        redraw = getattr(result, 'versions', None) is not None
+        verb = "regeneration" if redraw else "fix"
         if isinstance(result, Exception):
-            self._show_note(f"The fix failed: {result}")
+            self._show_note(f"The {verb} failed: {result}")
         elif result.stopped:
-            self._show_note(f"The fix of {result.file} was stopped; the picture is unchanged.")
+            self._show_note(f"The {verb} of {result.file} was stopped; the picture is unchanged.")
         elif result.error:
-            self._show_note(f"{result.file} was not fixed: {result.error}")
+            self._show_note(f"{result.file} was not {'regenerated' if redraw else 'fixed'}: {result.error}")
         else:
             self._show_note('')
             for viewer in list(self._viewers):
@@ -5872,18 +6246,32 @@ class InteractiveImagesGalleryDialog(QDialog):
                 except RuntimeError:
                     pass
         self.reload()
+        for viewer in list(self._viewers):   # the version row (v2 / 2) and the buttons follow the new record
+            try:
+                if viewer.image.file == getattr(result, 'file', None):
+                    viewer.refresh_items()
+            except RuntimeError:
+                pass
 
     def _on_run_state(self):
-        """While a fix of this book runs, the note says so (Stop Translation stops it)."""
+        """While a fix (or Regenerate image) of this book runs, the note says so (Stop Translation stops it); open
+        viewers grey out their chapter actions."""
         try:
             run = current_run(self.owner)
         except RuntimeError:
             return
-        if run and run.get('kind') == 'fix' and \
-                os.path.normcase(str(run['output_dir'])) == os.path.normcase(str(self.output_dir)):
+        here = bool(run) and os.path.normcase(str(run['output_dir'])) == os.path.normcase(str(self.output_dir))
+        if here and run.get('kind') == 'fix':
             self._show_note(f"🛠 Fixing {run.get('file')}… (Stop Translation stops it)")
-        elif self.note.text().startswith("🛠 Fixing"):
+        elif here and run.get('kind') == 'regenerate_image':
+            self._show_note(f"🔄 Regenerating {run.get('file')}… (Stop Translation stops it)")
+        elif self.note.text().startswith(("🛠 Fixing", "🔄 Regenerating")):
             self._show_note('')
+        for viewer in list(self._viewers):
+            try:
+                viewer._show_details()
+            except RuntimeError:
+                pass
 
     def _show_note(self, text):
         self.note.setText(text)
@@ -5891,7 +6279,8 @@ class InteractiveImagesGalleryDialog(QDialog):
 
     def delete_images(self, images):
         """Delete ``images`` after a confirmation: the shared ``delete_gallery_images`` (text-checked)."""
-        images = [image for image in images or () if image is not None]
+        # a version's pictures are never deleted here (every version is kept)
+        images = [image for image in images or () if image is not None and not image.is_version]
         if not images:
             return 0
         sheets = [image for image in images if image.is_sheet]
@@ -5927,14 +6316,20 @@ class InteractiveImagesGalleryDialog(QDialog):
         return result.deleted
 
 
-def open_gallery_dialog(owner, anchor=None, output_dir=None):
-    """The gallery window of one book (toggles: the button that opens it closes it on the second click)."""
+def open_gallery_dialog(owner, anchor=None, output_dir=None, versions_of=None, toggle=True):
+    """The gallery window of one book (toggles: the button that opens it closes it on the second click; ``toggle``
+    False only shows it). ``versions_of``: a card's View versions -- the gallery on that character's art versions."""
     existing = getattr(owner, '_interactive_gallery_dialog', None)
     try:
         if existing is not None and existing.isVisible() and \
                 os.path.normcase(existing.output_dir) != os.path.normcase(str(output_dir)):
             existing.close()                      # another book's gallery: replace it
             owner._interactive_gallery_dialog = None
+            existing = None
+        elif existing is not None and existing.isVisible() and not toggle:
+            existing.raise_()
+            existing.activateWindow()
+            return existing.show_versions(versions_of) if versions_of else existing
     except RuntimeError:
         owner._interactive_gallery_dialog = None
 
@@ -5942,7 +6337,34 @@ def open_gallery_dialog(owner, anchor=None, output_dir=None):
         dialog = InteractiveImagesGalleryDialog(owner, output_dir, None)
         _stay_above(dialog, anchor)
         return dialog
-    return toggle_window(owner, '_interactive_gallery_dialog', make)
+    dialog = toggle_window(owner, '_interactive_gallery_dialog', make)
+    if dialog is not None and versions_of:
+        dialog.show_versions(versions_of)
+    return dialog
+
+
+def open_gallery_viewer(owner, anchor=None, output_dir=None, chapter_key=''):
+    """Open images (a Progress Manager row): the book's gallery filtered to the chapter ``chapter_key`` and the
+    picture viewer on its first picture (the in-app viewer, never the system's). Returns the viewer, or None when
+    the chapter has no picture."""
+    gallery = getattr(owner, '_interactive_gallery_dialog', None)
+    try:
+        same = gallery is not None and gallery.isVisible() and \
+            os.path.normcase(gallery.output_dir) == os.path.normcase(str(output_dir))
+    except RuntimeError:
+        same = False
+    if same:
+        gallery.reload()
+        gallery.raise_()
+    else:
+        gallery = open_gallery_dialog(owner, anchor, output_dir)
+    if gallery is None:
+        return None
+    index = gallery.chapter_combo.findData(chapter_key) if chapter_key else -1
+    if index >= 0:
+        gallery.chapter_combo.setCurrentIndex(index)
+    images = gallery.visible_images()
+    return gallery.open_viewer(images[0]) if images else None
 
 
 # =============================================================================================
@@ -6202,6 +6624,48 @@ def start_fix(owner, output_dir, image, prompt, *, client_factory=None):
 
     thread = threading.Thread(target=work, name='interactive-images-fix', daemon=True)
     run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'fix', 'file': name}
+    begin_job(owner)
+    owner._interactive_images_run = run
+    thread.start()
+    notify_run_state(owner)
+    return True
+
+
+def start_regenerate_image(owner, output_dir, image, *, client_factory=None):
+    """Gallery › Regenerate image: ``interactive_images_runner.regenerate_image`` on a worker thread, as an
+    Interactive Images job (kind ``'regenerate_image'``: Stop Translation stops it, other jobs wait), with the
+    translation's batch settings (API call delay) and the book's glossary. The old picture is kept as a version; the
+    gallery's ``fix_finished`` slot shows the new one. Returns False when something else is running."""
+    refused = _refuse_start(owner)
+    if refused:
+        _log(owner, f"⚠️ {refused}")
+        return False
+    from interactive_images_runner import (batch_settings_from_owner, owner_recompiler, regenerate_image,
+                                           sync_owner_model)
+
+    bridge = run_bridge(owner)
+    stop = job_stop(owner)
+    sync_owner_model(owner)
+    config = dict(_config(owner))
+    batch = batch_settings_from_owner(owner)
+    recompile = owner_recompiler(owner)
+    find_glossary = core.book_glossary_lookup(output_dir, owner)
+    name = getattr(image, 'file', image)
+
+    def work():
+        try:
+            result = regenerate_image(config, output_dir, name, stop_event=stop,
+                                      log=lambda message: _log(owner, message), client_factory=client_factory,
+                                      batch=batch, glossary_path=find_glossary() or '', recompile=recompile)
+        except Exception as exc:
+            _log(owner, f"❌ Interactive Images regenerate failed: {exc}\n{traceback.format_exc()}")
+            result = exc
+        run['done'] = True   # before the signals: their slots see the job as ended
+        bridge.finished.emit(output_dir, result)
+        bridge.fix_finished.emit(output_dir, result)
+
+    thread = threading.Thread(target=work, name='interactive-images-regenerate-image', daemon=True)
+    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'regenerate_image', 'file': name}
     begin_job(owner)
     owner._interactive_images_run = run
     thread.start()
@@ -6777,10 +7241,9 @@ class ImagesFilePanel(QWidget):
             self.refresh(force=True)
         elif action == 'delete':
             self._delete(targets)
-        elif action == 'open_images':
-            for row in targets:
-                for path in ipc.open_targets(self.output_dir, row)['images']:
-                    self._open_path(path)
+        elif action == 'open_images':   # the in-app picture viewer (the Gallery's), never the system's
+            if targets:
+                open_gallery_viewer(self.owner, self, self.output_dir, targets[0].key)
         elif action == 'open_chapter':
             for row in targets[:5]:
                 self._open_path(ipc.open_targets(self.output_dir, row)['chapter'])
@@ -6943,7 +7406,7 @@ __all__ = [
     'InteractiveImagesGalleryDialog', 'InteractiveStylesDialog', 'PlaceholderTextDialog', 'RatioPopup',
     'ReferencesEditor', 'StylePreview', 'add_interactive_styles_rows', 'build_images_page', 'characters_job',
     'current_run',
-    'open_gallery_dialog', 'open_path', 'open_placeholder_dialog', 'open_settings_dialog', 'open_styles_dialog',
+    'open_gallery_dialog', 'open_gallery_viewer', 'open_path', 'open_placeholder_dialog', 'open_settings_dialog', 'open_styles_dialog',
     'REFERENCE_CHOICES', 'REFERENCE_STEPS', 'ReferenceChoicePopup', 'ReferenceSplitButton', 'references_busy',
     'run_bridge', 'start_references', 'start_run', 'stop_run', 'toggle_window',
 ]

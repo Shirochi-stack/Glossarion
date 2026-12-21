@@ -353,10 +353,11 @@ def test_replace_art_removes_the_drawn_pictures_adds_yours_and_offers_to_rewrite
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: asked.append(text) or False)
     fleet.sent.clear()
     replace = editor._cards['Mira'].replace_btn
-    popup = replace.open_menu()                       # Replace art is a dropdown: own image / the book's images
+    popup = replace.open_menu()        # Replace art is a dropdown: own image / the book's images / generated images
     assert popup.isVisible() and [b.text() for b in popup.buttons.values()] == [
-        "Your own image…", "From the book's images…"]
+        "Your own image…", "From the book's images…", "From generated images…"]
     assert not popup.buttons['book'].isEnabled() and popup.note.text() == "This book has no pictures of its own"
+    assert popup.buttons['generated'].isEnabled()                          # Mira's drawn sheet
     popup.buttons['own'].click()
     refs = core.load_references(str(book))
     mine, drawn = core.character_images(refs, 'Mira')
@@ -393,12 +394,59 @@ def test_replace_art_from_the_books_own_pictures(book, monkeypatch):
         return [paths[1]]
     monkeypatch.setattr(ixg, 'pick_book_images', pick)
     popup = editor._cards['Mira'].replace_btn.open_menu()
-    assert popup.buttons['book'].isEnabled() and popup.note.isHidden()
+    assert popup.buttons['book'].isEnabled() and popup.note.text() == "No generated images yet"
     popup.buttons['book'].click()
     assert shown == [['cover_img_1.png', 'p1_img.png']]
     mine, _drawn = core.character_images(core.load_references(str(book)), 'Mira')
     assert len(mine) == 1 and (book / core.INTERACTIVE_FOLDER / mine[0]).read_bytes() == _png((0, 200, 0))
     assert (book / 'images' / 'p1_img.png').exists()                  # copied, the book's file stays
+
+
+def test_replace_art_from_generated_images_is_disabled_without_any(book):
+    owner, editor = _editor(book)
+    popup = editor._cards['Mira'].replace_btn.open_menu()
+    try:
+        assert not popup.buttons['generated'].isEnabled() and not popup.buttons['book'].isEnabled()
+        assert popup.note.text() == "This book has no pictures of its own\nNo generated images yet"
+    finally:
+        popup.hide()
+
+
+def test_replace_art_from_generated_images_picks_a_chapter_picture_or_a_sheet(book, monkeypatch):
+    # owner 2026-12-21: "expand replace art to include an option for the already generated gallery images as well"
+    import interactive_images_gui as ixg
+    import interactive_images_progress_core as ipc
+
+    owner, editor = _editor(book)
+    fleet = Fleet()
+    editor.client_factory = fleet.factory
+    editor._cards['Tomas'].art_btn.click()          # Tomas's drawn sheet is one of the generated images
+    _wait(editor)
+    sheet = core.character_images(editor.refs, 'Tomas')[1][0]
+    chapter_pic = core.add_generated_image(str(book), core.empty_references(), 'scene', _png((5, 150, 5)), 'png')
+    monkeypatch.setattr(ipc, 'gallery_images', lambda model: [ipc.GalleryImage(
+        id='ch1|scene', key='ch1.html', chapter_number=1, chapter_title='Chapter 1', index=1, file=chapter_pic,
+        path=os.path.join(core.interactive_dir(str(book)), chapter_pic))])
+    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: False)
+    shown = []
+
+    def pick(parent, paths, **kwargs):
+        shown.append((paths, kwargs))
+        return [paths[0]]
+    monkeypatch.setattr(ixg, 'pick_book_images', pick)
+    popup = editor._cards['Mira'].replace_btn.open_menu()
+    assert popup.buttons['generated'].isEnabled()
+    popup.buttons['generated'].click()
+    paths, kwargs = shown[0]
+    assert len(paths) == 2 and paths[0].endswith(os.path.basename(chapter_pic))
+    assert any(p.endswith(os.path.basename(sheet)) for p in paths)
+    assert kwargs['title'] == "Replace Mira's art: generated images" and len(kwargs['labels']) == 2
+    refs = core.load_references(str(book))
+    mine, drawn = core.character_images(refs, 'Mira')
+    assert len(mine) == 1 and drawn == [] and (book / core.INTERACTIVE_FOLDER / mine[0]).read_bytes() == _png(
+        (5, 150, 5))
+    assert core.character_images(refs, 'Tomas')[1] == [sheet]               # copied: Tomas keeps his sheet
+    assert core.art_version_position(refs, 'Mira')[1] >= 1                  # one art step, like the other choices
 
 
 def test_the_book_picker_lists_the_pictures_and_returns_the_selected_ones(book):

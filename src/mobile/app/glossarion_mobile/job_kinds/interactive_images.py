@@ -15,11 +15,15 @@ text model (``interactive_images_runner.generate_stylesheet``) and the scoped st
 ``{"names": [...] | None, "steps": ["profile", "art"] | ["additional_art"] | ["sheet"], "regenerate": bool}``, with
 ``"sheets": {character: {picture: parent picture or None}}`` for Regenerate sheet) the book's character profiles and
 reference art are made without a translation (``interactive_images_runner.build_character_references``); the
-counts are the job's ``references`` result.
+counts are the job's ``references`` result. With ``regenerate_image`` (``{"file": <picture>}``: the Gallery viewer's
+Regenerate image) one chapter picture is drawn again (``interactive_images_runner.regenerate_image``); the old picture
+is kept as a version. With ``fix_image`` (``{"file", "prompt"}``: the Gallery's Fix this image…) the picture is sent
+back to the image model with the prompt as written and replaced (``interactive_images_runner.fix_image``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from typing import Any
@@ -75,6 +79,13 @@ def run(ctx: Any) -> dict:
     references = ctx.params.get("references")
     if isinstance(references, dict):
         return _run_references(ctx, core, ipc, runner, owner, config, folder, references)
+    redraw = ctx.params.get("regenerate_image")
+    if isinstance(redraw, dict):
+        return _run_regenerate_image(ctx, core, runner, owner, config, folder, str(redraw.get("file") or ""))
+    fix = ctx.params.get("fix_image")
+    if isinstance(fix, dict):
+        return _run_fix_image(ctx, core, runner, owner, config, folder, str(fix.get("file") or ""),
+                              str(fix.get("prompt") or ""))
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
     if ctx.params.get("tts_only"):
@@ -132,10 +143,50 @@ def _run_tts(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any
     return {"ok": True, "outputs": []}
 
 
+def _run_regenerate_image(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str, file: str) -> dict:
+    """Gallery › Regenerate image: ``params["regenerate_image"]`` = ``{"file": <picture>}`` runs
+    ``interactive_images_runner.regenerate_image`` (the desktop gallery's job): the picture drawn again from its own
+    record, paced by the translation's batch settings; the old picture is kept as a version."""
+    ctx.phase(f"Regenerating {file}")
+    result = runner.regenerate_image(
+        config, folder, file, stop_event=_CtxStop(ctx), log=ctx.log, batch=runner.batch_settings_from_owner(owner),
+        glossary_path=core.find_book_glossary(folder, owner) or "", recompile=runner.owner_recompiler(owner))
+    ctx.set_result(regenerate_image={"file": result.file, "version": result.version, "versions": result.versions,
+                                     "stopped": result.stopped, "error": result.error})
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    if result.error:
+        return {"ok": False, "outputs": [], "error": result.error}
+    ctx.phase("Picture regenerated")
+    return {"ok": True, "outputs": []}
+
+
+def _run_fix_image(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str, file: str,
+                   prompt: str) -> dict:
+    """Gallery › Fix this image: ``params["fix_image"]`` = ``{"file", "prompt"}`` runs
+    ``interactive_images_runner.fix_image`` (the desktop ``start_fix``) with the prompt exactly as written, on the
+    owner's config. Its one image request is paced like Regenerate image's: the translation's batch settings put the
+    API call delay in the client's environment while it runs (``fix_image`` takes no ``batch`` of its own)."""
+    ctx.phase(f"Fixing {file}")
+    _parallel, env_batch = runner.split_batch(runner.batch_settings_from_owner(owner),
+                                              core.settings_from_config(config).image_workers)
+    with (runner._batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+        result = runner.fix_image(config, folder, file, prompt, stop_event=_CtxStop(ctx), log=ctx.log,
+                                  recompile=runner.owner_recompiler(owner))
+    ctx.set_result(fix_image={"file": result.file, "stopped": result.stopped, "error": result.error,
+                              "references": result.references, "recompiled": result.recompiled})
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    if result.error:
+        return {"ok": False, "outputs": [], "error": result.error}
+    ctx.phase("Picture fixed")
+    return {"ok": True, "outputs": []}
+
+
 def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any, folder: str,
                     references: dict) -> dict:
     """Tools > Interactive Images > Characters: ``params["references"]`` = ``{"names": [...] | None, "steps":
-    ["profile", "art"] | ["additional_art"], "regenerate": bool}`` runs ``interactive_images_runner.build_character_references`` (the
+    ["profile", "art"] | ["additional_art"], "regenerate": bool, "versions": int (optional)}`` runs ``interactive_images_runner.build_character_references`` (the
     desktop Characters menu's worker) without a translation; the counts are the job's ``references`` result."""
     names = references.get("names")
     names = [str(n) for n in names if str(n or "").strip()] if names is not None else None
@@ -146,6 +197,11 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
     sheets = references.get("sheets")
     sheets = {str(name): dict(pictures) for name, pictures in sheets.items() if isinstance(pictures, dict)} \
         if isinstance(sheets, dict) else None
+    # Regenerate art ▾: that many new versions of the art (each its own version; as many at once as the batch allows)
+    try:
+        versions = max(1, int(references.get("versions") or 1))
+    except (TypeError, ValueError):
+        versions = 1
     rules = ipc.glossary_skip_rules(config, owner)
     glossary = core.find_book_glossary(folder, owner) or ""
     if names is not None:
@@ -168,7 +224,7 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
     result = runner.build_character_references(
         config, folder, names, regenerate=regenerate, steps=steps, stop_event=_CtxStop(ctx), log=ctx.log,
         on_progress=on_progress, glossary_path=glossary, batch=runner.batch_settings_from_owner(owner),
-        skip_rules=rules, sheets=sheets or None)
+        skip_rules=rules, sheets=sheets or None, **({"versions": versions} if versions > 1 else {}))
     ctx.set_result(references={"profiles": result.profiles, "images": result.images, "skipped": result.skipped,
                                "failed": result.failed, "stopped": result.stopped,
                                "no_image_model": result.no_image_model, "errors": list(result.errors)})

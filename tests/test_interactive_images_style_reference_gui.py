@@ -51,9 +51,17 @@ def test_clicking_the_thumbnail_opens_the_picture_at_full_size(book, monkeypatch
 
     import interactive_images_gui as ixg
 
-    opened = []
-    monkeypatch.setattr(ixg, 'open_path', opened.append)
+    # owner 2026-12-21: in Glossarion's own picture viewer (the Gallery's), never the system's image app
+    monkeypatch.setattr(ixg, 'open_path', lambda *_a: pytest.fail("the system viewer opened"))
     _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'halgakos_human'})
+    opened = []
+    real_show = editor._show_viewer
+
+    def show(image):
+        viewer = real_show(image)
+        opened.append(viewer)
+        return viewer
+    monkeypatch.setattr(editor, '_show_viewer', show)
     thumb = editor.style_ref_thumb
     assert thumb.cursor().shape() == Qt.PointingHandCursor and "Click to open" in thumb.toolTip()
 
@@ -64,7 +72,17 @@ def test_clicking_the_thumbnail_opens_the_picture_at_full_size(book, monkeypatch
     click(Qt.RightButton)
     assert opened == []
     click(Qt.LeftButton)
-    assert len(opened) == 1 and opened[0].endswith('halgakos_human.jpg') and os.path.isfile(opened[0])
+    assert len(opened) == 1
+    viewer = opened[0]
+    try:
+        assert isinstance(viewer, ixg.ImageViewerDialog) and viewer.image.kind == 'picture'
+        assert viewer.image.path.endswith('halgakos_human.jpg') and os.path.isfile(viewer.image.path)
+        assert viewer.image.label.startswith("Art style reference: ")
+        assert all(button.isHidden() for button in viewer.chapter_buttons)   # no chapter, fix or delete
+        assert viewer._delete() is False
+    finally:
+        viewer.close()
+        viewer.deleteLater()
     _choose(editor, 'none')
     editor._open_style_reference()
     assert len(opened) == 1   # nothing shown, nothing opened
@@ -155,3 +173,60 @@ def test_the_settings_dialog_saves_the_choice(book, monkeypatch):
     finally:
         dialog.hide()
         dialog.deleteLater()
+
+
+def _two_drawn_sheets(book):
+    refs = core.load_references(str(book))
+    first = core.add_generated_image(str(book), refs, 'Mira', _png((200, 0, 0)), 'png')
+    second = core.add_generated_image(str(book), refs, 'Mira', _png((0, 0, 200)), 'png')
+    core.save_references(str(book), refs)
+    folder = core.interactive_dir(str(book))
+    return os.path.join(folder, first), os.path.join(folder, second)
+
+
+def test_generated_image_uses_the_galleries_pictures_through_the_replace_art_picker(book, monkeypatch):
+    # owner 2026-12-21: "the art style reference should include the generated gallery images too"
+    import interactive_images_gui as ixg
+
+    first, second = _two_drawn_sheets(book)
+    labels = [label for _v, label in core.STYLE_REFERENCE_OPTIONS]
+    assert labels[-3:] == ["Book's own image", "Generated image", "Your own image"]
+    _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'none'})
+    _choose(editor, 'generated')
+    # the first generated picture until one is picked
+    assert editor.style_ref_thumb.toolTip().splitlines()[0].endswith(os.path.basename(first))
+    assert not editor.style_ref_thumb.pixmap().isNull()
+    assert not editor.style_ref_pick.isHidden() and editor.style_ref_pick.text() == "🖼 Choose picture…"
+    shown = []
+
+    def pick(parent, paths, **kwargs):       # the one picker Replace art › From generated images… uses
+        shown.append((paths, kwargs))
+        return [paths[1]]
+    monkeypatch.setattr(ixg, 'pick_book_images', pick)
+    editor.style_ref_pick.click()
+    paths, kwargs = shown[0]
+    assert [item.path for item in editor.generated_images()] == paths
+    assert kwargs['multiple'] is False and kwargs['labels'] and kwargs['current'].endswith(os.path.basename(first))
+    assert kwargs['title'] == core.STYLE_REFERENCE_GENERATED_TITLE
+    assert editor.style_ref_thumb.toolTip().splitlines()[0].endswith(os.path.basename(second))
+    saved = core.load_references(str(book))[core.STYLE_GENERATED_KEY]   # kept with the book
+    assert saved.endswith(os.path.basename(second)) and not os.path.isabs(saved)
+    # attached as the art style like the other choices
+    config = dict(editor.scope_config())
+    assert config[core.STYLE_REFERENCE_KEY] == 'generated'
+    assert os.path.samefile(core.style_reference_file(config, str(book)), second)
+    # the picture viewer opens on it (the app's own)
+    opened = []
+    monkeypatch.setattr(editor, '_show_viewer', lambda image: opened.append(image))
+    editor._open_style_reference()
+    assert opened[0].path.endswith(os.path.basename(second)) and opened[0].label == "Art style reference: Generated image"
+    # a picked file that is gone: the first one again
+    os.remove(second)
+    assert os.path.samefile(core.generated_style_image(str(book)), first)
+
+
+def test_generated_image_with_a_book_that_has_none(book):
+    _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'generated'})
+    assert editor.style_ref_thumb.text() == core.STYLE_REFERENCE_NO_GENERATED and editor.style_ref_pick.isHidden()
+    assert core.generated_style_image(None) is None
+    assert core.style_reference_file({core.STYLE_REFERENCE_KEY: 'generated'}, str(book)) is None
