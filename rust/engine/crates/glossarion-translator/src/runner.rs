@@ -3663,6 +3663,16 @@ impl JobEngine {
         }
         log(format!("🛠️ Repaired image links in {repaired} file(s), pictures back in their links in {relinked} file(s)"));
     }
+    /// The Stop flags of the run `job_id` (fresh ones when it is not the active run): a graceful
+    /// stop sets the flag, a force stop cancels.
+    fn run_stop_flags(&self, job_id: &str) -> (CancellationToken, Arc<AtomicBool>) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.0.as_ref().filter(|run| run.info.id == job_id) {
+            Some(run) => (run.cancel.clone(), run.soft_stop.clone()),
+            None => (CancellationToken::new(), Arc::new(AtomicBool::new(false))),
+        }
+    }
+
     /// The QA scanner's "Check glossary names" (`qa_scanner_settings.check_glossary_names`): names in
     /// the output that drifted from the glossary become `glossary_name_variant (...)` (the
     /// automatic-fix cases) or `glossary_name_mismatch (...)` issues. Runs on a blocking thread.
@@ -3692,14 +3702,15 @@ impl JobEngine {
             crate::name_check::layer_names(&rows)
         ));
         let cores = crate::name_check::cores();
-        let budget = self.config.get_u64_any(&["ai_hunter_config.ai_hunter_max_workers"], 0) as usize;
+        let budget = crate::name_check::scan_max_workers(&self.config);
         let ner_workers = gnc::chapter_workers(true, settings.workers, budget, cores);
+        let (cancel, soft_stop) = self.run_stop_flags(job_id);
         let ner = tokio::runtime::Handle::current().block_on(crate::name_check::resolve_ner(
             &self.data_dir,
             settings.use_ner,
             ner_workers,
             &log,
-            &CancellationToken::new(),
+            &cancel,
             false,
         ));
         let workers = gnc::chapter_workers(ner.is_some(), settings.workers, budget, cores);
@@ -3717,7 +3728,14 @@ impl JobEngine {
             .collect();
         let tagger = ner.as_deref().map(|t| t as &dyn gnc::NameTagger);
         let mut flagged = 0;
-        for (_, result) in gnc::check_pairs(&pairs, &entries, tagger, workers, &|| false) {
+        let shown = gnc::ScanProgress::new();
+        let stop = || cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst);
+        let progress = |index: usize, total: usize| {
+            if let Some(line) = shown.line(index, total) {
+                log(line);
+            }
+        };
+        for (_, result) in gnc::check_pairs_progress(&pairs, &entries, tagger, workers, &stop, &progress) {
             let known: Vec<String> = report
                 .chapters
                 .iter()
