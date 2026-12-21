@@ -4601,7 +4601,12 @@ the self-test suite `background` (`ci/android_smoke.sh` presses HOME while it wa
   rows, like a book's chapter. Non-game inputs take none of these branches (`tests/test_progress_core.py`,
   `tests/test_retranslate_plan_apply.py`: documented edits against the frozen methods).
 - **Retranslate Selected** on a file or a chunk marks it Pending; the next run drops exactly those strings from
-  `progress.json` and sends them again.
+  `progress.json` and sends them again. A file takes every chunk with it, also a failed one whose reply brought part
+  of its strings; a chunk whose request failed has no block in `response_<file>.html`, which counts as removed. A
+  failure line names the row ("Section 3" as before, or the game's file). `tests/test_retranslate_plan_apply.py` lists
+  these edits of the frozen apply body and result message; books take none of the game branches.
+- **New split in Rust.** A changed Output Token Limit or compression factor splits an unfinished file anew; the saved
+  translations move to the new chunks by string id (PySide6 and Flet keep them in `progress.json` anyway).
 - **Mobile.** Tools > RPG Maker has a Progress Manager button that opens the Book page on the game; Run translation
   there queues the `rpgmaker` job. The Book page's "Translation in progress - d/t chapters" strip is not shown for a
   game (it counts output pages); the At a glance chips count its files.

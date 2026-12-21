@@ -118,6 +118,7 @@ class RpgMakerScreen(Screen):
         self.scan: Optional[GameScan] = self.state.get("scan")
         self.watch = JobWatch(ctx, self._on_job_end, self._on_job_change)
         self.last_game_dir: str = self.state.get("game_dir") or ""
+        self.last_source: str = self.state.get("game_source") or ""  # what that game was picked as
         # A scan extracts / copies into the same work folder the job prepares: Scan and Translate
         # wait for it (the shared entry also serialises the two on the folder).
         self.scanning = False
@@ -186,10 +187,12 @@ class RpgMakerScreen(Screen):
         self.manager_button.disabled = self.scanning or not (self.source or self.game_dir())
 
     def game_dir(self) -> str:
-        """The game the Progress manager opens: the running job's, the scanned one, else the last one translated."""
+        """The game the Progress manager opens: the running job's, the scanned one, else the last one translated
+        (not once another game is picked: that one is scanned first)."""
         snap = self.watch.active()
         running = str((getattr(snap, "result", None) or {}).get("rpgmaker_game_dir") or "") if snap is not None else ""
-        return running or (self.scan.game_dir if self.scan is not None else "") or self.last_game_dir
+        last = self.last_game_dir if self.source in ("", self.last_source) else ""
+        return running or (self.scan.game_dir if self.scan is not None else "") or last
 
     async def open_progress(self) -> Optional[str]:
         """The game's files and chunks in the Progress manager; a game not scanned yet is scanned first."""
@@ -309,7 +312,8 @@ class RpgMakerScreen(Screen):
         game_dir = str(result.get("rpgmaker_game_dir") or "")
         if game_dir:
             self.last_game_dir = game_dir
-            self.state["game_dir"] = game_dir
+            self.last_source = next(iter(snap.spec.inputs), "")
+            self.state.update(game_dir=game_dir, game_source=self.last_source)
         error = getattr(snap, "error", None)
         text = "Stopped" if getattr(snap, "stopped", False) else (f"Failed: {error}" if error else
                                                                   f"Done · applied to {os.path.basename(game_dir)}")

@@ -7133,10 +7133,10 @@ impl JobEngine {
                         let fingerprint = rpg_rows::strings_fingerprint(group.iter().map(|&i| &slots[i]));
                         let row = rpg_rows::GameChunk { file: &name, index: chunk_idx, total: total_chunks, fingerprint: &fingerprint };
                         // what an earlier run brought is kept; only the rest is sent
-                        let mut saved = rows.saved(&row);
+                        let (mut saved, saved_model) = rows.saved(&row);
                         let to_send: Vec<usize> = group.iter().copied().filter(|&i| !saved.contains_key(&keys[i])).collect();
                         if to_send.is_empty() {
-                            rows.chunk(&row, "completed", &saved, "");
+                            rows.chunk(&row, "completed", &saved, &saved_model);
                             translated_map.extend(saved);
                             continue;
                         }
@@ -7145,7 +7145,7 @@ impl JobEngine {
                         let chunk = crate::rpg_translate::format_chunk(chunk_keys, &chunk_texts);
                         if chunk.prompt.trim().is_empty() {
                             saved.extend(crate::rpg_translate::parse_chunk("", &chunk));
-                            rows.chunk(&row, "completed", &saved, "");
+                            rows.chunk(&row, "completed", &saved, &saved_model);
                             translated_map.extend(saved);
                             continue;
                         }
@@ -7205,7 +7205,7 @@ impl JobEngine {
                                 rows.chunk(&row, if missing > 0 { "failed" } else { "completed" }, &saved, &model_spec);
                             }
                             // stopped: the request did not fail, it is sent again next time
-                            Err(_) if cancel.is_cancelled() => rows.chunk(&row, "pending", &saved, ""),
+                            Err(_) if cancel.is_cancelled() => rows.chunk(&row, "pending", &saved, &saved_model),
                             Err(e) => {
                                 chunk_failures += 1;
                                 engine.bus.log_stage(&jid, "", "translate", "error", "rpg_error", format!("❌ {name}: request failed: {e}"), None);

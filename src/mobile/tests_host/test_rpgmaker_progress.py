@@ -183,6 +183,51 @@ def test_the_rpgmaker_screen_opens_the_progress_manager(env):
 
 
 @needs_flet
+def test_the_progress_manager_opens_the_game_that_is_picked(env):
+    """After a run of game A the button opens A; once B is picked it scans and opens B."""
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools import rpgmaker as rm
+
+    u7 = _helpers("test_tools_u7")
+    second = _game(env.tmp / "other")
+    broken = env.tmp / "No Game"
+    broken.mkdir()
+
+    def folder_of(bid):
+        return os.path.normcase(env.service.book_for_bid(bid)["output_folder"])
+
+    def workspace(game):
+        return os.path.normcase(str(game / "GTool_Translation"))
+
+    async def scenario():
+        _conn, session = u7._tb()._fake_session("android")
+        page = session.page
+        jobs = u7.U7Jobs()
+        ctx = u7._tools_ctx(page, jobs=jobs, files=u7._tools().FakeFiles(), output_root=str(env.tmp / "Output"),
+                            data_dir=str(env.tmp / "data"), service=env.service)
+        ctx.go = lambda *_a, **_k: None
+        screen = rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx)
+        u7._tools()._mount(page, screen.get_body())
+        screen.set_source(str(env.game))
+        jobs.finish(await screen.start(), result={"rpgmaker_game_dir": str(env.game)})
+        await u7._tools()._settle()
+        assert screen.scan is None and folder_of(await screen.open_progress()) == workspace(env.game)
+        screen.set_source(str(second))
+        assert screen.game_dir() == "" and not screen.manager_button.disabled
+        assert folder_of(await screen.open_progress()) == workspace(second)
+        screen.set_source(str(broken))  # its scan finds no game: nothing is opened, A neither
+        assert await screen.open_progress() is None and screen.scan.error
+        again = rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx)  # the screen opened anew
+        again.get_body()
+        assert again.game_dir() == ""
+        again.set_source(str(env.game))
+        assert again.game_dir() == str(env.game)
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_the_book_page_runs_the_game_job(env):
     from glossarion_mobile.ui.library.book_page import BookPageScreen
     from glossarion_mobile.ui.router import parse_route
