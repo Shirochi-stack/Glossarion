@@ -3351,16 +3351,66 @@ JSON_V1_DEFAULT_PROFILE_PROMPT = (
     'character.')
 
 
+#: the outfits profile default of 2026-12-18 (1232 characters), before "(only outfits whose clothes the passages
+#: describe)": it listed outfits whose clothes no passage gave, and their sheets copied the first one
+ANY_OUTFITS_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator.\n'
+    '{glossary_entry}\n'
+    '{gender}\n'
+    '{narrator}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Reply with only this JSON object, filled in:\n'
+    '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "other": ""}, "outfits":'
+    ' [{"name": "", "clothes": "", "shoes": "", "accessories": [""], "when": ""}], "accessories": '
+    '[{"item": "", "worn_on": "", "when": ""}], "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they '
+    'do not give. List every outfit they are known to wear in "outfits", the one they wear most often '
+    'first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an '
+    'entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear'
+    ' it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, '
+    'jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A '
+    'full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible '
+    'feature that identifies them at a glance; "comment" is anything else about the character.')
+
+
+def _norm_prompt(text):
+    """``text`` with CRLF line endings and trailing whitespace dropped (to compare with a default)."""
+    return '\n'.join(line.rstrip() for line in str(text).replace('\r\n', '\n').strip().split('\n'))
+
+
 def upgrade_old_profile_prompt(text):
-    """A stored character profile prompt that is exactly an earlier default (the one that invented hair and eye
-    colours, the one-paragraph one, or the first JSON one with a single clothing detail) becomes the current
-    default; any text the user edited stays as it is."""
+    """A stored character profile prompt that is an earlier default (the one that invented hair and eye
+    colours, the one-paragraph one, the first JSON one with a single clothing detail, or
+    :data:`ANY_OUTFITS_PROFILE_PROMPT`, line endings ignored) becomes the current default; any text the user
+    edited stays as it is."""
     import prompt_defaults as pd
 
     if str(text) in (PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT,
-                     OUTFITS_DEFAULT_PROFILE_PROMPT):
+                     OUTFITS_DEFAULT_PROFILE_PROMPT) or _norm_prompt(text) == ANY_OUTFITS_PROFILE_PROMPT:
         return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
     return upgrade_profile_outfit_lines(text)
+
+
+#: the outfit / accessory sheet default of 2026-12-18 (490 characters), before "even where the attached sheet
+#: wears something else"
+PRIOR_REFERENCE_VARIANT_PROMPT = (
+    'Art style: the attached first reference sheet of {character_name}\n'
+    'Another reference sheet of {character_name}: the same character as the attached sheet, with the same'
+    ' face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and '
+    'back, plus a close-up of the face, neutral pose, plain light background, no text.\n'
+    'Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n'
+    'Change only what this sheet wears: {sheet_outfit}\n'
+    '{reference_list}')
+
+
+def upgrade_old_reference_variant_prompt(text):
+    """A stored outfit / accessory sheet prompt that is :data:`PRIOR_REFERENCE_VARIANT_PROMPT` (line endings
+    ignored) becomes the current default; any text the user edited stays as it is."""
+    import prompt_defaults as pd
+
+    return pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT if _norm_prompt(
+        text) == PRIOR_REFERENCE_VARIANT_PROMPT else text
 
 
 def upgrade_profile_outfit_lines(text):
@@ -3436,6 +3486,9 @@ SHEETS_PRIORITY_MIGRATION = 'sheets_priority'
 #: 2026-12: the ``sheet_outfit_bare`` placeholder text's old default (no accessories at all) becomes the new one (the
 #: accessories the character wears in the attached art-style pictures stay)
 SHEET_ACCESSORIES_MIGRATION = 'sheet_outfit_accessories'
+#: 2026-12-21: the ``sheet_outfit_bare`` default of 2026-12-18 ("in the attached art-style pictures": an outfit
+#: sheet's only attached picture is the first sheet) becomes "in the attached pictures"
+SHEET_ATTACHED_PICTURES_MIGRATION = 'sheet_outfit_attached_pictures'
 
 
 def prompt_migration_pending(config, migration=SHEETS_PRIORITY_MIGRATION):
@@ -3452,9 +3505,9 @@ def mark_prompt_migration_done(config, migration=SHEETS_PRIORITY_MIGRATION):
 
 
 def upgrade_sheet_outfit_bare(text):
-    """A stored ``sheet_outfit_bare`` text that is exactly the old default becomes the new default; an edited
+    """A stored ``sheet_outfit_bare`` text that is exactly an old default becomes the new default; an edited
     text stays."""
-    return _SHEET_OUTFIT_BARE_TEXT if text == OLD_SHEET_OUTFIT_BARE_TEXT else text
+    return _SHEET_OUTFIT_BARE_TEXT if text in (OLD_SHEET_OUTFIT_BARE_TEXT, ART_STYLE_SHEET_OUTFIT_BARE_TEXT) else text
 
 
 #: 2026-12-20: the ``style_reference`` placeholder text's old default (draw in exactly this picture's style, which
@@ -3470,13 +3523,16 @@ def upgrade_style_reference_text(text):
 
 def _placeholder_text_migrations():
     """``[(migration id, placeholder text name, its old default, its new default)]``, oldest first."""
-    return [(SHEET_ACCESSORIES_MIGRATION, 'sheet_outfit_bare', OLD_SHEET_OUTFIT_BARE_TEXT, _SHEET_OUTFIT_BARE_TEXT),
+    return [(SHEET_ACCESSORIES_MIGRATION, 'sheet_outfit_bare', OLD_SHEET_OUTFIT_BARE_TEXT,
+             ART_STYLE_SHEET_OUTFIT_BARE_TEXT),
+            (SHEET_ATTACHED_PICTURES_MIGRATION, 'sheet_outfit_bare', ART_STYLE_SHEET_OUTFIT_BARE_TEXT,
+             _SHEET_OUTFIT_BARE_TEXT),
             (STYLE_REFERENCE_ART_ONLY_MIGRATION, 'style_reference', OLD_STYLE_REFERENCE_TEXT, _STYLE_REFERENCE_TEXT)]
 
 
 def migrate_placeholder_texts(config):
     """The one-time placeholder text migrations (:data:`SHEET_ACCESSORIES_MIGRATION`,
-    :data:`STYLE_REFERENCE_ART_ONLY_MIGRATION`): a stored text equal to the old default is replaced by the new
+    :data:`SHEET_ATTACHED_PICTURES_MIGRATION`, :data:`STYLE_REFERENCE_ART_ONLY_MIGRATION`): a stored text equal to the old default is replaced by the new
     default, then the migration is marked done (a later copy of the old text, typed by you, stays). Idempotent.
     Returns True when a stored text changed."""
     if not isinstance(config, dict):
@@ -3572,8 +3628,7 @@ def upgrade_old_object_profile_prompt(text):
     whitespace ignored) becomes the current default; any text the user edited stays as it is."""
     import prompt_defaults as pd
 
-    norm = '\n'.join(line.rstrip() for line in str(text).replace('\r\n', '\n').strip().split('\n'))
-    if norm in (PRIOR_OBJECT_PROFILE_PROMPT, DRAFT_OBJECT_PROFILE_PROMPT, UNTYPED_OBJECT_PROFILE_PROMPT):
+    if _norm_prompt(text) in (PRIOR_OBJECT_PROFILE_PROMPT, DRAFT_OBJECT_PROFILE_PROMPT, UNTYPED_OBJECT_PROFILE_PROMPT):
         return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
     return text
 
@@ -3602,6 +3657,8 @@ def settings_from_config(config):
             value = upgrade_old_reference_prompt(value)
             if migrate and str(value).strip():
                 value = migrate_reference_prompt(value)
+        if value is not None and key == 'interactive_images_reference_variant_prompt':
+            value = upgrade_old_reference_variant_prompt(value)
         if value is not None and key == 'interactive_images_profile_prompt':
             value = upgrade_old_profile_prompt(value)
         if value is not None and key == 'interactive_images_object_reference_prompt':
@@ -3728,9 +3785,13 @@ _PROFILE_LINE_TEXT = '{name}: {profile}'
 _NARRATOR_LINE_TEXT = '{name} tells the story: "I" and "my" in the passages are {name}.'
 # owner-approved wording (2026-12-18)
 _PRIORITY_CHARACTERS_TEXT = 'Show these characters in more of the pictures, most important first: {names}.'
-# owner-approved wording (2026-12-18): the accessories the character wears in the attached art-style pictures stay
-_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this character wears in the attached art-style pictures: '
+# owner-approved wording (2026-12-18; "in the attached pictures" 2026-12-21): the accessories the character wears
+# in the attached pictures stay
+_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this character wears in the attached pictures: '
                            'no other mask, goggles, glasses, headband, hat or jewellery.')
+#: the ``sheet_outfit_bare`` default of 2026-12-18 (:data:`SHEET_ATTACHED_PICTURES_MIGRATION` replaces a stored copy)
+ART_STYLE_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this character wears in the attached '
+                                    'art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.')
 #: the ``sheet_outfit_bare`` default before 2026-12-18 (:data:`SHEET_ACCESSORIES_MIGRATION` replaces a stored copy)
 OLD_SHEET_OUTFIT_BARE_TEXT = '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.'
 # owner-approved wording (2026-12-20): the art-style picture is for the style only; the character is drawn as
@@ -5815,6 +5876,7 @@ class InteractiveImagesProfiles(_profiles_base()):
             if cleaned['reference'].strip():
                 cleaned['reference'] = migrate_reference_prompt(cleaned['reference'])
         cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
+        cleaned['reference_variant'] = upgrade_old_reference_variant_prompt(cleaned.get('reference_variant', ''))
         cleaned['object_reference'] = upgrade_old_object_reference_prompt(cleaned.get('object_reference', ''))
         cleaned['object_profile'] = upgrade_old_object_profile_prompt(cleaned.get('object_profile', ''))
         cleaned['art_style'] = upgrade_old_art_style(cleaned.get('art_style', ''))

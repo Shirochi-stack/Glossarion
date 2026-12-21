@@ -490,7 +490,7 @@ UNTYPED_OBJECT_PROFILE_PROMPT = (
     'instead with only {"appearance": "unspecified", "comment": ""}, the comment filled in.\n'
     'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
     'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
-#: the 2026-12-21 draft with the profile's "type" (726 characters): "type": "Object" in the JSON line, the
+#: the owner-approved text of 2026-12-21 with the profile's "type" (726 characters): "type": "Object" in the JSON line, the
 #: not-visible reply {"type": "Other", "comment": ""}
 OBJECT_PROFILE_PROMPT = UNTYPED_OBJECT_PROFILE_PROMPT.replace(
     '{"appearance": {"shape"', '{"type": "Object", "appearance": {"shape"').replace(
