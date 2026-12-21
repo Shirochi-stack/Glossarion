@@ -23,6 +23,7 @@ any request beyond what the active profile's prompts and their placeholders expa
 
 import base64
 import contextlib
+import copy
 import os
 import re
 import sys
@@ -756,7 +757,7 @@ def _sheet_targets(refs, name, sheet_jobs):
 
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
                       probe, stop_event, log, on_progress, result, batch, skip_rules, text_model, sheet_jobs=None,
-                      refs=None, lock=None, expand=False):
+                      refs=None, lock=None, expand=False, persist=True):
     """The character step on shared clients (used by :func:`build_character_references` and by the run).
 
     For each name (None = the glossary characters the settings select): the profile when it has none (or
@@ -772,7 +773,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     profile, no sheet, and a run that names no entries never asks again (a card's own button does). ``refs`` /
     ``lock``: the run's own references and the lock that guards them (Auto Expand Profiles makes entries while
     chapter pictures read them; None = load the book's own). ``expand``: Auto Expand Profiles' call: every entry
-    gets its first sheet only."""
+    gets its first sheet only. ``persist`` False: ``refs`` is a copy (one of several versions drawn at once,
+    :func:`_build_versions`): nothing is saved and no version recorded; the caller files the result."""
     if refs is None:
         refs = core.load_references(output_dir)
     lock = lock if lock is not None else threading.RLock()
@@ -835,7 +837,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
             f"is attached to the reference images")
 
     def save():
-        core.save_references(output_dir, refs)
+        if persist:
+            core.save_references(output_dir, refs)
 
     def do(item):
         name, need_profile, need_art = item
@@ -1098,8 +1101,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     if stale:
                         save()
         finally:
-            with lock:   # what was drawn (also when stopped) is one step of the character's art undo / redo
-                if core.push_art_step(output_dir, refs, name, label, before):
+            with lock:   # what was drawn (also when stopped) is a new version of the character's art
+                if persist and core.push_art_step(output_dir, refs, name, label, before):
                     save()
         return outcome['drew'], outcome['failed']
 
@@ -1119,11 +1122,82 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     return result
 
 
+def _build_versions(config, settings, output_dir, names, count, entries, tracker, clients, dispatcher, probe,
+                    stop_event, log, on_progress, result, batch, skip_rules, text_model):
+    """Regenerate art ▾ with several versions: ``count`` new versions of each name's drawn art, every version its own
+    whole set of sheets drawn as Regenerate art draws it, all at once (each version on its own copy of the
+    references; the image requests run in parallel as Batch mode and the key pool allow). A finished version is filed
+    at the end of the character's versions (:func:`core.add_art_version`); the current art stays until you pick
+    one. Stop ends them all."""
+    refs = core.load_references(output_dir)
+    lock = threading.RLock()   # one lock: the copies' new file names never clash
+    jobs = []
+    for name in names:
+        for number in range(1, count + 1):
+            jobs.append((name, number))
+    log(f"🎨 Interactive Images: drawing {count} version(s) of the art of {', '.join(names)}")
+
+    def one(job):
+        name, number = job
+        with lock:
+            shadow = copy.deepcopy(refs)
+            key = core.lookup_name(shadow.get('characters') or {}, name) or name
+            # the copy starts with your own pictures only: nothing on the card is replaced or moved
+            drawn = set(core.character_images(shadow, key)[1])
+            shadow.setdefault('characters', {})[key] = [p for p in shadow['characters'].get(key, []) if p not in drawn]
+            shadow.pop(core.ART_HISTORY_KEY, None)
+        part = ReferenceBuildResult()
+        _build_references(config, settings, output_dir, [name], True, ('art',), entries, tracker, clients, dispatcher,
+                          probe, stop_event, log, on_progress, part, batch, skip_rules, text_model, refs=shadow,
+                          lock=lock, persist=False)
+        index = None
+        with lock:
+            result.images += part.images
+            result.failed += part.failed
+            result.skipped += part.skipped
+            result.errors.extend(part.errors)
+            state = core.art_state(shadow, key)
+            if set(state['generated']) - drawn:
+                live = core.load_references(output_dir)   # (a card edit meanwhile is kept)
+                refs.clear()
+                refs.update(live)
+                index = core.add_art_version(output_dir, refs, key, state,
+                                             f"{core.ART_STEP_REGENERATE} ({number} of {count})")
+                core.save_references(output_dir, refs)
+        if index is not None:
+            log(f"🎨 Interactive Images: version {index + 1} of {name}'s art saved")
+        if part.stopped or stop_event.is_set():
+            raise _Stop()
+
+    try:
+        # as many versions at once as the batch allows (Batch Translation off: one after another; on: up to Batch
+        # Size, the rest wait), the same bound as a chapter's image requests; the dispatcher bounds and paces the
+        # requests themselves and the batch env carries the API call delay
+        if dispatcher.image_limit > 1 and len(jobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(jobs), dispatcher.image_limit),
+                                    thread_name_prefix='ii-version') as pool:
+                stopped = None
+                for future in [pool.submit(one, job) for job in jobs]:
+                    try:
+                        future.result()
+                    except _Stop as stop:
+                        stopped = stop
+                if stopped is not None:
+                    raise stopped
+        else:
+            for job in jobs:
+                one(job)
+    except _Stop:
+        result.stopped = True
+        log("⏹ Interactive Images: drawing the versions was stopped")
+    return result
+
+
 def build_character_references(config, output_dir, names=None, *, regenerate=False, steps=('profile', 'art'),
                                stop_event=None, log=None, on_progress: Optional[Callable] = None,
                                client_factory=None, glossary_path: Optional[str] = None,
                                batch: Optional[BatchSettings] = None, skip_rules: Optional[dict] = None,
-                               sheets: Optional[dict] = None):
+                               sheets: Optional[dict] = None, versions: int = 1):
     """Write the profiles and draw the reference images of a book's characters (the Characters menu's buttons;
     a run does the same for the characters it is missing when ``interactive_images_reference_auto`` is on).
 
@@ -1138,7 +1212,9 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     in the art history folder. Without ``regenerate`` only what is missing is made: a character with a profile
     (edited or not) keeps it, a character with any reference image gets no new one ('art').
     ``regenerate`` rewrites the profile (an edited one too: you asked) and replaces the pictures Glossarion
-    drew; your own images stay.
+    drew; your own images stay. ``versions`` above 1 with ``regenerate`` and 'art' (Regenerate art ▾): that many new
+    versions of each named character's art, drawn at once and each kept as its own version (:func:`_build_versions`;
+    the profile step, when asked too, runs first).
 
     ``glossary_path``: the glossary translation uses ('' = none; None = the plain lookup, see
     :func:`run_interactive_images`). ``on_progress(name, status)``: ``start`` / ``done`` / ``failed`` / ``skip``.
@@ -1179,9 +1255,21 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     try:
         with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
-            _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients,
-                              dispatcher, probe, stop_event, log, on_progress, result, batch, skip_rules, text_model,
-                              sheet_jobs=sheets)
+            count = max(1, min(int(versions or 1), core.MAX_REGENERATE_VERSIONS))
+            if count > 1 and regenerate and 'art' in steps and names:
+                rest = tuple(step for step in steps if step != 'art')
+                if rest:
+                    _build_references(config, settings, output_dir, names, regenerate, rest, entries, tracker,
+                                      clients, dispatcher, probe, stop_event, log, on_progress, result, batch,
+                                      skip_rules, text_model, sheet_jobs=sheets)
+                if not result.stopped:
+                    _build_versions(config, settings, output_dir, [core._norm_space(n) for n in names if n], count,
+                                    entries, tracker, clients, dispatcher, probe, stop_event, log, on_progress,
+                                    result, batch, skip_rules, text_model)
+            else:
+                _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients,
+                                  dispatcher, probe, stop_event, log, on_progress, result, batch, skip_rules,
+                                  text_model, sheet_jobs=sheets)
     except _Stop:
         result.stopped = True
     if probe is not None and probe_result.no_image_model:
@@ -1832,6 +1920,38 @@ def _check_stop(stop_event):
         raise _Stop()
 
 
+def _picture_content(settings, folder, refs, entries, genders, scene, scene_prompt, picked, gif_mode=False):
+    """A chapter picture's request content (the build and Gallery › Regenerate image): the profile's image (GIF)
+    prompt with its placeholders filled, then the reference images ``picked`` (``[(name, relative path)]``)."""
+    values = {'duration': settings.video_duration} if gif_mode else {}
+    user_text = core.fill_placeholders(settings.gif_prompt if gif_mode else settings.image_prompt, {
+        **values,
+        'scene_prompt': scene_prompt,
+        'characters': ', '.join(core.format_character(name, genders.get(name), settings) for name in scene),
+        'art_style': settings.art_style,
+        'glossary_entries': core.relevant_glossary_entries_text(entries, scene, scene_prompt, settings),
+        'character_profiles': core.character_profiles_text(refs, scene, settings),
+        'reference_list': core.reference_list_text(picked, settings.reference_line,
+                                                   core.placeholder_text(settings, 'style_reference')),
+    }, core.LINE_DROP_PLACEHOLDERS)
+    content = [{'type': 'text', 'text': user_text}]
+    for _name, rel in picked:
+        full = os.path.join(folder, rel)
+        if os.path.isfile(full):
+            content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+    return content
+
+
+def _draw_picture(config, settings, clients, dispatcher, content, ratio, stop_event):
+    """One chapter picture request, paced by the dispatcher (batch size, API call delay): ``(bytes, ext)``."""
+    with dispatcher.request('image'), clients.checkout('image') as image_client:
+        # a client serves one request at a time: its aspect ratio and the reply bytes are its own
+        _set_image_aspect(image_client, ratio)
+        reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
+                      IMAGE_CONTEXT, stop_event=stop_event)
+        return _image_bytes_from_response(image_client, reply)
+
+
 def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher, text_model, image_model,
                  css_classes, characters, name_map, refs, max_refs, count_tokens, budget, stop_event, log,
                  on_progress, notify_lock=None, batch=None, probe=None, mentions=None, media='image',
@@ -1999,32 +2119,13 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             record['refs'] = [rel for _name, rel in picked]
             ratio = core.pick_aspect_ratio(settings, chapter.position, k)
             record['aspect_ratio'] = ratio
-            values = {'duration': settings.video_duration} if gif_mode else {}
-            user_text = core.fill_placeholders(settings.gif_prompt if gif_mode else settings.image_prompt, {
-                **values,
-                'scene_prompt': item.prompt,
-                'characters': ', '.join(core.format_character(name, genders.get(name), settings) for name in scene),
-                'art_style': settings.art_style,
-                'glossary_entries': core.relevant_glossary_entries_text(entries, scene, item.prompt, settings),
-                'character_profiles': core.character_profiles_text(refs, scene, settings),
-                'reference_list': core.reference_list_text(picked, settings.reference_line,
-                                                           core.placeholder_text(settings, 'style_reference')),
-            }, core.LINE_DROP_PLACEHOLDERS)
-            content = [{'type': 'text', 'text': user_text}]
-            for _name, rel in picked:
-                full = os.path.join(folder, rel)
-                if os.path.isfile(full):
-                    content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+            content = _picture_content(settings, folder, refs, entries, genders, scene, item.prompt, picked,
+                                       gif_mode)
             if gif_mode:
                 return make_clip(k, record, content, ratio)
 
             def request():
-                with dispatcher.request('image'), clients.checkout('image') as image_client:
-                    # a client serves one request at a time: its aspect ratio and the reply bytes are its own
-                    _set_image_aspect(image_client, ratio)
-                    reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
-                                  IMAGE_CONTEXT, stop_event=stop_event)
-                    return _image_bytes_from_response(image_client, reply)
+                return _draw_picture(config, settings, clients, dispatcher, content, ratio, stop_event)
 
             data, ext = probe.run(request) if probe is not None else request()
             name = core.image_filename(chapter.position, k, ext)
@@ -2324,7 +2425,132 @@ def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, c
             log(f"⏹ Interactive Images: the fix of {name} was stopped; the picture is unchanged")
             return result
         return fail(f"{exc}; the picture is unchanged")
+    try:
+        ipc.sync_picture_version(output_dir, name)   # a regenerated picture: its current version is the fixed one
+    except Exception as exc:
+        log(f"⚠️ Interactive Images: the fixed picture's version copy failed: {exc}")
     log(f"✅ Interactive Images: {name} fixed")
+    if recompile is not None and settings.recompile_after and _book_compiled(output_dir):
+        try:
+            log("📦 Interactive Images: recompiling the book")
+            recompile(output_dir)
+            result.recompiled = True
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: recompile failed: {exc}")
+    return result
+
+
+@dataclass
+class RegenerateResult(FixResult):
+    """:func:`regenerate_image`'s result: a :class:`FixResult` plus the version now shown."""
+    version: int = -1         # the new version's index (-1: none was made)
+    versions: int = 0         # how many versions the picture has now
+
+
+def _picture_entry(output_dir, name):
+    """``(chapter key, chapter entry, image record)`` of the progress entry that names picture ``name``."""
+    data = ipc.read_progress_file(core.progress_path(output_dir))
+    folded = name.casefold()
+    for key, entry in (data.get('chapters') or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        for record in entry.get('images') or ():
+            if isinstance(record, dict) and os.path.basename(str(record.get('file') or '')).casefold() == folded:
+                return key, entry, record
+    return '', {}, {}
+
+
+def regenerate_image(config, output_dir, image, *, stop_event=None, log=None, client_factory=None, batch=None,
+                     glossary_path=None, recompile=None):
+    """Gallery › **Regenerate image**: draw one chapter picture again from its own record -- the scene prompt, the
+    characters, the reference images it was drawn with (those still on disk), its aspect ratio -- through the
+    chapter build's own request (:func:`_picture_content`, :func:`_draw_picture`; the profile's image prompt and
+    system prompt), paced like every image request (``batch``: the translation's batch settings and API call delay).
+    The old picture is kept: the new one is added as the picture's newest version and shown
+    (:func:`interactive_images_progress_core.add_picture_version`). Stop leaves the picture unchanged.
+
+    ``glossary_path``: as :func:`run_interactive_images`. Returns a :class:`RegenerateResult`; never raises for a
+    failed request."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    name = os.path.basename(str(getattr(image, 'file', image) or '').replace('\\', '/'))
+    folder = core.interactive_dir(output_dir)
+    path = os.path.join(folder, name)
+    result = RegenerateResult(file=name, path=path)
+
+    def fail(message):
+        result.error = message
+        log(f"❌ Interactive Images: {name or 'the picture'} was not regenerated: {message}")
+        return result
+
+    if not name or not os.path.isfile(path):
+        return fail("the picture file is missing")
+    if name.lower().endswith('.gif'):
+        return fail("a GIF is made by the video model and cannot be redrawn with the image model; rebuild its chapter")
+    result.chapter_key, entry, record = _picture_entry(output_dir, name)
+    if not record:
+        return fail("no chapter of the book names this picture")
+    scene_prompt = str(record.get('prompt') or '').strip()
+    if not scene_prompt:
+        return fail("the picture has no saved prompt")
+    settings = core.settings_from_config(config)
+    text_model = settings.text_model or str(config.get('model') or '')
+    choice = resolve_image_model(config, settings, text_model)
+    if not choice.model:
+        return fail("no image-capable model found: set an Interactive Images image model or an Image Gen / Edit "
+                    "pool model")
+    result.model = choice.model
+    ratio = str(record.get('aspect_ratio') or '')
+    if not ratio:
+        try:
+            ratio = core.aspect_ratio_for_size(*_image_size(path))
+        except Exception:
+            ratio = ''
+    result.ratio = ratio
+    glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
+    entries = core.load_glossary_entries(output_dir, glossary, config=config) if glossary else []
+    refs = core.load_references(output_dir)
+    tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
+    try:
+        number = int(entry.get('chapter') or 0)
+    except (TypeError, ValueError):
+        number = 0
+    genders = core.character_genders(entries, tracker, number) if settings.include_gender else {}
+    scene = [str(n) for n in (record.get('scene') or record.get('characters') or []) if str(n or '').strip()]
+    picked = _fix_references(output_dir, record, core.effective_reference_count(choice.model,
+                                                                                settings.max_references))
+    result.references = len(picked)
+    try:
+        content = _picture_content(settings, folder, refs, entries, genders, scene, scene_prompt, picked)
+    except Exception as exc:
+        return fail(f"a reference image cannot be read ({exc})")
+
+    configure_image_key_pool(config, log)
+    batch, env_batch = split_batch(batch, settings.image_workers)
+    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    log(f"🔄 Interactive Images: regenerating {name} with {choice.model} ({choice.source}), ratio {ratio or 'any'}"
+        + (f", {len(picked)} reference image(s)" if picked else ''))
+    try:
+        _check_stop(stop_event)
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            data, ext = _draw_picture(config, settings, clients, dispatcher, content, ratio, stop_event)
+        _check_stop(stop_event)
+        current = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+        current = 'jpg' if current == 'jpeg' else current
+        if current in ('png', 'jpg', 'webp') and ext != current:
+            data = _convert_image(data, current)   # the chapter keeps naming the same file
+        _check_stop(stop_event)
+        result.version, result.versions = ipc.add_picture_version(output_dir, name, data)
+    except Exception as exc:
+        if isinstance(exc, _Stop) or stop_event.is_set():
+            result.stopped = True
+            log(f"⏹ Interactive Images: the regeneration of {name} was stopped; the picture is unchanged")
+            return result
+        return fail(f"{exc}; the picture is unchanged")
+    log(f"✅ Interactive Images: {name} regenerated (version {result.version + 1} of {result.versions}; the old "
+        f"picture is kept)")
     if recompile is not None and settings.recompile_after and _book_compiled(output_dir):
         try:
             log("📦 Interactive Images: recompiling the book")

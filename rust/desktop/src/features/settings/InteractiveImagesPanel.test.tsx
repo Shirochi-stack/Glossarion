@@ -4,7 +4,9 @@ import type { Api, InteractiveGallery, InteractivePicture, InteractiveReferences
 import { galleryCountText, galleryFilter } from "./InteractiveGallery";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
-import { InteractiveImagesPanel, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
+import { InteractiveImagesPanel, MAX_REGENERATE_VERSIONS, NEXT_VERSION_LABEL, PREVIOUS_VERSION_LABEL, REPLACE_ART_LABEL, USE_VERSION_LABEL,
+  REGENERATE_IMAGE_LABEL, REGENERATE_IMAGE_TIP, REGENERATE_IMAGE_WORKING, STYLE_GENERATED_CHOOSE, STYLE_GENERATED_NONE, STYLE_GENERATED_PICKER_TITLE,
+  VIEW_VERSIONS_LABEL, replaceArtPickerTitle, versionsToDraw, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
   pick: {
@@ -97,9 +99,9 @@ describe("InteractiveImagesPanel", () => {
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_profile", name: "Mira", text: "Silver hair, blue eyes." }),
     { timeout: 3000 });
 
-    // a picture's ✕ asks once, then deletes it as one ↶ Undo art step
+    // a picture's ✕ asks once, then deletes it (a new version: ◀ Previous version brings it back)
     fireEvent.click(screen.getByRole("button", { name: "Delete references/mira_1.png…" }));
-    expect(screen.getByText(/↶ Undo art on Mira's card brings it back\./)).toBeTruthy();
+    expect(screen.getByText(/◀ Previous version on Mira's card brings it back\./)).toBeTruthy();
     confirmDelete();
     await waitFor(() =>
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "delete_picture", name: "Mira", rel: "references/mira_1.png" }),
@@ -750,7 +752,8 @@ describe("Sheet tools", () => {
     ...refs,
     characters: [{
       ...refs.characters[0], user_images: [], drawn_images: ["references/m1.png", "references/m2.png", "references/m3.png"],
-      has_drawn_art: true, can_undo: true, can_redo: false, undo_tip: "Undo: Regenerate sheet (today 10:00)", redo_tip: "Nothing to redo",
+      has_drawn_art: true, version_text: "v2 / 3", version_index: 1, version_count: 3,
+      previous_version_tip: "Show v1 (Generate art, 3 sheets from 09:00)", next_version_tip: "Show v3 (Regenerate art (1 of 2), 3 sheets from 10:00)",
       pictures: [
         sheetPic("references/m1.png", "school uniform", 0),
         sheetPic("references/m2.png", "Red coat", 1, {
@@ -761,6 +764,7 @@ describe("Sheet tools", () => {
       ],
     }, {
       name: "Kael", profile: "", profile_source: "", profile_updated: "", user_images: ["references/kael.png"], drawn_images: [],
+      version_text: "v1 / 1", version_index: 0, version_count: 1,
       pictures: [{ rel: "references/kael.png", drawn: false, label: "your image", name: "", title: "Kael — your image (1 / 1)",
         first_sheet: false, parent: null, parent_choices: [], can_left: false, can_right: false }],
     }],
@@ -777,6 +781,22 @@ describe("Sheet tools", () => {
     sheets_key: "__reference_sheets__",
     sheets_label: "Reference sheets",
   };
+  const versions: InteractiveGallery = {
+    items: [
+      { id: "__versions__|Mira|0|references/m0.png", key: "__versions__|Mira", chapter: 0, index: 1, file: "references/m0.png", characters: ["Mira"], prompt: "", kind: "version", label: "school uniform", caption: "Mira v1 (school uniform)", version: 0, current: false, made: "Generate art" },
+      { id: "__versions__|Mira|1|references/m1.png", key: "__versions__|Mira", chapter: 0, index: 1, file: "references/m1.png", characters: ["Mira"], prompt: "", kind: "version", label: "school uniform", caption: "Mira v2 ✔ (school uniform)", version: 1, current: true, made: "Regenerate art" },
+      { id: "__versions__|Mira|2|references/m9.png", key: "__versions__|Mira", chapter: 0, index: 1, file: "references/m9.png", characters: ["Mira"], prompt: "", kind: "version", label: "school uniform", caption: "Mira v3 (school uniform)", version: 2, current: false, made: "Regenerate art (1 of 2)" },
+    ],
+    chapters: [{ key: "__versions__|Mira", label: "Mira: art versions" }],
+    characters: ["Mira"],
+    sheets_key: "__reference_sheets__",
+    sheets_label: "Reference sheets",
+    versions_of: "Mira",
+    versions_key: "__versions__|Mira",
+    version_index: 1,
+    version_count: 3,
+    use_version_label: "✔ Use this version",
+  };
   const job: JobInfo = { id: "j2", kind: "interactive_images_regenerate_sheet", inputs: [], state: "running", phase: "",
     error: null, outputs: [], progress: {}, created: 0, started: 0, finished: null, question: null };
   function setup() {
@@ -785,7 +805,9 @@ describe("Sheet tools", () => {
       interactiveReferences: vi.fn(async () => toolRefs),
       editInteractiveReferences: vi.fn(async () => toolRefs),
       interactiveRegenerateSheet: vi.fn(async () => job),
-      interactiveGallery: vi.fn(async () => gallery),
+      interactiveGallery: vi.fn(async (_f: string, versionsOf?: string) => (versionsOf ? versions : gallery)),
+      interactiveVersionPictureUrl: vi.fn((_f: string, name: string, rel: string) => `http://x/v/${name}/${rel}`),
+      interactiveGenerate: vi.fn(async () => job),
       stopJob: vi.fn(async () => job),
       jobs: vi.fn(async (): Promise<JobsSnapshot> => ({ current: job, queue: [], history: [] })),
     };
@@ -796,18 +818,68 @@ describe("Sheet tools", () => {
   }
   const img = (rel: string) => screen.getAllByRole("img").find((i) => i.getAttribute("src") === `http://x/${rel}`)!;
 
-  it("undoes and redoes the card's art, with the step in the tooltip", async () => {
+  it("steps through the card's art versions, with the version in the tooltip and v2 / 3 beside them", async () => {
     const api = setup();
-    const undo = (await screen.findByTestId("undo-art-Mira")) as HTMLButtonElement;
-    expect(undo.textContent).toBe("↶ Undo art");
-    expect(undo.title).toBe("Undo: Regenerate sheet (today 10:00)");
-    expect(undo.disabled).toBe(false);
-    const redo = screen.getByTestId("redo-art-Mira") as HTMLButtonElement;
-    expect(redo.textContent).toBe("↷ Redo art");
-    expect(redo.disabled).toBe(true);
-    expect((screen.getByTestId("undo-art-Kael") as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(undo);
-    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "undo_art", name: "Mira" }));
+    const previous = (await screen.findByTestId("previous-version-Mira")) as HTMLButtonElement;
+    expect(previous.textContent).toBe(PREVIOUS_VERSION_LABEL);
+    expect(previous.title).toBe("Show v1 (Generate art, 3 sheets from 09:00)");
+    expect(previous.disabled).toBe(false);
+    const next = screen.getByTestId("next-version-Mira") as HTMLButtonElement;
+    expect(next.textContent).toBe(NEXT_VERSION_LABEL);
+    expect(next.disabled).toBe(false);
+    expect(screen.getByTestId("version-Mira").textContent).toBe("v2 / 3");
+    // one version only: neither steps; the old undo / redo buttons are gone
+    expect((screen.getByTestId("previous-version-Kael") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("next-version-Kael") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId("undo-art-Mira")).toBeNull();
+    fireEvent.click(previous);
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "previous_version", name: "Mira" }));
+    fireEvent.click(next);
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "next_version", name: "Mira" }));
+  });
+
+  it("Regenerate art ▾ draws the number of versions typed, the button alone one as before", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByTestId("generate-art-Mira"));
+    await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira"], "art"));
+    await waitFor(() => expect(screen.getByTestId("card-status-Mira").textContent).toBe("working…"));
+    cleanup();
+    const api2 = setup();
+    fireEvent.click(await screen.findByTestId("regenerate-menu-Mira"));
+    const menu = screen.getByRole("menu", { name: "Regenerate art" });
+    expect(menu.textContent).toContain("Versions to draw");
+    fireEvent.change(within(menu).getByLabelText("Versions to draw"), { target: { value: "4" } });
+    fireEvent.click(within(menu).getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(api2.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira"], "art", 4));
+    expect(versionsToDraw("0")).toBe(1);
+    expect(versionsToDraw("abc")).toBe(1);
+    expect(versionsToDraw(1000)).toBe(MAX_REGENERATE_VERSIONS);
+    // a card with no art keeps the plain Generate art button
+    expect(screen.queryByTestId("regenerate-menu-Kael")).toBeNull();
+  });
+
+  it("View versions opens the gallery on the character's versions; Use this version picks one there and in the viewer", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByTestId("view-versions-Mira"));
+    expect(screen.getByTestId("view-versions-Mira").textContent).toBe(VIEW_VERSIONS_LABEL);
+    await waitFor(() => expect(api.interactiveGallery).toHaveBeenCalledWith("/books/a.epub", "Mira"));
+    await waitFor(() => expect(screen.getByTestId("gallery-count").textContent).toBe("3 of 3 images"));
+    expect(screen.getByTestId("gallery-versions").textContent).toBe("3 versions · v2 is the card's art");
+    // the current version has no Use button; the picture comes from the versions route
+    expect(screen.queryByTestId("use-version-__versions__|Mira|1|references/m1.png")).toBeNull();
+    expect(screen.getAllByRole("img").some((i) => i.getAttribute("src") === "http://x/v/Mira/references/m9.png")).toBe(true);
+    const use = screen.getByTestId("use-version-__versions__|Mira|2|references/m9.png");
+    expect(use.textContent).toBe(USE_VERSION_LABEL);
+    fireEvent.click(use);
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "use_version", name: "Mira", index: 2 }));
+    // the viewer offers it too (off on the card's own version)
+    fireEvent.click(screen.getAllByRole("img").find((i) => i.getAttribute("src") === "http://x/v/Mira/references/m0.png")!);
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Mira v1 (school uniform) (1 / 3)");
+    const viewer = () => screen.getByRole("dialog", { name: /^Mira v/ });
+    fireEvent.click(within(viewer()).getByRole("button", { name: USE_VERSION_LABEL }));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "use_version", name: "Mira", index: 0 }));
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect((within(viewer()).getByRole("button", { name: USE_VERSION_LABEL }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("offers the sheet tools on a right-click: regenerate (from), rename, move, delete", async () => {
@@ -874,6 +946,42 @@ describe("Sheet tools", () => {
     expect(screen.queryByTestId("viewer-title")).toBeNull();
   });
 
+  it("draws a chapter picture again from the gallery viewer and steps through its versions", async () => {
+    const api = setup();
+    const withVersions: InteractiveGallery = {
+      ...gallery,
+      items: [{ ...gallery.items[0], picture_version: 1, picture_versions: 2 }, { ...gallery.items[0], id: "g1", file: "ch2.gif", caption: "Ch. 2 · Mira" }],
+      chapters: [{ key: "1", label: "Ch. 1" }],
+    };
+    api.interactiveGallery.mockImplementation(async () => withVersions);
+    const regenerate = vi.fn(async () => ({ ...job, id: "j3", kind: "interactive_images_regenerate_image" }));
+    const pictureVersion = vi.fn(async () => ({ version: 0, versions: 2 }));
+    Object.assign(api, { interactiveRegenerateImage: regenerate, interactivePictureVersion: pictureVersion });
+    api.jobs.mockImplementation(async () => ({ current: { ...job, id: "j3" }, queue: [], history: [] }));
+    fireEvent.click(await screen.findByRole("button", { name: "🖼 Gallery…" }));
+    const tile = await screen.findByTestId("gallery-tile-c1");
+    fireEvent.click(within(tile).getByRole("img"));
+    // the viewer's own buttons (the cards have version buttons too)
+    const v = () => within(screen.getByTestId("viewer-hint").parentElement!);
+    const button = v().getByRole("button", { name: REGENERATE_IMAGE_LABEL }) as HTMLButtonElement;
+    expect(button.title).toBe(REGENERATE_IMAGE_TIP);
+    // two versions: ◀ Previous version, v2 / 2, Next version ▶ (the last one is shown)
+    expect(screen.getByTestId("viewer-action-text").textContent).toBe("v2 / 2");
+    expect((v().getByRole("button", { name: NEXT_VERSION_LABEL }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(v().getByRole("button", { name: PREVIOUS_VERSION_LABEL }));
+    await waitFor(() => expect(pictureVersion).toHaveBeenCalledWith("/books/a.epub", "images/ch1.png", 0));
+    // Regenerate image: a job; the viewer says it is drawing and offers Stop
+    fireEvent.click(button);
+    await waitFor(() => expect(regenerate).toHaveBeenCalledWith("/books/a.epub", "images/ch1.png"));
+    expect((await screen.findByTestId("viewer-status")).textContent).toBe(REGENERATE_IMAGE_WORKING);
+    expect(v().getByRole("button", { name: "⏹ Stop" })).toBeTruthy();
+    expect((v().getByRole("button", { name: REGENERATE_IMAGE_LABEL }) as HTMLButtonElement).disabled).toBe(true);
+    // a GIF cannot be drawn again; one version shows no version buttons
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.queryByTestId("viewer-action-text")).toBeNull();
+    expect((v().getByRole("button", { name: REGENERATE_IMAGE_LABEL }) as HTMLButtonElement).title).toContain("a GIF is made by the video model");
+  });
+
   it("lists the reference sheets in the gallery under their own chapter choice and deletes the ticked ones", async () => {
     const api = setup();
     fireEvent.click(await screen.findByRole("button", { name: "🖼 Gallery…" }));
@@ -897,6 +1005,142 @@ describe("Sheet tools", () => {
       folder: "/books/a.epub", action: "delete_picture",
       pictures: [{ name: "Mira", rel: "references/m1.png" }, { name: "Kael", rel: "references/kael.png" }],
     }));
+  });
+});
+
+describe("Replace art and the art style viewer", () => {
+  const replaceRefs = (hasBook: boolean, hasGenerated: boolean): InteractiveReferences => ({
+    ...refs,
+    style: ["references/style_1.png"],
+    book_images: hasBook ? ["images/cover.png", "images/scene.png"] : [],
+    replace_art: {
+      choices: [
+        { value: "own", label: "Your own image…", tip: "Pick a picture file of your own" },
+        { value: "book", label: "From the book's images…", tip: "book" },
+        { value: "generated", label: "From generated images…", tip: "generated" },
+      ],
+      has_book: hasBook,
+      has_generated: hasGenerated,
+      note: [hasBook ? "" : "This book has no pictures of its own", hasGenerated ? "" : "No generated images yet"].filter(Boolean).join("\n"),
+      generated: hasGenerated ? [{ rel: "Glossarion_0003_1.png", caption: "Ch. 3 · Mira" }, { rel: "references/mira_2.png", caption: "Mira (uniform)" }] : [],
+    },
+  });
+  function setupReplace(r: InteractiveReferences) {
+    const api = { ...makeApi(), interactiveReferences: vi.fn(async () => r), editInteractiveReferences: vi.fn(async () => r) };
+    useSettings.setState({ api: api as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    return api;
+  }
+
+  it("greys out a choice with no pictures and says why", async () => {
+    setupReplace(replaceRefs(false, false));
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    expect(screen.getByTestId("replace-art-Mira").textContent).toBe(REPLACE_ART_LABEL);
+    fireEvent.click(screen.getByTestId("replace-art-menu-Mira"));
+    expect((screen.getByRole("menuitem", { name: "Your own image…" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole("menuitem", { name: "From the book's images…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("menuitem", { name: "From generated images…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("replace-art-note-Mira").textContent).toBe("This book has no pictures of its own\nNo generated images yet");
+  });
+
+  it("replaces the art with your own image, the book's or generated ones through one picker", async () => {
+    const api = setupReplace(replaceRefs(true, true));
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    // your own image: the typed path
+    fireEvent.change(screen.getByLabelText("Picture path Mira"), { target: { value: "C:/pics/mira.png" } });
+    fireEvent.click(screen.getByTestId("replace-art-Mira"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Your own image…" }));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({
+      folder: "/books/a.epub", action: "replace_art", name: "Mira", source: "own", paths: ["C:/pics/mira.png"],
+    }));
+    // the book's images: the shared picker, two ticked
+    fireEvent.click(screen.getByTestId("replace-art-menu-Mira"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "From the book's images…" }));
+    expect(screen.getByRole("dialog", { name: replaceArtPickerTitle("book", "Mira") })).toBeTruthy();
+    expect(replaceArtPickerTitle("book", "Mira")).toBe("Replace Mira's art: the book's images");
+    fireEvent.click(screen.getByTestId("replace-pick-images/cover.png"));
+    fireEvent.click(screen.getByTestId("replace-pick-images/scene.png"));
+    fireEvent.click(screen.getByTestId("replace-art-use"));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({
+      folder: "/books/a.epub", action: "replace_art", name: "Mira", source: "book", rels: ["images/cover.png", "images/scene.png"],
+    }));
+    // generated images: the same picker; a double-click uses that one at once
+    fireEvent.click(screen.getByTestId("replace-art-menu-Mira"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "From generated images…" }));
+    expect(screen.getByRole("dialog", { name: "Replace Mira's art: generated images" })).toBeTruthy();
+    fireEvent.doubleClick(screen.getByTestId("replace-pick-references/mira_2.png"));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({
+      folder: "/books/a.epub", action: "replace_art", name: "Mira", source: "generated", rels: ["references/mira_2.png"],
+    }));
+    expect(screen.queryByTestId("replace-art-picker")).toBeNull();
+  });
+
+  it("opens the art style pictures in the in-app viewer", async () => {
+    setupReplace(replaceRefs(true, true));
+    // the built-in picture
+    const builtin = await screen.findByAltText("Halgakos (human)");
+    expect(builtin.getAttribute("title")).toBe("Halgakos (human)\nClick to open");
+    fireEvent.click(builtin);
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Halgakos (human)");
+    expect(screen.getByTestId("viewer-picture").getAttribute("src")).toBe("http://x/builtin/halgakos_human");
+    fireEvent.keyDown(window, { key: "Escape" });
+    // your art-style pictures
+    fireEvent.click(screen.getByAltText("references/style_1.png"));
+    expect(screen.getByTestId("viewer-title").textContent).toBe("references/style_1.png");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("viewer-title")).toBeNull();
+  });
+
+  it("opens the book's chosen picture in the viewer; another book picture is chosen", async () => {
+    const r = { ...replaceRefs(true, true), style_book: "images/cover.png" };
+    useSettings.setState({ config: { interactive_images_style_reference: "book" } });
+    const api = { ...makeApi(), interactiveReferences: vi.fn(async () => r), editInteractiveReferences: vi.fn(async () => r) };
+    useSettings.setState({ api: api as unknown as Api, config: { interactive_images_style_reference: "book" }, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    const scene = await screen.findByAltText("images/scene.png");
+    expect(scene.getAttribute("title")).toBe("images/scene.png\nClick to use this picture");
+    fireEvent.click(scene);
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_style_book", rel: "images/scene.png" }));
+    expect(screen.getByAltText("images/cover.png").getAttribute("title")).toBe("images/cover.png\nClick to open");
+    fireEvent.click(screen.getByAltText("images/cover.png"));
+    expect(screen.getByTestId("viewer-title").textContent).toBe("images/cover.png");
+  });
+
+  it("uses a generated picture as the art style, picked through the shared picker", async () => {
+    const r = { ...replaceRefs(true, true), style_generated: "references/mira_2.png" };
+    const api = { ...makeApi(), interactiveReferences: vi.fn(async () => r), editInteractiveReferences: vi.fn(async () => r) };
+    useSettings.setState({ api: api as unknown as Api, config: { interactive_images_style_reference: "generated" }, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    // its thumbnail opens the viewer on the generated pictures
+    const thumb = await screen.findByAltText("Mira (uniform)");
+    expect(thumb.getAttribute("title")).toBe("Mira (uniform)\nreferences/mira_2.png\nClick to open");
+    fireEvent.click(thumb);
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Mira (uniform)");
+    fireEvent.keyDown(window, { key: "Escape" });
+    // 🖼 Choose picture…: the shared picker, one picture, the current one ticked
+    fireEvent.click(screen.getByTestId("style-generated-choose"));
+    expect(screen.getByTestId("style-generated-choose").textContent).toBe(STYLE_GENERATED_CHOOSE);
+    expect(screen.getByRole("dialog", { name: STYLE_GENERATED_PICKER_TITLE })).toBeTruthy();
+    expect(screen.getByTestId("replace-pick-references/mira_2.png").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("replace-pick-Glossarion_0003_1.png"));
+    expect(screen.getByTestId("replace-pick-references/mira_2.png").getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(screen.getByTestId("replace-art-use"));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalledWith({
+      folder: "/books/a.epub", action: "set_style_generated", rel: "Glossarion_0003_1.png",
+    }));
+  });
+
+  it("says when the book has no generated pictures for the art style", async () => {
+    const r = { ...replaceRefs(true, false), style_generated: null };
+    const api = { ...makeApi(), interactiveReferences: vi.fn(async () => r), editInteractiveReferences: vi.fn(async () => r) };
+    useSettings.setState({ api: api as unknown as Api, config: { interactive_images_style_reference: "generated" }, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    expect((await screen.findByTestId("style-generated-none")).textContent).toBe(STYLE_GENERATED_NONE);
+    expect(screen.queryByTestId("style-generated-choose")).toBeNull();
   });
 });
 

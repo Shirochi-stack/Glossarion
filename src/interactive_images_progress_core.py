@@ -1069,13 +1069,28 @@ class GalleryImage:
     media: str = 'image'       # 'image' | 'gif'
     video: str = ''            # the kept clip's full path (GIF mode; '' = none on disk)
     kind: str = 'image'        # 'image' (a chapter picture) | 'sheet' (a character's picture: GALLERY_SHEETS_KEY)
+    #                            | 'picture' (any other picture the viewer shows: :func:`viewer_picture`)
     label: str = ''            # a sheet's label (the name you gave it, else its outfit; "your image" ...)
+    version: int = -1          # 'version' (a picture of one of a character's art versions): its index
+    current: bool = False      # 'version': the character's current version
+    picture_versions: int = 1  # a chapter picture: how many versions it has (Regenerate image keeps the old ones)
+    picture_version: int = 0   # a chapter picture: the index of the version the chapter shows
+
+    @property
+    def picture_version_text(self):
+        """``v2 / 3`` for a chapter picture with more than one version, else ''."""
+        return picture_version_text(self.picture_version, self.picture_versions) if self.kind == 'image' else ''
 
     @property
     def caption(self):
-        """``Ch. 12 · A, B`` (the card text); a character's picture: ``<character> (<sheet label>)``."""
+        """``Ch. 12 · A, B`` (the card text); a character's picture: ``<character> (<sheet label>)``; another
+        picture: its label (else its file name)."""
         if self.kind == 'sheet':
             return f"{self.character} ({self.label})"
+        if self.kind == 'picture':
+            return self.label or self.file
+        if self.kind == 'version':
+            return f"{self.character} v{self.version + 1}{' ✔' if self.current else ''} ({self.label})"
         names = ', '.join(self.characters)
         return f"Ch. {self.chapter_number}" + (f" · {names}" if names else "")
 
@@ -1084,9 +1099,18 @@ class GalleryImage:
         return self.kind == 'sheet'
 
     @property
+    def is_chapter_picture(self):
+        """A chapter picture (Go to chapter, Fix this image, Delete); False for a sheet or another picture."""
+        return self.kind == 'image'
+
+    @property
+    def is_version(self):
+        return self.kind == 'version'
+
+    @property
     def character(self):
-        """A sheet's character ('' for a chapter picture)."""
-        return self.characters[0] if self.kind == 'sheet' and self.characters else ''
+        """A sheet's (or a version picture's) character ('' for a chapter picture)."""
+        return self.characters[0] if self.kind in ('sheet', 'version') and self.characters else ''
 
 
 #: the gallery's Chapter filter item of the characters' pictures (reference sheets and your own images); its
@@ -1132,13 +1156,71 @@ def gallery_images(model):
                 continue
             names = image.get('scene') or image.get('characters') or []
             clip = os.path.join(core.videos_dir(model.output_dir), os.path.basename(str(image.get('video') or '')))
+            versions = picture_versions(image)
             out.append(GalleryImage(f"{chapter.key}|{name}", chapter.key, chapter.position, chapter.title, index, name,
                                     full, [str(n) for n in names if n], str(image.get('prompt') or ''),
                                     str(image.get('aspect_ratio') or ''),
                                     'gif' if image.get('media') == 'gif' else 'image',
-                                    clip if image.get('video') and os.path.isfile(clip) else ''))
+                                    clip if image.get('video') and os.path.isfile(clip) else '',
+                                    picture_versions=max(1, len(versions)),
+                                    picture_version=picture_version_index(image)))
     out.sort(key=lambda item: (item.chapter_number, item.key, item.index))
     return out
+
+
+def generated_pictures(output_dir, refs=None):
+    """Replace art › From generated images…: the pictures Interactive Images made for the book, as the Gallery lists
+    them -- the chapter pictures, then the characters' drawn reference sheets (your own images are not generated, so
+    they are left out) -- and only the still images a reference can be (PNG / JPEG / WebP: a GIF is left out)."""
+    if not output_dir:
+        return []
+    refs = refs if refs is not None else core.load_references(output_dir)
+    drawn = set(refs.get('generated') or ())
+    items = gallery_images(open_progress(output_dir)) + [
+        item for item in gallery_reference_sheets(output_dir, refs) if item.file in drawn]
+    return [item for item in items if os.path.splitext(item.path)[1].lower() in core.IMAGE_EXTENSIONS]
+
+
+def gallery_versions_key(name):
+    """The gallery's Chapter filter item of ``name``'s art versions."""
+    return f"{core.GALLERY_VERSIONS_PREFIX}{name}"
+
+
+def gallery_versions_label(name):
+    return f"{name}: art versions"
+
+
+def gallery_art_versions(output_dir, name, refs=None):
+    """**View versions**: every picture of every art version of ``name`` (:func:`core.art_versions`, oldest first,
+    each version's pictures in card order) as gallery items (``kind`` 'version', ``key``
+    :func:`gallery_versions_key`, ``version`` its index, ``current`` for the card's); a missing file is left out."""
+    refs = refs if refs is not None else core.load_references(output_dir)
+    key = core.lookup_name((refs.get('characters') or {}), name) or name
+    out = []
+    for version in core.art_versions(refs, key):
+        state = version['state']
+        drawn = set(state['generated'])
+        listed = [p for p in state['order'] if p in state['pictures']]
+        pictures = listed + [p for p in state['pictures'] if p not in drawn and p not in listed] + [
+            p for p in state['pictures'] if p in drawn and p not in listed]
+        for index, rel in enumerate(pictures, 1):
+            full = core.version_picture_path(output_dir, key, rel)
+            if not os.path.isfile(full):
+                continue
+            label = state['names'].get(rel) or (state['sheets'].get(rel) or {}).get('label') or (
+                "reference sheet" if rel in drawn else "your image")
+            out.append(GalleryImage(f"{gallery_versions_key(key)}|{version['index']}|{rel}", gallery_versions_key(key),
+                                    0, version['label'], index, rel, full, [key], kind='version', label=label,
+                                    version=version['index'], current=version['current']))
+    return out
+
+
+def viewer_picture(path, label=''):
+    """A picture that is neither a chapter picture nor a character's (the Art style reference ...) as an item the
+    picture viewer shows: no chapter, no sheet actions, just the picture (``kind`` 'picture')."""
+    path = str(path or '')
+    return GalleryImage(f"picture|{path}", '', 0, '', 1, os.path.basename(path), path, kind='picture',
+                        label=str(label or ''))
 
 
 def gallery_characters(items, glossary_names=()):
@@ -1158,7 +1240,7 @@ def gallery_chapters(items):
     """``[(chapter key, label)]`` of the chapters that have images (the chapter filter)."""
     seen, out = set(), []
     for item in items or ():
-        if getattr(item, 'kind', 'image') == 'sheet':
+        if getattr(item, 'kind', 'image') in ('sheet', 'version'):
             continue
         if item.key not in seen:
             seen.add(item.key)
@@ -1173,8 +1255,15 @@ def gallery_filter(items, character='', chapter_key=''):
     lists)."""
     wanted = ' '.join(str(character or '').split()).casefold()
     out = []
+    versions = str(chapter_key or '').startswith(core.GALLERY_VERSIONS_PREFIX)
     for item in items or ():
-        if (getattr(item, 'kind', 'image') == 'sheet') != (chapter_key == GALLERY_SHEETS_KEY):
+        kind = getattr(item, 'kind', 'image')
+        if versions or kind == 'version':   # a character's versions: only under its own Chapter item
+            if not (versions and kind == 'version' and item.key == chapter_key):
+                continue
+            out.append(item)
+            continue
+        if (kind == 'sheet') != (chapter_key == GALLERY_SHEETS_KEY):
             continue
         if chapter_key and item.key != chapter_key:
             continue
@@ -1267,19 +1356,175 @@ def delete_gallery_images(output_dir, items):
             result.chapters += 1
     path = core.progress_path(output_dir)
     if removed and os.path.isfile(path):
+        version_files = []   # the deleted pictures' versions (Regenerate image) go with them
+
         def apply(data):
             entries = data.get('chapters') or {}
             for key, names in removed.items():
                 entry = entries.get(key)
                 if not isinstance(entry, dict):
                     continue
-                entry['images'] = [image for image in entry.get('images') or ()
-                                   if not (isinstance(image, dict) and os.path.basename(str(image.get('file') or ''))
-                                           in names)]
+                kept = []
+                for image in entry.get('images') or ():
+                    if isinstance(image, dict) and os.path.basename(str(image.get('file') or '')) in names:
+                        version_files.extend(version['file'] for version in picture_versions(image))
+                    else:
+                        kept.append(image)
+                entry['images'] = kept
                 if not entry['images'] and not entry.get('classes'):
                     entries.pop(key, None)
         mutate(path, apply)
+        for rel in version_files:
+            try:
+                os.remove(_version_path(folder, rel))
+            except OSError:
+                pass
     return result
+
+
+# ---------------------------------------------------------------------------------------------
+# A chapter picture's versions (Gallery › Regenerate image keeps the old picture)
+# ---------------------------------------------------------------------------------------------
+
+#: the versions of the chapter pictures, inside Interactive_Images/ (not in the book: an EPUB takes only the
+#: top-level pictures a chapter names)
+PICTURE_VERSIONS_FOLDER = 'picture_versions'
+FIRST_PICTURE_LABEL = "First picture"
+REGENERATED_PICTURE_LABEL = "Regenerate image"
+
+
+def picture_versions(record):
+    """A chapter picture record's versions, oldest first: ``[{'file' (relative to Interactive_Images/), 'made',
+    'made_time'}]``; [] = the picture was never regenerated (it is its only version). Every version, the current one
+    too, has its own file in :data:`PICTURE_VERSIONS_FOLDER`; the chapter's picture is a copy of the current one."""
+    out = []
+    for version in (record or {}).get('versions') or ():
+        if isinstance(version, dict) and str(version.get('file') or '').strip():
+            out.append({'file': str(version['file']).replace('\\', '/'), 'made': str(version.get('made') or ''),
+                        'made_time': str(version.get('made_time') or '')})
+    return out
+
+
+def picture_version_index(record):
+    """The index of the version the chapter shows (0 when it has no versions)."""
+    versions = picture_versions(record)
+    try:
+        index = int((record or {}).get('version') or 0)
+    except (TypeError, ValueError):
+        index = 0
+    return min(max(0, index), max(0, len(versions) - 1))
+
+
+def picture_version_text(index, count):
+    """``v2 / 3`` (more than one version), else ''."""
+    return f"v{index + 1} / {count}" if count > 1 else ''
+
+
+def _version_path(folder, rel):
+    """The full path of a version file (``rel`` stays inside the versions folder)."""
+    return os.path.join(folder, PICTURE_VERSIONS_FOLDER, os.path.basename(str(rel).replace('\\', '/')))
+
+
+def _copy_atomic(source, target):
+    import shutil
+
+    tmp = target + '.tmp'
+    shutil.copyfile(source, tmp)
+    os.replace(tmp, target)
+
+
+def _picture_record(data, file):
+    """The image record of ``data`` (a progress file) that names picture ``file``, or None."""
+    folded = os.path.basename(str(file)).casefold()
+    for entry in (data.get('chapters') or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        for record in entry.get('images') or ():
+            if isinstance(record, dict) and os.path.basename(str(record.get('file') or '')).casefold() == folded:
+                return record
+    return None
+
+
+def add_picture_version(output_dir, file, data, made=REGENERATED_PICTURE_LABEL, now=None):
+    """Keep ``data`` (the new picture, already in ``file``'s own format) as the newest version of chapter picture
+    ``file`` and show it: the first time the old picture is kept as ``v1`` ("First picture"); the new one is added at
+    the end and copied over the chapter's picture. Nothing is deleted. Returns ``(index, count)``; ValueError when
+    no chapter record names the picture."""
+    folder = core.interactive_dir(output_dir)
+    name = os.path.basename(str(file))
+    current = os.path.join(folder, name)
+    stem, ext = os.path.splitext(name)
+    store = os.path.join(folder, PICTURE_VERSIONS_FOLDER)
+    when = now or now_iso()
+
+    def apply(progress):
+        record = _picture_record(progress, name)
+        if record is None:
+            raise ValueError(f"no chapter names the picture {name}")
+        os.makedirs(store, exist_ok=True)
+        versions = picture_versions(record)
+        if not versions and os.path.isfile(current):
+            first = f"{stem}_v1{ext}"
+            _copy_atomic(current, os.path.join(store, first))
+            versions.append({'file': f"{PICTURE_VERSIONS_FOLDER}/{first}", 'made': FIRST_PICTURE_LABEL,
+                             'made_time': str(record.get('built_at') or when)})
+        number = len(versions) + 1
+        while os.path.exists(os.path.join(store, f"{stem}_v{number}{ext}")):
+            number += 1
+        rel = f"{stem}_v{number}{ext}"
+        target = os.path.join(store, rel)
+        with open(target + '.tmp', 'wb') as handle:
+            handle.write(data)
+        os.replace(target + '.tmp', target)
+        _copy_atomic(target, current)
+        versions.append({'file': f"{PICTURE_VERSIONS_FOLDER}/{rel}", 'made': made, 'made_time': when})
+        record['versions'] = versions
+        record['version'] = len(versions) - 1
+        return len(versions) - 1, len(versions)
+    return mutate(core.progress_path(output_dir), apply)
+
+
+def switch_picture_version(output_dir, file, index):
+    """Show version ``index`` of chapter picture ``file``: its copy goes over the chapter's picture. Returns
+    ``(index, count)``, or None when there is no such version (or its file is gone)."""
+    folder = core.interactive_dir(output_dir)
+    name = os.path.basename(str(file))
+
+    def apply(progress):
+        record = _picture_record(progress, name)
+        versions = picture_versions(record)
+        if not 0 <= int(index) < len(versions):
+            return None
+        source = _version_path(folder, versions[int(index)]['file'])
+        if not os.path.isfile(source):
+            return None
+        _copy_atomic(source, os.path.join(folder, name))
+        record['version'] = int(index)
+        return int(index), len(versions)
+    return mutate(core.progress_path(output_dir), apply)
+
+
+def step_picture_version(output_dir, file, delta):
+    """◀ Previous version / Next version ▶ of chapter picture ``file`` (:func:`switch_picture_version`)."""
+    data = read_progress_file(core.progress_path(output_dir))
+    record = _picture_record(data, file)
+    if record is None:
+        return None
+    return switch_picture_version(output_dir, file, picture_version_index(record) + int(delta))
+
+
+def sync_picture_version(output_dir, file):
+    """After Fix this image replaced chapter picture ``file``: its current version's copy is the fixed picture too
+    (switching away and back keeps the fix). No versions: nothing to do."""
+    folder = core.interactive_dir(output_dir)
+    name = os.path.basename(str(file))
+    data = read_progress_file(core.progress_path(output_dir))
+    record = _picture_record(data, name)
+    versions = picture_versions(record)
+    if not versions or not os.path.isfile(os.path.join(folder, name)):
+        return False
+    _copy_atomic(os.path.join(folder, name), _version_path(folder, versions[picture_version_index(record)]['file']))
+    return True
 
 
 #: Statuses "Retry failed" rebuilds.

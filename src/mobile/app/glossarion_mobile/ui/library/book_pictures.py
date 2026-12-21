@@ -8,8 +8,9 @@ hands over its own ``refs`` and save (its cards then show the change); the Book 
 
 * the menu: 🔍 Open · 🔄 Regenerate sheet · Regenerate sheet from… (a choice of the character's other drawn sheets,
   never one that would make a loop, never for the first sheet) · ✏ Rename sheet… / Rename image… · ◀ Move left ·
-  Move right ▶ · 🗑 Delete sheet… (one question; ↶ Undo art brings it back);
-* ↶ Undo art / ↷ Redo art per character (``core.undo_art`` / ``core.redo_art``).
+  Move right ▶ · 🗑 Delete sheet… (one question; ◀ Previous version brings it back);
+* the art versions per character: ◀ Previous version / Next version ▶ (``core.undo_art`` / ``core.redo_art``) and
+  ✔ Use this version (``core.switch_art_version``).
 """
 
 from __future__ import annotations
@@ -218,12 +219,18 @@ class BookPictures:
         return deleted
 
     async def undo(self, name: str) -> Optional[str]:
-        """**↶ Undo art**: the step's label, or None."""
+        """**◀ Previous version**: the label of the change it steps over, or None."""
         return await self._step(name, _core().undo_art)
 
     async def redo(self, name: str) -> Optional[str]:
-        """**↷ Redo art**."""
+        """**Next version ▶**."""
         return await self._step(name, _core().redo_art)
+
+    async def use_version(self, name: str, index: int) -> Optional[bool]:
+        """**✔ Use this version** (View versions): version ``index`` becomes ``name``'s art. True, or None."""
+        core = _core()
+        return await self._step(name, lambda folder, refs, who: core.switch_art_version(folder, refs, who, index)
+                                or None)
 
     async def _step(self, name: str, step: Callable[..., Optional[str]]) -> Optional[str]:
         if not self.folder or self.busy():

@@ -237,6 +237,9 @@ jobs:
           tests/test_interactive_images_additional_art.py \
           tests/test_interactive_images_sheet_tools.py \
           tests/test_interactive_images_sheet_tools_gui.py \
+          tests/test_interactive_images_versions.py \
+          tests/test_interactive_images_versions_gui.py \
+          tests/test_interactive_images_regenerate_image.py \
           tests/test_interactive_images_auto_expand.py \
           tests/test_interactive_images_auto_expand_gui.py \
           tests/test_description_tracking.py \

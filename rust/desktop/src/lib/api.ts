@@ -604,6 +604,12 @@ export interface InteractiveCharacter {
   can_redo?: boolean;
   undo_tip?: string;
   redo_tip?: string;
+  /** The card's art versions: "v2 / 5" ('' with no art), where it is, and ◀ Previous / Next ▶ tooltips. */
+  version_text?: string;
+  version_index?: number;
+  version_count?: number;
+  previous_version_tip?: string;
+  next_version_tip?: string;
 }
 
 /** One picture of a card (PySide6 core character_pictures and the picture menu). */
@@ -639,9 +645,23 @@ export interface InteractiveGalleryItem {
   characters: string[];
   /** "Ch. 12 · A, B", or "<character> (<sheet label>)". */
   caption: string;
-  kind: "image" | "sheet";
+  kind: "image" | "sheet" | "version";
   label: string;
   prompt: string;
+  /** "version" (View versions): the version's index, whether it is the current one, the change that made it. */
+  version?: number | null;
+  current?: boolean;
+  made?: string;
+  /** A chapter picture's versions (🔄 Regenerate image): the current one's index and how many (1 = only the picture). */
+  picture_version?: number;
+  picture_versions?: number;
+}
+
+/** The viewer's 🔄 Regenerate image of a chapter picture: its label, tooltip and why a GIF cannot be. */
+export interface InteractiveRegenerateImage {
+  label: string;
+  tip: string;
+  gif: string;
 }
 
 export interface InteractiveGallery {
@@ -650,6 +670,25 @@ export interface InteractiveGallery {
   characters: string[];
   sheets_key: string;
   sheets_label: string;
+  /** View versions: the character, its Chapter filter key, where its current version is and how many there are. */
+  versions_of?: string;
+  versions_key?: string;
+  version_index?: number;
+  version_count?: number;
+  use_version_label?: string;
+  regenerate_image?: InteractiveRegenerateImage;
+}
+
+/** Replace art ▾'s choices (own / book / generated), which have pictures, and the note on those that have none. */
+export interface InteractiveReplaceArt {
+  choices: Array<{ value: "own" | "book" | "generated"; label: string; tip: string }>;
+  has_book: boolean;
+  has_generated: boolean;
+  note: string;
+  /** From generated images…'s picker: each picture (inside Interactive_Images/) and its caption. */
+  generated?: Array<{ rel: string; caption: string }>;
+  /** The picker's titles (`{name}`: the character). */
+  picker_titles?: { book: string; generated: string };
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
@@ -674,10 +713,15 @@ export interface InteractiveReferences {
   style: string[];
   book_images: string[];
   style_book: string | null;
+  /** Art style reference › Generated image: the picture it uses (inside Interactive_Images/), null when the book has none. */
+  style_generated?: string | null;
+  /** The Generated image text when the book has no generated pictures. */
+  style_generated_none?: string;
   style_reference: string;
   style_reference_label: string;
   style_reference_options: Array<{ value: string; label: string }>;
   style_reference_hint: string;
+  replace_art?: InteractiveReplaceArt;
 }
 
 export interface InteractivePrompt {
@@ -1605,10 +1649,18 @@ export class Api {
   editInteractiveReferences = (body: {
     folder: string;
     action:
-      | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book"
+      | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book" | "set_style_generated"
       | "set_pick" | "clear_pick" | "set_narrator" | "set_priority" | "clear_not_visible"
       // the art edits (each one ↶ Undo art step)
-      | "delete_picture" | "rename_picture" | "move_picture" | "set_picture_order" | "undo_art" | "redo_art";
+      | "delete_picture" | "rename_picture" | "move_picture" | "set_picture_order" | "undo_art" | "redo_art"
+      // the art versions, and Replace art (a new version)
+      | "previous_version" | "next_version" | "use_version" | "replace_art";
+    /** use_version: the version's index (from the versions gallery). */
+    index?: number;
+    /** replace_art: where the pictures come from; `paths` (own) or `rels` (book: relative to the output folder;
+     * generated: inside Interactive_Images/). */
+    source?: "own" | "book" | "generated";
+    paths?: string[];
     /** set_pick: the ticked names. */
     names?: string[];
     /** set_priority: 0-5 (0 removes it). */
@@ -1638,10 +1690,11 @@ export class Api {
    * Generate profile / Generate art / Add additional art of one card or all the selected cards at once (one job, one
    * request per entry, in parallel with batch mode, each result saved as it arrives).
    */
-  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional") =>
+  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional", versions = 1) =>
     this.request<JobInfo>("/api/interactive-images/generate", {
       method: "POST",
-      body: JSON.stringify({ folder, names, step }),
+      // Regenerate art ▾: `versions` above 1 draws that many new versions, each kept as its own version
+      body: JSON.stringify(versions > 1 ? { folder, names, step, versions } : { folder, names, step }),
     });
   /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
   interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>
@@ -1649,12 +1702,30 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, name, rel, parent: parent ?? "" }),
     });
+  /** 🔄 Regenerate image: a chapter picture (`file` in Interactive_Images/) drawn again from its own record, as a job. */
+  interactiveRegenerateImage = (folder: string, file: string) =>
+    this.request<JobInfo>("/api/interactive-images/regenerate-image", {
+      method: "POST",
+      body: JSON.stringify({ folder, file }),
+    });
+  /** ◀ Previous version / Next version ▶ of a chapter picture: version `index` becomes the chapter's picture. */
+  interactivePictureVersion = (folder: string, file: string, index: number) =>
+    this.request<{ version: number; versions: number }>("/api/interactive-images/picture-version", {
+      method: "POST",
+      body: JSON.stringify({ folder, file, index }),
+    });
   /** The gallery: the chapter pictures and the characters' pictures ("Reference sheets"). */
-  interactiveGallery = (folder: string) =>
+  interactiveGallery = (folder: string, versionsOf = "") =>
     this.request<InteractiveGallery>("/api/interactive-images/gallery", {
       method: "POST",
-      body: JSON.stringify({ folder }),
+      // View versions: one character's art versions only
+      body: JSON.stringify(versionsOf ? { folder, versions_of: versionsOf } : { folder }),
     });
+  /** A picture of one of `name`'s art versions (the card's file, or kept in the art history folder). */
+  interactiveVersionPictureUrl = (folder: string, name: string, rel: string): string =>
+    this.assetUrl(
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}&version_of=${encodeURIComponent(name)}`,
+    ) ?? "";
   /**
    * A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. `version`
    * (the file's size and change time) lets the webview keep the picture until the file changes.

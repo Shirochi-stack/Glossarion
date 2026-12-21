@@ -42,6 +42,8 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/generate", post(generate_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
         .route("/api/interactive-images/gallery", post(gallery_route))
+        .route("/api/interactive-images/regenerate-image", post(regenerate_image_route))
+        .route("/api/interactive-images/picture-version", post(picture_version_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
         .route("/api/interactive-images/placeholders", get(placeholders_route))
@@ -183,6 +185,47 @@ fn card_pictures(refs: &ii::References, name: &str) -> Vec<Value> {
 
 /// The gallery (PySide6 InteractiveImagesGalleryDialog): the book's chapter pictures, then the
 /// characters' pictures (the Chapter filter's "Reference sheets"), with the filters' choices.
+fn gallery_item_json(i: &art::GalleryImage) -> Value {
+    json!({
+        "id": i.id,
+        "key": i.key,
+        "chapter": i.chapter_number,
+        "index": i.index,
+        "file": i.file,
+        "characters": i.characters,
+        "caption": i.caption(),
+        "kind": i.kind,
+        "label": i.label,
+        "prompt": i.prompt,
+        "version": i.version,
+        "current": i.current,
+        "made": i.made,
+        // a chapter picture's versions (Regenerate image)
+        "picture_version": i.picture_version,
+        "picture_versions": i.versions.max(1),
+    })
+}
+
+/// **View versions** of `name`: every picture of every art version (kind "version", the current one marked), the
+/// gallery's Chapter filter item "<name>: art versions".
+fn versions_gallery_json(out: &Path, refs: &ii::References, name: &str) -> Value {
+    let key = refs.char_key(name);
+    let items = art::gallery_art_versions(out, refs, &key);
+    let (current, count) = refs.art_version_position(&key);
+    json!({
+        "items": items.iter().map(gallery_item_json).collect::<Vec<_>>(),
+        "chapters": [{"key": art::gallery_versions_key(&key), "label": art::gallery_versions_label(&key)}],
+        "characters": [key.clone()],
+        "sheets_key": art::GALLERY_SHEETS_KEY,
+        "sheets_label": art::GALLERY_SHEETS_LABEL,
+        "versions_of": key,
+        "versions_key": art::gallery_versions_key(&key),
+        "version_index": current,
+        "version_count": count,
+        "use_version_label": art::USE_VERSION_LABEL,
+    })
+}
+
 fn gallery_json(out: &Path, refs: &ii::References) -> Value {
     let mut items = art::gallery_images(out);
     items.extend(art::gallery_reference_sheets(out, refs));
@@ -203,23 +246,72 @@ fn gallery_json(out: &Path, refs: &ii::References) -> Value {
     }
     names.sort_by_key(|n| n.to_lowercase());
     json!({
-        "items": items.iter().map(|i| json!({
-            "id": i.id,
-            "key": i.key,
-            "chapter": i.chapter_number,
-            "index": i.index,
-            "file": i.file,
-            "characters": i.characters,
-            "caption": i.caption(),
-            "kind": i.kind,
-            "label": i.label,
-            "prompt": i.prompt,
-        })).collect::<Vec<_>>(),
+        "items": items.iter().map(gallery_item_json).collect::<Vec<_>>(),
         "chapters": chapters,
         "characters": names,
         "sheets_key": art::GALLERY_SHEETS_KEY,
         "sheets_label": art::GALLERY_SHEETS_LABEL,
+        "regenerate_image": {"label": art::REGENERATE_IMAGE_LABEL, "tip": art::REGENERATE_IMAGE_TIP, "gif": art::REGENERATE_IMAGE_GIF},
     })
+}
+
+/// A chapter picture's file name from a request (`file`): one file directly in `Interactive_Images/`.
+fn chapter_picture_name(body: &Value) -> Option<String> {
+    let file = body.get("file").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let ok = !file.is_empty() && !file.contains(['/', '\\']) && file != "." && file != "..";
+    ok.then_some(file)
+}
+
+/// The viewer's **🔄 Regenerate image** (`folder`, `file`: a chapter picture): starts the job that draws it again
+/// from its own record; the old picture is kept as a version. Answers with the job (progress, Stop and the end are
+/// those of any job). A GIF is refused.
+async fn regenerate_image_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let Some(file) = chapter_picture_name(&body) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid picture");
+    };
+    if file.to_ascii_lowercase().ends_with(".gif") {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, art::REGENERATE_IMAGE_GIF);
+    }
+    if let Ok((out, _)) = book_output(&st, &folder) {
+        if ii::image_record(&out, &file).0.is_empty() {
+            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "That picture is not one of the book's chapter pictures");
+        }
+    }
+    match st.jobs.submit_regenerate_image_job(folder, file) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// The viewer's **◀ Previous version / Next version ▶** of a chapter picture (`folder`, `file`, `index`): that
+/// version becomes the chapter's picture. Answers `{version, versions}`.
+async fn picture_version_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let Some(file) = chapter_picture_name(&body) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid picture");
+    };
+    let Some(index) = body.get("index").and_then(Value::as_u64).map(|i| i as usize) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A version index is needed");
+    };
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (out, _) = book_output(&st, &folder)?;
+        art::switch_picture_version(&out, &file, index).map_err(|e| e.to_string())?;
+        let (version, versions) = art::picture_version_position(&ii::image_record(&out, &file).1);
+        Ok(json!({"version": version, "versions": versions}))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Switching the version failed"),
+    }
 }
 
 fn references_json(
@@ -282,6 +374,12 @@ fn references_json(
                 "can_redo": refs.can_redo_art(&name),
                 "undo_tip": refs.art_undo_tooltip(&name, None),
                 "redo_tip": refs.art_redo_tooltip(&name, None),
+                // ◀ Previous version / Next version ▶, the card's "v2 / 5" and their tooltips
+                "version_text": refs.art_version_text(&name),
+                "version_index": refs.art_version_position(&name).0,
+                "version_count": refs.art_version_position(&name).1,
+                "previous_version_tip": refs.art_version_tooltip(&name, -1, None),
+                "next_version_tip": refs.art_version_tooltip(&name, 1, None),
                 // Add additional art: shown with drawn art; the sheets it would draw for each
                 // Reference sheets per character value (index 0 = 1 sheet), so the card follows
                 // the setting as it is changed
@@ -307,6 +405,10 @@ fn references_json(
         .collect();
     let style_book = ii::book_style_image(out, refs, Some(source))
         .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
+    // Generated image: the picture it uses, inside Interactive_Images/ (as the generated pictures' list gives them)
+    let folder = ii::interactive_dir(out);
+    let style_generated = ii::generated_style_image(out, refs)
+        .map(|p| p.strip_prefix(&folder).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
     // Pick characters (PySide6 / Flet): every glossary entry of any type, ticked when it gets a
     // profile and art now (the pick, or the filter and Max characters)
     // and the glossary gender of each (PySide6 entry_genders: '' = unknown)
@@ -334,11 +436,82 @@ fn references_json(
         "style": refs.style,
         "book_images": books,
         "style_book": style_book,
+        "style_generated": style_generated,
+        "style_generated_none": ii::STYLE_GENERATED_NONE,
         "style_reference": s.style_reference,
         "style_reference_label": ii::style_reference_label(&s.style_reference),
         "style_reference_options": ii::STYLE_REFERENCE_OPTIONS.iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
         "style_reference_hint": ii::STYLE_REFERENCE_HINT,
+        // Replace art ▾: Your own image… / From the book's images… / From generated images…; a choice with no
+        // pictures is greyed out and the note says why
+        "replace_art": {
+            "choices": art::REPLACE_ART_CHOICES.iter().map(|(v, l, tip)| json!({"value": v, "label": l, "tip": tip})).collect::<Vec<_>>(),
+            "has_book": !ii::book_images(out, Some(source)).is_empty(),
+            "has_generated": !art::generated_pictures(out, refs).is_empty(),
+            // From generated images…'s picker: each picture (inside Interactive_Images/) and its caption
+            "generated": art::generated_pictures(out, refs).iter().map(|i| json!({"rel": i.file, "caption": i.caption()})).collect::<Vec<_>>(),
+            "picker_titles": {"book": art::REPLACE_ART_PICKER_BOOK, "generated": art::REPLACE_ART_PICKER_GENERATED},
+            "note": art::replace_art_note(&replace_art_empty(out, source, refs)),
+        },
     })
+}
+
+/// The Replace art choices with no pictures to pick (the book's, the generated ones).
+fn replace_art_empty(out: &Path, source: &Path, refs: &ii::References) -> Vec<&'static str> {
+    let mut empty = Vec::new();
+    if ii::book_images(out, Some(source)).is_empty() {
+        empty.push(art::REPLACE_ART_BOOK);
+    }
+    if art::generated_pictures(out, refs).is_empty() {
+        empty.push(art::REPLACE_ART_GENERATED);
+    }
+    empty
+}
+
+/// **Replace art** (`name`, `source`: own | book | generated; `paths` for own, `rels` for the others): the pictures
+/// are checked (a book picture is one of [`ii::book_images`], relative to the output folder; a generated one is one
+/// of [`art::generated_pictures`], relative to `Interactive_Images/`), copied in as the character's own pictures,
+/// and the drawn ones go to the art history: one new version.
+fn replace_art_edit(out: &Path, source: &Path, refs: &mut ii::References, body: &Value) -> Result<(), String> {
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return Err("A character name is needed".into());
+    }
+    let list = |k: &str| -> Vec<String> {
+        body.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+    };
+    let paths: Vec<PathBuf> = match body.get("source").and_then(Value::as_str).unwrap_or("") {
+        art::REPLACE_ART_OWN => list("paths").into_iter().map(PathBuf::from).collect(),
+        art::REPLACE_ART_BOOK => {
+            let books = ii::book_images(out, Some(source));
+            list("rels")
+                .iter()
+                .map(|rel| {
+                    let full = out.join(safe_rel(rel).ok_or("Invalid picture")?);
+                    if books.contains(&full) { Ok(full) } else { Err("That picture is not one of the book's own pictures".to_string()) }
+                })
+                .collect::<Result<_, String>>()?
+        }
+        art::REPLACE_ART_GENERATED => {
+            let made: HashSet<String> = art::generated_pictures(out, refs).into_iter().map(|i| i.file).collect();
+            list("rels")
+                .iter()
+                .map(|rel| {
+                    safe_rel(rel).ok_or("Invalid picture")?;
+                    if made.contains(rel) { Ok(ii::interactive_dir(out).join(rel)) } else { Err("That picture is not one of the generated images".to_string()) }
+                })
+                .collect::<Result<_, String>>()?
+        }
+        _ => return Err("The source is own, book or generated".into()),
+    };
+    if paths.is_empty() {
+        return Err("No picture chosen".into());
+    }
+    let (added, errors) = refs.replace_art(out, &name, &paths);
+    if added.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(())
 }
 
 async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -363,7 +536,7 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
 }
 
 /// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
-/// remove_character, set_style_book, set_pick, clear_pick, set_narrator, clear_not_visible, set_priority, and the art
+/// remove_character, set_style_book, set_style_generated, set_pick, clear_pick, set_narrator, clear_not_visible, set_priority, and the art
 /// edits of [`art_edit`]). Answers with the references after the edit.
 async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
@@ -421,6 +594,16 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 }
                 ii::set_book_style_image(&out, &mut refs, &full);
             }
+            "set_style_generated" => {
+                // `rel`: one of the generated pictures (inside Interactive_Images/), stored relative to the output folder
+                let rel = text("rel");
+                let rel_path = safe_rel(&rel).ok_or("Invalid picture")?;
+                let full = ii::interactive_dir(&out).join(rel_path);
+                if !ii::generated_style_images(&out, &refs).iter().any(|p| *p == full) {
+                    return Err("That picture is not one of the book's generated pictures".into());
+                }
+                refs.style_generated = Some(ii::style_generated_rel(&out, &full));
+            }
             "set_pick" => {
                 // the Pick characters list saved: the ticked names, plus earlier picks no longer in the glossary
                 let ticked: Vec<String> = body
@@ -446,6 +629,7 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 let value = body.get("value").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
                 refs.set_character_priority(&who, value);
             }
+            "replace_art" => replace_art_edit(&out, &source, &mut refs, &body)?,
             other => art_edit(&out, &mut refs, other, &body)?,
         }
         refs.save(&out).map_err(|e| e.to_string())?;
@@ -476,7 +660,8 @@ fn card_picture(refs: &ii::References, body: &Value, name_key: &str, rel_key: &s
 /// The art edits of a card, the viewer and the gallery, each one art undo step (PySide6 card
 /// picture menu): delete_picture (`name`, `rel`, or `pictures`: `[{name, rel}]` from the gallery),
 /// rename_picture (`text`; '' restores the label), move_picture (`delta` -1 / +1), set_picture_order
-/// (`rels`, a drag), undo_art and redo_art.
+/// (`rels`, a drag), undo_art and redo_art; and the versions: previous_version, next_version and use_version
+/// (`index`, from the versions gallery). A rename or a reorder edits the current version.
 fn art_edit(out: &Path, refs: &mut ii::References, action: &str, body: &Value) -> Result<(), String> {
     match action {
         "delete_picture" => {
@@ -523,6 +708,32 @@ fn art_edit(out: &Path, refs: &mut ii::References, action: &str, body: &Value) -
                 return Err(if action == "undo_art" { "Nothing to undo" } else { "Nothing to redo" }.into());
             }
         }
+        "previous_version" | "next_version" | "use_version" => {
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Err("A character name is needed".into());
+            }
+            let changed = match action {
+                "previous_version" => refs.previous_art_version(out, &name),
+                "next_version" => refs.next_art_version(out, &name),
+                _ => {
+                    let index = body.get("index").and_then(Value::as_u64).ok_or("A version number is needed")? as usize;
+                    let (current, count) = refs.art_version_position(&name);
+                    if index >= count {
+                        return Err("No such version".into());
+                    }
+                    index == current || refs.switch_art_version(out, &name, index)
+                }
+            };
+            if !changed {
+                return Err(match action {
+                    "previous_version" => "This is the first version",
+                    "next_version" => "This is the last version",
+                    _ => "That version could not be shown",
+                }
+                .into());
+            }
+        }
         other => return Err(format!("Unknown action '{other}'")),
     }
     Ok(())
@@ -561,16 +772,23 @@ async fn regenerate_sheet_route(State(st): State<AppState>, headers: HeaderMap, 
     }
 }
 
-/// The gallery's pictures (`folder`): the chapter pictures and the characters' pictures.
+/// The gallery's pictures (`folder`): the chapter pictures and the characters' pictures; with `versions_of` (View
+/// versions) the pictures of every art version of that character.
 async fn gallery_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let versions_of = body.get("versions_of").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(String::from);
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let (out, _) = book_output(&st2, &folder)?;
-        Ok(gallery_json(&out, &ii::References::load(&out)))
+        let refs = ii::References::load(&out);
+        // View versions: one character's art versions only
+        match versions_of.as_deref() {
+            Some(name) => Ok(versions_gallery_json(&out, &refs, name)),
+            None => Ok(gallery_json(&out, &refs)),
+        }
     })
     .await;
     match res {
@@ -618,7 +836,9 @@ async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(bod
     if names.is_empty() {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
     }
-    match st.jobs.submit_card_references_job(folder, names, step) {
+    // Regenerate art ▾: how many versions to draw (1 = Regenerate art as before)
+    let versions = body.get("versions").and_then(Value::as_u64).unwrap_or(1).clamp(1, art::MAX_REGENERATE_VERSIONS as u64) as usize;
+    match st.jobs.submit_card_references_job(folder, names, step, versions) {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
     }
@@ -655,8 +875,12 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
         Ok(v) => v,
         Err(e) => return err_resp(StatusCode::NOT_FOUND, e),
     };
+    let version_of = q.get("version_of").map(|n| n.trim()).filter(|n| !n.is_empty());
     let full = if q.get("book").map(|v| v == "1").unwrap_or(false) {
         out.join(rel_path)
+    } else if let Some(name) = version_of {
+        // a picture of one of the character's art versions: the card's file or the art history folder's
+        art::version_picture_path(&out, name, &rel)
     } else {
         ii::interactive_dir(&out).join(rel_path)
     };
@@ -1011,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn the_art_edits_are_undoable_steps_and_the_card_lists_its_pictures_in_order() {
+    fn the_art_edits_make_versions_and_the_card_lists_its_pictures_in_order() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path();
         let profile = r#"{"appearance": {"hair": "silver"}, "outfits": [{"name": "uniform", "clothes": "blazer", "shoes": "", "accessories": ["headband"], "when": ""}, {"name": "armour", "clothes": "plate", "shoes": "", "accessories": [], "when": ""}], "accessories": [{"item": "headband", "worn_on": "head", "when": ""}], "comment": ""}"#;
@@ -1037,19 +1261,39 @@ mod tests {
         assert_eq!(pics[0]["can_left"], false);
         assert_eq!(pics[2]["can_right"], false);
         assert_eq!(pics[1]["parent"], rels[0].as_str());
-        // the dragged order, then a delete from the gallery: every edit one undo step
+        // a rename and a reorder edit the current version: still one version
+        assert_eq!(card["version_text"], "v1 / 1");
+        assert_eq!(card["previous_version_tip"], "This is the first version");
+        // the dragged order (in place), then a delete from the gallery: a new version
         art_edit(out, &mut refs, "set_picture_order", &json!({"name": "Mira", "rels": [rels[1], rels[0]]})).unwrap();
         art_edit(out, &mut refs, "delete_picture", &json!({"pictures": [{"name": "Mira", "rel": rels[0]}]})).unwrap();
         assert_eq!(refs.character_pictures("Mira").len(), 2);
-        assert!(card["undo_tip"].as_str().unwrap().starts_with("Undo Reorder pictures: restore the 3 sheets from "));
-        for _ in 0..4 {
-            art_edit(out, &mut refs, "undo_art", &json!({"name": "Mira"})).unwrap();
-        }
-        assert_eq!(refs.character_pictures("Mira").into_iter().map(|(r, _)| r).collect::<Vec<_>>(), rels);
-        assert!(refs.picture_name(&rels[2]).is_empty());
-        assert_eq!(art_edit(out, &mut refs, "undo_art", &json!({"name": "Mira"})), Err("Nothing to undo".into()));
-        art_edit(out, &mut refs, "redo_art", &json!({"name": "Mira"})).unwrap();
+        let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
+        let card = v["characters"][0].clone();
+        assert_eq!((card["version_text"].as_str(), card["version_index"].as_u64(), card["version_count"].as_u64()), (Some("v2 / 2"), Some(1), Some(2)));
+        assert!(card["previous_version_tip"].as_str().unwrap().starts_with("Show v1 (First art, 3 sheets"), "{}", card["previous_version_tip"]);
+        assert_eq!(card["next_version_tip"], "This is the last version");
+        assert_eq!(art_edit(out, &mut refs, "next_version", &json!({"name": "Mira"})), Err("This is the last version".into()));
+        art_edit(out, &mut refs, "previous_version", &json!({"name": "Mira"})).unwrap();
+        assert_eq!(refs.character_pictures("Mira").len(), 3);
         assert_eq!(refs.picture_name(&rels[2]), "Plate");
+        assert_eq!(art_edit(out, &mut refs, "previous_version", &json!({"name": "Mira"})), Err("This is the first version".into()));
+        art_edit(out, &mut refs, "use_version", &json!({"name": "Mira", "index": 1})).unwrap();
+        assert_eq!(refs.character_pictures("Mira").len(), 2);
+        assert_eq!(art_edit(out, &mut refs, "use_version", &json!({"name": "Mira", "index": 5})), Err("No such version".into()));
+        art_edit(out, &mut refs, "next_version", &json!({"name": "Mira"})).unwrap_err();
+        art_edit(out, &mut refs, "use_version", &json!({"name": "Mira", "index": 0})).unwrap();
+        // View versions: every picture of both versions, the current one marked, served from the history folder too
+        let vg = versions_gallery_json(out, &refs, "mira");
+        let items = vg["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3 + 2);
+        assert!(items.iter().all(|i| i["kind"] == "version" && i["key"] == "__versions__|Mira"));
+        assert_eq!(items.iter().filter(|i| i["current"] == true).count(), 3);
+        assert_eq!(vg["chapters"][0]["label"], "Mira: art versions");
+        assert_eq!((vg["version_index"].as_u64(), vg["version_count"].as_u64()), (Some(0), Some(2)));
+        for i in items {
+            assert!(art::version_picture_path(out, "Mira", i["file"].as_str().unwrap()).is_file());
+        }
         // a picture of another card, or outside the folder, is refused
         assert!(art_edit(out, &mut refs, "delete_picture", &json!({"name": "Tomas", "rel": rels[1]})).is_err());
         assert!(art_edit(out, &mut refs, "rename_picture", &json!({"name": "Mira", "rel": "../x.png", "text": "x"})).is_err());
@@ -1057,9 +1301,115 @@ mod tests {
         let g = gallery_json(out, &refs);
         assert_eq!(g["items"].as_array().unwrap().len(), 3);
         assert!(g["items"].as_array().unwrap().iter().all(|i| i["kind"] == "sheet" && i["key"] == art::GALLERY_SHEETS_KEY));
-        assert_eq!(g["items"][2]["caption"], "Mira (Plate)");
+        assert!(g["items"].as_array().unwrap().iter().any(|i| i["caption"] == "Mira (Plate)"));
         assert_eq!(g["characters"], json!(["Mira"]));
         assert_eq!(g["chapters"], json!([]));
+    }
+
+    #[test]
+    fn replace_art_takes_checked_pictures_and_retires_the_drawn_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let source = out.join("book.epub");
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", "Silver hair.");
+        let drawn = refs.add_generated_image(out, "Mira", &png(), "png").unwrap();
+        // no book pictures, one generated (the drawn sheet): the book choice is greyed out and the note says why
+        let v = references_json(out, &source, &refs, &Map::new(), &[]);
+        assert_eq!(v["replace_art"]["has_book"], false);
+        assert_eq!(v["replace_art"]["has_generated"], true);
+        assert_eq!(v["replace_art"]["generated"][0]["rel"], drawn.as_str());
+        assert_eq!(v["replace_art"]["note"], "This book has no pictures of its own");
+        assert_eq!(v["replace_art"]["choices"].as_array().unwrap().len(), 3);
+        // a picture that is not one of the generated ones, or a bad source, is refused
+        let bad = json!({"name": "Mira", "source": "generated", "rels": ["references/other.png"]});
+        assert!(replace_art_edit(out, &source, &mut refs, &bad).is_err());
+        assert!(replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "book", "rels": ["../x.png"]})).is_err());
+        assert!(replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "web", "rels": [drawn]})).is_err());
+        // the drawn sheet picked: copied in as Mira's own picture, the drawn one goes to the history
+        replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "generated", "rels": [drawn]})).unwrap();
+        let (user, now_drawn) = refs.character_images("Mira");
+        assert_eq!((user.len(), now_drawn.len()), (1, 0));
+        assert_eq!(refs.art_version_text("Mira"), "v2 / 2");
+        // a book picture (relative to the output folder)
+        std::fs::create_dir_all(out.join("images")).unwrap();
+        std::fs::write(out.join("images").join("cover.png"), png()).unwrap();
+        let books = ii::book_images(out, Some(&source));
+        if let Some(first) = books.first() {
+            let rel = first.strip_prefix(out).unwrap().to_string_lossy().replace('\\', "/");
+            replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "book", "rels": [rel]})).unwrap();
+            assert_eq!(refs.character_images("Mira").0.len(), 2);
+        }
+    }
+
+    fn png() -> Vec<u8> {
+        // the PNG signature: what the picture check reads
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0; 16]);
+        bytes
+    }
+
+    #[test]
+    fn the_gallery_gives_a_chapter_pictures_versions_and_switching_one_copies_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = ii::interactive_dir(out);
+        std::fs::create_dir_all(folder.join(art::PICTURE_VERSIONS_FOLDER)).unwrap();
+        let mut one = png();
+        one.extend_from_slice(b"one");
+        let mut two = png();
+        two.extend_from_slice(b"two");
+        std::fs::write(folder.join("ch1_img1.png"), &two).unwrap();
+        std::fs::write(folder.join("picture_versions/ch1_img1_v1.png"), &one).unwrap();
+        std::fs::write(folder.join("picture_versions/ch1_img1_v2.png"), &two).unwrap();
+        let progress = json!({"chapters": {"ch1": {"chapter": 1, "images": [{"file": "ch1_img1.png", "status": "completed",
+            "prompt": "p", "version": 1, "versions": [
+                {"file": "picture_versions/ch1_img1_v1.png", "made": art::PICTURE_MADE_FIRST, "made_time": "2026-12-21T10:00:00"},
+                {"file": "picture_versions/ch1_img1_v2.png", "made": art::PICTURE_MADE_REGENERATE, "made_time": "2026-12-21T10:05:00"}]}]}}});
+        std::fs::write(ii::progress_path(out), progress.to_string()).unwrap();
+        let g = gallery_json(out, &ii::References::default());
+        let item = &g["items"][0];
+        assert_eq!((item["picture_version"].as_u64(), item["picture_versions"].as_u64()), (Some(1), Some(2)));
+        assert!(item["version"].is_null(), "not an art version tile");
+        assert_eq!(g["regenerate_image"]["label"], "🔄 Regenerate image");
+        assert_eq!(
+            g["regenerate_image"]["tip"],
+            "Draw this picture again from its own prompt, ratio and reference images; the old picture is kept as a version"
+        );
+        art::switch_picture_version(out, "ch1_img1.png", 0).unwrap();
+        assert_eq!(std::fs::read(folder.join("ch1_img1.png")).unwrap(), one);
+        assert_eq!(gallery_json(out, &ii::References::default())["items"][0]["picture_version"], 0);
+        // only a file directly in Interactive_Images/
+        assert_eq!(chapter_picture_name(&json!({"file": "ch1_img1.png"})).as_deref(), Some("ch1_img1.png"));
+        assert!(chapter_picture_name(&json!({"file": "../x.png"})).is_none());
+        assert!(chapter_picture_name(&json!({"file": "references/m.png"})).is_none());
+    }
+
+    #[test]
+    fn the_style_choices_list_generated_image_with_its_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let mut refs = ii::References::default();
+        let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
+        let labels: Vec<&str> = v["style_reference_options"].as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect();
+        assert_eq!(labels[4..], ["Book's own image", "Generated image", "Your own image"]);
+        assert!(v["style_generated"].is_null(), "no generated pictures");
+        assert_eq!(v["style_generated_none"], "This book has no generated images");
+        let folder = ii::interactive_dir(out);
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["Glossarion_ch001_1.png", "Glossarion_ch002_1.png"] {
+            std::fs::write(folder.join(f), png()).unwrap();
+        }
+        let progress = json!({"chapters": {
+            "ch1": {"chapter": 1, "images": [{"file": "Glossarion_ch001_1.png", "status": "completed"}]},
+            "ch2": {"chapter": 2, "images": [{"file": "Glossarion_ch002_1.png", "status": "completed"}]}}});
+        std::fs::write(ii::progress_path(out), progress.to_string()).unwrap();
+        // nothing picked: the first; picked: that one (stored relative to the output folder)
+        assert_eq!(references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[])["style_generated"], "Glossarion_ch001_1.png");
+        refs.style_generated = Some("Interactive_Images/Glossarion_ch002_1.png".into());
+        let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
+        assert_eq!(v["style_generated"], "Glossarion_ch002_1.png");
+        assert_eq!(v["replace_art"]["generated"].as_array().unwrap().len(), 2, "the picker's list");
     }
 
     #[test]

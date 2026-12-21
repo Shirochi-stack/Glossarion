@@ -2,7 +2,7 @@
 
 Rename a picture, reorder a card's pictures (the order Sheets sent per character uses), delete one sheet, regenerate
 one sheet (from its parent, or from another sheet chosen as its new parent without ever making a cycle), the per
-character art undo / redo (the replaced files kept under references/history/, ten steps), the gallery's Reference
+character art versions (the replaced files kept under references/history/, every version), the gallery's Reference
 sheets, and the one-time migration of the sheet_outfit_bare placeholder text.
 """
 import os
@@ -154,36 +154,40 @@ def test_delete_keeps_the_file_for_undo_and_the_sheet_counts_as_missing(book):
     assert gone not in core.character_images(refs, 'Mira')[1] and kept.is_file()
 
 
-def test_undo_restores_names_order_and_parents_and_a_new_change_clears_redo(book):
+def test_rename_and_reorder_edit_the_version_and_a_new_change_after_going_back_keeps_the_later_ones(book):
+    # owner 2026-12-21: versions instead of undo / redo; a rename or a reorder is no new version, and a change made
+    # on an earlier version is added at the end (the later versions stay)
     refs, plan, rels = _drawn_book(book)
     first, headband, battle, gym = rels
-    before = core.art_state(refs, 'Mira')
     core.art_change(str(book), refs, 'Mira', core.ART_STEP_RENAME,
                     lambda: core.rename_picture(refs, gym, 'PE'), now=NOW)
     core.art_change(str(book), refs, 'Mira', core.ART_STEP_REORDER,
                     lambda: core.move_picture(refs, 'Mira', gym, -3), now=NOW)
+    assert core.art_version_position(refs, 'Mira') == (0, 1) and core.picture_name(refs, gym) == 'PE'
     core.art_change(str(book), refs, 'Mira', core.ART_STEP_SHEET,
                     lambda: core.set_sheet_parent(refs, 'Mira', battle, headband), now=NOW)
-    assert len(refs[core.ART_HISTORY_KEY]['Mira']['undo']) == 3
+    assert core.art_version_position(refs, 'Mira') == (1, 2)
     assert not core.push_art_step(str(book), refs, 'Mira', 'nothing', core.art_state(refs, 'Mira'))   # no change
-    assert core.undo_art(str(book), refs, 'Mira') == core.ART_STEP_SHEET
+    assert core.previous_art_version(str(book), refs, 'Mira')
     assert core.sheet_parent_picture(refs, 'Mira', battle) == first
-    assert core.undo_art(str(book), refs, 'Mira') == core.ART_STEP_REORDER
-    assert core.character_images(refs, 'Mira')[1][0] == first
-    assert core.undo_art(str(book), refs, 'Mira') == core.ART_STEP_RENAME
-    assert core.art_state(refs, 'Mira') == before and core.undo_art(str(book), refs, 'Mira') is None
-    assert core.redo_art(str(book), refs, 'Mira') == core.ART_STEP_RENAME and core.picture_name(refs, gym) == 'PE'
-    core.art_change(str(book), refs, 'Mira', core.ART_STEP_RENAME, lambda: core.rename_picture(refs, gym, 'Gym'))
-    assert not core.can_redo_art(refs, 'Mira')                               # a new change clears the redo steps
+    assert core.character_images(refs, 'Mira')[1][0] == gym and core.picture_name(refs, gym) == 'PE'
+    assert not core.previous_art_version(str(book), refs, 'Mira')               # the first version
+    # a change on v1 of 2: v1, v2 stay, the new one is v3 and current
+    core.delete_picture(str(book), refs, 'Mira', headband, now=NOW)
+    assert core.art_version_position(refs, 'Mira') == (2, 3) and not core.can_redo_art(refs, 'Mira')
+    labels = [v['label'] for v in core.art_versions(refs, 'Mira')]
+    assert labels == ['First art', core.ART_STEP_SHEET, core.ART_STEP_DELETE]
+    assert core.switch_art_version(str(book), refs, 'Mira', 1)
+    assert core.sheet_parent_picture(refs, 'Mira', battle) == headband and headband in refs['characters']['Mira']
     core.save_references(str(book), refs)
     loaded = core.load_references(str(book))
     assert loaded[core.ART_HISTORY_KEY] == refs[core.ART_HISTORY_KEY]
 
 
-def test_ten_steps_are_kept_and_the_files_only_older_steps_kept_are_deleted(book):
+def test_every_version_and_its_files_are_kept(book):
     refs, plan, rels = _drawn_book(book)
     history = Path(core.history_dir(str(book), 'Mira'))
-    kept_first = None
+    retired = []
     for step in range(12):
         rel = core.character_images(refs, 'Mira')[1][-1]
         new = core.add_generated_image(str(book), refs, 'Mira', _png((step, 1, 1)), 'png')
@@ -192,11 +196,9 @@ def test_ten_steps_are_kept_and_the_files_only_older_steps_kept_are_deleted(book
         before['generated'].remove(new)
         core.retire_picture(str(book), refs, rel)
         core.push_art_step(str(book), refs, 'Mira', core.ART_STEP_SHEET, before)
-        if step == 0:
-            kept_first = os.path.basename(rel)
-    assert len(refs[core.ART_HISTORY_KEY]['Mira']['undo']) == core.ART_HISTORY_LIMIT == 10
-    files = sorted(os.listdir(history))
-    assert kept_first not in files and len(files) == 10
+        retired.append(os.path.basename(rel))
+    assert core.ART_HISTORY_LIMIT is None and core.art_version_position(refs, 'Mira') == (12, 13)
+    assert sorted(os.listdir(history)) == sorted(retired)                     # none deleted
 
 
 def test_the_tooltips_name_the_change_and_what_it_restores():
@@ -219,7 +221,7 @@ def test_the_tooltips_name_the_change_and_what_it_restores():
     refs[core.ART_HISTORY_KEY]['Mira']['undo'][0]['state'] = dict(state, pictures=[], generated=[])
     assert core.art_undo_tooltip(refs, 'Mira', today) == "Undo Regenerate art: back to no pictures, as at 21:15"
     assert core.picture_delete_confirmation([('Mira', 'school uniform')]) == (
-        'Delete Mira\'s picture "school uniform"?\n↶ Undo art on Mira\'s card brings it back.')
+        'Delete Mira\'s picture "school uniform"?\n◀ Previous version on Mira\'s card brings it back.')
     assert core.picture_delete_confirmation([('Mira', 'a'), ('Tomas', 'b')]).startswith('Delete 2 character pictures?')
 
 

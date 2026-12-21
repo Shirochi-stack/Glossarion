@@ -1086,6 +1086,8 @@ def load_references(output_dir):
     }
     if isinstance(data.get(STYLE_BOOK_KEY), str) and data[STYLE_BOOK_KEY]:
         refs[STYLE_BOOK_KEY] = data[STYLE_BOOK_KEY]   # the "Book's own image" picture (absent = the book's first)
+    if isinstance(data.get(STYLE_GENERATED_KEY), str) and data[STYLE_GENERATED_KEY]:
+        refs[STYLE_GENERATED_KEY] = data[STYLE_GENERATED_KEY]   # the "Generated image" picture (absent = the first)
     if isinstance(data.get(NARRATOR_KEY), str) and data[NARRATOR_KEY].strip():
         refs[NARRATOR_KEY] = data[NARRATOR_KEY].strip()   # the character who tells the story ("I")
     if isinstance(data.get(PICKED_KEY), list):
@@ -1169,7 +1171,15 @@ def _load_picture_tools(data, refs):
                 steps = [step for step in stacks.get(side) or () if isinstance(step, dict)
                          and isinstance(step.get('state'), dict)]
                 entry[side] = [{'label': str(step.get('label') or ''), 'time': str(step.get('time') or ''),
-                                'state': _clean_art_state(step['state'])} for step in steps][-ART_HISTORY_LIMIT:]
+                                'state': _clean_art_state(step['state']),
+                                'made': str(step.get('made') or ''), 'made_time': str(step.get('made_time') or '')}
+                               for step in steps]
+                if ART_HISTORY_LIMIT:
+                    entry[side] = entry[side][-ART_HISTORY_LIMIT:]
+            # the change that made the current version (its label in the versions list)
+            for key in ('made', 'made_time'):
+                if isinstance(stacks.get(key), str) and stacks.get(key):
+                    entry[key] = stacks[key]
             if entry['undo'] or entry['redo']:
                 clean[str(name)] = entry
         if clean:
@@ -1374,6 +1384,41 @@ def book_style_image(output_dir, refs=None):
 def set_book_style_image(output_dir, refs, path):
     """Remember ``path`` (one of :func:`book_images`) as this book's "Book's own image" art style (``refs`` mutated)."""
     refs[STYLE_BOOK_KEY] = os.path.relpath(path, output_dir).replace('\\', '/')
+
+
+#: references.json: the picture the "Generated image" art style uses (relative to the output folder)
+STYLE_GENERATED_KEY = 'style_generated'
+
+
+def generated_style_images(output_dir, refs=None):
+    """The pictures the "Generated image" art style can be: the ones Replace art › From generated images… lists
+    (:func:`interactive_images_progress_core.generated_pictures`: chapter pictures, then drawn sheets), as gallery
+    items; [] without a book."""
+    if not output_dir:
+        return []
+    from interactive_images_progress_core import generated_pictures
+    return generated_pictures(output_dir, refs)
+
+
+def generated_style_image(output_dir, refs=None):
+    """The picture the "Generated image" art style uses for this book: the one picked (``references.json``
+    ``style_generated``) while it exists, else the book's first generated picture; None when it has none."""
+    if not output_dir:
+        return None
+    refs = refs if refs is not None else load_references(output_dir)
+    rel = refs.get(STYLE_GENERATED_KEY)
+    if rel:
+        path = os.path.normpath(os.path.join(output_dir, rel))
+        if os.path.isfile(path):
+            return path
+    items = generated_style_images(output_dir, refs)
+    return items[0].path if items else None
+
+
+def set_generated_style_image(output_dir, refs, path):
+    """Remember ``path`` (one of :func:`generated_style_images`) as this book's "Generated image" art style (``refs``
+    mutated)."""
+    refs[STYLE_GENERATED_KEY] = os.path.relpath(path, output_dir).replace('\\', '/')
 
 
 #: Who wrote a profile: ``auto`` (the profile prompt's reply) or ``edited`` (the user; auto generation never
@@ -1896,6 +1941,53 @@ def add_generated_image(output_dir, refs, character, data, ext='png'):
     return rel
 
 
+#: A character card's Replace art menu (every GUI): ``(choice, label, tooltip)``; the pictures of 'book' are
+#: :func:`book_images`, those of 'generated' ``interactive_images_progress_core.generated_pictures``
+REPLACE_ART_OWN, REPLACE_ART_BOOK, REPLACE_ART_GENERATED = 'own', 'book', 'generated'
+REPLACE_ART_CHOICES = (
+    (REPLACE_ART_OWN, "Your own image…", "Pick a picture file of your own"),
+    (REPLACE_ART_BOOK, "From the book's images…", "Pick one of the pictures inside the book's own source file"),
+    (REPLACE_ART_GENERATED, "From generated images…",
+     "Pick one of the pictures Interactive Images already made for this book (the Gallery's chapter pictures and "
+     "reference sheets)"),
+)
+#: why a Replace art choice is off (its menu's note line)
+REPLACE_ART_EMPTY = {
+    REPLACE_ART_BOOK: "This book has no pictures of its own",
+    REPLACE_ART_GENERATED: "No generated images yet",
+}
+#: the picker's title of each choice ("{name}": the character)
+REPLACE_ART_PICKER_TITLES = {
+    REPLACE_ART_BOOK: "Replace {name}'s art: the book's images",
+    REPLACE_ART_GENERATED: "Replace {name}'s art: generated images",
+}
+
+
+def replace_art_note(empty):
+    """The Replace art menu's note: why each choice in ``empty`` (the choices with no pictures) is off, one line
+    each in menu order ('' when every choice has pictures)."""
+    return "\n".join(REPLACE_ART_EMPTY[choice] for choice, _l, _t in REPLACE_ART_CHOICES
+                     if choice in set(empty or ()) and choice in REPLACE_ART_EMPTY)
+
+
+def replace_art(output_dir, refs, name, paths, on_error=None):
+    """**Replace art**: copy ``paths`` in as ``name``'s own pictures; when any was added, the pictures Glossarion drew
+    for ``name`` go to the art history (↶ Undo art brings them back; a picked drawn sheet is copied first, so it can
+    be one of them). ``on_error(path, exc)`` hears of a file that could not be copied. Returns the added relative
+    paths (``refs`` mutated; the caller makes it one art undo step and saves)."""
+    added = []
+    for path in paths or ():
+        try:
+            added.append(add_reference_image(output_dir, refs, path, name))
+        except OSError as exc:
+            if on_error is None:
+                raise
+            on_error(path, exc)
+    if added:
+        remove_generated_images(output_dir, refs, name)
+    return added
+
+
 def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
     changed = False
     for name in list(refs.get('characters', {})):
@@ -1946,10 +2038,15 @@ PICTURE_ORDER_KEY = 'picture_order'
 #: later Regenerate sheet and Add additional art of that sheet draws it from there)
 SHEET_PARENTS_KEY = 'sheet_parents'
 #: ``{character: {'undo': [step], 'redo': [step]}}``; a step is ``{'label', 'time' (ISO), 'state'}``, ``state`` the
-#: character's art before the change (:func:`art_state`)
+#: character's art before the change (:func:`art_state`). Read as the character's art **versions**
+#: (:func:`art_versions`): the ``undo`` states (oldest first), the art on the card (the current version), then the
+#: ``redo`` states (nearest first) -- ◀ Previous version / Next version ▶ walk them, a new change is added at the end
 ART_HISTORY_KEY = 'art_history'
-#: the art steps kept per character (an older one, and the files only it kept, are removed)
-ART_HISTORY_LIMIT = 10
+#: no limit: every version is kept, and the files of every version (owner 2026-12-21: "ensure the logic preserves
+#: the versions")
+ART_HISTORY_LIMIT = None
+#: the art changes that edit the current version instead of making a new one (nothing is replaced or removed)
+ART_IN_PLACE_STEPS = ("Rename sheet", "Reorder pictures")
 #: ``Interactive_Images/references/history/<character>/``: the pictures an art change replaced or deleted
 HISTORY_SUBFOLDER = 'history'
 
@@ -2306,15 +2403,26 @@ def _drop_empty_history(refs, name):
 
 
 def push_art_step(output_dir, refs, name, label, before, now=None):
-    """Record an art change of ``name`` as one undo step (``label``; ``before`` its :func:`art_state` before the
-    change): the redo steps go, at most :data:`ART_HISTORY_LIMIT` steps stay, and the kept files nothing refers to
-    any more are deleted. Nothing is recorded when the art did not change. Returns True when a step was added."""
-    if before == art_state(refs, name):
+    """Record an art change of ``name`` as a new version (``label``; ``before`` its :func:`art_state` before the
+    change, which stays the version it was): the new art is added at the **end** of the versions and becomes the
+    current one -- the later versions (``redo``) are kept, never dropped. A rename or a reorder
+    (:data:`ART_IN_PLACE_STEPS`) edits the current version instead. Nothing is recorded when the art did not change.
+    Returns True when a version was added."""
+    if before == art_state(refs, name) or str(label or '') in ART_IN_PLACE_STEPS:
         return False
     history = _history(refs, name, create=True)
-    history['undo'].append({'label': str(label or ''), 'time': _now_iso(now), 'state': before})
-    del history['undo'][:-ART_HISTORY_LIMIT]
+    # 'made' / 'made_time': the change that made a version (its label in the versions list)
+    step = {'label': str(label or ''), 'time': _now_iso(now), 'state': before,
+            'made': history.get('made', ''), 'made_time': history.get('made_time', '')}
+    history['made'], history['made_time'] = str(label or ''), _now_iso(now)
+    if before['pictures'] or history['undo'] or history['redo']:   # (no art before: no empty version)
+        history['undo'].append(step)
+    # the versions after the one that was current stay, in their order, before the new one
+    history['undo'].extend(reversed(history['redo']))
     history['redo'] = []
+    if ART_HISTORY_LIMIT:
+        del history['undo'][:-ART_HISTORY_LIMIT]
+    _drop_empty_history(refs, name)
     prune_art_history(output_dir, refs)
     return True
 
@@ -2335,8 +2443,11 @@ def _step_back(output_dir, refs, name, take, give, now=None):
     step = history[take].pop()
     current = art_state(refs, name)
     _apply_art_state(output_dir, refs, name, step['state'])
-    history[give].append({'label': step['label'], 'time': _now_iso(now), 'state': current})
-    del history[give][:-ART_HISTORY_LIMIT]
+    history[give].append({'label': step['label'], 'time': _now_iso(now), 'state': current,
+                          'made': history.get('made', ''), 'made_time': history.get('made_time', '')})
+    history['made'], history['made_time'] = step.get('made', ''), step.get('made_time', '')
+    if ART_HISTORY_LIMIT:
+        del history[give][:-ART_HISTORY_LIMIT]
     _drop_empty_history(refs, name)
     prune_art_history(output_dir, refs)
     return step['label']
@@ -2351,6 +2462,145 @@ def undo_art(output_dir, refs, name, now=None):
 def redo_art(output_dir, refs, name, now=None):
     """**↷ Redo art**: make the last undone art change of ``name`` again. Returns its label, or None."""
     return _step_back(output_dir, refs, name, 'redo', 'undo', now)
+
+
+#: the card's version buttons (every GUI)
+PREVIOUS_VERSION_LABEL = "◀ Previous version"
+NEXT_VERSION_LABEL = "Next version ▶"
+VIEW_VERSIONS_LABEL = "🖼 View versions"
+VIEW_VERSIONS_TIP = "Open the Gallery on this character's art versions; pick one there with Use this version"
+USE_VERSION_LABEL = "✔ Use this version"
+#: Regenerate art's ▾ menu: how many versions to draw at once (each its own version; in parallel as the image
+#: requests allow)
+REGENERATE_VERSIONS_LABEL = "Versions to draw"
+REGENERATE_VERSIONS_TIP = ("Draw this many new versions of the art at once (in parallel, as Batch mode and the image "
+                           "key pool allow); each is kept as its own version, the current one stays until you pick")
+#: an input guard only (not a design limit)
+MAX_REGENERATE_VERSIONS = 99
+#: the gallery's Chapter filter item of one character's versions: ``__versions__|<character>``
+GALLERY_VERSIONS_PREFIX = '__versions__|'
+#: Gallery › a chapter picture's Regenerate image (every GUI): it is drawn again from its own prompt, ratio and
+#: reference images; the old picture is kept as a version (Interactive_Images/picture_versions)
+REGENERATE_IMAGE_LABEL = "🔄 Regenerate image"
+REGENERATE_IMAGE_TIP = ("Draw this picture again from its own prompt, ratio and reference images; the old picture is "
+                        "kept as a version")
+
+
+def art_versions(refs, name):
+    """``name``'s art versions in order: ``[{'index', 'label' (the change that made it), 'time', 'state', 'current'}]``
+    -- the ``undo`` states, the art on the card, then the ``redo`` states (an old undo / redo history reads the same
+    way: nothing to migrate, no picture lost). One version (the card's art) when there is no history."""
+    history = _history(refs, name) or {}
+    undo, redo = list(history.get('undo') or ()), list(history.get('redo') or ())
+    out = []
+    for i, step in enumerate(undo):
+        made = step.get('made') or (undo[i - 1]['label'] if i else '')
+        out.append({'label': made, 'time': step.get('made_time') or '', 'state': step['state']})
+    live_made = history.get('made') or (undo[-1]['label'] if undo else '')
+    out.append({'label': live_made, 'time': history.get('made_time') or '', 'state': art_state(refs, name),
+                'current': True})
+    for step in reversed(redo):
+        out.append({'label': step.get('made') or step['label'], 'time': step.get('made_time') or '',
+                    'state': step['state']})
+    for index, version in enumerate(out):
+        version['index'] = index
+        version['current'] = bool(version.get('current'))
+        version['label'] = version['label'] or "First art"
+    return out
+
+
+def art_version_position(refs, name):
+    """``(current index, count)`` of ``name``'s art versions."""
+    history = _history(refs, name) or {}
+    undo, redo = len(history.get('undo') or ()), len(history.get('redo') or ())
+    return undo, undo + 1 + redo
+
+
+def art_version_text(refs, name):
+    """The card's version indicator ("v2 / 5"); '' while there is no art and no other version."""
+    index, count = art_version_position(refs, name)
+    if count < 2 and not art_state(refs, name)['pictures']:
+        return ''
+    return f"v{index + 1} / {count}"
+
+
+def art_version_tooltip(refs, name, delta, today=None):
+    """◀ Previous version (``delta`` -1) / Next version ▶ (+1): which version it shows ("Show v1 (Generate art, 4
+    sheets from 21:15)"), or why there is none."""
+    index, count = art_version_position(refs, name)
+    target = index + int(delta)
+    if not 0 <= target < count:
+        return "This is the first version" if delta < 0 else "This is the last version"
+    version = art_versions(refs, name)[target]
+    state = version['state']
+    pictures, drawn = len(state['pictures']), len(state['generated'])
+    noun = ("sheet" if pictures == 1 else "sheets") if drawn == pictures else (
+        "picture" if pictures == 1 else "pictures")
+    when = f" from {_time_text(version['time'], today)}" if version['time'] else ''
+    what = f"{pictures} {noun}" if pictures else "no pictures"
+    return f"Show v{target + 1} ({version['label']}, {what}{when})"
+
+
+def switch_art_version(output_dir, refs, name, index, now=None):
+    """Make version ``index`` of ``name`` the current art (the card's pictures, what the chapter pictures use). No
+    version is removed and no file deleted: the pictures of the version left go to the history folder and come back
+    when it is picked again. Returns True when the current version changed."""
+    current, count = art_version_position(refs, name)
+    index = int(index)
+    if not 0 <= index < count or index == current:
+        return False
+    while current != index:
+        if _step_back(output_dir, refs, name, 'undo' if index < current else 'redo', 'redo' if index < current
+                      else 'undo', now) is None:
+            break
+        current = art_version_position(refs, name)[0]
+    return current == index
+
+
+def previous_art_version(output_dir, refs, name, now=None):
+    """**◀ Previous version**. Returns True when it changed."""
+    return switch_art_version(output_dir, refs, name, art_version_position(refs, name)[0] - 1, now)
+
+
+def next_art_version(output_dir, refs, name, now=None):
+    """**Next version ▶**. Returns True when it changed."""
+    return switch_art_version(output_dir, refs, name, art_version_position(refs, name)[0] + 1, now)
+
+
+def add_art_version(output_dir, refs, name, state, label, now=None):
+    """Add ``state`` (an :func:`art_state` whose pictures are on disk, made apart from the card: Regenerate art with
+    several versions) as a new version at the end, **not** the current one: its pictures go to the history folder,
+    where picking it finds them. Returns its index."""
+    state = _clean_art_state(state)
+    history = _history(refs, name, create=True)
+    folder, kept = interactive_dir(output_dir), history_dir(output_dir, _char_key(refs, name))
+    live = set(art_state(refs, name)['pictures'])
+    for rel in state['pictures']:
+        if rel not in live:
+            _move_file(os.path.join(folder, rel), kept)
+    when = _now_iso(now)
+    history['redo'].insert(0, {'label': str(label or ''), 'time': when, 'state': state, 'made': str(label or ''),
+                               'made_time': when})
+    return art_version_position(refs, name)[1] - 1
+
+
+def version_picture_path(output_dir, name, rel):
+    """Where the picture ``rel`` of a version of ``name`` is on disk: the card's own file (a name is never used twice),
+    else the history folder."""
+    folder = interactive_dir(output_dir)
+    live = os.path.join(folder, rel)
+    if os.path.isfile(live):
+        return live
+    kept = os.path.join(history_dir(output_dir, name), os.path.basename(rel))
+    if os.path.isfile(kept):
+        return kept
+    root = os.path.join(folder, REFERENCES_SUBFOLDER, HISTORY_SUBFOLDER)
+    if os.path.isdir(root):
+        for sub in sorted(os.listdir(root)):
+            found = os.path.join(root, sub, os.path.basename(rel))
+            if os.path.isfile(found):
+                return found
+    return live
 
 
 def can_undo_art(refs, name):
@@ -2440,9 +2690,9 @@ def picture_delete_confirmation(pictures):
     if len(pictures) == 1:
         name, label = pictures[0]
         return (f"Delete {name}'s picture \"{label}\"?\n"
-                f"↶ Undo art on {name}'s card brings it back.")
+                f"◀ Previous version on {name}'s card brings it back.")
     return (f"Delete {len(pictures)} character pictures?\n"
-            "↶ Undo art on each character's card brings them back.")
+            "◀ Previous version on each character's card brings them back.")
 
 
 #: why a picture cannot change now (a job draws, or a run works on the book)
@@ -2455,7 +2705,7 @@ REGENERATE_SHEET_TIP = "Draw this sheet again from the sheet it is drawn from; i
 REGENERATE_FROM_TIP = "Draw this sheet from another of its sheets (kept as the one it is drawn from)"
 RENAME_PICTURE_TIP = ("Your name for it, used in tooltips, the viewer, the gallery and the reference lines sent with "
                       "the chapter pictures (empty = the generated label)")
-DELETE_PICTURE_TIP = "Delete it (↶ Undo art brings it back)"
+DELETE_PICTURE_TIP = "Delete it (◀ Previous version brings it back)"
 
 
 def picture_state(refs, name, rel, busy=''):
@@ -2633,6 +2883,9 @@ STYLE_REFERENCE_NONE = 'none'
 STYLE_REFERENCE_CUSTOM = 'custom'
 #: each book's own picture (its cover unless one was picked: :func:`book_style_image`)
 STYLE_REFERENCE_BOOK = 'book'
+#: one of the pictures Interactive Images made for the book (the Gallery's; the first unless one was picked:
+#: :func:`generated_style_image`)
+STYLE_REFERENCE_GENERATED = 'generated'
 STYLE_REFERENCE_DEFAULT = 'halgakos_human'
 #: the folder beside this module that holds the built-in pictures (the PyInstaller specs and the Flet bundle's
 #: ``[data].files`` ship it)
@@ -2646,7 +2899,13 @@ STYLE_REFERENCE_BUILTINS = (
 #: The dropdown of both apps: ``(stored value, label)``
 STYLE_REFERENCE_OPTIONS = ((STYLE_REFERENCE_NONE, 'None'),) + tuple(
     (value, label) for value, label, _file in STYLE_REFERENCE_BUILTINS) + (
-    (STYLE_REFERENCE_BOOK, "Book's own image"), (STYLE_REFERENCE_CUSTOM, 'Your own image'))
+    (STYLE_REFERENCE_BOOK, "Book's own image"), (STYLE_REFERENCE_GENERATED, "Generated image"),
+    (STYLE_REFERENCE_CUSTOM, 'Your own image'))
+#: the thumbnail's text when the book has no picture for the choice
+STYLE_REFERENCE_NO_BOOK_IMAGES = "This book has no pictures"
+STYLE_REFERENCE_NO_GENERATED = "This book has no generated images"
+#: the picker's title of the "Generated image" art style (the Replace art picker)
+STYLE_REFERENCE_GENERATED_TITLE = "Art style: the book's generated images"
 #: The hint both apps show under the dropdown
 STYLE_REFERENCE_HINT = ("Attached as the art style to every character reference-sheet request, so the drawn characters "
                         "follow its look. A book's own art-style images (below) take its place; it counts against the "
@@ -2685,6 +2944,8 @@ def style_reference_choice_path(value, own_path='', output_dir=None, refs=None):
         return str(own_path or '').strip() or None
     if value == STYLE_REFERENCE_BOOK:
         return book_style_image(output_dir, refs)
+    if value == STYLE_REFERENCE_GENERATED:
+        return generated_style_image(output_dir, refs)
     return builtin_style_reference_path(value)
 
 
