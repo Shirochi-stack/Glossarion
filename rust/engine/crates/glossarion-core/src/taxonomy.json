@@ -17095,7 +17095,7 @@
               "type": "str",
               "widget": "str",
               "managed_by": "",
-              "default": "Translate these chapter titles to {target_lang}.\n- For titles with parenthetical text, translate both the main title and the parenthetical content.\n- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n- Preserve the chapter number format exactly as shown.\nReturn ONLY a JSON object with chapter numbers as keys.\nFormat: {\"1\": \"translated title\", \"2\": \"translated title\"}",
+              "default": "Translate these chapter titles to {target_lang}.\n- For titles with parenthetical text, translate both the main title and the parenthetical content.\n- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n- Preserve the chapter number format exactly as shown entirely in {target_lang}.\nReturn ONLY a JSON object with chapter numbers as keys.\nFormat: {\"1\": \"translated title\", \"2\": \"translated title\"}",
               "choices": null,
               "min": null,
               "max": null,

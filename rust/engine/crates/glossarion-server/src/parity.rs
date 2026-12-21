@@ -1238,7 +1238,7 @@ async fn qa_chapters(
         out_chapters.push(json!({
             "id": ch.key,
             "title": ch.title,
-            "status": ch.status,
+            "status": ch.display_status(),
             "qa_failed": qa_failed,
             "qa_ignored": ch.is_qa_ignored(),
             "issue_count": issues.len(),
@@ -1712,7 +1712,7 @@ fn build_sdlxliff_piece_with_key(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("chapter_{:04}.html", idx + 1)),
             "progress_key": ch.key,
-            "status_color": if ch.is_qa_ignored() { "pink" } else if ch.qa_failed { "red" } else if ch.status == "completed" { "green" } else { "yellow" },
+            "status_color": if ch.is_qa_ignored() { "pink" } else if ch.qa_failed { "red" } else if ch.is_completed() { "green" } else { "yellow" },
             "red_count": if ch.qa_failed { ch.qa_issues.len() } else { 0 },
             "yellow_count": 0,
             "purple_count": 0,
@@ -1871,7 +1871,7 @@ fn build_sdlxliff_piece_with_key(
         "source_count": source_count,
         "target_count": target_count,
         "sidebar_label": sidebar_label,
-        "completed": active.status == "completed",
+        "completed": active.is_completed(),
         "output_path": diff.trans_path,
         "notepad_html": "",
         "notepad_text": notepad_text,

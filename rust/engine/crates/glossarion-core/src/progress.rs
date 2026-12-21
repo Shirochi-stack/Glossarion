@@ -46,7 +46,51 @@ pub struct ChapterProgress {
     pub qa_ignored: bool,
 }
 
+/// What a copied chapter shows in the model column (PySide6 `model_name="COPIED"`).
+pub const COPIED_MODEL: &str = "COPIED";
+
+/// PySide6's completed statuses: `completed`, and the copies it records without a request —
+/// `completed_empty` (an empty page) and the older `completed_image_only`. All three count as
+/// completed, show as Completed and are skipped on resume (`check_chapter_status`).
+pub fn is_completed_status(status: &str) -> bool {
+    matches!(status, "completed" | "completed_empty" | "completed_image_only")
+}
+
 impl ChapterProgress {
+    /// Completed, including the copied variants (see [`is_completed_status`]).
+    pub fn is_completed(&self) -> bool {
+        is_completed_status(&self.status)
+    }
+
+    /// The row's current result is a copy made without a request: an image-only / cover page
+    /// (`model = COPIED`, or the older `completed_image_only`) or an empty page (`completed_empty`).
+    pub fn is_copied(&self) -> bool {
+        matches!(self.status.as_str(), "completed_empty" | "completed_image_only")
+            || (self.status == "completed" && self.model.eq_ignore_ascii_case(COPIED_MODEL))
+    }
+
+    /// The status the progress view shows (PySide6 `_progress_display_status`): the copied variants
+    /// are Completed.
+    pub fn display_status(&self) -> &str {
+        if self.is_completed() {
+            "completed"
+        } else {
+            &self.status
+        }
+    }
+
+    /// The model the progress view shows (PySide6 `_progress_entry_model_for_display`): `COPIED` for
+    /// an image-only copy, nothing for a chapter that has not started.
+    pub fn display_model(&self) -> &str {
+        if self.status == "completed_image_only" {
+            return COPIED_MODEL;
+        }
+        if matches!(self.status.trim().to_ascii_lowercase().as_str(), "pending" | "queued" | "not_started" | "not_translated") {
+            return "";
+        }
+        &self.model
+    }
+
     /// An ignored QA failure: still `qa_failed`, but the user chose to accept it. Only honoured while
     /// the status is `qa_failed`; any new translation result or a QA scan that passes clears the flag.
     pub fn is_qa_ignored(&self) -> bool {
@@ -55,7 +99,7 @@ impl ChapterProgress {
 
     /// Done for every "skip completed" decision: completed, or a QA failure the user ignored.
     pub fn is_done(&self) -> bool {
-        self.status == "completed" || self.is_qa_ignored()
+        self.is_completed() || self.is_qa_ignored()
     }
 
     /// Flagged by QA and not ignored: what retry passes, "failed" refinement and Fix QA pick up.
@@ -309,7 +353,7 @@ impl ProgressStore {
                 summary.qa_failed += 1;
             }
             match ch.status.as_str() {
-                "completed" => summary.completed += 1,
+                "completed" | "completed_empty" | "completed_image_only" => summary.completed += 1,
                 "failed" | "error" => summary.failed += 1,
                 "qa_failed" => {}
                 "in_progress" | "running" | "translating" => summary.in_progress += 1,
@@ -354,7 +398,7 @@ impl ProgressStore {
                     UPDATE chapters
                     SET status = ?1,
                         qa_ignored = 0,
-                        previous_status = CASE WHEN ?1 IN ('completed', 'failed', 'pending', 'qa_failed') THEN ?1 ELSE previous_status END,
+                        previous_status = CASE WHEN ?1 IN ('completed', 'completed_empty', 'completed_image_only', 'failed', 'pending', 'qa_failed') THEN ?1 ELSE previous_status END,
                         model_name = CASE WHEN ?2 != '' THEN ?2 ELSE model_name END,
                         key_identifier = CASE WHEN ?3 != '' THEN ?3 ELSE key_identifier END,
                         updated_at = ?4
@@ -363,6 +407,27 @@ impl ProgressStore {
                     params![status, model, key_identifier, now, book_id, key],
                 )?;
             }
+            Ok(())
+        })?;
+        self.sync_book_counts(book_id)
+    }
+
+    /// A chapter copied without a request (PySide6's image-only / empty page paths): `status` with
+    /// exactly `model` (empty for `completed_empty`, like PySide6 which records no model for it), no
+    /// key, no QA result.
+    pub fn mark_copied(&self, book_id: &str, key: &str, status: &str, model: &str) -> Result<()> {
+        let now = Utc::now().timestamp();
+        self.db.with_conn(|c| {
+            c.execute(
+                r#"
+                UPDATE chapters
+                SET status = ?1, previous_status = ?1, model_name = ?2, key_identifier = '',
+                    chunks = 1, qa_failed = 0, qa_ignored = 0, qa_issues_json = '[]', qa_issue_previews_json = '[]',
+                    updated_at = ?3
+                WHERE book_id = ?4 AND chapter_key = ?5
+                "#,
+                params![status, model, now, book_id, key],
+            )?;
             Ok(())
         })?;
         self.sync_book_counts(book_id)
@@ -1184,6 +1249,55 @@ mod tests {
         let two = chapter(&store, "2");
         assert_eq!(two.status, "pending");
         assert!(!two.qa_ignored);
+    }
+
+    /// PySide6's copied entries: an image-only copy (`completed` + `COPIED`), an empty page
+    /// (`completed_empty`, no model) and the older `completed_image_only` count and show as Completed,
+    /// are done for resume, and go back to Pending on Retranslate.
+    #[test]
+    fn copied_statuses_count_and_show_as_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        store.set_chapter_qa("b1", "1", false, &[]).unwrap();
+        store.set_chapter_qa("b1", "2", false, &[]).unwrap();
+        store.mark_status("b1", "1", "in_progress", "model-x").unwrap();
+        store.mark_copied("b1", "1", "completed", COPIED_MODEL).unwrap();
+        store.mark_status("b1", "2", "in_progress", "model-x").unwrap();
+        store.mark_copied("b1", "2", "completed_empty", "").unwrap();
+        store.mark_copied("b1", "3", "completed_image_only", "").unwrap();
+
+        let (summary, _) = store.list_chapters("b1").unwrap();
+        assert_eq!((summary.total, summary.completed, summary.pending), (3, 3, 0));
+        let one = chapter(&store, "1");
+        assert!(one.is_done() && one.is_copied());
+        assert_eq!((one.display_status(), one.display_model()), ("completed", "COPIED"));
+        let two = chapter(&store, "2");
+        assert_eq!(two.status, "completed_empty");
+        assert!(two.is_done() && two.is_copied());
+        // the in-progress model is not kept: PySide6 records no model for an empty page
+        assert_eq!((two.display_status(), two.display_model()), ("completed", ""));
+        let three = chapter(&store, "3");
+        assert!(three.is_done() && three.is_copied());
+        assert_eq!((three.display_status(), three.display_model()), ("completed", "COPIED"));
+
+        // what the runner queues on resume: none of them
+        let (_, chapters) = store.list_chapters("b1").unwrap();
+        assert!(chapters.iter().all(|c| c.is_done()));
+        // an interrupted retry of a copied page comes back as it was
+        store.mark_status("b1", "2", "in_progress", "model-x").unwrap();
+        store.restore_in_progress_to_previous("b1").unwrap();
+        assert_eq!(chapter(&store, "2").status, "completed_empty");
+
+        // Retranslate Selected: Pending, no model
+        store.reset_chapters("b1", &keys(&["1", "2"])).unwrap();
+        for k in ["1", "2"] {
+            let c = chapter(&store, k);
+            assert_eq!((c.status.as_str(), c.display_model()), ("pending", ""));
+            assert!(!c.is_copied());
+        }
+        // a copied page whose output went missing is translated again
+        std::fs::remove_file(tmp.path().join("chapter_0003.html")).unwrap();
+        assert_eq!(store.reconcile_missing_outputs("b1", tmp.path()).unwrap(), keys(&["3"]));
     }
 
     #[test]

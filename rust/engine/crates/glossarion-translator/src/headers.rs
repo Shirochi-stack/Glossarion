@@ -33,9 +33,43 @@ pub const DEFAULT_BATCH_HEADER_PROMPT: &str =
     "Translate these chapter titles to {target_lang}.\n\
 - For titles with parenthetical text, translate both the main title and the parenthetical content.\n\
 - Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n\
+- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n\
+Return ONLY a JSON object with chapter numbers as keys.\n\
+Format: {\"1\": \"translated title\", \"2\": \"translated title\"}";
+
+/// The `batch_header_prompt` default up to 9.15.x: its "Preserve the chapter number format exactly as shown."
+/// line kept source chapter numbers untranslated; PySide6 `metadata_defaults.OLD_BATCH_HEADER_PROMPT`.
+pub const OLD_BATCH_HEADER_PROMPT: &str =
+    "Translate these chapter titles to {target_lang}.\n\
+- For titles with parenthetical text, translate both the main title and the parenthetical content.\n\
+- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n\
 - Preserve the chapter number format exactly as shown.\n\
 Return ONLY a JSON object with chapter numbers as keys.\n\
 Format: {\"1\": \"translated title\", \"2\": \"translated title\"}";
+
+/// A saved `batch_header_prompt` that is exactly [`OLD_BATCH_HEADER_PROMPT`] (`\r\n` line endings accepted)
+/// becomes [`DEFAULT_BATCH_HEADER_PROMPT`]; any other text, even one character different, stays
+/// (PySide6 `metadata_defaults.upgrade_old_batch_header_prompt`).
+pub fn upgrade_old_batch_header_prompt(text: &str) -> String {
+    if text.replace("\r\n", "\n") == OLD_BATCH_HEADER_PROMPT {
+        DEFAULT_BATCH_HEADER_PROMPT.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The config write of the batch header prompt upgrade, run when the engine opens its settings: the saved
+/// prompt when it is exactly the old default, else empty.
+pub fn stored_prompt_migration(cfg: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut updates = serde_json::Map::new();
+    if let Some(text) = cfg.get("batch_header_prompt").and_then(Value::as_str) {
+        let new = upgrade_old_batch_header_prompt(text);
+        if new != text {
+            updates.insert("batch_header_prompt".into(), Value::String(new));
+        }
+    }
+    updates
+}
 
 /// Parsed `translated_headers.txt` or `TOC.txt` cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -938,6 +972,7 @@ pub async fn translate_book_headers(
         let user_tmpl = config
             .get_str("batch_header_prompt")
             .filter(|s| !s.trim().is_empty())
+            .map(|s| upgrade_old_batch_header_prompt(&s))
             .unwrap_or_else(|| DEFAULT_BATCH_HEADER_PROMPT.into());
         let system_prompt = sys_tmpl.replace("{target_lang}", &output_lang);
         let user_prompt_base = user_tmpl.replace("{target_lang}", &output_lang);
@@ -1213,6 +1248,36 @@ pub fn resolve_compile_chapter_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_batch_header_default_is_upgraded_and_edited_prompts_stay() {
+        assert_eq!(OLD_BATCH_HEADER_PROMPT.chars().count(), 420);
+        assert_eq!(DEFAULT_BATCH_HEADER_PROMPT.chars().count(), 446);
+        assert_eq!(
+            DEFAULT_BATCH_HEADER_PROMPT,
+            OLD_BATCH_HEADER_PROMPT.replace(
+                "- Preserve the chapter number format exactly as shown.\n",
+                "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
+            )
+        );
+        // the exact old default (also with CRLF line endings) becomes the new default
+        assert_eq!(upgrade_old_batch_header_prompt(OLD_BATCH_HEADER_PROMPT), DEFAULT_BATCH_HEADER_PROMPT);
+        let crlf = OLD_BATCH_HEADER_PROMPT.replace('\n', "\r\n");
+        assert_eq!(upgrade_old_batch_header_prompt(&crlf), DEFAULT_BATCH_HEADER_PROMPT);
+        // the new default and any edited text stay as they are
+        assert_eq!(upgrade_old_batch_header_prompt(DEFAULT_BATCH_HEADER_PROMPT), DEFAULT_BATCH_HEADER_PROMPT);
+        let edited = format!("{OLD_BATCH_HEADER_PROMPT} ");
+        assert_eq!(upgrade_old_batch_header_prompt(&edited), edited);
+        let edited = OLD_BATCH_HEADER_PROMPT.replace("accurately", "faithfully");
+        assert_eq!(upgrade_old_batch_header_prompt(&edited), edited);
+        // the stored-config migration writes only the exact old default
+        let cfg = json!({"batch_header_prompt": OLD_BATCH_HEADER_PROMPT});
+        let updates = stored_prompt_migration(cfg.as_object().unwrap());
+        assert_eq!(updates.get("batch_header_prompt").and_then(Value::as_str), Some(DEFAULT_BATCH_HEADER_PROMPT));
+        for kept in [json!({"batch_header_prompt": edited}), json!({"batch_header_prompt": DEFAULT_BATCH_HEADER_PROMPT}), json!({})] {
+            assert!(stored_prompt_migration(kept.as_object().unwrap()).is_empty());
+        }
+    }
 
     #[test]
     fn roundtrips_legacy_translated_headers_txt_and_excludes_failed_entries() {

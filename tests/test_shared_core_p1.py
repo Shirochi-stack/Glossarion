@@ -358,8 +358,13 @@ def test_metadata_defaults_is_the_verbatim_initialize_default_prompts_body():
     old = class_method(legacy_tree("src/metadata_batch_translator.py"),
                        "MetadataBatchTranslatorUI", "_initialize_default_prompts")
     new = top_function(current_tree("metadata_defaults"), "ensure_metadata_prompt_defaults")
-    old_body = [dump(renamed(s)) for s in old.body[1:]]  # skip docstring
-    new_body = [dump(s) for s in new.body[2:-1]]  # skip docstring + count_before ... return
+    # 2026-12-21 (approved_changes): the batch header prompt default lost its chapter number format line
+    from parity.approved_changes import _NEW_BATCH_HEADER_PROMPT, _OLD_BATCH_HEADER_PROMPT
+    old_body = [dump(renamed(s)).replace(repr(_OLD_BATCH_HEADER_PROMPT), repr(_NEW_BATCH_HEADER_PROMPT))
+                for s in old.body[1:]]  # skip docstring
+    # skip docstring + the old-default upgrade + count_before ... return
+    assert ast.unparse(new.body[1]) == "upgrade_old_batch_header_prompt(config)"
+    new_body = [dump(s) for s in new.body[3:-1]]
     assert new_body == old_body
     caller = class_method(current_tree("metadata_batch_translator"),
                           "MetadataBatchTranslatorUI", "_initialize_default_prompts")
@@ -528,6 +533,7 @@ _METADATA_KEYS = ("book_title_system_prompt", "book_title_prompt", "batch_header
 
 def test_metadata_defaults_match_legacy():
     import metadata_defaults
+    from parity.approved_changes import apply_to_golden
 
     old = class_method(legacy_tree("src/metadata_batch_translator.py"),
                        "MetadataBatchTranslatorUI", "_initialize_default_prompts")
@@ -539,6 +545,7 @@ def test_metadata_defaults_match_legacy():
             cfg["unrelated"] = 1
         old_cfg = copy.deepcopy(cfg)
         legacy(types.SimpleNamespace(gui=types.SimpleNamespace(config=old_cfg)))
+        old_cfg = apply_to_golden(old_cfg)  # owner-approved default changes since (approved_changes.py)
         new_cfg = copy.deepcopy(cfg)
         added = metadata_defaults.ensure_metadata_prompt_defaults(new_cfg)
         assert new_cfg == old_cfg and list(new_cfg) == list(old_cfg)
