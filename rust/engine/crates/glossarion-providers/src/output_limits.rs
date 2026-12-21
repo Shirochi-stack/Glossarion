@@ -280,6 +280,10 @@ impl ModelProvider for OutputLimitRetry {
         self.complete_stream(req, None).await
     }
 
+    async fn prepare(&self, req: &CompletionRequest, on_delta: Option<StreamCallback>) -> Result<()> {
+        self.inner.prepare(req, on_delta).await
+    }
+
     async fn complete_stream(
         &self,
         mut req: CompletionRequest,

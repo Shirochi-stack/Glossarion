@@ -159,6 +159,23 @@ fn write_chapter_sidecars(cfg: &ConfigStore, output_folder: &str, output_file: &
     }
 }
 
+/// A page PySide6 copies instead of translating: `image_only` (cover / picture pages) or `empty`
+/// (blank and, with smart filtering while merging, near-empty pages).
+fn non_text_kind(raw_html: &str, extraction: &crate::extraction::ExtractionSettings) -> Option<&'static str> {
+    glossarion_qa::classify_non_text_html(raw_html).or_else(|| extraction.skips_as_empty(raw_html).then_some("empty"))
+}
+
+/// The progress status and model of a copied page, as PySide6 records them: an empty page is
+/// `completed_empty` with no model; an image-only page is `completed` with `COPIED`, or with the
+/// model that translated its <title> / pictures.
+fn copied_chapter_status<'a>(kind: &str, worked_model: Option<&'a str>) -> (&'static str, &'a str) {
+    if kind == "empty" {
+        ("completed_empty", "")
+    } else {
+        ("completed", worked_model.unwrap_or(glossarion_core::progress::COPIED_MODEL))
+    }
+}
+
 fn read_chapter_source(source_path: &Path, source_href: &str) -> Result<String> {
     let direct = Path::new(source_href);
     if direct.is_file() {
@@ -2000,6 +2017,34 @@ impl JobEngine {
         let chunk_budget = crate::tsettings::chunk_budget_tokens(&self.config);
         // Settings > Engine & Filtering: what the model gets for a chapter and how its answer comes back
         let extraction = Arc::new(crate::extraction::ExtractionSettings::load(&self.config, &model_spec));
+        // Batch translation: empty and image-only pages that need no request are copied now, as
+        // PySide6's batch queue pass copies them before the first chapter goes out; one at a time
+        // (PySide6's sequential path) they are copied when the run reaches them.
+        let copied_up_front = if concurrency > 1 {
+            self.copy_non_text_chapters_up_front(
+                job_id,
+                book,
+                &pending,
+                &merged_sections,
+                &extraction,
+                translate_title_tags,
+                cancel,
+            )
+        } else {
+            Default::default()
+        };
+        if !copied_up_front.is_empty() {
+            pending.retain(|c| !copied_up_front.contains(&c.key));
+            self.bus.log_stage(
+                job_id,
+                book_id,
+                "translate",
+                "info",
+                "copied_up_front",
+                format!("📸 Preserved {} image-only / empty page(s) without a request", copied_up_front.len()),
+                None,
+            );
+        }
         let budget_fingerprint = {
             let fp = compute_budget_fingerprint(chunk_budget, max_tokens);
             // chunks cached under another extraction method are not reused
@@ -2105,7 +2150,7 @@ impl JobEngine {
             })),
         );
 
-        let initial_done = chapters.iter().filter(|c| c.is_done()).count();
+        let initial_done = chapters.iter().filter(|c| c.is_done() || copied_up_front.contains(&c.key)).count();
         let initial_failed = chapters.iter().filter(|c| c.status == "failed").count();
         let total = chapters.len();
         self.update_job_progress(
@@ -2327,17 +2372,15 @@ impl JobEngine {
 
                 // Passthrough pure image-only / cover / empty non-text pages as COPIED (matches Legacy)
                 // (Smart filtering also skips near-empty documents while chapter merging is on.)
-                let non_text = glossarion_qa::classify_non_text_html(&raw_html)
-                    .or_else(|| extraction.skips_as_empty(&raw_html).then_some("empty"));
-                if let Some(non_text_kind) = non_text {
-                    let passthrough_html = if non_text_kind == "image_only" {
+                if let Some(non_text_kind) = non_text_kind(&raw_html, &extraction) {
+                    let (passthrough_html, images_translated) = if non_text_kind == "image_only" {
                         engine
                             .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, Some(ch.spine_index.max(0) as usize + 1), &cancel)
                             .await
-                            .0
                     } else {
-                        raw_html.clone()
+                        (raw_html.clone(), 0)
                     };
+                    let mut title_applied = false;
                     // Image-only page with title tag translation on: its <title> alone goes out with the
                     // image-only title prompt and comes back into the untouched page (title_tag_translation.py)
                     let mut passthrough_html = passthrough_html;
@@ -2366,6 +2409,7 @@ impl JobEngine {
                             base_req: &req,
                             max_retries,
                             cancel: &cancel,
+                            soft_stop: None,
                             bus: Some(&engine.bus),
                             job_id: &job_id,
                             book_id: &book_id,
@@ -2379,7 +2423,10 @@ impl JobEngine {
                         .await
                         {
                             match crate::chapter_prep::restore_translated_title_tags(&passthrough_html, &res.response.text) {
-                                Some(restored) => passthrough_html = restored,
+                                Some(restored) => {
+                                    passthrough_html = restored;
+                                    title_applied = true;
+                                }
                                 None => {
                                     engine.bus.log_stage(
                                         &job_id,
@@ -2394,26 +2441,10 @@ impl JobEngine {
                             }
                         }
                     }
-                    let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
-                    if atomic_write(&out_path, &passthrough_html).is_ok() {
-                        write_chapter_sidecars(&engine.config, &book_clone.output_folder, &ch.output_file, &passthrough_html);
-                    }
-                    let _ = engine.progress.mark_status(&book_id, &ch.key, "completed", "COPIED");
-                    engine.bus.emit_chapter_updated(&job_id, &book_id, &ch.key, "completed", "", false, "COPIED", 1);
-                    let kind_label = if non_text_kind == "image_only" {
-                        "image-only / cover page"
-                    } else {
-                        "empty / non-text page"
-                    };
-                    engine.bus.log_stage(
-                        &job_id,
-                        &book_id,
-                        "translate",
-                        "info",
-                        "copied",
-                        format!("⏭️ {} ({kind_label}) — marked COPIED untouched", ch.title),
-                        None,
-                    );
+                    // PySide6 records the model that worked on the page when its <title> or its images
+                    // went out, and COPIED only for an untouched copy.
+                    let worked = (title_applied || images_translated > 0).then_some(model_spec.as_str());
+                    engine.record_copied_chapter(&job_id, &book_clone, &ch, &passthrough_html, non_text_kind, worked);
                     if let Ok((sum, _)) = engine.progress.list_chapters(&book_id) {
                         let eta_sec = eta.lock().ok().and_then(|mut e| e.update(sum.completed, total));
                         let pct = if total > 0 {
@@ -2772,6 +2803,7 @@ impl JobEngine {
                             base_req: &attempt_req,
                             max_retries,
                             cancel: &cancel,
+                            soft_stop: Some(&*soft_stop),
                             bus: Some(&engine.bus),
                             job_id: &job_id,
                             book_id: &book_id,
@@ -2813,6 +2845,7 @@ impl JobEngine {
                         base_req: &base_req,
                         max_retries,
                         cancel: &cancel,
+                        soft_stop: Some(&*soft_stop),
                         bus: Some(&engine.bus),
                         job_id: &job_id,
                         book_id: &book_id,
@@ -3295,6 +3328,7 @@ impl JobEngine {
                                 base_req: &sum_req,
                                 max_retries: 2,
                                 cancel: &cancel,
+                                soft_stop: None,
                                 bus: Some(&engine.bus),
                                 job_id: &job_id,
                                 book_id: &book_id,
@@ -3830,6 +3864,7 @@ impl JobEngine {
                         base_req: &req,
                         max_retries: 2,
                         cancel,
+                        soft_stop: None,
                         bus: Some(&self.bus),
                         job_id,
                         book_id: &book.id,
@@ -4174,6 +4209,7 @@ impl JobEngine {
                 base_req: &req,
                 max_retries: 3,
                 cancel: &cancel,
+                soft_stop: None,
                 bus: Some(&self.bus),
                 job_id,
                 book_id: &book.id,
@@ -4372,6 +4408,7 @@ impl JobEngine {
                         base_req: &req,
                         max_retries: 3,
                         cancel: &cancel,
+                        soft_stop: None,
                         bus: Some(&self.bus),
                         job_id,
                         book_id: &book.id,
@@ -5906,6 +5943,7 @@ impl JobEngine {
                     base_req: &req,
                     max_retries: 2,
                     cancel: &cancel,
+                    soft_stop: None,
                     bus: Some(&engine.bus),
                     job_id: &job_id,
                     book_id: &book_id,
@@ -6394,6 +6432,80 @@ impl JobEngine {
 
     /// Translate the images of one chapter's HTML when image translation is on
     /// (`enable_image_translation`). Returns the HTML and how many images got a translation.
+    /// Save a page PySide6 copies instead of translating and record it the way PySide6 does
+    /// (`TransateKRtoEN.py` image-only / empty paths): an image-only or cover page is `completed`
+    /// with model `COPIED` (or the model that translated its <title> or pictures, `worked_model`),
+    /// an empty page is `completed_empty` with no model.
+    fn record_copied_chapter(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        ch: &glossarion_core::progress::ChapterProgress,
+        html: &str,
+        kind: &str,
+        worked_model: Option<&str>,
+    ) {
+        let out_path = Path::new(&book.output_folder).join(&ch.output_file);
+        if atomic_write(&out_path, html).is_ok() {
+            write_chapter_sidecars(&self.config, &book.output_folder, &ch.output_file, html);
+        }
+        let (status, model) = copied_chapter_status(kind, worked_model);
+        let _ = self.progress.mark_copied(&book.id, &ch.key, status, model);
+        self.bus.emit_chapter_updated(job_id, &book.id, &ch.key, status, "", false, model, 1);
+        let message = if kind == "empty" {
+            format!("📄 {}: empty page — preserved as it is", ch.title)
+        } else if model == glossarion_core::progress::COPIED_MODEL {
+            format!("📸 {}: image-only page — preserved as it is (COPIED)", ch.title)
+        } else {
+            format!("📸 {}: image-only page — saved with its translated title / pictures", ch.title)
+        };
+        self.bus.log_stage(job_id, &book.id, "translate", "info", "copied", message, None);
+    }
+
+    /// PySide6's queue pass (`translation_queue` image-only / empty handling in batch mode): pages
+    /// that need no request at all — empty pages, and image-only pages with no <title> to translate
+    /// and no picture translation — are copied before the first chapter is sent, so they never stay
+    /// Pending while the run works on the rest. Returns the keys copied.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_non_text_chapters_up_front(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        pending: &[glossarion_core::progress::ChapterProgress],
+        merged_sections: &std::collections::HashMap<String, String>,
+        extraction: &crate::extraction::ExtractionSettings,
+        translate_title_tags: bool,
+        cancel: &CancellationToken,
+    ) -> std::collections::HashSet<String> {
+        let mut copied = std::collections::HashSet::new();
+        let images_on = crate::image_translate::ImageSettings::load(&self.config).enabled;
+        for ch in pending {
+            if cancel.is_cancelled() {
+                break;
+            }
+            // a chapter that gets a section merged in front of it is decided after the merge
+            if merged_sections.contains_key(&ch.source_href) {
+                continue;
+            }
+            let Ok(raw) = read_chapter_source(Path::new(&book.source_path), &ch.source_href) else {
+                continue;
+            };
+            let Some(kind) = non_text_kind(&raw, extraction) else {
+                continue;
+            };
+            if kind == "image_only" {
+                let needs_title = translate_title_tags && !crate::chapter_prep::title_tag_payload(&raw).is_empty();
+                let needs_images = images_on && raw.to_ascii_lowercase().contains("<img");
+                if needs_title || needs_images {
+                    continue;
+                }
+            }
+            self.record_copied_chapter(job_id, book, ch, &raw, kind, None);
+            copied.insert(ch.key.clone());
+        }
+        copied
+    }
+
     async fn translate_html_images(
         &self,
         job_id: &str,
@@ -7033,6 +7145,7 @@ impl JobEngine {
                             base_req: &req,
                             max_retries: 3,
                             cancel: &cancel,
+                            soft_stop: None,
                             bus: Some(&engine.bus),
                             job_id: &jid,
                             book_id: "",
@@ -7183,6 +7296,7 @@ impl JobEngine {
                             base_req: &req,
                             max_retries: 3,
                             cancel,
+                            soft_stop: None,
                             bus: Some(&self.bus),
                             job_id,
                             book_id: "",
@@ -7445,8 +7559,29 @@ fn parse_metadata_json_response(raw: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chapter_in_ranges, parse_chapter_range, parse_metadata_json_response};
+    use super::{chapter_in_ranges, copied_chapter_status, non_text_kind, parse_chapter_range, parse_metadata_json_response};
     use crate::dispatch::{is_retryable_error, parse_retry_after_secs};
+
+    /// The statuses PySide6 records for the pages it copies (`TransateKRtoEN.py`): image-only /
+    /// cover `completed` + `COPIED` (the model when its <title> or pictures were translated), empty
+    /// `completed_empty` with no model.
+    #[test]
+    fn copied_pages_get_pyside6_statuses() {
+        let cfg = glossarion_core::config::ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        let ex = crate::extraction::ExtractionSettings::load(&cfg, "gpt-4o");
+        let cover = r#"<html><head><title>Cover</title></head><body><div><img src="../Images/cover.jpg" alt="cover"/></div></body></html>"#;
+        let svg_cover = r#"<html><body><svg><image xlink:href="cover.jpg"/></svg></body></html>"#;
+        let blank = "<html><head><title></title></head><body><p> </p></body></html>";
+        let text = "<html><body><p>林风走进了天剑宗的大门。</p></body></html>";
+        assert_eq!(non_text_kind(cover, &ex), Some("image_only"));
+        assert_eq!(non_text_kind(svg_cover, &ex), Some("image_only"));
+        assert_eq!(non_text_kind(blank, &ex), Some("empty"));
+        assert_eq!(non_text_kind(text, &ex), None);
+        assert_eq!(copied_chapter_status("image_only", None), ("completed", "COPIED"));
+        assert_eq!(copied_chapter_status("image_only", Some("gpt-4o")), ("completed", "gpt-4o"));
+        assert_eq!(copied_chapter_status("empty", None), ("completed_empty", ""));
+        assert_eq!(copied_chapter_status("empty", Some("gpt-4o")), ("completed_empty", ""));
+    }
 
     #[test]
     fn the_thinking_preamble_check_runs_inside_the_ai_artifacts_check() {

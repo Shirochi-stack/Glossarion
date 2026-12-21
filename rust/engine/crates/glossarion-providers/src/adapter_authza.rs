@@ -1036,6 +1036,12 @@ impl ModelProvider for AuthZaAdapter {
         self.complete_stream(req, None).await
     }
 
+    /// The proxy start and Z.AI login send nothing: a graceful stop ends them.
+    async fn prepare(&self, req: &CompletionRequest, on_delta: Option<StreamCallback>) -> Result<()> {
+        let (slot, _) = split_slot(&req.model);
+        ensure_proxy_running(&self.manifest, account_for_slot(slot), true, &log_to(&on_delta)).await
+    }
+
     async fn complete_stream(
         &self,
         req: CompletionRequest,

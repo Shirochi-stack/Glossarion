@@ -479,6 +479,7 @@ async fn process_file(
                 base_req: &req,
                 max_retries: 3,
                 cancel: env.cancel,
+                soft_stop: None,
                 bus: Some(env.bus),
                 job_id: env.job_id,
                 book_id: &env.book.id,

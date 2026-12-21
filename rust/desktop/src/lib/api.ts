@@ -457,6 +457,8 @@ export interface SdlxliffPieceSummary {
   purple_count: number;
   source_count: number;
   target_count: number;
+  /** PySide6's chapter list entry, `[NNN] Ch.N | S -> T` (source units -> output units). */
+  sidebar_label?: string;
   completed: boolean;
 }
 
@@ -471,6 +473,11 @@ export interface SdlxliffRowIssue {
 export interface SdlxliffReviewRow {
   row_index: number;
   tag_label: string;
+  /** PySide6's per-entry HTML counter of each side (`p`, `p(2)`, `h2(2)`; `text(N)` for untagged text; empty when that side is missing). */
+  source_tag_label?: string;
+  target_tag_label?: string;
+  /** The translation is text outside any paragraph/heading tag (often leaked model reasoning). */
+  untagged?: boolean;
   source: string;
   target: string;
   target_original: string;
@@ -699,6 +706,16 @@ export interface InteractivePick {
   picked: boolean;
   /** The line beside the button ("Picked by you: 2 of 30 glossary entries …"). */
   state: string;
+}
+
+/** Pick characters' mention counts (PySide6 `pick_frequencies`). */
+export interface InteractivePickFrequency {
+  /** `{name: mentions}` of every entry of the list. */
+  counts: Record<string, number>;
+  /** The list's names, the most mentioned first (ties in glossary order). */
+  order: string[];
+  /** What was counted: "source" (the book's source text), "translated", or "" (no text). */
+  kind: string;
 }
 
 export interface InteractiveReferences {
@@ -1007,6 +1024,9 @@ export interface QaParagraph {
   source: string;
   translation: string;
   issues: QaIssue[];
+  source_tag_label?: string;
+  target_tag_label?: string;
+  untagged?: boolean;
 }
 
 export interface QaDiffData {
@@ -1643,6 +1663,12 @@ export class Api {
     });
   interactiveReferences = (folder: string) =>
     this.request<InteractiveReferences>("/api/interactive-images/references", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
+  /** Pick characters' Most frequent order: how often the book mentions each entry (counted once, cached). */
+  interactivePickFrequency = (folder: string) =>
+    this.request<InteractivePickFrequency>("/api/interactive-images/pick-frequency", {
       method: "POST",
       body: JSON.stringify({ folder }),
     });

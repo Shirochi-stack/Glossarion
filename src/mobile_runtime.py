@@ -16,6 +16,7 @@ Stdlib only; must stay importable on Python 3.10.
 
 import os
 import sys
+import threading
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 _MOBILE_PLATFORMS = ("android", "ios")
@@ -81,3 +82,47 @@ def make_pool_executor(max_workers, initializer=None, initargs=(),
                                        initargs=tuple(initargs or ()))
         return ProcessPoolExecutor(max_workers=workers)
     return ThreadPoolExecutor(max_workers=workers, thread_name_prefix=thread_name_prefix)
+
+
+class StopRequested(Exception):
+    """``call_unless_stopped`` gave up waiting because ``should_stop()`` turned true."""
+
+
+def stop_requested(should_stop):
+    """``should_stop()`` as a bool; a check that raises counts as not stopped."""
+    try:
+        return bool(should_stop())
+    except Exception:
+        return False
+
+
+def call_unless_stopped(fn, should_stop, poll_interval=0.1, name="glossarion-stoppable"):
+    """Return ``fn()``, or raise ``StopRequested`` as soon as ``should_stop()`` is true.
+
+    Without ``should_stop`` this is a plain call. Otherwise ``fn`` runs on a daemon
+    thread and the caller polls ``should_stop`` while it waits, so a Stop is not held
+    up by a lock, a network timeout or a sleep inside ``fn``. A stopped ``fn`` is not
+    killed: it finishes on its own thread and its result is dropped.
+    """
+    if should_stop is None:
+        return fn()
+    if stop_requested(should_stop):
+        raise StopRequested()
+    done = threading.Event()
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # handed back to the caller below
+            outcome["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    while not done.wait(poll_interval):
+        if stop_requested(should_stop):
+            raise StopRequested()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]

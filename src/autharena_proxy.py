@@ -952,11 +952,24 @@ def consume_stream(lines, log_fn=print, log_stream=True, cancel_generation=None,
 
 def send_message_stream(messages, model, temperature=0.7, max_tokens=None, timeout=600,
                         log_fn=print, log_stream=None, account_id=0, cancel_generation=None,
-                        before_send_callback=None, progress_label=None):
+                        before_send_callback=None, progress_label=None, should_stop=None):
     generation = capture_cancel_generation() if cancel_generation is None else cancel_generation
     if is_cancel_generation_cancelled(generation):
         raise RuntimeError("Arena stream cancelled")
-    status = ensure_proxy_running(log_fn=log_fn)
+    # Nothing is sent yet: a Stop (this generation's, or the caller's should_stop,
+    # graceful too) ends the wait for the proxy setup lock, runtime or start.
+    import mobile_runtime  # parent process only; the copied worker runtime lacks it
+    try:
+        status = mobile_runtime.call_unless_stopped(
+            lambda: ensure_proxy_running(log_fn=log_fn),
+            lambda: is_cancel_generation_cancelled(generation) or (
+                should_stop is not None and mobile_runtime.stop_requested(should_stop)),
+            name="ArenaProxyStart",
+        )
+    except mobile_runtime.StopRequested:
+        stopped = RuntimeError("Arena stream cancelled")
+        stopped.cancelled = True
+        raise stopped from None
     if is_cancel_generation_cancelled(generation):
         raise RuntimeError("Arena stream cancelled")
     payload = {"model": model, "messages": messages, "stream": True, "temperature": temperature, "account_slot": account_id, "dispatch_ack": True, "stream_timeout": timeout}

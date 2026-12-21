@@ -2191,6 +2191,60 @@ def _remembered_splitter_sizes(config):
 
 #: The Pick characters gender dropdown: every entry, and the entries whose glossary gives no gender.
 PICK_GENDER_TEXTS = ("All genders", "Unknown")
+
+
+def count_pick_mentions(dialog, output_dir, spellings_by_name):
+    """Pick characters' Most frequent order: the mentions of each entry are counted on a thread
+    (:func:`ipc.pick_frequencies`, cached per book); until they are, the list keeps glossary order with a grey
+    "counting…" beside the sort dropdown, then each name shows its count ("Mira (Female) · 412") and Most frequent
+    re-sorts it. The ticks are the boxes' own, so a re-sort keeps them. The thread touches no widget: the dialog
+    polls for the result (closing it stops the count)."""
+    names = list(spellings_by_name)
+
+    def show(counts):
+        dialog.pick_counts = dict(counts)
+        dialog.sort_note.hide()
+        dialog.set_badges({name: core.pick_count_text(counts.get(name, 0)) for name in names})
+        dialog.set_order(0, core.frequency_order(names, counts))
+
+    dialog.pick_counts = None
+    dialog.pick_count_thread = None
+    if not output_dir or not names or dialog.sort_combo is None:
+        return
+    remembered = ipc.remembered_pick_frequencies(output_dir, spellings_by_name)
+    if remembered is not None:
+        show(remembered)
+    else:
+        dialog.sort_note.setText(core.PICK_COUNTING_TEXT)
+        dialog.sort_note.show()
+    stop, result = threading.Event(), []
+
+    def work():
+        try:
+            found = ipc.pick_frequencies(output_dir, spellings_by_name, stop)
+        except Exception as exc:   # a book that cannot be read: glossary order, no counts
+            found = exc
+        result.append(found)
+
+    def poll():
+        if not result:
+            return
+        timer.stop()
+        found = result[0]
+        if isinstance(found, tuple) and found[0] != dialog.pick_counts:
+            show(found[0])
+        elif not isinstance(found, tuple):
+            dialog.sort_note.hide()
+
+    timer = QTimer(dialog)
+    timer.setInterval(50)
+    timer.timeout.connect(poll)
+    dialog.finished.connect(lambda *_a: stop.set())
+    dialog.destroyed.connect(lambda *_a: stop.set())
+    thread = threading.Thread(target=work, name='interactive-images-pick-counts', daemon=True)
+    dialog.pick_count_thread = thread
+    thread.start()
+    timer.start()
 EXPAND_TOOLTIP = "Show the profile, the pictures and the other buttons"
 COLLAPSE_TOOLTIP = "Fold this character"
 
@@ -4050,13 +4104,16 @@ class ReferencesEditor(QWidget):
         for name, _kind in pool:
             line = core.character_entry_text(self._entries, name, settings)
             items.append((name, name, line if line != name else ''))
-        return build_checklist_dialog(
+        dialog = build_checklist_dialog(
             self._row_host, self.window(), "Pick characters",
             f"Tick the glossary entries that get a profile and a reference picture in this book ({len(pool)} "
             f"entries of every type).", items, current, select_buttons=True,
             search="Search names…", kinds=dict(pool), groups=genders, group_texts=PICK_GENDER_TEXTS,
+            sorts=core.PICK_SORT_TEXTS, sort_tooltip=core.PICK_SORT_TOOLTIP,
             note="Characters added with + Character are always included. Unticking a character keeps the profile and "
                  "pictures it already has.")
+        count_pick_mentions(dialog, self.output_dir, core.pick_spellings(self._entries, [n for n, _k in pool]))
+        return dialog
 
     def pick_characters(self):
         """☑ Pick characters…: the ticked characters are saved as this book's pick (references.json)."""

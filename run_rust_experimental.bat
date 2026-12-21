@@ -24,7 +24,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist "node_modules\" (
+REM Check for the Tauri CLI, not just the folder: a half-installed node_modules has no tauri command.
+if not exist "node_modules\.bin\tauri.cmd" (
     echo Installing the npm packages ^(npm ci^) ...
     call npm ci
     if errorlevel 1 (

@@ -276,4 +276,6 @@ def test_input_image_and_prompt_only_runs_share_one_pool_setup():
     for name in ("_process_image_file", "_run_generative_prompt_mode"):
         assert "self._configure_media_output_key_pools()" in methods[name]
         assert "set_in_memory_inpainter_keys" not in methods[name]
-    assert methods["_configure_media_output_key_pools"].count("set_in_memory_inpainter_keys") == 1
+    # the Image gen/edit part is its own method (Interactive Images art uses it alone, without the TTS pool)
+    assert "self._configure_image_key_pool()" in methods["_configure_media_output_key_pools"]
+    assert methods["_configure_image_key_pool"].count("set_in_memory_inpainter_keys") == 1

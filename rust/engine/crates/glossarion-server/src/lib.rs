@@ -214,6 +214,14 @@ impl AppState {
                 let _ = config.patch(&updates);
             }
         }
+        // A saved batch header prompt that is exactly the old default becomes the new default (its
+        // chapter number line now ends "entirely in {target_lang}."); an edited one stays (metadata_defaults.py).
+        if let Ok(all) = config.get_all() {
+            let updates = glossarion_translator::headers::stored_prompt_migration(&all);
+            if !updates.is_empty() {
+                let _ = config.patch(&updates);
+            }
+        }
         let glossary = GlossaryStore::new(db.clone()).with_logs_dir(paths.logs_dir.clone());
         let progress = ProgressStore::new(db.clone());
         let providers = Arc::new(Mutex::new(ProviderRegistry::load(&paths.providers_dir)?));
@@ -2529,7 +2537,7 @@ async fn epub_preview(
                 "name": if ch.subtitle.is_empty() { &ch.output_file } else { &ch.subtitle },
                 "title": display_title,
                 "translated": has_trans,
-                "status": ch.status,
+                "status": ch.display_status(),
                 "special": is_special_file(&ch.source_href),
             }));
 
@@ -3342,10 +3350,6 @@ async fn get_progress(
         });
 
         for ch in &chapters {
-            let is_pending = matches!(
-                ch.status.trim().to_ascii_lowercase().as_str(),
-                "pending" | "queued" | "not_started"
-            );
             let (g_ext, g_cnt, g_model) = g_prog
                 .get(&ch.key)
                 .map(|(s, c, m)| (s == "completed", *c, m.as_str()))
@@ -3357,8 +3361,10 @@ async fn get_progress(
                 subtitle: &ch.subtitle,
                 source_href: &ch.source_href,
                 output_file: &ch.output_file,
-                status: &ch.status,
-                model: if is_pending { "" } else { &ch.model },
+                // copied pages (completed_empty / completed_image_only) show as Completed, an
+                // image-only copy with COPIED (PySide6 `_progress_display_status` / model column)
+                status: ch.display_status(),
+                model: ch.display_model(),
                 chunks: ch.chunks,
                 qa_failed: ch.qa_failed,
                 qa_issues: &ch.qa_issues,

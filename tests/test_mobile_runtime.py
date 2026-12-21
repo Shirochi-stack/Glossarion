@@ -280,12 +280,12 @@ def test_stdlib_only_imports():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"os", "sys", "concurrent"}, imported
+    assert imported <= {"os", "sys", "concurrent", "threading"}, imported
 
 
 def test_public_api():
     for name in ("is_mobile", "processes_available", "subprocesses_available", "data_dir", "config_file",
-                 "make_pool_executor"):
+                 "make_pool_executor", "stop_requested", "call_unless_stopped"):
         assert callable(getattr(mobile_runtime, name)), name
 
 

@@ -4781,6 +4781,127 @@ def pick_state_text(entries, source, refs):
     return f"None picked: all {len(pool)}"
 
 
+# ---- Pick characters: how often each entry is mentioned ---------------------------------------------------------
+#: The Pick characters sort dropdown: by how often the book mentions each entry (the default), or glossary order.
+PICK_SORT_TEXTS = ("Most frequent", "Glossary order")
+PICK_SORT_FREQUENT, PICK_SORT_GLOSSARY = PICK_SORT_TEXTS
+#: The grey note beside the sort dropdown while the mentions are being counted (the list is in glossary order then).
+PICK_COUNTING_TEXT = "counting…"
+#: The tooltip of the sort dropdown.
+PICK_SORT_TOOLTIP = ("Most frequent: the entries the book's source text mentions most come first (every spelling and "
+                     "alias of an entry counts). Glossary order: the order of the glossary file.")
+
+_TAG_OR_COMMENT = re.compile(r'<!--.*?-->|<script\b.*?</script>|<style\b.*?</style>|<[^>]+>', re.S | re.I)
+
+
+def plain_text(html):
+    """``html`` as plain text for counting names: tags, comments, scripts and styles removed, entities read."""
+    import html as _html
+    text = str(html or '')
+    if '<' in text:
+        text = _TAG_OR_COMMENT.sub(' ', text)
+    return _html.unescape(text) if '&' in text else text
+
+
+def _has_latin(spelling):
+    return any(ch.isalpha() and ord(ch) < 0x250 for ch in spelling)
+
+
+def _trie_pattern(spellings):
+    """One regex that finds any of ``spellings`` (already folded), the longest one where several start at a place:
+    a trie (one branch per next character), so the whole book is read once however many entries there are."""
+    trie = {}
+    for spelling in spellings:
+        node = trie
+        for ch in spelling:
+            node = node.setdefault(ch, {})
+        node[''] = {}
+
+    def build(node):
+        branches = [re.escape(ch) + build(child) for ch, child in sorted(node.items()) if ch]
+        if not branches:
+            return ''
+        body = branches[0] if len(branches) == 1 else '(?:' + '|'.join(branches) + ')'
+        return '(?:' + body + ')?' if '' in node else body
+
+    source = build(trie)
+    return re.compile(source) if source else None
+
+
+def mention_counts(texts, spellings_by_name):
+    """``{name: how many times the texts mention it}``: ``spellings_by_name`` is ``{name: spellings}`` (any case);
+    one pass over the folded text with every spelling at once, the longest spelling winning where several start at
+    the same place (so "Kim Cheolsu" is one mention, not one of it and one of "Kim"). A spelling with Latin letters
+    must be a whole word (not "Mira" in "Mirage"); one in another script counts anywhere (no spaces to bound it), as
+    :func:`name_pattern` finds them. A one-character spelling is not counted (it is found inside other words). A
+    spelling several names share counts for each of them."""
+    owners = {}
+    counts = {}
+    for name, spellings in spellings_by_name.items():
+        counts[name] = 0
+        for spelling in {_norm_space(s).casefold() for s in spellings or ()}:
+            if len(spelling) >= 2:
+                owners.setdefault(spelling, []).append(name)
+    pattern = _trie_pattern(owners)
+    if pattern is None:
+        return counts
+    latin = {s for s in owners if _has_latin(s)}
+    hits = {}
+    for text in texts:
+        text = _norm_space(plain_text(text)).casefold()
+        if not text:
+            continue
+        size = len(text)
+        for match in pattern.finditer(text):
+            spelling = match.group()
+            if spelling in latin:
+                start, end = match.span()
+                if (start and (text[start - 1].isalnum() or text[start - 1] == '_')) or (
+                        end < size and (text[end].isalnum() or text[end] == '_')):
+                    continue
+            hits[spelling] = hits.get(spelling, 0) + 1
+    for spelling, count in hits.items():
+        for name in owners[spelling]:
+            counts[name] += count
+    return counts
+
+
+def pick_spellings(entries, names=None):
+    """``{name: every folded spelling of its glossary entries}`` (:func:`_name_spellings`: translated name, raw name,
+    aliases) of ``names`` (default: :func:`pick_pool_names`), from the glossary's spelling index."""
+    if names is None:
+        names = pick_pool_names(entries)
+    return {name: _name_spellings(entries, name) for name in names}
+
+
+def pick_spellings_fingerprint(spellings_by_name):
+    """A short key of ``{name: spellings}``: the count cache is used again only for the same names and spellings."""
+    digest = hashlib.sha1()
+    for name in spellings_by_name:
+        digest.update(name.encode('utf-8', 'replace'))
+        digest.update(b'\x00' + '\x01'.join(sorted(spellings_by_name[name])).encode('utf-8', 'replace') + b'\x02')
+    return digest.hexdigest()
+
+
+def frequency_order(names, counts):
+    """``names`` with the most mentioned first (``counts``: :func:`mention_counts`); ties keep their order."""
+    order = list(names)
+    if not counts:
+        return order
+    return sorted(order, key=lambda name: -int(counts.get(name) or 0))
+
+
+def pick_count_text(count):
+    """The mention count after a Pick characters name ("412", "12,345")."""
+    return f"{int(count or 0):,}"
+
+
+def pick_row_label(name, gender='', count=None):
+    """A Pick characters row: "Dr. Geum (Female) · 412" (no gender: no brackets; no count yet: no dot)."""
+    text = f"{name} ({gender})" if gender else str(name)
+    return text if count is None else f"{text} · {pick_count_text(count)}"
+
+
 def name_pattern(spellings, exact=()):
     """A case-insensitive regex that finds any of ``spellings`` in text, or None: a spelling with Latin letters
     must be a whole word (not "Mira" in "Mirage"); one in another script matches anywhere (no spaces to bound it).

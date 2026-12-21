@@ -486,7 +486,7 @@ where
     let mut eligible: Vec<ChapterProgress> = Vec::new();
     let mut skipped_chapters = 0usize;
     for ch in chapters {
-        if ch.model.eq_ignore_ascii_case("COPIED") || ch.model.eq_ignore_ascii_case("passthrough") {
+        if ch.is_copied() || ch.model.eq_ignore_ascii_case("COPIED") || ch.model.eq_ignore_ascii_case("passthrough") {
             skipped_chapters += 1;
             continue;
         }
@@ -701,6 +701,7 @@ where
                         base_req: &req,
                         max_retries,
                         cancel,
+                        soft_stop: Some(&*soft_stop),
                         bus: Some(bus),
                         job_id,
                         book_id: &book.id,
@@ -1006,6 +1007,7 @@ where
                     base_req: &req,
                     max_retries,
                     cancel,
+                    soft_stop: Some(&*soft_stop),
                     bus: Some(bus),
                     job_id,
                     book_id: &book.id,
@@ -1073,6 +1075,7 @@ where
                         base_req: &req,
                         max_retries,
                         cancel,
+                        soft_stop: Some(&*soft_stop),
                         bus: Some(bus),
                         job_id,
                         book_id: &book.id,
@@ -1153,6 +1156,7 @@ where
                         base_req: &req,
                         max_retries,
                         cancel,
+                        soft_stop: Some(&*soft_stop),
                         bus: Some(bus),
                         job_id,
                         book_id: &book.id,
@@ -1225,6 +1229,7 @@ where
                     base_req: &req,
                     max_retries,
                     cancel,
+                    soft_stop: Some(&*soft_stop),
                     bus: Some(bus),
                     job_id,
                     book_id: &book.id,

@@ -1021,6 +1021,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -1050,7 +1051,9 @@ name = "glossarion-translator"
 version = "9.15.35"
 dependencies = [
  "ab_glyph",
+ "aho-corasick",
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "fancy-regex 0.13.0",

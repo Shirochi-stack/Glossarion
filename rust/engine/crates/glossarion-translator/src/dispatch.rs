@@ -4,10 +4,11 @@ use glossarion_core::config::ConfigStore;
 use glossarion_core::profiles;
 use glossarion_providers::{
     build_adapter, detect_refusal, AdapterKind, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
-    KeyRotator, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
+    KeyRotator, ModelProvider, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -1007,6 +1008,9 @@ pub struct DispatchContext<'a> {
     pub base_req: &'a CompletionRequest,
     pub max_retries: usize,
     pub cancel: &'a CancellationToken,
+    /// The run's graceful stop. It ends a request still in its provider's setup (a local proxy
+    /// start, a login): nothing has been sent, so it is not in flight. A sent request finishes.
+    pub soft_stop: Option<&'a AtomicBool>,
     pub bus: Option<&'a EventBus>,
     pub job_id: &'a str,
     pub book_id: &'a str,
@@ -1016,6 +1020,51 @@ pub struct DispatchContext<'a> {
     pub allow_streaming: bool,
     pub check_refusals: bool,
     pub retry_truncated: bool,
+}
+
+/// A graceful stop arrived while the provider was still in its setup: nothing was sent.
+#[derive(Debug)]
+pub struct SetupStopped;
+
+impl std::fmt::Display for SetupStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stopped before the request was sent")
+    }
+}
+
+impl std::error::Error for SetupStopped {}
+
+/// The provider's setup (`prepare`: a local proxy start, a login), then the request. A graceful
+/// stop (`soft_stop`) ends the setup with [`SetupStopped`]: the request is not in flight yet.
+/// Once it is sent only a hard stop (the caller's cancel token) ends it.
+pub async fn send_after_setup(
+    adapter: &dyn ModelProvider,
+    req: &CompletionRequest,
+    on_delta: Option<StreamCallback>,
+    soft_stop: Option<&AtomicBool>,
+) -> Result<CompletionResponse> {
+    let stopped = || soft_stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    if stopped() {
+        return Err(anyhow::Error::new(SetupStopped));
+    }
+    let setup = adapter.prepare(req, on_delta.clone());
+    tokio::pin!(setup);
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            r = &mut setup => {
+                r?;
+                break;
+            }
+            _ = poll.tick(), if soft_stop.is_some() => {
+                if stopped() {
+                    return Err(anyhow::Error::new(SetupStopped));
+                }
+            }
+        }
+    }
+    adapter.complete_stream(req.clone(), on_delta).await
 }
 
 /// A safety block or refusal: the error message plus the text the provider did return, which
@@ -1788,7 +1837,9 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         });
 
         let call_t0 = std::time::Instant::now();
-        let fut = adapter.complete_stream(req.clone(), stream_cb);
+        // The provider's setup (a local proxy start, a login) sends nothing, so a graceful stop
+        // ends it too; only the request it then sends is in flight.
+        let fut = send_after_setup(adapter.as_ref(), &req, stream_cb, ctx.soft_stop);
         tokio::pin!(fut);
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(90),
@@ -1836,6 +1887,20 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             }
         };
+        if res.as_ref().is_err_and(|e| e.is::<SetupStopped>()) {
+            if let Some(eb) = ctx.bus {
+                eb.log_stage(
+                    ctx.job_id,
+                    ctx.book_id,
+                    ctx.stage,
+                    "info",
+                    "setup_stopped",
+                    format!("⏹️ [{}] Stopped while {} was still starting; nothing was sent", ctx.tag, manifest.id),
+                    None,
+                );
+            }
+            return Err(anyhow!("Cancelled"));
+        }
         let elapsed = call_t0.elapsed().as_secs_f64();
 
         if save_payloads {
@@ -2375,6 +2440,109 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod setup_stop_tests {
+    use super::*;
+    use glossarion_providers::ModelEntry;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A provider whose setup (a proxy start) waits until `setup_done` is set.
+    struct SlowSetup {
+        setup_done: Arc<AtomicBool>,
+        sent: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SlowSetup {
+        async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            Ok(CompletionResponse { text: "ok".into(), ..Default::default() })
+        }
+
+        async fn prepare(&self, _req: &CompletionRequest, _on_delta: Option<StreamCallback>) -> Result<()> {
+            while !self.setup_done.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
+
+        async fn list_models(&self, _api_key: &str, _base: Option<&str>) -> Result<Vec<ModelEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn slow_setup() -> (SlowSetup, Arc<AtomicBool>) {
+        let done = Arc::new(AtomicBool::new(false));
+        (SlowSetup { setup_done: done.clone(), sent: AtomicUsize::new(0) }, done)
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_ends_a_request_still_in_setup() {
+        let (adapter, _done) = slow_setup();
+        let soft = Arc::new(AtomicBool::new(false));
+        let flag = soft.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, Some(&soft)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(res.unwrap_err().is::<SetupStopped>());
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 0, "nothing may be sent after the stop");
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_before_setup_sends_nothing() {
+        let (adapter, done) = slow_setup();
+        done.store(true, Ordering::SeqCst);
+        let soft = AtomicBool::new(true);
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, Some(&soft)).await;
+        assert!(res.unwrap_err().is::<SetupStopped>());
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sent_request_is_not_ended_by_graceful_stop() {
+        let (adapter, done) = slow_setup();
+        done.store(true, Ordering::SeqCst);
+        let soft = AtomicBool::new(false);
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, Some(&soft)).await;
+        assert_eq!(res.unwrap().text, "ok");
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn force_stop_drops_a_request_still_in_setup() {
+        // The dispatcher's hard stop: its cancel token wins the select over the setup.
+        let (adapter, _done) = slow_setup();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            token.cancel();
+        });
+        let started = Instant::now();
+        let req = CompletionRequest::default();
+        let fut = send_after_setup(&adapter, &req, None, None);
+        let res: Result<CompletionResponse> = tokio::select! {
+            _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
+            r = fut => r,
+        };
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(res.unwrap_err().to_string(), "Cancelled");
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn without_a_soft_stop_setup_then_send_run_as_before() {
+        let (adapter, done) = slow_setup();
+        done.store(true, Ordering::SeqCst);
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, None).await;
+        assert_eq!(res.unwrap().text, "ok");
+    }
 }
 
 #[cfg(test)]

@@ -277,6 +277,99 @@ def book_spine(output_dir):
         return []
 
 
+# ---- Pick characters: mention counts ----------------------------------------------------------------------------
+#: ``{book key: (text signature, spellings fingerprint, counts, kind)}``: the counts of the last glossary of each book
+_FREQUENCY_CACHE = {}
+_HTML_NAME = re.compile(r'\.(?:x?html?|xml)$', re.I)
+
+
+def frequency_sources(output_dir):
+    """``(kind, files)`` Pick characters counts the mentions in: the book's source text -- the extraction cache
+    (``chapters_full.json``) in the output folder, else the source EPUB (:func:`book_source_epub`) -- (kind
+    ``'source'``), else the translated chapters (``'translated'``); ``('', [])`` when there is no text at all."""
+    output_dir = str(output_dir or '')
+    full = os.path.join(output_dir, 'chapters_full.json')
+    if os.path.isfile(full):
+        return 'source', [full]
+    epub = book_source_epub(output_dir) if output_dir else ''
+    if epub:
+        return 'source', [epub]
+    try:
+        files = [c.path for c in translated_chapters(output_dir, completed_only=True)]
+    except Exception:
+        files = []
+    return ('translated', files) if files else ('', [])
+
+
+def _files_signature(files):
+    out = []
+    for path in files:
+        try:
+            stat = os.stat(path)
+            out.append((os.path.normcase(os.path.abspath(path)), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            out.append((path, None, None))
+    return tuple(out)
+
+
+def _source_texts(files, stop=None):
+    """The HTML / text of ``files`` (:func:`frequency_sources`): each chapter body of a ``chapters_full.json``, each
+    HTML document of an EPUB, else the file itself."""
+    import zipfile
+
+    for path in files:
+        if stop is not None and stop.is_set():
+            return
+        lower = path.lower()
+        try:
+            if lower.endswith('.json'):
+                with open(path, 'r', encoding='utf-8') as handle:
+                    chapters = json.load(handle)
+                for chapter in chapters if isinstance(chapters, list) else ():
+                    if isinstance(chapter, dict) and chapter.get('body'):
+                        yield str(chapter['body'])
+            elif lower.endswith('.epub'):
+                with zipfile.ZipFile(path) as book:
+                    for name in book.namelist():
+                        if stop is not None and stop.is_set():
+                            return
+                        if _HTML_NAME.search(name) and not name.lower().endswith(('.opf', '.ncx', 'container.xml')):
+                            yield book.read(name).decode('utf-8', 'replace')
+            else:
+                with open(path, 'r', encoding='utf-8', errors='replace') as handle:
+                    yield handle.read()
+        except (OSError, ValueError, zipfile.BadZipFile):
+            continue
+
+
+def remembered_pick_frequencies(output_dir, spellings_by_name):
+    """The counts last made for this book and these spellings (:func:`pick_frequencies`), or None; reads no file, so
+    the Pick characters list can show them the moment it opens (the background count checks the text again)."""
+    cached = _FREQUENCY_CACHE.get(os.path.normcase(os.path.abspath(str(output_dir or ''))))
+    if cached and cached[1] == core.pick_spellings_fingerprint(spellings_by_name):
+        return dict(cached[2])
+    return None
+
+
+def pick_frequencies(output_dir, spellings_by_name, stop=None):
+    """``({name: mentions}, kind)`` for Pick characters' Most frequent order: :func:`core.mention_counts` of the
+    book's text (:func:`frequency_sources`; ``kind`` 'source', 'translated' or '' when the book has none). Run it
+    off the GUI thread: a long book takes a moment. Cached per book while its text files and the glossary's
+    spellings stay the same. ``stop`` (an Event) ends it early: None is returned and nothing is cached."""
+    key = os.path.normcase(os.path.abspath(str(output_dir or '')))
+    fingerprint = core.pick_spellings_fingerprint(spellings_by_name)
+    kind, files = frequency_sources(output_dir)
+    signature = (kind, _files_signature(files))
+    cached = _FREQUENCY_CACHE.get(key)
+    if cached and cached[0] == signature and cached[1] == fingerprint:
+        return dict(cached[2]), kind
+    counts = core.mention_counts(_source_texts(files, stop), spellings_by_name)
+    if stop is not None and stop.is_set():
+        return None
+    _FREQUENCY_CACHE[key] = (signature, fingerprint, dict(counts), kind)
+    return counts, kind
+
+
 _STRUCTURE_CACHE = {}
 
 # Markup whose text the glossary's classification leaves out of a chapter's body text
