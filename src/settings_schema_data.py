@@ -2395,7 +2395,7 @@ SETTINGS = {
                 'parenthetical content.\n'
                 "- Translate the meaning accurately - don't use overly dramatic words unless the "
                 'original implies them.\n'
-                '- Preserve the chapter number format exactly as shown.\n'
+                '- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n'
                 'Return ONLY a JSON object with chapter numbers as keys.\n'
                 'Format: {"1": "translated title", "2": "translated title"}',
      'default_source': 'init',
@@ -2405,9 +2405,10 @@ SETTINGS = {
                        'titles to {target_lang}.\\n- For titles with parenthetical text, translate '
                        'both the main title and the parenthetical content.\\n- Translate the '
                        "meaning accurately - don\\'t use overly dramatic words unless the original "
-                       'implies them.\\n- Preserve the chapter number format exactly as '
-                       'shown.\\nReturn ONLY a JSON object with chapter numbers as keys.\\nFormat: '
-                       '{"1": "translated title", "2": "translated title"}\'',),
+                       'implies them.\\n- Preserve the chapter number format exactly as shown '
+                       'entirely in {target_lang}.\\nReturn ONLY a JSON object with chapter '
+                       'numbers as keys.\\nFormat: {"1": "translated title", "2": "translated '
+                       'title"}\'',),
      'env': (('BATCH_HEADER_PROMPT', 'translation', ''),
              ('BATCH_HEADER_PROMPT',
               'epub',
@@ -2416,7 +2417,7 @@ SETTINGS = {
               'parenthetical content.\n'
               "- Translate the meaning accurately - don't use overly dramatic words unless the "
               'original implies them.\n'
-              '- Preserve the chapter number format exactly as shown.\n'
+              '- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n'
               'Return ONLY a JSON object with chapter numbers as keys.\n'
               'Format: {"1": "translated title", "2": "translated title"}'),
              ('BATCH_HEADER_PROMPT', 'pdf', '')),
@@ -2425,7 +2426,8 @@ SETTINGS = {
                      'parenthetical content.\n'
                      "- Translate the meaning accurately - don't use overly dramatic words unless "
                      'the original implies them.\n'
-                     '- Preserve the chapter number format exactly as shown.\n'
+                     '- Preserve the chapter number format exactly as shown entirely in '
+                     '{target_lang}.\n'
                      'Return ONLY a JSON object with chapter numbers as keys.\n'
                      'Format: {"1": "translated title", "2": "translated title"}',
      'origins': ('init', 'env'),
