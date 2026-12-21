@@ -135,14 +135,16 @@ describe("SdlxliffReviewModal untagged text and HTML counter", () => {
 });
 
 describe("SdlxliffReviewModal chapter list", () => {
-  it("shows PySide6's [NNN] Ch.N | S -> T counter on every entry, in the entry's status colour", async () => {
+  it("shows only PySide6's one-line [NNN] Ch.N | S -> T counter on every entry, in the entry's status colour", async () => {
     await openIn("Compact");
     const entries = await screen.findAllByTestId("sdl-chapter-entry");
     expect(entries.map((e) => within(e).getByTestId("sdl-chapter-counter").textContent)).toEqual([
       "[001] Ch.386 | 2 -> 5",
       "[002] Ch.387 | 12 -> 12",
     ]);
-    expect(within(entries[0]).getByText("386 请假条")).toBeTruthy();
+    // one line per entry, like PySide6: no title line under the counter
+    expect(entries.map((e) => e.textContent)).toEqual(["[001] Ch.386 | 2 -> 5", "[002] Ch.387 | 12 -> 12"]);
+    expect(within(entries[0]).queryByText("386 请假条")).toBeNull();
     expect(entries[0].className).toContain("text-rose-500");
   });
 
