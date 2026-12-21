@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import wave
 from abc import ABC, abstractmethod
@@ -654,9 +655,12 @@ def _run(command: Sequence[str], cancel: Any = None) -> Tuple[int, bytes, str]:
     if cancelled(cancel):
         raise MediaCancelled(ERR_STOPPED)
     from shutdown_utils import popen_no_window
+    # The static Linux build crashes on every MPEG-TS file on systems with a newer glibc: to read the station's name it
+    # loads the system's character set modules, and their libc. With this variable set it does without them.
+    environment = {**os.environ, "GCONV_PATH": "/nonexistent"} if sys.platform.startswith("linux") else None
     try:
         process = popen_no_window(list(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE)
+                                  stderr=subprocess.PIPE, env=environment)
     except OSError as exc:
         raise MediaError(f"{os.path.basename(command[0])} could not start: {exc}") from exc
     output: Dict[str, bytes] = {}

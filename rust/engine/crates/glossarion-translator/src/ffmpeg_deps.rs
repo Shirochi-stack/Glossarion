@@ -415,6 +415,10 @@ pub fn run_output(bin: &Path, args: &[String], cancel: Option<&CancellationToken
     let name = bin.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut cmd = Command::new(bin);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The static Linux build crashes on every MPEG-TS file on systems with a newer glibc: to read the station's name
+    // it loads the system's character set modules, and their libc. With this variable set it does without them.
+    #[cfg(target_os = "linux")]
+    cmd.env("GCONV_PATH", "/nonexistent");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
