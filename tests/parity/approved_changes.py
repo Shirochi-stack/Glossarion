@@ -7328,6 +7328,48 @@ _NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace(
     "- Preserve the chapter number format exactly as shown.\n",
     "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
 
+# 2026-12-22 the Enhanced (html2text) refinement texts are two editable prompts (refinement_enhanced_system_prompt /
+# REFINEMENT_ENHANCED_SYSTEM_PROMPT and refinement_enhanced_user_prefix / REFINEMENT_ENHANCED_USER_PREFIX): their rows
+# go right after the raw footer prompt's in every table; (footer row + next row's start) -> (footer row + new rows +
+# next row's start), so each applies once and is a no-op where the rows exist.
+_ENHANCED_KEYS = ("refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix")
+
+
+def _enhanced_prompt_rows():
+    footer = "refinement_full_with_raw_raw_footer"
+    follower = "refinement_failed_system_prompt"
+    pairs = []
+
+    def after_footer(line, next_start):
+        pairs.append((line(footer) + next_start, line(footer) + "".join(line(k) for k in _ENHANCED_KEYS) + next_start))
+
+    pairs.append((
+        "from refinement_prompts import (\n    DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,\n",
+        "from refinement_prompts import (\n    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,\n"
+        "    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,\n    DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,\n"))
+    after_footer(lambda k: f"        self.default_{k} = DEFAULT_{k.upper()}\n", f"        self.default_{follower} = ")
+    raw_init = ("            self.refinement_full_with_raw_raw_footer = getattr(\n"
+                "                self, 'default_refinement_full_with_raw_raw_footer', ''\n            )\n")
+    next_init = f"        self.{follower} = self.config.get(\n"
+    pairs.append((raw_init + next_init, raw_init + "".join(
+        f"        if '{k}' in self.config:\n"
+        f"            self.{k} = str(self.config.get('{k}', '') or '')\n"
+        "        else:\n"
+        f"            self.{k} = getattr(self, 'default_{k}', '')\n" for k in _ENHANCED_KEYS) + next_init))
+    for indent in (12, 16):
+        pad = " " * indent
+        after_footer(lambda k: f"{pad}('{k}', ['{k}'], getattr(self, 'default_{k}', ''), str),\n",
+                     f"{pad}('{follower}', [")
+        after_footer(lambda k: f"{pad}'{k.upper()}': _explicit_blank_prompt_value('{k}', '{k}', 'default_{k}'),\n",
+                     f"{pad}'{follower.upper()}'")
+        after_footer(lambda k: f"{pad}('{k.upper()}', _explicit_blank_prompt_value('{k}', '{k}', 'default_{k}')),\n",
+                     f"{pad}('{follower.upper()}'")
+    return {path: pairs for path in ("src/translator_gui.py", "src/owner_state.py", "src/settings_persistence.py",
+                                     "src/run_env.py")}
+
+
+_ENHANCED_PROMPT_ROWS = _enhanced_prompt_rows()
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9300,6 +9342,15 @@ APPROVED = (
                 "chapter numbers untranslated)",
         "source": _HEADER_NUMBER_LINE_ROWS,
         "values": {"batch_header_prompt": (_OLD_BATCH_HEADER_PROMPT, _NEW_BATCH_HEADER_PROMPT)},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "The two fixed Enhanced (html2text) refinement texts are editable prompts "
+                "(refinement_enhanced_system_prompt / REFINEMENT_ENHANCED_SYSTEM_PROMPT, refinement_enhanced_user_prefix "
+                "/ REFINEMENT_ENHANCED_USER_PREFIX); the defaults are the former texts, blank sends nothing. Owner rule: "
+                "no fixed text is added to a model request",
+        "source": _ENHANCED_PROMPT_ROWS,
+        "values": {},
     },
 )
 

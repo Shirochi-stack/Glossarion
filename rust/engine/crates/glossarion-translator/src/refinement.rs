@@ -293,10 +293,6 @@ struct Ctx<'a> {
     terms: Vec<glossarion_core::glossary::GlossaryTerm>,
 }
 
-/// The Enhanced (html2text) refinement texts PySide6 sends with that input (`_build_refinement_messages`).
-const ENHANCED_SYSTEM: &str = "For this request, the input is the translated chapter converted through the Enhanced html2text extraction path, so it may be markdown/plain text with preserved HTML snippets such as images or ruby. Refine that markdown/plain text directly, preserve its structure and any embedded valid HTML snippets, and return only the refined markdown/plain text. Do not wrap it in a full HTML document.";
-const ENHANCED_USER_PREFIX: &str = "Refine only this enhanced extraction markdown/plain text. Return only the refined markdown/plain text.\n\n";
-
 /// PySide6's `_text_has_foreign_characters` QA threshold for an artifact file.
 fn artifact_threshold(config: &ConfigStore) -> usize {
     config.get_u64_any(&["qa_scanner_settings.foreign_char_threshold", "qa_max_foreign_chars"], 0) as usize
@@ -378,8 +374,9 @@ impl<'a> Ctx<'a> {
     /// Full + raw source message, the assistant prompt, then the mode's user prompt with the HTML.
     fn build_request(&self, html: &str, qa_issues: &str, raw_content: Option<&str>, compression_raw: &str, label: &str, enhanced: bool) -> CompletionRequest {
         let mut system = resolve_refinement_prompt(self.config, &self.mode, &self.target_lang, qa_issues).trim().to_string();
+        let enhanced_text = |key: &str| crate::tsettings::refinement_enhanced_text(self.config, key, &self.target_lang, qa_issues);
         if enhanced {
-            system = format!("{system}\n\n{ENHANCED_SYSTEM}").trim().to_string();
+            system = format!("{system}\n\n{}", enhanced_text("refinement_enhanced_system_prompt").trim()).trim().to_string();
         }
         let compression_raw = match (compression_raw.trim().is_empty(), raw_content) {
             (true, Some(raw)) => raw,
@@ -403,7 +400,7 @@ impl<'a> Ctx<'a> {
         }
         let mut user = crate::tsettings::refinement_user_message(self.config, &self.mode, &self.target_lang, html, qa_issues);
         if enhanced {
-            user = format!("{ENHANCED_USER_PREFIX}{user}");
+            user = format!("{}{user}", enhanced_text("refinement_enhanced_user_prefix"));
         }
         messages.push(ChatMessage { role: "user".into(), content: user });
         CompletionRequest {
@@ -1840,10 +1837,47 @@ pub(crate) mod tests {
         assert_eq!(seen.len(), 1);
         let messages = seen[0]["messages"].as_array().unwrap().clone();
         assert!(messages.iter().any(|m| m["role"] == "assistant" && m["content"] == "Ready to refine."), "{messages:?}");
+        // the untouched settings send PySide6's default texts
+        let default = |key| crate::tsettings::taxonomy_default(key).unwrap().as_str().unwrap().to_string();
         assert!(system_text(&seen[0]).contains("Enhanced html2text extraction path"));
+        assert!(system_text(&seen[0]).ends_with(&default("refinement_enhanced_system_prompt")), "{}", system_text(&seen[0]));
         let user = user_text(&seen[0]);
-        assert!(user.starts_with("Refine only this enhanced extraction markdown/plain text."), "{user}");
+        assert!(user.starts_with(&default("refinement_enhanced_user_prefix")), "{user}");
         assert!(user.contains("**bold**") && !user.contains("<b>"), "{user}");
         assert!(e.read(1).contains("Refined paragraph."));
+    }
+
+    /// The system and user text of the one request a Full refinement of an Enhanced chapter sends.
+    async fn enhanced_request(extra: Value) -> (String, String) {
+        let srv = server(Arc::new(|_, _: &Value| "Refined paragraph.".to_string()), None).await;
+        let mut config = json!({"text_extraction_method": "enhanced"});
+        config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = env(&srv.base, config);
+        e.chapter(1, "<html><body><p>Some <b>bold</b> text.</p></body></html>", "completed", &[]);
+        e.run("full", RefinementOptions::default(), &AtomicBool::new(false)).await;
+        let seen = srv.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        (system_text(&seen[0]), user_text(&seen[0]))
+    }
+
+    // The Enhanced texts are the two editable settings: what is saved is what is sent, whitespace of the
+    // prefix included, and a blank one adds nothing.
+    #[tokio::test]
+    async fn enhanced_texts_are_the_configured_ones_and_blank_sends_nothing() {
+        let (system, user) = enhanced_request(json!({
+            "refinement_system_prompt": "BASE", "output_language": "German",
+            "refinement_enhanced_system_prompt": "Markdown into {target_lang}.",
+            "refinement_enhanced_user_prefix": "Only this:\n\n\n",
+        }))
+        .await;
+        assert_eq!(system, "BASE\n\nMarkdown into German.");
+        assert!(user.starts_with("Only this:\n\n\nSome **bold** text."), "{user}");
+
+        let (system, user) = enhanced_request(json!({
+            "refinement_system_prompt": "BASE", "refinement_enhanced_system_prompt": "", "refinement_enhanced_user_prefix": "",
+        }))
+        .await;
+        assert_eq!(system, "BASE");
+        assert!(user.starts_with("Some **bold** text."), "{user}");
     }
 }
