@@ -1051,6 +1051,7 @@ name = "glossarion-translator"
 version = "9.15.35"
 dependencies = [
  "ab_glyph",
+ "aho-corasick",
  "anyhow",
  "base64 0.22.1",
  "chrono",

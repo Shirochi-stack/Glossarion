@@ -707,7 +707,10 @@ class ChecklistEditor(FullScreenEditor):
     Select all / Select none change only those. ``groups``: ``{option: group}`` ('' = none), each box's text gets
     " (group)" and one more dropdown follows the type one: ``group_texts[0]``, each group with its count (the most
     used first), then ``group_texts[1]`` for the options without one (Pick characters: genders). The search still
-    matches the box's own text alone."""
+    matches the box's own text alone. ``sorts``: the names of the list's orders, a last dropdown (Pick characters:
+    Most frequent / Glossary order) with a grey note after it (``sort_note``, hidden until given a text);
+    :meth:`set_order` gives the order of a sort (until then ``options`` order) and :meth:`set_badges` puts " · text"
+    after a box's label (desktop ``build_checklist_dialog``). A new order moves the boxes and keeps their ticks."""
 
     #: the group dropdown's keys for "every option" and "the options without a group"
     GROUP_ALL = ""
@@ -719,7 +722,8 @@ class ChecklistEditor(FullScreenEditor):
                  select_buttons: bool = False, key_prefix: str = "check",
                  on_saved: Optional[Callable[[Any], Any]] = None, search: str = "",
                  kinds: Optional[dict] = None, groups: Optional[dict] = None,
-                 group_texts: Sequence[str] = ("All", "None")) -> None:
+                 group_texts: Sequence[str] = ("All", "None"), sorts: Sequence[str] = (),
+                 sort_tooltip: str = "") -> None:
         self.options = [str(o) for o in options]
         ticked = set(checked or ())
         self.checked = {name: name in ticked for name in self.options}
@@ -733,10 +737,17 @@ class ChecklistEditor(FullScreenEditor):
         self.kinds = {str(k): str(v) for k, v in (kinds or {}).items()}
         self.groups = {str(k): str(v or "") for k, v in (groups or {}).items()}
         self.group_texts = tuple(group_texts)
+        self.sorts = tuple(str(s) for s in sorts or ())
+        self.sort_tooltip = sort_tooltip
         self.search_field: Optional[ft.TextField] = None
         self.kind_dropdown: Optional[ft.Dropdown] = None
         self.group_dropdown: Optional[ft.Dropdown] = None
+        self.sort_dropdown: Optional[ft.Dropdown] = None
+        self.sort_note: Optional[ft.Text] = None
         self.no_match: Optional[ft.Text] = None
+        self.list_view: Optional[ft.ListView] = None
+        self.orders: dict = {}
+        self.badges: dict = {}
         self.boxes: dict = {}
         super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, on_saved=on_saved)
 
@@ -778,17 +789,31 @@ class ChecklistEditor(FullScreenEditor):
                 + ([ft.DropdownOption(key=self.GROUP_NONE, text=f"{self.group_texts[1]} ({missing})")]
                    if missing else []),
                 on_select=lambda e: self.apply_filter())
+        sort_controls: list = []
+        if self.sorts and self.options:
+            self.sort_dropdown = ft.Dropdown(
+                value="0", dense=True, width=170, key=f"{self.key_prefix}-sort", tooltip=self.sort_tooltip or None,
+                options=[ft.DropdownOption(key=str(i), text=text) for i, text in enumerate(self.sorts)],
+                on_select=lambda e: self.apply_order())
+            self.sort_note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                                     visible=False, key=f"{self.key_prefix}-sort-note")
+            sort_controls = [self.sort_dropdown, self.sort_note]
         if self.group_dropdown is not None and self.search_field is not None:
-            # the search on its own line, the two dropdowns under it (a phone has no room for all three)
-            header.append(self.search_field)
+            # the search on its own line, the dropdowns under it (a phone has no room for all of them); in a row of its
+            # own, where expand fills the width (straight in the column it took half the sheet's height as empty
+            # space above the dropdowns)
+            header.append(ft.Row([self.search_field]))
             filters = [self.kind_dropdown, self.group_dropdown] if self.kind_dropdown is not None \
                 else [self.group_dropdown]
-            header.append(ft.Row(filters, spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+            header.append(ft.Row(filters + sort_controls, spacing=8, wrap=True,
+                                 vertical_alignment=ft.CrossAxisAlignment.CENTER))
         else:
             if self.group_dropdown is not None:
                 filters.append(self.group_dropdown)
+            filters += sort_controls
             if filters:
-                header.append(ft.Row(filters, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+                header.append(ft.Row(filters, spacing=8, wrap=bool(sort_controls),
+                                     vertical_alignment=ft.CrossAxisAlignment.CENTER))
         if self.select_buttons and self.options:
             header.append(ft.Row([
                 ft.TextButton(content="Select all", on_click=lambda e: self.set_all(True),
@@ -801,9 +826,7 @@ class ChecklistEditor(FullScreenEditor):
                                     color=ft.Colors.ON_SURFACE_VARIANT, visible=False, key=f"{self.key_prefix}-none-found")
             controls.append(self.no_match)
         for name in self.options:
-            text = self.label(name)
-            group = self.groups.get(name, "")
-            box = ft.Checkbox(label=f"{text} ({group})" if group else text, value=self.checked.get(name, False),
+            box = ft.Checkbox(label=self.box_text(name), value=self.checked.get(name, False),
                               key=f"{self.key_prefix}-{name}")
             self.boxes[name] = box
             controls.append(box)
@@ -813,9 +836,63 @@ class ChecklistEditor(FullScreenEditor):
             controls.append(ft.Text(self.note, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                     color=ft.Colors.ON_SURFACE_VARIANT))
         if not filters:
-            return ft.ListView(controls=header + controls, expand=True, spacing=2)
+            self.list_view = ft.ListView(controls=header + controls, expand=True, spacing=2)
+            return self.list_view
         # the search and type dropdown stay put while the list scrolls
-        return ft.Column([*header, ft.ListView(controls=controls, expand=True, spacing=2)], expand=True, spacing=4)
+        self.list_view = ft.ListView(controls=controls, expand=True, spacing=2)
+        return ft.Column([*header, self.list_view], expand=True, spacing=4)
+
+    def box_text(self, name: str) -> str:
+        """A box's text: its label, " (group)" when it has one, " · badge" when it has one."""
+        text = self.label(name)
+        group = self.groups.get(name, "")
+        text = f"{text} ({group})" if group else text
+        badge = self.badges.get(name)
+        return f"{text} · {badge}" if badge not in (None, "") else text
+
+    def current_order(self) -> list:
+        """The options in the order the sort dropdown chooses (one it has no order for: ``options`` order)."""
+        index = int(self.sort_dropdown.value or 0) if self.sort_dropdown is not None else 0
+        order = [name for name in self.orders.get(index) or () if name in self.boxes]
+        listed = set(order)
+        return order + [name for name in self.options if name not in listed]
+
+    def apply_order(self) -> None:
+        """Move the boxes into the chosen sort's order (their ticks are the boxes' own: kept)."""
+        if self.list_view is None or not self.boxes:
+            return
+        controls = list(self.list_view.controls)
+        box_ids = {id(box) for box in self.boxes.values()}
+        places = [i for i, control in enumerate(controls) if id(control) in box_ids]
+        wanted = [self.boxes[name] for name in self.current_order()]
+        if [controls[i] for i in places] == wanted:
+            return
+        for place, box in zip(places, wanted):
+            controls[place] = box
+        self.list_view.controls = controls
+        self.ctx.push(self.list_view)
+
+    def set_order(self, index: int, names: Sequence[str]) -> None:
+        """The order of sort ``index``; the list moves at once when that sort is chosen."""
+        self.orders[int(index)] = list(names or ())
+        if self.sort_dropdown is not None and int(self.sort_dropdown.value or 0) == int(index):
+            self.apply_order()
+
+    def set_badges(self, badges: dict) -> None:
+        """" · text" after each box's label (``{option: text}``; an option without one shows none)."""
+        self.badges = dict(badges or {})
+        for name, box in self.boxes.items():
+            box.label = self.box_text(name)
+        if self.boxes:
+            self.ctx.push(*self.boxes.values())
+
+    def set_sort_note(self, text: str) -> None:
+        """The grey note after the sort dropdown ('' hides it)."""
+        if self.sort_note is None:
+            return
+        self.sort_note.value = text or ""
+        self.sort_note.visible = bool(text)
+        self.ctx.push(self.sort_note)
 
     def apply_filter(self) -> None:
         """Show only the boxes that match the search text (a box's own text or tooltip, not its group), the chosen

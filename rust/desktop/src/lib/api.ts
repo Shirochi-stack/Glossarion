@@ -669,6 +669,16 @@ export interface InteractivePick {
   state: string;
 }
 
+/** Pick characters' mention counts (PySide6 `pick_frequencies`). */
+export interface InteractivePickFrequency {
+  /** `{name: mentions}` of every entry of the list. */
+  counts: Record<string, number>;
+  /** The list's names, the most mentioned first (ties in glossary order). */
+  order: string[];
+  /** What was counted: "source" (the book's source text), "translated", or "" (no text). */
+  kind: string;
+}
+
 export interface InteractiveReferences {
   pick: InteractivePick;
   characters: InteractiveCharacter[];
@@ -1609,6 +1619,12 @@ export class Api {
     });
   interactiveReferences = (folder: string) =>
     this.request<InteractiveReferences>("/api/interactive-images/references", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
+  /** Pick characters' Most frequent order: how often the book mentions each entry (counted once, cached). */
+  interactivePickFrequency = (folder: string) =>
+    this.request<InteractivePickFrequency>("/api/interactive-images/pick-frequency", {
       method: "POST",
       body: JSON.stringify({ folder }),
     });

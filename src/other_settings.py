@@ -437,7 +437,8 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
 
 
 def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, select_buttons=False, note=None,
-                           search=None, kinds=None, groups=None, group_texts=("All", "None")):
+                           search=None, kinds=None, groups=None, group_texts=("All", "None"), sorts=None,
+                           sort_tooltip=None):
     """The checkbox dialog of :func:`open_glossary_entry_types_dialog` (also Interactive Images' Pick characters):
     ``prompt``, one styled checkbox per ``(value, label)`` or ``(value, label, tooltip)`` of ``items`` (ticked when
     the value is in ``checked``), optionally Select all / Select none, and Save / Cancel. ``note``: a grey line under
@@ -446,7 +447,12 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     ``groups``: ``{value: group}`` ('' = none), shown after each label in brackets ("Mira (Female)"; the search
     still matches the label alone), adds one more dropdown after it: ``group_texts[0]``, each group with its count
     (the most used first), then ``group_texts[1]`` for the values without one (Pick characters: genders).
-    With any of them, only the boxes that match all stay shown, and Select all / Select none change only those. Not shown:
+    With any of them, only the boxes that match all stay shown, and Select all / Select none change only those.
+    ``sorts``: the names of the list's orders, a last dropdown (Pick characters: Most frequent / Glossary order) with
+    a grey note after it (``dlg.sort_note``, hidden until given a text); ``dlg.set_order(index, values)`` gives the
+    order of sort ``index`` (until then, and for an index never given one, ``items`` order) and
+    ``dlg.set_badges({value: text})`` puts " · text" after a box's label. A new order moves the boxes and keeps
+    their ticks. Not shown:
     ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order, hidden ones included),
     else None. ``dlg.checkboxes`` maps each value to its checkbox."""
     from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget,
@@ -459,8 +465,8 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     prompt_label = QLabel(prompt)
     prompt_label.setWordWrap(True)
     dlg_layout.addWidget(prompt_label)
-    dlg.search = dlg.kind_combo = dlg.group_combo = None
-    if search or kinds or groups:
+    dlg.search = dlg.kind_combo = dlg.group_combo = dlg.sort_combo = dlg.sort_note = None
+    if search or kinds or groups or sorts:
         filter_row = QHBoxLayout()
         if search:
             dlg.search = QLineEdit()
@@ -495,6 +501,21 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
                 dlg.group_combo.addItem(f"{group_texts[1]} ({missing})", '')
             style_combo(dlg.group_combo)
             filter_row.addWidget(dlg.group_combo)
+        if sorts:
+            from qt_widget_helpers import style_combo
+            dlg.sort_combo = QComboBox()
+            for text in sorts:
+                dlg.sort_combo.addItem(str(text))
+            if sort_tooltip:
+                dlg.sort_combo.setToolTip(sort_tooltip)
+            style_combo(dlg.sort_combo)
+            filter_row.addWidget(dlg.sort_combo)
+            dlg.sort_note = QLabel("")
+            dlg.sort_note.setStyleSheet("color: gray; font-size: 9pt;")
+            dlg.sort_note.hide()
+            filter_row.addWidget(dlg.sort_note)
+            if dlg.search is not None:
+                dlg.search.setMinimumWidth(130)   # the note must not squeeze the search to "Search n…"
         dlg_layout.addLayout(filter_row)
 
     scroll = QScrollArea()
@@ -504,11 +525,13 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     ticked = set(checked or ())
     dlg.checkboxes = {}
     labels = {}
+    texts = {}   # each box's own text (the badge goes after it)
     for item in items:
         value, label = item[0], item[1]
         labels[value] = str(label).casefold()
         group = (groups or {}).get(value) or ''
-        cb = self._create_styled_checkbox(f"{label} ({group})" if group else label)
+        texts[value] = f"{label} ({group})" if group else label
+        cb = self._create_styled_checkbox(texts[value])
         cb.setChecked(value in ticked)
         if len(item) > 2 and item[2]:
             cb.setToolTip(item[2])
@@ -541,6 +564,40 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
             dlg.kind_combo.currentIndexChanged.connect(_filter)
         if dlg.group_combo is not None:
             dlg.group_combo.currentIndexChanged.connect(_filter)
+    if dlg.sort_combo is not None:
+        orders = {}
+        first_box = 1 if scroll_layout.count() > len(dlg.checkboxes) + 1 else 0   # after "No matches"
+
+        def _apply_order(*_args):
+            order = orders.get(dlg.sort_combo.currentIndex()) or list(dlg.checkboxes)
+            boxes = [dlg.checkboxes[value] for value in order if value in dlg.checkboxes]
+            listed = {id(cb) for cb in boxes}
+            boxes += [cb for cb in dlg.checkboxes.values() if id(cb) not in listed]
+            current = [scroll_layout.itemAt(first_box + i).widget() for i in range(len(boxes))]
+            if current == boxes:
+                return
+            scroll_widget.setUpdatesEnabled(False)
+            try:
+                for cb in boxes:
+                    scroll_layout.removeWidget(cb)
+                for i, cb in enumerate(boxes):
+                    scroll_layout.insertWidget(first_box + i, cb)
+            finally:
+                scroll_widget.setUpdatesEnabled(True)
+
+        def _set_order(index, values):
+            orders[int(index)] = list(values or ())
+            if dlg.sort_combo.currentIndex() == int(index):
+                _apply_order()
+
+        def _set_badges(badges):
+            for value, cb in dlg.checkboxes.items():
+                badge = (badges or {}).get(value)
+                cb.setText(f"{texts[value]} · {badge}" if badge not in (None, '') else texts[value])
+
+        dlg.set_order = _set_order
+        dlg.set_badges = _set_badges
+        dlg.sort_combo.currentIndexChanged.connect(_apply_order)
     if note:
         note_label = QLabel(note)
         note_label.setWordWrap(True)

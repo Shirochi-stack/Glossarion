@@ -3,7 +3,8 @@ import { ImagePlus, MoreHorizontal, RotateCcw, Search, Trash2, X } from "lucide-
 import { Modal } from "../../components/Modal";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
 import type {
-  Api, InteractiveCharacter, InteractiveGalleryItem, InteractivePick, InteractivePicture, InteractivePrompt, InteractiveReferences,
+  Api, InteractiveCharacter, InteractiveGalleryItem, InteractivePick, InteractivePickFrequency, InteractivePicture,
+  InteractivePrompt, InteractiveReferences,
   InteractiveStyles, JobInfo,
 } from "../../lib/api";
 import { isTauri, pickPaths } from "../../lib/platform";
@@ -387,24 +388,67 @@ export function pickGenderOptions(pool: PoolEntry[]): Array<{ value: string; lab
   ];
 }
 
+/** The sort dropdown (PySide6 core.PICK_SORT_TEXTS): Most frequent (the default) / Glossary order. */
+export const PICK_SORT_TEXTS = ["Most frequent", "Glossary order"] as const;
+/** The grey note beside it while the mentions are counted (PySide6 core.PICK_COUNTING_TEXT). */
+export const PICK_COUNTING_TEXT = "counting…";
+const PICK_SORT_TOOLTIP =
+  "Most frequent: the entries the book's source text mentions most come first (every spelling and alias of an " +
+  "entry counts). Glossary order: the order of the glossary file.";
+
+/** The last mention counts of each book (by its folder), shown at once when Pick characters opens again. */
+const pickCountsSeen = new Map<string, InteractivePickFrequency>();
+
+/** A row with its mention count: "Dr. Geum (Female) · 412" (PySide6 core.pick_row_label). */
+export function pickCountLabel(p: PoolEntry, count?: number): string {
+  return count === undefined ? pickLabel(p) : `${pickLabel(p)} · ${count.toLocaleString("en-US")}`;
+}
+
 /**
- * ☑ Pick characters… (PySide6 / Flet): every glossary entry of any type, with a search box, an entry-type and a gender
- * dropdown above the list. Select all / Select none change only the entries shown; ticks on hidden ones are kept.
+ * ☑ Pick characters… (PySide6 / Flet): every glossary entry of any type, with a search box, an entry-type, a gender
+ * and a sort dropdown above the list. Select all / Select none change only the entries shown; ticks on hidden ones are
+ * kept. Most frequent (the default) needs the mention counts (`loadCounts`, counted by the engine off the UI thread
+ * and cached): until they come the list stays in glossary order with "counting…", then each name shows its count and
+ * the list re-sorts. Ticks are kept by name, so a re-sort never loses one.
  */
-export function PickCharactersModal({ pool, onSave, onClose }: {
+export function PickCharactersModal({ pool, onSave, onClose, loadCounts, remembered }: {
   pool: InteractivePick["pool"];
   onSave: (names: string[]) => void;
   onClose: () => void;
+  loadCounts?: () => Promise<InteractivePickFrequency>;
+  /** The counts of an earlier opening: shown at once (no "counting…"), replaced if the engine's answer differs. */
+  remembered?: InteractivePickFrequency;
 }) {
   const [ticked, setTicked] = useState<Set<string>>(() => new Set(pool.filter((p) => p.ticked).map((p) => p.name)));
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("");
   const [gender, setGender] = useState("");
+  const [sort, setSort] = useState<string>(PICK_SORT_TEXTS[0]);
+  const [frequency, setFrequency] = useState<InteractivePickFrequency | null>(remembered ?? null);
+  const [counting, setCounting] = useState(Boolean(loadCounts) && !remembered);
+  useEffect(() => {
+    if (!loadCounts) return;
+    let live = true;
+    loadCounts()
+      .then((f) => live && setFrequency(f))
+      .catch(() => undefined)   // a book that cannot be read: glossary order, no counts
+      .finally(() => live && setCounting(false));
+    return () => { live = false; };
+  }, [loadCounts]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+  // Most frequent: the engine's order (names it does not list keep glossary order after them)
+  const ordered = useMemo(() => {
+    if (sort !== PICK_SORT_TEXTS[0] || !frequency) return pool;
+    const rank = new Map(frequency.order.map((n, i) => [n, i]));
+    return pool
+      .map((p, i) => ({ p, i }))
+      .sort((a, b) => (rank.get(a.p.name) ?? pool.length + a.i) - (rank.get(b.p.name) ?? pool.length + b.i))
+      .map(({ p }) => p);
+  }, [pool, sort, frequency]);
   const counts = new Map<string, number>();
   for (const p of pool) counts.set(p.kind, (counts.get(p.kind) ?? 0) + 1);
   const kindOptions = [
@@ -414,7 +458,7 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
   const genderOptions = useMemo(() => pickGenderOptions(pool), [pool]);
   const q = query.trim().toLowerCase();
   // the search reads the name only, never the "(Female)" after it
-  const shown = pool.filter((p) => (!kind || p.kind === kind) && (!gender || genderValue(p.gender) === gender)
+  const shown = ordered.filter((p) => (!kind || p.kind === kind) && (!gender || genderValue(p.gender) === gender)
     && (!q || p.name.toLowerCase().includes(q)));
   const setShown = (on: boolean) =>
     setTicked((t) => {
@@ -423,20 +467,28 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
       return n;
     });
   return (
-    <Modal onClose={onClose} label="Pick characters" maxWidth={520} maxHeight={680} fill
+    <Modal onClose={onClose} label="Pick characters" maxWidth={620} maxHeight={680} fill
       className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Pick characters</h3>
       <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
         Tick the glossary entries that get a profile and a reference picture in this book ({pool.length} entries of every type).
       </p>
-      <div className="mt-3 flex items-center gap-2">
-        <div className="relative flex-1">
-          <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
-          <input aria-label="Search names" className={`${FIELD} pl-7`} placeholder="Search names…" value={query}
-            onChange={(e) => setQuery(e.target.value)} />
+      <div className="relative mt-3">
+        <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
+        <input aria-label="Search names" className={`${FIELD} pl-7`} placeholder="Search names…" value={query}
+          onChange={(e) => setQuery(e.target.value)} />
+      </div>
+      <div className="mt-2 grid grid-cols-3 items-center gap-2">
+        <SelectDropdown label="Entry type" value={kind} onChange={setKind} options={kindOptions} className="w-full min-w-0" />
+        <SelectDropdown label="Gender" value={gender} onChange={setGender} options={genderOptions} className="w-full min-w-0" />
+        <div className="min-w-0" title={PICK_SORT_TOOLTIP}>
+          <SelectDropdown label="Sort" value={sort} onChange={setSort} className="w-full min-w-0"
+            options={PICK_SORT_TEXTS.map((t) => ({ value: t, label: t }))} />
         </div>
-        <SelectDropdown label="Entry type" value={kind} onChange={setKind} options={kindOptions} className="w-40" />
-        <SelectDropdown label="Gender" value={gender} onChange={setGender} options={genderOptions} className="w-40" />
+      </div>
+      {/* while the engine counts: a grey note under the sort dropdown (the list keeps glossary order) */}
+      <div className="flex h-4 justify-end text-[11px] leading-4 text-muted">
+        {counting && <span data-testid="pick-counting">{PICK_COUNTING_TEXT}</span>}
       </div>
       <div className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-[8px] border border-hairline p-2" data-testid="pick-list">
         {shown.length === 0 && <p className="px-1 py-1 text-[12.5px] text-muted">{pool.length ? "No matches" : "No glossary entries: this book has no glossary in use."}</p>}
@@ -444,7 +496,7 @@ export function PickCharactersModal({ pool, onSave, onClose }: {
           <label key={p.name} className="flex cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-1 text-[13px] text-fg hover:bg-card-hover">
             <input type="checkbox" className="accent-[var(--accent)]" checked={ticked.has(p.name)}
               onChange={(e) => setTicked((t) => { const n = new Set(t); if (e.target.checked) n.add(p.name); else n.delete(p.name); return n; })} />
-            <span className="flex-1">{pickLabel(p)}</span>
+            <span className="flex-1">{pickCountLabel(p, frequency?.counts[p.name])}</span>
             {!kind && p.kind !== "character" && <span className="text-[11px] text-muted">{p.kind}</span>}
           </label>
         ))}
@@ -997,6 +1049,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const [newName, setNewName] = useState("");
   const [pathInput, setPathInput] = useState<Record<string, string>>({});
   const [picking, setPicking] = useState(false);
+  // Pick characters' mention counts (counted by the engine once per book and glossary, then cached there too)
+  const loadPickCounts = useCallback(async () => {
+    const found = await api.interactivePickFrequency(bookRef);
+    pickCountsSeen.set(bookRef, found);
+    return found;
+  }, [api, bookRef]);
   // the unfolded cards, by name: kept while the book stays, forgotten when it changes
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   // the picture viewer (a card's pictures, or the gallery's shown list), the card picture menu, Rename…, Delete…
@@ -1381,7 +1439,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.
         </div>
         {picking && (
-          <PickCharactersModal pool={refs.pick.pool} onClose={() => setPicking(false)}
+          <PickCharactersModal pool={refs.pick.pool} onClose={() => setPicking(false)} loadCounts={loadPickCounts}
+            remembered={pickCountsSeen.get(bookRef)}
             onSave={(names) => { setPicking(false); void edit({ folder: bookRef, action: "set_pick", names }); }} />
         )}
         <div className="mt-3 flex flex-wrap items-center gap-2">

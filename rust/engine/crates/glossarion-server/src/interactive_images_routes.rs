@@ -38,6 +38,7 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/interactive-images/references", post(references_route))
         .route("/api/interactive-images/references/edit", post(references_edit_route))
+        .route("/api/interactive-images/pick-frequency", post(pick_frequency_route))
         .route("/api/interactive-images/additional-art", post(additional_art_route))
         .route("/api/interactive-images/generate", post(generate_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
@@ -359,6 +360,45 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "References failed"),
+    }
+}
+
+/// Pick characters' Most frequent order (PySide6 `count_pick_mentions`): how often the book's source text (else
+/// its translated chapters) mentions each entry of the list, every spelling and alias counted. The list asks for it
+/// after it opens and shows glossary order with "counting…" until the answer comes; cached per book.
+async fn pick_frequency_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (out, source) = book_output(&st2, &folder)?;
+        let cfg = st2.config.get_all().unwrap_or_default();
+        let entries = book_entries(&st2, &folder, &out, &cfg);
+        let translated: Vec<PathBuf> = match st2.db.get_book(&folder).ok().flatten() {
+            Some(book) => ii::book_chapters(&st2.progress, &book)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| c.translation_completed())
+                .map(|c| c.path)
+                .collect(),
+            None => Vec::new(),
+        };
+        let spellings = ii::pick_spellings(&entries);
+        let (counts, kind) = ii::pick_frequencies(&out, &source, &translated, &spellings);
+        let names: Vec<String> = spellings.iter().map(|(n, _)| n.clone()).collect();
+        Ok(json!({
+            "counts": counts,
+            "order": ii::frequency_order(&names, &counts),
+            "kind": kind,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Counting failed"),
     }
 }
 

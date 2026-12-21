@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 ab_glyph = "0.2"
+# Pick characters' Most frequent order: every glossary spelling found in one pass over the book (already in the
+# tree through regex)
+aho-corasick = "1"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true

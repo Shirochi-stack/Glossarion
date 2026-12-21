@@ -424,6 +424,63 @@ describe("InteractiveImagesPanel", () => {
     );
   });
 
+  it("sorts Pick characters by how often the book mentions each entry once the engine has counted", async () => {
+    const api = makeApi();
+    const three: InteractiveReferences = {
+      ...refs,
+      pick: {
+        ...refs.pick,
+        pool: [
+          { name: "Mira", kind: "character", ticked: true, gender: "Female" },
+          { name: "Tomas", kind: "character", ticked: false, gender: "Male" },
+          { name: "Hana", kind: "character", ticked: false, gender: "Female" },
+        ],
+      },
+    };
+    api.interactiveReferences.mockImplementation(async () => three);
+    api.editInteractiveReferences.mockImplementation(async () => three);
+    let answer: (v: { counts: Record<string, number>; order: string[]; kind: string }) => void = () => undefined;
+    const frequency = vi.fn(() => new Promise<{ counts: Record<string, number>; order: string[]; kind: string }>((r) => { answer = r; }));
+    Object.assign(api, { interactivePickFrequency: frequency });
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/freq.epub" });
+    render(<InteractiveImagesPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "☑ Pick characters…" }));
+    const list = screen.getByTestId("pick-list");
+    const labels = () => [...list.querySelectorAll("label")].map((l) => l.textContent);
+    // while the engine counts: glossary order and "counting…"
+    expect(frequency).toHaveBeenCalledWith("/books/freq.epub");
+    expect(screen.getByTestId("pick-counting").textContent).toBe("counting…");
+    expect(screen.getByRole("button", { name: "Sort" }).textContent).toContain("Most frequent");
+    expect(labels()).toEqual(["Mira (Female)", "Tomas (Male)", "Hana (Female)"]);
+    fireEvent.click(within(list).getByText("Hana (Female)"));      // ticked before the re-sort
+    await act(async () => answer({ counts: { Mira: 1, Tomas: 2, Hana: 1412 }, order: ["Hana", "Tomas", "Mira"], kind: "source" }));
+    expect(screen.queryByTestId("pick-counting")).toBeNull();
+    expect(labels()).toEqual(["Hana (Female) · 1,412", "Tomas (Male) · 2", "Mira (Female) · 1"]);
+    // Glossary order switches back
+    fireEvent.click(screen.getByRole("button", { name: "Sort" }));
+    fireEvent.click(screen.getByRole("option", { name: "Glossary order" }));
+    expect(labels()).toEqual(["Mira (Female) · 1", "Tomas (Male) · 2", "Hana (Female) · 1,412"]);
+    fireEvent.click(screen.getByRole("button", { name: "Sort" }));
+    fireEvent.click(screen.getByRole("option", { name: "Most frequent" }));
+    // the gender filter and the search keep working on the sorted list (the search reads the name, not the count)
+    fireEvent.click(screen.getByRole("button", { name: "Gender" }));
+    fireEvent.click(screen.getByRole("option", { name: "Female (2)" }));
+    expect(labels()).toEqual(["Hana (Female) · 1,412", "Mira (Female) · 1"]);
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "1412" } });
+    expect(screen.getByText("No matches")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "" } });
+    // the ticks survived the re-sort; Save sends them in glossary order
+    fireEvent.click(screen.getByRole("button", { name: "💾 Save" }));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/freq.epub", action: "set_pick", names: ["Mira", "Hana"] }),
+    );
+    // opened again: the counts of the last opening at once, no "counting…"
+    fireEvent.click(await screen.findByRole("button", { name: "☑ Pick characters…" }));
+    expect(screen.queryByTestId("pick-counting")).toBeNull();
+    expect([...screen.getByTestId("pick-list").querySelectorAll("label")].map((l) => l.textContent)[0]).toBe("Hana (Female) · 1,412");
+  });
+
   it("lists Unknown last in the gender dropdown", () => {
     const opts = pickGenderOptions([
       { name: "A", kind: "character", ticked: false, gender: "Male" },
