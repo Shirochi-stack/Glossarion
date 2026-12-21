@@ -1,0 +1,308 @@
+[
+ {
+  "name": "386",
+  "source": "<html><head><title>t</title></head><body><h2>请假条</h2><p>请假一天，明天恢复正常更新！！！！</p></body></html>",
+  "output": "<html><head><title>t</title></head><body>\n<h2>Leave Note</h2>\n<p>Taking one day off — normal updates resume tomorrow!!!!</p>\nWait, em dash rule: no em dash unless genuine interruption. Better use comma. Let me redo: \"Taking one day off, normal updates resume tomorrow!!!!\" Actually I must output only the translated text. Let me give the final version with comma.\n<h2>Leave Note</h2>\n<p>Taking one day off, normal updates resume tomorrow!!!!</p>\n</body></html>",
+  "rows": [
+   [
+    "请假条",
+    "Leave Note"
+   ],
+   [
+    "请假一天，明天恢复正常更新！！！！",
+    "Taking one day off — normal updates resume tomorrow!!!!"
+   ],
+   [
+    null,
+    "Wait, em dash rule: no em dash unless genuine interruption. Better use comma. Let me redo: \"Taking one day off, normal updates resume tomorrow!!!!\" Actually I must output only the translated text. Let me give the final version with comma."
+   ],
+   [
+    null,
+    "Leave Note"
+   ],
+   [
+    null,
+    "Taking one day off, normal updates resume tomorrow!!!!"
+   ]
+  ]
+ },
+ {
+  "name": "repeated header mid-chapter",
+  "source": "<html><head><title>t</title></head><body><h1>第一章 归来</h1><p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发，像是在等待什么人回来。</p><p>良久，他才开口问道：你在等谁？</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><h1>Chapter 1: Return</h1><p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><h1>Chapter 1: Return</h1><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>After a long while, he finally asked, “Who are you waiting for?”</p></body></html>",
+  "rows": [
+   [
+    "第一章 归来",
+    "Chapter 1: Return"
+   ],
+   [
+    "他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。",
+    "He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor."
+   ],
+   [
+    null,
+    "Chapter 1: Return"
+   ],
+   [
+    "她坐在角落里，一言不发，像是在等待什么人回来。",
+    "She sat in the corner without a word, as if waiting for someone to come back."
+   ],
+   [
+    "良久，他才开口问道：你在等谁？",
+    "After a long while, he finally asked, “Who are you waiting for?”"
+   ]
+  ]
+ },
+ {
+  "name": "untagged text at start and end",
+  "source": "<html><head><title>t</title></head><body><p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发。</p></body></html>",
+  "output": "<html><head><title>t</title></head><body>Sure, here is the translation of the chapter:\n<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word.</p>\nI hope this helps! Let me know if you need anything else.</body></html>",
+  "rows": [
+   [
+    null,
+    "Sure, here is the translation of the chapter:"
+   ],
+   [
+    "他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。",
+    "He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor."
+   ],
+   [
+    "她坐在角落里，一言不发。",
+    "She sat in the corner without a word."
+   ],
+   [
+    null,
+    "I hope this helps! Let me know if you need anything else."
+   ]
+  ]
+ },
+ {
+  "name": "extra paragraph",
+  "source": "<html><head><title>t</title></head><body><p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发，像是在等待什么人回来。</p><p>良久，他才开口问道：你在等谁？</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>(Translator's note: the original uses a pun on the word for moon here.)</p><p>After a long while, he finally asked, “Who are you waiting for?”</p></body></html>",
+  "rows": [
+   [
+    "他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。",
+    "He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor."
+   ],
+   [
+    "她坐在角落里，一言不发，像是在等待什么人回来。",
+    "She sat in the corner without a word, as if waiting for someone to come back."
+   ],
+   [
+    "良久，他才开口问道：你在等谁？",
+    "(Translator's note: the original uses a pun on the word for moon here.)"
+   ],
+   [
+    null,
+    "After a long while, he finally asked, “Who are you waiting for?”"
+   ]
+  ]
+ },
+ {
+  "name": "missing paragraph",
+  "source": "<html><head><title>t</title></head><body><p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发，像是在等待什么人回来。</p><p>窗外的风吹得树叶沙沙作响，远处传来几声犬吠。</p><p>良久，他才开口问道：“你在等谁？”</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>After a long while, he finally asked, “Who are you waiting for?”</p></body></html>",
+  "rows": [
+   [
+    "他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。",
+    "He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor."
+   ],
+   [
+    "她坐在角落里，一言不发，像是在等待什么人回来。",
+    "She sat in the corner without a word, as if waiting for someone to come back."
+   ],
+   [
+    "窗外的风吹得树叶沙沙作响，远处传来几声犬吠。",
+    "After a long while, he finally asked, “Who are you waiting for?”"
+   ],
+   [
+    "良久，他才开口问道：“你在等谁？”",
+    null
+   ]
+  ]
+ },
+ {
+  "name": "author refrain",
+  "source": "<html><head><title>t</title></head><body><p>他推开门，屋里一片漆黑。</p><p>月亮啊月亮，请照亮我回家的路，照亮我回家的路。</p><p>她坐在角落里，一言不发。</p><p>月亮啊月亮，请照亮我回家的路，照亮我回家的路。</p><p>良久，他才开口问道。</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><p>He pushed the door open. The room was pitch dark.</p><p>Oh moon, dear moon, light my way home, light my way home.</p><p>She sat in the corner without a word.</p><p>Oh moon, dear moon, light my way home, light my way home.</p><p>After a long while, he finally asked.</p></body></html>",
+  "rows": [
+   [
+    "他推开门，屋里一片漆黑。",
+    "He pushed the door open. The room was pitch dark."
+   ],
+   [
+    "月亮啊月亮，请照亮我回家的路，照亮我回家的路。",
+    "Oh moon, dear moon, light my way home, light my way home."
+   ],
+   [
+    "她坐在角落里，一言不发。",
+    "She sat in the corner without a word."
+   ],
+   [
+    "月亮啊月亮，请照亮我回家的路，照亮我回家的路。",
+    "Oh moon, dear moon, light my way home, light my way home."
+   ],
+   [
+    "良久，他才开口问道。",
+    "After a long while, he finally asked."
+   ]
+  ]
+ },
+ {
+  "name": "split paragraph",
+  "source": "<html><head><title>t</title></head><body><p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。她坐在角落里，一言不发。良久，他才开口问道：你在等谁？</p><p>她没有回答。</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word. After a long while, he finally asked, “Who are you waiting for?”</p><p>She did not answer.</p></body></html>",
+  "rows": [
+   [
+    "他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。她坐在角落里，一言不发。良久，他才开口问道：你在等谁？",
+    "He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor."
+   ],
+   [
+    "她没有回答。",
+    "She sat in the corner without a word. After a long while, he finally asked, “Who are you waiting for?”"
+   ],
+   [
+    null,
+    "She did not answer."
+   ]
+  ]
+ },
+ {
+  "name": "title echoed in the source",
+  "source": "<html><head><title>t</title></head><body><h1>第三章</h1><p>第三章</p><p>他推开门。</p><p>她坐在角落里。</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><h1>Chapter 3</h1><p>He pushed the door open.</p><p>She sat in the corner.</p></body></html>",
+  "rows": [
+   [
+    "第三章",
+    "Chapter 3"
+   ],
+   [
+    "第三章",
+    null
+   ],
+   [
+    "他推开门。",
+    "He pushed the door open."
+   ],
+   [
+    "她坐在角落里。",
+    "She sat in the corner."
+   ]
+  ]
+ },
+ {
+  "name": "empty output paragraph",
+  "source": "<html><head><title>t</title></head><body><h1>第四章</h1><p>他推开门。</p><p>她坐在角落里。</p><p>良久。</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><h1>Chapter 4</h1><p>He pushed the door open.</p><p></p><p>After a long while.</p></body></html>",
+  "rows": [
+   [
+    "第四章",
+    "Chapter 4"
+   ],
+   [
+    "他推开门。",
+    "He pushed the door open."
+   ],
+   [
+    "她坐在角落里。",
+    null
+   ],
+   [
+    "良久。",
+    "After a long while."
+   ]
+  ]
+ },
+ {
+  "name": "equal counts, varying lengths",
+  "source": "<html><head><title>t</title></head><body><h1>제1화</h1><p>소스 0 가가</p><p>소스 1 가가가</p><p>소스 2 가가가가</p><p>소스 3 가가</p><p>소스 4 가가가</p><p>소스 5 가가가가</p><p>소스 6 가가</p><p>소스 7 가가가</p><p>소스 8 가가가가</p><p>소스 9 가가</p><p>소스 10 가가가</p><p>소스 11 가가가가</p><p>소스 12 가가</p><p>소스 13 가가가</p><p>소스 14 가가가가</p><p>소스 15 가가</p><p>소스 16 가가가</p><p>소스 17 가가가가</p><p>소스 18 가가</p><p>소스 19 가가가</p></body></html>",
+  "output": "<html><head><title>t</title></head><body><h1>Chapter 1</h1><p>Line 0 word word word</p><p>Line 1 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word</p><p>Line 2 word</p><p>Line 3 word word</p><p>Line 4 word word word word word word word word word word word word word word word word word word word word word word word word word</p><p>Line 5 word</p><p>Line 6 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word</p><p>Line 7 word word word word</p><p>Line 8 word</p><p>Line 9 word word word word word word word word word word word word word word word word word word</p><p>Line 10 word word</p><p>Line 11 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word</p><p>Line 12 word</p><p>Line 13 word word word word word word word</p><p>Line 14 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word</p><p>Line 15 word</p><p>Line 16 word word</p><p>Line 17 word word word word word word word word word word word word</p><p>Line 18 word</p><p>Line 19 word word word word word word word word word</p></body></html>",
+  "rows": [
+   [
+    "제1화",
+    "Chapter 1"
+   ],
+   [
+    "소스 0 가가",
+    "Line 0 word word word"
+   ],
+   [
+    "소스 1 가가가",
+    "Line 1 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+   ],
+   [
+    "소스 2 가가가가",
+    "Line 2 word"
+   ],
+   [
+    "소스 3 가가",
+    "Line 3 word word"
+   ],
+   [
+    "소스 4 가가가",
+    "Line 4 word word word word word word word word word word word word word word word word word word word word word word word word word"
+   ],
+   [
+    "소스 5 가가가가",
+    "Line 5 word"
+   ],
+   [
+    "소스 6 가가",
+    "Line 6 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+   ],
+   [
+    "소스 7 가가가",
+    "Line 7 word word word word"
+   ],
+   [
+    "소스 8 가가가가",
+    "Line 8 word"
+   ],
+   [
+    "소스 9 가가",
+    "Line 9 word word word word word word word word word word word word word word word word word word"
+   ],
+   [
+    "소스 10 가가가",
+    "Line 10 word word"
+   ],
+   [
+    "소스 11 가가가가",
+    "Line 11 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+   ],
+   [
+    "소스 12 가가",
+    "Line 12 word"
+   ],
+   [
+    "소스 13 가가가",
+    "Line 13 word word word word word word word"
+   ],
+   [
+    "소스 14 가가가가",
+    "Line 14 word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+   ],
+   [
+    "소스 15 가가",
+    "Line 15 word"
+   ],
+   [
+    "소스 16 가가가",
+    "Line 16 word word"
+   ],
+   [
+    "소스 17 가가가가",
+    "Line 17 word word word word word word word word word word word word"
+   ],
+   [
+    "소스 18 가가",
+    "Line 18 word"
+   ],
+   [
+    "소스 19 가가가",
+    "Line 19 word word word word word word word word word"
+   ]
+  ]
+ }
+]
