@@ -1078,6 +1078,7 @@ pub async fn translate_book_headers(
                     base_req: &req,
                     max_retries: 2,
                     cancel,
+                    soft_stop: None,
                     bus: Some(bus),
                     job_id,
                     book_id,
