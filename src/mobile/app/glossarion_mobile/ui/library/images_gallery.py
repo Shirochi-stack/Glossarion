@@ -230,7 +230,7 @@ class ImagesGallery:
             # a picture of one of a character's art versions: ✔ Use this version
             use = ft.IconButton(icon=ft.Icons.CHECK_CIRCLE_OUTLINE, tooltip=(
                 "This is the current version" if image.current else _core().USE_VERSION_LABEL),
-                disabled=bool(image.current), key=f"{self.key}-use-{image.id}",
+                disabled=bool(image.current), key=f"{self.key}-use-{image.id}", size_constraints=HIT_TARGET,
                 on_click=lambda e, i=image: self.ctx.spawn(self.use_version(i)))
             caption = ft.Row([caption, use], spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         return ft.Container(
