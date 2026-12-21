@@ -185,6 +185,7 @@ jobs:
           tests/test_gemini_free_ai_mode.py \
           tests/test_schema_p5b.py \
           tests/test_other_settings_streaming_texts.py \
+          tests/test_async_translator_in_other_settings.py \
           tests/test_respect_retry_after.py \
           tests/test_api_delay_range.py \
           tests/test_empty_tag_cleanup.py \
