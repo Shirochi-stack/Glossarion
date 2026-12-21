@@ -25,7 +25,7 @@ function packagesFor(id: AppChoice["id"]): PackageList {
   const groups: [string, string][] = [["mandatory", "Mandatory"], ["recommended", "Recommended"], ["optional", "Optional"]];
   const base = pkg("app", "Glossarion", `The app itself (${a.title}).`, "mandatory", a.size / MB);
   if (id === "flet") {
-    return { app: id, app_size: a.size, packages: [base], groups, gpu_name: null, note: "Everything Flet can do is built in, so there is nothing to add here." };
+    return { app: id, app_size: a.size, packages: [base], groups, gpu_name: null, note: "There is nothing to add here for Flet. You can add packages such as Video subtitles (ffmpeg) later in the app, in Settings > App updates > Packages." };
   }
   const gpu = "NVIDIA GeForce RTX 4070";
   const list = [

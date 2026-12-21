@@ -8,8 +8,8 @@ One interface, :class:`MediaBackend`, with one entry per operation. The module f
 :func:`extract_subtitle`, :func:`extract_audio`, :func:`detect_silences`, :func:`mux`) pick the first backend of
 :data:`BACKENDS` that works here and own what every backend needs: whole files only (written beside the target and
 renamed, removed on failure or Stop) and the same errors. Computers use :class:`FfmpegBackend` (the ``ffmpeg``
-runtime package, else ffmpeg and ffprobe on PATH), every run a process killed on Stop. Phones cannot start
-programs; an in-process backend joins :data:`BACKENDS` there.
+runtime package, else ffmpeg and ffprobe on PATH), every run a process killed on Stop: PySide6 and Flet Mini
+alike. Phones cannot start programs; an in-process backend joins :data:`BACKENDS` there.
 
 What needs no media library is plain functions: :func:`parse_probe`, :func:`find_sidecars`, :func:`pick_subtitle`,
 :func:`pick_audio`, :func:`plan_parts`, :func:`cut_wav`, :func:`mux_command`.
@@ -19,6 +19,7 @@ What needs no media library is plain functions: :func:`parse_probe`, :func:`find
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -30,7 +31,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import mobile_runtime
+import runtime_packages
 from subtitle_processor import SUBTITLE_EXTENSIONS
 from verified_download import cancelled
 
@@ -147,10 +148,14 @@ _NAMES.update({alias: row[0] for row in LANGUAGES for alias in row[3] if len(ali
 _CODES = {code: row[0] for row in LANGUAGES for code in (row[0], row[1], *row[3]) if len(code) <= 3}
 
 
+def _language_text(value: Any) -> str:
+    return " ".join(str(value or "").strip().lower().replace("_", "-").split())
+
+
 def language_code(value: Any) -> str:
     """``"ja"`` for ``"jpn"``, ``"ja-JP"``, ``"Japanese"``...; ``"zh"`` for ``"Chinese (Simplified)"``; ``""`` for
     an unknown language (``und``, ``auto``, a title)."""
-    text = " ".join(str(value or "").strip().lower().replace("_", "-").split())
+    text = _language_text(value)
     if text in _NAMES:
         return _NAMES[text]
     if text in _CODES:
@@ -163,6 +168,13 @@ def language_code(value: Any) -> str:
         if word in _NAMES:
             return _NAMES[word]
     return ""
+
+
+def _only_language(value: str) -> bool:
+    """A language and nothing more: ``ja``, ``Japanese``, ``pt-BR``, ``zh-Hans``; not ``English Signs`` or
+    ``en-forced``."""
+    text = _language_text(value)
+    return text in _NAMES or bool(re.fullmatch(r"[a-z]{2,3}(-([a-z]{2}|[0-9]{3}|hans|hant|latn|cyrl))*", text))
 
 
 def iso639_2(value: Any) -> str:
@@ -183,7 +195,8 @@ _ASS_CODECS = ("ass", "ssa")
 class Stream:
     """One track. ``index``: its number in the file; ``position``: its number among the tracks of its ``kind``
     ("video", "audio", "subtitle", "attachment", "data"). ``language``: :func:`language_code` of its tag.
-    ``flags``: its dispositions that are set ("default", "forced", "attached_pic"...)."""
+    ``flags``: its dispositions that are set ("default", "forced", "attached_pic"...). ``sample_format``: what an
+    audio track decodes to ("s16", "s32", "fltp"...)."""
 
     index: int
     kind: str
@@ -194,6 +207,7 @@ class Stream:
     flags: Tuple[str, ...] = ()
     filename: str = ""
     mimetype: str = ""
+    sample_format: str = ""
 
     @property
     def is_text(self) -> bool:
@@ -249,7 +263,8 @@ def parse_probe(data: Any, path: str = "") -> MediaInfo:
             index=int(raw.get("index", len(streams))), kind=kind, codec=str(raw.get("codec_name") or "").lower(),
             position=position, language=language_code(tags.get("language")), title=title,
             flags=tuple(k for k, v in (raw.get("disposition") or {}).items() if v),
-            filename=tags.get("filename", ""), mimetype=tags.get("mimetype", "")))
+            filename=tags.get("filename", ""), mimetype=tags.get("mimetype", ""),
+            sample_format=str(raw.get("sample_fmt") or "")))
     try:
         duration = max(0.0, float((data.get("format") or {}).get("duration") or 0.0))
     except (TypeError, ValueError):
@@ -294,8 +309,9 @@ class SubtitleSource:
 
 def find_sidecars(video_path: str) -> List[SubtitleSource]:
     """The subtitle files in the video's folder that carry its name, alone or with more parts between dots:
-    ``ep01.srt``, ``ep01.ja.ass``, ``ep01.Japanese.vtt``, ``ep01.Signs.en.forced.srt``. A file that belongs to
-    another video with a longer name (``ep01.5.srt`` beside ``ep01.5.mkv``) is left to that one."""
+    ``ep01.srt``, ``ep01.ja.ass``, ``ep01.Japanese.vtt``, ``ep01.Signs.en.forced.srt``. A part that says more than
+    the language (``ep01.English Signs.ass``) is also the title. A file that belongs to another video with a longer
+    name (``ep01.5.srt`` beside ``ep01.5.mkv``) is left to that one."""
     folder, name = os.path.split(os.path.abspath(video_path))
     try:
         names = sorted(os.listdir(folder), key=lambda n: (n.lower(), n))
@@ -317,11 +333,12 @@ def find_sidecars(video_path: str) -> List[SubtitleSource]:
             continue
         language, forced, title = "", False, []
         for part in (p for p in base[len(stem) + 1:].split(".") if p.strip()):
+            forced = forced or "forced" in re.findall(r"[a-z]+", part.lower())
             if part.lower() == "forced":
-                forced = True
-            elif not language and language_code(part):
-                language = language_code(part)
-            else:
+                continue
+            code = "" if language else language_code(part)
+            language = language or code
+            if not (code and _only_language(part)):
                 title.append(part)
         found.append(SubtitleSource(codec=extension[1:], language=language, title=" ".join(title), forced=forced,
                                     default=lower == stem, path=os.path.join(folder, entry)))
@@ -375,13 +392,14 @@ def seconds_that_fit(max_bytes: int) -> float:
 
 def parse_silences(text: str, duration: float) -> List[Tuple[float, float]]:
     """``(start, end)`` pairs from ffmpeg's ``silencedetect`` report; a silence still running at the end of the file
-    ends with it."""
+    ends with it. ffmpeg writes a start in the first samples as ``6.25e-05``."""
     silences, start = [], None
-    for kind, value in re.findall(r"silence_(start|end):\s*(-?[\d.]+)", text):
+    for kind, value in re.findall(r"silence_(start|end):\s*(-?[\d.]+(?:e[-+]?\d+)?)", text):
         if kind == "start":
             start = max(0.0, float(value))
         elif start is not None:
-            silences.append((start, float(value)))
+            if float(value) > start:
+                silences.append((start, float(value)))
             start = None
     if start is not None and duration > start:
         silences.append((start, duration))
@@ -398,7 +416,7 @@ def plan_parts(duration: float, silences: Sequence[Tuple[float, float]], max_sec
         limit = start + max_seconds
         # not right after the last cut: a run of short silences would give a run of tiny parts
         fits = [m for m in middles if start + max_seconds * 0.1 < m <= limit]
-        cut = round(fits[-1] if fits else limit, 3)
+        cut = math.floor((fits[-1] if fits else limit) * 1000) / 1000   # down: rounded up, the part is over the limit
         parts.append(AudioPart(len(parts), start, cut))
         start = cut
     if duration > start:
@@ -440,6 +458,14 @@ _KEPT_SUBTITLES = {
 }
 #: What a text track becomes where it cannot be kept as it is.
 _TEXT_ENCODER = {"matroska": "srt", "mp4": "mov_text", "mov": "mov_text", "webm": "webvtt"}
+#: Audio a container has no place for (Blu-ray, DVD and broadcast PCM, old QuickTime, Flash and phone sound), and the
+#: plain PCM that holds every bit of what it decodes to, by sample format ("s32" is 20 or 24 bits in these).
+_REFUSED_AUDIO = {
+    "matroska": ("pcm_bluray", "pcm_dvd", "s302m", "pcm_s8", "pcm_f32be", "pcm_f64be", "adpcm_ima_qt", "adpcm_swf",
+                 "nellymoser"),
+    "mp4": ("pcm_s8", "pcm_u8", "pcm_alaw", "pcm_mulaw", "adpcm_ima_qt", "adpcm_ima_wav", "adpcm_ms", "amr_nb", "amr_wb"),
+}
+_PCM = {"s32": "pcm_s24le", "flt": "pcm_f32le", "dbl": "pcm_f64le"}
 _MUX_INPUTS = (".srt", ".ass", ".ssa", ".vtt")
 _COVERS = {"mjpeg": (".jpg", "image/jpeg"), "png": (".png", "image/png")}
 _FONT_MIMETYPES = {".otf": "application/vnd.ms-opentype"}
@@ -493,10 +519,11 @@ def mux_command(info: MediaInfo, tracks: Sequence[MuxTrack], out: str, container
                 fonts: Sequence[str] = (), cover_folder: str = "") -> MuxCommand:
     """ffmpeg's arguments for a copy of ``info`` with ``tracks`` added, written to ``out``.
 
-    Nothing is re-encoded. The new tracks come before the original subtitle tracks, the first one is the default
-    track and the originals keep their other flags. Tracks are mapped one by one: a plain ``-map 0`` fails on the
-    timecode and chapter data tracks of MP4 files. ``fonts`` and the covers are attached (MKV / MKA only); the
-    caller first writes ``covers`` into ``cover_folder``."""
+    Nothing is re-encoded; only audio the output cannot hold becomes plain PCM. The new tracks come before the
+    original subtitle tracks, the first one is the default track and the originals keep their other flags. Tracks are
+    mapped one by one: a plain ``-map 0`` fails on the timecode and chapter data tracks of MP4 files. ``fonts`` and
+    the covers are attached (MKV / MKA only; the caller first writes ``covers`` into ``cover_folder``). MP4 keeps
+    covers as tracks, WebM and MOV cannot hold them."""
     extension = output_extension(info, container)
     fmt = _format_of(extension)
     matroska = fmt == "matroska"
@@ -509,7 +536,7 @@ def mux_command(info: MediaInfo, tracks: Sequence[MuxTrack], out: str, container
 
     covers = [s for s in info.streams if s.is_cover]
     attachments = [s for s in info.streams if s.kind == "attachment"]
-    originals, encoders = [], []
+    originals, encoders, audio = [], [], []
     for stream in info.subtitles:
         if stream.codec in _KEPT_SUBTITLES[fmt]:
             originals.append(stream)
@@ -523,21 +550,27 @@ def mux_command(info: MediaInfo, tracks: Sequence[MuxTrack], out: str, container
         if stream.kind in ("video", "audio") and not stream.is_cover:
             if stream.codec:
                 args += ["-map", f"0:{stream.index}"]
+                audio += [stream] if stream.kind == "audio" else []
             else:
                 command.dropped.append(stream)
     for number in range(len(tracks)):
         args += ["-map", f"{number + 1}:0"]
     for stream in originals:
         args += ["-map", f"0:{stream.index}"]
-    if not matroska:
+    if fmt == "mp4":
         for stream in covers:
             args += ["-map", f"0:{stream.index}"]
+    elif not matroska:
+        command.dropped += covers
     kept_attachments = [s for s in attachments if matroska and s.filename and s.mimetype]
     command.dropped += [s for s in attachments if s not in kept_attachments]
     for stream in kept_attachments:
         args += ["-map", f"0:{stream.index}"]
 
     args += ["-c", "copy"]
+    for number, stream in enumerate(audio):
+        if stream.codec in _REFUSED_AUDIO.get(fmt, ()):
+            args += [f"-c:a:{number}", _PCM.get(stream.sample_format.rstrip("p"), "pcm_s16le")]
     for number, track in enumerate(tracks):
         if not matroska:
             args += [f"-c:s:{number}", _TEXT_ENCODER[fmt]]
@@ -616,7 +649,7 @@ class MediaBackend(ABC):
 
 def _run(command: Sequence[str], cancel: Any = None) -> Tuple[int, bytes, str]:
     """``(exit code, stdout, stderr)`` of a program; it is killed when ``cancel`` says so."""
-    if not mobile_runtime.subprocesses_available():
+    if runtime_packages.on_phone():
         raise MediaToolsMissing(NOT_INSTALLED)
     if cancelled(cancel):
         raise MediaCancelled(ERR_STOPPED)
@@ -666,7 +699,8 @@ class FfmpegBackend(MediaBackend):
         return path if os.path.isabs(path) else ""   # never a program lying in the working folder
 
     def available(self) -> bool:
-        return mobile_runtime.subprocesses_available() and all(self.tool(n) for n in ("ffmpeg", "ffprobe"))
+        # not mobile_runtime.subprocesses_available(): that is False in every Flet run, Flet Mini on a computer too
+        return not runtime_packages.on_phone() and all(self.tool(n) for n in ("ffmpeg", "ffprobe"))
 
     def versions(self) -> List[str]:
         """``["ffmpeg 6.1.1...", "ffprobe 6.1.1..."]``: both programs start (the package's self-test)."""

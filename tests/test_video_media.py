@@ -58,6 +58,7 @@ def test_probe_and_preselection(case):
     assert (info.duration, info.has_video) == (case["duration"], case["has_video"])
     assert [{"index": s.index, "kind": s.kind, "codec": s.codec, "position": s.position, "language": s.language,
              "title": s.title, "flags": list(s.flags), "filename": s.filename, "mimetype": s.mimetype,
+             "sample_format": s.sample_format,
              "text": s.is_text, "picture": s.is_picture, "cover": s.is_cover} for s in info.streams] == case["streams"]
     for language, index in case["audio"].items():
         track = vm.pick_audio(info, language)
@@ -217,17 +218,40 @@ def test_audio_is_cut_at_silences_into_parts_that_fit(fake, tmp_path):
         vm.split_audio(whole, str(tmp_path / "stopped"), limit, cancel=lambda: True)
 
 
+@pytest.mark.parametrize("limit", [25 * 1024 * 1024, 25_000_000, 20 * 1024 * 1024])
+def test_no_part_is_over_the_upload_limit(fake, tmp_path, limit):
+    """No silence near the limit, and a limit that is not a whole number of milliseconds."""
+    whole = write_wav(tmp_path / "audio.wav", 900)
+    parts = vm.split_audio(whole, str(tmp_path / "parts"), limit)
+    sizes = [os.path.getsize(path) for _part, path in parts]
+    assert len(sizes) == 2 and limit - 100 < sizes[0] <= limit
+    assert sum(size - vm.WAV_HEADER for size in sizes) == os.path.getsize(whole) - vm.WAV_HEADER   # nothing lost
+
+
+def flet_run(monkeypatch, platform):
+    """The variables ``runtime_bootstrap.env_contract`` sets in every Flet run."""
+    monkeypatch.setenv("GLOSSARION_MOBILE", "1")
+    monkeypatch.setenv("GLOSSARION_NO_PROCESSES", "1")
+    monkeypatch.setenv("GLOSSARION_PLATFORM", platform)
+
+
 def test_without_a_backend_the_package_is_named(monkeypatch):
     monkeypatch.setattr(vm.FfmpegBackend, "tool", staticmethod(lambda name: ""))
     with pytest.raises(vm.MediaToolsMissing, match="Video subtitles"):
         vm.probe("ep01.mkv")
-    # phones cannot start programs, whatever is on PATH
+
+
+def test_flet_mini_on_a_computer_runs_ffmpeg_and_a_phone_does_not(monkeypatch):
     monkeypatch.setattr(vm.FfmpegBackend, "tool", staticmethod(lambda name: sys.executable))
     assert vm.FfmpegBackend().available()
-    monkeypatch.setattr(vm.mobile_runtime, "subprocesses_available", lambda: False)
-    assert not vm.FfmpegBackend().available()
-    with pytest.raises(vm.MediaToolsMissing):
-        vm._run([sys.executable, "-c", "pass"])
+    flet_run(monkeypatch, "desktop")
+    assert vm.FfmpegBackend().available() and vm.backend().name == "ffmpeg"
+    assert vm._run([sys.executable, "-c", "print(1)"])[:2] == (0, b"1" + os.linesep.encode())
+    for phone in ("android", "ios"):   # whatever is on PATH
+        flet_run(monkeypatch, phone)
+        assert not vm.FfmpegBackend().available()
+        with pytest.raises(vm.MediaToolsMissing):
+            vm._run([sys.executable, "-c", "pass"])
 
 
 def test_stop_kills_the_running_program(tmp_path):
@@ -411,9 +435,11 @@ def tracks_of(info):
     return [(s.kind, s.codec, s.language, "default" in s.flags) for s in info.streams]
 
 
-def test_real_versions(ff):
+def test_real_versions(ff, monkeypatch):
     lines = ff.versions()
     assert lines[0].startswith("ffmpeg ") and lines[1].startswith("ffprobe ")
+    flet_run(monkeypatch, "desktop")   # the package's self-test in Flet Mini
+    assert ff.versions() == lines
 
 
 def test_real_mkv_keeps_everything_and_gets_the_new_tracks_first(media, tmp_path):
@@ -467,6 +493,44 @@ def test_real_avi_and_audio_files(media, tmp_path):
     made = vm.probe(str(tmp_path / "in.translated.mka"))
     assert not made.has_video and [s.codec for s in made.streams] == ["mp3", "subrip", "mjpeg"]
     assert sorted(os.listdir(tmp_path)) == ["in.translated.mka", "in.translated.mkv"]
+
+
+def test_real_tracks_the_output_cannot_hold(ff, media, tmp_path):
+    at = lambda name: str(tmp_path / name)
+    new = [vm.MuxTrack(str(media / "a.srt"), "English")]
+    # Blu-ray LPCM (16 and 24 bits) and AAC: Matroska gets the same samples as plain PCM, AAC as it is
+    ff._ffmpeg(["-i", str(media / "in.mkv"), "-map", "0:v:0", "-map", "0:a", "-map", "0:a", "-map", "0:a", "-c", "copy",
+                "-ac", "2", "-ar", "48000", "-c:a:0", "pcm_bluray", "-sample_fmt:a:0", "s16", "-c:a:1", "pcm_bluray",
+                "-sample_fmt:a:1", "s32", "-c:a:2", "aac", at("bd.m2ts")], "test")
+    disc = vm.probe(at("bd.m2ts"))
+    assert [(s.codec, s.sample_format) for s in disc.audio] == [
+        ("pcm_bluray", "s16"), ("pcm_bluray", "s32"), ("aac", "fltp")]
+    lines = []
+    out = vm.mux(disc, new, at(vm.output_name(disc)), log=lines.append)
+    made = vm.probe(out)
+    assert [s.codec for s in made.of("video") + made.audio + made.subtitles] == [
+        "h264", "pcm_s16le", "pcm_s24le", "aac", "subrip"] and lines == []
+    sums = []
+    for number, path in enumerate((disc.path, out)):
+        ff._ffmpeg(["-i", path, "-map", "0:a:0", "-map", "0:a:1", "-c", "pcm_s24le", "-f", "streamhash", at(f"{number}.md5")],
+                   "test")
+        sums.append((tmp_path / f"{number}.md5").read_text())
+    assert sums[0] == sums[1] and sums[0].count("SHA256=") == 2
+    # an MP4 from a camera with A-law sound (QuickTime writes it, the reader is the same)
+    ff._ffmpeg(["-i", str(media / "in.mkv"), "-map", "0:v:0", "-map", "0:a", "-c:v", "copy", "-c:a", "pcm_alaw", "-f", "mov",
+                at("door.mp4")], "test")
+    door = vm.probe(at("door.mp4"))
+    made = vm.probe(vm.mux(door, new, at(vm.output_name(door)), log=lines.append))
+    assert [s.codec for s in made.streams] == ["h264", "pcm_s16le", "mov_text"] and lines == []
+    # a WebM with an embedded cover: made as MKV, whose reader is the same
+    ff._ffmpeg(["-i", str(media / "in.mkv"), "-map", "0:v:0", "-map", "0:a", "-c:v", "libvpx", "-c:a", "libopus", "-attach",
+                str(media / "cover.jpg"), "-metadata:s:t:0", "mimetype=image/jpeg", "-metadata:s:t:0", "filename=cover.jpg",
+                "-f", "matroska", at("clip.webm")], "test")
+    clip = vm.probe(at("clip.webm"))
+    assert [s.codec for s in clip.streams if s.is_cover] == ["mjpeg"]
+    made = vm.probe(vm.mux(clip, new, at(vm.output_name(clip)), log=lines.append))
+    assert [s.codec for s in made.streams] == ["vp8", "opus", "webvtt"]
+    assert lines == ["Track 2 (mjpeg) cannot be kept in WEBM, so it is left out."]
 
 
 def test_real_audio_and_silences(media, tmp_path):

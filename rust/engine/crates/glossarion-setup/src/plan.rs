@@ -3,7 +3,8 @@
 //!
 //! * PySide6: `runtime_packages.CATALOG` (`catalog.json`) with the sizes of the release's package manifest.
 //! * Rust: `glossarion_translator::packages` (ONNX Runtime, libtorch, models), its own sizes.
-//! * Flet: nothing to add (its features are built in).
+//! * Flet: nothing to add here. Its app cannot be started to install a package without opening its window, so
+//!   what is not built in is added in the app itself, and the note says where.
 
 use crate::catalog::{python_catalog, Manifest};
 use crate::{format_size, AppId};
@@ -12,6 +13,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 pub const GROUPS: [(&str, &str); 3] = [("mandatory", "Mandatory"), ("recommended", "Recommended"), ("optional", "Optional")];
+
+/// The note of Flet's packages screen (`sampleApi.ts` has the same words).
+pub const FLET_NOTE: &str =
+    "There is nothing to add here for Flet. You can add packages such as Video subtitles (ffmpeg) later in the app, \
+     in Settings > App updates > Packages.";
 
 /// One download inside a package (Rust packages list theirs; the same file in two packages counts once).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -139,7 +145,7 @@ pub fn pyside_list(app_size: u64, manifest: &Manifest, gpu: Option<&str>) -> Pac
     PackageList { app: AppId::Pyside6, app_size, packages, groups: groups(), gpu_name: gpu.map(String::from), note: String::new() }
 }
 
-/// Flet: its packages are bundled in the app, nothing to choose.
+/// Flet: nothing to choose here; the note says what is added in the app itself.
 pub fn flet_list(app_size: u64) -> PackageList {
     PackageList {
         app: AppId::Flet,
@@ -147,7 +153,7 @@ pub fn flet_list(app_size: u64) -> PackageList {
         packages: vec![app_choice(AppId::Flet, app_size)],
         groups: groups(),
         gpu_name: None,
-        note: "Everything Flet can do is built in, so there is nothing to add here.".into(),
+        note: FLET_NOTE.into(),
     }
 }
 
@@ -412,10 +418,10 @@ mod tests {
     }
 
     #[test]
-    fn flet_has_nothing_to_add_and_says_why() {
+    fn flet_has_nothing_to_add_here_and_says_where_packages_are() {
         let l = flet_list(100 << 20);
         assert_eq!(l.packages.len(), 1);
-        assert!(l.note.contains("built in"));
+        assert!(l.note.contains("Video subtitles (ffmpeg)") && l.note.contains("Settings > App updates > Packages"));
     }
 
     #[test]

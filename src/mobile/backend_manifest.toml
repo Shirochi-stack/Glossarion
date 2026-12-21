@@ -324,6 +324,7 @@ files = ["art_style_refs/*.jpg"]
 "token_encryption:_keychain_load_key" = { apis = ["subprocess.run"], count = 1, reason = "macOS `security` keychain; _get_symmetric_key skips it on mobile (P25 setter/file key)" }
 "token_encryption:_keychain_store_key" = { apis = ["subprocess.run"], count = 2, reason = "macOS `security` keychain; _get_symmetric_key skips it on mobile (P25 setter/file key)" }
 "update_core:UpdateCoreMixin._repoint_setup_install" = { apis = ["subprocess.run"], count = 1, reason = "Windows only: returns before the PowerShell shortcut update unless os.name == 'nt' (never on mobile)" }
+"video_media:_run" = { apis = ["shutdown_utils.popen_no_window"], count = 1, reason = "ffmpeg / ffprobe in Flet Mini on a computer, where subprocesses_available() is False too; raises MediaToolsMissing first when runtime_packages.on_phone()" }
 "unified_api_client:UnifiedClient._probe_video_metadata" = { apis = ["subprocess.run"], count = 1, reason = "ffprobe; OSError falls back to the MP4 box parser (no edit)" }
 "unified_glossary:_run_dedupe_in_subprocess" = { apis = ["concurrent.futures.ProcessPoolExecutor"], count = 1, reason = "P12: only called from _run_dedupe when processes_available()" }
 

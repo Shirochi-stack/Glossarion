@@ -211,6 +211,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -225,6 +226,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -239,6 +241,7 @@
      "flags": ["comment"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -253,6 +256,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -267,6 +271,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": true,
      "picture": false,
      "cover": false
@@ -281,6 +286,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": true,
      "picture": false,
      "cover": false
@@ -295,6 +301,7 @@
      "flags": ["hearing_impaired"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": true,
      "picture": false,
      "cover": false
@@ -309,6 +316,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": true,
      "cover": false
@@ -323,6 +331,7 @@
      "flags": ["forced"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": true,
      "picture": false,
      "cover": false
@@ -337,6 +346,7 @@
      "flags": ["attached_pic"],
      "filename": "cover.jpg",
      "mimetype": "image/jpeg",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": true
@@ -351,6 +361,7 @@
      "flags": [],
      "filename": "a.ttf",
      "mimetype": "application/x-truetype-font",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -365,6 +376,7 @@
      "flags": [],
      "filename": "odd.bin",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -441,6 +453,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -455,6 +468,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -469,6 +483,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": true,
      "picture": false,
      "cover": false
@@ -483,6 +498,7 @@
      "flags": ["forced"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": true,
      "picture": false,
      "cover": false
@@ -497,6 +513,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -511,6 +528,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -525,6 +543,7 @@
      "flags": ["attached_pic"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": true
@@ -574,6 +593,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -588,6 +608,7 @@
      "flags": ["default"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -602,6 +623,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": true,
      "picture": false,
      "cover": false
@@ -644,6 +666,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -658,6 +681,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -700,6 +724,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -714,6 +739,7 @@
      "flags": ["attached_pic"],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": true
@@ -770,6 +796,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -784,6 +811,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": false,
      "cover": false
@@ -798,6 +826,7 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": true,
      "cover": false
@@ -812,9 +841,218 @@
      "flags": [],
      "filename": "",
      "mimetype": "",
+     "sample_format": "",
      "text": false,
      "picture": true,
      "cover": false
+    }
+   ],
+   "audio": {"": 1, "Japanese": 1, "Korean": 1},
+   "subtitle": {"": null, "Japanese": null, "English": null}
+  },
+  {
+   "name": "blu-ray with LPCM",
+   "json": {
+    "format": {"duration": "60.0"},
+    "streams": [
+     {"index": 0, "codec_type": "video", "codec_name": "h264", "disposition": {"default": 0}},
+     {"index": 1, "codec_type": "audio", "codec_name": "ac3", "sample_fmt": "fltp", "tags": {"language": "eng"}, "disposition": {"default": 0}},
+     {"index": 2, "codec_type": "audio", "codec_name": "pcm_bluray", "sample_fmt": "s32", "bits_per_raw_sample": "24", "tags": {"language": "jpn"}, "disposition": {"default": 0}},
+     {"index": 3, "codec_type": "audio", "codec_name": "pcm_bluray", "sample_fmt": "s16", "disposition": {"default": 0}},
+     {"index": 4, "codec_type": "audio", "codec_name": "nellymoser", "sample_fmt": "fltp", "disposition": {"default": 0}}
+    ]
+   },
+   "duration": 60.0,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "h264",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "ac3",
+     "position": 0,
+     "language": "en",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "fltp",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 2,
+     "kind": "audio",
+     "codec": "pcm_bluray",
+     "position": 1,
+     "language": "ja",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "s32",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 3,
+     "kind": "audio",
+     "codec": "pcm_bluray",
+     "position": 2,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "s16",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 4,
+     "kind": "audio",
+     "codec": "nellymoser",
+     "position": 3,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "fltp",
+     "text": false,
+     "picture": false,
+     "cover": false
+    }
+   ],
+   "audio": {"": 1, "Japanese": 2, "Korean": 1},
+   "subtitle": {"": null, "Japanese": null, "English": null}
+  },
+  {
+   "name": "camera mp4 with A-law",
+   "json": {
+    "format": {"duration": "60.0"},
+    "streams": [
+     {"index": 0, "codec_type": "video", "codec_name": "h264", "disposition": {"default": 1}},
+     {"index": 1, "codec_type": "audio", "codec_name": "pcm_alaw", "sample_fmt": "s16", "disposition": {"default": 1}}
+    ]
+   },
+   "duration": 60.0,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "h264",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "pcm_alaw",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "s16",
+     "text": false,
+     "picture": false,
+     "cover": false
+    }
+   ],
+   "audio": {"": 1, "Japanese": 1, "Korean": 1},
+   "subtitle": {"": null, "Japanese": null, "English": null}
+  },
+  {
+   "name": "webm with a cover",
+   "json": {
+    "format": {"duration": "60.0"},
+    "streams": [
+     {"index": 0, "codec_type": "video", "codec_name": "vp9", "disposition": {"default": 1}},
+     {"index": 1, "codec_type": "audio", "codec_name": "opus", "sample_fmt": "fltp", "disposition": {"default": 1}},
+     {
+      "index": 2,
+      "codec_type": "video",
+      "codec_name": "mjpeg",
+      "tags": {"filename": "cover.jpg", "mimetype": "image/jpeg"},
+      "disposition": {"default": 0, "attached_pic": 1}
+     }
+    ]
+   },
+   "duration": 60.0,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "vp9",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "opus",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "sample_format": "fltp",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 2,
+     "kind": "video",
+     "codec": "mjpeg",
+     "position": 1,
+     "language": "",
+     "title": "",
+     "flags": ["attached_pic"],
+     "filename": "cover.jpg",
+     "mimetype": "image/jpeg",
+     "sample_format": "",
+     "text": false,
+     "picture": false,
+     "cover": true
     }
    ],
    "audio": {"": 1, "Japanese": 1, "Korean": 1},
@@ -848,6 +1086,24 @@
    "picked": {"": "ep01.sbv", "Japanese": "EP01.ja.ASS", "English": "ep01.Full.Dialogue.eng.ssa"}
   },
   {
+   "video": "ep02.mkv",
+   "files": [
+    "ep02.mkv", "ep02.en-forced.srt", "ep02.eng.srt", "ep02.English (Forced).ass", "ep02.English [Signs & Songs].ass", "ep02.English Signs.ass", "ep02.fr.Forced only.ass", "ep02.ja.srt", "ep02.Japanese [Full + Signs].ass", "ep02.pt-BR.srt"
+   ],
+   "found": [
+    {"file": "ep02.en-forced.srt", "codec": "srt", "language": "en", "title": "en-forced", "forced": true, "default": false, "partial": true},
+    {"file": "ep02.eng.srt", "codec": "srt", "language": "en", "title": "", "forced": false, "default": false, "partial": false},
+    {"file": "ep02.English (Forced).ass", "codec": "ass", "language": "en", "title": "English (Forced)", "forced": true, "default": false, "partial": true},
+    {"file": "ep02.English [Signs & Songs].ass", "codec": "ass", "language": "en", "title": "English [Signs & Songs]", "forced": false, "default": false, "partial": true},
+    {"file": "ep02.English Signs.ass", "codec": "ass", "language": "en", "title": "English Signs", "forced": false, "default": false, "partial": true},
+    {"file": "ep02.fr.Forced only.ass", "codec": "ass", "language": "fr", "title": "Forced only", "forced": true, "default": false, "partial": true},
+    {"file": "ep02.ja.srt", "codec": "srt", "language": "ja", "title": "", "forced": false, "default": false, "partial": false},
+    {"file": "ep02.Japanese [Full + Signs].ass", "codec": "ass", "language": "ja", "title": "Japanese [Full + Signs]", "forced": false, "default": false, "partial": false},
+    {"file": "ep02.pt-BR.srt", "codec": "srt", "language": "pt", "title": "", "forced": false, "default": false, "partial": false}
+   ],
+   "picked": {"English": "ep02.eng.srt", "Japanese": "ep02.Japanese [Full + Signs].ass", "Portuguese": "ep02.pt-BR.srt"}
+  },
+  {
    "video": "a.b.mp4",
    "files": ["a.b.mp4", "a.srt", "a.b.srt", "a.b.ko.srt"],
    "found": [
@@ -874,6 +1130,12 @@
    "duration": 10.0,
    "expected": [[5.0, 6.5]]
   },
+  {
+   "text": "silence_start: 6.25e-05\nsilence_end: 2.00006 | silence_duration: 2\nsilence_start: 4\nsilence_end: 5e+0 | silence_duration: 1",
+   "duration": 10.0,
+   "expected": [[0.0000625, 2.00006], [4.0, 5.0]]
+  },
+  {"text": "silence_start: 6\nsilence_end: 2\nsilence_start: 7\nsilence_end: 8", "duration": 10.0, "expected": [[7.0, 8.0]]},
   {"text": "", "duration": 10.0, "expected": []},
   {"text": "silence_start: 10", "duration": 10.0, "expected": []}
  ],
@@ -883,7 +1145,8 @@
   {"duration": 100.0, "silences": [], "max": 40.0, "expected": [[0.0, 40.0], [40.0, 80.0], [80.0, 100.0]]},
   {"duration": 100.0, "silences": [[10, 12], [30, 31], [38, 44], [70, 71]], "max": 40.0, "expected": [[0.0, 30.5], [30.5, 70.5], [70.5, 100.0]]},
   {"duration": 100.0, "silences": [[1, 2], [3, 4]], "max": 50.0, "expected": [[0.0, 50.0], [50.0, 100.0]]},
-  {"duration": 120.0, "silences": [[59.5, 60.5]], "max": 60.0, "expected": [[0.0, 60.0], [60.0, 120.0]]}
+  {"duration": 120.0, "silences": [[59.5, 60.5]], "max": 60.0, "expected": [[0.0, 60.0], [60.0, 120.0]]},
+  {"duration": 2000.0, "silences": [], "max": 819.198625, "expected": [[0.0, 819.198], [819.198, 1638.396], [1638.396, 2000.0]]}
  ],
  "fits": [[26214400, 819.198625], [20000000, 624.998625], [0, 1.0]],
  "mux": [
@@ -957,13 +1220,13 @@
    "output": "ep01.translated.mov",
    "warns": true,
    "args": [
-    "-i", "@/ep01.mov", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "0:2", "-map", "0:3", "-map", "0:6", "-c", "copy",
+    "-i", "@/ep01.mov", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "0:2", "-map", "0:3", "-c", "copy",
     "-c:s:0", "mov_text", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-metadata:s:s:0",
     "handler_name=English (Glossarion)", "-disposition:s:0", "default", "-disposition:s:1", "0", "-disposition:s:2", "forced", "-strict",
     "experimental", "-f", "mov", "@/out.partial"
    ],
    "covers": [],
-   "dropped": []
+   "dropped": [6]
   },
   {
    "name": "webm",
@@ -978,6 +1241,73 @@
     "-i", "@/ep01.webm", "-i", "@/en.ass", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "0:2", "-c", "copy", "-c:s:0", "webvtt",
     "-metadata:s:s:0", "language=zho", "-metadata:s:s:0", "title=Chinese (Simplified) (Glossarion)", "-disposition:s:0", "default", "-disposition:s:1",
     "0", "-strict", "experimental", "-f", "webm", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": []
+  },
+  {
+   "name": "webm cannot hold a cover",
+   "probe": "webm with a cover",
+   "file": "ep01.webm",
+   "container": "same",
+   "tracks": [["en.srt", "English", ""]],
+   "fonts": [],
+   "output": "ep01.translated.webm",
+   "warns": false,
+   "args": [
+    "-i", "@/ep01.webm", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-c", "copy", "-c:s:0", "webvtt", "-metadata:s:s:0",
+    "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-disposition:s:0", "default", "-strict", "experimental", "-f", "webm",
+    "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": [2]
+  },
+  {
+   "name": "A-law becomes plain PCM in mp4",
+   "probe": "camera mp4 with A-law",
+   "file": "door.mp4",
+   "container": "same",
+   "tracks": [["en.srt", "English", ""]],
+   "fonts": [],
+   "output": "door.translated.mp4",
+   "warns": true,
+   "args": [
+    "-i", "@/door.mp4", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-c", "copy", "-c:a:0", "pcm_s16le", "-c:s:0", "mov_text",
+    "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-metadata:s:s:0", "handler_name=English (Glossarion)",
+    "-disposition:s:0", "default", "-strict", "experimental", "-f", "mp4", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": []
+  },
+  {
+   "name": "A-law stays in mkv",
+   "probe": "camera mp4 with A-law",
+   "file": "door.mp4",
+   "container": "mkv",
+   "tracks": [["en.srt", "English", ""]],
+   "fonts": [],
+   "output": "door.translated.mkv",
+   "warns": false,
+   "args": [
+    "-fflags", "+genpts", "-i", "@/door.mp4", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-c", "copy", "-metadata:s:s:0",
+    "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-disposition:s:0", "default", "-f", "matroska", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": []
+  },
+  {
+   "name": "LPCM becomes plain PCM in mkv",
+   "probe": "blu-ray with LPCM",
+   "file": "00001.m2ts",
+   "container": "same",
+   "tracks": [["en.srt", "English", ""]],
+   "fonts": [],
+   "output": "00001.translated.mkv",
+   "warns": false,
+   "args": [
+    "-fflags", "+genpts", "-i", "@/00001.m2ts", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "0:2", "-map", "0:3", "-map", "0:4", "-map",
+    "1:0", "-c", "copy", "-c:a:1", "pcm_s24le", "-c:a:2", "pcm_s16le", "-c:a:3", "pcm_f32le", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0",
+    "title=English (Glossarion)", "-disposition:s:0", "default", "-f", "matroska", "@/out.partial"
    ],
    "covers": [],
    "dropped": []

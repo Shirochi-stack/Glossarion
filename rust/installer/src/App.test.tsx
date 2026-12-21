@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { App } from "./App";
 import type { Api, Finished, Progress, SetupInfo } from "./api";
 import { sampleApi } from "./sampleApi";
+import { packagesLaterNote } from "./state";
 
 const info = (over: Partial<SetupInfo> = {}): SetupInfo => ({
   version: "9.15.35", base: "C:\\Glossarion", gpu_name: "NVIDIA GeForce RTX 4070", existing: [], uninstall_folder: null, test_source: false, windows: true, os: "windows", ...over,
@@ -129,7 +130,7 @@ describe("Glossarion Setup screens", () => {
     expect(api.launchApp).toHaveBeenCalledWith("C:\\Apps\\Glossarion");
   });
 
-  it("Flet has nothing to add and says its features are built in", async () => {
+  it("Flet has nothing to add here and says where its packages are", async () => {
     const { api } = fakeApi();
     render(<App api={api} />);
     await screen.findByText("Welcome to Glossarion");
@@ -137,8 +138,9 @@ describe("Glossarion Setup screens", () => {
     const group = await screen.findByRole("radiogroup", { name: "App" });
     fireEvent.click(within(group).getByRole("radio", { name: "Flet" }));
     click("Next");
-    expect(await screen.findByText(/nothing to add here/)).toBeTruthy();
+    expect(await screen.findByText(/nothing to add here.*Video subtitles \(ffmpeg\).*Settings > App updates > Packages/)).toBeTruthy();
     expect(screen.queryByText("Manga translation")).toBeNull();
+    expect(packagesLaterNote("flet")).toContain("Settings > App updates > Packages");
   });
 
   it("a failed or cancelled install says so and Try again goes back to the progress screen", async () => {

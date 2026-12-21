@@ -131,12 +131,16 @@ fn by_code(text: &str) -> Option<&'static str> {
     LANGUAGES.iter().find(|l| l.0 == text || l.1 == text || l.3.contains(&text)).map(|l| l.0)
 }
 
+fn language_text(value: &str) -> String {
+    value.to_lowercase().replace('_', "-").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// `"ja"` for `"jpn"`, `"ja-JP"`, `"Japanese"`...; `"zh"` for `"Chinese (Simplified)"`; `""` for an unknown
 /// language (`und`, `auto`, a title).
 pub fn language_code(value: &str) -> &'static str {
     static TAG: OnceLock<Regex> = OnceLock::new();
     static WORD: OnceLock<Regex> = OnceLock::new();
-    let text = value.to_lowercase().replace('_', "-").split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = language_text(value);
     if let Some(code) = by_name(&text).or_else(|| by_code(&text)) {
         return code;
     }
@@ -146,6 +150,14 @@ pub fn language_code(value: &str) -> &'static str {
     // "Chinese (Simplified)", "Brazilian Portuguese"
     let words: Vec<&str> = rx(&WORD, "[a-z]+").find_iter(&text).map(|m| m.as_str()).collect();
     words.first().into_iter().chain(words.last()).find_map(|w| by_name(w)).unwrap_or("")
+}
+
+/// A language and nothing more: `ja`, `Japanese`, `pt-BR`, `zh-Hans`; not `English Signs` or `en-forced`.
+fn only_language(value: &str) -> bool {
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    let text = language_text(value);
+    by_name(&text).is_some()
+        || rx(&TAG, r"^[a-z]{2,3}(-([a-z]{2}|[0-9]{3}|hans|hant|latn|cyrl))*$").is_match(&text)
 }
 
 /// The three-letter code a container stores (`"jpn"`), `"und"` for an unknown language.
@@ -168,7 +180,8 @@ fn is_ass(codec: &str) -> bool {
 
 /// One track. `index`: its number in the file; `position`: its number among the tracks of its `kind` ("video",
 /// "audio", "subtitle", "attachment", "data"). `language`: [`language_code`] of its tag. `flags`: its
-/// dispositions that are set ("default", "forced", "attached_pic"...).
+/// dispositions that are set ("default", "forced", "attached_pic"...). `sample_format`: what an audio track
+/// decodes to ("s16", "s32", "fltp"...).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Stream {
     pub index: u32,
@@ -180,6 +193,7 @@ pub struct Stream {
     pub flags: Vec<String>,
     pub filename: String,
     pub mimetype: String,
+    pub sample_format: String,
 }
 
 impl Stream {
@@ -274,6 +288,7 @@ pub fn parse_probe(data: &Value, path: &Path) -> MediaInfo {
                 .unwrap_or_default(),
             filename: tag("filename"),
             mimetype: tag("mimetype"),
+            sample_format: raw["sample_fmt"].as_str().unwrap_or("").to_string(),
         });
     }
     let duration = &data["format"]["duration"];
@@ -326,9 +341,11 @@ impl SubtitleSource {
 }
 
 /// The subtitle files in the video's folder that carry its name, alone or with more parts between dots:
-/// `ep01.srt`, `ep01.ja.ass`, `ep01.Japanese.vtt`, `ep01.Signs.en.forced.srt`. A file that belongs to another
-/// video with a longer name (`ep01.5.srt` beside `ep01.5.mkv`) is left to that one.
+/// `ep01.srt`, `ep01.ja.ass`, `ep01.Japanese.vtt`, `ep01.Signs.en.forced.srt`. A part that says more than the
+/// language (`ep01.English Signs.ass`) is also the title. A file that belongs to another video with a longer name
+/// (`ep01.5.srt` beside `ep01.5.mkv`) is left to that one.
 pub fn find_sidecars(video: &Path) -> Vec<SubtitleSource> {
+    static WORD: OnceLock<Regex> = OnceLock::new();
     let folder = match video.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -360,11 +377,15 @@ pub fn find_sidecars(video: &Path) -> Vec<SubtitleSource> {
         let mut title = Vec::new();
         // the parts after the video's name (as many as it has itself come first)
         for part in base.split('.').skip(stem.split('.').count()).filter(|p| !p.trim().is_empty()) {
+            source.forced |= rx(&WORD, "[a-z]+").find_iter(&part.to_lowercase()).any(|w| w.as_str() == "forced");
             if part.eq_ignore_ascii_case("forced") {
-                source.forced = true;
-            } else if source.language.is_empty() && !language_code(part).is_empty() {
-                source.language = language_code(part).to_string();
-            } else {
+                continue;
+            }
+            let code = if source.language.is_empty() { language_code(part) } else { "" };
+            if !code.is_empty() {
+                source.language = code.to_string();
+            }
+            if code.is_empty() || !only_language(part) {
                 title.push(part);
             }
         }
@@ -429,16 +450,16 @@ pub fn seconds_that_fit(max_bytes: u64) -> f64 {
 }
 
 /// `(start, end)` pairs from ffmpeg's `silencedetect` report; a silence still running at the end of the file ends
-/// with it.
+/// with it. ffmpeg writes a start in the first samples as `6.25e-05`.
 pub fn parse_silences(text: &str, duration: f64) -> Vec<(f64, f64)> {
     static MARK: OnceLock<Regex> = OnceLock::new();
     let mut silences = Vec::new();
     let mut start: Option<f64> = None;
-    for c in rx(&MARK, r"silence_(start|end):\s*(-?[\d.]+)").captures_iter(text) {
+    for c in rx(&MARK, r"silence_(start|end):\s*(-?[\d.]+(?:e[-+]?\d+)?)").captures_iter(text) {
         let Ok(value) = c[2].parse::<f64>() else { continue };
         if &c[1] == "start" {
             start = Some(value.max(0.0));
-        } else if let Some(s) = start.take() {
+        } else if let Some(s) = start.take().filter(|s| value > *s) {
             silences.push((s, value));
         }
     }
@@ -459,7 +480,7 @@ pub fn plan_parts(duration: f64, silences: &[(f64, f64)], max_seconds: f64) -> V
         let limit = start + max_seconds;
         // not right after the last cut: a run of short silences would give a run of tiny parts
         let cut = middles.iter().rev().copied().find(|m| start + max_seconds * 0.1 < *m && *m <= limit).unwrap_or(limit);
-        let cut = (cut * 1000.0).round() / 1000.0;
+        let cut = (cut * 1000.0).floor() / 1000.0; // down: rounded up, the part is over the limit
         parts.push(AudioPart { index: parts.len(), start, end: cut });
         start = cut;
     }
@@ -557,6 +578,26 @@ impl Format {
             Format::Webm => codec == "webvtt",
         }
     }
+    /// The encoder for an audio track it has no place for (Blu-ray, DVD and broadcast PCM, old QuickTime, Flash and
+    /// phone sound): the plain PCM that holds every bit of what the track decodes to ("s32" is 20 or 24 bits in
+    /// these). `None`: copied.
+    fn audio_encoder(self, stream: &Stream) -> Option<&'static str> {
+        let refused: &[&str] = match self {
+            Format::Matroska => &[
+                "pcm_bluray", "pcm_dvd", "s302m", "pcm_s8", "pcm_f32be", "pcm_f64be", "adpcm_ima_qt", "adpcm_swf", "nellymoser",
+            ],
+            Format::Mp4 => &[
+                "pcm_s8", "pcm_u8", "pcm_alaw", "pcm_mulaw", "adpcm_ima_qt", "adpcm_ima_wav", "adpcm_ms", "amr_nb", "amr_wb",
+            ],
+            Format::Mov | Format::Webm => &[],
+        };
+        refused.contains(&stream.codec.as_str()).then(|| match stream.sample_format.trim_end_matches('p') {
+            "s32" => "pcm_s24le",
+            "flt" => "pcm_f32le",
+            "dbl" => "pcm_f64le",
+            _ => "pcm_s16le",
+        })
+    }
     /// What a text track becomes where it cannot be kept as it is.
     fn text_encoder(self) -> &'static str {
         match self {
@@ -613,10 +654,11 @@ fn text(path: &Path) -> String {
 
 /// ffmpeg's arguments for a copy of `info` with `tracks` added, written to `out`.
 ///
-/// Nothing is re-encoded. The new tracks come before the original subtitle tracks, the first one is the default
-/// track and the originals keep their other flags. Tracks are mapped one by one: a plain `-map 0` fails on the
-/// timecode and chapter data tracks of MP4 files. `fonts` and the covers are attached (MKV / MKA only); the caller
-/// first writes `covers` into `cover_folder`.
+/// Nothing is re-encoded; only audio the output cannot hold becomes plain PCM. The new tracks come before the original
+/// subtitle tracks, the first one is the default track and the originals keep their other flags. Tracks are mapped
+/// one by one: a plain `-map 0` fails on the timecode and chapter data tracks of MP4 files. `fonts` and the covers
+/// are attached (MKV / MKA only; the caller first writes `covers` into `cover_folder`). MP4 keeps covers as tracks,
+/// WebM and MOV cannot hold them.
 pub fn mux_command(
     info: &MediaInfo,
     tracks: &[MuxTrack],
@@ -639,6 +681,7 @@ pub fn mux_command(
 
     let covers: Vec<&Stream> = info.streams.iter().filter(|s| s.is_cover()).collect();
     let mut originals: Vec<(&Stream, &str)> = Vec::new();
+    let mut audio: Vec<&Stream> = Vec::new();
     for stream in info.of("subtitle") {
         if format.keeps(&stream.codec) {
             originals.push((stream, "copy"));
@@ -653,6 +696,7 @@ pub fn mux_command(
             command.dropped.push(stream.clone());
         } else {
             add(&["-map", &format!("0:{}", stream.index)]);
+            audio.extend(Some(stream).filter(|s| s.kind == "audio"));
         }
     }
     for number in 0..tracks.len() {
@@ -661,10 +705,12 @@ pub fn mux_command(
     for (stream, _) in &originals {
         add(&["-map", &format!("0:{}", stream.index)]);
     }
-    if !matroska {
+    if format == Format::Mp4 {
         for stream in &covers {
             add(&["-map", &format!("0:{}", stream.index)]);
         }
+    } else if !matroska {
+        command.dropped.extend(covers.iter().map(|s| (*s).clone()));
     }
     let mut attachments = 0;
     for stream in info.of("attachment") {
@@ -677,6 +723,11 @@ pub fn mux_command(
     }
 
     add(&["-c", "copy"]);
+    for (number, stream) in audio.iter().enumerate() {
+        if let Some(encoder) = format.audio_encoder(stream) {
+            add(&[&format!("-c:a:{number}"), encoder]);
+        }
+    }
     for (number, track) in tracks.iter().enumerate() {
         if !matroska {
             add(&[&format!("-c:s:{number}"), format.text_encoder()]);
@@ -1011,6 +1062,7 @@ mod tests {
             let silences: Vec<(f64, f64)> = serde_json::from_value(case["silences"].clone()).unwrap();
             let parts = plan_parts(case["duration"].as_f64().unwrap(), &silences, case["max"].as_f64().unwrap());
             assert_eq!(json!(parts.iter().map(|p| (p.start, p.end)).collect::<Vec<_>>()), case["expected"]);
+            assert!(parts.iter().all(|p| p.end - p.start <= case["max"].as_f64().unwrap()));
         }
         for case in list(&c["fits"]) {
             assert_eq!(json!(seconds_that_fit(case[0].as_u64().unwrap())), case[1]);
@@ -1150,6 +1202,26 @@ mod tests {
         let out = at("avi").join(output_name(&avi, "same"));
         tools.mux(&avi, &new, &out, "same", &[], None).unwrap();
         assert_eq!(subtitles(&tools.probe(&out, None).unwrap()), own(&[("subrip", "en", true)]));
+
+        // Blu-ray LPCM becomes plain PCM; a cover WebM cannot hold is left out and reported
+        let (disc, clip) = (path("bd.m2ts"), path("clip.webm"));
+        let mut args = vec!["-i", mkv.as_str(), "-map", "0:v:0", "-map", "0:a", "-map", "0:a", "-c:v", "copy", "-c:a", "pcm_bluray"];
+        args.extend(["-ac", "2", "-ar", "48000", "-sample_fmt:a:0", "s16", "-sample_fmt:a:1", "s32", &disc]);
+        make(args);
+        let mut args = vec!["-i", mkv.as_str(), "-map", "0:v:0", "-map", "0:a", "-c:v", "libvpx", "-c:a", "libopus", "-attach", &jpg];
+        args.extend(["-metadata:s:t:0", "mimetype=image/jpeg", "-metadata:s:t:0", "filename=cover.jpg", "-f", "matroska", &clip]);
+        make(args);
+        for (name, codecs, dropped) in [
+            ("bd.m2ts", vec!["h264", "pcm_s16le", "pcm_s24le", "subrip"], vec![]),
+            ("clip.webm", vec!["vp8", "opus", "webvtt"], vec!["mjpeg"]),
+        ] {
+            let info = tools.probe(&at(name), None).unwrap();
+            let out = at("held").join(output_name(&info, "same"));
+            let left_out = tools.mux(&info, &new, &out, "same", &[], None).unwrap();
+            assert_eq!(left_out.iter().map(|x| x.codec.as_str()).collect::<Vec<_>>(), dropped);
+            let made = tools.probe(&out, None).unwrap();
+            assert_eq!(made.streams.iter().map(|x| x.codec.as_str()).collect::<Vec<_>>(), codecs);
+        }
 
         let text_track = tools.extract_subtitle(&mp4, mp4.subtitles()[0], &at("back"), None).unwrap();
         assert_eq!(name_of(&text_track), "back.srt");

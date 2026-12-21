@@ -38,5 +38,5 @@ export const initialWizard: Wizard = {
 export function packagesLaterNote(app: AppId): string {
   if (app === "pyside6") return "You can change packages later in Settings > Update Manager > Packages.";
   if (app === "rust") return "You can change packages later in Settings > About & Updates > Packages.";
-  return "Everything Flet can do is built in.";
+  return "You can add packages such as Video subtitles (ffmpeg) later in Settings > App updates > Packages.";
 }
