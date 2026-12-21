@@ -7328,6 +7328,154 @@ _NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace(
     "- Preserve the chapter number format exactly as shown.\n",
     "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
 
+
+# 2026-12-21 Glossary name check is NER only: 'Use Named Entity Recognition model (NER)'
+# (glossary_name_check_use_ner / GLOSSARY_NAME_CHECK_USE_NER) is removed, Glossary Name Check Mode
+# defaults to Review first, and load_config migrates a saved Auto-fix once
+# (glossary_name_check.migrate_config, recorded in glossary_name_check_migrations). The QA files and the
+# generated schema data are the real diff; the settings rows apply where a pinned source has them.
+_NER_ONLY_ROWS = [
+    (
+        "\n            ('glossary_name_check_use_ner', ['glossary_name_check_use_ner_var'], True, bool),\n",
+        '\n',
+    ),
+    (
+        "\n            ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True),\n",
+        '\n',
+    ),
+    (
+        '\n            \'GLOSSARY_NAME_CHECK_USE_NER\': "1" if getattr(self, \'glossary_name_check_use_ner_var\', True) else "0",\n',
+        '\n',
+    ),
+    (
+        "            ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'auto', str),\n",
+        "            ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'review', str),\n",
+    ),
+    (
+        "            ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'auto'),\n",
+        "            ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'review'),\n",
+    ),
+    (
+        "            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'auto')),\n",
+        "            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'review')),\n",
+    ),
+    (
+        "\n                ('glossary_name_check_use_ner', ['glossary_name_check_use_ner_var'], True, bool),\n",
+        '\n',
+    ),
+    (
+        "\n                ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True),\n",
+        '\n',
+    ),
+    (
+        '\n                \'GLOSSARY_NAME_CHECK_USE_NER\': "1" if getattr(self, \'glossary_name_check_use_ner_var\', True) else "0",\n',
+        '\n',
+    ),
+    (
+        "                ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'auto', str),\n",
+        "                ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'review', str),\n",
+    ),
+    (
+        "                ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'auto'),\n",
+        "                ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'review'),\n",
+    ),
+    (
+        "                'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'auto')),\n",
+        "                'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'review')),\n",
+    ),
+]
+_NER_ONLY_MIGRATE = [
+    (
+        "        self.config.pop('max_images_per_chapter', None)\n        # Legacy header-derived output filenames are intentionally disabled.\n",
+        '        self.config.pop(\'max_images_per_chapter\', None)\n        # Glossary name check (owner 2026-12-21): the "Use NER" setting is gone (NER only) and Review first\n        # is the default mode; a saved Auto-fix becomes Review first once (recorded, so a later pick stays)\n        try:\n            import glossary_name_check\n            glossary_name_check.migrate_config(self.config)\n        except Exception:\n            pass\n        # Legacy header-derived output filenames are intentionally disabled.\n',
+    ),
+]
+_NER_ONLY_QA_SCANNER_GUI = [
+    (
+        '        def lines(snippets, color):\n            if not snippets:\n                return "<p style=\'color:#888\'>None found.</p>"\n            return "".join(\n                f"<p style=\'margin:4px 0 8px 0\'>{_html.escape(before)}"\n',
+        '        def lines(snippets, color):\n            if not snippets:\n                return "<p style=\'color:#888\'>No matching text found.</p>"  # Flet and the Rust app say the same\n            return "".join(\n                f"<p style=\'margin:4px 0 8px 0\'>{_html.escape(before)}"\n',
+    ),
+    (
+        '                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, \'#f0ad4e\')}")\n        if output_file not in name_check.TITLE_FILES:\n            body += f"<h4>In the source chapter ({len(source)})</h4>{lines(source, \'#5a9fd4\')}"\n        dialog = QDialog(parent)\n        dialog.setWindowTitle(f"Preview — {output_file}")\n',
+        '                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, \'#f0ad4e\')}")\n        if output_file not in name_check.TITLE_FILES:\n            body += f"<h4>In the raw source chapter ({len(source)})</h4>{lines(source, \'#5a9fd4\')}"\n        dialog = QDialog(parent)\n        dialog.setWindowTitle(f"Preview — {output_file}")\n',
+    ),
+    (
+        '        return [folder] if folder else []\n\n    def _glossary_name_review_with_progress(self, parent, title, folders, use_ner):\n        """``review_folder`` for each folder on a worker thread behind a progress dialog (the NER model\n        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n',
+        '        return [folder] if folder else []\n\n    def _glossary_name_review_with_progress(self, parent, title, folders):\n        """``review_folder`` for each folder on a worker thread behind a progress dialog (the NER model\n        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n',
+    ),
+    (
+        '                             maximum=total)\n\n            ner = name_check.resolve_ner(use_ner, logs.append, progress=on_download, cancel=cancelled, retry=True)\n            workers = name_check.chapter_workers(ner, chosen=name_check.workers_from_config(\n                {"glossary_name_check_workers": getattr(self, \'glossary_name_check_workers_var\',\n',
+        '                             maximum=total)\n\n            ner = name_check.resolve_ner(logs.append, progress=on_download, cancel=cancelled, retry=True)\n            workers = name_check.chapter_workers(ner, chosen=name_check.workers_from_config(\n                {"glossary_name_check_workers": getattr(self, \'glossary_name_check_workers_var\',\n',
+    ),
+    (
+        '        if not folders:\n            return\n        use_ner = bool(getattr(self, \'glossary_name_check_use_ner_var\',\n                               self.config.get(\'glossary_name_check_use_ner\', True)))\n        if use_ner:\n            import ner_names\n            if ner_names.runtime_available() and not ner_names.model_installed():\n                answer = self._glossary_name_message(\n                    parent, title,\n                    "The glossary name check finds names with an English named-entity model (NER, 104 MB).\\n"\n                    "Download it now? No uses the capitalization heuristic this time.",\n                    QMessageBox.Question, QMessageBox.Yes | QMessageBox.No)\n                use_ner = answer == QMessageBox.Yes\n        try:\n            reviews = self._glossary_name_review_with_progress(parent, title, folders, use_ner)\n        except Exception as e:\n            self._glossary_name_message(parent, title, f"The glossary name check failed:\\n{e}", QMessageBox.Warning)\n',
+        '        if not folders:\n            return\n        # NER only (owner 2026-12-21): without it nothing is checked, so it is installed first\n        if name_check.ner_status() != name_check.NER_READY:\n            from other_settings import offer_glossary_name_ner_install\n            offer_glossary_name_ner_install(self, parent)\n            state = name_check.ner_status()\n            if state != name_check.NER_READY:\n                self._glossary_name_message(parent, title, name_check.NO_NER.format(\n                    status=name_check.NER_STATUS_TEXTS[state]))\n                return\n        try:\n            reviews = self._glossary_name_review_with_progress(parent, title, folders)\n        except Exception as e:\n            self._glossary_name_message(parent, title, f"The glossary name check failed:\\n{e}", QMessageBox.Warning)\n',
+    ),
+    (
+        '            detection_layout.addWidget(check_glossary_checkbox)\n\n            # the label says whether NER does the check (owner 2026-10-27: ✓ when its model is installed); it\n            # follows "Use Named Entity Recognition model (NER)" below as that changes (owner 2026-10-28)\n            import glossary_name_check as name_check\n            ner_labels = name_check.NER_TOGGLE_LABELS  # mobile\'s QA Scanner Settings tile shows the same text\n            check_glossary_names_checkbox = self._create_styled_checkbox(ner_labels["installed"])\n            check_glossary_names_checkbox.setChecked(qa_settings.get(\'check_glossary_names\', False))\n            check_glossary_names_checkbox.setToolTip(\n                "Flags chapters where a glossary name from the source chapter was translated with a\\n"\n                "different spelling (e.g. \'Walter Argent\' for glossary \'Valter Argent\').\\n"\n                "Names are found with a named-entity recognition model (NER, 104 MB, downloaded on\\n"\n                "first use); \\"Use Named Entity Recognition model (NER)\\" below turns it off for a\\n"\n                "capitalization heuristic (builds without ONNX Runtime always use the heuristic).\\n"\n                "The settings below are the same as the name check\'s in Other Settings (a change in\\n"\n                "either shows in both). Flagged chapters count as QA failures like other issues.")\n            check_glossary_names_row = QWidget()\n            check_glossary_names_layout = QHBoxLayout(check_glossary_names_row)\n            check_glossary_names_layout.setContentsMargins(0, 0, 0, 0)\n            check_glossary_names_layout.addWidget(check_glossary_names_checkbox)\n            ner_installed_icon = QLabel("✓")\n            ner_installed_icon.setStyleSheet("color: #4caf50; font-weight: bold; font-size: 12pt;")\n            ner_installed_icon.setToolTip("The named-entity model (NER) is installed")\n            check_glossary_names_layout.addWidget(ner_installed_icon)\n            check_glossary_names_layout.addStretch()\n            detection_layout.addWidget(check_glossary_names_row)\n\n            def _refresh_ner_label(_checked=None):\n                state = name_check.ner_status(bool(getattr(self, \'glossary_name_check_use_ner_var\',\n                                                           self.config.get(\'glossary_name_check_use_ner\', True))))\n                check_glossary_names_checkbox.setText(ner_labels[state])\n                ner_installed_icon.setVisible(state == "installed")\n            _refresh_ner_label()\n\n            # Other Settings\' name check settings, one setting each (a change in either dialog shows in both):\n            # entry types, Auto-fix strength, Chapters checked at once, Names keep their numbers, plural / tense\n            # exclusion (and the types they skip) and Use NER\n            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,\n                                        glossary_name_inflection_types_row, glossary_name_ner_row,\n                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,\n                                        glossary_name_workers_row)\n            for glossary_names_setting_row in (glossary_entry_types_row(self, lambda: dialog),\n                                               glossary_name_autofix_row(self), glossary_name_workers_row(self),\n                                               glossary_name_numbers_row(self), glossary_name_plural_row(self),\n                                               glossary_name_tense_row(self),\n                                               glossary_name_inflection_types_row(self, lambda: dialog),\n                                               glossary_name_ner_row(self, on_change=_refresh_ner_label)):\n                detection_layout.addWidget(glossary_names_setting_row)\n                glossary_names_setting_row.setVisible(check_glossary_names_checkbox.isChecked())\n',
+        '            detection_layout.addWidget(check_glossary_checkbox)\n\n            # the label says the check uses NER and its status sits beside it (owner 2026-12-21: no "Use NER"\n            # toggle, no heuristic); turning it on offers the install when NER is missing\n            import glossary_name_check as name_check\n            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,\n                                        glossary_name_inflection_types_row, glossary_name_ner_status_label,\n                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,\n                                        glossary_name_workers_row, offer_glossary_name_ner_install)\n            check_glossary_names_checkbox = self._create_styled_checkbox(name_check.QA_TOGGLE_LABEL)\n            check_glossary_names_checkbox.setChecked(qa_settings.get(\'check_glossary_names\', False))\n            check_glossary_names_checkbox.setToolTip(name_check.QA_TOGGLE_TOOLTIP)\n            check_glossary_names_row = QWidget()\n            check_glossary_names_layout = QHBoxLayout(check_glossary_names_row)\n            check_glossary_names_layout.setContentsMargins(0, 0, 0, 0)\n            check_glossary_names_layout.setSpacing(10)\n            check_glossary_names_layout.addWidget(check_glossary_names_checkbox)\n            check_glossary_names_layout.addWidget(glossary_name_ner_status_label(self))\n            check_glossary_names_layout.addStretch()\n            detection_layout.addWidget(check_glossary_names_row)\n            check_glossary_names_checkbox.clicked.connect(\n                lambda checked: checked and offer_glossary_name_ner_install(self, dialog))\n\n            # Other Settings\' name check settings, one setting each (a change in either dialog shows in both):\n            # entry types, Auto-fix strength, Chapters checked at once, Names keep their numbers, plural / tense\n            # exclusion (and the types they skip)\n            for glossary_names_setting_row in (glossary_entry_types_row(self, lambda: dialog),\n                                               glossary_name_autofix_row(self), glossary_name_workers_row(self),\n                                               glossary_name_numbers_row(self), glossary_name_plural_row(self),\n                                               glossary_name_tense_row(self),\n                                               glossary_name_inflection_types_row(self, lambda: dialog)):\n                detection_layout.addWidget(glossary_names_setting_row)\n                glossary_names_setting_row.setVisible(check_glossary_names_checkbox.isChecked())\n',
+    ),
+    (
+        '            glossary_names_fix_layout = QHBoxLayout(glossary_names_fix_row)\n            glossary_names_fix_layout.setContentsMargins(20, 0, 0, 5)\n            glossary_names_fix_btn = QPushButton("Check glossary names in existing output…")\n            glossary_names_fix_btn.setStyleSheet(\n                "background-color: #3a5f8a; color: white; padding: 4px 8px; border-radius: 3px;")\n',
+        '            glossary_names_fix_layout = QHBoxLayout(glossary_names_fix_row)\n            glossary_names_fix_layout.setContentsMargins(20, 0, 0, 5)\n            glossary_names_fix_btn = QPushButton(name_check.FIX_BUTTON_LABEL)\n            glossary_names_fix_btn.setStyleSheet(\n                "background-color: #3a5f8a; color: white; padding: 4px 8px; border-radius: 3px;")\n',
+    ),
+]
+_NER_ONLY_QA_SCAN_RUNTIME = [
+    (
+        '\n    if settings.get("check_glossary_names"):\n        # Glossary name check: Emergency Glossary Compliance\'s entry types, its own minimum length / NER\n        try:\n            from glossary_name_check import (layer_settings_from_config, settings_from_config, use_ner_from_config,\n                                             workers_from_config)\n            settings["_glossary_name_scope"] = settings_from_config(live_config)\n            settings["_glossary_name_use_ner"] = use_ner_from_config(live_config)\n            settings["_glossary_name_workers"] = workers_from_config(live_config)  # 0 = Auto\n            # the glossaries a request adds (Add Additional Glossary / Enable Unified Glossary)\n',
+        '\n    if settings.get("check_glossary_names"):\n        # Glossary name check: Emergency Glossary Compliance\'s entry types, its own minimum length\n        try:\n            from glossary_name_check import layer_settings_from_config, settings_from_config, workers_from_config\n            settings["_glossary_name_scope"] = settings_from_config(live_config)\n            settings["_glossary_name_workers"] = workers_from_config(live_config)  # 0 = Auto\n            # the glossaries a request adds (Add Additional Glossary / Enable Unified Glossary)\n',
+    ),
+]
+_NER_ONLY_SCAN_HTML_FOLDER = [
+    (
+        '        origin for _path, origin in name_check.glossary_layers(glossary_path, layer_settings)[1:]])\n    log(f"\\n📖 Glossary name check (experimental): {len(entries.entries)} entries from {sources}")\n    use_ner = qa_settings.get("_glossary_name_use_ner")\n    ner = name_check.resolve_ner(name_check.use_ner_from_env() if use_ner is None else use_ner, log)\n    workers = name_check.chapter_workers(ner, chosen=qa_settings.get("_glossary_name_workers") or 0)\n    log(f"   🔎 Names found with "\n        + (f"the named-entity model (NER), {workers} chapter(s) at once" if ner is not None\n           else "the capitalization heuristic"))\n    # progress: a line every tenth of the chapters (at most every 15 s apart) and the last one\n    shown = {"done": 0, "at": time.monotonic()}\n',
+        '        origin for _path, origin in name_check.glossary_layers(glossary_path, layer_settings)[1:]])\n    log(f"\\n📖 Glossary name check (experimental): {len(entries.entries)} entries from {sources}")\n    ner = name_check.resolve_ner(log)\n    if ner is None:\n        return 0  # NER only: resolve_ner logged why no names are checked\n    workers = name_check.chapter_workers(ner, chosen=qa_settings.get("_glossary_name_workers") or 0)\n    log(f"   🔎 Names found with the named-entity model (NER), {workers} chapter(s) at once")\n    # progress: a line every tenth of the chapters (at most every 15 s apart) and the last one\n    shown = {"done": 0, "at": time.monotonic()}\n',
+    ),
+]
+_NER_ONLY_SETTINGS_SCHEMA_DATA = [
+    (
+        " 'payload_summary_auto_update',\n 'payload_summary_decode_images',\n 'glossary_name_check_use_ner',\n 'glossary_name_check_match_numbers',\n 'glossary_name_check_workers',\n",
+        " 'payload_summary_auto_update',\n 'payload_summary_decode_images',\n 'glossary_name_check_match_numbers',\n 'glossary_name_check_workers',\n",
+    ),
+    (
+        "  ('safe_int', 3, 0, 10, 'max_min')),\n ('glossary_name_check', ('glossary_name_check_var',), ('value', False), ('bool',)),\n ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'auto'), ('str',)),\n ('glossary_name_check_min_chars',\n  ('glossary_name_check_min_chars_var',),\n",
+        "  ('safe_int', 3, 0, 10, 'max_min')),\n ('glossary_name_check', ('glossary_name_check_var',), ('value', False), ('bool',)),\n ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'review'), ('str',)),\n ('glossary_name_check_min_chars',\n  ('glossary_name_check_min_chars_var',),\n",
+    ),
+    (
+        "  ('value', False),\n  ('bool',)),\n ('glossary_name_check_use_ner', ('glossary_name_check_use_ner_var',), ('value', True), ('bool',)),\n ('glossary_name_check_match_numbers',\n  ('glossary_name_check_match_numbers_var',),\n",
+        "  ('value', False),\n  ('bool',)),\n ('glossary_name_check_match_numbers',\n  ('glossary_name_check_match_numbers_var',),\n",
+    ),
+    (
+        " ('emergency_glossary_compliance_var', 'emergency_glossary_compliance', ('value', False)),\n ('glossary_name_check_var', 'glossary_name_check', ('value', False)),\n ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', ('value', True)),\n ('glossary_name_check_match_numbers_var', 'glossary_name_check_match_numbers', ('value', True)),\n ('glossary_name_check_plural_exclusion_var',\n",
+        " ('emergency_glossary_compliance_var', 'emergency_glossary_compliance', ('value', False)),\n ('glossary_name_check_var', 'glossary_name_check', ('value', False)),\n ('glossary_name_check_match_numbers_var', 'glossary_name_check_match_numbers', ('value', True)),\n ('glossary_name_check_plural_exclusion_var',\n",
+    ),
+    (
+        "  'emergency_glossary_compliance_mode',\n  ('value', 'characters')),\n ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'auto')),\n ('gemini_safety_threshold_var', 'gemini_safety_threshold', ('value', 'BLOCK_NONE')))\n\n",
+        "  'emergency_glossary_compliance_mode',\n  ('value', 'characters')),\n ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'review')),\n ('gemini_safety_threshold_var', 'gemini_safety_threshold', ('value', 'BLOCK_NONE')))\n\n",
+    ),
+    (
+        '     \'env\': ((\'GLOSSARY_NAME_CHECK\', \'translation\', False),),\n     \'init_default\': False,\n     \'label\': \'Glossary Name Check After Translation (Experimental)\',\n     \'origins\': (\'settings_map\', \'init\', \'dialog\', \'env\'),\n     \'save_default\': False,\n     \'tooltip\': \'<b>Glossary Name Check After Translation (Experimental)</b><br><br>After each \'\n                \'chapter is saved, every glossary name found in the source chapter is looked up in \'\n                \'the translation. When it is missing, the translation is searched for a close \'\n                \'spelling the model used instead (e.g. <i>Walter Argent</i> for glossary <i>Valter \'\n                \'Argent</i>, <i>Gang Si-hyeon</i> for <i>Kang \'\n                \'Si-hyeon</i>).<br><br><b>Auto-fix</b> replaces what <i>Auto-fix strength</i> \'\n                \'allows (default: exactly one close spelling of a <i>character</i> name); anything \'\n                \'less certain is only logged.<br><b>Review first</b> only logs what it finds; fix \'\n                \'chapters later with QA Scanner settings → <i>Check glossary names in existing \'\n                \'output…</i><br><br>Every finding is also listed in \'\n                "<i>glossary_name_check/report.html</i> in the book\'s output folder (fixed / to "\n                \'review, with context); the end of the run logs its path.<br><br>Uses the entry \'\n                \'types set here for Emergency Glossary Compliance (it works without turning that \'\n                \'on) and its own minimum raw entry length (default 2; 0 = every length).\',\n     \'type\': \'bool\',\n     \'ui_group\': \'Processing Options\',\n',
+        "     'env': (('GLOSSARY_NAME_CHECK', 'translation', False),),\n     'init_default': False,\n     'origins': ('settings_map', 'init', 'dialog', 'env'),\n     'save_default': False,\n     'type': 'bool',\n     'ui_group': 'Processing Options',\n",
+    ),
+    (
+        "     'var_names': ('glossary_name_check_min_chars_var',)},\n    'glossary_name_check_mode': {'converter': ('str',),\n     'default': 'auto',\n     'default_source': 'init',\n     'dialog_default': 'auto',\n     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'auto'),),\n     'init_default': 'auto',\n     'origins': ('settings_map', 'init', 'dialog', 'env'),\n     'save_default': 'auto',\n     'type': 'str',\n     'ui_group': 'Processing Options',\n",
+        "     'var_names': ('glossary_name_check_min_chars_var',)},\n    'glossary_name_check_mode': {'converter': ('str',),\n     'default': 'review',\n     'default_source': 'init',\n     'dialog_default': 'review',\n     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'review'),),\n     'init_default': 'review',\n     'origins': ('settings_map', 'init', 'dialog', 'env'),\n     'save_default': 'review',\n     'type': 'str',\n     'ui_group': 'Processing Options',\n",
+    ),
+    (
+        '     \'ui_sites\': (\'other.processing\',),\n     \'var_names\': (\'glossary_name_check_tense_exclusion_var\',)},\n    \'glossary_name_check_use_ner\': {\'converter\': (\'bool\',),\n     \'default\': True,\n     \'default_source\': \'init\',\n     \'dialog_default\': True,\n     \'env\': ((\'GLOSSARY_NAME_CHECK_USE_NER\', \'translation\', True),),\n     \'init_default\': True,\n     \'origins\': (\'settings_map\', \'init\', \'dialog\', \'env\'),\n     \'save_default\': True,\n     \'tooltip\': \'Flags chapters where a glossary name from the source chapter was translated with \'\n                \'a\\n\'\n                "different spelling (e.g. \'Walter Argent\' for glossary \'Valter Argent\').\\n"\n                \'Names are found with a named-entity recognition model (NER, 104 MB, downloaded \'\n                \'on\\n\'\n                \'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\\n\'\n                \'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\\n\'\n                "The settings below are the same as the name check\'s in Other Settings (a change "\n                \'in\\n\'\n                \'either shows in both). Flagged chapters count as QA failures like other issues.\',\n     \'type\': \'bool\',\n     \'ui_group\': \'Processing Options\',\n     \'ui_sites\': (\'other.processing\', \'qa\'),\n     \'var_names\': (\'glossary_name_check_use_ner_var\',)},\n    \'glossary_name_check_workers\': {\'converter\': (\'safe_int\', 0, 0, 32, \'max_min\'),\n     \'default\': 0,\n',
+        "     'ui_sites': ('other.processing',),\n     'var_names': ('glossary_name_check_tense_exclusion_var',)},\n    'glossary_name_check_workers': {'converter': ('safe_int', 0, 0, 32, 'max_min'),\n     'default': 0,\n",
+    ),
+    (
+        '                "most 4 each).<br><b>Auto</b> (default): the QA Scanner\'s <i>Maximum parallel "\n                \'workers</i> ÷ 4 (2 with 8 workers, 4 with 16 or All cores).<br>More is faster \'\n                \'until the CPU is busy. The capitalization heuristic checks one chapter at a time, \'\n                \'and the check after each translated chapter is not affected.\',\n     \'type\': \'int\',\n     \'ui_group\': \'Processing Options\',\n',
+        '                "most 4 each).<br><b>Auto</b> (default): the QA Scanner\'s <i>Maximum parallel "\n                \'workers</i> ÷ 4 (2 with 8 workers, 4 with 16 or All cores).<br>More is faster \'\n                \'until the CPU is busy. The check after each translated chapter is not affected.\',\n     \'type\': \'int\',\n     \'ui_group\': \'Processing Options\',\n',
+    ),
+    (
+        '     \'origins\': (\'nested\', \'dialog\', \'env\'),\n     \'parent\': \'qa_scanner_settings\',\n     \'tooltip\': \'Flags chapters where a glossary name from the source chapter was translated with \'\n                \'a\\n\'\n                "different spelling (e.g. \'Walter Argent\' for glossary \'Valter Argent\').\\n"\n                \'Names are found with a named-entity recognition model (NER, 104 MB, downloaded \'\n                \'on\\n\'\n                \'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\\n\'\n                \'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\\n\'\n                "The settings below are the same as the name check\'s in Other Settings (a change "\n                \'in\\n\'\n                \'either shows in both). Flagged chapters count as QA failures like other issues.\',\n     \'type\': \'bool\',\n     \'ui_group\': \'Detection Options\',\n',
+        "     'origins': ('nested', 'dialog', 'env'),\n     'parent': 'qa_scanner_settings',\n     'type': 'bool',\n     'ui_group': 'Detection Options',\n",
+    ),
+]
+
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9300,6 +9448,25 @@ APPROVED = (
                 "chapter numbers untranslated)",
         "source": _HEADER_NUMBER_LINE_ROWS,
         "values": {"batch_header_prompt": (_OLD_BATCH_HEADER_PROMPT, _NEW_BATCH_HEADER_PROMPT)},
+    },
+    {
+        "date": "2026-12-21",
+        "what": "Glossary name check is NER only (owner): the capitalization fallback and the 'Use Named Entity "
+                "Recognition model (NER)' setting (glossary_name_check_use_ner / GLOSSARY_NAME_CHECK_USE_NER) are "
+                "removed; Glossary Name Check Mode defaults to Review first (glossary_name_check_mode / "
+                "GLOSSARY_NAME_CHECK_MODE 'review') and load_config turns a saved Auto-fix into Review first once, "
+                "recorded in glossary_name_check_migrations (glossary_name_check.migrate_config)",
+        "source": {
+            "src/translator_gui.py": _NER_ONLY_ROWS + _NER_ONLY_MIGRATE,
+            "src/owner_state.py": _NER_ONLY_ROWS + _NER_ONLY_MIGRATE,
+            "src/settings_persistence.py": _NER_ONLY_ROWS,
+            "src/run_env.py": _NER_ONLY_ROWS,
+            "src/QA_Scanner_GUI.py": _NER_ONLY_QA_SCANNER_GUI,
+            "src/qa_scan_runtime.py": _NER_ONLY_QA_SCAN_RUNTIME,
+            "src/scan_html_folder.py": _NER_ONLY_SCAN_HTML_FOLDER,
+            "src/settings_schema_data.py": _NER_ONLY_SETTINGS_SCHEMA_DATA,
+        },
+        "values": {},
     },
 )
 
