@@ -69,6 +69,18 @@ describe("Settings workspace", () => {
     expect(screen.getByRole("switch", { name: "Enable streaming" }).getAttribute("aria-checked")).toBe("true");
   });
 
+  it("lets a row's text take the card's width and puts its control at the right edge", async () => {
+    await mount();
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Settings categories" })).getByText("Models & Thinking"));
+    fireEvent.click(screen.getByRole("tab", { name: "Reasoning" }));
+    const row = document.querySelector<HTMLElement>('[data-setting="enable_gemini_thinking"]')!;
+    // the label column grows (no 420 px cap); the control column is its own width
+    expect(row.className).toContain("grid-cols-[minmax(160px,1fr)_auto]");
+    expect(row.className).not.toContain("420px");
+    expect((row.lastElementChild as HTMLElement).className).toContain("justify-self-end");
+    expect(screen.getByTestId("settings-card-grid").getAttribute("data-columns")).toBe("1");
+  });
+
   it("auto-saves a toggle through a debounced PATCH and disables locked controls", async () => {
     const { patch } = await mount();
     fireEvent.click(within(screen.getByRole("navigation", { name: "Settings categories" })).getByText("Models & Thinking"));
