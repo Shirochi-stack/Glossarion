@@ -153,6 +153,38 @@ def test_user_fix_presets_are_stored_in_the_config_and_built_ins_are_read_only()
     assert core.last_fix_preset(config) == 'Find and fix mistakes' and core.FIX_LAST_PRESET_KEY not in config
 
 
+def test_a_built_in_preset_is_editable_in_place_and_reset_to_default_restores_its_text():
+    config = {}
+    default = core.fix_builtin_presets()['Hands and fingers']
+    assert core.fix_preset_default('Hands and fingers') == default and core.fix_preset_default('Mine') is None
+    assert not core.is_fix_preset_edited(config, 'Hands and fingers')
+    # editing a built-in keeps your text under its own name, only for that preset
+    assert core.set_fix_preset_text(config, 'Hands and fingers', 'Five fingers on each hand.')
+    assert config[core.FIX_BUILTIN_OVERRIDES_KEY] == {'Hands and fingers': 'Five fingers on each hand.'}
+    assert core.fix_preset_text(config, 'Hands and fingers') == 'Five fingers on each hand.'
+    assert core.is_fix_preset_edited(config, 'Hands and fingers')
+    assert core.fix_preset_names(config) == list(core.fix_builtin_presets())    # still a built-in, not a copy
+    # the others keep following the built-in texts (a later version's new default reaches them)
+    assert core.fix_preset_text(config, 'Face and eyes') == core.fix_builtin_presets()['Face and eyes']
+    assert not core.set_fix_preset_text(config, 'Hands and fingers', 'Five fingers on each hand.')   # unchanged
+    with pytest.raises(ValueError):
+        core.set_fix_preset_text(config, 'Hands and fingers', '  ')
+    with pytest.raises(ValueError):
+        core.set_fix_preset_text(config, 'Nobody', 'x')
+    # Reset to default: its own text back, the edit gone
+    assert core.reset_fix_preset(config, 'Hands and fingers') == default
+    assert core.FIX_BUILTIN_OVERRIDES_KEY not in config and not core.is_fix_preset_edited(config, 'Hands and fingers')
+    assert core.reset_fix_preset(config, 'Mine') is None
+    # the built-in text typed back drops the edit too; an override of an unknown name is ignored
+    core.set_fix_preset_text(config, 'Face and eyes', 'Eyes.')
+    core.set_fix_preset_text(config, 'Face and eyes', core.fix_builtin_presets()['Face and eyes'])
+    assert core.FIX_BUILTIN_OVERRIDES_KEY not in config
+    assert core.fix_builtin_overrides({core.FIX_BUILTIN_OVERRIDES_KEY: {'Gone': 'x', 'Face and eyes': 3}}) == {}
+    # one of your own presets is updated in place
+    core.save_fix_preset(config, 'Mine', 'One.')
+    assert core.set_fix_preset_text(config, 'Mine', 'Two.') and core.fix_preset_text(config, 'Mine') == 'Two.'
+
+
 def test_the_ratio_comes_from_the_pictures_own_size():
     assert core.aspect_ratio_for_size(60, 90) == '2:3'
     assert core.aspect_ratio_for_size(1024, 1024) == '1:1'
@@ -336,6 +368,62 @@ def test_the_dialog_lists_the_presets_and_saves_your_own(book, monkeypatch):
     monkeypatch.setattr(review_dialog, 'confirm_prompt_profile_action', lambda *a: True)
     assert dialog.delete_preset() and 'Asked' not in owner.config[core.FIX_USER_PRESETS_KEY]
     assert dialog.preset_name() == 'Find and fix mistakes'
+
+
+def test_the_dialog_edits_a_built_in_in_place_and_resets_it(book):
+    import interactive_images_gui as ixg
+
+    _app()
+    owner = _owner()
+    dialog = ixg.FixImageDialog(owner, str(book), IMAGE)
+    default = core.fix_builtin_presets()['Hands and fingers']
+    dialog.combo.setCurrentText('Hands and fingers')
+    assert dialog.reset_btn.text() == 'Reset to default' and not dialog.reset_btn.isEnabled()
+    dialog.editor.setPlainText('Five fingers on each hand.')
+    assert dialog.reset_btn.isEnabled()                                   # the box differs from the built-in text
+    assert dialog.keep_text()                                             # 💾 Save: kept as this preset's text
+    assert owner.config[core.FIX_BUILTIN_OVERRIDES_KEY] == {'Hands and fingers': 'Five fingers on each hand.'}
+    # a new window opens with your text; another built-in shows its own
+    again = ixg.FixImageDialog(owner, str(book), IMAGE)
+    again.combo.setCurrentText('Hands and fingers')
+    assert again.text() == 'Five fingers on each hand.' and again.reset_btn.isEnabled()
+    again.combo.setCurrentText('Face and eyes')
+    assert again.text() == core.fix_builtin_presets()['Face and eyes'] and not again.reset_btn.isEnabled()
+    again.combo.setCurrentText('Hands and fingers')
+    assert again.reset_preset() and again.text() == default and not again.reset_btn.isEnabled()
+    assert core.FIX_BUILTIN_OVERRIDES_KEY not in owner.config
+    # your own preset: no Reset to default
+    again.save_preset('Mine')
+    assert again.reset_btn.isHidden()
+
+
+def test_an_edited_built_in_is_what_the_fix_sends(book):
+    import interactive_images_gui as ixg
+
+    _app()
+    owner = _owner(**{core.FIX_BUILTIN_OVERRIDES_KEY: {'Face and eyes': 'Fix both eyes.'}})
+    gallery = ixg.InteractiveImagesGalleryDialog(owner, str(book), None, confirm=False)
+    painter = Painter()
+    gallery.client_factory = painter.factory
+    ended = []
+    ixg.run_bridge(owner).fix_finished.connect(lambda *args: ended.append(args))
+    dialog = gallery.fix_image(gallery.images[0])
+    dialog.combo.setCurrentText('Face and eyes')
+    assert dialog.text() == 'Fix both eyes.'
+    assert dialog.fix()
+    _wait_idle(owner, lambda: ended)
+    assert painter.sent[0]['messages'][-1]['content'][0]['text'] == 'Fix both eyes.'
+    # an edit made in the box before Fix is kept as the preset's text
+    painter2 = Painter()
+    gallery.client_factory = painter2.factory
+    ended.clear()
+    dialog = gallery.fix_image(gallery.images[0])
+    dialog.combo.setCurrentText('Text in the picture')
+    dialog.editor.setPlainText('No letters.')
+    assert dialog.fix()
+    _wait_idle(owner, lambda: ended)
+    assert painter2.sent[0]['messages'][-1]['content'][0]['text'] == 'No letters.'
+    assert core.fix_preset_text(owner.config, 'Text in the picture') == 'No letters.'
 
 
 def test_the_gallery_right_click_menu_and_the_viewer_offer_fix_this_image(book):

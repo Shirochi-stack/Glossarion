@@ -433,7 +433,12 @@ def test_replace_art_swaps_the_drawn_picture_for_yours_and_offers_to_rewrite_the
             await screen.load_references()
             await _opened(screen, "Mira")
             card = screen.refs_list.controls[0]
-            assert _find(card, "ix-ref-replace-Mira").content == "🖼 Replace art…"
+            menu = _find(card, "ix-ref-replace-Mira")
+            assert menu.content.value == "🖼 Replace art ▾"
+            assert [item.key for item in menu.items] == [f"ix-ref-replace-{c}-Mira" for c in ("own", "book", "generated")]
+            # the book has no pictures of its own; Mira's drawn sheet is a generated image
+            assert menu.items[1].disabled and not menu.items[2].disabled and not menu.items[0].disabled
+            assert menu.items[1].content == "From the book's images… (This book has no pictures of its own)"
             assert _find(card, "ix-ref-img-Mira").content == "Add own image…"   # still there, adds alongside
             drawn_before = core.character_images(screen.refs, "Mira")[1]
             assert len(drawn_before) == 1

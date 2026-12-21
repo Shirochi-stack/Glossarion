@@ -1,4 +1,4 @@
-"""Interactive Images (desktop): a card's picture strip (drag to reorder, the picture menu), ↶ Undo art / ↷ Redo art,
+"""Interactive Images (desktop): a card's picture strip (drag to reorder, the picture menu), the art versions,
 the picture viewer (fit, zoom, pan, ← / → / ↑ / ↓, the sheet actions), Regenerate sheet on the card's job path, the
 gallery's Reference sheets and the wrapped tooltips of the Interactive Images windows."""
 import os
@@ -103,24 +103,32 @@ def test_the_strip_shows_the_card_order_and_a_drag_reorders_as_one_undo_step(boo
     card.set_expanded(True)
     assert card.thumbs.pictures() == rels and card.thumbs.dragEnabled()
     assert 'drag to reorder' in card.thumbs.item(1).toolTip() and 'school uniform' in card.thumbs.item(1).toolTip()
-    assert card.undo_art_btn.text() == '↶ Undo art' and card.redo_art_btn.text() == '↷ Redo art'
+    assert card.undo_art_btn.text() == '◀ Previous version' and card.redo_art_btn.text() == 'Next version ▶'
+    assert card.version_label.text() == 'v1 / 1' and not card.versions_btn.isHidden()
     assert not card.undo_art_btn.isHidden() and not card.undo_art_btn.isEnabled()
-    assert editor._cards['Hana'].undo_art_btn.isHidden()                 # no pictures, no history
-    # a drag: Qt's own list move
+    assert card.undo_art_btn.toolTip() == "This is the first version"
+    assert editor._cards['Hana'].undo_art_btn.isHidden()                 # no pictures, no versions
+    assert editor._cards['Hana'].version_label.isHidden() and editor._cards['Hana'].versions_btn.isHidden()
+    # a drag: Qt's own list move -- it edits the version (no new one)
     assert card.thumbs.model().moveRows(QModelIndex(), 4, 1, QModelIndex(), 0)
     assert _order(book) == [rels[4]] + rels[:4]
     card = editor._cards['Mira']
-    assert card.thumbs.pictures() == [rels[4]] + rels[:4]
-    assert card.undo_art_btn.isEnabled() and card.undo_art_btn.toolTip().startswith(
-        'Undo Reorder pictures: restore the 5 pictures from ')
+    assert card.thumbs.pictures() == [rels[4]] + rels[:4] and card.version_label.text() == 'v1 / 1'
+    # a deleted picture is a new version: ◀ brings the five back, ▶ goes to v2 again
+    assert editor.pictures.delete([('Mira', rels[2])], ask=False) == 1
+    card = editor._cards['Mira']
+    assert card.version_label.text() == 'v2 / 2' and card.undo_art_btn.isEnabled()
+    assert card.undo_art_btn.toolTip().startswith('Show v1 (First art, 5 pictures')
     card.undo_art_btn.click()
-    assert _order(book) == rels and editor._cards['Mira'].redo_art_btn.isEnabled()
-    editor._cards['Mira'].redo_art_btn.click()
-    assert _order(book) == [rels[4]] + rels[:4]
-    # busy: no drag, no undo
+    card = editor._cards['Mira']
+    assert len(_order(book)) == 5 and card.version_label.text() == 'v1 / 2' and card.redo_art_btn.isEnabled()
+    card.redo_art_btn.click()
+    assert len(_order(book)) == 4 and editor._cards['Mira'].version_label.text() == 'v2 / 2'
+    # busy: no drag, no switching, no Regenerate ▾
     card = editor._cards['Mira']
     card.set_busy(True)
     assert not card.thumbs.dragEnabled() and not card.undo_art_btn.isEnabled()
+    assert not card.versions_btn.isEnabled() and not card.art_versions_btn.isEnabled()
     card.set_busy(False)
 
 
@@ -147,7 +155,7 @@ def test_the_picture_menu_offers_the_sheet_actions(book, monkeypatch):
     assert texts == ['🔍 Open', '✏ Rename image…', '◀ Move left', 'Move right ▶', '🗑 Delete image…']
     assert not next(a for a in menu.actions() if a.text() == '◀ Move left').isEnabled()
     menu.deleteLater()
-    # rename (asked), move, delete (one question), each one step
+    # rename (asked) and move edit the version; delete (one question) is a new one
     from PySide6.QtWidgets import QInputDialog
     monkeypatch.setattr(QInputDialog, 'getText', staticmethod(lambda *a, **k: ('Fight', True)))
     assert ixg.run_picture_action(pictures, 'Mira', battle, 'rename') == 'Fight'
@@ -156,8 +164,9 @@ def test_the_picture_menu_offers_the_sheet_actions(book, monkeypatch):
     assert _order(book) == [own, first, battle, headband, gym]
     assert ixg.run_picture_action(pictures, 'Mira', battle, 'delete') == 1
     refs = core.load_references(str(book))
-    assert battle not in _order(book) and len(refs[core.ART_HISTORY_KEY]['Mira']['undo']) == 3
+    assert battle not in _order(book) and core.art_version_position(refs, 'Mira') == (1, 2)
     assert editor.undo_art('Mira') == core.ART_STEP_DELETE and battle in _order(book)
+    assert core.picture_name(core.load_references(str(book)), battle) == 'Fight'        # the rename stayed
 
 
 # ---------------------------------------------------------------------------------------------
@@ -260,7 +269,8 @@ def test_regenerate_sheet_runs_as_the_cards_job_and_the_viewer_follows_the_new_p
     assert len(fleet.of('image')) == 1
     assert viewer.image.file == order[3] and viewer.windowTitle() == 'Mira — battle gear (4 / 5)'
     card = editor._cards['Mira']
-    assert card.undo_art_btn.isEnabled() and card.undo_art_btn.toolTip().startswith('Undo Regenerate sheet')
+    assert card.undo_art_btn.isEnabled() and card.undo_art_btn.toolTip().startswith('Show v1 (First art')
+    assert card.version_label.text() == 'v2 / 2'
     # Regenerate sheet from…: the chosen sheet becomes the parent
     action = next(a for a in viewer.regenerate_from_menu.actions() if a.text() == 'gym day')
     viewer.regenerate_from_menu.triggered.emit(action)

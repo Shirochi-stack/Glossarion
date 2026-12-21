@@ -134,7 +134,7 @@ fn plan_stagger(last: Option<Instant>, now: Instant, delay: Duration) -> (Durati
 
 /// Pushes the queue timestamp to the end of the call when dropped, so the next call waits the
 /// delay from when this one FINISHED (`_update_stagger_timestamp`).
-struct StaggerGuard {
+pub(crate) struct StaggerGuard {
     scope: String,
 }
 
@@ -164,21 +164,7 @@ async fn wait_api_call_turn(
     ctx: &DispatchContext<'_>,
     delay_range: (f64, f64),
 ) -> Result<StaggerGuard> {
-    let scope = stagger_scope_for(ctx.stage);
-    let delay_secs = draw_delay_secs(delay_range.0, delay_range.1.max(delay_range.0));
-    let wait = if delay_secs > 0.0 && delay_secs.is_finite() {
-        let delay = Duration::from_secs_f64(delay_secs);
-        let mut map = stagger_state()
-            .lock()
-            .map_err(|_| anyhow!("API pacing state poisoned"))?;
-        let now = Instant::now();
-        let (wait, slot) = plan_stagger(map.get(&scope).copied(), now, delay);
-        map.insert(scope.clone(), slot);
-        wait
-    } else {
-        Duration::ZERO
-    };
-    let guard = StaggerGuard { scope };
+    let (guard, wait) = reserve_api_call_turn(ctx.stage, delay_range)?;
     if !wait.is_zero() {
         if let Some(eb) = ctx.bus {
             eb.log_stage(
@@ -201,6 +187,28 @@ async fn wait_api_call_turn(
         }
     }
     Ok(guard)
+}
+
+/// Reserves a call's turn in its stage's queue (the same queue and API call delay as every other
+/// call): how long it must wait before it goes out, and the guard to hold until the call is
+/// finished. Callers outside the completion dispatcher (Interactive Images' picture requests) use it
+/// so their requests keep the API call delay range too.
+pub(crate) fn reserve_api_call_turn(stage: &str, delay_range: (f64, f64)) -> Result<(StaggerGuard, Duration)> {
+    let scope = stagger_scope_for(stage);
+    let delay_secs = draw_delay_secs(delay_range.0, delay_range.1.max(delay_range.0));
+    let wait = if delay_secs > 0.0 && delay_secs.is_finite() {
+        let delay = Duration::from_secs_f64(delay_secs);
+        let mut map = stagger_state()
+            .lock()
+            .map_err(|_| anyhow!("API pacing state poisoned"))?;
+        let now = Instant::now();
+        let (wait, slot) = plan_stagger(map.get(&scope).copied(), now, delay);
+        map.insert(scope.clone(), slot);
+        wait
+    } else {
+        Duration::ZERO
+    };
+    Ok((StaggerGuard { scope }, wait))
 }
 
 /// Resolve a fallback single API key for a provider from `provider_keys`, env vars, or global `api_key`.

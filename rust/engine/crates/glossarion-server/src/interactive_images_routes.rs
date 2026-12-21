@@ -43,6 +43,15 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/generate", post(generate_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
         .route("/api/interactive-images/gallery", post(gallery_route))
+        .route("/api/interactive-images/regenerate-image", post(regenerate_image_route))
+        .route("/api/interactive-images/picture-version", post(picture_version_route))
+        .route("/api/interactive-images/fix-image", post(fix_image_route))
+        .route("/api/interactive-images/fix-presets", get(fix_presets_route))
+        .route("/api/interactive-images/fix-presets/save", post(fix_presets_save_route))
+        .route("/api/interactive-images/fix-presets/delete", post(fix_presets_delete_route))
+        .route("/api/interactive-images/fix-presets/text", post(fix_presets_text_route))
+        .route("/api/interactive-images/fix-presets/reset", post(fix_presets_reset_route))
+        .route("/api/interactive-images/delete-images", post(delete_images_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
         .route("/api/interactive-images/placeholders", get(placeholders_route))
@@ -184,6 +193,47 @@ fn card_pictures(refs: &ii::References, name: &str) -> Vec<Value> {
 
 /// The gallery (PySide6 InteractiveImagesGalleryDialog): the book's chapter pictures, then the
 /// characters' pictures (the Chapter filter's "Reference sheets"), with the filters' choices.
+fn gallery_item_json(i: &art::GalleryImage) -> Value {
+    json!({
+        "id": i.id,
+        "key": i.key,
+        "chapter": i.chapter_number,
+        "index": i.index,
+        "file": i.file,
+        "characters": i.characters,
+        "caption": i.caption(),
+        "kind": i.kind,
+        "label": i.label,
+        "prompt": i.prompt,
+        "version": i.version,
+        "current": i.current,
+        "made": i.made,
+        // a chapter picture's versions (Regenerate image)
+        "picture_version": i.picture_version,
+        "picture_versions": i.versions.max(1),
+    })
+}
+
+/// **View versions** of `name`: every picture of every art version (kind "version", the current one marked), the
+/// gallery's Chapter filter item "<name>: art versions".
+fn versions_gallery_json(out: &Path, refs: &ii::References, name: &str) -> Value {
+    let key = refs.char_key(name);
+    let items = art::gallery_art_versions(out, refs, &key);
+    let (current, count) = refs.art_version_position(&key);
+    json!({
+        "items": items.iter().map(gallery_item_json).collect::<Vec<_>>(),
+        "chapters": [{"key": art::gallery_versions_key(&key), "label": art::gallery_versions_label(&key)}],
+        "characters": [key.clone()],
+        "sheets_key": art::GALLERY_SHEETS_KEY,
+        "sheets_label": art::GALLERY_SHEETS_LABEL,
+        "versions_of": key,
+        "versions_key": art::gallery_versions_key(&key),
+        "version_index": current,
+        "version_count": count,
+        "use_version_label": art::USE_VERSION_LABEL,
+    })
+}
+
 fn gallery_json(out: &Path, refs: &ii::References) -> Value {
     let mut items = art::gallery_images(out);
     items.extend(art::gallery_reference_sheets(out, refs));
@@ -203,23 +253,286 @@ fn gallery_json(out: &Path, refs: &ii::References) -> Value {
         }
     }
     names.sort_by_key(|n| n.to_lowercase());
+    let items: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            let mut v = gallery_item_json(i);
+            // a chapter picture's chapter file (📄 Go to chapter opens it, as PySide6's open_path)
+            if !i.is_sheet() && !i.key.is_empty() && safe_rel(&i.key).is_some() {
+                v["chapter_path"] = json!(out.join(&i.key).to_string_lossy());
+            }
+            v
+        })
+        .collect();
     json!({
-        "items": items.iter().map(|i| json!({
-            "id": i.id,
-            "key": i.key,
-            "chapter": i.chapter_number,
-            "index": i.index,
-            "file": i.file,
-            "characters": i.characters,
-            "caption": i.caption(),
-            "kind": i.kind,
-            "label": i.label,
-            "prompt": i.prompt,
-        })).collect::<Vec<_>>(),
+        "items": items,
         "chapters": chapters,
         "characters": names,
         "sheets_key": art::GALLERY_SHEETS_KEY,
         "sheets_label": art::GALLERY_SHEETS_LABEL,
+        "regenerate_image": {"label": art::REGENERATE_IMAGE_LABEL, "tip": art::REGENERATE_IMAGE_TIP, "gif": art::REGENERATE_IMAGE_GIF},
+        // 🗑 Delete's question for one chapter picture (PySide6 gallery_delete_confirmation)
+        "delete_question": art::gallery_delete_confirmation(1),
+    })
+}
+
+/// A chapter picture's file name from a request (`file`): one file directly in `Interactive_Images/`.
+fn chapter_picture_name(body: &Value) -> Option<String> {
+    let file = body.get("file").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let ok = !file.is_empty() && !file.contains(['/', '\\']) && file != "." && file != "..";
+    ok.then_some(file)
+}
+
+/// The viewer's **🔄 Regenerate image** (`folder`, `file`: a chapter picture): starts the job that draws it again
+/// from its own record; the old picture is kept as a version. Answers with the job (progress, Stop and the end are
+/// those of any job). A GIF is refused.
+async fn regenerate_image_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let Some(file) = chapter_picture_name(&body) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid picture");
+    };
+    if file.to_ascii_lowercase().ends_with(".gif") {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, art::REGENERATE_IMAGE_GIF);
+    }
+    if let Ok((out, _)) = book_output(&st, &folder) {
+        if ii::image_record(&out, &file).0.is_empty() {
+            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "That picture is not one of the book's chapter pictures");
+        }
+    }
+    match st.jobs.submit_regenerate_image_job(folder, file) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// The viewer's **◀ Previous version / Next version ▶** of a chapter picture (`folder`, `file`, `index`): that
+/// version becomes the chapter's picture. Answers `{version, versions}`.
+async fn picture_version_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let Some(file) = chapter_picture_name(&body) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid picture");
+    };
+    let Some(index) = body.get("index").and_then(Value::as_u64).map(|i| i as usize) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A version index is needed");
+    };
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (out, _) = book_output(&st, &folder)?;
+        art::switch_picture_version(&out, &file, index).map_err(|e| e.to_string())?;
+        let (version, versions) = art::picture_version_position(&ii::image_record(&out, &file).1);
+        Ok(json!({"version": version, "versions": versions}))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Switching the version failed"),
+    }
+}
+
+/// The Fix this image window's presets (PySide6 `FixImageDialog`): the built-ins, then yours; the one it opens with.
+fn fix_presets_json(cfg: &Map<String, Value>) -> Value {
+    let presets: Vec<Value> = ii::fix_presets(cfg)
+        .into_iter()
+        .map(|(name, text, builtin)| {
+            // a built-in's own text (Reset to default puts it back) and whether yours differs
+            let default = ii::fix_preset_default(&name);
+            json!({"name": name, "edited": default.is_some_and(|d| d != text), "text": text, "builtin": builtin, "default": default})
+        })
+        .collect();
+    json!({"presets": presets, "last": ii::last_fix_preset(cfg), "reset_label": ii::FIX_RESET_LABEL, "reset_tip": ii::FIX_RESET_TOOLTIP})
+}
+
+/// One setting written, then the presets as they are now (`saved`: the preset's name).
+fn fix_presets_after(st: &AppState, key: &str, value: Value, name: &str) -> Response {
+    let mut updates = Map::new();
+    updates.insert(key.into(), value);
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    let mut out = fix_presets_json(&st.config.get_all().unwrap_or_default());
+    out["saved"] = json!(name);
+    Json(out).into_response()
+}
+
+/// The Fix window's **💾 Save** (`name`, `text`): the text becomes that preset's text (a built-in keeps it as your edit
+/// until Reset to default; one of yours is updated).
+async fn fix_presets_text_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    match ii::set_fix_preset_text(&cfg, name, text) {
+        Ok((key, value)) => fix_presets_after(&st, key, value, name),
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+    }
+}
+
+/// The Fix window's **Reset to default** (`name`: a built-in preset): its own text back.
+async fn fix_presets_reset_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    match ii::reset_fix_preset(&cfg, name) {
+        Some((value, _)) => fix_presets_after(&st, ii::FIX_BUILTIN_OVERRIDES_KEY, value, name),
+        None => err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("'{name}' is not a built-in preset")),
+    }
+}
+
+async fn fix_presets_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(fix_presets_json(&st.config.get_all().unwrap_or_default())).into_response()
+}
+
+/// **💾 Save as preset…** of the Fix window (`name`, `text`): a built-in name, a blank name or an empty text is refused.
+async fn fix_presets_save_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    let (presets, name) = match ii::save_fix_preset(&cfg, name, text) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+    };
+    let mut updates = Map::new();
+    updates.insert(ii::FIX_USER_PRESETS_KEY.into(), presets);
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    let mut out = fix_presets_json(&st.config.get_all().unwrap_or_default());
+    out["saved"] = json!(name);
+    Json(out).into_response()
+}
+
+/// The Fix window's 🗑 (`name`: one of your presets; the last-used choice falls back to the default when it was this).
+async fn fix_presets_delete_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let Some(presets) = ii::delete_fix_preset(&cfg, name) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("'{name}' is not one of your own presets"));
+    };
+    let mut updates = Map::new();
+    updates.insert(ii::FIX_USER_PRESETS_KEY.into(), presets);
+    if cfg.get(ii::FIX_LAST_PRESET_KEY).and_then(Value::as_str) == Some(name) {
+        updates.insert(ii::FIX_LAST_PRESET_KEY.into(), Value::Null);
+    }
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    Json(fix_presets_json(&st.config.get_all().unwrap_or_default())).into_response()
+}
+
+/// The Fix window's **🛠 Fix** (`folder`, `file`: a chapter picture, `prompt`: the text as the user left it, `preset`:
+/// remembered as the last one used): starts the job that sends the picture back to the image model and replaces it.
+/// Answers with the job (progress, Stop and the end are those of any job). A GIF and an empty text are refused.
+async fn fix_image_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let Some(file) = chapter_picture_name(&body) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid picture");
+    };
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+    if prompt.trim().is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Write what to fix first.");
+    }
+    if file.to_ascii_lowercase().ends_with(".gif") {
+        return err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a GIF is made by the video model and cannot be fixed with the image model; rebuild its chapter",
+        );
+    }
+    if let Ok((out, _)) = book_output(&st, &folder) {
+        if ii::image_record(&out, &file).0.is_empty() {
+            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "That picture is not one of the book's chapter pictures");
+        }
+    }
+    let preset = body.get("preset").and_then(Value::as_str).unwrap_or("").to_string();
+    let info = match st.jobs.submit_fix_image_job(folder, file, prompt.clone()) {
+        Ok(info) => info,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e.to_string()),
+    };
+    // the last preset used, and (PySide6's Fix) the preset keeps the text it was fixed with (a built-in as your edit)
+    let cfg = st.config.get_all().unwrap_or_default();
+    let mut updates = Map::new();
+    if !preset.is_empty() && cfg.get(ii::FIX_LAST_PRESET_KEY).and_then(Value::as_str) != Some(preset.as_str()) {
+        updates.insert(ii::FIX_LAST_PRESET_KEY.into(), json!(preset));
+    }
+    if let Ok((key, value)) = ii::set_fix_preset_text(&cfg, &preset, &prompt) {
+        if cfg.get(key) != Some(&value) && !(value.is_null() && cfg.get(key).is_none()) {
+            updates.insert(key.into(), value);
+        }
+    }
+    if !updates.is_empty() {
+        let _ = st.config.patch(&updates);
+    }
+    Json(info).into_response()
+}
+
+/// The chapter pictures of a Delete request (`items`: `[{key, file}]`): one file directly in `Interactive_Images/`
+/// and a chapter file name each.
+fn delete_items(body: &Value) -> Vec<(String, String)> {
+    body.get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let key = item.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let file = chapter_picture_name(item)?;
+            let key_ok = !key.is_empty() && safe_rel(&key).is_some_and(|p| p.components().count() == 1);
+            key_ok.then_some((key, file))
+        })
+        .collect()
+}
+
+/// The gallery's **🗑 Delete** of chapter pictures (`folder`, `items`: `[{key, file}]`; PySide6
+/// `delete_gallery_images`): their figures leave the chapter files (text-checked), the files, their progress records
+/// and their versions are deleted. Answers `{deleted, chapters, skipped: [{file, reason}]}`.
+async fn delete_images_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let items = delete_items(&body);
+    if items.is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "No chapter picture to delete");
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (out, _) = book_output(&st, &folder)?;
+        let chapter_dir = out.clone();
+        let result = art::delete_gallery_images(&out, &items, &|key: &str| chapter_dir.join(key));
+        Ok(delete_result_json(&result))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Deleting the images failed"),
+    }
+}
+
+fn delete_result_json(result: &art::GalleryDeleteResult) -> Value {
+    json!({
+        "deleted": result.deleted,
+        "chapters": result.chapters,
+        "skipped": result.skipped.iter().map(|(file, reason)| json!({"file": file, "reason": reason})).collect::<Vec<_>>(),
     })
 }
 
@@ -283,6 +596,12 @@ fn references_json(
                 "can_redo": refs.can_redo_art(&name),
                 "undo_tip": refs.art_undo_tooltip(&name, None),
                 "redo_tip": refs.art_redo_tooltip(&name, None),
+                // ◀ Previous version / Next version ▶, the card's "v2 / 5" and their tooltips
+                "version_text": refs.art_version_text(&name),
+                "version_index": refs.art_version_position(&name).0,
+                "version_count": refs.art_version_position(&name).1,
+                "previous_version_tip": refs.art_version_tooltip(&name, -1, None),
+                "next_version_tip": refs.art_version_tooltip(&name, 1, None),
                 // Add additional art: shown with drawn art; the sheets it would draw for each
                 // Reference sheets per character value (index 0 = 1 sheet), so the card follows
                 // the setting as it is changed
@@ -311,6 +630,10 @@ fn references_json(
         .collect();
     let style_book = ii::book_style_image(out, refs, Some(source))
         .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
+    // Generated image: the picture it uses, inside Interactive_Images/ (as the generated pictures' list gives them)
+    let folder = ii::interactive_dir(out);
+    let style_generated = ii::generated_style_image(out, refs)
+        .map(|p| p.strip_prefix(&folder).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
     // Pick characters (PySide6 / Flet): every glossary entry of any type, ticked when it gets a
     // profile and art now (the pick, or the filter and Max characters)
     // and the glossary gender of each (PySide6 entry_genders: '' = unknown)
@@ -338,11 +661,82 @@ fn references_json(
         "style": refs.style,
         "book_images": books,
         "style_book": style_book,
+        "style_generated": style_generated,
+        "style_generated_none": ii::STYLE_GENERATED_NONE,
         "style_reference": s.style_reference,
         "style_reference_label": ii::style_reference_label(&s.style_reference),
         "style_reference_options": ii::STYLE_REFERENCE_OPTIONS.iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
         "style_reference_hint": ii::STYLE_REFERENCE_HINT,
+        // Replace art ▾: Your own image… / From the book's images… / From generated images…; a choice with no
+        // pictures is greyed out and the note says why
+        "replace_art": {
+            "choices": art::REPLACE_ART_CHOICES.iter().map(|(v, l, tip)| json!({"value": v, "label": l, "tip": tip})).collect::<Vec<_>>(),
+            "has_book": !ii::book_images(out, Some(source)).is_empty(),
+            "has_generated": !art::generated_pictures(out, refs).is_empty(),
+            // From generated images…'s picker: each picture (inside Interactive_Images/) and its caption
+            "generated": art::generated_pictures(out, refs).iter().map(|i| json!({"rel": i.file, "caption": i.caption()})).collect::<Vec<_>>(),
+            "picker_titles": {"book": art::REPLACE_ART_PICKER_BOOK, "generated": art::REPLACE_ART_PICKER_GENERATED},
+            "note": art::replace_art_note(&replace_art_empty(out, source, refs)),
+        },
     })
+}
+
+/// The Replace art choices with no pictures to pick (the book's, the generated ones).
+fn replace_art_empty(out: &Path, source: &Path, refs: &ii::References) -> Vec<&'static str> {
+    let mut empty = Vec::new();
+    if ii::book_images(out, Some(source)).is_empty() {
+        empty.push(art::REPLACE_ART_BOOK);
+    }
+    if art::generated_pictures(out, refs).is_empty() {
+        empty.push(art::REPLACE_ART_GENERATED);
+    }
+    empty
+}
+
+/// **Replace art** (`name`, `source`: own | book | generated; `paths` for own, `rels` for the others): the pictures
+/// are checked (a book picture is one of [`ii::book_images`], relative to the output folder; a generated one is one
+/// of [`art::generated_pictures`], relative to `Interactive_Images/`), copied in as the character's own pictures,
+/// and the drawn ones go to the art history: one new version.
+fn replace_art_edit(out: &Path, source: &Path, refs: &mut ii::References, body: &Value) -> Result<(), String> {
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return Err("A character name is needed".into());
+    }
+    let list = |k: &str| -> Vec<String> {
+        body.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+    };
+    let paths: Vec<PathBuf> = match body.get("source").and_then(Value::as_str).unwrap_or("") {
+        art::REPLACE_ART_OWN => list("paths").into_iter().map(PathBuf::from).collect(),
+        art::REPLACE_ART_BOOK => {
+            let books = ii::book_images(out, Some(source));
+            list("rels")
+                .iter()
+                .map(|rel| {
+                    let full = out.join(safe_rel(rel).ok_or("Invalid picture")?);
+                    if books.contains(&full) { Ok(full) } else { Err("That picture is not one of the book's own pictures".to_string()) }
+                })
+                .collect::<Result<_, String>>()?
+        }
+        art::REPLACE_ART_GENERATED => {
+            let made: HashSet<String> = art::generated_pictures(out, refs).into_iter().map(|i| i.file).collect();
+            list("rels")
+                .iter()
+                .map(|rel| {
+                    safe_rel(rel).ok_or("Invalid picture")?;
+                    if made.contains(rel) { Ok(ii::interactive_dir(out).join(rel)) } else { Err("That picture is not one of the generated images".to_string()) }
+                })
+                .collect::<Result<_, String>>()?
+        }
+        _ => return Err("The source is own, book or generated".into()),
+    };
+    if paths.is_empty() {
+        return Err("No picture chosen".into());
+    }
+    let (added, errors) = refs.replace_art(out, &name, &paths);
+    if added.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(())
 }
 
 async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -410,7 +804,7 @@ async fn pick_frequency_route(State(st): State<AppState>, headers: HeaderMap, Js
 }
 
 /// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
-/// remove_character, set_style_book, set_pick, clear_pick, set_narrator, clear_not_visible, set_priority, and the art
+/// remove_character, set_style_book, set_style_generated, set_pick, clear_pick, set_narrator, clear_not_visible, set_priority, and the art
 /// edits of [`art_edit`]). Answers with the references after the edit.
 async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
@@ -468,6 +862,16 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 }
                 ii::set_book_style_image(&out, &mut refs, &full);
             }
+            "set_style_generated" => {
+                // `rel`: one of the generated pictures (inside Interactive_Images/), stored relative to the output folder
+                let rel = text("rel");
+                let rel_path = safe_rel(&rel).ok_or("Invalid picture")?;
+                let full = ii::interactive_dir(&out).join(rel_path);
+                if !ii::generated_style_images(&out, &refs).iter().any(|p| *p == full) {
+                    return Err("That picture is not one of the book's generated pictures".into());
+                }
+                refs.style_generated = Some(ii::style_generated_rel(&out, &full));
+            }
             "set_pick" => {
                 // the Pick characters list saved: the ticked names, plus earlier picks no longer in the glossary
                 let ticked: Vec<String> = body
@@ -493,6 +897,7 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 let value = body.get("value").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
                 refs.set_character_priority(&who, value);
             }
+            "replace_art" => replace_art_edit(&out, &source, &mut refs, &body)?,
             other => art_edit(&out, &mut refs, other, &body)?,
         }
         refs.save(&out).map_err(|e| e.to_string())?;
@@ -523,7 +928,8 @@ fn card_picture(refs: &ii::References, body: &Value, name_key: &str, rel_key: &s
 /// The art edits of a card, the viewer and the gallery, each one art undo step (PySide6 card
 /// picture menu): delete_picture (`name`, `rel`, or `pictures`: `[{name, rel}]` from the gallery),
 /// rename_picture (`text`; '' restores the label), move_picture (`delta` -1 / +1), set_picture_order
-/// (`rels`, a drag), undo_art and redo_art.
+/// (`rels`, a drag), undo_art and redo_art; and the versions: previous_version, next_version and use_version
+/// (`index`, from the versions gallery). A rename or a reorder edits the current version.
 fn art_edit(out: &Path, refs: &mut ii::References, action: &str, body: &Value) -> Result<(), String> {
     match action {
         "delete_picture" => {
@@ -570,6 +976,32 @@ fn art_edit(out: &Path, refs: &mut ii::References, action: &str, body: &Value) -
                 return Err(if action == "undo_art" { "Nothing to undo" } else { "Nothing to redo" }.into());
             }
         }
+        "previous_version" | "next_version" | "use_version" => {
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Err("A character name is needed".into());
+            }
+            let changed = match action {
+                "previous_version" => refs.previous_art_version(out, &name),
+                "next_version" => refs.next_art_version(out, &name),
+                _ => {
+                    let index = body.get("index").and_then(Value::as_u64).ok_or("A version number is needed")? as usize;
+                    let (current, count) = refs.art_version_position(&name);
+                    if index >= count {
+                        return Err("No such version".into());
+                    }
+                    index == current || refs.switch_art_version(out, &name, index)
+                }
+            };
+            if !changed {
+                return Err(match action {
+                    "previous_version" => "This is the first version",
+                    "next_version" => "This is the last version",
+                    _ => "That version could not be shown",
+                }
+                .into());
+            }
+        }
         other => return Err(format!("Unknown action '{other}'")),
     }
     Ok(())
@@ -608,16 +1040,23 @@ async fn regenerate_sheet_route(State(st): State<AppState>, headers: HeaderMap, 
     }
 }
 
-/// The gallery's pictures (`folder`): the chapter pictures and the characters' pictures.
+/// The gallery's pictures (`folder`): the chapter pictures and the characters' pictures; with `versions_of` (View
+/// versions) the pictures of every art version of that character.
 async fn gallery_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let versions_of = body.get("versions_of").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(String::from);
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let (out, _) = book_output(&st2, &folder)?;
-        Ok(gallery_json(&out, &ii::References::load(&out)))
+        let refs = ii::References::load(&out);
+        // View versions: one character's art versions only
+        match versions_of.as_deref() {
+            Some(name) => Ok(versions_gallery_json(&out, &refs, name)),
+            None => Ok(gallery_json(&out, &refs)),
+        }
     })
     .await;
     match res {
@@ -665,7 +1104,9 @@ async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(bod
     if names.is_empty() {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
     }
-    match st.jobs.submit_card_references_job(folder, names, step) {
+    // Regenerate art ▾: how many versions to draw (1 = Regenerate art as before)
+    let versions = body.get("versions").and_then(Value::as_u64).unwrap_or(1).clamp(1, art::MAX_REGENERATE_VERSIONS as u64) as usize;
+    match st.jobs.submit_card_references_job(folder, names, step, versions) {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
     }
@@ -702,8 +1143,12 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
         Ok(v) => v,
         Err(e) => return err_resp(StatusCode::NOT_FOUND, e),
     };
+    let version_of = q.get("version_of").map(|n| n.trim()).filter(|n| !n.is_empty());
     let full = if q.get("book").map(|v| v == "1").unwrap_or(false) {
         out.join(rel_path)
+    } else if let Some(name) = version_of {
+        // a picture of one of the character's art versions: the card's file or the art history folder's
+        art::version_picture_path(&out, name, &rel)
     } else {
         ii::interactive_dir(&out).join(rel_path)
     };
@@ -1061,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn the_art_edits_are_undoable_steps_and_the_card_lists_its_pictures_in_order() {
+    fn the_art_edits_make_versions_and_the_card_lists_its_pictures_in_order() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path();
         let profile = r#"{"appearance": {"hair": "silver"}, "outfits": [{"name": "uniform", "clothes": "blazer", "shoes": "", "accessories": ["headband"], "when": ""}, {"name": "armour", "clothes": "plate", "shoes": "", "accessories": [], "when": ""}], "accessories": [{"item": "headband", "worn_on": "head", "when": ""}], "comment": ""}"#;
@@ -1087,19 +1532,39 @@ mod tests {
         assert_eq!(pics[0]["can_left"], false);
         assert_eq!(pics[2]["can_right"], false);
         assert_eq!(pics[1]["parent"], rels[0].as_str());
-        // the dragged order, then a delete from the gallery: every edit one undo step
+        // a rename and a reorder edit the current version: still one version
+        assert_eq!(card["version_text"], "v1 / 1");
+        assert_eq!(card["previous_version_tip"], "This is the first version");
+        // the dragged order (in place), then a delete from the gallery: a new version
         art_edit(out, &mut refs, "set_picture_order", &json!({"name": "Mira", "rels": [rels[1], rels[0]]})).unwrap();
         art_edit(out, &mut refs, "delete_picture", &json!({"pictures": [{"name": "Mira", "rel": rels[0]}]})).unwrap();
         assert_eq!(refs.character_pictures("Mira").len(), 2);
-        assert!(card["undo_tip"].as_str().unwrap().starts_with("Undo Reorder pictures: restore the 3 sheets from "));
-        for _ in 0..4 {
-            art_edit(out, &mut refs, "undo_art", &json!({"name": "Mira"})).unwrap();
-        }
-        assert_eq!(refs.character_pictures("Mira").into_iter().map(|(r, _)| r).collect::<Vec<_>>(), rels);
-        assert!(refs.picture_name(&rels[2]).is_empty());
-        assert_eq!(art_edit(out, &mut refs, "undo_art", &json!({"name": "Mira"})), Err("Nothing to undo".into()));
-        art_edit(out, &mut refs, "redo_art", &json!({"name": "Mira"})).unwrap();
+        let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
+        let card = v["characters"][0].clone();
+        assert_eq!((card["version_text"].as_str(), card["version_index"].as_u64(), card["version_count"].as_u64()), (Some("v2 / 2"), Some(1), Some(2)));
+        assert!(card["previous_version_tip"].as_str().unwrap().starts_with("Show v1 (First art, 3 sheets"), "{}", card["previous_version_tip"]);
+        assert_eq!(card["next_version_tip"], "This is the last version");
+        assert_eq!(art_edit(out, &mut refs, "next_version", &json!({"name": "Mira"})), Err("This is the last version".into()));
+        art_edit(out, &mut refs, "previous_version", &json!({"name": "Mira"})).unwrap();
+        assert_eq!(refs.character_pictures("Mira").len(), 3);
         assert_eq!(refs.picture_name(&rels[2]), "Plate");
+        assert_eq!(art_edit(out, &mut refs, "previous_version", &json!({"name": "Mira"})), Err("This is the first version".into()));
+        art_edit(out, &mut refs, "use_version", &json!({"name": "Mira", "index": 1})).unwrap();
+        assert_eq!(refs.character_pictures("Mira").len(), 2);
+        assert_eq!(art_edit(out, &mut refs, "use_version", &json!({"name": "Mira", "index": 5})), Err("No such version".into()));
+        art_edit(out, &mut refs, "next_version", &json!({"name": "Mira"})).unwrap_err();
+        art_edit(out, &mut refs, "use_version", &json!({"name": "Mira", "index": 0})).unwrap();
+        // View versions: every picture of both versions, the current one marked, served from the history folder too
+        let vg = versions_gallery_json(out, &refs, "mira");
+        let items = vg["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3 + 2);
+        assert!(items.iter().all(|i| i["kind"] == "version" && i["key"] == "__versions__|Mira"));
+        assert_eq!(items.iter().filter(|i| i["current"] == true).count(), 3);
+        assert_eq!(vg["chapters"][0]["label"], "Mira: art versions");
+        assert_eq!((vg["version_index"].as_u64(), vg["version_count"].as_u64()), (Some(0), Some(2)));
+        for i in items {
+            assert!(art::version_picture_path(out, "Mira", i["file"].as_str().unwrap()).is_file());
+        }
         // a picture of another card, or outside the folder, is refused
         assert!(art_edit(out, &mut refs, "delete_picture", &json!({"name": "Tomas", "rel": rels[1]})).is_err());
         assert!(art_edit(out, &mut refs, "rename_picture", &json!({"name": "Mira", "rel": "../x.png", "text": "x"})).is_err());
@@ -1107,9 +1572,223 @@ mod tests {
         let g = gallery_json(out, &refs);
         assert_eq!(g["items"].as_array().unwrap().len(), 3);
         assert!(g["items"].as_array().unwrap().iter().all(|i| i["kind"] == "sheet" && i["key"] == art::GALLERY_SHEETS_KEY));
-        assert_eq!(g["items"][2]["caption"], "Mira (Plate)");
+        assert!(g["items"].as_array().unwrap().iter().any(|i| i["caption"] == "Mira (Plate)"));
         assert_eq!(g["characters"], json!(["Mira"]));
         assert_eq!(g["chapters"], json!([]));
+    }
+
+    #[test]
+    fn replace_art_takes_checked_pictures_and_retires_the_drawn_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let source = out.join("book.epub");
+        let mut refs = ii::References::default();
+        refs.set_profile("Mira", "Silver hair.");
+        let drawn = refs.add_generated_image(out, "Mira", &png(), "png").unwrap();
+        // no book pictures, one generated (the drawn sheet): the book choice is greyed out and the note says why
+        let v = references_json(out, &source, &refs, &Map::new(), &[]);
+        assert_eq!(v["replace_art"]["has_book"], false);
+        assert_eq!(v["replace_art"]["has_generated"], true);
+        assert_eq!(v["replace_art"]["generated"][0]["rel"], drawn.as_str());
+        assert_eq!(v["replace_art"]["note"], "This book has no pictures of its own");
+        assert_eq!(v["replace_art"]["choices"].as_array().unwrap().len(), 3);
+        // a picture that is not one of the generated ones, or a bad source, is refused
+        let bad = json!({"name": "Mira", "source": "generated", "rels": ["references/other.png"]});
+        assert!(replace_art_edit(out, &source, &mut refs, &bad).is_err());
+        assert!(replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "book", "rels": ["../x.png"]})).is_err());
+        assert!(replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "web", "rels": [drawn]})).is_err());
+        // the drawn sheet picked: copied in as Mira's own picture, the drawn one goes to the history
+        replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "generated", "rels": [drawn]})).unwrap();
+        let (user, now_drawn) = refs.character_images("Mira");
+        assert_eq!((user.len(), now_drawn.len()), (1, 0));
+        assert_eq!(refs.art_version_text("Mira"), "v2 / 2");
+        // a book picture (relative to the output folder)
+        std::fs::create_dir_all(out.join("images")).unwrap();
+        std::fs::write(out.join("images").join("cover.png"), png()).unwrap();
+        let books = ii::book_images(out, Some(&source));
+        if let Some(first) = books.first() {
+            let rel = first.strip_prefix(out).unwrap().to_string_lossy().replace('\\', "/");
+            replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "book", "rels": [rel]})).unwrap();
+            assert_eq!(refs.character_images("Mira").0.len(), 2);
+        }
+    }
+
+    fn png() -> Vec<u8> {
+        // the PNG signature: what the picture check reads
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0; 16]);
+        bytes
+    }
+
+    #[test]
+    fn the_gallery_gives_a_chapter_pictures_versions_and_switching_one_copies_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = ii::interactive_dir(out);
+        std::fs::create_dir_all(folder.join(art::PICTURE_VERSIONS_FOLDER)).unwrap();
+        let mut one = png();
+        one.extend_from_slice(b"one");
+        let mut two = png();
+        two.extend_from_slice(b"two");
+        std::fs::write(folder.join("ch1_img1.png"), &two).unwrap();
+        std::fs::write(folder.join("picture_versions/ch1_img1_v1.png"), &one).unwrap();
+        std::fs::write(folder.join("picture_versions/ch1_img1_v2.png"), &two).unwrap();
+        let progress = json!({"chapters": {"ch1": {"chapter": 1, "images": [{"file": "ch1_img1.png", "status": "completed",
+            "prompt": "p", "version": 1, "versions": [
+                {"file": "picture_versions/ch1_img1_v1.png", "made": art::PICTURE_MADE_FIRST, "made_time": "2026-12-21T10:00:00"},
+                {"file": "picture_versions/ch1_img1_v2.png", "made": art::PICTURE_MADE_REGENERATE, "made_time": "2026-12-21T10:05:00"}]}]}}});
+        std::fs::write(ii::progress_path(out), progress.to_string()).unwrap();
+        let g = gallery_json(out, &ii::References::default());
+        let item = &g["items"][0];
+        assert_eq!((item["picture_version"].as_u64(), item["picture_versions"].as_u64()), (Some(1), Some(2)));
+        assert!(item["version"].is_null(), "not an art version tile");
+        assert_eq!(g["regenerate_image"]["label"], "🔄 Regenerate image");
+        assert_eq!(
+            g["regenerate_image"]["tip"],
+            "Draw this picture again from its own prompt, ratio and reference images; the old picture is kept as a version"
+        );
+        art::switch_picture_version(out, "ch1_img1.png", 0).unwrap();
+        assert_eq!(std::fs::read(folder.join("ch1_img1.png")).unwrap(), one);
+        assert_eq!(gallery_json(out, &ii::References::default())["items"][0]["picture_version"], 0);
+        // only a file directly in Interactive_Images/
+        assert_eq!(chapter_picture_name(&json!({"file": "ch1_img1.png"})).as_deref(), Some("ch1_img1.png"));
+        assert!(chapter_picture_name(&json!({"file": "../x.png"})).is_none());
+        assert!(chapter_picture_name(&json!({"file": "references/m.png"})).is_none());
+    }
+
+    #[test]
+    fn delete_removes_the_picture_its_figure_its_record_and_its_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = ii::interactive_dir(out);
+        std::fs::create_dir_all(folder.join(art::PICTURE_VERSIONS_FOLDER)).unwrap();
+        for f in ["ch1_img1.png", "ch1_img2.png", "picture_versions/ch1_img1_v1.png", "picture_versions/ch1_img1_v2.png"] {
+            std::fs::write(folder.join(f), png()).unwrap();
+        }
+        let chapter = "<html><body><p>One.</p><figure data-glx=\"img\"><img src=\"Interactive_Images/ch1_img1.png\" alt=\"\"/></figure><p>Two.</p><figure data-glx=\"img\"><img src=\"Interactive_Images/ch1_img2.png\" alt=\"\"/></figure></body></html>";
+        std::fs::write(out.join("response_001.html"), chapter).unwrap();
+        let progress = json!({"chapters": {"response_001.html": {"chapter": 1, "classes": [], "images": [
+            {"file": "ch1_img1.png", "status": "completed", "prompt": "p", "version": 1, "versions": [
+                {"file": "picture_versions/ch1_img1_v1.png", "made": art::PICTURE_MADE_FIRST, "made_time": ""},
+                {"file": "picture_versions/ch1_img1_v2.png", "made": art::PICTURE_MADE_REGENERATE, "made_time": ""}]},
+            {"file": "ch1_img2.png", "status": "completed", "prompt": "q"}]}}});
+        std::fs::write(ii::progress_path(out), progress.to_string()).unwrap();
+        // the gallery: Go to chapter's file and the Delete question
+        let g = gallery_json(out, &ii::References::default());
+        assert_eq!(g["items"][0]["chapter_path"], json!(out.join("response_001.html").to_string_lossy()));
+        assert_eq!(
+            g["delete_question"],
+            "Delete 1 image(s)?\nThe image files are deleted and their figures are removed from the chapter files (the text stays as it is)."
+        );
+        // the request: a chapter file name and a picture directly in Interactive_Images/ only
+        let items = delete_items(&json!({"items": [
+            {"key": "response_001.html", "file": "ch1_img1.png"},
+            {"key": "../x.html", "file": "ch1_img2.png"},
+            {"key": "response_001.html", "file": "../ch1_img2.png"}]}));
+        assert_eq!(items, vec![("response_001.html".to_string(), "ch1_img1.png".to_string())]);
+        let result = art::delete_gallery_images(out, &items, &|key: &str| out.join(key));
+        assert_eq!(delete_result_json(&result), json!({"deleted": 1, "chapters": 1, "skipped": []}));
+        let html = std::fs::read_to_string(out.join("response_001.html")).unwrap();
+        assert!(!html.contains("ch1_img1.png") && html.contains("ch1_img2.png") && html.contains("One.") && html.contains("Two."));
+        assert!(!folder.join("ch1_img1.png").exists() && folder.join("ch1_img2.png").exists());
+        assert!(!folder.join("picture_versions/ch1_img1_v1.png").exists() && !folder.join("picture_versions/ch1_img1_v2.png").exists());
+        let left = gallery_json(out, &ii::References::default());
+        assert_eq!(left["items"].as_array().unwrap().len(), 1);
+        assert_eq!(left["items"][0]["file"], "ch1_img2.png");
+        // the last picture of a chapter with no classes: its entry goes (the chapter shows as not built)
+        let result = art::delete_gallery_images(out, &[("response_001.html".into(), "ch1_img2.png".into())], &|key: &str| out.join(key));
+        assert_eq!(result.deleted, 1);
+        let data: Value = serde_json::from_str(&std::fs::read_to_string(ii::progress_path(out)).unwrap()).unwrap();
+        assert!(data["chapters"].get("response_001.html").is_none());
+    }
+
+    #[test]
+    fn the_fix_window_lists_the_built_in_presets_first_then_yours() {
+        let mut cfg = Map::new();
+        let v = fix_presets_json(&cfg);
+        let presets = v["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 7);
+        assert_eq!(presets[0]["name"], "Find and fix mistakes");
+        assert_eq!(presets[0]["builtin"], true);
+        assert_eq!(v["last"], "Find and fix mistakes");
+        let (stored, name) = ii::save_fix_preset(&cfg, "  my   fix ", "Fix the sword.").unwrap();
+        assert_eq!(name, "my fix");
+        cfg.insert(ii::FIX_USER_PRESETS_KEY.into(), stored);
+        cfg.insert(ii::FIX_LAST_PRESET_KEY.into(), json!("my fix"));
+        let v = fix_presets_json(&cfg);
+        assert_eq!(v["presets"][7], json!({"name": "my fix", "text": "Fix the sword.", "builtin": false, "default": null, "edited": false}));
+        assert_eq!(v["last"], "my fix");
+        assert_eq!(ii::save_fix_preset(&cfg, "Hands and fingers", "x").unwrap_err(), "'Hands and fingers' is a built-in preset; save your text under another name");
+        assert_eq!(ii::save_fix_preset(&cfg, " ", "x").unwrap_err(), "A preset needs a name");
+        assert_eq!(ii::save_fix_preset(&cfg, "a", " ").unwrap_err(), "The preset text is empty");
+        assert!(ii::delete_fix_preset(&cfg, "Hands and fingers").is_none());
+        cfg.insert(ii::FIX_USER_PRESETS_KEY.into(), ii::delete_fix_preset(&cfg, "my fix").unwrap());
+        assert_eq!(fix_presets_json(&cfg)["presets"].as_array().unwrap().len(), 7);
+        assert_eq!(fix_presets_json(&cfg)["last"], "Find and fix mistakes");
+    }
+
+    #[test]
+    fn a_built_in_fix_preset_is_edited_in_place_and_reset_to_default() {
+        let mut cfg = Map::new();
+        let default = "Fix the hands: each hand has five fingers and a natural shape. Keep everything else the same.";
+        let v = fix_presets_json(&cfg);
+        assert_eq!(v["presets"][1], json!({"name": "Hands and fingers", "text": default, "builtin": true, "default": default, "edited": false}));
+        assert_eq!((v["reset_label"].as_str(), v["reset_tip"].as_str()), (Some("Reset to default"), Some("Put this built-in preset's own text back")));
+        // 💾 Save on a built-in: your text under its own name, in PySide6's setting and shape
+        let (key, value) = ii::set_fix_preset_text(&cfg, "Hands and fingers", "Five fingers on each hand.").unwrap();
+        assert_eq!(key, "interactive_images_fix_builtin_overrides");
+        assert_eq!(value, json!({"Hands and fingers": "Five fingers on each hand."}));
+        cfg.insert(key.into(), value);
+        let v = fix_presets_json(&cfg);
+        assert_eq!(v["presets"][1]["text"], "Five fingers on each hand.");
+        assert_eq!(v["presets"][1]["edited"], true);
+        assert_eq!(v["presets"][1]["default"], default);
+        assert_eq!(v["presets"][3]["edited"], false, "the others follow the built-in texts");
+        assert_eq!(v["presets"].as_array().unwrap().len(), 7, "still a built-in, not a copy");
+        // a PySide6 config with a stray name or a non-text value: ignored
+        let mut odd = cfg.clone();
+        odd.insert(ii::FIX_BUILTIN_OVERRIDES_KEY.into(), json!({"Gone": "x", "Face and eyes": 3, "Hands and fingers": "Mine."}));
+        assert_eq!(Value::Object(ii::fix_builtin_overrides(&odd)), json!({"Hands and fingers": "Mine."}));
+        // Reset to default: the edit is gone (Null once none is left: PySide6 drops the key)
+        let (value, text) = ii::reset_fix_preset(&cfg, "Hands and fingers").unwrap();
+        assert_eq!((value.clone(), text), (Value::Null, default));
+        cfg.insert(ii::FIX_BUILTIN_OVERRIDES_KEY.into(), value);
+        assert_eq!(fix_presets_json(&cfg)["presets"][1]["text"], default);
+        assert!(ii::reset_fix_preset(&cfg, "mine").is_none());
+        // the built-in text typed back drops the edit; empty text and unknown names are refused; yours is updated
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Hands and fingers", default).unwrap().1, Value::Null);
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Hands and fingers", " ").unwrap_err(), "The preset text is empty");
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Nobody", "x").unwrap_err(), "'Nobody' is not a preset");
+        let (stored, _) = ii::save_fix_preset(&cfg, "Mine", "One.").unwrap();
+        cfg.insert(ii::FIX_USER_PRESETS_KEY.into(), stored);
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Mine", "Two.").unwrap(), ("interactive_images_fix_user_presets", json!({"Mine": "Two."})));
+    }
+
+    #[test]
+    fn the_style_choices_list_generated_image_with_its_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let mut refs = ii::References::default();
+        let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
+        let labels: Vec<&str> = v["style_reference_options"].as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect();
+        assert_eq!(labels[4..], ["Book's own image", "Generated image", "Your own image"]);
+        assert!(v["style_generated"].is_null(), "no generated pictures");
+        assert_eq!(v["style_generated_none"], "This book has no generated images");
+        let folder = ii::interactive_dir(out);
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["Glossarion_ch001_1.png", "Glossarion_ch002_1.png"] {
+            std::fs::write(folder.join(f), png()).unwrap();
+        }
+        let progress = json!({"chapters": {
+            "ch1": {"chapter": 1, "images": [{"file": "Glossarion_ch001_1.png", "status": "completed"}]},
+            "ch2": {"chapter": 2, "images": [{"file": "Glossarion_ch002_1.png", "status": "completed"}]}}});
+        std::fs::write(ii::progress_path(out), progress.to_string()).unwrap();
+        // nothing picked: the first; picked: that one (stored relative to the output folder)
+        assert_eq!(references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[])["style_generated"], "Glossarion_ch001_1.png");
+        refs.style_generated = Some("Interactive_Images/Glossarion_ch002_1.png".into());
+        let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
+        assert_eq!(v["style_generated"], "Glossarion_ch002_1.png");
+        assert_eq!(v["replace_art"]["generated"].as_array().unwrap().len(), 2, "the picker's list");
     }
 
     #[test]

@@ -48,6 +48,8 @@ export interface PictureAction {
   title?: string;
   danger?: boolean;
   items?: Array<{ label: string; onClick: () => void }>;
+  /** Plain text among the buttons (a chapter picture's "v2 / 3"). */
+  text?: boolean;
 }
 
 const BTN =
@@ -77,7 +79,7 @@ function SubmenuButton({ action }: { action: PictureAction }) {
   );
 }
 
-export function PictureViewer({ items, index, onIndex, onGroup, actions = [], onKey, paused = false, onClose }: {
+export function PictureViewer({ items, index, onIndex, onGroup, actions = [], onKey, paused = false, status = "", onClose }: {
   items: ViewerItem[];
   index: number;
   onIndex: (index: number) => void;
@@ -89,6 +91,8 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
   onKey?: (e: KeyboardEvent) => boolean;
   /** A dialog is open over the viewer: its keys are left alone. */
   paused?: boolean;
+  /** What the current picture's job is doing (🔄 Regenerate image: "Drawing this picture again…"). */
+  status?: string;
   onClose: () => void;
 }) {
   const item = items[Math.min(Math.max(index, 0), items.length - 1)];
@@ -210,7 +214,9 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
         <button type="button" className={BTN} title="Fit the window (0 or double-click)" onClick={() => setZoom(null)}>Fit</button>
         <button type="button" className={BTN} title="Actual size (1)" onClick={() => setZoom(1)}>100%</button>
         {actions.length > 0 && <span className="mx-1 h-4 w-px bg-[var(--hairline)]" />}
-        {actions.map((a) => a.items
+        {actions.map((a) => a.text
+          ? <span key={a.label} className="px-1 text-[12px] text-muted" title={a.title} data-testid="viewer-action-text">{a.label}</span>
+          : a.items
           ? <SubmenuButton key={a.label} action={a} />
           : (
             <button key={a.label} type="button" className={`${BTN}${a.danger ? " text-danger" : ""}`} disabled={a.disabled} title={a.title}
@@ -218,6 +224,14 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
               {a.label}
             </button>
           ))}
+        {status && (
+          <span className="ml-1 flex items-center gap-1.5 text-[12px] font-medium text-accent" role="status" data-testid="viewer-status">
+            <span className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden />
+            {status}
+          </span>
+        )}
+        {/* PySide6's viewer ends its buttons with Close */}
+        <button type="button" className={`${BTN} ml-auto`} title="Close (Esc)" onClick={onClose}>Close</button>
       </div>
       <div className="mt-1.5 text-[11px] text-muted" data-testid="viewer-hint">{VIEWER_HINT}</div>
     </Modal>
