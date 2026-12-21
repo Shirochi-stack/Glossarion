@@ -163,7 +163,7 @@
       "linux",
       "macos"
     ],
-    "approx_size": 59768832,
+    "approx_size": 58720256,
     "variant_of": "",
     "delegate": "ffmpeg"
   }

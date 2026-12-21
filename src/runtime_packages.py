@@ -170,7 +170,7 @@ CATALOG: List[Package] = [
             approx_size=150 * _MB, priority=90, delegate="local_voice"),
     Package("ffmpeg", "Video subtitles (ffmpeg)",
             "Reads video and audio files and adds translated subtitles to them (ffmpeg and ffprobe).", "optional",
-            approx_size=57 * _MB, priority=95, delegate="ffmpeg"),
+            approx_size=56 * _MB, priority=95, delegate="ffmpeg"),
 ]
 
 
