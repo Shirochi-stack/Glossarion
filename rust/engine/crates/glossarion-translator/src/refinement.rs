@@ -486,7 +486,7 @@ where
     let mut eligible: Vec<ChapterProgress> = Vec::new();
     let mut skipped_chapters = 0usize;
     for ch in chapters {
-        if ch.model.eq_ignore_ascii_case("COPIED") || ch.model.eq_ignore_ascii_case("passthrough") {
+        if ch.is_copied() || ch.model.eq_ignore_ascii_case("COPIED") || ch.model.eq_ignore_ascii_case("passthrough") {
             skipped_chapters += 1;
             continue;
         }

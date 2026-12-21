@@ -2537,7 +2537,7 @@ async fn epub_preview(
                 "name": if ch.subtitle.is_empty() { &ch.output_file } else { &ch.subtitle },
                 "title": display_title,
                 "translated": has_trans,
-                "status": ch.status,
+                "status": ch.display_status(),
                 "special": is_special_file(&ch.source_href),
             }));
 
@@ -3350,10 +3350,6 @@ async fn get_progress(
         });
 
         for ch in &chapters {
-            let is_pending = matches!(
-                ch.status.trim().to_ascii_lowercase().as_str(),
-                "pending" | "queued" | "not_started"
-            );
             let (g_ext, g_cnt, g_model) = g_prog
                 .get(&ch.key)
                 .map(|(s, c, m)| (s == "completed", *c, m.as_str()))
@@ -3365,8 +3361,10 @@ async fn get_progress(
                 subtitle: &ch.subtitle,
                 source_href: &ch.source_href,
                 output_file: &ch.output_file,
-                status: &ch.status,
-                model: if is_pending { "" } else { &ch.model },
+                // copied pages (completed_empty / completed_image_only) show as Completed, an
+                // image-only copy with COPIED (PySide6 `_progress_display_status` / model column)
+                status: ch.display_status(),
+                model: ch.display_model(),
                 chunks: ch.chunks,
                 qa_failed: ch.qa_failed,
                 qa_issues: &ch.qa_issues,
