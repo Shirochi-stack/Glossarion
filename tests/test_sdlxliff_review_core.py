@@ -254,9 +254,10 @@ UNTAGGED_TEXT_EDITS = {
         ),
     ],
 }
-#: Owner fix 2026-12-21 (review pairing parity with the Rust review): the review pairs rows with the
-#: Rust review's DP (``_pair_review_units``), flags the model's repeats and extra headers on their
-#: rows (``_flag_review_row_structure``), and a one-sided row names its tag (Added h2(2)).
+#: Owner fix 2026-12-21 (review rows): ``_pair_review_units`` keeps the positional pairing
+#: (``_align_review_units``) with untagged text as rows of their own in document order, the model's
+#: repeats and extra headers are flagged on their rows (``_flag_review_row_structure``), and a
+#: one-sided row names its tag (Added h2(2)).
 PAIRING_EDITS = {
     "_build_piece": [
         (
@@ -267,7 +268,6 @@ PAIRING_EDITS = {
             '                aligned_units = self._pair_review_units(\n'
             '                    source_review_units,\n'
             '                    aligned_target_units,\n'
-            '                    manual_editing=manual_editing,\n'
             '                )\n',
         ),
         (
@@ -1141,29 +1141,23 @@ def test_review_pairs_rows_like_the_rust_review_and_flags_repeats_and_extra_head
     assert rows[3]["reason"] == "repeated output: h2; multiple_headers_2_found"
 
 
-def test_review_pairing_cases_follow_the_rust_review():
+def test_review_pairing_is_positional():
     mixin = core.SdlxliffReviewCoreMixin()
     pair = mixin._pair_review_units
     a = "He pushed the door open. The room was pitch dark, only the moonlight spilling across the floor."
     b = "She sat in the corner without a word, as if waiting for someone to come back."
     c = "After a long while, he finally asked, \u201cWho are you waiting for?\u201d"
-    sa, sb, sc = ("他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。",
-                  "她坐在角落里，一言不发，像是在等待什么人回来。", "良久，他才开口问道：“你在等谁？”")
-    # a repeated header mid-chapter is an output-only row
-    rows = pair(_units(("h1", "第一章 归来"), ("p", sa), ("p", sb), ("p", sc)),
-                _units(("h1", "Chapter 1: Return"), ("p", a), ("h1", "Chapter 1: Return"), ("p", b), ("p", c)))
-    assert _pairs(rows) == [("h1", "h1"), ("p", "p"), ("-", "h1"), ("p", "p"), ("p", "p")]
-    # a translator's note gets no source unit
-    rows = pair(_units(("p", sa), ("p", sb), ("p", sc)),
-                _units(("p", a), ("p", b), ("p", "(Translator's note: the original uses a pun here.)"), ("p", c)))
-    assert [t["text"][:5] for s, t in rows if s is None] == ["(Tran"]
-    # a missing paragraph is a source-only row, the pairs around it stay
-    sd = "窗外的风吹得树叶沙沙作响，远处传来几声犬吠，街灯一盏接一盏地熄灭，整座城市仿佛都沉入了梦乡，只剩下这间屋子里的两个人还醒着。"
-    rows = pair(_units(("p", sa), ("p", sb), ("p", sd), ("p", sc)), _units(("p", a), ("p", b), ("p", c)))
-    assert [(s["text"][:3] if s else "-", t["text"][:3] if t else "-") for s, t in rows] == [
-        (sa[:3], a[:3]), (sb[:3], b[:3]), (sd[:3], "-"), (sc[:3], c[:3])]
-    # the author's refrain (repeated in the source too) keeps its source pairing
-    refrain_src = "月亮啊月亮，请照亮我回家的路，照亮我回家的路。"
+    sa, sb, sc = ("\u4ed6\u63a8\u5f00\u95e8\u3002", "\u5979\u5750\u5728\u89d2\u843d\u91cc\u3002",
+                  "\u826f\u4e45\uff0c\u4ed6\u624d\u5f00\u53e3\u3002")
+    # equal counts pair 1:1 whatever the lengths
+    rows = pair(_units(("h1", "x"), ("p", sa), ("p", sb), ("p", sc)),
+                _units(("h1", "Chapter 1: Return"), ("p", a), ("p", "Yes."), ("p", c * 4)))
+    assert _pairs(rows) == [("h1", "h1"), ("p", "p"), ("p", "p"), ("p", "p")]
+    # a surplus output unit is an output-only row at the end
+    rows = pair(_units(("p", sa), ("p", sb)), _units(("p", a), ("p", b), ("p", c)))
+    assert [(s["text"] if s else "-", t["text"][:3]) for s, t in rows] == [(sa, a[:3]), (sb, b[:3]), ("-", c[:3])]
+    # the author's refrain (repeated in the source too) is not flagged
+    refrain_src = "\u6708\u4eae\u554a\u6708\u4eae\uff0c\u8bf7\u7167\u4eae\u6211\u56de\u5bb6\u7684\u8def\uff0c\u7167\u4eae\u6211\u56de\u5bb6\u7684\u8def\u3002"
     refrain = "Oh moon, dear moon, light my way home, light my way home."
     src = _units(("p", sa), ("p", refrain_src), ("p", sb), ("p", refrain_src), ("p", sc))
     out = _units(("p", a), ("p", refrain), ("p", b), ("p", refrain), ("p", c))
@@ -1171,13 +1165,80 @@ def test_review_pairing_cases_follow_the_rust_review():
              "target_tag_label": t["tag"], "status": "green", "reason": "ok"} for s, t in pair(src, out)]
     assert len(rows) == 5 and not mixin._flag_review_row_structure(rows)
     # ... while a refrain only the output repeats is flagged
-    rows[3]["source"] = "远处传来几声犬吠，打破了夜的宁静，也打断了他的思绪。"
+    rows[3]["source"] = "\u8fdc\u5904\u4f20\u6765\u51e0\u58f0\u72ac\u5420\uff0c\u6253\u7834\u4e86\u591c\u7684\u5b81\u9759\uff0c\u4e5f\u6253\u65ad\u4e86\u4ed6\u7684\u601d\u7eea\u3002"
     assert mixin._flag_review_row_structure(rows) and rows[3]["reason"] == "repeated output: p"
-    # text outside every unit goes in in document order
+    # text outside every unit goes in in document order and takes no source unit
     units = [{"index": 0, "tag": core.UNTAGGED_TEXT_TAG, "text": "Sure, here it is:"},
-             {"index": 1, "tag": "p", "text": a}, {"index": 2, "tag": core.UNTAGGED_TEXT_TAG, "text": "Hope it helps!"}]
-    assert _pairs(pair(_units(("p", sa)), units)) == [
-        ("-", core.UNTAGGED_TEXT_TAG), ("p", "p"), ("-", core.UNTAGGED_TEXT_TAG)]
+             {"index": 1, "tag": "p", "text": a}, {"index": 2, "tag": core.UNTAGGED_TEXT_TAG, "text": "Hope it helps!"},
+             {"index": 3, "tag": "p", "text": b}]
+    assert _pairs(pair(_units(("p", sa), ("p", sb)), units)) == [
+        ("-", core.UNTAGGED_TEXT_TAG), ("p", "p"), ("-", core.UNTAGGED_TEXT_TAG), ("p", "p")]
+
+
+def test_review_equal_counts_of_varying_lengths_pair_every_row(tmp_path):
+    """The owner's screenshot case: as many output paragraphs as source paragraphs, of very
+    different lengths, are paired 1:1 - no Added row and no shifted rows."""
+    from sdlxliff_sidecar_writer import _write_html_sdlxliff_sidecar
+
+    lengths = [3, 40, 1, 2, 25, 1, 60, 4, 1, 18, 2, 33, 1, 7, 50, 1, 2, 12, 1, 9]
+    source_paras = [f"\uc18c\uc2a4 {i} " + "\uac00" * (2 + i % 3) for i in range(len(lengths))]
+    target_paras = [f"Line {i} " + " ".join(["word"] * n) for i, n in enumerate(lengths)]
+    source = ("<html><body><h1>\uc81c1\ud654</h1>" + "".join(f"<p>{x}</p>" for x in source_paras)
+              + "</body></html>")
+    target = ("<html><body><h1>Chapter 1</h1>" + "".join(f"<p>{x}</p>" for x in target_paras)
+              + "</body></html>")
+    pl.make_epub(tmp_path / "Novel.epub", [("chapter0001.xhtml", source)])
+    out = tmp_path / "out" / "Novel"
+    out.mkdir(parents=True)
+    name = "response_chapter0001.html"
+    (out / name).write_text(target, encoding="utf-8")
+    _write_html_sdlxliff_sidecar(str(out), name, {"original_basename": "chapter0001.xhtml"},
+                                 source, target, raise_errors=True, record_freshness=False)
+    (out / "translation_progress.json").write_text(json.dumps({
+        "version": "2.1", "chapter_chunks": {}, "chapters": {"1": {
+            "actual_num": 1, "content_hash": "h", "output_file": name, "status": "completed",
+            "original_basename": "chapter0001.xhtml", "last_updated": 1000.0}}}), encoding="utf-8")
+    session = core.open_sdlxliff_review(str(out), dict(CONFIG), source_path=str(tmp_path / "Novel.epub"))
+    rows = session.pieces[0]["rows"]
+    assert len(rows) == len(lengths) + 1
+    assert all(r["source_tag"] and r["target_tag"] for r in rows)
+    assert [r["target"] for r in rows[1:]] == target_paras
+    assert [r["source"] for r in rows[1:]] == source_paras
+    label = core.SdlxliffReviewCoreMixin._tag_label_text
+    assert not any(label(r["source_tag"], r["target_tag"], r["source_tag_label"], r["target_tag_label"])
+                   .startswith(("Added", "Empty")) for r in rows)
+
+
+def test_review_rows_match_the_shared_pairing_fixture(tmp_path):
+    """tests/fixtures/review_pairing_cases.json: the chapters and the (source, output) rows the
+    review shows; the Rust review's test (glossarion-qa) checks the same file, so all GUIs pair
+    rows the same way."""
+    from sdlxliff_sidecar_writer import _write_html_sdlxliff_sidecar
+
+    cases = json.loads((TESTS_DIR / "fixtures" / "review_pairing_cases.json").read_text(encoding="utf-8"))
+    assert any(case["name"] == "equal counts, varying lengths" for case in cases)
+    chapters = [(f"chapter{i + 1:04d}.xhtml", case["source"]) for i, case in enumerate(cases)]
+    pl.make_epub(tmp_path / "Novel.epub", chapters)
+    out = tmp_path / "out" / "Novel"
+    out.mkdir(parents=True)
+    progress = {"version": "2.1", "chapter_chunks": {}, "chapters": {}}
+    for i, case in enumerate(cases):
+        name = f"response_chapter{i + 1:04d}.html"
+        (out / name).write_text(case["output"], encoding="utf-8")
+        _write_html_sdlxliff_sidecar(str(out), name, {"original_basename": chapters[i][0]}, case["source"],
+                                     case["output"], raise_errors=True, record_freshness=False)
+        progress["chapters"][str(i + 1)] = {
+            "actual_num": i + 1, "content_hash": f"h{i}", "output_file": name, "status": "completed",
+            "original_basename": chapters[i][0], "last_updated": 1000.0 + i}
+    (out / "translation_progress.json").write_text(json.dumps(progress), encoding="utf-8")
+    session = core.open_sdlxliff_review(str(out), dict(CONFIG), source_path=str(tmp_path / "Novel.epub"))
+    assert len(session.pieces) == len(cases)
+    # match pieces to chapters by file name (the review's own order may differ by platform)
+    by_name = {os.path.basename(str(piece.get("path") or "")).split(".")[0]: piece for piece in session.pieces}
+    for i, case in enumerate(cases):
+        piece = by_name[f"response_chapter{i + 1:04d}"]
+        rows = [[row["source"] or None, row["target"] or None] for row in piece["rows"]]
+        assert rows == case["rows"], case["name"]
 
 
 def test_review_units_never_hide_text_inside_another_unit():

@@ -454,6 +454,12 @@ fn block_closes(top: &str, block: &str) -> bool {
 /// entry. `<head>`, `<style>`, `<script>` and comments are skipped. A document with no block at all
 /// (plain text) yields only untagged runs; callers keep their plain-text handling for it.
 pub fn html_segments(raw: &str) -> Vec<HtmlSegment> {
+    html_segments_impl(raw, false)
+}
+
+/// [`html_segments`]; `keep_empty` also yields the blocks that hold no text (with an empty
+/// `text`), which the review's positional pairing counts like PySide6's DOM units.
+fn html_segments_impl(raw: &str, keep_empty: bool) -> Vec<HtmlSegment> {
     struct Open {
         name: String,
         outer_start: usize,
@@ -492,7 +498,7 @@ pub fn html_segments(raw: &str) -> Vec<HtmlSegment> {
             return;
         }
         let text = clean_segment_text(&masked[top.inner_start..end]);
-        if !text.is_empty() {
+        if keep_empty || !text.is_empty() {
             out.push(HtmlSegment {
                 tag: top.name,
                 untagged: false,
@@ -934,32 +940,6 @@ impl AlignedRow {
     }
 }
 
-/// What the review knows about the blocks beyond their text: which are headings, which output
-/// blocks repeat an earlier output block (the model wrote a passage twice), and which are a
-/// translator's note (no source unit of their own).
-struct AlignHints {
-    src_heading: Vec<bool>,
-    tr_heading: Vec<bool>,
-    /// the earlier output block (0-based) this one repeats
-    tr_repeat_of: Vec<Option<usize>>,
-    tr_note: Vec<bool>,
-}
-
-impl AlignHints {
-    /// An output block that belongs to no source unit (a repeat or a translator's note).
-    fn tr_extra(&self, j: usize) -> bool {
-        self.tr_repeat_of.get(j).is_some_and(|r| r.is_some()) || self.tr_note.get(j).copied().unwrap_or(false)
-    }
-}
-
-fn translator_note_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)^\s*[(\[（【]?\s*(?:translator'?s?(?:\s*notes?)?|translation\s*notes?|editor'?s?\s*notes?|tl\s*notes?|t/n|tn)\s*[:：)\]）】-]")
-            .unwrap()
-    })
-}
-
 fn repeat_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -1084,48 +1064,6 @@ fn align_paragraphs(
     src_paras: &[String],
     tr_paras: &[String],
     anchor_terms: &[&GlossaryTerm],
-    hints: Option<&AlignHints>,
-) -> Vec<AlignedRow> {
-    if hints.is_none() {
-        return align_paragraphs_with_ratio(src_paras, tr_paras, anchor_terms, hints, None);
-    }
-    // The review: the chapter-wide length ratio is skewed by a dropped or an added passage, so
-    // start from the ratio of the median lengths, then align again with the median ratio of the
-    // 1:1 pairs the first pass found.
-    let median_len = |paras: &[String]| -> f64 {
-        let mut lens: Vec<usize> = paras.iter().map(|p| p.chars().count()).collect();
-        lens.sort_unstable();
-        match lens.len() {
-            0 => 0.0,
-            n if n % 2 == 1 => lens[n / 2] as f64,
-            n => (lens[n / 2 - 1] + lens[n / 2]) as f64 / 2.0,
-        }
-    };
-    let (ms, mt) = (median_len(src_paras), median_len(tr_paras));
-    let first = (ms > 0.0 && mt > 0.0).then(|| mt / ms);
-    let rows = align_paragraphs_with_ratio(src_paras, tr_paras, anchor_terms, hints, first);
-    let mut ratios: Vec<f64> = rows
-        .iter()
-        .filter(|r| r.src_start > 0 && r.src_start == r.src_end && r.tr_start > 0 && r.tr_start == r.tr_end)
-        .filter_map(|r| {
-            let (s, t) = (r.source.chars().count(), r.translation.chars().count());
-            (s >= 4 && t >= 4).then(|| t as f64 / s as f64)
-        })
-        .collect();
-    if ratios.len() < 3 {
-        return rows;
-    }
-    ratios.sort_by(|a, b| a.total_cmp(b));
-    let median = ratios[ratios.len() / 2];
-    align_paragraphs_with_ratio(src_paras, tr_paras, anchor_terms, hints, Some(median))
-}
-
-fn align_paragraphs_with_ratio(
-    src_paras: &[String],
-    tr_paras: &[String],
-    anchor_terms: &[&GlossaryTerm],
-    hints: Option<&AlignHints>,
-    ratio_override: Option<f64>,
 ) -> Vec<AlignedRow> {
     let n = src_paras.len();
     let m = tr_paras.len();
@@ -1165,7 +1103,7 @@ fn align_paragraphs_with_ratio(
     let tr_lens: Vec<usize> = tr_paras.iter().map(|t| t.chars().count()).collect();
     let total_src: usize = src_lens.iter().sum::<usize>().max(1);
     let total_tr: usize = tr_lens.iter().sum::<usize>().max(1);
-    let ratio = ratio_override.unwrap_or(total_tr as f64 / total_src as f64).clamp(0.4, 8.0);
+    let ratio = (total_tr as f64 / total_src as f64).clamp(0.4, 8.0);
 
     // Precompute anchor term sets per source & translated paragraph for fast O(1) overlap checks.
     let src_anchors: Vec<Vec<usize>> = src_paras
@@ -1196,9 +1134,6 @@ fn align_paragraphs_with_ratio(
         })
         .collect();
 
-    let text_key = |s: &String| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let same_key: Vec<String> = src_paras.iter().map(text_key).collect();
-    let tr_key: Vec<String> = tr_paras.iter().map(text_key).collect();
     let pair_cost = |s_idx: &[usize], t_idx: &[usize]| -> f64 {
         let s_chars: usize = s_idx.iter().map(|&i| src_lens[i]).sum();
         let t_chars: usize = t_idx.iter().map(|&j| tr_lens[j]).sum();
@@ -1220,43 +1155,7 @@ fn align_paragraphs_with_ratio(
         }
         cost -= (shared as f64) * 0.75;
         cost += (missed as f64) * 0.18;
-        if let Some(h) = hints {
-            let src_h = |i: usize| h.src_heading.get(i).copied();
-            let tr_h = |j: usize| h.tr_heading.get(j).copied();
-            // a heading pairs with a heading; a heading and a paragraph merged into one row hide
-            // one inside the other
-            if let ([si], [tj]) = (s_idx, t_idx) {
-                match (src_h(*si), tr_h(*tj)) {
-                    (Some(true), Some(true)) => cost -= 0.3,
-                    (Some(a), Some(b)) if a != b => cost += 0.6,
-                    _ => {}
-                }
-                // text the output kept as it is (an untranslated or copied line) anchors its pair
-                if !same_key[*si].is_empty() && Some(&same_key[*si]) == tr_key.get(*tj) {
-                    cost -= 0.75;
-                }
-            }
-            if let [a, b] = s_idx {
-                if src_h(*a).is_some() && src_h(*a) != src_h(*b) {
-                    cost += 1.5;
-                }
-            }
-            if let [a, b] = t_idx {
-                if tr_h(*a).is_some() && tr_h(*a) != tr_h(*b) {
-                    cost += 1.5;
-                }
-            }
-            // a repeated passage or a translator's note belongs to no source unit
-            cost += 0.9 * t_idx.iter().filter(|&&j| h.tr_extra(j)).count() as f64;
-        }
         cost
-    };
-    let extra_cost = |j: usize| -> f64 {
-        if hints.is_some_and(|h| h.tr_extra(j)) {
-            0.6
-        } else {
-            1.35
-        }
     };
 
     // Band width wide enough to handle real chapter drift without O(n*m) explosion.
@@ -1332,7 +1231,7 @@ fn align_paragraphs_with_ratio(
             if j >= 1 && in_band(i, j - 1) {
                 let prev = dp[i * cols + (j - 1)];
                 if prev < inf * 0.5 {
-                    let cand = prev + extra_cost(j - 1);
+                    let cand = prev + 1.35;
                     if cand < best {
                         best = cand;
                         best_op = 5;
@@ -1450,6 +1349,253 @@ fn align_paragraphs_with_ratio(
     rows
 }
 
+/// One review unit for the positional pairing: its tag and its text ("" for an empty block).
+struct ReviewUnit<'a> {
+    tag: &'a str,
+    text: &'a str,
+}
+
+fn review_tag_is_heading(tag: &str) -> bool {
+    is_heading_tag(&tag.trim().to_ascii_lowercase())
+}
+
+fn review_tag_is_paragraph(tag: &str) -> bool {
+    matches!(tag.trim().to_ascii_lowercase().as_str(), "p" | "li")
+}
+
+/// PySide6's `_review_units_are_compatible`: the same tag, `<p>`/`<li>`, two heading levels, or a
+/// heading and a paragraph.
+fn review_units_compatible(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+    if a == b {
+        return true;
+    }
+    let (ah, bh) = (is_heading_tag(&a), is_heading_tag(&b));
+    let (ap, bp) = (matches!(a.as_str(), "p" | "li"), matches!(b.as_str(), "p" | "li"));
+    (ap && bp) || (ah && bh) || (ah && bp) || (ap && bh)
+}
+
+/// PySide6's `_normalize_review_text`.
+fn normalize_review_text(text: &str) -> String {
+    html_unescape(text)
+        .chars()
+        .filter(|&c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'))
+        .map(|c| if c == '\u{00A0}' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// PySide6's `_align_review_units` (the review's positional row pairing): (source unit, output
+/// unit) index pairs in order. Units pair 1:1 in order; a surplus unit on one side becomes a
+/// one-sided row only when the other side's next unit is its text (a look-ahead), when a heading
+/// meets a paragraph and the next unit fits, or when it echoes the previous line.
+fn align_review_units(src: &[ReviewUnit], tgt: &[ReviewUnit]) -> Vec<(Option<usize>, Option<usize>)> {
+    let src_norm: Vec<String> = src.iter().map(|u| normalize_review_text(u.text)).collect();
+    let tgt_norm: Vec<String> = tgt.iter().map(|u| normalize_review_text(u.text)).collect();
+    // (side, index): 0 = source, 1 = output
+    let norm = |side: u8, i: usize| -> &str { if side == 0 { &src_norm[i] } else { &tgt_norm[i] } };
+    let same_text = |a: Option<(u8, usize)>, b: Option<(u8, usize)>| -> bool {
+        match (a, b) {
+            (Some((sa, ia)), Some((sb, ib))) => norm(sa, ia) == norm(sb, ib),
+            _ => false,
+        }
+    };
+    let mut rows = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut last_src: Option<(u8, usize)> = None;
+    let mut last_tgt: Option<(u8, usize)> = None;
+    let mut last_src_heading: Option<(u8, usize)> = None;
+    while i < src.len() || j < tgt.len() {
+        if i >= src.len() {
+            rows.push((None, Some(j)));
+            last_tgt = Some((1, j));
+            j += 1;
+            continue;
+        }
+        if j >= tgt.len() {
+            rows.push((Some(i), None));
+            last_src = Some((0, i));
+            if review_tag_is_heading(src[i].tag) {
+                last_src_heading = Some((0, i));
+            }
+            i += 1;
+            continue;
+        }
+        let source_remaining = src.len() - i;
+        let target_remaining = tgt.len() - j;
+        let cur_src = Some((0u8, i));
+        let cur_tgt = Some((1u8, j));
+
+        if target_remaining > source_remaining {
+            let surplus = target_remaining - source_remaining;
+            let reach = surplus.min(tgt.len() - j - 1);
+            if (1..=reach).any(|k| {
+                same_text(cur_src, Some((1, j + k))) && review_units_compatible(src[i].tag, tgt[j + k].tag)
+            }) {
+                rows.push((None, Some(j)));
+                last_tgt = cur_tgt;
+                j += 1;
+                continue;
+            }
+        }
+        if source_remaining > target_remaining {
+            let surplus = source_remaining - target_remaining;
+            let reach = surplus.min(src.len() - i - 1);
+            if (1..=reach).any(|k| {
+                same_text(Some((0, i + k)), cur_tgt) && review_units_compatible(src[i + k].tag, tgt[j].tag)
+            }) {
+                rows.push((Some(i), None));
+                last_src = cur_src;
+                if review_tag_is_heading(src[i].tag) {
+                    last_src_heading = cur_src;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if review_tag_is_heading(src[i].tag)
+            && review_tag_is_paragraph(tgt[j].tag)
+            && source_remaining > target_remaining
+            && i + 1 < src.len()
+            && review_units_compatible(src[i + 1].tag, tgt[j].tag)
+        {
+            rows.push((Some(i), None));
+            last_src = cur_src;
+            last_src_heading = cur_src;
+            i += 1;
+            continue;
+        }
+        if review_tag_is_paragraph(src[i].tag)
+            && review_tag_is_heading(tgt[j].tag)
+            && target_remaining > source_remaining
+            && j + 1 < tgt.len()
+            && review_units_compatible(src[i].tag, tgt[j + 1].tag)
+        {
+            rows.push((None, Some(j)));
+            last_tgt = cur_tgt;
+            j += 1;
+            continue;
+        }
+        // a surplus source line that echoes the previous one (or the last heading)
+        if source_remaining > target_remaining {
+            let src_is_echo = same_text(cur_src, last_src) || same_text(cur_src, last_src_heading);
+            let tgt_is_echo = same_text(cur_tgt, last_tgt);
+            if src_is_echo && !tgt_is_echo {
+                rows.push((Some(i), None));
+                last_src = cur_src;
+                i += 1;
+                continue;
+            }
+        }
+        // ... and the same for the output
+        if target_remaining > source_remaining {
+            let tgt_is_echo = same_text(cur_tgt, last_tgt);
+            let src_is_echo = same_text(cur_src, last_src);
+            if tgt_is_echo && !src_is_echo {
+                rows.push((None, Some(j)));
+                last_tgt = cur_tgt;
+                j += 1;
+                continue;
+            }
+        }
+        rows.push((Some(i), Some(j)));
+        last_src = cur_src;
+        last_tgt = cur_tgt;
+        if review_tag_is_heading(src[i].tag) {
+            last_src_heading = cur_src;
+        }
+        i += 1;
+        j += 1;
+    }
+    rows
+}
+
+/// The review's row pairing, as PySide6's: when both chapters have the same blocks (empty ones
+/// counted, tags compatible pairwise) the blocks pair by DOM position
+/// (`_align_review_units_by_dom_position`); otherwise the non-empty blocks pair positionally
+/// (`_align_review_units`). Returns (source block, output block) pairs of 0-based block numbers
+/// (untagged text is not a block; the caller puts it in in document order). An empty output block
+/// facing a source block shows as that source block's one-sided row.
+fn review_pair_blocks(
+    source_html: &str,
+    translated_html: &str,
+    src_paras: &[String],
+    tr_paras: &[String],
+    src_segs: &[HtmlSegment],
+    tr_segs: &[HtmlSegment],
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let blocks_of = |segs: &[HtmlSegment], paras: &[String]| -> Vec<(String, String)> {
+        if segs.is_empty() {
+            paras.iter().map(|p| ("p".to_string(), p.clone())).collect()
+        } else {
+            segs.iter().filter(|s| !s.untagged).map(|s| (s.tag.clone(), s.text.clone())).collect()
+        }
+    };
+    let src_blocks = blocks_of(src_segs, src_paras);
+    let tr_blocks = blocks_of(tr_segs, tr_paras);
+    // the DOM path: every block, empty ones too
+    let all_of = |html: &str, segs: &[HtmlSegment]| -> Option<Vec<(String, bool)>> {
+        if segs.is_empty() {
+            return None;
+        }
+        Some(
+            html_segments_impl(html, true)
+                .into_iter()
+                .filter(|s| !s.untagged)
+                .map(|s| {
+                    let filled = !normalize_review_text(&s.text).is_empty();
+                    (s.tag, filled)
+                })
+                .collect(),
+        )
+    };
+    if let (Some(src_all), Some(tr_all)) = (all_of(source_html, src_segs), all_of(translated_html, tr_segs)) {
+        let src_filled = src_all.iter().filter(|(_, f)| *f).count();
+        let tr_filled = tr_all.iter().filter(|(_, f)| *f).count();
+        if !src_all.is_empty()
+            && src_all.len() == tr_all.len()
+            && src_filled == src_blocks.len()
+            && tr_filled == tr_blocks.len()
+            && src_all.iter().zip(&tr_all).all(|((a, _), (b, _))| review_units_compatible(a, b))
+        {
+            let (mut si, mut ti) = (0usize, 0usize);
+            let mut rows = Vec::new();
+            for ((_, s_filled), (_, t_filled)) in src_all.iter().zip(&tr_all) {
+                let s = s_filled.then(|| {
+                    si += 1;
+                    si - 1
+                });
+                let t = t_filled.then(|| {
+                    ti += 1;
+                    ti - 1
+                });
+                if s.is_some() || t.is_some() {
+                    rows.push((s, t));
+                }
+            }
+            return rows;
+        }
+    }
+    let src_units: Vec<ReviewUnit> = src_blocks
+        .iter()
+        .filter(|(_, text)| !normalize_review_text(text).is_empty())
+        .map(|(tag, text)| ReviewUnit { tag, text })
+        .collect();
+    let tr_units: Vec<ReviewUnit> = tr_blocks.iter().map(|(tag, text)| ReviewUnit { tag, text }).collect();
+    // the non-empty source blocks' numbers among all source blocks
+    let src_index: Vec<usize> = src_blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, text))| !normalize_review_text(text).is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    align_review_units(&src_units, &tr_units)
+        .into_iter()
+        .map(|(s, t)| (s.map(|s| src_index[s]), t))
+        .collect()
+}
+
 /// Build a paragraph-by-paragraph diff and inline issue list for QA Studio.
 /// Uses banded DP alignment (`1:1`, `2:1`, `1:2`) + morphological/alias matching +
 /// tiered strictness + `±1` neighbor window suppression so LLM merges and natural
@@ -1558,34 +1704,46 @@ fn analyze_chapter_diff_with(
         })
         .collect();
 
-    // The review pairs headings with headings and keeps a repeated passage out of the source rows.
-    let hints = review.then(|| {
+    // The review flags an output block that repeats an earlier one (the model wrote it twice),
+    // unless the source repeats it too.
+    let tr_repeat_of: Option<Vec<Option<usize>>> = review.then(|| {
         let heading_of = |segs: &[HtmlSegment]| -> Vec<bool> {
             segs.iter().filter(|s| !s.untagged).map(|s| is_heading_tag(&s.tag)).collect()
         };
         let (src_heading, tr_heading) = (heading_of(&src_segs), heading_of(&tr_segs));
         let mut tr_repeat_of = repeated_blocks(&tr_paras, &tr_heading);
-        // the author's own repeats are no model repeats: the scanner's length floor, scaled by this
-        // chapter's source/output length ratio (10-21 letters)
-        let letters = |paras: &[String]| -> usize {
-            paras.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum()
-        };
-        let min_len = (51 * letters(&src_paras) / letters(&tr_paras).max(1)).clamp(10, 21);
-        let src_repeat_of = repeated_source_blocks(
-            &src_paras,
-            if src_heading.len() == src_paras.len() { &src_heading } else { &[] },
-            min_len,
-        );
-        drop_source_repeats(&mut tr_repeat_of, &src_repeat_of);
-        let tr_note = tr_paras.iter().map(|t| translator_note_re().is_match(t)).collect();
-        AlignHints {
-            tr_note,
-            src_heading: if src_heading.len() == src_paras.len() { src_heading } else { Vec::new() },
-            tr_heading: if tr_heading.len() == tr_paras.len() { tr_heading } else { Vec::new() },
-            tr_repeat_of,
+        if tr_repeat_of.iter().any(|r| r.is_some()) {
+            // the author's own repeats are no model repeats: the scanner's length floor, scaled by
+            // this chapter's source/output length ratio (10-21 letters)
+            let letters = |paras: &[String]| -> usize {
+                paras.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum()
+            };
+            let min_len = (51 * letters(&src_paras) / letters(&tr_paras).max(1)).clamp(10, 21);
+            let src_repeat_of = repeated_source_blocks(
+                &src_paras,
+                if src_heading.len() == src_paras.len() { &src_heading } else { &[] },
+                min_len,
+            );
+            drop_source_repeats(&mut tr_repeat_of, &src_repeat_of);
         }
+        tr_repeat_of
     });
-    let block_rows = align_paragraphs(&src_paras, &tr_paras, &anchor_terms, hints.as_ref());
+    // The review pairs rows like PySide6 (by position); QA Studio's glossary diff keeps its DP.
+    let block_rows: Vec<AlignedRow> = if review {
+        review_pair_blocks(source_html, translated_html, &src_paras, &tr_paras, &src_segs, &tr_segs)
+            .into_iter()
+            .map(|(s, t)| AlignedRow {
+                src_start: s.map_or(0, |s| s + 1),
+                src_end: s.map_or(0, |s| s + 1),
+                tr_start: t.map_or(0, |t| t + 1),
+                tr_end: t.map_or(0, |t| t + 1),
+                source: s.and_then(|s| src_paras.get(s).cloned()).unwrap_or_default(),
+                translation: t.and_then(|t| tr_paras.get(t).cloned()).unwrap_or_default(),
+            })
+            .collect()
+    } else {
+        align_paragraphs(&src_paras, &tr_paras, &anchor_terms)
+    };
 
     // Put each untagged translated text run in as its own row, in document order, and turn the
     // rows' translated block numbers into segment numbers (what `apply_paragraph_fix_range` and
@@ -1873,10 +2031,10 @@ fn analyze_chapter_diff_with(
         }
 
         // 4c. The review: an output block that repeats an earlier one (the model wrote it twice)
-        if let Some(h) = hints.as_ref() {
+        if let Some(repeat_of) = tr_repeat_of.as_ref() {
             let earlier = row_blocks[r_idx]
                 .iter()
-                .find_map(|&b| h.tr_repeat_of.get(b).copied().flatten());
+                .find_map(|&b| repeat_of.get(b).copied().flatten());
             if let Some(k) = earlier {
                 issue_seq += 1;
                 let first_row = block_row.get(&k).map(|r| format!("¶{}", r + 1)).unwrap_or_default();
@@ -3150,17 +3308,18 @@ mod tests {
                 "- -> p(4) [5] (Translator: this line was u",
                 "- -> text(2) [6] Hidden cell text here  <untagged text>",
             ]),
+            // the review pairs by position, as PySide6: a surplus unit is a one-sided row at the end
             ("extra paragraph", vec![
                 "p -> p [1] He pushed the door open. The",
                 "p(2) -> p(2) [2] She sat in the corner withou",
-                "- -> p(3) [3] (Translator's note: the orig",
-                "p(3) -> p(4) [4] After a long while, he final",
+                "p(3) -> p(3) [3] (Translator's note: the orig",
+                "- -> p(4) [4] After a long while, he final",
             ]),
             ("missing paragraph", vec![
                 "p -> p [1] He pushed the door open. The",
                 "p(2) -> p(2) [2] She sat in the corner withou",
-                "p(3) -> - [-] ",
-                "p(4) -> p(3) [3] After a long while, he final",
+                "p(3) -> p(3) [3] After a long while, he final",
+                "p(4) -> - [-] ",
             ]),
             ("author refrain", vec![
                 "p -> p [1] He pushed the door open. The",
@@ -3170,8 +3329,9 @@ mod tests {
                 "p(5) -> p(5) [5] After a long while, he final",
             ]),
             ("split paragraph", vec![
-                "p -> p [1-2] He pushed the door open. The",
-                "p(2) -> p(3) [3] She did not answer.",
+                "p -> p [1] He pushed the door open. The",
+                "p(2) -> p(2) [2] She sat in the corner withou",
+                "- -> p(3) [3] She did not answer.",
             ]),
         ];
         let cases = review_cases();
@@ -3179,6 +3339,46 @@ mod tests {
         for ((name, src, tr), (want_name, want)) in cases.iter().zip(&expected) {
             assert_eq!(name, want_name);
             assert_eq!(review_rows(src, tr), *want, "case {name}");
+        }
+    }
+
+    /// The shared pairing fixture (tests/fixtures/review_pairing_cases.json): the same chapters give
+    /// the same (source, output) rows here as in PySide6's review (tests/test_sdlxliff_review_core.py
+    /// checks the Python side against the same file).
+    #[test]
+    fn review_rows_pair_like_pyside6_on_the_shared_fixture() {
+        let raw = include_str!("../../../../../tests/fixtures/review_pairing_cases.json");
+        let cases: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap();
+        assert!(cases.len() >= 10);
+        let clean = |v: &serde_json::Value| -> Option<String> {
+            v.as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty())
+        };
+        for case in &cases {
+            let name = case["name"].as_str().unwrap();
+            let want: Vec<(Option<String>, Option<String>)> = case["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (clean(&r[0]), clean(&r[1])))
+                .collect();
+            let opts = QaScanOptions { checks: Some(checks::QaCheckSettings::default()), ..Default::default() };
+            let d = analyze_chapter_review(
+                "c",
+                "c.html",
+                case["source"].as_str().unwrap(),
+                case["output"].as_str().unwrap(),
+                &[],
+                &opts,
+            );
+            let got: Vec<(Option<String>, Option<String>)> = d
+                .paragraphs
+                .iter()
+                .map(|p| {
+                    let c = |s: &str| Some(s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
+                    (c(&p.source), c(&p.translation))
+                })
+                .collect();
+            assert_eq!(got, want, "case {name}");
         }
     }
 
