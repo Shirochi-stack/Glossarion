@@ -15,6 +15,7 @@ import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
 import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
+import { CheckExistingOutputRow, NER_TOGGLE_KEYS, NerToggleExtras, QA_NAME_CHECK_KEY } from "../glossary-names/GlossaryNameCheck";
 import { CARD_GAP, cardGridLayout } from "./settingsGrid";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
@@ -74,7 +75,8 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
   if (info && info.visible === false) return null;
   const locked = !!info?.locked;
   const wide = stacked || isWide(meta, value);
-  return (
+  const ner = NER_TOGGLE_KEYS.has(meta.key);
+  const row = (
     <div
       ref={ref}
       data-setting={meta.key}
@@ -94,11 +96,19 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
             {locked ? info!.locked : meta.readonly || meta.tooltip}
           </div>
         )}
+        {ner && <NerToggleExtras on={Boolean(value)} />}
       </div>
       <div className={wide ? "w-full" : "justify-self-end"}>
         <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
       </div>
     </div>
+  );
+  if (meta.key !== QA_NAME_CHECK_KEY || !value) return row;
+  return (
+    <>
+      {row}
+      <CheckExistingOutputRow />
+    </>
   );
 });
 

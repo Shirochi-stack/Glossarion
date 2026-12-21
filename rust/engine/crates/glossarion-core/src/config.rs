@@ -823,6 +823,64 @@ mod tests {
     }
 
     #[test]
+    fn the_retired_ner_toggle_is_dropped_from_the_store_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("g.db");
+        {
+            let cfg = ConfigStore::new(Db::open(&path).unwrap());
+            let mut m = Map::new();
+            m.insert("glossary_name_check_use_ner".into(), json!(false));
+            m.insert("glossary_name_check".into(), json!(true));
+            cfg.patch(&m).unwrap();
+            assert_eq!(cfg.get("glossary_name_check_use_ner").unwrap(), Some(json!(false)));
+        }
+        let cfg = ConfigStore::new(Db::open(&path).unwrap());
+        assert_eq!(cfg.get("glossary_name_check_use_ner").unwrap(), None);
+        assert_eq!(cfg.get("glossary_name_check").unwrap(), Some(json!(true)));
+        // a PySide6 config.json import does not bring it back
+        let legacy = tmp.path().join("config.json");
+        std::fs::write(&legacy, r#"{"glossary_name_check_use_ner": true, "glossary_name_check_mode": "review"}"#).unwrap();
+        cfg.import_legacy_json_detailed(&legacy).unwrap();
+        assert_eq!(cfg.get("glossary_name_check_use_ner").unwrap(), None);
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("review"));
+    }
+
+    #[test]
+    fn the_name_check_mode_moves_to_review_first_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("g.db");
+        let set = |cfg: &ConfigStore, k: &str, v: Value| {
+            let mut m = Map::new();
+            m.insert(k.into(), v);
+            cfg.patch(&m).unwrap();
+        };
+        {
+            let cfg = ConfigStore::new(Db::open(&path).unwrap());
+            // a store from before the migration: drop its record, save Auto-fix
+            cfg.db
+                .with_conn(|c| Ok(c.execute("DELETE FROM settings WHERE key = 'glossary_name_check_migrations'", [])?))
+                .unwrap();
+            set(&cfg, "glossary_name_check_mode", json!("auto"));
+        }
+        let cfg = ConfigStore::new(Db::open(&path).unwrap());
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("review"));
+        assert_eq!(cfg.get("glossary_name_check_migrations").unwrap(), Some(json!(["mode_review_default"])));
+        // Auto-fix chosen afterwards is kept
+        set(&cfg, "glossary_name_check_mode", json!("auto"));
+        drop(cfg);
+        let cfg = ConfigStore::new(Db::open(&path).unwrap());
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("auto"));
+        // a PySide6 config.json import: with the id its mode is kept, without it Auto-fix moves
+        let legacy = tmp.path().join("config.json");
+        std::fs::write(&legacy, r#"{"glossary_name_check_mode": "auto", "glossary_name_check_migrations": ["mode_review_default"]}"#).unwrap();
+        cfg.import_legacy_json_detailed(&legacy).unwrap();
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("auto"));
+        std::fs::write(&legacy, r#"{"glossary_name_check_mode": "auto"}"#).unwrap();
+        cfg.import_legacy_json_detailed(&legacy).unwrap();
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("review"));
+    }
+
+    #[test]
     fn masks_nested_pool_and_provider_keys_and_preserves_on_patch() {
         let db = Db::open_in_memory().unwrap();
         let tmp = tempfile::tempdir().unwrap();

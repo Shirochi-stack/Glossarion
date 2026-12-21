@@ -30,11 +30,10 @@ from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET
 from glossarion_mobile.ui.tools.common import ask, hint_text, section_header
 
-__all__ = ["GlossaryNameFixSheet", "NER_KEY", "chapters_at_once", "name_check_scope", "use_ner"]
+__all__ = ["GlossaryNameFixSheet", "chapters_at_once", "name_check_scope", "ner_status", "offer_ner_install"]
 
 log = logging.getLogger("glossarion.tools.qa")
 
-NER_KEY = "glossary_name_check_use_ner"
 SCOPE_KEYS = ("emergency_glossary_compliance_mode", "emergency_glossary_compliance_custom_types",
               "glossary_name_check_min_chars", "glossary_name_check_autofix_level",
               "glossary_name_check_match_numbers", "glossary_name_check_plural_exclusion",
@@ -58,13 +57,6 @@ def name_check_scope(ctx: Any) -> dict:
     return name_check.settings_from_config(config)
 
 
-def use_ner(ctx: Any) -> bool:
-    """Settings › "Use Named Entity Recognition model (NER)" (default on)."""
-    import glossary_name_check as name_check
-
-    return name_check.use_ner_from_config({"glossary_name_check_use_ner": ctx.cfg(NER_KEY, True)})
-
-
 def chapters_at_once(ctx: Any) -> int:
     """Settings › "Chapters checked at once" (glossary_name_check_workers; 0 = Auto)."""
     import glossary_name_check as name_check
@@ -82,27 +74,54 @@ def glossary_layer_settings(ctx: Any) -> dict:
     return name_check.layer_settings_from_config({key: ctx.cfg(key) for key in keys if ctx.cfg(key) is not None})
 
 
-def ner_needs_download() -> bool:
+def ner_status() -> str:
+    """Blocking: ``glossary_name_check.ner_status()`` (ready / no_model / no_runtime / unsupported); the status
+    line beside the name check switches shows ``NER_STATUS_TEXTS`` of it (the PySide6 and Rust words)."""
     try:
-        import ner_names
+        import glossary_name_check as name_check
     except ImportError:
-        return False
-    return ner_names.runtime_available() and not ner_names.model_installed()
+        return "unsupported"
+    return name_check.ner_status()
 
 
-async def offer_ner_download(ctx: Any, manager: Any = None) -> bool:
-    """Switching "Check glossary names" on while the NER model is not on the device: the model download
-    question the manga tools ask (``ensure_models``: Download now with the Models sheet's row, Download in
-    the run = on first use, or Cancel). True when the model is there or will download with the scan."""
-    if not ner_needs_download():
+def ner_needs_download() -> bool:
+    """Blocking: ONNX Runtime is here (always on phones), the NER model is not."""
+    return ner_status() == "no_model"
+
+
+async def offer_ner_install(ctx: Any, manager: Any = None) -> bool:
+    """A name check switch was turned on (or the check started) without NER: install what it needs. The model
+    (phones: ONNX Runtime is built in) through the manga model question (``ensure_models``: Download now with
+    progress and Cancel in the Models sheet, Download in the run = the job downloads it with its progress and
+    Stop, or Cancel). A computer build without ONNX Runtime: Install NER? (what it downloads; never PyTorch),
+    then the Packages system installs it with progress and Cancel in Settings › Updates. True when NER is
+    ready or will download with the scan."""
+    import glossary_name_check as name_check
+
+    state = await ctx.io(ner_status)
+    if state == name_check.NER_READY:
         return True
-    import manga_models
+    if state == name_check.NER_NO_MODEL:
+        import manga_models
 
-    from glossarion_mobile.services import manga as svc
-    from glossarion_mobile.ui.tools.manga.models import ensure_models
+        from glossarion_mobile.services import manga as svc
+        from glossarion_mobile.ui.tools.manga.models import ensure_models
 
-    return await ensure_models(ctx, manager or svc.ModelManager(), {}, model_ids=(manga_models.NER_MODEL_KEY,),
-                               action="Check glossary names")
+        return await ensure_models(ctx, manager or svc.ModelManager(), {},
+                                   model_ids=(manga_models.NER_MODEL_KEY,), action="Check glossary names")
+    if state != name_check.NER_NO_RUNTIME:
+        return False
+    title, text = await ctx.io(name_check.ner_install_question, state)
+    answer = await ask(ctx, title, text, [("later", name_check.NER_INSTALL_LATER, "text"),
+                                          ("install", name_check.NER_INSTALL_BUTTON, "filled")], key="gn-ner-install")
+    if answer != "install":
+        return False
+    from glossarion_mobile.services.packages import shared_service
+
+    service = shared_service()
+    ctx.spawn(service.install([name_check.NER_RUNTIME_PACKAGE]))  # progress + Cancel: Settings › Updates
+    ctx.go("settings.updates")
+    return False
 
 
 def _workspace_title(folder: str) -> str:
@@ -129,20 +148,20 @@ async def start_name_check(ctx: Any, folders: Sequence[str], *, output_file: str
     if jobs is None or not jobs.has_kind("glossary_names"):
         ctx.say("Glossary name checks are unavailable in this session")
         return None
-    with_ner = use_ner(ctx)
-    if with_ner and await ctx.io(ner_needs_download):
-        answer = await ask(ctx, TITLE, "Download the 104 MB named-entity model for this check?",
-                           [("heuristic", "Use capitalization", "text"), ("download", "Download model", "filled")],
-                           key="gn-ner-download")
-        if answer not in ("heuristic", "download"):
-            return None
-        with_ner = answer == "download"
+    # NER only (owner 2026-12-21): without it no names are checked, so it is installed first
+    import glossary_name_check as name_check
+
+    state = await ctx.io(ner_status)
+    if state != name_check.NER_READY and not await offer_ner_install(ctx):
+        if state == name_check.NER_UNSUPPORTED:
+            ctx.say(name_check.NO_NER.format(status=name_check.NER_STATUS_TEXTS[state]))
+        return None
     if len(folders) == 1:
         label = await ctx.io(_workspace_title, folders[0]) or title or os.path.basename(folders[0].rstrip("/\\"))
         origin = {"type": "library", "bid": bid} if bid else {}
     else:
         label, origin = f"{len(folders)} folders", {}
-    params = {"scope": name_check_scope(ctx), "ner": with_ner, "layers": glossary_layer_settings(ctx),
+    params = {"scope": name_check_scope(ctx), "layers": glossary_layer_settings(ctx),
               "workers": chapters_at_once(ctx), "output_file": output_file, "progress_path": progress_path}
     result = jobs.submit(JobSpec(kind="glossary_names", title=label, inputs=folders, params=params, origin=origin))
     job_id = await result if inspect.isawaitable(result) else result

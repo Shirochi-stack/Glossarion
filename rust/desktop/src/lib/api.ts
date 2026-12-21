@@ -1252,6 +1252,52 @@ export interface MangaDepsStatus {
   loaded?: string | null;
 }
 
+/** What the Glossary Name Check's NER needs here (engine name_check.rs): ONNX Runtime + the model, never PyTorch. */
+export type NerState = "ready" | "no_model" | "no_runtime" | "unsupported";
+
+export interface NerStatus {
+  state: NerState;
+  /** "NER installed", "NER model not installed", "NER not installed: ONNX Runtime missing", "NER not available in this build". */
+  text: string;
+  items: MangaDepItem[];
+  download_bytes: number;
+  progress: MangaDepsProgress;
+}
+
+/** One name of a "Check glossary names in existing output…" review (engine glossary_name_check.rs finding_json). */
+export interface GlossaryNameFinding {
+  raw: string;
+  expected: string;
+  variants: string[];
+  occurrences: number;
+  entry_type: string;
+  origin: string;
+  kind: string;
+  fixable: boolean;
+  /** "to review", "fixed" or "fixed (reviewed)". */
+  status: string;
+  /** [before, found, after] as translated. */
+  snippets: [string, string, string][];
+}
+
+/** A finding's Preview (PySide6 / Flet finding_snippets + source_snippets); `source` is null for a title file. */
+export interface GlossaryNamePreview {
+  file: string;
+  translation: [string, string, string][];
+  source: [string, string, string][] | null;
+}
+
+export interface GlossaryNameReview {
+  book_id?: string;
+  folder: string;
+  mode: "auto" | "review";
+  /** Why nothing was checked (no glossary, no entries in scope, no NER); empty when checked. */
+  problem: string;
+  files: Array<{ file: string; findings: GlossaryNameFinding[] }>;
+  report: string;
+  stopped: boolean;
+}
+
 /** CPU, or GPU: CUDA on Windows / Linux x64 (PyTorch + ONNX Runtime), CoreML on macOS (ONNX Runtime). */
 export type ComputeDevice = "cpu" | "gpu";
 
@@ -2149,6 +2195,23 @@ export class Api {
   mangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps");
   downloadMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/download", { method: "POST", body: "{}" });
   cancelMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/cancel", { method: "POST", body: "{}" });
+  nerStatus = () => this.request<NerStatus>("/api/glossary-names/ner");
+  installNer = () => this.request<NerStatus>("/api/glossary-names/ner/install", { method: "POST", body: "{}" });
+  cancelNer = () => this.request<NerStatus>("/api/glossary-names/ner/cancel", { method: "POST", body: "{}" });
+  glossaryNameReview = (bookId: string) =>
+    this.request<{ review: GlossaryNameReview | null }>(`/api/glossary-names/review?book_id=${encodeURIComponent(bookId)}`);
+  applyGlossaryNames = (bookId: string, items: Array<GlossaryNameFinding & { file: string }>) =>
+    this.request<{ changed: Array<{ file: string; replaced: number }>; report: string }>("/api/glossary-names/apply", {
+      method: "POST",
+      body: JSON.stringify({ book_id: bookId, items }),
+    });
+  glossaryNamePreview = (bookId: string, item: GlossaryNameFinding & { file: string }) =>
+    this.request<GlossaryNamePreview>("/api/glossary-names/preview", {
+      method: "POST",
+      body: JSON.stringify({ book_id: bookId, item }),
+    });
+  glossaryNameReport = (bookId: string) =>
+    this.request<{ html: string }>(`/api/glossary-names/report?book_id=${encodeURIComponent(bookId)}`);
   packages = () => this.request<PackagesStatus>("/api/packages");
   installPackage = (id: string) =>
     this.request<PackagesStatus>("/api/packages/install", { method: "POST", body: JSON.stringify({ id }) });

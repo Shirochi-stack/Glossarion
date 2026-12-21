@@ -576,8 +576,8 @@ export function KeyValueField({ value, onChange, disabled }: {
 }
 
 /** In-app modal replacing broken `window.confirm()` on Linux WebKitGTK. */
-export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", danger = false, onConfirm, onCancel }: {
-  open: boolean; title: string; message: string; confirmLabel?: string; danger?: boolean;
+export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel }: {
+  open: boolean; title: string; message: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean;
   onConfirm: () => void; onCancel: () => void;
 }) {
   useEffect(() => {
@@ -597,7 +597,7 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", d
           onClick={onCancel}
           className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
         >
-          Cancel
+          {cancelLabel}
         </button>
         <button
           type="button"

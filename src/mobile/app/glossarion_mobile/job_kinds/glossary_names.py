@@ -24,8 +24,7 @@ def run(ctx):
                       completed=int(100 * report.fraction) if report.fraction is not None else 0,
                       total=100 if report.fraction is not None else 0)
 
-    ner = checker.resolve_ner(bool(params.get("ner")), ctx.log, progress=on_download,
-                              cancel=ctx.stop_requested, retry=True)
+    ner = checker.resolve_ner(ctx.log, progress=on_download, cancel=ctx.stop_requested, retry=True)
     workers = checker.chapter_workers(ner, chosen=int(params.get("workers") or 0))
     reviews = []
     for index, folder in enumerate(folders, 1):

@@ -3493,13 +3493,14 @@ impl JobEngine {
         }
         let Some((settings, entries)) = self.name_check_entries(book_id) else { return };
         let log = self.name_check_log(job_id, book_id, "translate");
-        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        // without NER no names are checked (resolve_ner logged why once); the record stays as it was
+        let Some(ner) = crate::name_check::resolve_ner(&self.data_dir, 1, &log, cancel, false).await else { return };
         let path = out_path.to_path_buf();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let source = glossarion_qa::glossary_name_check::html_to_text(source_html);
         let auto_fix = settings.auto_fix;
         let checked = tokio::task::spawn_blocking(move || {
-            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            let tagger: Option<&dyn glossarion_qa::glossary_name_check::NameTagger> = Some(ner.as_ref());
             glossarion_qa::glossary_name_check::check_and_fix_file(&path, &source, &entries, auto_fix, tagger, true)
                 .map_err(|e| e.to_string())
         })
@@ -3521,11 +3522,11 @@ impl JobEngine {
     async fn glossary_name_check_titles(&self, job_id: &str, book: &BookRecord, cancel: &CancellationToken) {
         let Some((settings, entries)) = self.name_check_entries(&book.id) else { return };
         let log = self.name_check_log(job_id, &book.id, "compile");
-        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        let Some(ner) = crate::name_check::resolve_ner(&self.data_dir, 1, &log, cancel, false).await else { return };
         let folder = PathBuf::from(&book.output_folder);
         let auto_fix = settings.auto_fix;
         let checked = tokio::task::spawn_blocking(move || {
-            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            let tagger: Option<&dyn glossarion_qa::glossary_name_check::NameTagger> = Some(ner.as_ref());
             glossarion_qa::glossary_name_check::check_and_fix_titles(
                 &folder,
                 &entries,
@@ -3696,28 +3697,27 @@ impl JobEngine {
         let ner_workers = gnc::chapter_workers(true, settings.workers, budget, cores);
         let ner = tokio::runtime::Handle::current().block_on(crate::name_check::resolve_ner(
             &self.data_dir,
-            settings.use_ner,
             ner_workers,
             &log,
             &CancellationToken::new(),
             false,
         ));
-        let workers = gnc::chapter_workers(ner.is_some(), settings.workers, budget, cores);
-        log(format!(
-            "   🔎 Names found with {}",
-            if ner.is_some() {
-                format!("the named-entity model (NER), {workers} chapter(s) at once")
-            } else {
-                "the capitalization heuristic".to_string()
-            }
-        ));
+        let Some(ner) = ner else { return }; // no NER: no names are checked (resolve_ner logged why)
+        let workers = gnc::chapter_workers(true, settings.workers, budget, cores);
+        log(format!("   🔎 Names found with the named-entity model (NER), {workers} chapter(s) at once"));
         let pairs: Vec<(String, String, String)> = inputs
             .iter()
             .map(|i| (gnc::html_to_text(&i.source_html), i.translated_html.clone(), i.id.clone()))
             .collect();
-        let tagger = ner.as_deref().map(|t| t as &dyn gnc::NameTagger);
+        let tagger: Option<&dyn gnc::NameTagger> = Some(ner.as_ref());
         let mut flagged = 0;
-        for (_, result) in gnc::check_pairs(&pairs, &entries, tagger, workers, &|| false) {
+        let results = gnc::check_pairs(&pairs, &entries, tagger, workers, &|| false);
+        if let Some(e) = tagger.and_then(|t| t.take_error()) {
+            // the model failed: no chapter is flagged for it (Python's scan reports the error)
+            log(format!("   ⚠️ Glossary name check failed: the NER model failed: {e}"));
+            return;
+        }
+        for (_, result) in results {
             let known: Vec<String> = report
                 .chapters
                 .iter()
@@ -5754,6 +5754,166 @@ impl JobEngine {
             engine.finish_job(&job_id, res);
         });
         Ok(info)
+    }
+
+    /// "Check glossary names in existing output…": a job that checks the book's saved chapters and
+    /// its title files with NER (progress + Stop), records the findings in the book's report and,
+    /// in any mode, changes nothing (fixes wait for the dialog's "Apply checked"). The result is
+    /// saved for the review dialog (`glossary_name_check/review.json`, [`Self::glossary_name_review`]).
+    pub fn submit_glossary_name_review(&self, book_id_or_path: String) -> Result<JobInfo> {
+        let book = self
+            .db
+            .get_book(&book_id_or_path)?
+            .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "glossary_names".into(),
+            state: "running".into(),
+            phase: "Checking glossary names".into(),
+            inputs: vec![book.output_folder.clone()],
+            progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, _soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let res = engine.glossary_name_review_inline(&jid, &book, &cancel).await;
+            engine.finish_job(&job_id, res);
+        });
+        Ok(info)
+    }
+
+    async fn glossary_name_review_inline(&self, job_id: &str, book: &BookRecord, cancel: &CancellationToken) -> Result<()> {
+        use glossarion_qa::glossary_name_check as gnc;
+        let folder = PathBuf::from(&book.output_folder);
+        let log = self.name_check_log(job_id, &book.id, "qa");
+        let settings = crate::name_check::settings(&self.config);
+        let mut empty = serde_json::json!({
+            "folder": book.output_folder, "mode": if settings.auto_fix { "auto" } else { "review" },
+            "problem": "", "files": [], "report": "", "stopped": false,
+        });
+        let save = |review: &mut serde_json::Value| {
+            review["book_id"] = serde_json::Value::String(book.id.clone());
+            crate::name_check::save_review(&folder, review);
+        };
+        let rows = crate::name_check::glossary_rows(&self.glossary, &self.config, &book.id);
+        let entries = gnc::build_entries(&rows, &settings.scope);
+        if rows.is_empty() || entries.is_empty() {
+            let problem = if rows.is_empty() { crate::name_check::NO_GLOSSARY } else { crate::name_check::NO_ENTRIES };
+            log(format!("   ⏭️ Glossary name check: {problem}"));
+            empty["problem"] = problem.into();
+            save(&mut empty);
+            return Ok(());
+        }
+        log(format!(
+            "📖 Glossary name check (experimental): {} entries from {}",
+            entries.entries.len(),
+            crate::name_check::layer_names(&rows)
+        ));
+        let budget = self.config.get_u64_any(&["ai_hunter_config.ai_hunter_max_workers"], 0) as usize;
+        let workers = gnc::chapter_workers(true, settings.workers, budget, crate::name_check::cores());
+        // the dialog asked for this check: a load that failed before is tried again
+        let Some(ner) = crate::name_check::resolve_ner(&self.data_dir, workers, &log, cancel, true).await else {
+            let unsupported = crate::name_check::ner_status(&self.data_dir).state == crate::name_check::NER_UNSUPPORTED;
+            empty["problem"] =
+                if unsupported { crate::name_check::NO_NER_UNSUPPORTED } else { crate::name_check::NO_NER_FAILED }.into();
+            save(&mut empty);
+            return Ok(());
+        };
+        let (_, chs) = self.progress.list_chapters(&book.id)?;
+        let source_epub = PathBuf::from(&book.source_path);
+        let mut chapters = Vec::new();
+        for ch in &chs {
+            let out_path = if ch.output_file.is_empty() {
+                folder.join(format!("chapter_{:04}.html", ch.spine_index + 1))
+            } else {
+                let p = PathBuf::from(&ch.output_file);
+                if p.is_absolute() { p } else { folder.join(p) }
+            };
+            if !out_path.is_file() {
+                continue;
+            }
+            let source_html = crate::vision_prepass::read_ocr_chapter(&self.config, &folder, ch.spine_index)
+                .unwrap_or_else(|| read_chapter_source(&source_epub, &ch.source_href).unwrap_or_default());
+            if source_html.trim().is_empty() {
+                continue;
+            }
+            chapters.push((gnc::html_to_text(&source_html), out_path));
+        }
+        log(format!("   🔎 Checking {} chapter(s) with the named-entity model (NER), {workers} at once", chapters.len()));
+        let engine = self.clone();
+        let jid = job_id.to_string();
+        let stop = cancel.clone();
+        let mode = if settings.auto_fix { "auto" } else { "review" };
+        let dir = folder.clone();
+        let mut review = tokio::task::spawn_blocking(move || {
+            let tagger: Option<&dyn gnc::NameTagger> = Some(ner.as_ref());
+            let progress = |done: usize, total: usize| {
+                let percent = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
+                engine.update_job_progress(&jid, JobProgress { completed: done, total, failed: 0, percent, eta_seconds: None });
+            };
+            crate::name_check::review_folder(&dir, &chapters, &entries, tagger, mode, workers, &|| stop.is_cancelled(), &progress)
+        })
+        .await
+        .map_err(|e| anyhow!("glossary name check failed: {e}"))?;
+        let files = review["files"].as_array().map(Vec::len).unwrap_or(0);
+        log(format!("   ✅ Glossary name check: {files} file(s) with names that differ from the glossary"));
+        save(&mut review);
+        if let Some(report) = review["report"].as_str().filter(|r| !r.is_empty()) {
+            self.push_job_output(job_id, report.to_string());
+        }
+        Ok(())
+    }
+
+    /// The last "Check glossary names in existing output…" result of a book, if any.
+    pub fn glossary_name_review(&self, book_id_or_path: &str) -> Result<Option<serde_json::Value>> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        Ok(crate::name_check::load_review(Path::new(&book.output_folder)))
+    }
+
+    /// "Apply checked" in the review dialog (see [`crate::name_check::apply_checked`]).
+    pub fn apply_glossary_name_fixes(&self, book_id_or_path: &str, items: &[serde_json::Value]) -> Result<serde_json::Value> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        crate::name_check::apply_checked(Path::new(&book.output_folder), items)
+    }
+
+    /// The dialog's Preview of one finding (`item`: `{file, raw, variants, ...}`): the translation's
+    /// snippets and, for a chapter, the source chapter's (see [`crate::name_check::preview`]).
+    pub fn glossary_name_preview(&self, book_id_or_path: &str, item: &serde_json::Value) -> Result<serde_json::Value> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let folder = PathBuf::from(&book.output_folder);
+        let file = item.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut source_text = String::new();
+        if !glossarion_qa::glossary_name_check::TITLE_FILES.contains(&file.as_str()) {
+            let (_, chs) = self.progress.list_chapters(&book.id)?;
+            let chapter = chs.iter().find(|ch| {
+                let out = if ch.output_file.is_empty() {
+                    format!("chapter_{:04}.html", ch.spine_index + 1)
+                } else {
+                    ch.output_file.clone()
+                };
+                Path::new(&out).file_name().map(|n| n.to_string_lossy() == file).unwrap_or(false)
+            });
+            if let Some(ch) = chapter {
+                let source_html = crate::vision_prepass::read_ocr_chapter(&self.config, &folder, ch.spine_index)
+                    .unwrap_or_else(|| read_chapter_source(Path::new(&book.source_path), &ch.source_href).unwrap_or_default());
+                source_text = glossarion_qa::glossary_name_check::html_to_text(&source_html);
+            }
+        }
+        crate::name_check::preview(&folder, item, &source_text)
+    }
+
+    /// The book's glossary_name_check/report.html, if it was written.
+    pub fn glossary_name_report(&self, book_id_or_path: &str) -> Result<Option<String>> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let path = glossarion_qa::glossary_name_check::report_path(Path::new(&book.output_folder));
+        Ok(std::fs::read_to_string(path).ok())
     }
 
     pub fn submit_compile_epub(

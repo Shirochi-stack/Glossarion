@@ -9,6 +9,7 @@ import { clearRemoteConfig, getRemoteConfig, isMacTauri, setMinimizeToTray, setS
 import { UpdateBanner, useUpdates } from "../features/updates/UpdatePanel";
 import { CommandPalette } from "../features/command-palette/CommandPalette";
 import { DependencyWelcome } from "../features/deps/DependencyWelcome";
+import { GlossaryNamesDialogHost } from "../features/glossary-names/GlossaryNameCheck";
 import { DownloadConfirm } from "../features/deps/DownloadConfirm";
 import { EpubStudioWorkspace } from "../features/epub-studio/EpubStudioWorkspace";
 import { GlossaryWorkspace } from "../features/glossary/GlossaryWorkspace";
@@ -267,6 +268,7 @@ export function AppShell() {
       <CommandPalette />
       <DependencyWelcome />
       <DownloadConfirm />
+      <GlossaryNamesDialogHost />
     </div>
   );
 }

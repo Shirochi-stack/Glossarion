@@ -1295,10 +1295,57 @@ def _name_check_book(out: Path) -> None:
         "location,아벨란 제국,Abelan Empire\n", encoding="utf-8")
 
 
+class _TitleCaseTagger:
+    """Stand-in for the NER model (the host venv has no ONNX Runtime and the test must not download the 104 MB
+    model): every capitalized run is a name."""
+
+    def entities(self, text):
+        import types
+
+        import glossary_name_check as name_check
+
+        return [types.SimpleNamespace(text=m.group(1), label="PER", score=1.0)
+                for m in name_check._CAPITALIZED_RUN.finditer(text)]
+
+    def with_threads(self, _threads):
+        return self
+
+
+def _ner_ready(monkeypatch):
+    import glossary_name_check as name_check
+
+    tagger = _TitleCaseTagger()
+    monkeypatch.setattr(name_check, "ner_status", lambda: name_check.NER_READY)
+    monkeypatch.setattr(name_check, "resolve_ner", lambda *a, **k: tagger)
+
+
 @needs_flet
-def test_qa_fix_glossary_names_sheet_reviews_and_fixes_checked_rows(tmp_path):
+def test_name_check_without_ner_says_so_and_starts_nothing(tmp_path, monkeypatch):
+    """2026-12-21 (owner): NER only. A build that cannot run it starts no job and says why."""
+    import glossary_name_check as name_check
+    from glossarion_mobile.ui.tools.qa_glossary_names import start_name_check
+
+    monkeypatch.setattr(name_check, "ner_status", lambda: name_check.NER_UNSUPPORTED)
+    tb = _tb()
+    target = tool_target(tmp_path, "Names")
+
+    async def scenario():
+        _conn, session = tb._fake_session("android")
+        ctx = _ctx(session.page, store={})
+        assert await start_name_check(ctx, [target.folder]) is None
+        assert ctx.jobs.specs == []
+        assert any("No names were checked: the named-entity model (NER) cannot run here "
+                   "(NER not available in this build)." in note for note in ctx.notes)
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_qa_fix_glossary_names_sheet_reviews_and_fixes_checked_rows(tmp_path, monkeypatch):
     from glossarion_mobile.ui.router import parse_route
     from glossarion_mobile.ui.tools.qa_screen import QaScannerScreen
+
+    _ner_ready(monkeypatch)
 
     tb = _tb()
     target = tool_target(tmp_path, "Names")
@@ -1313,9 +1360,7 @@ def test_qa_fix_glossary_names_sheet_reviews_and_fixes_checked_rows(tmp_path):
         assert off.name_fix_button.visible and off.name_fix_button.disabled
         _conn, session = tb._fake_session("android")
         page = session.page
-        # NER off: the host venv has no ONNX Runtime and the test must not download the 104 MB model
-        ctx = _ctx(page, store={"emergency_glossary_compliance_mode": "all",
-                                "glossary_name_check_use_ner": False})
+        ctx = _ctx(page, store={"emergency_glossary_compliance_mode": "all"})
         screen = QaScannerScreen(parse_route("/tools/qa"), ctx)
         _mount(page, screen.get_body())
         assert screen.name_fix_button.visible is True and screen.name_fix_button.disabled is True

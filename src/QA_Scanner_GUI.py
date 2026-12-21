@@ -353,7 +353,7 @@ class QAScannerMixin:
 
         def lines(snippets, color):
             if not snippets:
-                return "<p style='color:#888'>None found.</p>"
+                return "<p style='color:#888'>No matching text found.</p>"  # Flet and the Rust app say the same
             return "".join(
                 f"<p style='margin:4px 0 8px 0'>{_html.escape(before)}"
                 f"<span style='color:{color}; font-weight:bold'>{_html.escape(found)}</span>"
@@ -366,7 +366,7 @@ class QAScannerMixin:
                 f"{_html.escape(origin)})</span></p>"
                 f"<h4>In the translation ({len(translated)})</h4>{lines(translated, '#f0ad4e')}")
         if output_file not in name_check.TITLE_FILES:
-            body += f"<h4>In the source chapter ({len(source)})</h4>{lines(source, '#5a9fd4')}"
+            body += f"<h4>In the raw source chapter ({len(source)})</h4>{lines(source, '#5a9fd4')}"
         dialog = QDialog(parent)
         dialog.setWindowTitle(f"Preview — {output_file}")
         dialog.resize(760, 520)
@@ -401,7 +401,7 @@ class QAScannerMixin:
         folder = _normalize_qa_dialog_path(QFileDialog.getExistingDirectory(parent, caption, start))
         return [folder] if folder else []
 
-    def _glossary_name_review_with_progress(self, parent, title, folders, use_ner):
+    def _glossary_name_review_with_progress(self, parent, title, folders):
         """``review_folder`` for each folder on a worker thread behind a progress dialog (the NER model
         download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),
         so the window keeps responding. Returns the ``FolderReview`` list; None when cancelled."""
@@ -432,7 +432,7 @@ class QAScannerMixin:
                 state.update(text=f"{where['text']}Checking chapter {done + 1} of {total}...", value=done,
                              maximum=total)
 
-            ner = name_check.resolve_ner(use_ner, logs.append, progress=on_download, cancel=cancelled, retry=True)
+            ner = name_check.resolve_ner(logs.append, progress=on_download, cancel=cancelled, retry=True)
             workers = name_check.chapter_workers(ner, chosen=name_check.workers_from_config(
                 {"glossary_name_check_workers": getattr(self, 'glossary_name_check_workers_var',
                                                         self.config.get('glossary_name_check_workers', 0))}))
@@ -479,19 +479,17 @@ class QAScannerMixin:
         folders = self._glossary_name_fix_folders(parent)
         if not folders:
             return
-        use_ner = bool(getattr(self, 'glossary_name_check_use_ner_var',
-                               self.config.get('glossary_name_check_use_ner', True)))
-        if use_ner:
-            import ner_names
-            if ner_names.runtime_available() and not ner_names.model_installed():
-                answer = self._glossary_name_message(
-                    parent, title,
-                    "The glossary name check finds names with an English named-entity model (NER, 104 MB).\n"
-                    "Download it now? No uses the capitalization heuristic this time.",
-                    QMessageBox.Question, QMessageBox.Yes | QMessageBox.No)
-                use_ner = answer == QMessageBox.Yes
+        # NER only (owner 2026-12-21): without it nothing is checked, so it is installed first
+        if name_check.ner_status() != name_check.NER_READY:
+            from other_settings import offer_glossary_name_ner_install
+            offer_glossary_name_ner_install(self, parent)
+            state = name_check.ner_status()
+            if state != name_check.NER_READY:
+                self._glossary_name_message(parent, title, name_check.NO_NER.format(
+                    status=name_check.NER_STATUS_TEXTS[state]))
+                return
         try:
-            reviews = self._glossary_name_review_with_progress(parent, title, folders, use_ner)
+            reviews = self._glossary_name_review_with_progress(parent, title, folders)
         except Exception as e:
             self._glossary_name_message(parent, title, f"The glossary name check failed:\n{e}", QMessageBox.Warning)
             return
@@ -3755,51 +3753,35 @@ class QAScannerMixin:
             check_glossary_checkbox.setChecked(qa_settings.get('check_glossary_leakage', True))
             detection_layout.addWidget(check_glossary_checkbox)
 
-            # the label says whether NER does the check (owner 2026-10-27: ✓ when its model is installed); it
-            # follows "Use Named Entity Recognition model (NER)" below as that changes (owner 2026-10-28)
+            # the label says the check uses NER and its status sits beside it (owner 2026-12-21: no "Use NER"
+            # toggle, no heuristic); turning it on offers the install when NER is missing
             import glossary_name_check as name_check
-            ner_labels = name_check.NER_TOGGLE_LABELS  # mobile's QA Scanner Settings tile shows the same text
-            check_glossary_names_checkbox = self._create_styled_checkbox(ner_labels["installed"])
+            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,
+                                        glossary_name_inflection_types_row, glossary_name_ner_status_label,
+                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,
+                                        glossary_name_workers_row, offer_glossary_name_ner_install)
+            check_glossary_names_checkbox = self._create_styled_checkbox(name_check.QA_TOGGLE_LABEL)
             check_glossary_names_checkbox.setChecked(qa_settings.get('check_glossary_names', False))
-            check_glossary_names_checkbox.setToolTip(
-                "Flags chapters where a glossary name from the source chapter was translated with a\n"
-                "different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
-                "Names are found with a named-entity recognition model (NER, 104 MB, downloaded on\n"
-                "first use); \"Use Named Entity Recognition model (NER)\" below turns it off for a\n"
-                "capitalization heuristic (builds without ONNX Runtime always use the heuristic).\n"
-                "The settings below are the same as the name check's in Other Settings (a change in\n"
-                "either shows in both). Flagged chapters count as QA failures like other issues.")
+            check_glossary_names_checkbox.setToolTip(name_check.QA_TOGGLE_TOOLTIP)
             check_glossary_names_row = QWidget()
             check_glossary_names_layout = QHBoxLayout(check_glossary_names_row)
             check_glossary_names_layout.setContentsMargins(0, 0, 0, 0)
+            check_glossary_names_layout.setSpacing(10)
             check_glossary_names_layout.addWidget(check_glossary_names_checkbox)
-            ner_installed_icon = QLabel("✓")
-            ner_installed_icon.setStyleSheet("color: #4caf50; font-weight: bold; font-size: 12pt;")
-            ner_installed_icon.setToolTip("The named-entity model (NER) is installed")
-            check_glossary_names_layout.addWidget(ner_installed_icon)
+            check_glossary_names_layout.addWidget(glossary_name_ner_status_label(self))
             check_glossary_names_layout.addStretch()
             detection_layout.addWidget(check_glossary_names_row)
-
-            def _refresh_ner_label(_checked=None):
-                state = name_check.ner_status(bool(getattr(self, 'glossary_name_check_use_ner_var',
-                                                           self.config.get('glossary_name_check_use_ner', True))))
-                check_glossary_names_checkbox.setText(ner_labels[state])
-                ner_installed_icon.setVisible(state == "installed")
-            _refresh_ner_label()
+            check_glossary_names_checkbox.clicked.connect(
+                lambda checked: checked and offer_glossary_name_ner_install(self, dialog))
 
             # Other Settings' name check settings, one setting each (a change in either dialog shows in both):
             # entry types, Auto-fix strength, Chapters checked at once, Names keep their numbers, plural / tense
-            # exclusion (and the types they skip) and Use NER
-            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,
-                                        glossary_name_inflection_types_row, glossary_name_ner_row,
-                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,
-                                        glossary_name_workers_row)
+            # exclusion (and the types they skip)
             for glossary_names_setting_row in (glossary_entry_types_row(self, lambda: dialog),
                                                glossary_name_autofix_row(self), glossary_name_workers_row(self),
                                                glossary_name_numbers_row(self), glossary_name_plural_row(self),
                                                glossary_name_tense_row(self),
-                                               glossary_name_inflection_types_row(self, lambda: dialog),
-                                               glossary_name_ner_row(self, on_change=_refresh_ner_label)):
+                                               glossary_name_inflection_types_row(self, lambda: dialog)):
                 detection_layout.addWidget(glossary_names_setting_row)
                 glossary_names_setting_row.setVisible(check_glossary_names_checkbox.isChecked())
                 check_glossary_names_checkbox.toggled.connect(glossary_names_setting_row.setVisible)
@@ -3807,7 +3789,7 @@ class QAScannerMixin:
             glossary_names_fix_row = QWidget()
             glossary_names_fix_layout = QHBoxLayout(glossary_names_fix_row)
             glossary_names_fix_layout.setContentsMargins(20, 0, 0, 5)
-            glossary_names_fix_btn = QPushButton("Check glossary names in existing output…")
+            glossary_names_fix_btn = QPushButton(name_check.FIX_BUTTON_LABEL)
             glossary_names_fix_btn.setStyleSheet(
                 "background-color: #3a5f8a; color: white; padding: 4px 8px; border-radius: 3px;")
             glossary_names_fix_btn.setToolTip(

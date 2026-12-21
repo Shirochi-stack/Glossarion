@@ -182,6 +182,12 @@ class SettingsFeature:
                     apply_fresh_entry_types(self.store)
             except Exception:
                 log.exception("applying the fresh-config relations defaults failed")
+            try:  # the desktop's glossary name check upgrade (no "Use NER" key; Review first once)
+                from glossarion_mobile.state.setting_writes import apply_glossary_name_check_migration
+
+                apply_glossary_name_check_migration(self.store)
+            except Exception:
+                log.exception("migrating the glossary name check settings failed")
             if self.prefs is not None:
                 try:
                     self.prefs.load()

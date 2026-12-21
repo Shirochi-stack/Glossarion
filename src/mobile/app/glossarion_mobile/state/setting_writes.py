@@ -1098,6 +1098,31 @@ def apply_fresh_entry_types(store: Any, reset: bool = False) -> list:
     return _set_many(store, values)
 
 
+def apply_glossary_name_check_migration(store: Any) -> list:
+    """The desktop's glossary name check upgrade at load (``glossary_name_check.migrate_config``, which
+    ``owner_state`` runs too): the retired "Use NER" key is removed and a saved Auto-fix becomes Review first
+    once, recorded in ``glossary_name_check_migrations`` so an Auto-fix picked later is kept. A fresh config
+    is seeded (nothing written for it alone). Returns the keys changed."""
+    if store is None or not getattr(store, "loaded", True) or getattr(store, "read_only", False):
+        return []
+    checker = importlib.import_module("glossary_name_check")
+    before = store.snapshot()
+    after = dict(before)
+    if not checker.migrate_config(after):
+        return []
+    changed = [key for key in after if key not in before or before[key] != after[key]]
+    removed = [key for key in before if key not in after]
+    values = {key: after[key] for key in changed}
+    seed = getattr(store, "seed", None)
+    if not getattr(store, "exists", True) and callable(seed) and not removed:
+        seed(values)
+    else:
+        _set_many(store, values)
+        for key in removed:
+            _unset(store, key)
+    return changed + removed
+
+
 def reset_relations_toggle(store: Any, key: str) -> dict:
     """Settings' "Reset to default" of a Relations Tracker toggle: it follows the selected model again (the
     mobile default, ``relations_default_for_model``), its relations column with it. Returns ``{key: old

@@ -3861,6 +3861,7 @@ async fn submit_job(
                 .to_string();
             st.jobs.submit_qa_scan(target, mode)
         }
+        "glossary_names" => st.jobs.submit_glossary_name_review(target),
         "compile" => {
             let pdf_after_epub = body
                 .params
@@ -4464,6 +4465,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(qa["flagged_count"], 0);
+
+        // the Glossary Name Check's NER status (authorized like the manga deps) and its review
+        let unauthorized = client.get(format!("{base}/api/glossary-names/ner")).send().await.unwrap();
+        assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let ner: serde_json::Value = client
+            .get(format!("{base}/api/glossary-names/ner"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(["no_runtime", "no_model", "ready", "unsupported"].contains(&ner["state"].as_str().unwrap()), "{ner}");
+        assert!(ner["items"].as_array().unwrap().iter().any(|i| i["id"] == "ner_model"));
+        assert!(ner["text"].as_str().unwrap().starts_with("NER"));
+        let missing = client
+            .get(format!("{base}/api/glossary-names/review?book_id=nope"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
         server_task.abort();
     }

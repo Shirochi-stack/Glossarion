@@ -672,7 +672,9 @@ CHOICES_OVERRIDES = {
     "interactive_images_auto_expand_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
     # Glossary Refinement › Description tracker: the entry types whose earlier descriptions are kept
     "glossary_description_tracker_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
-    "glossary_name_check_mode": (("auto", "Auto-fix"), ("review", "Review first")),  # name_check_mode_combo
+    # name_check_mode_combo (glossary_name_check.MODE_LABELS; Review first is the default, owner 2026-12-21)
+    "glossary_name_check_mode": (("review", "Review first (list findings; you fix them)"),
+                                 ("auto", "Auto-fix (replaces close spellings automatically, as Auto-fix strength allows)")),
     # GlossaryManager_GUI relations_history_mode_combo (_RELATIONS_HISTORY_MODES / _RELATIONS_HISTORY_LABELS)
     "glossary_relations_history_mode": (("previous", "Previous one only"), ("full", "Full history"),
                                         ("current", "Current only")),
@@ -914,10 +916,17 @@ TOOLTIP_OVERRIDES = {
         "After each chapter, finds glossary names the model spelled differently (e.g. Walter Argent for "
         "Valter Argent).\n"
         "Uses the Emergency Glossary Compliance entry types (works without that toggle) and its own minimum "
-        "length."),
-    "glossary_name_check_use_ner": (
-        "Finds the names in each translated chapter with an English named-entity model (person / place / "
-        "organization; 104 MB, downloaded on first use). Off: a capitalization heuristic finds them."),
+        "length.\n"
+        "Names in the translation are found with a named-entity recognition model (NER, 104 MB). Turning this "
+        "on installs what NER needs when it is missing; without NER no names are checked."),
+    # the QA Scanner settings' toggle (glossary_name_check.QA_TOGGLE_TOOLTIP; a test keeps them equal)
+    "qa_scanner_settings.check_glossary_names": (
+        "Flags chapters where a glossary name from the source chapter was translated with a different "
+        "spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
+        "Names are found with a named-entity recognition model (NER, 104 MB). Turning this on installs "
+        "what NER needs when it is missing; without NER no names are checked.\n"
+        "The settings below are the same as the name check's in Other Settings (a change in either "
+        "shows in both). Flagged chapters count as QA failures like other issues."),
     "glossary_name_check_min_chars": (
         "Glossary names shorter than this are not checked (default 2: a 1-character raw name such as 강 also "
         "occurs inside ordinary words; 0 = every length). Names under 3 characters are "
@@ -955,14 +964,17 @@ TOOLTIP_OVERRIDES = {
     "glossary_name_check_workers": (
         "How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary "
         "name review, up to this device's cores (they are shared out between the checks, at most 4 each). "
-        "0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4. The capitalization heuristic checks one "
-        "chapter at a time."),
+        "0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4."),
     "glossary_name_check_autofix_level": (
         "Which findings Auto-fix replaces (and the review pre-checks). 1 Conservative: one close spelling of "
         "a character name. 2 Balanced: also the other entry types in scope. 3 Aggressive: every close "
         "spelling found, several per name and short names included."),
     "glossary_name_check_mode": (
-        "Auto-fix replaces one close spelling of a character name; Review first only logs what it finds."),
+        "Review first (default): nothing is changed. Findings are listed in the log and in "
+        "glossary_name_check/report.html; fix them with Check glossary names in existing output… "
+        "(Apply checked).\n"
+        "Auto-fix: after each chapter, the close spellings Auto-fix strength allows are replaced "
+        "automatically; anything less certain is only listed."),
     "glossary_refinement_chunking_mode": (
         "Send all entry types combines them within the token budget. If splitting is needed, "
         "characters and surnames are grouped first, followed by enabled gendered types, then other types. "
@@ -1033,11 +1045,11 @@ LABEL_OVERRIDES = {
     "active_profile": "Prompt profile",
     "auto_glossary_mode": "Glossary mode",
     "glossary_name_check_mode": "Glossary name check mode",
-    # the QA scanner's toggle text says whether NER is installed (picked at runtime, 2026-10-27)
-    # (nested under qa_scanner_settings: the full key, or the label fell back to "Check glossary names")
+    # the name check toggles say they use NER (glossary_name_check.QA_TOGGLE_LABEL / TRANSLATION_TOGGLE_LABEL,
+    # owner 2026-12-21; nested under qa_scanner_settings: the full key)
     "qa_scanner_settings.check_glossary_names": "Check glossary names with NER (Experimental)",
+    "glossary_name_check": "Glossary Name Check with NER After Translation (Experimental)",
     # the name check toggles Other Settings and the QA scanner build with one shared row (2026-10-28)
-    "glossary_name_check_use_ner": "Use Named Entity Recognition model (NER)",
     "glossary_name_check_match_numbers": "Names keep their numbers",
     "glossary_name_check_plural_exclusion": "NER plural exclusion",
     "glossary_name_check_tense_exclusion": "NER tense exclusion (not recommended)",

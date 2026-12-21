@@ -4,8 +4,8 @@
 //! should contain the entry's translated name. When it does not, the output is searched for a
 //! close spelling the model used instead (`Walter Argent` for glossary `Valter Argent`, `Gang
 //! Si-hyeon` for `Kang Si-hyeon`). The names in the output come from a named-entity model (NER,
-//! [`NameTagger`], run by the translator crate on ONNX Runtime) when it can run; otherwise, or with
-//! "Use Named Entity Recognition model (NER)" off, from a capitalization heuristic.
+//! [`NameTagger`], run by the translator crate on ONNX Runtime) only: where NER cannot run, no
+//! names are checked (the caller logs why).
 //!
 //! Plurals, honorific suffixes, possessives and sentence words glued to a name ("But Yoo So-jeong")
 //! are never reported as drift. Only character entries with exactly one close variant are fixed
@@ -110,16 +110,6 @@ fn capitalized_run() -> &'static FancyRegex {
     )
 }
 
-fn lower_word() -> &'static FancyRegex {
-    static C: OnceLock<FancyRegex> = OnceLock::new();
-    fancy(r"(?<![\w'’\-])[a-z][a-z'’\-]+", &C)
-}
-
-fn sentence_start() -> &'static Regex {
-    static C: OnceLock<Regex> = OnceLock::new();
-    re(r#"(?:^|[.!?。！？…:;"“”'‘’「」『』—\-(\[]\s*)$"#, &C)
-}
-
 fn separator_re() -> &'static Regex {
     static C: OnceLock<Regex> = OnceLock::new();
     re(r"[\s\-]+", &C)
@@ -174,16 +164,6 @@ pub fn norm(text: &str) -> String {
 
 fn char_len(s: &str) -> usize {
     s.chars().count()
-}
-
-/// The last `n` characters before byte offset `end`.
-fn last_chars(text: &str, end: usize, n: usize) -> &str {
-    let head = &text[..end];
-    let start = head.char_indices().rev().nth(n.saturating_sub(1)).map(|(i, _)| i).unwrap_or(0);
-    if n == 0 {
-        return "";
-    }
-    &head[start..]
 }
 
 /// Translated chapter markup as text: script / style blocks dropped, tags as spaces, entities
@@ -705,37 +685,8 @@ fn expected_present(expected: &str, text: &str, match_numbers: bool) -> bool {
     )
 }
 
-/// Capitalized runs in the output that are not ordinary words, keyed by [`norm`].
-fn name_candidates(text: &str) -> HashMap<String, String> {
-    let lower_words: HashSet<String> = lower_word()
-        .find_iter(text)
-        .filter_map(Result::ok)
-        .map(|m| m.as_str().replace('’', "'"))
-        .collect();
-    let mut found = HashMap::new();
-    for caps in capitalized_run().captures_iter(text).filter_map(Result::ok) {
-        let Some(g) = caps.get(1) else { continue };
-        let run = g.as_str().trim_matches(|c: char| c == ' ' || c == '-' || c == '\'' || c == '’');
-        if !run.contains(' ') {
-            if sentence_start().is_match(last_chars(text, g.start(), 4)) {
-                continue; // capitalization at a sentence start says nothing
-            }
-            if lower_words.contains(&casefold(run).replace('’', "'")) {
-                continue; // the chapter also uses it as an ordinary word
-            }
-        }
-        let core = clean_candidate(run);
-        let key = norm(&core);
-        if core.is_empty() || char_len(&key) < 2 {
-            continue;
-        }
-        found.entry(key).or_insert(core);
-    }
-    found
-}
-
-/// In a chapter title / TOC label / book title every run of up to four capitalized words is a
-/// candidate (Title Case puts a name in one run with its neighbours).
+/// Every run of up to four capitalized words inside a name the NER model found (a glossary entry is
+/// often a given name alone; Title Case puts a name in one run with its neighbours).
 fn title_candidates(text: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
     let mut seen = HashSet::new();
@@ -838,8 +789,6 @@ pub struct NameCheckSettings {
     pub enabled: bool,
     /// `glossary_name_check_mode`: "auto" (Auto-fix) or "review" (Review first: only reports).
     pub auto_fix: bool,
-    /// "Use Named Entity Recognition model (NER)" (`glossary_name_check_use_ner`).
-    pub use_ner: bool,
     /// "Chapters checked at once" (`glossary_name_check_workers`; 0 = Auto).
     pub workers: usize,
     pub scope: NameCheckScope,
@@ -847,7 +796,7 @@ pub struct NameCheckSettings {
 
 impl Default for NameCheckSettings {
     fn default() -> Self {
-        Self { enabled: false, auto_fix: true, use_ner: true, workers: 0, scope: NameCheckScope::default() }
+        Self { enabled: false, auto_fix: true, workers: 0, scope: NameCheckScope::default() }
     }
 }
 
@@ -919,7 +868,6 @@ impl NameCheckSettings {
         Self {
             enabled: truthy(get("glossary_name_check").as_ref(), false),
             auto_fix: mode_value != "review",
-            use_ner: truthy(get("glossary_name_check_use_ner").as_ref(), true),
             workers: int_value(get("glossary_name_check_workers").as_ref())
                 .unwrap_or(0)
                 .clamp(0, MAX_CHAPTER_WORKERS as i64) as usize,
@@ -968,8 +916,8 @@ pub fn entry_type_allowed(entry_type: &str, mode: &str, custom_types: &[String])
     entry_type == "character"
 }
 
-/// The QA scanner's "Chapters checked at once": only NER calls run in parallel (the heuristic
-/// checks one chapter at a time). `chosen` sets the count (up to `cores`); 0 = Auto: the
+/// The QA scanner's "Chapters checked at once": NER calls run in parallel (without NER nothing is
+/// checked, one at a time). `chosen` sets the count (up to `cores`); 0 = Auto: the
 /// "Maximum parallel workers" budget (`budget`, 0 = every core) shared out at
 /// [`ner_threads`] cores per call.
 pub fn chapter_workers(ner: bool, chosen: usize, budget: usize, cores: usize) -> usize {
@@ -1173,14 +1121,36 @@ impl ChapterResult {
 /// The named-entity model: the names (person / place / organization / misc) it finds in a text.
 pub trait NameTagger: Send + Sync {
     fn entity_texts(&self, text: &str) -> Vec<String>;
+    /// The names, or why the model could not run on `text`: the check then reports nothing for that
+    /// text (never every glossary name as missing).
+    fn try_entity_texts(&self, text: &str) -> Result<Vec<String>, String> {
+        Ok(self.entity_texts(text))
+    }
+    /// The first model error since the last call (the caller logs it, like Python's "⚠️ Glossary name
+    /// check failed for ..." line, and keeps the file's record as it was).
+    fn take_error(&self) -> Option<String> {
+        None
+    }
+}
+
+/// The model failed during a check: an error for the caller to log (nothing is recorded or fixed).
+fn tagger_error(ner: Option<&dyn NameTagger>) -> std::io::Result<()> {
+    match ner.and_then(|t| t.take_error()) {
+        Some(e) => Err(std::io::Error::other(format!("the NER model failed: {e}"))),
+        None => Ok(()),
+    }
 }
 
 /// Names the NER model finds in the output, keyed by [`norm`], and the `parts` (runs inside a name
 /// that only count as a spacing / hyphen respelling of a glossary name in prose).
-fn ner_candidates(text: &str, tagger: &dyn NameTagger, title: bool) -> (HashMap<String, String>, HashSet<String>) {
+fn ner_candidates(
+    text: &str,
+    tagger: &dyn NameTagger,
+    title: bool,
+) -> Result<(HashMap<String, String>, HashSet<String>), String> {
     let mut found: HashMap<String, String> = HashMap::new();
     let mut parts: HashSet<String> = HashSet::new();
-    for entity in tagger.entity_texts(text) {
+    for entity in tagger.try_entity_texts(text)? {
         let core = clean_candidate(&entity);
         let key = norm(&core);
         if !core.is_empty() && char_len(&key) >= 2 {
@@ -1196,12 +1166,12 @@ fn ner_candidates(text: &str, tagger: &dyn NameTagger, title: bool) -> (HashMap<
             }
         }
     }
-    (found, parts)
+    Ok((found, parts))
 }
 
-/// Compare one translated chapter with its source chapter text. `ner`: the model finds the
-/// candidate spellings, alone (else the capitalization heuristic). `title`: the text is a title in
-/// Title Case.
+/// Compare one translated chapter with its source chapter text. `ner`: the model that finds the
+/// candidate spellings; without it no names are checked (an empty result). `title`: the text is a
+/// title in Title Case.
 pub fn check_chapter(
     source_text: &str,
     output_markup: &str,
@@ -1211,6 +1181,7 @@ pub fn check_chapter(
     title: bool,
 ) -> ChapterResult {
     let mut result = ChapterResult { output_file: output_file.to_string(), findings: Vec::new() };
+    let Some(tagger) = ner else { return result };
     if entries.is_empty() || source_text.is_empty() || output_markup.is_empty() {
         return result;
     }
@@ -1259,24 +1230,13 @@ pub fn check_chapter(
             continue;
         }
         if candidates.is_none() {
-            // with NER on, its names are the only candidates; the heuristic is the fallback
-            let c = match ner {
-                Some(tagger) => {
-                    let (found, p) = ner_candidates(&output_text, tagger, title);
-                    parts = p;
-                    found
-                }
-                None => {
-                    let mut found = name_candidates(&output_text);
-                    if title {
-                        for (key, core) in title_candidates(&output_text) {
-                            found.entry(key).or_insert(core);
-                        }
-                    }
-                    found
-                }
+            // the NER model's names are the only candidates; a model that failed checks nothing
+            let Ok((found, p)) = ner_candidates(&output_text, tagger, title) else {
+                result.findings.clear();
+                return result;
             };
-            candidates = Some(c);
+            parts = p;
+            candidates = Some(found);
         }
         let cands = candidates.as_ref().expect("candidates set above");
         let expected_key = norm(&entry.translated);
@@ -1439,6 +1399,39 @@ pub fn finding_snippets(output_markup: &str, finding: &Finding, width: usize, li
     snippets(&text, &patterns, width, limit)
 }
 
+/// The review's Preview widths and limits (PySide6 / Flet `finding_snippets` / `source_snippets`).
+pub const PREVIEW_WIDTH: usize = 90;
+pub const PREVIEW_LIMIT: usize = 50;
+pub const SOURCE_PREVIEW_WIDTH: usize = 60;
+pub const SOURCE_PREVIEW_LIMIT: usize = 20;
+
+/// `[(before, raw name, after)]`: where the finding's raw name occurs in the source chapter text.
+pub fn source_snippets(source_text: &str, finding: &Finding, width: usize, limit: usize) -> Vec<[String; 3]> {
+    if finding.raw.is_empty() {
+        return Vec::new();
+    }
+    let Ok(pattern) = FancyRegex::new(&fancy_regex::escape(&finding.raw)) else { return Vec::new() };
+    snippets(source_text, &[pattern], width, limit)
+}
+
+/// The Preview of one finding: where its variants are in the translation and, for a chapter (not
+/// a title file), where its raw name is in the source chapter (`None` for title files), as Flet's
+/// `_preview_snippets` gives them.
+pub fn preview_snippets(
+    output_file: &str,
+    output_markup: &str,
+    source_text: &str,
+    finding: &Finding,
+) -> (Vec<[String; 3]>, Option<Vec<[String; 3]>>) {
+    if TITLE_FILES.contains(&output_file) {
+        return (finding_snippets(&escape_attr(output_markup), finding, PREVIEW_WIDTH, PREVIEW_LIMIT), None);
+    }
+    (
+        finding_snippets(output_markup, finding, PREVIEW_WIDTH, PREVIEW_LIMIT),
+        Some(source_snippets(source_text, finding, SOURCE_PREVIEW_WIDTH, SOURCE_PREVIEW_LIMIT)),
+    )
+}
+
 fn write_text(path: &Path, text: &str) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".namecheck.tmp");
@@ -1461,6 +1454,7 @@ pub fn check_and_fix_file(
     let markup = String::from_utf8_lossy(&bytes).into_owned();
     let name = output_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let result = check_chapter(source_text, &markup, entries, &name, ner, false);
+    tagger_error(ner)?;
     let mut replaced = 0;
     let fixable = result.fixable();
     if auto_fix && !fixable.is_empty() {
@@ -1713,12 +1707,14 @@ fn chapter_html(folder: &Path, output_ref: &str) -> Option<PathBuf> {
 }
 
 /// Fix one of [`TITLE_FILES`] in place; the translated_headers.txt titles are also fixed in the
-/// chapter HTML files they were written into. Returns the changed rows.
+/// chapter HTML files they were written into. Each file is copied into `backup_dir` (when given)
+/// before its first change, as Python's `fix_title_file(..., backup_dir=)`. Returns the changed rows.
 pub fn fix_title_file(
     folder: &Path,
     name: &str,
     findings_for: &dyn Fn(&TitleRow) -> Vec<Finding>,
     reviewed: bool,
+    backup_dir: Option<&Path>,
 ) -> std::io::Result<Vec<ChangedRow>> {
     let Some((content, rows)) = read_title_rows(folder, name) else { return Ok(Vec::new()) };
     let changed = fix_title_rows(&rows, findings_for, reviewed);
@@ -1726,6 +1722,7 @@ pub fn fix_title_file(
         return Ok(changed);
     }
     let path = folder.join(name);
+    backup_once(&path, backup_dir)?;
     match content {
         TitleContent::Json(mut map) => {
             for c in &changed {
@@ -1753,10 +1750,68 @@ pub fn fix_title_file(
             let markup = String::from_utf8_lossy(&bytes).into_owned();
             let (new_markup, replaced) = apply_fixes(&markup, &c.findings, reviewed);
             if replaced > 0 {
+                backup_once(&html_path, backup_dir)?;
                 write_text(&html_path, &new_markup)?;
             }
         }
     }
+    Ok(changed)
+}
+
+/// Where [`fix_files`] keeps the first, unfixed copy of each file it changes.
+pub const BACKUP_DIR: &str = "glossary_name_check_backup";
+
+/// Copy `path` into `backup_dir` once (the first, unfixed version is kept).
+fn backup_once(path: &Path, backup_dir: Option<&Path>) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (backup_dir, path.file_name()) else { return Ok(()) };
+    std::fs::create_dir_all(dir)?;
+    let backup = dir.join(name);
+    if !backup.exists() {
+        std::fs::copy(path, backup)?;
+    }
+    Ok(())
+}
+
+/// Apply reviewed fixes ("Apply checked"): `plan` is output file -> the findings checked in it;
+/// every variant passed in is replaced. Each file is backed up first (`backup_dir`, default
+/// [BACKUP_DIR] in the folder) and its rows count as fixed in the report ([mark_fixed]).
+/// Returns the files changed and how many names were replaced in each.
+pub fn fix_files(
+    folder: &Path,
+    plan: &[(String, Vec<Finding>)],
+    backup_dir: Option<&Path>,
+) -> std::io::Result<Vec<(String, usize)>> {
+    let default_backup = folder.join(BACKUP_DIR);
+    let backup_dir = Some(backup_dir.unwrap_or(&default_backup));
+    let mut changed = Vec::new();
+    for (output_file, findings) in plan {
+        let path = folder.join(output_file);
+        if findings.is_empty() || !path.is_file() {
+            continue;
+        }
+        if TITLE_FILES.contains(&output_file.as_str()) {
+            let all = |_: &TitleRow| findings.clone();
+            let rows = fix_title_file(folder, output_file, &all, true, backup_dir)?;
+            if !rows.is_empty() {
+                changed.push((output_file.clone(), rows.iter().map(|r| r.replaced).sum()));
+            }
+            continue;
+        }
+        let markup = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
+        let (new_markup, replaced) = apply_fixes(&markup, findings, true);
+        if replaced == 0 {
+            continue;
+        }
+        backup_once(&path, backup_dir)?;
+        write_text(&path, &new_markup)?;
+        changed.push((output_file.clone(), replaced));
+    }
+    let done: Vec<(String, Vec<Finding>)> = plan
+        .iter()
+        .filter(|(f, _)| changed.iter().any(|(c, _)| c == f))
+        .cloned()
+        .collect();
+    mark_fixed(folder, &done);
     Ok(changed)
 }
 
@@ -1778,6 +1833,7 @@ pub fn check_and_fix_titles(
             continue;
         }
         let result = check_title_rows(&rows, entries, name, ner);
+        tagger_error(ner)?;
         let fixable = !result.fixable().is_empty();
         if record {
             let markup = rows.iter().map(row_markup).collect::<Vec<_>>().join("\n");
@@ -1789,7 +1845,7 @@ pub fn check_and_fix_titles(
         let mut fixed = Vec::new();
         if auto_fix && fixable {
             let auto = |row: &TitleRow| check_chapter(&row.original, &row_markup(row), entries, "", ner, true).fixable();
-            fixed = fix_title_file(folder, name, &auto, false)?;
+            fixed = fix_title_file(folder, name, &auto, false, None)?;
         }
         out.push((result, fixed));
     }
@@ -1888,6 +1944,87 @@ pub fn record_findings(output_dir: &Path, output_file: &str, findings: &[Finding
     }
     data.insert("files".into(), Value::Object(files));
     save_records(output_dir, &data);
+}
+
+/// Fixes applied from the review (``plan``: file -> findings) count as fixed in the report.
+pub fn mark_fixed(output_dir: &Path, plan: &[(String, Vec<Finding>)]) {
+    let _guard = RECORDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = load_records(output_dir);
+    let mut files = files_of(&data);
+    let mut touched = false;
+    for (output_file, findings) in plan {
+        let Some(rows) = files.get_mut(output_file).and_then(|v| v.as_array_mut()) else { continue };
+        for row in rows.iter_mut() {
+            let variants: Vec<String> = row
+                .get("variants")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let raw = s_of(row, "raw").to_string();
+            let hit = findings.iter().any(|f| f.raw == raw && f.variants == variants);
+            if hit && s_of(row, "status") == STATUS_REVIEW {
+                row["status"] = Value::String(STATUS_FIXED_REVIEWED.into());
+                touched = true;
+            }
+        }
+    }
+    if touched {
+        data.insert("files".into(), Value::Object(files));
+        save_records(output_dir, &data);
+    }
+}
+
+/// The book's findings record (`glossary_name_check/findings.json`): output file -> rows.
+pub fn load_findings(output_dir: &Path) -> Map<String, Value> {
+    files_of(&load_records(output_dir))
+}
+
+/// Where the book's report is written.
+pub fn report_path(output_dir: &Path) -> PathBuf {
+    output_dir.join(REPORT_DIR).join(REPORT_FILE)
+}
+
+/// A finding as JSON for the review dialog (the record's fields plus `fixable`).
+pub fn finding_json(f: &Finding, markup: &str, status: &str) -> Value {
+    json!({
+        "raw": f.raw,
+        "expected": f.expected,
+        "variants": f.variants,
+        "occurrences": f.occurrences,
+        "entry_type": f.entry_type,
+        "origin": f.origin,
+        "kind": f.kind,
+        "fixable": f.fixable(),
+        "status": status,
+        "snippets": finding_snippets(markup, f, 70, 3),
+    })
+}
+
+/// A finding the review dialog sent back (`raw`, `expected`, `variants`, `entry_type`, `kind`).
+pub fn finding_from_json(v: &Value) -> Option<Finding> {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let variants: Vec<String> = v
+        .get("variants")?
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str().map(String::from))
+        .collect();
+    let kind = match s("kind").as_str() {
+        KIND_MISSING => KIND_MISSING,
+        KIND_AMBIGUOUS => KIND_AMBIGUOUS,
+        _ => KIND_VARIANT,
+    };
+    let expected = s("expected");
+    (!expected.is_empty() && !variants.is_empty()).then(|| Finding {
+        raw: s("raw"),
+        expected,
+        entry_type: s("entry_type"),
+        kind,
+        variants,
+        occurrences: v.get("occurrences").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+        origin: s("origin"),
+        autofix_level: AUTOFIX_CONSERVATIVE,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2042,12 +2179,50 @@ mod tests {
         }
     }
 
+    fn walter() -> FixedTagger {
+        FixedTagger(vec!["Walter Argent"])
+    }
+
+    /// A model that fails on every text (a broken ONNX Runtime / model file).
+    struct FailingTagger(std::sync::Mutex<Option<String>>);
+
+    impl NameTagger for FailingTagger {
+        fn entity_texts(&self, _text: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn try_entity_texts(&self, _text: &str) -> Result<Vec<String>, String> {
+            self.0.lock().unwrap().get_or_insert_with(|| "bad model".into());
+            Err("bad model".into())
+        }
+        fn take_error(&self) -> Option<String> {
+            self.0.lock().unwrap().take()
+        }
+    }
+
+    #[test]
+    fn a_failed_model_checks_nothing_and_the_caller_gets_the_error() {
+        // owner 2026-12-21 (NER only): a model that fails must not turn every glossary name into "missing"
+        let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
+        let failing = FailingTagger(std::sync::Mutex::new(None));
+        let r = check_chapter("발터 아르겐트가 웃었다.", "<p>Walter Argent smiled.</p>", &e, "c1.html", Some(&failing), false);
+        assert!(r.findings.is_empty(), "{:?}", r.findings);
+        assert_eq!(failing.take_error().as_deref(), Some("bad model"));
+        // the per-file check reports the error and neither fixes nor records anything
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c1.html");
+        std::fs::write(&path, "<p>Walter Argent smiled.</p>").unwrap();
+        let err = check_and_fix_file(&path, "발터 아르겐트가 웃었다.", &e, true, Some(&failing), true).unwrap_err();
+        assert_eq!(err.to_string(), "the NER model failed: bad model");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "<p>Walter Argent smiled.</p>");
+        assert!(!dir.path().join(REPORT_DIR).exists());
+    }
+
     #[test]
     fn finds_a_respelled_character_name_and_fixes_it() {
         let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
         let src = "발터 아르겐트가 웃었다. 발터 아르겐트는 떠났다.";
         let out = "<p>Walter Argent smiled at her.</p><p>Then Walter Argent left the room.</p>";
-        let r = check_chapter(src, out, &e, "c1.html", None, false);
+        let r = check_chapter(src, out, &e, "c1.html", Some(&walter()), false);
         assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
         let f = &r.findings[0];
         assert_eq!(f.kind, KIND_VARIANT);
@@ -2065,9 +2240,9 @@ mod tests {
     fn present_names_plurals_and_possessives_are_not_reported() {
         let e = entries(&[row("발터", "Valter", "character")]);
         let src = "발터가 웃었다.";
-        assert!(check_chapter(src, "<p>Valter's sword shone.</p>", &e, "", None, false).findings.is_empty());
+        assert!(check_chapter(src, "<p>Valter's sword shone.</p>", &e, "", Some(&FixedTagger(vec!["Valter's"])), false).findings.is_empty());
         // a possessive spelling variant is reported without its 's
-        let r = check_chapter(src, "<p>He saw that Walter's sword shone.</p>", &e, "", None, false);
+        let r = check_chapter(src, "<p>He saw that Walter's sword shone.</p>", &e, "", Some(&FixedTagger(vec!["Walter's"])), false);
         assert_eq!(r.reportable()[0].variants, vec!["Walter".to_string()]);
     }
 
@@ -2078,16 +2253,17 @@ mod tests {
         let e = build_entries(&rows, &scope);
         let src = "수인들이 달렸다.";
         let out = "<p>The Beastmen ran across the plain.</p>";
-        assert!(check_chapter(src, out, &e, "", None, false).findings.is_empty());
+        let beastmen = FixedTagger(vec!["Beastmen"]);
+        assert!(check_chapter(src, out, &e, "", Some(&beastmen), false).findings.is_empty());
         // off: the plural is no longer the name (only -s / -es at the end of the whole name counts)
         scope.plural_exclusion = false;
         let e = build_entries(&rows, &scope);
-        assert_eq!(check_chapter(src, out, &e, "", None, false).findings.len(), 1);
+        assert_eq!(check_chapter(src, out, &e, "", Some(&beastmen), false).findings.len(), 1);
         // the type is skipped: the same
         scope.plural_exclusion = true;
         scope.inflection_skip_types = vec!["race".into()];
         let e = build_entries(&rows, &scope);
-        assert_eq!(check_chapter(src, out, &e, "", None, false).findings.len(), 1);
+        assert_eq!(check_chapter(src, out, &e, "", Some(&beastmen), false).findings.len(), 1);
     }
 
     #[test]
@@ -2127,23 +2303,42 @@ mod tests {
         let e = build_entries(&rows, &scope);
         assert_eq!(e.entries.len(), 2);
         let src = "대검성이 왔다.";
-        let r = check_chapter(src, "<p>The Sword Sant arrived.</p>", &e, "", None, false);
+        let sant = FixedTagger(vec!["Sword Sant"]);
+        let r = check_chapter(src, "<p>The Sword Sant arrived.</p>", &e, "", Some(&sant), false);
         assert_eq!(r.findings[0].variants, vec!["Sword Sant".to_string()]);
         assert!(!r.findings[0].fixable(), "Conservative fixes character names only");
         let e = build_entries(&rows, &NameCheckScope { autofix_level: AUTOFIX_BALANCED, ..scope });
-        assert!(check_chapter(src, "<p>The Sword Sant arrived.</p>", &e, "", None, false).findings[0].fixable());
+        assert!(check_chapter(src, "<p>The Sword Sant arrived.</p>", &e, "", Some(&sant), false).findings[0].fixable());
     }
 
     #[test]
-    fn ner_candidates_replace_the_heuristic() {
+    fn ner_names_are_the_only_candidates() {
         let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
         let src = "발터 아르겐트";
-        // at a sentence start the heuristic skips a single word; NER names it
         let out = "<p>Nothing here. Walter Argent? No.</p>";
         let r = check_chapter(src, out, &e, "", Some(&FixedTagger(vec!["Walter Argent"])), false);
         assert_eq!(r.reportable()[0].variants, vec!["Walter Argent".to_string()]);
+        // a capitalized run the model did not tag is never a candidate (no heuristic)
         let r = check_chapter(src, out, &e, "", Some(&FixedTagger(vec![])), false);
         assert_eq!(r.findings[0].kind, KIND_MISSING);
+        assert!(r.reportable().is_empty());
+    }
+
+    #[test]
+    fn without_ner_no_names_are_checked() {
+        let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
+        let out = "<p>Walter Argent smiled. Then Walter Argent left.</p>";
+        let r = check_chapter("발터 아르겐트가 웃었다.", out, &e, "c1.html", None, false);
+        assert!(r.findings.is_empty(), "{:?}", r.findings);
+        assert!(check_chapter("발터 아르겐트", "Walter Argent's Sword", &e, "", None, true).findings.is_empty());
+        let pairs = vec![("발터 아르겐트".to_string(), out.to_string(), "c1.html".to_string())];
+        assert!(check_pairs(&pairs, &e, None, 2, &|| false).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c1.html");
+        std::fs::write(&path, out).unwrap();
+        let (r, n) = check_and_fix_file(&path, "발터 아르겐트", &e, true, None, true).unwrap();
+        assert!(r.findings.is_empty() && n == 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), out);
     }
 
     #[test]
@@ -2153,8 +2348,7 @@ mod tests {
             "glossary_name_check_mode": "review",
             "glossary_name_check_min_chars": 15,
             "glossary_name_check_autofix_level": 3,
-            "glossary_name_check_use_ner": false,
-            "glossary_name_check_workers": 4,
+           "glossary_name_check_workers": 4,
             "glossary_name_check_tense_exclusion": true,
             "glossary_name_check_inflection_skip_types": ["character"],
             "emergency_glossary_compliance_mode": "custom",
@@ -2162,7 +2356,7 @@ mod tests {
         });
         let get = |k: &str| cfg.get(k).cloned();
         let s = NameCheckSettings::from_lookup(&get);
-        assert!(s.enabled && !s.auto_fix && !s.use_ner);
+        assert!(s.enabled && !s.auto_fix);
         assert_eq!(s.workers, 4);
         assert_eq!(s.scope.min_chars, 10);
         assert_eq!(s.scope.autofix_level, 3);
@@ -2196,7 +2390,7 @@ mod tests {
         let meta = json!({"title": "The Walter Argent Saga", "original_title": "발터 아르겐트 이야기"});
         std::fs::write(dir.path().join(METADATA_FILE), meta.to_string()).unwrap();
         let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
-        let results = check_and_fix_titles(dir.path(), &e, true, None, &TITLE_FILES, true).unwrap();
+        let results = check_and_fix_titles(dir.path(), &e, true, Some(&walter()), &TITLE_FILES, true).unwrap();
         assert_eq!(results.len(), 2, "{results:?}");
         let text = std::fs::read_to_string(dir.path().join(HEADERS_FILE)).unwrap();
         assert!(text.contains("  Translated: Valter Argent's Sword\n"), "{text}");
@@ -2219,18 +2413,61 @@ mod tests {
         std::fs::write(&path, "<p>Walter Argent drew the <b>Walter Argent</b> blade.</p>").unwrap();
         let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
         // Review first: only reported
-        let (r, n) = check_and_fix_file(&path, "발터 아르겐트", &e, false, None, true).unwrap();
+        let (r, n) = check_and_fix_file(&path, "발터 아르겐트", &e, false, Some(&walter()), true).unwrap();
         assert_eq!((r.reportable().len(), n), (1, 0));
         assert!(std::fs::read_to_string(&path).unwrap().contains("Walter"));
         assert!(summary_line(dir.path()).unwrap().contains("0 fixed, 1 to review"));
-        let (_, n) = check_and_fix_file(&path, "발터 아르겐트", &e, true, None, true).unwrap();
+        let (_, n) = check_and_fix_file(&path, "발터 아르겐트", &e, true, Some(&walter()), true).unwrap();
         assert_eq!(n, 2);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "<p>Valter Argent drew the <b>Valter Argent</b> blade.</p>");
         assert_eq!(chapter_log_lines(&r, true, 2), vec!["📖 Glossary name check: c1.html: Walter Argent → Valter Argent (fixed)".to_string()]);
         // after the fix the record is replaced: nothing left for this file
-        let (r, _) = check_and_fix_file(&path, "발터 아르겐트", &e, true, None, true).unwrap();
+        let (r, _) = check_and_fix_file(&path, "발터 아르겐트", &e, true, Some(&walter()), true).unwrap();
         assert!(r.findings.is_empty());
         assert!(summary_line(dir.path()).unwrap().contains("every glossary name matches"));
+    }
+
+    #[test]
+    fn apply_checked_backs_up_fixes_and_marks_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c1.html");
+        let original = "<p>Walter Argent drew the blade.</p>";
+        std::fs::write(&path, original).unwrap();
+        let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
+        let (r, _) = check_and_fix_file(&path, "발터 아르겐트", &e, false, Some(&walter()), true).unwrap();
+        let finding = r.reportable()[0].clone();
+        // the dialog's JSON round trip
+        let sent = finding_from_json(&finding_json(&finding, original, STATUS_REVIEW)).unwrap();
+        assert_eq!((sent.raw.as_str(), sent.variants.clone()), (finding.raw.as_str(), finding.variants.clone()));
+        let changed = fix_files(dir.path(), &[("c1.html".into(), vec![sent])], None).unwrap();
+        assert_eq!(changed, vec![("c1.html".to_string(), 1)]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "<p>Valter Argent drew the blade.</p>");
+        assert_eq!(std::fs::read_to_string(dir.path().join(BACKUP_DIR).join("c1.html")).unwrap(), original);
+        let rows = load_findings(dir.path());
+        assert_eq!(rows["c1.html"][0]["status"], STATUS_FIXED_REVIEWED);
+        assert!(summary_line(dir.path()).unwrap().contains("1 fixed, 0 to review"));
+        // a second apply keeps the first (unfixed) backup
+        std::fs::write(&path, "<p>Walter Argent again.</p>").unwrap();
+        fix_files(dir.path(), &[("c1.html".into(), vec![finding])], None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(BACKUP_DIR).join("c1.html")).unwrap(), original);
+    }
+
+    #[test]
+    fn apply_checked_backs_up_title_files_and_their_chapters() {
+        // as Python's fix_title_file(..., backup_dir): translated_headers.txt and the chapter file the
+        // title was written into are both kept in the backup folder before the Apply checked fix
+        let dir = tempfile::tempdir().unwrap();
+        let headers = "Chapter 1:\n  Original:   발터 아르겐트의 검\n  Translated: Walter Argent's Sword\n  Output File: response_001.html\n";
+        std::fs::write(dir.path().join(HEADERS_FILE), headers).unwrap();
+        let chapter = "<h1>Walter Argent's Sword</h1><p>Text.</p>";
+        std::fs::write(dir.path().join("response_001.html"), chapter).unwrap();
+        let e = entries(&[row("발터 아르겐트", "Valter Argent", "character")]);
+        let results = check_and_fix_titles(dir.path(), &e, false, Some(&walter()), &[HEADERS_FILE], true).unwrap();
+        let finding = results[0].0.reportable()[0].clone();
+        fix_files(dir.path(), &[(HEADERS_FILE.into(), vec![finding])], None).unwrap();
+        assert!(std::fs::read_to_string(dir.path().join(HEADERS_FILE)).unwrap().contains("Translated: Valter Argent's Sword"));
+        assert_eq!(std::fs::read_to_string(dir.path().join(BACKUP_DIR).join(HEADERS_FILE)).unwrap(), headers);
+        assert_eq!(std::fs::read_to_string(dir.path().join(BACKUP_DIR).join("response_001.html")).unwrap(), chapter);
     }
 
     #[test]
@@ -2249,8 +2486,8 @@ mod tests {
         let pairs: Vec<(String, String, String)> = (0..6)
             .map(|i| ("발터 아르겐트".to_string(), format!("<p>So Walter Argent left {i}.</p>"), format!("c{i}.html")))
             .collect();
-        let out = check_pairs(&pairs, &e, None, 3, &|| false);
+        let out = check_pairs(&pairs, &e, Some(&walter()), 3, &|| false);
         assert_eq!(out.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
-        assert!(check_pairs(&pairs, &e, None, 3, &|| true).is_empty());
+        assert!(check_pairs(&pairs, &e, Some(&walter()), 3, &|| true).is_empty());
     }
 }

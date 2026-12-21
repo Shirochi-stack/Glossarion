@@ -15187,7 +15187,8 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
     """Glossary Name Check After Translation (experimental, GLOSSARY_NAME_CHECK).
 
     Auto-fix mode rewrites the saved chapter when exactly one close spelling of a
-    character name replaced the glossary name; Review first mode only logs.
+    character name replaced the glossary name; Review first mode (the default) only logs.
+    Names are found with the NER model only; without it nothing is checked.
     """
     try:
         import glossary_name_check as name_check
@@ -15202,7 +15203,9 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
         if not entries:
             return
         auto_fix = name_check.auto_fix_from_env()
-        ner = name_check.resolve_ner(name_check.use_ner_from_env(), print)
+        ner = name_check.resolve_ner(print)
+        if ner is None:
+            return  # NER only: resolve_ner logged why no names are checked
         result, replaced = name_check.check_and_fix_file(
             output_path, name_check.html_to_text(source_html), entries, auto_fix=auto_fix, ner=ner,
             record=True)

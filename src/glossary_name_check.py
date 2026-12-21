@@ -5,8 +5,8 @@ translated chapter should contain the entry's translated name. When it does
 not, the output is searched for a close spelling the model used instead
 (``Walter Argent`` for glossary ``Valter Argent``, ``Gang Si-hyeon`` for
 ``Kang Si-hyeon``). The names in the output come from the NER model
-(``ner_names``, "Use Named Entity Recognition model (NER)") when this build can
-run it; otherwise, or with the setting off, from a capitalization heuristic.
+(``ner_names``) only: where it cannot run, no names are checked and the log says
+why once (owner 2026-12-21: no capitalization-heuristic fallback, no NER toggle).
 
 Measured on the local validation corpus (63 books, 11k chapters), the rules
 below keep plurals, honorific suffixes, possessives and sentence words glued
@@ -51,8 +51,6 @@ _WORD = r"[A-Z][\w'’\-]*"
 _CAPITALIZED_RUN = re.compile(
     r"(?<![\w'’\-])(" + _WORD + r"(?:\s+(?:(?:von|van|de|del|di|la|le|of|du)\s+)?" + _WORD + r")*)"
 )
-_LOWER_WORD = re.compile(r"(?<![\w'’\-])[a-z][a-z'’\-]+")
-_SENTENCE_START = re.compile(r"(?:^|[.!?。！？…:;\"“”'‘’「」『』—\-\(\[]\s*)$")
 _APOSTROPHE_FORMS = "(?:'|’|&#39;|&#x27;|&apos;|&rsquo;|&#8217;)"
 
 KIND_VARIANT = "variant"
@@ -440,26 +438,6 @@ def _expected_present(expected, text, match_numbers=True):
     return re.search(pattern, _fold(text)) is not None
 
 
-def _name_candidates(text):
-    """Capitalized runs in the output that are not ordinary words, keyed by ``_norm``."""
-    lower_words = {w.replace("’", "'") for w in _LOWER_WORD.findall(text)}
-    found = {}
-    for match in _CAPITALIZED_RUN.finditer(text):
-        run = match.group(1).strip(" -'’")
-        if " " not in run:
-            before = text[max(0, match.start() - 4):match.start()]
-            if _SENTENCE_START.search(before):
-                continue  # capitalization at a sentence start says nothing
-            if run.casefold().replace("’", "'") in lower_words:
-                continue  # the chapter also uses it as an ordinary word
-        core = _clean_candidate(run)
-        key = _norm(core)
-        if not core or len(key) < 2:
-            continue
-        found.setdefault(key, core)
-    return found
-
-
 def _title_candidates(text):
     """Title Case puts a name in one capitalized run with its neighbours ("Walter Argent's Sword"), so
     in a chapter title / TOC label / book title every run of up to four capitalized words is a candidate."""
@@ -633,8 +611,8 @@ def load_entries(glossary_path, *, mode="characters", custom_types=(), min_chars
 
 def _ner_candidates(text, tagger, title=False):
     """Names the NER model finds in the output (person / place / organization / misc), keyed by
-    ``_norm`` like ``_name_candidates``; NER also sees names at a sentence start and names that are
-    ordinary words elsewhere ("Rose"), which the capitalization heuristic has to skip.
+    ``_norm``; NER also sees names at a sentence start and names that are ordinary words elsewhere
+    ("Rose").
 
     Returns ``(candidates, parts)``. Every run of up to four words inside a name is a candidate too
     (``_title_candidates``): a glossary entry is often a given name alone ("Minho" in "Lee Min-ho").
@@ -660,10 +638,10 @@ def _ner_candidates(text, tagger, title=False):
 
 def check_chapter(source_text, output_markup, entries, output_file="", *, ner=None, title=False):
     """Compare one translated chapter with its source chapter. ``ner``: a ``ner_names.NerTagger``
-    finds the candidate spellings, alone (else the capitalization heuristic). ``title``: the text is a
-    title in Title Case (``_title_candidates``)."""
+    finds the candidate spellings; without it no names are checked (an empty result). ``title``: the
+    text is a title in Title Case (``_title_candidates``)."""
     result = ChapterResult(output_file=output_file)
-    if not entries or not source_text or not output_markup:
+    if ner is None or not entries or not source_text or not output_markup:
         return result
     output_text = html_to_text(output_markup)
     level = getattr(entries, "autofix_level", AUTOFIX_CONSERVATIVE)
@@ -705,15 +683,7 @@ def check_chapter(source_text, output_markup, entries, output_file="", *, ner=No
                                                                   entry_tenses, names, numbers):
             continue  # there in that form, whether NER tagged it or not
         if candidates is None:
-            # with NER on, its names are the only candidates (owner, 2026-10-27); the capitalization
-            # heuristic is the fallback where NER cannot run
-            if ner is not None:
-                candidates, parts = _ner_candidates(output_text, ner, title)
-            else:
-                candidates = _name_candidates(output_text)
-                if title:
-                    for key, core in _title_candidates(output_text).items():
-                        candidates.setdefault(key, core)
+            candidates, parts = _ner_candidates(output_text, ner, title)
         expected_key = _norm(entry.translated)
         if (entry_plurals or entry_tenses) and any(
                 _inflected_same(entry.translated, core, entry_plurals, entry_tenses, names)
@@ -906,73 +876,224 @@ def _truthy(value, default=True):
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
-def use_ner_from_env(env=None):
-    """"Use Named Entity Recognition model (NER)" (default on)."""
-    env = os.environ if env is None else env
-    return _truthy(env.get("GLOSSARY_NAME_CHECK_USE_NER"), True)
+# ---- NER: what it needs here, its status label, the install, the one log line ------------------------
+# The check finds names with the NER model only (owner 2026-12-21: no capitalization-heuristic fallback and
+# no separate "Use NER" toggle; the name check toggles say they use NER and show this status beside them).
+# The model runs on ONNX Runtime (``ner_names``), never PyTorch: a build without onnxruntime gets it from the
+# Packages system's "Manga translation" package (onnxruntime, CPU), then the model downloads (104 MB).
+
+NER_READY = "ready"
+NER_NO_MODEL = "no_model"
+NER_NO_RUNTIME = "no_runtime"
+NER_UNSUPPORTED = "unsupported"
+#: the status label beside the glossary name check toggles (PySide6, Flet and the Rust app say the same)
+NER_STATUS_TEXTS = {
+    NER_READY: "NER installed",
+    NER_NO_MODEL: "NER model not installed",
+    NER_NO_RUNTIME: "NER not installed: ONNX Runtime missing",
+    NER_UNSUPPORTED: "NER not available in this build",
+}
+#: the Packages entry that brings ONNX Runtime (``runtime_packages``: onnxruntime, OpenCV, RapidOCR)
+NER_RUNTIME_PACKAGE = "manga"
+NER_RUNTIME_TITLE = "ONNX Runtime (Manga translation package)"
+NER_INSTALL_TITLE = "Install NER?"
+NER_INSTALL_BUTTON = "Install"
+NER_INSTALL_LATER = "Not now"
+NER_RESTART_NOTE = "ONNX Runtime was installed. Restart Glossarion to finish; the NER model downloads on first use."
+
+#: the two name check toggles (Other Settings and the QA Scanner settings; every GUI uses the same words)
+TRANSLATION_TOGGLE_LABEL = "Glossary Name Check with NER After Translation (Experimental)"
+QA_TOGGLE_LABEL = "Check glossary names with NER (Experimental)"
+NER_TOGGLE_NOTE = ("Names in the translation are found with a named-entity recognition model (NER, 104 MB). "
+                   "Turning this on installs what NER needs when it is missing; without NER no names are checked.")
+QA_TOGGLE_TOOLTIP = ("Flags chapters where a glossary name from the source chapter was translated with a different "
+                     "spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
+                     "Names are found with a named-entity recognition model (NER, 104 MB). Turning this on installs "
+                     "what NER needs when it is missing; without NER no names are checked.\n"
+                     "The settings below are the same as the name check's in Other Settings (a change in either "
+                     "shows in both). Flagged chapters count as QA failures like other issues.")
+FIX_BUTTON_LABEL = "Check glossary names in existing output…"
+
+# ---- Glossary Name Check Mode (glossary_name_check_mode): Review first by default (owner 2026-12-21) ----
+MODE_REVIEW = "review"
+MODE_AUTO = "auto"
+DEFAULT_MODE = MODE_REVIEW
+#: the choices, Review first first (every GUI shows these words)
+MODE_LABELS = {
+    MODE_REVIEW: "Review first (list findings; you fix them)",
+    MODE_AUTO: "Auto-fix (replaces close spellings automatically, as Auto-fix strength allows)",
+}
+MODE_TOOLTIP = ("Review first (default): nothing is changed. Findings are listed in the log and in "
+                "glossary_name_check/report.html; fix them with Check glossary names in existing output… "
+                "(Apply checked).\n"
+                "Auto-fix: after each chapter, the close spellings Auto-fix strength allows are replaced "
+                "automatically; anything less certain is only listed.")
+
+#: one-time config upgrades, recorded by id in this list (the Rust app keeps the same key and ids)
+MIGRATIONS_KEY = "glossary_name_check_migrations"
+MODE_REVIEW_MIGRATION = "mode_review_default"
+#: settings that no longer exist ("Use Named Entity Recognition model (NER)": NER is the only way now)
+RETIRED_KEYS = ("glossary_name_check_use_ner",)
 
 
-def use_ner_from_config(config, env=None):
-    config = config if isinstance(config, dict) else {}
-    if "glossary_name_check_use_ner" in config:
-        return _truthy(config["glossary_name_check_use_ner"], True)
-    return use_ner_from_env(env)
+def mode_of(value):
+    """A saved / env mode, Review first unless it says Auto-fix."""
+    return MODE_AUTO if str(value or "").strip().lower() == MODE_AUTO else MODE_REVIEW
 
 
-def ner_status(use_ner=True):
-    """What finds the names here: "installed" (the NER model is downloaded and this build runs it),
-    "missing" (it downloads on first use), "unsupported" (no ONNX Runtime in this build) or "off" (the
-    setting; the capitalization heuristic finds them)."""
-    if not use_ner:
-        return "off"
+def migrate_config(config):
+    """Upgrade a saved config once (PySide6 and Flet at load, the Rust app likewise): drop ``RETIRED_KEYS``;
+    ``mode_review_default`` turns a saved Auto-fix into Review first once and is recorded, so an Auto-fix the
+    user picks later is kept. Returns True when ``config`` changed."""
+    if not isinstance(config, dict):
+        return False
+    changed = False
+    for key in RETIRED_KEYS:
+        if key in config:
+            config.pop(key, None)
+            changed = True
+    done = config.get(MIGRATIONS_KEY)
+    done = [str(i) for i in done] if isinstance(done, (list, tuple)) else []
+    if MODE_REVIEW_MIGRATION not in done:
+        if "glossary_name_check_mode" in config and mode_of(config["glossary_name_check_mode"]) == MODE_AUTO:
+            config["glossary_name_check_mode"] = MODE_REVIEW
+        config[MIGRATIONS_KEY] = done + [MODE_REVIEW_MIGRATION]
+        changed = True
+    return changed
+
+
+def _module_present(name):
+    try:
+        import importlib.util
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _runtime_package_status():
+    """The Packages entry that brings ONNX Runtime, or None where packages cannot be installed (phones, a
+    build without the package list)."""
+    try:
+        import runtime_packages as packages
+        if packages.on_phone():
+            return None
+        status = packages.status(NER_RUNTIME_PACKAGE)
+    except Exception:
+        return None
+    return status if (status.installable or status.present) else None
+
+
+def ner_status():
+    """What the name check can do here: ``NER_READY`` (the model is downloaded and this build runs it),
+    ``NER_NO_MODEL`` (ONNX Runtime is here, the model is not: it downloads on first use or from the install),
+    ``NER_NO_RUNTIME`` (no ONNX Runtime yet; the Packages system installs it) or ``NER_UNSUPPORTED``."""
     try:
         import ner_names
     except ImportError:
-        return "unsupported"
+        return NER_UNSUPPORTED
+    if ner_names.runtime_available():
+        try:
+            return NER_READY if ner_names.model_installed() else NER_NO_MODEL
+        except Exception:
+            return NER_NO_MODEL
+    if _module_present("manga_models") and _runtime_package_status() is not None:
+        return NER_NO_RUNTIME
+    return NER_UNSUPPORTED
+
+
+def ner_status_text(state=None):
+    """The status label's text (``NER_STATUS_TEXTS``) for ``state`` (None: ``ner_status()``)."""
+    return NER_STATUS_TEXTS[state or ner_status()]
+
+
+def ner_needs_install(state=None):
+    """Turning a name check toggle on offers the install (``ner_install_question``) in these states."""
+    return (state or ner_status()) in (NER_NO_MODEL, NER_NO_RUNTIME)
+
+
+def ner_install_items(state=None):
+    """``[(title, bytes)]`` the install downloads: ONNX Runtime's package when it is missing, then the model."""
+    state = state or ner_status()
+    items = []
+    if state == NER_NO_RUNTIME:
+        status = _runtime_package_status()
+        items.append((NER_RUNTIME_TITLE, int(getattr(status, "size", 0) or 0)))
+    if state in (NER_NO_RUNTIME, NER_NO_MODEL):
+        try:
+            import manga_models
+            spec = manga_models.get_spec(manga_models.NER_MODEL_KEY)
+            items.append((str(spec.title), int(spec.size or 0)))
+        except Exception:
+            items.append(("English named-entity model (NER)", 108952255))
+    return items
+
+
+def ner_install_question(state=None):
+    """``(title, text)`` of the question asked when a name check toggle is turned on without NER."""
+    from verified_download import format_size as fmt
+    items = ner_install_items(state)
+    needs = ", ".join(f"{title} ({fmt(size)})" if size else title for title, size in items)
+    return NER_INSTALL_TITLE, (f"The glossary name check finds names with a named-entity model (NER). "
+                               f"It needs: {needs}. PyTorch is not needed.")
+
+
+def install_ner(progress=None, cancel=None, log=None):
+    """Install what NER needs here (blocking: a worker thread): ONNX Runtime through the Packages system when
+    it is missing, then the model. ``progress(text, percent)``; ``cancel`` a callable / Event (the downloads
+    resume next time). Returns ``{"restart": bool}``: True when ONNX Runtime only works after a restart."""
+    report = progress or (lambda _text, _percent: None)
+    state = ner_status()
+    if state == NER_UNSUPPORTED:
+        raise RuntimeError(NER_STATUS_TEXTS[NER_UNSUPPORTED])
+    if state == NER_NO_RUNTIME:
+        import runtime_packages as packages
+        result = packages.install([NER_RUNTIME_PACKAGE], progress=lambda p: report(p.text, p.percent), cancel=cancel)
+        if result.restart_required:
+            return {"restart": True}
+        import importlib
+        importlib.invalidate_caches()
+    import ner_names
     if not ner_names.runtime_available():
-        return "unsupported"
-    try:
-        return "installed" if ner_names.model_installed() else "missing"
-    except Exception:
-        return "missing"
+        return {"restart": True}
 
+    def on_model(item):
+        mb = 1024 * 1024
+        text = ("Verifying the named-entity model (NER)..." if getattr(item, "phase", "") == "verify" else
+                f"Downloading the named-entity model (NER): {getattr(item, 'downloaded', 0) / mb:.1f} / "
+                f"{getattr(item, 'total', 0) / mb:.1f} MB")
+        report(text, int(getattr(item, "percent", 0) or 0))
 
-#: The "Check glossary names" toggle's text for each ``ner_status`` (desktop QA Scanner settings and the
-#: mobile QA Scanner Settings tile): it says whether NER does the check (owner 2026-10-27)
-NER_TOGGLE_LABELS = {
-    "installed": "Check glossary names with NER (Experimental)",
-    "missing": "Check glossary names (Experimental) — NER not installed (downloads on first use)",
-    "unsupported": "Check glossary names (Experimental) — NER not supported in this build",
-    "off": "Check glossary names (Experimental) — NER off",
-}
-
-
-def ner_toggle_label(use_ner=True):
-    """The "Check glossary names" toggle text for "Use Named Entity Recognition model (NER)" = ``use_ner``."""
-    return NER_TOGGLE_LABELS[ner_status(use_ner)]
+    ner_names.ensure_model(log, cancel, on_model)
+    with _ner_lock:
+        _ner_notes.clear()  # a later run loads it (and logs a new reason if it still cannot)
+    return {"restart": False}
 
 
 _ner_notes = set()
 _ner_lock = threading.Lock()
 
+NER_LOG_UNSUPPORTED = "ℹ️ Glossary name check: skipped, NER is not available in this build (no names are checked)"
+NER_LOG_NO_RUNTIME = ("ℹ️ Glossary name check: skipped, NER is not installed (ONNX Runtime is missing; turning the "
+                      "check on in Settings installs it)")
+NER_LOG_FAILED = "⚠️ Glossary name check: skipped, the NER model could not be loaded ({error})"
 
-def resolve_ner(use_ner, log=None, *, progress=None, cancel=None, retry=False):
-    """The NER tagger when it is switched on and this build can run it (downloading the model on first
-    use; ``progress`` gets ``manga_models.DownloadProgress`` reports, ``cancel()`` stops the download);
-    None means the capitalization heuristic. Each fallback reason is logged once per process.
 
-    A failed load (no network) is not tried again for every chapter: later calls use the heuristic
-    until a ``retry`` call (the Check glossary names dialogs, where the user asked for the model)."""
-    if not use_ner:
-        return None
+def resolve_ner(log=None, *, progress=None, cancel=None, retry=False):
+    """The NER tagger when this build can run it (downloading the model on first use; ``progress`` gets
+    ``manga_models.DownloadProgress`` reports, ``cancel()`` stops the download). None: no names are checked;
+    the reason is logged once per process (``NER_LOG_*``).
+
+    A failed load (no network) is not tried again for every chapter: later calls return None until a
+    ``retry`` call (the Check glossary names dialogs, where the user asked for the model)."""
     try:
         import ner_names
     except ImportError:
         ner_names = None
     if ner_names is None or not ner_names.runtime_available():
-        if log and "unsupported" not in _ner_notes:
-            _ner_notes.add("unsupported")
-            log("ℹ️ Glossary name check: NER is not supported in this build; using the capitalization heuristic")
+        reason = NER_NO_RUNTIME if ner_status() == NER_NO_RUNTIME else NER_UNSUPPORTED
+        if log and reason not in _ner_notes:
+            _ner_notes.add(reason)
+            log(NER_LOG_NO_RUNTIME if reason == NER_NO_RUNTIME else NER_LOG_UNSUPPORTED)
         return None
     # parallel chapters wait here for the first load instead of each starting the download
     with _ner_lock:
@@ -984,7 +1105,7 @@ def resolve_ner(use_ner, log=None, *, progress=None, cancel=None, retry=False):
             if cancel is not None and cancel():
                 return None  # the user stopped the download; a later run may download it
             if log and "failed" not in _ner_notes:
-                log(f"⚠️ Glossary name check: the NER model could not be loaded ({exc}); using the capitalization heuristic")
+                log(NER_LOG_FAILED.format(error=exc))
             _ner_notes.add("failed")
             return None
         _ner_notes.discard("failed")
@@ -998,7 +1119,7 @@ def enabled_from_env(env=None):
 
 def auto_fix_from_env(env=None):
     env = os.environ if env is None else env
-    return str(env.get("GLOSSARY_NAME_CHECK_MODE", "auto")).strip().lower() != "review"
+    return mode_of(env.get("GLOSSARY_NAME_CHECK_MODE", DEFAULT_MODE)) == MODE_AUTO
 
 
 def source_chapters_for_folder(folder_path, progress_path=None):
@@ -1076,8 +1197,8 @@ def workers_from_config(config):
 
 
 def chapter_workers(ner, max_workers=None, chosen=0):
-    """Chapters checked at once. Only NER calls run in parallel (the heuristic is pure Python): one
-    loaded model checks several chapters at the same time. ``chosen`` ("Chapters checked at once", 1 up
+    """Chapters checked at once (1 without a tagger: nothing is checked then): one loaded NER model
+    checks several chapters at the same time. ``chosen`` ("Chapters checked at once", 1 up
     to the cores, ``max_chapter_workers``) sets the count (each check then gets the cores shared out,
     ``scan_folder``); 0 = Auto: each call uses ``ner_names.ner_threads()`` cores within the
     "Maximum parallel workers" budget: 16 cores and "All cores" check 4 chapters at once, 2 cores or
@@ -1171,6 +1292,7 @@ NO_SOURCES = ("This folder has no translation_progress.json / chapters_full.json
               "chapters cannot be matched to their source chapters, and no translated_headers.txt, "
               "TOC.txt or metadata.json.")
 ALL_MATCH = "Every glossary name in this folder matches the glossary."
+NO_NER = "No names were checked: the named-entity model (NER) cannot run here ({status})."
 
 
 @dataclass
@@ -1179,13 +1301,15 @@ class FolderReview:
     folder: str
     glossary_path: str = ""
     chapters: list = field(default_factory=list)  # [ChapterResult] with reportable findings
-    problem: str = ""  # why nothing could be checked (NO_GLOSSARY / NO_ENTRIES / NO_SOURCES)
+    problem: str = ""  # why nothing could be checked (NO_GLOSSARY / NO_ENTRIES / NO_SOURCES / NO_NER)
 
 
 def review_folder(folder_path, scope, *, stop=None, ner=None, progress=None, workers=None, settings=None,
                   selected_files=None, progress_path=None):
     """Scan one output folder for the review dialog (desktop QA Scanner, Glossarion Mobile): its
-    chapters, then the chapter titles, TOC and book metadata (``check_titles``)."""
+    chapters, then the chapter titles, TOC and book metadata (``check_titles``). Only lists: fixes are
+    applied by ``fix_files`` when the user applies the checked rows. Without ``ner`` nothing is
+    checked (``NO_NER``)."""
     review = FolderReview(folder=folder_path)
     glossary_path = find_glossary_for_folder(folder_path)
     if not glossary_path:
@@ -1199,6 +1323,9 @@ def review_folder(folder_path, scope, *, stop=None, ner=None, progress=None, wor
     has_titles = selected_files is None and any(os.path.isfile(os.path.join(folder_path, name)) for name in TITLE_FILES)
     if not source_chapters_for_folder(folder_path, progress_path) and not has_titles:
         review.problem = NO_SOURCES
+        return review
+    if ner is None:
+        review.problem = NO_NER.format(status=ner_status_text())
         return review
     review.chapters = scan_folder(folder_path, entries, stop=stop, ner=ner, progress=progress, workers=workers,
                                   selected_files=selected_files, progress_path=progress_path)

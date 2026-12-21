@@ -120,42 +120,54 @@ def _fake_ner(monkeypatch, models: FakeModels, runtime: bool = True):
     monkeypatch.setitem(sys.modules, "manga_models", models)
 
 
-def test_schema_label_mentions_ner_like_desktop():
-    """The nested setting's label is desktop's toggle text (it fell back to "Check glossary names")."""
+TRANSLATION_KEY = "glossary_name_check"
+
+
+def _status(tile) -> str:
+    """The NER status line under a name check switch (its first badge)."""
+    row = tile.badges.controls[0]
+    return row.controls[1].value
+
+
+def _no_packages(monkeypatch, phone=True):
+    import runtime_packages
+
+    monkeypatch.setattr(runtime_packages, "on_phone", lambda: phone)
+
+
+def test_schema_labels_say_the_checks_use_ner_like_desktop():
+    """2026-12-21 (owner): both switches say they use NER; there is no "Use NER" setting any more."""
     import glossary_name_check as name_check
     import settings_schema
 
-    label = settings_schema.spec(KEY).label
-    assert label == name_check.NER_TOGGLE_LABELS["installed"] == "Check glossary names with NER (Experimental)"
+    assert settings_schema.spec(KEY).label == name_check.QA_TOGGLE_LABEL == "Check glossary names with NER (Experimental)"
+    assert settings_schema.spec(TRANSLATION_KEY).label == name_check.TRANSLATION_TOGGLE_LABEL == (
+        "Glossary Name Check with NER After Translation (Experimental)")
     assert KEY in [hit.key for hit in settings_schema.search("NER")]
-
-
-def test_ner_toggle_label_follows_ner_status(monkeypatch):
-    import glossary_name_check as name_check
-
-    for state in ("installed", "missing", "unsupported", "off"):
-        monkeypatch.setattr(name_check, "ner_status", lambda use_ner=True, s=state: s)
-        assert name_check.ner_toggle_label(True) == name_check.NER_TOGGLE_LABELS[state]
-    assert "NER not installed" in name_check.NER_TOGGLE_LABELS["missing"]
+    assert not settings_schema.has_spec("glossary_name_check_use_ner")
+    assert settings_schema.effective_default("glossary_name_check_mode") == "review"
 
 
 @needs_flet
-def test_tile_text_says_whether_ner_does_the_check(tmp_path, monkeypatch):
-    from glossarion_mobile.ui.settings.tiles import make_tile
+@pytest.mark.parametrize("key", [KEY, TRANSLATION_KEY])
+def test_tile_shows_the_desktop_label_and_the_ner_status(tmp_path, monkeypatch, key):
+    import glossary_name_check as name_check
+    from glossarion_mobile.ui.settings.tiles import GlossaryNamesTile, make_tile
 
     models = FakeModels()
     _fake_ner(monkeypatch, models)
     ctx = _ctx(tmp_path)
-    tile = make_tile(ctx.schema.spec(KEY), ctx)
-    assert tile.title_text.value == ("Check glossary names (Experimental) — NER not installed "
-                                     "(downloads on first use)")
+    tile = make_tile(ctx.schema.spec(key), ctx)
+    assert isinstance(tile, GlossaryNamesTile)
+    assert tile.title_text.value == (name_check.QA_TOGGLE_LABEL if key == KEY else name_check.TRANSLATION_TOGGLE_LABEL)
+    assert _status(tile) == "NER model not installed"
     models.installed.add(NER_KEY)
-    ctx.store.set(("glossary_name_check_use_ner",), True)
     tile.refresh(push=False)
-    assert tile.title_text.value == "Check glossary names with NER (Experimental)"
-    ctx.store.set(("glossary_name_check_use_ner",), False)
+    assert _status(tile) == "NER installed"
+    _fake_ner(monkeypatch, models, runtime=False)
+    _no_packages(monkeypatch)
     tile.refresh(push=False)
-    assert tile.title_text.value == "Check glossary names (Experimental) — NER off"
+    assert _status(tile) == "NER not available in this build"
 
 
 @needs_flet
@@ -180,7 +192,7 @@ def test_switching_on_offers_the_ner_download(tmp_path, monkeypatch):
         assert title == "Download models"
         assert body.startswith("Check glossary names needs English named-entity model (NER)")
         assert models.calls == [("download", NER_KEY)]
-        assert tile.title_text.value == "Check glossary names with NER (Experimental)"
+        assert _status(tile) == "NER installed"
 
         # off and on again with the model there: no question
         asked = len(ctx.extras["asked"])
@@ -192,6 +204,7 @@ def test_switching_on_offers_the_ner_download(tmp_path, monkeypatch):
         # Cancel keeps the toggle on (the scan downloads the model on first use, like desktop)
         models.installed.clear()
         tile.activate()
+        tile.refresh(push=False)
         ctx.extras["answers"] = ["cancel"]
         tile.activate()
         await asyncio.sleep(0.05)
@@ -202,20 +215,68 @@ def test_switching_on_offers_the_ner_download(tmp_path, monkeypatch):
 
 
 @needs_flet
-def test_no_question_when_ner_is_off_or_unsupported(tmp_path, monkeypatch):
+def test_no_question_when_ner_cannot_run_here(tmp_path, monkeypatch):
     from glossarion_mobile.ui.settings.tiles import make_tile
 
     models = FakeModels()
 
-    async def scenario(data, runtime):
-        _fake_ner(monkeypatch, models, runtime=runtime)
-        ctx = _ctx(tmp_path, data)
+    async def scenario():
+        _fake_ner(monkeypatch, models, runtime=False)
+        _no_packages(monkeypatch)
+        ctx = _ctx(tmp_path)
         tile = make_tile(ctx.schema.spec(KEY), ctx)
         ctx.extras["answers"] = []
         tile.activate()
         await asyncio.sleep(0.05)
         assert not ctx.extras.get("asked") and models.calls == []
-        return tile.title_text.value
+        return _status(tile)
 
-    assert asyncio.run(scenario({"glossary_name_check_use_ner": False}, True)).endswith("NER off")
-    assert asyncio.run(scenario({}, False)).endswith("NER not supported in this build")
+    assert asyncio.run(scenario()) == "NER not available in this build"
+
+
+def test_settings_load_drops_use_ner_and_moves_auto_fix_to_review_once(tmp_path):
+    """The desktop's one-time upgrade (glossary_name_check.migrate_config) at Settings load."""
+    from glossarion_mobile.state.setting_writes import apply_glossary_name_check_migration
+
+    ctx = _ctx(tmp_path, {"glossary_name_check_mode": "auto", "glossary_name_check_use_ner": False})
+    changed = apply_glossary_name_check_migration(ctx.store)
+    assert sorted(changed) == ["glossary_name_check_migrations", "glossary_name_check_mode",
+                               "glossary_name_check_use_ner"]
+    assert ctx.store.get("glossary_name_check_mode") == "review"
+    assert not ctx.store.has("glossary_name_check_use_ner")
+    assert ctx.store.get("glossary_name_check_migrations") == ["mode_review_default"]
+    ctx.store.set("glossary_name_check_mode", "auto")  # picked afterwards: kept
+    assert apply_glossary_name_check_migration(ctx.store) == []
+    assert ctx.store.get("glossary_name_check_mode") == "auto"
+
+
+def test_the_check_job_takes_no_ner_switch():
+    """The job always uses NER (resolve_ner has no on / off argument any more)."""
+    import inspect
+
+    import glossary_name_check as name_check
+    from glossarion_mobile.job_kinds import glossary_names
+    from glossarion_mobile.ui.tools import qa_glossary_names
+
+    assert "use_ner" not in inspect.signature(name_check.resolve_ner).parameters
+    assert 'params.get("ner")' not in inspect.getsource(glossary_names)
+    assert '"ner":' not in inspect.getsource(qa_glossary_names.start_name_check)
+
+
+@needs_flet
+def test_qa_scanner_settings_open_the_check_in_existing_output(tmp_path):
+    """Like the desktop QA Scanner settings: the on-demand check sits right under the name check switch."""
+    import glossary_name_check as name_check
+    from glossarion_mobile.ui.settings.section_page import SectionPage
+
+    ctx = _ctx(tmp_path)
+    routes = []
+    ctx.navigate_route = routes.append
+    page = SectionPage(None, ctx, section_id="qa.settings")
+    page.get_body()
+    holder = page.after_tiles[KEY]
+    button = holder.content
+    assert button.content == name_check.FIX_BUTTON_LABEL == "Check glossary names in existing output…"
+    assert button.key == "qa-settings-glossary-names"
+    button.on_click(None)
+    assert routes and "glossary-names" in routes[-1]

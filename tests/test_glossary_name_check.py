@@ -1,6 +1,7 @@
 """Glossary Name Check (experimental): glossary_name_check core, translation hook, QA scanner."""
 import json
 import os
+import re
 import sys
 
 import pytest
@@ -13,10 +14,53 @@ import glossary_name_check as g  # noqa: E402
 import ner_names  # noqa: E402
 
 
+class _Entity:
+    def __init__(self, text):
+        self.text, self.label, self.score = text, "PER", 1.0
+
+
+class CapsTagger:
+    """Test stand-in for the NER model (no 104 MB download, no ONNX Runtime): capitalized runs that are not a
+    sentence start or an ordinary word elsewhere in the chapter, as the model would tag them in these texts.
+    The app itself has no such fallback (owner 2026-12-21): without NER no names are checked."""
+
+    _LOWER_WORD = re.compile(r"(?<![\w'’\-])[a-z][a-z'’\-]+")
+    _SENTENCE_START = re.compile(r"(?:^|[.!?。！？…:;\"“”'‘’「」『』—\-\(\[]\s*)$")
+
+    def entities(self, text):
+        lower = {w.replace("’", "'") for w in self._LOWER_WORD.findall(text)}
+        found = []
+        for match in g._CAPITALIZED_RUN.finditer(text):
+            run = match.group(1).strip(" -'’")
+            if " " not in run and (self._SENTENCE_START.search(text[max(0, match.start() - 4):match.start()])
+                                   or run.casefold().replace("’", "'") in lower):
+                continue
+            found.append(_Entity(run))
+        return found
+
+    def with_threads(self, _threads):
+        return self
+
+
+CAPS = CapsTagger()
+
+
 @pytest.fixture(autouse=True)
-def _no_ner_download(monkeypatch):
-    """The checks below use the heuristic unless a test brings its own tagger (no 104 MB download)."""
-    monkeypatch.setenv("GLOSSARY_NAME_CHECK_USE_NER", "0")
+def _no_ner_download(request, monkeypatch):
+    """The checks below find names with ``CapsTagger`` unless a test brings its own tagger (no 104 MB
+    download). Tests that take the ``real_ner_path`` fixture see the app's own NER-only path."""
+    if "real_ner_path" in request.fixturenames:
+        return
+    check, review = g.check_chapter, g.review_folder
+    monkeypatch.setattr(g, "check_chapter", lambda *a, ner=None, **k: check(*a, ner=ner or CAPS, **k))
+    monkeypatch.setattr(g, "review_folder", lambda *a, ner=None, **k: review(*a, ner=ner or CAPS, **k))
+    monkeypatch.setattr(g, "resolve_ner", lambda *a, **k: CAPS)
+
+
+@pytest.fixture
+def real_ner_path(monkeypatch):
+    """The app's path without a tagger: no names are checked (``resolve_ner`` logs why once)."""
+    monkeypatch.setattr(g, "_ner_notes", set())
 
 GLOSSARY_ROWS = [
     {"type": "character", "raw_name": "발터 아르겐트", "translated_name": "Valter Argent"},
@@ -381,7 +425,9 @@ def test_short_raw_names_are_only_fixed_for_spacing_respellings():
     assert not found["Park"].fixable            # 1-character raw name, fuzzy match: report only
     assert found["So-yoon"].fixable             # 2 characters, but only the hyphen differs
     assert not g.enabled_from_env({}) and g.enabled_from_env({"GLOSSARY_NAME_CHECK": "1"})
-    assert g.auto_fix_from_env({}) and not g.auto_fix_from_env({"GLOSSARY_NAME_CHECK_MODE": "review"})
+    # Review first is the default (owner 2026-12-21); only an explicit Auto-fix fixes
+    assert not g.auto_fix_from_env({}) and not g.auto_fix_from_env({"GLOSSARY_NAME_CHECK_MODE": "review"})
+    assert g.auto_fix_from_env({"GLOSSARY_NAME_CHECK_MODE": "auto"})
 
 
 @pytest.mark.parametrize("mode,expected", [("auto", "Valter"), ("review", "Walter")])
@@ -413,19 +459,161 @@ def test_qa_scan_logs_what_finds_the_names_and_its_progress(tmp_path):
     s.run_glossary_name_check(str(book), [{"filename": "response_chapter0001.html", "issues": []}],
                               {"_glossary_name_scope": {"mode": "characters", "custom_types": (), "min_chars": 3}},
                               log=lines.append)
-    assert "   🔎 Names found with the capitalization heuristic" in lines
+    assert any(line.startswith("   🔎 Names found with the named-entity model (NER), ") for line in lines)
     assert "   📖 Glossary name check: 1/1 chapters (100%)" in lines
     assert lines.index("   📖 Glossary name check: 1/1 chapters (100%)") < len(lines) - 1  # before the result
 
 
-def test_ner_status_names_what_finds_the_names(monkeypatch):
+def _packages(monkeypatch, *, phone=False, installable=True, present=False, size=40_000_000):
+    import runtime_packages
+    from types import SimpleNamespace
+    monkeypatch.setattr(runtime_packages, "on_phone", lambda: phone)
+    monkeypatch.setattr(runtime_packages, "status", lambda package_id: SimpleNamespace(
+        id=package_id, installable=installable, present=present, size=size))
+    return runtime_packages
+
+
+def test_ner_status_and_its_label(monkeypatch):
+    """2026-12-21 (owner): the status label beside both toggles, the same words in PySide6, Flet and Rust."""
     monkeypatch.setattr(ner_names, "runtime_available", lambda: True)
     monkeypatch.setattr(ner_names, "model_installed", lambda: True)
-    assert g.ner_status(True) == "installed" and g.ner_status(False) == "off"
+    assert g.ner_status() == g.NER_READY and g.ner_status_text() == "NER installed"
     monkeypatch.setattr(ner_names, "model_installed", lambda: False)
-    assert g.ner_status(True) == "missing"
+    assert g.ner_status() == g.NER_NO_MODEL and g.ner_status_text() == "NER model not installed"
+    assert g.ner_needs_install()
     monkeypatch.setattr(ner_names, "runtime_available", lambda: False)
-    assert g.ner_status(True) == "unsupported"
+    _packages(monkeypatch)
+    assert g.ner_status() == g.NER_NO_RUNTIME and g.ner_status_text() == "NER not installed: ONNX Runtime missing"
+    assert g.ner_needs_install()
+    _packages(monkeypatch, phone=True)  # phones ship ONNX Runtime; nothing to install there
+    assert g.ner_status() == g.NER_UNSUPPORTED and g.ner_status_text() == "NER not available in this build"
+    assert not g.ner_needs_install()
+    _packages(monkeypatch, installable=False)
+    assert g.ner_status() == g.NER_UNSUPPORTED
+
+
+def test_the_install_question_lists_what_it_downloads_and_never_pytorch(monkeypatch):
+    monkeypatch.setattr(ner_names, "runtime_available", lambda: False)
+    _packages(monkeypatch, size=45 * 1024 * 1024)
+    title, text = g.ner_install_question()
+    assert title == "Install NER?"
+    assert text.startswith("The glossary name check finds names with a named-entity model (NER). It needs: "
+                           "ONNX Runtime (Manga translation package) (")
+    assert text.endswith(". PyTorch is not needed.") and "named-entity model" in text.split("It needs:")[1]
+    monkeypatch.setattr(ner_names, "runtime_available", lambda: True)
+    monkeypatch.setattr(ner_names, "model_installed", lambda: False)
+    assert "ONNX Runtime" not in g.ner_install_question()[1]
+
+
+def test_install_ner_installs_onnx_runtime_then_the_model(monkeypatch):
+    from types import SimpleNamespace
+    state = {"runtime": False, "model": False}
+    monkeypatch.setattr(ner_names, "runtime_available", lambda: state["runtime"])
+    monkeypatch.setattr(ner_names, "model_installed", lambda: state["model"])
+    packages = _packages(monkeypatch)
+    calls, reports = [], []
+
+    def install(ids, progress=None, cancel=None):
+        calls.append(("packages", list(ids)))
+        progress(SimpleNamespace(text="Installing ONNX Runtime", percent=50))
+        state["runtime"] = True
+        return SimpleNamespace(live=True, restart_required=False)
+
+    def ensure_model(log=None, cancel=None, progress=None):
+        calls.append(("model",))
+        progress(SimpleNamespace(phase="download", downloaded=52428800, total=104857600, percent=50))
+        state["model"] = True
+
+    monkeypatch.setattr(packages, "install", install)
+    monkeypatch.setattr(ner_names, "ensure_model", ensure_model)
+    assert g.install_ner(progress=lambda text, percent: reports.append((text, percent))) == {"restart": False}
+    assert calls == [("packages", ["manga"]), ("model",)] and g.ner_status() == g.NER_READY
+    assert reports == [("Installing ONNX Runtime", 50),
+                       ("Downloading the named-entity model (NER): 50.0 / 100.0 MB", 50)]
+    # a build where ONNX Runtime only loads after a restart: the model waits for it
+    state.update(runtime=False, model=False)
+    calls.clear()
+    monkeypatch.setattr(packages, "install", lambda ids, progress=None, cancel=None: SimpleNamespace(
+        live=False, restart_required=True))
+    assert g.install_ner() == {"restart": True} and calls == []
+
+
+def test_without_ner_no_names_are_checked(tmp_path, real_ner_path, monkeypatch):
+    """2026-12-21 (owner): no capitalization-heuristic fallback; without NER nothing is checked and the
+    reason is logged once."""
+    assert g.check_chapter("발터 아르겐트", "<p>Walter Argent smiled.</p>", entries()).findings == []
+    monkeypatch.setattr(ner_names, "runtime_available", lambda: False)
+    _packages(monkeypatch, installable=False)
+    logs = []
+    assert g.resolve_ner(logs.append) is None and g.resolve_ner(logs.append) is None
+    assert logs == ["ℹ️ Glossary name check: skipped, NER is not available in this build (no names are checked)"]
+    _packages(monkeypatch)
+    monkeypatch.setattr(g, "_ner_notes", set())
+    logs.clear()
+    assert g.resolve_ner(logs.append) is None
+    assert logs == ["ℹ️ Glossary name check: skipped, NER is not installed (ONNX Runtime is missing; turning the "
+                    "check on in Settings installs it)"]
+    # the QA scan and the review dialog say so instead of checking
+    import scan_html_folder as s
+    book = _book(tmp_path, "<p>Walter Argent smiled.</p>")
+    results = [{"filename": "response_chapter0001.html", "issues": []}]
+    assert s.run_glossary_name_check(str(book), results, {"_glossary_name_scope": {
+        "mode": "characters", "custom_types": (), "min_chars": 3}}, log=logs.append) == 0
+    assert results[0]["issues"] == []
+    review = g.review_folder(str(book), {"mode": "characters", "custom_types": (), "min_chars": 3})
+    assert review.chapters == [] and review.problem == (
+        "No names were checked: the named-entity model (NER) cannot run here "
+        "(NER not installed: ONNX Runtime missing).")
+
+
+def test_mode_defaults_to_review_first_and_its_words():
+    assert g.DEFAULT_MODE == "review" and g.mode_of(None) == "review" and g.mode_of("Auto") == "auto"
+    assert list(g.MODE_LABELS) == ["review", "auto"]
+    assert g.MODE_LABELS == {"review": "Review first (list findings; you fix them)",
+                             "auto": "Auto-fix (replaces close spellings automatically, as Auto-fix strength allows)"}
+    assert g.MODE_TOOLTIP == (
+        "Review first (default): nothing is changed. Findings are listed in the log and in "
+        "glossary_name_check/report.html; fix them with Check glossary names in existing output… (Apply checked).\n"
+        "Auto-fix: after each chapter, the close spellings Auto-fix strength allows are replaced automatically; "
+        "anything less certain is only listed.")
+    import settings_schema
+    assert settings_schema.effective_default("glossary_name_check_mode") == "review"
+    assert settings_schema.spec("glossary_name_check_mode").choices == tuple(g.MODE_LABELS.items())
+    assert settings_schema.spec("glossary_name_check_mode").tooltip == g.MODE_TOOLTIP
+    assert settings_schema.spec("glossary_name_check").label == g.TRANSLATION_TOGGLE_LABEL
+    assert settings_schema.spec("qa_scanner_settings.check_glossary_names").label == g.QA_TOGGLE_LABEL
+    assert settings_schema.spec("qa_scanner_settings.check_glossary_names").tooltip == g.QA_TOGGLE_TOOLTIP
+    assert not settings_schema.has_spec("glossary_name_check_use_ner")
+
+
+def test_config_migration_moves_auto_fix_to_review_first_once():
+    config = {"glossary_name_check_mode": "auto", "glossary_name_check_use_ner": False}
+    assert g.migrate_config(config)
+    assert config == {"glossary_name_check_mode": "review", "glossary_name_check_migrations": ["mode_review_default"]}
+    assert not g.migrate_config(config)  # recorded: nothing more to do
+    config["glossary_name_check_mode"] = "auto"  # the user picks Auto-fix afterwards: kept
+    assert not g.migrate_config(config) and config["glossary_name_check_mode"] == "auto"
+    fresh = {}
+    assert g.migrate_config(fresh) and fresh == {"glossary_name_check_migrations": ["mode_review_default"]}
+    review = {"glossary_name_check_mode": "review", "glossary_name_check_migrations": ["other"]}
+    assert g.migrate_config(review)
+    assert review == {"glossary_name_check_mode": "review",
+                      "glossary_name_check_migrations": ["other", "mode_review_default"]}
+
+
+def test_preview_snippets_match_the_rust_port():
+    """The Rust app's Preview (glossarion-qa ``finding_snippets`` / ``source_snippets``) reads this golden file;
+    Python is the reference, so a change here must regenerate it."""
+    from types import SimpleNamespace
+    path = os.path.join(os.path.dirname(SRC), "rust", "engine", "crates", "glossarion-qa", "tests", "fixtures",
+                        "name_check_snippets.json")
+    with open(path, encoding="utf-8") as handle:
+        cases = json.load(handle)
+    assert len(cases) >= 8
+    for case in cases:
+        finding = SimpleNamespace(variants=tuple(case["variants"]), raw=case["raw"])
+        assert [list(s) for s in g.finding_snippets(case["markup"], finding)] == case["translation"]
+        assert [list(s) for s in g.source_snippets(case["source"], finding)] == case["source_snippets"]
 
 
 def test_qa_scanner_adds_issues(tmp_path):
@@ -502,7 +690,7 @@ def test_tagger_merges_words_and_hyphenated_names(tmp_path):
 
 
 def test_ner_candidates_find_sentence_initial_names(tmp_path):
-    # the heuristic skips a single capitalized word at a sentence start; NER does not
+    # the test stand-in (CapsTagger) skips a single capitalized word at a sentence start; the model does not
     output = "<p>He left.</p><p>Walther drew his sword.</p>"
     rows = [{"type": "character", "raw_name": "발터", "translated_name": "Walter"}]
     ents = g.build_entries(rows)
@@ -514,9 +702,9 @@ def test_ner_candidates_find_sentence_initial_names(tmp_path):
 
 
 def test_with_ner_its_names_are_the_only_candidates(tmp_path):
-    """2026-10-27 (owner): with NER on, the check uses the model alone, never the capitalization heuristic."""
+    """2026-10-27 (owner): the check uses the model's names alone (2026-12-21: there is no other way)."""
     output = "<p>Walter Argent smiled.</p>"
-    assert [f.kind for f in findings("발터 아르겐트", output)] == ["variant"]  # the heuristic finds it
+    assert [f.kind for f in findings("발터 아르겐트", output)] == ["variant"]  # a tagger that tags it finds it
     text = g.html_to_text(output)
     untagged = _fake_tagger(tmp_path, text, {})
     assert [f.kind for f in g.check_chapter("발터 아르겐트", output, entries(), ner=untagged).findings] == ["missing"]
@@ -584,17 +772,6 @@ def test_tagger_scores_a_word_by_how_sure_it_is_a_name(tmp_path):
     assert [(e.label, e.text) for e in tagger.entities(text)] == [
         ("PER", "Tasty Mirena"), ("PER", "Lee Da-yun"), ("MISC", "Style"), ("PER", "Mirena Falls"),
         ("MISC", "World Tree El Lamina")]
-
-
-def test_resolve_ner_falls_back_when_unsupported(monkeypatch):
-    monkeypatch.setattr(ner_names, "runtime_available", lambda: False)
-    monkeypatch.setattr(g, "_ner_notes", set())
-    logs = []
-    assert g.resolve_ner(True, logs.append) is None and g.resolve_ner(True, logs.append) is None
-    assert logs == ["ℹ️ Glossary name check: NER is not supported in this build; using the capitalization heuristic"]
-    assert g.resolve_ner(False, logs.append) is None
-    assert g.use_ner_from_env({}) is True and g.use_ner_from_env({"GLOSSARY_NAME_CHECK_USE_NER": "0"}) is False
-    assert g.use_ner_from_config({"glossary_name_check_use_ner": False}, {}) is False
 
 
 @pytest.mark.skipif(not (ner_names.runtime_available() and ner_names.model_installed()),
@@ -708,17 +885,17 @@ def test_review_folder_lists_title_files_and_fix_files_applies_them(tmp_path):
     assert (backups / "translated_headers.txt").read_bytes().decode("utf-8") == HEADERS
 
 
-def test_resolve_ner_passes_download_progress_and_cancel(monkeypatch):
+def test_resolve_ner_passes_download_progress_and_cancel(monkeypatch, real_ner_path):
     calls = []
     monkeypatch.setattr(ner_names, "runtime_available", lambda: True)
     monkeypatch.setattr(ner_names, "get_tagger", lambda log=None, cancel=None, progress=None:
                         calls.append((cancel, progress)) or "tagger")
     progress, cancel = object(), object()
-    assert g.resolve_ner(True, progress=progress, cancel=cancel) == "tagger"
+    assert g.resolve_ner(progress=progress, cancel=cancel) == "tagger"
     assert calls == [(cancel, progress)]
 
 
-def test_a_failed_model_load_is_not_retried_per_chapter(monkeypatch):
+def test_a_failed_model_load_is_not_retried_per_chapter(monkeypatch, real_ner_path):
     """2026-10-23: without network every chapter started the 104 MB download again."""
     calls = []
 
@@ -730,11 +907,12 @@ def test_a_failed_model_load_is_not_retried_per_chapter(monkeypatch):
     monkeypatch.setattr(ner_names, "get_tagger", failing)
     monkeypatch.setattr(g, "_ner_notes", set())
     logs = []
-    assert g.resolve_ner(True, logs.append) is None and g.resolve_ner(True, logs.append) is None
-    assert len(calls) == 1 and len(logs) == 1
-    assert g.resolve_ner(True, logs.append, retry=True) is None and len(calls) == 2  # the dialogs try again
+    assert g.resolve_ner(logs.append) is None and g.resolve_ner(logs.append) is None
+    assert len(calls) == 1 and logs == [
+        "⚠️ Glossary name check: skipped, the NER model could not be loaded (no network)"]
+    assert g.resolve_ner(logs.append, retry=True) is None and len(calls) == 2  # the dialogs try again
     monkeypatch.setattr(ner_names, "get_tagger", lambda log=None, cancel=None, progress=None: "tagger")
-    assert g.resolve_ner(True, retry=True) == "tagger" and g.resolve_ner(True) == "tagger"
+    assert g.resolve_ner(retry=True) == "tagger" and g.resolve_ner() == "tagger"
 
 
 # ---- parallel chapters ---------------------------------------------------------------------------
@@ -751,7 +929,7 @@ def test_chapter_workers_follow_the_qa_performance_setting(monkeypatch, cpus, se
     monkeypatch.setattr(os, "cpu_count", lambda: cpus)
     assert ner_names.ner_threads() == min(4, cpus)
     assert g.chapter_workers(object(), setting) == expected
-    assert g.chapter_workers(None, setting) == 1  # the heuristic alone is pure Python
+    assert g.chapter_workers(None, setting) == 1  # no tagger: nothing is checked
     # "Chapters checked at once" (glossary_name_check_workers): 0 = Auto (the rule above), else that count
     assert g.chapter_workers(object(), setting, chosen=0) == expected
     assert g.chapter_workers(object(), setting, chosen=3) == min(3, cpus)  # never more than the cores
@@ -947,17 +1125,32 @@ out["numbers_after_close"] = [boxes[0].isChecked(), owner.glossary_name_check_ma
 seen = []
 pairs = {name: [getattr(other_settings, name)(owner) for _ in range(2)]
          for name in ("glossary_name_plural_row", "glossary_name_tense_row")}
-pairs["glossary_name_ner_row"] = [other_settings.glossary_name_ner_row(owner, on_change=seen.append)
-                                  for _ in range(2)]
 out["toggles_start"] = {n: [r.findChild(QCheckBox).isChecked() for r in rs] for n, rs in pairs.items()}
 out["toggles_text"] = {n: rs[0].findChild(QCheckBox).text() for n, rs in pairs.items()}
 for rs in pairs.values():
     box = rs[1].findChild(QCheckBox)
     box.setChecked(not box.isChecked())
 out["toggles_flipped"] = {n: [r.findChild(QCheckBox).isChecked() for r in rs] for n, rs in pairs.items()}
-out["toggles_vars"] = [owner.glossary_name_check_plural_exclusion_var, owner.glossary_name_check_tense_exclusion_var,
-                       owner.glossary_name_check_use_ner_var]
-out["ner_seen"] = seen
+out["toggles_vars"] = [owner.glossary_name_check_plural_exclusion_var, owner.glossary_name_check_tense_exclusion_var]
+import glossary_name_check as name_check
+name_check.ner_status = lambda: "no_model"
+labels = [other_settings.glossary_name_ner_status_label(owner) for _ in range(2)]  # Other Settings, QA Scanner
+out["ner_labels"] = [l.text() for l in labels]
+shiboken6.delete(labels[0])
+name_check.ner_status = lambda: "ready"
+other_settings.refresh_glossary_name_ner_status(owner)
+out["ner_labels_after"] = [labels[1].text(), len(owner._glossary_name_ner_status_labels)]
+asked_install, installed = [], []
+other_settings._ask_glossary_name_ner_install = lambda parent, title, text: asked_install.append((title, text)) or True
+name_check.install_ner = lambda progress=None, cancel=None, log=None: (
+    installed.append(1), progress("Downloading", 50), {"restart": False})[-1]
+name_check.ner_status = lambda: "no_model"
+name_check.ner_install_question = lambda state=None: ("Install NER?", "It needs: the model. PyTorch is not needed.")
+import qt_widget_helpers
+qt_widget_helpers.run_with_progress = lambda parent, title, work, **k: work({}, lambda: False)
+out["install"] = [other_settings.offer_glossary_name_ner_install(owner, None), asked_install, len(installed)]
+name_check.ner_status = lambda: "ready"
+out["install_ready"] = other_settings.offer_glossary_name_ner_install(owner, None)
 listed = []
 real_exec = QDialog.exec
 QDialog.exec = lambda dlg: listed.extend(cb.text() for cb in dlg.findChildren(QCheckBox)) or 0
@@ -1005,15 +1198,18 @@ def test_entry_types_dropdown_is_one_setting_in_other_settings_and_the_qa_scanne
     assert out["numbers_start"] == [True, True, "Names keep their numbers", "Names keep their numbers"]
     assert out["numbers_off"] == [False, False, False]
     assert out["numbers_after_close"] == [True, True]
-    # plural exclusion on, tense exclusion off ("not recommended"), Use NER on: one setting each in both rows
-    assert out["toggles_start"] == {"glossary_name_plural_row": [True, True], "glossary_name_tense_row": [False, False],
-                                    "glossary_name_ner_row": [True, True]}
+    # plural exclusion on, tense exclusion off ("not recommended"): one setting each in both rows
+    assert out["toggles_start"] == {"glossary_name_plural_row": [True, True], "glossary_name_tense_row": [False, False]}
     assert out["toggles_text"]["glossary_name_tense_row"] == "NER tense exclusion (not recommended)"
     assert out["toggles_text"]["glossary_name_plural_row"] == "NER plural exclusion"
     assert out["toggles_flipped"] == {"glossary_name_plural_row": [False, False],
-                                      "glossary_name_tense_row": [True, True], "glossary_name_ner_row": [False, False]}
-    assert out["toggles_vars"] == [False, True, False]
-    assert out["ner_seen"] == [False, False]  # each row's own change: the QA label follows
+                                      "glossary_name_tense_row": [True, True]}
+    assert out["toggles_vars"] == [False, True]
+    # the NER status beside each toggle (2026-12-21: no "Use NER" toggle); an install updates every open label
+    assert out["ner_labels"] == ["⚠ NER model not installed", "⚠ NER model not installed"]
+    assert out["ner_labels_after"] == ["✓ NER installed", 1]
+    assert out["install"] == [True, [["Install NER?", "It needs: the model. PyTorch is not needed."]], 1]
+    assert out["install_ready"] is None  # nothing to install: nothing asked
     # "Skip plural / tense exclusion for": one setting in both rows, every configured type in its dialog
     assert out["skip_start"] == ["Character, Nicknames", "Character, Nicknames"]
     assert out["skip_after"] == ["Character, Skills", "Character, Skills", ["character", "skills"]]
@@ -1030,7 +1226,9 @@ def test_entry_types_dropdown_is_one_setting_in_other_settings_and_the_qa_scanne
     body = section[:section.index("\ndef ")]
     assert "glossary_entry_types_row(\n        self, " in body and "glossary_name_autofix_row(self)" in body
     assert "glossary_name_workers_row(self)" in body and "glossary_name_numbers_row(self)" in body
-    # the toggle (with its ✓ when NER is installed), then the entry types and Auto-fix strength, then the button
+    # the toggle with its NER status, then the entry types and Auto-fix strength, then the button
+    assert "glossary_name_ner_status_label(self)" in qa and "glossary_name_ner_status_label(self)" in body
+    assert "glossary_name_ner_row" not in qa + other and "use_ner" not in qa + other
     assert (qa.index("detection_layout.addWidget(check_glossary_names_row)")
             < qa.index("glossary_entry_types_row(self, lambda: dialog)")
             < qa.index("glossary_name_autofix_row(self)")
@@ -1039,8 +1237,7 @@ def test_entry_types_dropdown_is_one_setting_in_other_settings_and_the_qa_scanne
             < qa.index("glossary_name_plural_row(self)")
             < qa.index("glossary_name_tense_row(self)")
             < qa.index("glossary_name_inflection_types_row(self, lambda: dialog)")
-            < qa.index("glossary_name_ner_row(self, on_change=_refresh_ner_label)")
             < qa.index("detection_layout.addWidget(glossary_names_fix_row)"))
-    for builder in ("glossary_name_plural_row(self)", "glossary_name_tense_row(self)", "glossary_name_ner_row(self)",
+    for builder in ("glossary_name_plural_row(self)", "glossary_name_tense_row(self)",
                     "glossary_name_inflection_types_row(\n        self, "):
         assert builder in body, builder
