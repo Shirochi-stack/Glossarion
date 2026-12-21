@@ -6256,6 +6256,163 @@ pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(O
     picked
 }
 
+// ---------------------------------------------------------------------------------------------
+// "Fix this image" presets (PySide6 `interactive_images_core`): the built-in ones and your own
+// (`interactive_images_fix_user_presets`); a built-in's text is editable in place: the edit is kept in
+// `interactive_images_fix_builtin_overrides` (only the edited ones) and Reset to default drops it
+// ---------------------------------------------------------------------------------------------
+
+pub const FIX_USER_PRESETS_KEY: &str = "interactive_images_fix_user_presets";
+pub const FIX_LAST_PRESET_KEY: &str = "interactive_images_fix_last_preset";
+pub const FIX_BUILTIN_OVERRIDES_KEY: &str = "interactive_images_fix_builtin_overrides";
+/// PySide6 core FIX_RESET_LABEL / FIX_RESET_TOOLTIP (verbatim).
+pub const FIX_RESET_LABEL: &str = "Reset to default";
+pub const FIX_RESET_TOOLTIP: &str = "Put this built-in preset's own text back";
+/// The built-in fix presets (PySide6 `prompt_defaults.INTERACTIVE_IMAGES_FIX_PRESETS`, verbatim), in their order.
+pub const FIX_PRESETS: [(&str, &str); 7] = [
+    (
+        "Find and fix mistakes",
+        "Find and fix any drawing mistakes in this picture, such as wrong anatomy or objects that make no sense. Keep everything else the same.",
+    ),
+    ("Hands and fingers", "Fix the hands: each hand has five fingers and a natural shape. Keep everything else the same."),
+    ("Arms, legs and pose", "Fix the anatomy: arms, legs and body in a natural, believable pose. Keep everything else the same."),
+    (
+        "Face and eyes",
+        "Fix the faces: natural features, with both eyes matching in size, shape and direction. Keep everything else the same.",
+    ),
+    ("Extra or missing things", "Fix the people and objects: each appears once and is complete. Keep everything else the same."),
+    (
+        "Text in the picture",
+        "Make the picture wordless: replace any lettering with plain surfaces that match their surroundings. Keep everything else the same.",
+    ),
+    (
+        "Match the character references",
+        "Redraw the characters in the last image so they look like their reference images:\n{reference_list}\nKeep the scene, pose and composition the same.",
+    ),
+];
+
+pub fn is_builtin_fix_preset(name: &str) -> bool {
+    FIX_PRESETS.iter().any(|(n, _)| *n == name)
+}
+
+/// Your own fix presets (`{name: text}`; a blank name or a non-text value is left out).
+pub fn fix_user_presets(cfg: &Map<String, Value>) -> Vec<(String, String)> {
+    cfg.get(FIX_USER_PRESETS_KEY)
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter(|(n, v)| !n.trim().is_empty() && v.is_string())
+                .map(|(n, v)| (n.clone(), v.as_str().unwrap_or("").to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Your own text for the built-in presets you edited (`{name: text}`; an unknown name or a non-text value is left out).
+pub fn fix_builtin_overrides(cfg: &Map<String, Value>) -> Map<String, Value> {
+    cfg.get(FIX_BUILTIN_OVERRIDES_KEY)
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter(|(n, v)| is_builtin_fix_preset(n) && v.is_string()).map(|(n, v)| (n.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// The built-in text of preset `name` (None for one of yours or an unknown name).
+pub fn fix_preset_default(name: &str) -> Option<&'static str> {
+    FIX_PRESETS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+}
+
+/// The `interactive_images_fix_builtin_overrides` value to store: Null once no built-in is edited (PySide6 drops the key).
+fn overrides_value(map: Map<String, Value>) -> Value {
+    if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
+    }
+}
+
+/// **💾 Save** (and Fix) in the Fix window: `text` becomes preset `name`'s text. A built-in keeps it as your edit in
+/// `interactive_images_fix_builtin_overrides` (its own text again drops the edit, so a later version's new default
+/// still reaches it); one of yours is updated. Answers the setting to store and its value. An unknown name or an empty
+/// text is refused (PySide6's messages).
+pub fn set_fix_preset_text(cfg: &Map<String, Value>, name: &str, text: &str) -> std::result::Result<(&'static str, Value), String> {
+    if text.trim().is_empty() {
+        return Err("The preset text is empty".into());
+    }
+    if let Some(default) = fix_preset_default(name) {
+        let mut overrides = fix_builtin_overrides(cfg);
+        if text == default {
+            overrides.remove(name);
+        } else {
+            overrides.insert(name.to_string(), json!(text));
+        }
+        return Ok((FIX_BUILTIN_OVERRIDES_KEY, overrides_value(overrides)));
+    }
+    let mut stored: Map<String, Value> = fix_user_presets(cfg).into_iter().map(|(n, t)| (n, json!(t))).collect();
+    if !stored.contains_key(name) {
+        return Err(format!("'{name}' is not a preset"));
+    }
+    stored.insert(name.to_string(), json!(text));
+    Ok((FIX_USER_PRESETS_KEY, Value::Object(stored)))
+}
+
+/// **Reset to default**: built-in preset `name` without your edit. Answers the overrides value to store and the
+/// built-in text (None: not a built-in).
+pub fn reset_fix_preset(cfg: &Map<String, Value>, name: &str) -> Option<(Value, &'static str)> {
+    let default = fix_preset_default(name)?;
+    let mut overrides = fix_builtin_overrides(cfg);
+    overrides.remove(name);
+    Some((overrides_value(overrides), default))
+}
+
+/// The presets the Fix window offers: the built-ins first (with your text where you edited one), then yours (sorted
+/// case-insensitively).
+pub fn fix_presets(cfg: &Map<String, Value>) -> Vec<(String, String, bool)> {
+    let overrides = fix_builtin_overrides(cfg);
+    let mut out: Vec<(String, String, bool)> = FIX_PRESETS
+        .iter()
+        .map(|(n, t)| (n.to_string(), overrides.get(*n).and_then(Value::as_str).unwrap_or(t).to_string(), true))
+        .collect();
+    let mut users: Vec<(String, String)> = fix_user_presets(cfg).into_iter().filter(|(n, _)| !is_builtin_fix_preset(n)).collect();
+    users.sort_by_key(|(n, _)| n.to_lowercase());
+    out.extend(users.into_iter().map(|(n, t)| (n, t, false)));
+    out
+}
+
+/// The preset the Fix window opens with: the last one used, else the first built-in.
+pub fn last_fix_preset(cfg: &Map<String, Value>) -> String {
+    let name = cfg.get(FIX_LAST_PRESET_KEY).and_then(Value::as_str).unwrap_or("");
+    if fix_presets(cfg).iter().any(|(n, _, _)| n == name) {
+        name.to_string()
+    } else {
+        FIX_PRESETS[0].0.to_string()
+    }
+}
+
+/// Your presets with `name` (single-spaced) set to `text`: the new `interactive_images_fix_user_presets` value and
+/// the name. A blank name, a built-in name or an empty text is refused (PySide6's messages).
+pub fn save_fix_preset(cfg: &Map<String, Value>, name: &str, text: &str) -> std::result::Result<(Value, String), String> {
+    let name = norm_space(name);
+    if name.is_empty() {
+        return Err("A preset needs a name".into());
+    }
+    if is_builtin_fix_preset(&name) {
+        return Err(format!("'{name}' is a built-in preset; save your text under another name"));
+    }
+    if text.trim().is_empty() {
+        return Err("The preset text is empty".into());
+    }
+    let mut stored: Map<String, Value> = fix_user_presets(cfg).into_iter().map(|(n, t)| (n, json!(t))).collect();
+    stored.insert(name.clone(), json!(text));
+    Ok((Value::Object(stored), name))
+}
+
+/// Your presets without `name` (None when it is not one of yours).
+pub fn delete_fix_preset(cfg: &Map<String, Value>, name: &str) -> Option<Value> {
+    let mut stored: Map<String, Value> = fix_user_presets(cfg).into_iter().map(|(n, t)| (n, json!(t))).collect();
+    stored.remove(name)?;
+    Some(Value::Object(stored))
+}
+
 /// What [`fix_image`] did.
 #[derive(Debug, Clone, Default)]
 pub struct FixResult {
@@ -6282,7 +6439,23 @@ pub async fn fix_image(
     image: &str,
     prompt: &str,
     cancel: &CancellationToken,
-    log: &dyn Fn(&str, String),
+    log: &(dyn Fn(&str, String) + Sync),
+) -> FixResult {
+    fix_image_paced(cfg, providers, output_dir, image, prompt, cancel, log, None).await
+}
+
+/// [`fix_image`] whose request waits for its turn first (`pacing`: an image slot and the API call delay queue, as
+/// every picture request of a run and Regenerate image); None sends it at once.
+#[allow(clippy::too_many_arguments)]
+async fn fix_image_paced(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    output_dir: &Path,
+    image: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    log: &(dyn Fn(&str, String) + Sync),
+    pacing: Option<&PicturePacing<'_>>,
 ) -> FixResult {
     let name = image.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string();
     let folder = interactive_dir(output_dir);
@@ -6357,7 +6530,7 @@ pub async fn fix_image(
     );
     let job = ImageJob { prompt: text, images, aspect: result.ratio.clone() };
     let temperature = cfg.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
-    let generated = generate_image(
+    let request = generate_image(
         cfg,
         providers,
         KeyContext::Inpainter,
@@ -6371,8 +6544,11 @@ pub async fn fix_image(
         None,
         "",
         &name,
-    )
-    .await;
+    );
+    let generated = match pacing {
+        Some(pacing) => pacing.run(request).await,
+        None => request.await,
+    };
     if cancel.is_cancelled() {
         result.stopped = true;
         log("info", format!("⏹ Interactive Images: the fix of {name} was stopped; the picture is unchanged"));
@@ -6396,6 +6572,48 @@ pub async fn fix_image(
     log("info", format!("✅ Interactive Images: {name} fixed"));
     result.ok = true;
     result
+}
+
+/// **🛠 Fix this image…** (the gallery's viewer) as a job: [`fix_image`] of the chapter picture `image` with `prompt`
+/// (the Fix window's text), the same fix the image review uses. The request is paced like Regenerate image's: an image
+/// worker slot (Batch Translation off: one at a time; on: Batch Size, or the Image workers setting) and its turn in the
+/// API call delay queue. A failure ends the job with its reason; Stop leaves the picture unchanged.
+pub async fn fix_picture(
+    env: &RunEnv<'_>,
+    image: &str,
+    prompt: &str,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    on_progress(0, 1, 0);
+    let s = Settings::from_map(&env.config.get_all().unwrap_or_default());
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let slots = tokio::sync::Semaphore::new(image_workers(&s, batch_on, batch_size).max(1));
+    let pacing = PicturePacing {
+        delay: crate::dispatch::global_delay_range(env.config),
+        slots: Some(&slots),
+        cancel: env.cancel,
+        bus: env.bus,
+        job_id: env.job_id,
+        book_id: &env.book.id,
+    };
+    let fixed = fix_image_paced(env.config, env.providers, &out_dir, image, prompt, env.cancel, &log, Some(&pacing)).await;
+    let mut result = RunResult::default();
+    if fixed.stopped {
+        result.stopped = true;
+        on_progress(0, 1, 0);
+        return Ok(result);
+    }
+    if !fixed.ok {
+        return Err(anyhow!(fixed.error));
+    }
+    result.images = 1;
+    on_progress(1, 1, 0);
+    Ok(result)
 }
 
 /// `data` (a picture of type `ext`) in the format of the file at `path` (PNG / JPEG / WebP; anything else as it is):
@@ -12311,6 +12529,70 @@ mod tests {
         assert_eq!(starts.len(), 2);
         let gap = starts[1].duration_since(starts[0]);
         assert!(gap >= std::time::Duration::from_millis(200), "the second request went out {gap:?} after the first; the delay is 0.3 s");
+    }
+
+    #[tokio::test]
+    async fn fix_this_image_keeps_the_api_call_delay_and_the_current_version_in_step() {
+        use crate::interactive_images_art as art;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let name = chapter_picture_book(out);
+        let folder = interactive_dir(out);
+        // a real picture (its size gives the ratio), with two versions; the current one is v2
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(30, 40).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        std::fs::create_dir_all(folder.join(art::PICTURE_VERSIONS_FOLDER)).unwrap();
+        for f in [name, "picture_versions/ch1_img1_v1.png", "picture_versions/ch1_img1_v2.png"] {
+            std::fs::write(folder.join(f), &png).unwrap();
+        }
+        let mut progress: Value = serde_json::from_str(&std::fs::read_to_string(progress_path(out)).unwrap()).unwrap();
+        progress["chapters"]["ch1"]["images"][0]["version"] = json!(1);
+        progress["chapters"]["ch1"]["images"][0]["versions"] = json!([
+            {"file": "picture_versions/ch1_img1_v1.png", "made": art::PICTURE_MADE_FIRST, "made_time": ""},
+            {"file": "picture_versions/ch1_img1_v2.png", "made": art::PICTURE_MADE_REGENERATE, "made_time": ""}]);
+        write_json_atomic(&progress_path(out), &progress).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(20))).await;
+        let st = stores(out);
+        st.config
+            .patch(
+                json!({"delay": 0.3, "interactive_images_image_model": "fake-image", "use_inpainter_keys": true,
+                    "inpainter_keys": [{"provider": "openai", "model": "fake-image", "api_key": "k", "custom_endpoint": server.base}]})
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let r = fix_picture(&env, name, "Fix the hands.", |_, _, _| {}).await.unwrap();
+        assert_eq!(r.images, 1);
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v2.png")).unwrap(), b"\x89PNG-0");
+        // (the fake model's answer is not a readable picture: a real one again for the second fix)
+        std::fs::write(folder.join(name), &png).unwrap();
+        fix_picture(&env, name, "Fix the eyes.", |_, _, _| {}).await.unwrap();
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["Fix the hands.", "Fix the eyes."]);
+        assert_eq!(seen[0].1, vec![png.clone()], "the picture goes with the text");
+        let starts = server.starts.lock().unwrap().clone();
+        let gap = starts[1].duration_since(starts[0]);
+        assert!(gap >= std::time::Duration::from_millis(200), "the second fix went out {gap:?} after the first; the delay is 0.3 s");
+        // the fixed picture, and the current version's copy follows it; the other version is kept
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"\x89PNG-1");
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v2.png")).unwrap(), b"\x89PNG-1");
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v1.png")).unwrap(), png);
+        // an empty text or a GIF ends the job with the reason
+        assert_eq!(fix_picture(&env, name, " ", |_, _, _| {}).await.unwrap_err().to_string(), "the fix text is empty");
+        assert!(fix_picture(&env, "ch1_img2.gif", "x", |_, _, _| {}).await.is_err());
     }
 
     #[tokio::test]

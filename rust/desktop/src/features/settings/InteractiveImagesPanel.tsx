@@ -7,11 +7,12 @@ import type {
   InteractivePrompt, InteractiveReferences, InteractiveReplaceArt,
   InteractiveStyles, JobInfo,
 } from "../../lib/api";
-import { isTauri, pickPaths } from "../../lib/platform";
+import { isTauri, openFile, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { PlaceholderTextModal } from "../glossary/PlaceholderTextModal";
-import { InteractiveGalleryModal, pictureDeleteConfirmation } from "./InteractiveGallery";
+import { FIX_GIF, FIX_LABEL, FIX_TOOLTIP, FIX_WORKING, FixImageModal } from "./InteractiveFixImage";
+import { galleryDeleteConfirmation, InteractiveGalleryModal, pictureDeleteConfirmation } from "./InteractiveGallery";
 import { PictureViewer, type PictureAction, type ViewerItem } from "./InteractivePictureViewer";
 
 const BTN =
@@ -149,6 +150,11 @@ export const REGENERATE_IMAGE_GIF =
   "a GIF is made by the video model and cannot be redrawn with the image model; rebuild its chapter";
 /** The viewer while Regenerate image runs on its picture. */
 export const REGENERATE_IMAGE_WORKING = "Drawing this picture again…";
+/** The gallery viewer's 📄 Go to chapter and 🗑 Delete of a chapter picture (PySide6 ImageViewerDialog, verbatim). */
+export const GO_TO_CHAPTER_LABEL = "📄 Go to chapter";
+export const GO_TO_CHAPTER_TIP = "Open the chapter file";
+export const DELETE_IMAGE_LABEL = "🗑 Delete";
+export const DELETE_IMAGE_TIP = "Delete this image and its figure in the chapter";
 /** "v2 / 3": a chapter picture's version and how many it has. */
 export function pictureVersionText(index: number, count: number): string {
   return `v${index + 1} / ${count}`;
@@ -857,8 +863,10 @@ export interface CardJob {
   names?: string[];
   id: string;
   stopping: boolean;
-  /** 🔄 Regenerate image: the chapter picture being drawn again (no card works). */
+  /** 🔄 Regenerate image / 🛠 Fix this image…: the chapter picture being drawn again or fixed (no card works). */
   picture?: string;
+  /** The picture's job is Fix this image (else Regenerate image). */
+  fix?: boolean;
 }
 
 /** The folded card's one 48x64 picture; the webview loads and decodes it off the page's thread. */
@@ -1302,6 +1310,9 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const [menu, setMenu] = useState<{ name: string; rel: string; x: number; y: number } | null>(null);
   const [renaming, setRenaming] = useState<{ name: string; pic: InteractivePicture } | null>(null);
   const [deleting, setDeleting] = useState<Array<{ name: string; rel: string; label: string }> | null>(null);
+  // the gallery viewer's chapter picture: 🛠 Fix this image…'s window, 🗑 Delete's question
+  const [fixing, setFixing] = useState<InteractiveGalleryItem | null>(null);
+  const [deletingImage, setDeletingImage] = useState<InteractiveGalleryItem | null>(null);
   const [galleryOpen, setGalleryOpen] = useState(false);
   // View versions: the gallery on one character's art versions ('' = the whole gallery)
   const [versionsOf, setVersionsOf] = useState("");
@@ -1387,7 +1398,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const cardsRef = useRef<HTMLDivElement>(null);
   useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
   // a card's job: Add additional art, Regenerate sheet (from…)
-  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, picture?: string) => {
+  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, picture?: string, fix?: boolean) => {
     // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
     // wherever the focus would go next (PySide6 ReferencesEditor.park_focus)
     cardsRef.current?.focus({ preventScroll: true });
@@ -1397,11 +1408,14 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       const flush = useSettings.getState().flushNow;
       if (typeof flush === "function") await flush();
       const job = await start();
-      setCardJob({ name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, picture });
+      setCardJob({ name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, picture, fix });
       setError("");
+      return "";
     } catch (e) {
       for (const n of names) setStatus(n, "");
-      setError(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      setError(message);
+      return message;
     }
   }, [setStatus]);
   /** The entries a card's Generate button works on: every selected card when it is one of them, else just it. */
@@ -1474,6 +1488,25 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const startPictureJob = useCallback((file: string) => {
     void startCardJob([], () => api.interactiveRegenerateImage(bookRef, file), file);
   }, [api, bookRef, startCardJob]);
+  /** 🛠 Fix this image…'s Fix: the chapter picture `file` sent back with the window's text as a job ('' = started). */
+  const startFixJob = useCallback((file: string, prompt: string, preset: string) =>
+    startCardJob([], () => api.interactiveFixImage(bookRef, file, prompt, preset), file, true), [api, bookRef, startCardJob]);
+  /** 🗑 Delete of a chapter picture (asked first): its figure, file, record and versions; the viewer shows the next one. */
+  const deleteChapterPicture = useCallback(async (item: InteractiveGalleryItem) => {
+    try {
+      const r = await api.interactiveDeleteImages(bookRef, [{ key: item.key, file: item.file }]);
+      setError(r.skipped.length
+        ? `${r.skipped.length} image(s) were kept: ${r.skipped.slice(0, 3).map((s) => `${s.file}: ${s.reason}`).join("; ")}`
+        : "");
+      if (r.deleted > 0) {
+        setViewer((v) => (v && v.mode === "gallery" ? { ...v, items: v.items.filter((it) => it.id !== item.id) } : v));
+      }
+      // the gallery reads its pictures again
+      api.interactiveReferences(bookRef).then(setRefs).catch(() => undefined);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [api, bookRef]);
   /** ◀ Previous version / Next version ▶ of a chapter picture. */
   const switchPictureVersion = useCallback(async (file: string, index: number) => {
     try {
@@ -1518,6 +1551,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     const { id } = cardJob;
     const worked = cardJob.picture ? [] : cardJob.names ?? [cardJob.name];
     const picture = cardJob.picture;
+    const label = cardJob.fix ? FIX_LABEL : REGENERATE_IMAGE_LABEL;
     let live = true;
     const tick = async () => {
       let job;
@@ -1535,7 +1569,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         // the viewer shows the new picture and its versions
         bumpPicture(picture);
         reloadViewerPictures();
-        if (job.state === "failed") setError(`${REGENERATE_IMAGE_LABEL}: ${job.error || "failed (see the log)"}`);
+        if (job.state === "failed") setError(`${label}: ${job.error || "failed (see the log)"}`);
       }
       api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
     };
@@ -1633,6 +1667,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     let onGroup: ((d: -1 | 1) => void) | undefined;
     let versionActions: PictureAction[] = [];
     let viewerStatus = "";
+    let viewerKeys: ((e: KeyboardEvent) => boolean) | undefined;
     if (viewer.mode === "card") {
       const c = refs.characters.find((x) => x.name === viewer.name);
       const pics = c ? cardPictures(c) : [];
@@ -1686,14 +1721,33 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       const p = it?.kind === "sheet" ? findPic(it.characters[0], it.file) : undefined;
       if (it && p) current = { name: it.characters[0], pic: p };
       if (it?.kind === "image") {
-        // a chapter picture: 🔄 Regenerate image, and its versions once it has more than one
+        // a chapter picture (PySide6's order): 📄 Go to chapter, 🛠 Fix this image…, 🔄 Regenerate image, 🗑 Delete,
+        // and its versions once it has more than one
         const gif = it.file.toLowerCase().endsWith(".gif");
         const mine = cardJob?.picture === it.file;
+        const chapterPath = it.chapter_path ?? "";
         versionActions = [{
+          label: GO_TO_CHAPTER_LABEL, disabled: !chapterPath || !isTauri(),
+          title: !chapterPath ? "This picture has no chapter file" : !isTauri() ? "Opens the chapter file in the desktop app" : GO_TO_CHAPTER_TIP,
+          onClick: () => void openFile(chapterPath),
+        }, {
+          label: FIX_LABEL, disabled: busy || gif,
+          title: gif ? FIX_GIF : busy ? "A job is running" : FIX_TOOLTIP,
+          onClick: () => setFixing(it),
+        }, {
           label: REGENERATE_IMAGE_LABEL, disabled: busy || gif,
           title: gif ? REGENERATE_IMAGE_GIF : busy ? "A job is running" : REGENERATE_IMAGE_TIP,
           onClick: () => startPictureJob(it.file),
+        }, {
+          label: DELETE_IMAGE_LABEL, danger: true, disabled: mine, title: mine ? "A job is working on this picture" : DELETE_IMAGE_TIP,
+          onClick: () => setDeletingImage(it),
         }];
+        // the Delete key asks to delete it (PySide6)
+        viewerKeys = (e) => {
+          if (e.key !== "Delete" || e.altKey || e.ctrlKey || e.metaKey) return false;
+          if (!mine) setDeletingImage(it);
+          return true;
+        };
         if (mine) versionActions.push({ label: "⏹ Stop", disabled: cardJob?.stopping, onClick: stopCardJob });
         const count = it.picture_versions ?? 1;
         if (count > 1) {
@@ -1704,7 +1758,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             { label: NEXT_VERSION_LABEL, disabled: at >= count - 1 || busy, onClick: () => void switchPictureVersion(it.file, at + 1) },
           );
         }
-        if (mine) viewerStatus = REGENERATE_IMAGE_WORKING;
+        if (mine) viewerStatus = cardJob?.fix ? FIX_WORKING : REGENERATE_IMAGE_WORKING;
       }
       onIndex = (i) => setViewer({ ...viewer, id: live[i].id, index: i });
     }
@@ -1713,9 +1767,9 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     } else {
       viewerView = (
         <PictureViewer items={items} index={index} onIndex={onIndex} onGroup={onGroup} onClose={() => setViewer(null)}
-          paused={!!renaming || !!deleting || !!menu} status={viewerStatus}
+          paused={!!renaming || !!deleting || !!menu || !!fixing || !!deletingImage} status={viewerStatus}
           actions={current ? pictureActions(current.name, current.pic, true) : versionActions}
-          onKey={current ? pictureKeys(current.name, current.pic) : undefined} />
+          onKey={current ? pictureKeys(current.name, current.pic) : viewerKeys} />
       );
     }
   }
@@ -1911,6 +1965,15 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           confirmLabel="Replace" message={confirmGen ? regenerateProfileQuestion(confirmGen.names, confirmGen.edited) : ""}
           onCancel={() => setConfirmGen(null)}
           onConfirm={() => { const g = confirmGen; setConfirmGen(null); if (g) runGenerate(g.names, "profile"); }} />
+        {fixing && (
+          <FixImageModal api={api} file={fixing.file} caption={fixing.caption}
+            thumb={api.interactivePictureUrl(bookRef, fixing.file, false, picStamps[fixing.file] ?? "")}
+            onClose={() => setFixing(null)} onFix={(text, preset) => startFixJob(fixing.file, text, preset)} />
+        )}
+        <ConfirmModal open={!!deletingImage} danger confirmLabel="Delete" title="Delete Images"
+          message={galleryDeleteConfirmation(1)}
+          onCancel={() => setDeletingImage(null)}
+          onConfirm={() => { const it = deletingImage; setDeletingImage(null); if (it) void deleteChapterPicture(it); }} />
         <ConfirmModal open={!!deleting} danger confirmLabel="Delete"
           title={deleting?.length === 1 ? (findPic(deleting[0].name, deleting[0].rel)?.drawn === false ? "Delete image" : "Delete sheet") : "Delete pictures"}
           message={deleting ? pictureDeleteConfirmation(deleting.map((d) => [d.name, d.label] as [string, string])) : ""}

@@ -45,6 +45,13 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/gallery", post(gallery_route))
         .route("/api/interactive-images/regenerate-image", post(regenerate_image_route))
         .route("/api/interactive-images/picture-version", post(picture_version_route))
+        .route("/api/interactive-images/fix-image", post(fix_image_route))
+        .route("/api/interactive-images/fix-presets", get(fix_presets_route))
+        .route("/api/interactive-images/fix-presets/save", post(fix_presets_save_route))
+        .route("/api/interactive-images/fix-presets/delete", post(fix_presets_delete_route))
+        .route("/api/interactive-images/fix-presets/text", post(fix_presets_text_route))
+        .route("/api/interactive-images/fix-presets/reset", post(fix_presets_reset_route))
+        .route("/api/interactive-images/delete-images", post(delete_images_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
         .route("/api/interactive-images/placeholders", get(placeholders_route))
@@ -246,13 +253,26 @@ fn gallery_json(out: &Path, refs: &ii::References) -> Value {
         }
     }
     names.sort_by_key(|n| n.to_lowercase());
+    let items: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            let mut v = gallery_item_json(i);
+            // a chapter picture's chapter file (📄 Go to chapter opens it, as PySide6's open_path)
+            if !i.is_sheet() && !i.key.is_empty() && safe_rel(&i.key).is_some() {
+                v["chapter_path"] = json!(out.join(&i.key).to_string_lossy());
+            }
+            v
+        })
+        .collect();
     json!({
-        "items": items.iter().map(gallery_item_json).collect::<Vec<_>>(),
+        "items": items,
         "chapters": chapters,
         "characters": names,
         "sheets_key": art::GALLERY_SHEETS_KEY,
         "sheets_label": art::GALLERY_SHEETS_LABEL,
         "regenerate_image": {"label": art::REGENERATE_IMAGE_LABEL, "tip": art::REGENERATE_IMAGE_TIP, "gif": art::REGENERATE_IMAGE_GIF},
+        // 🗑 Delete's question for one chapter picture (PySide6 gallery_delete_confirmation)
+        "delete_question": art::gallery_delete_confirmation(1),
     })
 }
 
@@ -313,6 +333,207 @@ async fn picture_version_route(State(st): State<AppState>, headers: HeaderMap, J
         Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Switching the version failed"),
     }
+}
+
+/// The Fix this image window's presets (PySide6 `FixImageDialog`): the built-ins, then yours; the one it opens with.
+fn fix_presets_json(cfg: &Map<String, Value>) -> Value {
+    let presets: Vec<Value> = ii::fix_presets(cfg)
+        .into_iter()
+        .map(|(name, text, builtin)| {
+            // a built-in's own text (Reset to default puts it back) and whether yours differs
+            let default = ii::fix_preset_default(&name);
+            json!({"name": name, "edited": default.is_some_and(|d| d != text), "text": text, "builtin": builtin, "default": default})
+        })
+        .collect();
+    json!({"presets": presets, "last": ii::last_fix_preset(cfg), "reset_label": ii::FIX_RESET_LABEL, "reset_tip": ii::FIX_RESET_TOOLTIP})
+}
+
+/// One setting written, then the presets as they are now (`saved`: the preset's name).
+fn fix_presets_after(st: &AppState, key: &str, value: Value, name: &str) -> Response {
+    let mut updates = Map::new();
+    updates.insert(key.into(), value);
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    let mut out = fix_presets_json(&st.config.get_all().unwrap_or_default());
+    out["saved"] = json!(name);
+    Json(out).into_response()
+}
+
+/// The Fix window's **💾 Save** (`name`, `text`): the text becomes that preset's text (a built-in keeps it as your edit
+/// until Reset to default; one of yours is updated).
+async fn fix_presets_text_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    match ii::set_fix_preset_text(&cfg, name, text) {
+        Ok((key, value)) => fix_presets_after(&st, key, value, name),
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+    }
+}
+
+/// The Fix window's **Reset to default** (`name`: a built-in preset): its own text back.
+async fn fix_presets_reset_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    match ii::reset_fix_preset(&cfg, name) {
+        Some((value, _)) => fix_presets_after(&st, ii::FIX_BUILTIN_OVERRIDES_KEY, value, name),
+        None => err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("'{name}' is not a built-in preset")),
+    }
+}
+
+async fn fix_presets_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(fix_presets_json(&st.config.get_all().unwrap_or_default())).into_response()
+}
+
+/// **💾 Save as preset…** of the Fix window (`name`, `text`): a built-in name, a blank name or an empty text is refused.
+async fn fix_presets_save_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    let (presets, name) = match ii::save_fix_preset(&cfg, name, text) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+    };
+    let mut updates = Map::new();
+    updates.insert(ii::FIX_USER_PRESETS_KEY.into(), presets);
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    let mut out = fix_presets_json(&st.config.get_all().unwrap_or_default());
+    out["saved"] = json!(name);
+    Json(out).into_response()
+}
+
+/// The Fix window's 🗑 (`name`: one of your presets; the last-used choice falls back to the default when it was this).
+async fn fix_presets_delete_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let Some(presets) = ii::delete_fix_preset(&cfg, name) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("'{name}' is not one of your own presets"));
+    };
+    let mut updates = Map::new();
+    updates.insert(ii::FIX_USER_PRESETS_KEY.into(), presets);
+    if cfg.get(ii::FIX_LAST_PRESET_KEY).and_then(Value::as_str) == Some(name) {
+        updates.insert(ii::FIX_LAST_PRESET_KEY.into(), Value::Null);
+    }
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    Json(fix_presets_json(&st.config.get_all().unwrap_or_default())).into_response()
+}
+
+/// The Fix window's **🛠 Fix** (`folder`, `file`: a chapter picture, `prompt`: the text as the user left it, `preset`:
+/// remembered as the last one used): starts the job that sends the picture back to the image model and replaces it.
+/// Answers with the job (progress, Stop and the end are those of any job). A GIF and an empty text are refused.
+async fn fix_image_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let Some(file) = chapter_picture_name(&body) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid picture");
+    };
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+    if prompt.trim().is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Write what to fix first.");
+    }
+    if file.to_ascii_lowercase().ends_with(".gif") {
+        return err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a GIF is made by the video model and cannot be fixed with the image model; rebuild its chapter",
+        );
+    }
+    if let Ok((out, _)) = book_output(&st, &folder) {
+        if ii::image_record(&out, &file).0.is_empty() {
+            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "That picture is not one of the book's chapter pictures");
+        }
+    }
+    let preset = body.get("preset").and_then(Value::as_str).unwrap_or("").to_string();
+    let info = match st.jobs.submit_fix_image_job(folder, file, prompt.clone()) {
+        Ok(info) => info,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e.to_string()),
+    };
+    // the last preset used, and (PySide6's Fix) the preset keeps the text it was fixed with (a built-in as your edit)
+    let cfg = st.config.get_all().unwrap_or_default();
+    let mut updates = Map::new();
+    if !preset.is_empty() && cfg.get(ii::FIX_LAST_PRESET_KEY).and_then(Value::as_str) != Some(preset.as_str()) {
+        updates.insert(ii::FIX_LAST_PRESET_KEY.into(), json!(preset));
+    }
+    if let Ok((key, value)) = ii::set_fix_preset_text(&cfg, &preset, &prompt) {
+        if cfg.get(key) != Some(&value) && !(value.is_null() && cfg.get(key).is_none()) {
+            updates.insert(key.into(), value);
+        }
+    }
+    if !updates.is_empty() {
+        let _ = st.config.patch(&updates);
+    }
+    Json(info).into_response()
+}
+
+/// The chapter pictures of a Delete request (`items`: `[{key, file}]`): one file directly in `Interactive_Images/`
+/// and a chapter file name each.
+fn delete_items(body: &Value) -> Vec<(String, String)> {
+    body.get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let key = item.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let file = chapter_picture_name(item)?;
+            let key_ok = !key.is_empty() && safe_rel(&key).is_some_and(|p| p.components().count() == 1);
+            key_ok.then_some((key, file))
+        })
+        .collect()
+}
+
+/// The gallery's **🗑 Delete** of chapter pictures (`folder`, `items`: `[{key, file}]`; PySide6
+/// `delete_gallery_images`): their figures leave the chapter files (text-checked), the files, their progress records
+/// and their versions are deleted. Answers `{deleted, chapters, skipped: [{file, reason}]}`.
+async fn delete_images_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let items = delete_items(&body);
+    if items.is_empty() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "No chapter picture to delete");
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (out, _) = book_output(&st, &folder)?;
+        let chapter_dir = out.clone();
+        let result = art::delete_gallery_images(&out, &items, &|key: &str| chapter_dir.join(key));
+        Ok(delete_result_json(&result))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Deleting the images failed"),
+    }
+}
+
+fn delete_result_json(result: &art::GalleryDeleteResult) -> Value {
+    json!({
+        "deleted": result.deleted,
+        "chapters": result.chapters,
+        "skipped": result.skipped.iter().map(|(file, reason)| json!({"file": file, "reason": reason})).collect::<Vec<_>>(),
+    })
 }
 
 fn references_json(
@@ -1423,6 +1644,114 @@ mod tests {
         assert_eq!(chapter_picture_name(&json!({"file": "ch1_img1.png"})).as_deref(), Some("ch1_img1.png"));
         assert!(chapter_picture_name(&json!({"file": "../x.png"})).is_none());
         assert!(chapter_picture_name(&json!({"file": "references/m.png"})).is_none());
+    }
+
+    #[test]
+    fn delete_removes_the_picture_its_figure_its_record_and_its_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = ii::interactive_dir(out);
+        std::fs::create_dir_all(folder.join(art::PICTURE_VERSIONS_FOLDER)).unwrap();
+        for f in ["ch1_img1.png", "ch1_img2.png", "picture_versions/ch1_img1_v1.png", "picture_versions/ch1_img1_v2.png"] {
+            std::fs::write(folder.join(f), png()).unwrap();
+        }
+        let chapter = "<html><body><p>One.</p><figure data-glx=\"img\"><img src=\"Interactive_Images/ch1_img1.png\" alt=\"\"/></figure><p>Two.</p><figure data-glx=\"img\"><img src=\"Interactive_Images/ch1_img2.png\" alt=\"\"/></figure></body></html>";
+        std::fs::write(out.join("response_001.html"), chapter).unwrap();
+        let progress = json!({"chapters": {"response_001.html": {"chapter": 1, "classes": [], "images": [
+            {"file": "ch1_img1.png", "status": "completed", "prompt": "p", "version": 1, "versions": [
+                {"file": "picture_versions/ch1_img1_v1.png", "made": art::PICTURE_MADE_FIRST, "made_time": ""},
+                {"file": "picture_versions/ch1_img1_v2.png", "made": art::PICTURE_MADE_REGENERATE, "made_time": ""}]},
+            {"file": "ch1_img2.png", "status": "completed", "prompt": "q"}]}}});
+        std::fs::write(ii::progress_path(out), progress.to_string()).unwrap();
+        // the gallery: Go to chapter's file and the Delete question
+        let g = gallery_json(out, &ii::References::default());
+        assert_eq!(g["items"][0]["chapter_path"], json!(out.join("response_001.html").to_string_lossy()));
+        assert_eq!(
+            g["delete_question"],
+            "Delete 1 image(s)?\nThe image files are deleted and their figures are removed from the chapter files (the text stays as it is)."
+        );
+        // the request: a chapter file name and a picture directly in Interactive_Images/ only
+        let items = delete_items(&json!({"items": [
+            {"key": "response_001.html", "file": "ch1_img1.png"},
+            {"key": "../x.html", "file": "ch1_img2.png"},
+            {"key": "response_001.html", "file": "../ch1_img2.png"}]}));
+        assert_eq!(items, vec![("response_001.html".to_string(), "ch1_img1.png".to_string())]);
+        let result = art::delete_gallery_images(out, &items, &|key: &str| out.join(key));
+        assert_eq!(delete_result_json(&result), json!({"deleted": 1, "chapters": 1, "skipped": []}));
+        let html = std::fs::read_to_string(out.join("response_001.html")).unwrap();
+        assert!(!html.contains("ch1_img1.png") && html.contains("ch1_img2.png") && html.contains("One.") && html.contains("Two."));
+        assert!(!folder.join("ch1_img1.png").exists() && folder.join("ch1_img2.png").exists());
+        assert!(!folder.join("picture_versions/ch1_img1_v1.png").exists() && !folder.join("picture_versions/ch1_img1_v2.png").exists());
+        let left = gallery_json(out, &ii::References::default());
+        assert_eq!(left["items"].as_array().unwrap().len(), 1);
+        assert_eq!(left["items"][0]["file"], "ch1_img2.png");
+        // the last picture of a chapter with no classes: its entry goes (the chapter shows as not built)
+        let result = art::delete_gallery_images(out, &[("response_001.html".into(), "ch1_img2.png".into())], &|key: &str| out.join(key));
+        assert_eq!(result.deleted, 1);
+        let data: Value = serde_json::from_str(&std::fs::read_to_string(ii::progress_path(out)).unwrap()).unwrap();
+        assert!(data["chapters"].get("response_001.html").is_none());
+    }
+
+    #[test]
+    fn the_fix_window_lists_the_built_in_presets_first_then_yours() {
+        let mut cfg = Map::new();
+        let v = fix_presets_json(&cfg);
+        let presets = v["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 7);
+        assert_eq!(presets[0]["name"], "Find and fix mistakes");
+        assert_eq!(presets[0]["builtin"], true);
+        assert_eq!(v["last"], "Find and fix mistakes");
+        let (stored, name) = ii::save_fix_preset(&cfg, "  my   fix ", "Fix the sword.").unwrap();
+        assert_eq!(name, "my fix");
+        cfg.insert(ii::FIX_USER_PRESETS_KEY.into(), stored);
+        cfg.insert(ii::FIX_LAST_PRESET_KEY.into(), json!("my fix"));
+        let v = fix_presets_json(&cfg);
+        assert_eq!(v["presets"][7], json!({"name": "my fix", "text": "Fix the sword.", "builtin": false, "default": null, "edited": false}));
+        assert_eq!(v["last"], "my fix");
+        assert_eq!(ii::save_fix_preset(&cfg, "Hands and fingers", "x").unwrap_err(), "'Hands and fingers' is a built-in preset; save your text under another name");
+        assert_eq!(ii::save_fix_preset(&cfg, " ", "x").unwrap_err(), "A preset needs a name");
+        assert_eq!(ii::save_fix_preset(&cfg, "a", " ").unwrap_err(), "The preset text is empty");
+        assert!(ii::delete_fix_preset(&cfg, "Hands and fingers").is_none());
+        cfg.insert(ii::FIX_USER_PRESETS_KEY.into(), ii::delete_fix_preset(&cfg, "my fix").unwrap());
+        assert_eq!(fix_presets_json(&cfg)["presets"].as_array().unwrap().len(), 7);
+        assert_eq!(fix_presets_json(&cfg)["last"], "Find and fix mistakes");
+    }
+
+    #[test]
+    fn a_built_in_fix_preset_is_edited_in_place_and_reset_to_default() {
+        let mut cfg = Map::new();
+        let default = "Fix the hands: each hand has five fingers and a natural shape. Keep everything else the same.";
+        let v = fix_presets_json(&cfg);
+        assert_eq!(v["presets"][1], json!({"name": "Hands and fingers", "text": default, "builtin": true, "default": default, "edited": false}));
+        assert_eq!((v["reset_label"].as_str(), v["reset_tip"].as_str()), (Some("Reset to default"), Some("Put this built-in preset's own text back")));
+        // 💾 Save on a built-in: your text under its own name, in PySide6's setting and shape
+        let (key, value) = ii::set_fix_preset_text(&cfg, "Hands and fingers", "Five fingers on each hand.").unwrap();
+        assert_eq!(key, "interactive_images_fix_builtin_overrides");
+        assert_eq!(value, json!({"Hands and fingers": "Five fingers on each hand."}));
+        cfg.insert(key.into(), value);
+        let v = fix_presets_json(&cfg);
+        assert_eq!(v["presets"][1]["text"], "Five fingers on each hand.");
+        assert_eq!(v["presets"][1]["edited"], true);
+        assert_eq!(v["presets"][1]["default"], default);
+        assert_eq!(v["presets"][3]["edited"], false, "the others follow the built-in texts");
+        assert_eq!(v["presets"].as_array().unwrap().len(), 7, "still a built-in, not a copy");
+        // a PySide6 config with a stray name or a non-text value: ignored
+        let mut odd = cfg.clone();
+        odd.insert(ii::FIX_BUILTIN_OVERRIDES_KEY.into(), json!({"Gone": "x", "Face and eyes": 3, "Hands and fingers": "Mine."}));
+        assert_eq!(Value::Object(ii::fix_builtin_overrides(&odd)), json!({"Hands and fingers": "Mine."}));
+        // Reset to default: the edit is gone (Null once none is left: PySide6 drops the key)
+        let (value, text) = ii::reset_fix_preset(&cfg, "Hands and fingers").unwrap();
+        assert_eq!((value.clone(), text), (Value::Null, default));
+        cfg.insert(ii::FIX_BUILTIN_OVERRIDES_KEY.into(), value);
+        assert_eq!(fix_presets_json(&cfg)["presets"][1]["text"], default);
+        assert!(ii::reset_fix_preset(&cfg, "mine").is_none());
+        // the built-in text typed back drops the edit; empty text and unknown names are refused; yours is updated
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Hands and fingers", default).unwrap().1, Value::Null);
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Hands and fingers", " ").unwrap_err(), "The preset text is empty");
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Nobody", "x").unwrap_err(), "'Nobody' is not a preset");
+        let (stored, _) = ii::save_fix_preset(&cfg, "Mine", "One.").unwrap();
+        cfg.insert(ii::FIX_USER_PRESETS_KEY.into(), stored);
+        assert_eq!(ii::set_fix_preset_text(&cfg, "Mine", "Two.").unwrap(), ("interactive_images_fix_user_presets", json!({"Mine": "Two."})));
     }
 
     #[test]

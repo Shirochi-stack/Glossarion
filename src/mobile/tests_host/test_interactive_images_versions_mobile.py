@@ -300,8 +300,9 @@ def test_the_gallery_viewer_regenerates_a_picture_and_switches_its_versions(tmp_
         # the title row holds an expanding title: a wrapping row there is a Flutter layout error (a grey viewer)
         assert viewer.title.expand and not viewer.column.controls[0].wrap
         assert viewer.regenerate_image_button.tooltip == core.REGENERATE_IMAGE_TIP
-        row = list(viewer.column.controls[-1].controls)
-        assert row.index(viewer.regenerate_image_button) == row.index(viewer.chapter_button) + 1
+        row = list(viewer.column.controls[-1].controls)   # Go to chapter, Fix this image… (hidden here), Regenerate
+        assert row.index(viewer.regenerate_image_button) == row.index(viewer.fix_button) + 1 == \
+            row.index(viewer.chapter_button) + 2
         assert not viewer.version_row.visible                                   # one version: no row
         assert await viewer.regenerate_image() == "job-1" and asked == [first.file]
         assert gallery.note.value.startswith("🔄 Regenerating " + first.file)

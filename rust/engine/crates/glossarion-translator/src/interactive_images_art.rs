@@ -1368,6 +1368,133 @@ pub fn delete_picture_versions(output_dir: &Path, name: &str) -> usize {
         .count()
 }
 
+/// The gallery's Delete question for chapter pictures (PySide6 `gallery_delete_confirmation`, verbatim).
+pub fn gallery_delete_confirmation(count: usize) -> String {
+    format!(
+        "Delete {count} image(s)?\nThe image files are deleted and their figures are removed from the chapter files (the text stays as it is)."
+    )
+}
+
+/// What [`delete_gallery_images`] did: the pictures deleted, the chapters they were in, and the ones kept with why.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GalleryDeleteResult {
+    pub deleted: usize,
+    pub chapters: usize,
+    /// `(file, reason)`
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Delete chapter pictures (`(chapter key, file name)`; PySide6 `delete_gallery_images`): per chapter the figures are
+/// removed from the chapter file (`chapter_path(key)`; text-checked: a chapter whose text would change is left as it
+/// is and its pictures are kept), then the picture files (a GIF's kept clip too), then their records in the progress
+/// file (an entry left with no picture and no class is removed, so the chapter shows as not built) and the files of
+/// their versions (Regenerate image).
+pub fn delete_gallery_images(
+    output_dir: &Path,
+    items: &[(String, String)],
+    chapter_path: &dyn Fn(&str) -> PathBuf,
+) -> GalleryDeleteResult {
+    use crate::interactive_images::{check_text_unchanged, image_src, remove_figure};
+    let mut result = GalleryDeleteResult::default();
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, file) in items {
+        let file = base_name(file).to_string();
+        match groups.iter_mut().find(|(k, _)| k == key) {
+            Some((_, files)) => files.push(file),
+            None => groups.push((key.clone(), vec![file])),
+        }
+    }
+    let folder = interactive_dir(output_dir);
+    let mut data = read_progress(output_dir);
+    let mut removed: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, files) in &groups {
+        let path = chapter_path(key);
+        if path.is_file() {
+            let original = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    result.skipped.extend(files.iter().map(|f| (f.clone(), format!("chapter not readable: {e}"))));
+                    continue;
+                }
+            };
+            let mut html = original.clone();
+            for f in files {
+                html = remove_figure(&html, &image_src(f));
+            }
+            if html != original {
+                if let Err(hint) = check_text_unchanged(&original, &html) {
+                    result.skipped.extend(files.iter().map(|f| (f.clone(), format!("the chapter text would change ({hint})"))));
+                    continue;
+                }
+                if let Err(e) = crate::interactive_images::write_bytes_atomic(&path, html.as_bytes()) {
+                    result.skipped.extend(files.iter().map(|f| (f.clone(), format!("the chapter could not be written: {e}"))));
+                    continue;
+                }
+            }
+        }
+        let mut gone = Vec::new();
+        for f in files {
+            match std::fs::remove_file(folder.join(f)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    result.skipped.push((f.clone(), format!("could not delete the file: {e}")));
+                    continue;
+                }
+            }
+            // a GIF's kept clip goes with it
+            let video = data["chapters"][key.as_str()]["images"]
+                .as_array()
+                .and_then(|images| images.iter().find(|r| r.get("file").and_then(Value::as_str).is_some_and(|x| base_name(x) == f)))
+                .and_then(|r| r.get("video").and_then(Value::as_str))
+                .map(String::from);
+            if let Some(v) = video.filter(|v| !v.contains("..")) {
+                let _ = std::fs::remove_file(crate::interactive_gifs::videos_dir(output_dir).join(base_name(&v)));
+            }
+            gone.push(f.clone());
+            result.deleted += 1;
+        }
+        if !gone.is_empty() {
+            result.chapters += 1;
+            removed.push((key.clone(), gone));
+        }
+    }
+    if removed.is_empty() || !crate::interactive_images::progress_path(output_dir).is_file() {
+        return result;
+    }
+    let mut version_files: Vec<String> = Vec::new();
+    if let Some(entries) = data.get_mut("chapters").and_then(Value::as_object_mut) {
+        for (key, names) in &removed {
+            let Some(entry) = entries.get_mut(key).and_then(Value::as_object_mut) else { continue };
+            let images: Vec<Value> = entry.get("images").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut kept = Vec::new();
+            for image in images {
+                let file = image.get("file").and_then(Value::as_str).map(|f| base_name(f).to_string()).unwrap_or_default();
+                if image.is_object() && names.contains(&file) {
+                    version_files.extend(
+                        record_versions(&image).iter().filter_map(|v| v.get("file").and_then(Value::as_str)).map(String::from),
+                    );
+                } else {
+                    kept.push(image);
+                }
+            }
+            let empty = kept.is_empty() && entry.get("classes").and_then(Value::as_array).is_none_or(|c| c.is_empty());
+            entry.insert("images".into(), Value::Array(kept));
+            if empty {
+                entries.remove(key);
+            }
+        }
+    }
+    if let Err(e) = crate::interactive_images::write_json_atomic(&crate::interactive_images::progress_path(output_dir), &data) {
+        result.skipped.push((String::new(), format!("the progress file could not be saved: {e}")));
+        return result;
+    }
+    for rel in version_files.iter().filter(|r| !r.contains("..")) {
+        let _ = std::fs::remove_file(folder.join(rel));
+    }
+    result
+}
+
 fn is_still_image(file: &str) -> bool {
     let lower = file.to_lowercase();
     [".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| lower.ends_with(e))

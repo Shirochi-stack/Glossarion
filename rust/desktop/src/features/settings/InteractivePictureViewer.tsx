@@ -230,6 +230,8 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
             {status}
           </span>
         )}
+        {/* PySide6's viewer ends its buttons with Close */}
+        <button type="button" className={`${BTN} ml-auto`} title="Close (Esc)" onClick={onClose}>Close</button>
       </div>
       <div className="mt-1.5 text-[11px] text-muted" data-testid="viewer-hint">{VIEWER_HINT}</div>
     </Modal>

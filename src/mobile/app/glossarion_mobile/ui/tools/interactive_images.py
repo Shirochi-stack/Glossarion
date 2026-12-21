@@ -535,6 +535,26 @@ def regenerate_image_submitter(ctx: Any, folder: str, title: str, bid: Any,
     return regenerate
 
 
+def fix_image_submitter(ctx: Any, folder: str, title: str, bid: Any,
+                        submit: Optional[Callable[[Any], Any]] = None) -> Callable:
+    """``fix(image, prompt)`` for the gallery's **Fix this image…**: the Interactive Images job with
+    ``params["fix_image"]`` = ``{"file", "prompt"}`` (the desktop ``start_fix``; the prompt exactly as written).
+    Returns the job id."""
+    from glossarion_mobile.services.jobs import JobSpec
+
+    async def fix(image: Any, prompt: str) -> Optional[str]:
+        file = str(getattr(image, "file", image) or "")
+        spec = JobSpec(kind=KIND, title=f"Fix image · {file}", inputs=(folder,),
+                       params={"fix_image": {"file": file, "prompt": str(prompt)}},
+                       origin={"type": "tool", "label": "Tools · Interactive Images", "bid": bid})
+        try:
+            return await (submit or ctx.submit)(spec)
+        except Exception as exc:
+            ctx.say(f"Could not start: {exc}")
+            return None
+    return fix
+
+
 def regenerate_sheet_submitter(ctx: Any, folder: str, title: str, bid: Any,
                                submit: Optional[Callable[[Any], Any]] = None) -> Callable:
     """``regenerate(name, rel, parent_rel)`` for a ``BookPictures`` outside the Characters screen (the Book page's
@@ -1377,6 +1397,11 @@ class InteractiveImagesScreen(Screen):
         return regenerate_image_submitter(self.ctx, self.folder, str(getattr(self.target, "title", "") or "Book"),
                                           getattr(self.target, "bid", ""))
 
+    def _fix_submitter(self) -> Callable:
+        """The gallery's Fix this image… on this book (:func:`fix_image_submitter`)."""
+        return fix_image_submitter(self.ctx, self.folder, str(getattr(self.target, "title", "") or "Book"),
+                                   getattr(self.target, "bid", ""))
+
     def open_gallery(self) -> Any:
         """🖼 Gallery: the book's images as cards with multi-select delete (``ui.library.images_gallery``)."""
         from glossarion_mobile.ui.library.images_gallery import ImagesGallery
@@ -1389,7 +1414,7 @@ class InteractiveImagesScreen(Screen):
         gallery = ImagesGallery(
             self.ctx, self.folder,
             open_chapter=(lambda image: self.ctx.go("library.book", {"bid": bid}, {"tab": "images"})) if bid else None,
-            pictures=self.pictures, regenerate_image=self._image_submitter())
+            pictures=self.pictures, regenerate_image=self._image_submitter(), fix_image=self._fix_submitter())
         self.gallery = gallery
         gallery.show(self.ctx.page)
         return gallery
@@ -1402,7 +1427,8 @@ class InteractiveImagesScreen(Screen):
         if not self._need_book():
             return None
         gallery = ImagesGallery(self.ctx, self.folder, pictures=self.pictures,
-                                regenerate_image=self._image_submitter()).show_versions(name)
+                                regenerate_image=self._image_submitter(),
+                                fix_image=self._fix_submitter()).show_versions(name)
         self.gallery = gallery
         gallery.show(self.ctx.page)
         return gallery

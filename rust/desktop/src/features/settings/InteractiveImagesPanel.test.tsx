@@ -1039,6 +1039,90 @@ describe("Sheet tools", () => {
     expect((v().getByRole("button", { name: REGENERATE_IMAGE_LABEL }) as HTMLButtonElement).title).toContain("a GIF is made by the video model");
   });
 
+  it("offers Go to chapter, Fix this image…, Regenerate image and Delete on a chapter picture, in PySide6's order", async () => {
+    const api = setup();
+    const two: InteractiveGallery = {
+      ...gallery,
+      items: [
+        { ...gallery.items[0], key: "response_001.html", file: "ch1_img1.png", chapter_path: "/out/response_001.html" },
+        { ...gallery.items[0], id: "c2", key: "response_001.html", file: "ch1_img2.png", caption: "Ch. 1 · Mira (2)" },
+      ],
+      chapters: [{ key: "response_001.html", label: "Ch. 1" }],
+    };
+    api.interactiveGallery.mockImplementation(async () => two);
+    const presets = {
+      presets: [
+        { name: "Find and fix mistakes", text: "Find and fix any drawing mistakes.", builtin: true, default: "Find and fix any drawing mistakes.", edited: false },
+        { name: "Hands and fingers", text: "Fix the hands.", builtin: true, default: "Fix the hands.", edited: false },
+        { name: "mine", text: "Fix the sword.", builtin: false, default: null, edited: false },
+      ],
+      last: "Hands and fingers",
+      reset_label: "Reset to default",
+    };
+    const edited = (text: string) => ({
+      ...presets, presets: presets.presets.map((p) => (p.name === "Hands and fingers" ? { ...p, text, edited: text !== p.default } : p)),
+    });
+    const setText = vi.fn(async (_name: string, text: string) => edited(text));
+    const resetPreset = vi.fn(async () => edited("Fix the hands."));
+    const fix = vi.fn(async () => ({ ...job, id: "j4", kind: "interactive_images_fix_image" }));
+    const fixPresets = vi.fn(async () => presets);
+    const savePreset = vi.fn(async (name: string, text: string) => ({
+      presets: [...presets.presets, { name, text, builtin: false }], last: presets.last, saved: name,
+    }));
+    const deleteImages = vi.fn(async () => ({ deleted: 1, chapters: 1, skipped: [] }));
+    Object.assign(api, {
+      interactiveFixImage: fix, interactiveFixPresets: fixPresets, interactiveSaveFixPreset: savePreset,
+      interactiveDeleteFixPreset: vi.fn(async () => presets), interactiveDeleteImages: deleteImages,
+      interactiveSetFixPresetText: setText, interactiveResetFixPreset: resetPreset,
+    });
+    api.jobs.mockImplementation(async () => ({ current: { ...job, id: "j4" }, queue: [], history: [] }));
+    fireEvent.click(await screen.findByRole("button", { name: "🖼 Gallery…" }));
+    fireEvent.click(within(await screen.findByTestId("gallery-tile-c1")).getByRole("img"));
+    const v = () => within(screen.getByTestId("viewer-hint").parentElement!);
+    const labels = v().getAllByRole("button").map((b) => b.textContent);
+    const order = ["📄 Go to chapter", "🛠 Fix this image…", REGENERATE_IMAGE_LABEL, "🗑 Delete", "Close"].map((l) => labels.indexOf(l));
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    // Fix this image…: the window opens on the last preset used, its text editable; Save as preset keeps yours
+    fireEvent.click(v().getByRole("button", { name: "🛠 Fix this image…" }));
+    const box = await screen.findByLabelText("Fix text") as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe("Fix the hands."));
+    expect((screen.getByRole("button", { name: "Delete this preset of yours" }) as HTMLButtonElement).disabled).toBe(true);
+    // a built-in is editable in place: Reset to default turns on once the text differs, 💾 Save keeps it
+    const reset = () => screen.getByRole("button", { name: "Reset to default" }) as HTMLButtonElement;
+    expect(reset().disabled).toBe(true);
+    fireEvent.change(box, { target: { value: "Five fingers on each hand." } });
+    expect(reset().disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "💾 Save" }));
+    await waitFor(() => expect(setText).toHaveBeenCalledWith("Hands and fingers", "Five fingers on each hand."));
+    await waitFor(() => expect(reset().disabled).toBe(false));
+    expect(box.value).toBe("Five fingers on each hand.");
+    fireEvent.click(reset());
+    await waitFor(() => expect(resetPreset).toHaveBeenCalledWith("Hands and fingers"));
+    await waitFor(() => expect(box.value).toBe("Fix the hands."));
+    expect(reset().disabled).toBe(true);
+    // one of yours has no Reset to default
+    fireEvent.change(box, { target: { value: "Fix the left hand." } });
+    fireEvent.click(screen.getByRole("button", { name: "💾 Save as preset…" }));
+    fireEvent.change(screen.getByLabelText("Preset name"), { target: { value: "left hand" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(savePreset).toHaveBeenCalledWith("left hand", "Fix the left hand."));
+    fireEvent.click(screen.getByRole("button", { name: "🛠 Fix" }));
+    await waitFor(() => expect(fix).toHaveBeenCalledWith("/books/a.epub", "ch1_img1.png", "Fix the left hand.", "left hand"));
+    // the job: the viewer says it is fixing and offers Stop; Delete waits for it
+    expect((await screen.findByTestId("viewer-status")).textContent).toBe("Fixing this picture…");
+    expect(v().getByRole("button", { name: "⏹ Stop" })).toBeTruthy();
+    expect((v().getByRole("button", { name: "🗑 Delete" }) as HTMLButtonElement).disabled).toBe(true);
+    // Delete on the other picture: asked once, then its figure, file, record and versions go
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    fireEvent.keyDown(window, { key: "Delete" });
+    const dialog = screen.getByRole("dialog", { name: "Delete Images" });
+    expect(dialog.textContent).toContain("Delete 1 image(s)?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(deleteImages).toHaveBeenCalledWith("/books/a.epub", [{ key: "response_001.html", file: "ch1_img2.png" }]));
+    await waitFor(() => expect(screen.getByTestId("viewer-title").textContent).toContain("(1 / 1)"));
+  });
+
   it("lists the reference sheets in the gallery under their own chapter choice and deletes the ticked ones", async () => {
     const api = setup();
     fireEvent.click(await screen.findByRole("button", { name: "🖼 Gallery…" }));

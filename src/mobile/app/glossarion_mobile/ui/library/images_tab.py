@@ -508,7 +508,7 @@ class ImagesTab:
         """⋯ › 🖼 Gallery: the book's images as cards (``images_gallery.ImagesGallery``); deleting reloads the rows."""
         from glossarion_mobile.ui.library.book_pictures import BookPictures
         from glossarion_mobile.ui.library.images_gallery import ImagesGallery
-        from glossarion_mobile.ui.tools.interactive_images import (regenerate_image_submitter,
+        from glossarion_mobile.ui.tools.interactive_images import (fix_image_submitter, regenerate_image_submitter,
                                                                     regenerate_sheet_submitter)
 
         folder = str(getattr(self.view, "output_dir", "") or "")
@@ -526,7 +526,8 @@ class ImagesTab:
             open_chapter=lambda image: self.page.open_reader(chapter_filename=image.key, mode="translated"),
             on_changed=lambda: self.ctx.spawn(self.page.reload_images(force=True)), pictures=pictures,
             regenerate_image=regenerate_image_submitter(self.ctx, folder, title, bid, submit=submit)
-            if callable(submit) else None)
+            if callable(submit) else None,
+            fix_image=fix_image_submitter(self.ctx, folder, title, bid, submit=submit) if callable(submit) else None)
         self.gallery = gallery
         gallery.show(self.ctx.page)
         return gallery

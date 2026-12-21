@@ -4119,11 +4119,16 @@ def priority_characters_text(settings, names, refs):
 # ---------------------------------------------------------------------------------------------
 # "Fix this image" presets: the built-in ones (prompt_defaults) + the user's own (config
 # ``interactive_images_fix_user_presets``), the same store as the interactive style presets
-# (interactive_css_presets.user_presets / save_user_preset): built-ins are read-only
+# (interactive_css_presets.user_presets / save_user_preset). A built-in's text can be edited in place: the edit is
+# kept in ``interactive_images_fix_builtin_overrides`` ({name: text}, only the edited ones, so a new default text in a
+# later version still reaches the presets never edited) and Reset to default drops it
 # ---------------------------------------------------------------------------------------------
 
 FIX_USER_PRESETS_KEY = 'interactive_images_fix_user_presets'
 FIX_LAST_PRESET_KEY = 'interactive_images_fix_last_preset'
+FIX_BUILTIN_OVERRIDES_KEY = 'interactive_images_fix_builtin_overrides'
+FIX_RESET_LABEL = "Reset to default"
+FIX_RESET_TOOLTIP = "Put this built-in preset's own text back"
 #: The placeholder a fix text may hold: the reference images sent with it (the reference line text, one per image).
 FIX_PLACEHOLDERS = ('reference_list',)
 
@@ -4151,6 +4156,26 @@ def fix_user_presets(config):
             if isinstance(name, str) and name.strip() and isinstance(text, str)}
 
 
+def fix_builtin_overrides(config):
+    """``{built-in name: your text}``: the built-in presets whose text you edited."""
+    raw = (config or {}).get(FIX_BUILTIN_OVERRIDES_KEY) or {}
+    if not isinstance(raw, dict):
+        return {}
+    builtins = fix_builtin_presets()
+    return {name: text for name, text in raw.items() if name in builtins and isinstance(text, str)}
+
+
+def fix_preset_default(name):
+    """The built-in text of preset ``name`` (None for one of yours or an unknown name)."""
+    return fix_builtin_presets().get(name)
+
+
+def is_fix_preset_edited(config, name):
+    """Whether built-in preset ``name`` has your own text (Reset to default puts its text back)."""
+    default = fix_preset_default(name)
+    return default is not None and fix_builtin_overrides(config).get(name, default) != default
+
+
 def fix_preset_names(config=None):
     """Built-ins first, then the user's presets (sorted)."""
     builtins = fix_builtin_presets()
@@ -4162,7 +4187,7 @@ def fix_preset_text(config, name):
     """The text of fix preset ``name`` (None when unknown)."""
     builtins = fix_builtin_presets()
     if name in builtins:
-        return builtins[name]
+        return fix_builtin_overrides(config).get(name, builtins[name])
     return fix_user_presets(config).get(name)
 
 
@@ -4185,6 +4210,49 @@ def save_fix_preset(config, name, text):
     stored[name] = str(text)
     config[FIX_USER_PRESETS_KEY] = stored
     return name
+
+
+def set_fix_preset_text(config, name, text):
+    """Keep ``text`` as preset ``name``'s text: a built-in keeps it as your edit (its own text again drops the edit),
+    one of yours is updated. Returns whether the stored text changed; an unknown name or an empty text is refused."""
+    text = str(text or '')
+    if not text.strip():
+        raise ValueError("The preset text is empty")
+    default = fix_preset_default(name)
+    if default is not None:
+        overrides = fix_builtin_overrides(config)
+        before = overrides.get(name, default)
+        if text == default:
+            overrides.pop(name, None)
+        else:
+            overrides[name] = text
+        if overrides:
+            config[FIX_BUILTIN_OVERRIDES_KEY] = overrides
+        else:
+            config.pop(FIX_BUILTIN_OVERRIDES_KEY, None)
+        return before != text
+    stored = fix_user_presets(config)
+    if name not in stored:
+        raise ValueError(f"'{name}' is not a preset")
+    changed = stored[name] != text
+    stored[name] = text
+    config[FIX_USER_PRESETS_KEY] = stored
+    return changed
+
+
+def reset_fix_preset(config, name):
+    """**Reset to default**: built-in preset ``name`` gets its own text back. Returns that text (None: not a
+    built-in)."""
+    default = fix_preset_default(name)
+    if default is None:
+        return None
+    overrides = fix_builtin_overrides(config)
+    overrides.pop(name, None)
+    if overrides:
+        config[FIX_BUILTIN_OVERRIDES_KEY] = overrides
+    else:
+        config.pop(FIX_BUILTIN_OVERRIDES_KEY, None)
+    return default
 
 
 def delete_fix_preset(config, name):

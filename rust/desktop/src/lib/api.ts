@@ -662,6 +662,38 @@ export interface InteractiveGalleryItem {
   /** A chapter picture's versions (🔄 Regenerate image): the current one's index and how many (1 = only the picture). */
   picture_version?: number;
   picture_versions?: number;
+  /** A chapter picture's chapter file (📄 Go to chapter opens it). */
+  chapter_path?: string;
+}
+
+/** One preset of the Fix this image window: the built-ins first (read-only), then your own. */
+export interface InteractiveFixPreset {
+  name: string;
+  /** Its text now (a built-in you edited: your text). */
+  text: string;
+  builtin: boolean;
+  /** A built-in's own text (Reset to default puts it back); null for one of yours. */
+  default?: string | null;
+  /** A built-in whose text is yours. */
+  edited?: boolean;
+}
+
+export interface InteractiveFixPresets {
+  presets: InteractiveFixPreset[];
+  /** The preset the window opens with (the last one used, else the first built-in). */
+  last: string;
+  /** "Reset to default" and its tooltip (PySide6's). */
+  reset_label?: string;
+  reset_tip?: string;
+  /** Save as preset: the name it was saved under. */
+  saved?: string;
+}
+
+/** The gallery's 🗑 Delete of chapter pictures: how many went, from how many chapters, and the ones kept with why. */
+export interface InteractiveDeleteImagesResult {
+  deleted: number;
+  chapters: number;
+  skipped: Array<{ file: string; reason: string }>;
 }
 
 /** The viewer's 🔄 Regenerate image of a chapter picture: its label, tooltip and why a GIF cannot be. */
@@ -684,6 +716,8 @@ export interface InteractiveGallery {
   version_count?: number;
   use_version_label?: string;
   regenerate_image?: InteractiveRegenerateImage;
+  /** 🗑 Delete's question for one chapter picture. */
+  delete_question?: string;
 }
 
 /** Replace art ▾'s choices (own / book / generated), which have pictures, and the note on those that have none. */
@@ -1733,6 +1767,45 @@ export class Api {
     this.request<JobInfo>("/api/interactive-images/regenerate-image", {
       method: "POST",
       body: JSON.stringify({ folder, file }),
+    });
+  /** 🛠 Fix this image…: the chapter picture `file` sent back to the image model with `prompt` (the window's text as
+   *  it is), as a job; `preset` is remembered as the last one used. */
+  interactiveFixImage = (folder: string, file: string, prompt: string, preset: string) =>
+    this.request<JobInfo>("/api/interactive-images/fix-image", {
+      method: "POST",
+      body: JSON.stringify({ folder, file, prompt, preset }),
+    });
+  /** The Fix this image window's presets. */
+  interactiveFixPresets = () => this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets");
+  /** 💾 Save as preset… of the Fix window (a built-in name is refused). */
+  interactiveSaveFixPreset = (name: string, text: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/save", {
+      method: "POST",
+      body: JSON.stringify({ name, text }),
+    });
+  /** The Fix window's 💾 Save: `text` becomes preset `name`'s text (a built-in keeps it until Reset to default). */
+  interactiveSetFixPresetText = (name: string, text: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/text", {
+      method: "POST",
+      body: JSON.stringify({ name, text }),
+    });
+  /** The Fix window's Reset to default: a built-in preset's own text back. */
+  interactiveResetFixPreset = (name: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/reset", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  /** The Fix window's 🗑: one of your presets deleted. */
+  interactiveDeleteFixPreset = (name: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/delete", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  /** 🗑 Delete of chapter pictures: their figures, files, records and versions. */
+  interactiveDeleteImages = (folder: string, items: Array<{ key: string; file: string }>) =>
+    this.request<InteractiveDeleteImagesResult>("/api/interactive-images/delete-images", {
+      method: "POST",
+      body: JSON.stringify({ folder, items }),
     });
   /** ◀ Previous version / Next version ▶ of a chapter picture: version `index` becomes the chapter's picture. */
   interactivePictureVersion = (folder: string, file: string, index: number) =>

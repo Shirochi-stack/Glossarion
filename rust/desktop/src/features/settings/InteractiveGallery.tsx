@@ -25,6 +25,11 @@ export function pictureDeleteConfirmation(pictures: Array<[string, string]>): st
   return `Delete ${pictures.length} character pictures?\n◀ Previous version on each character's card brings them back.`;
 }
 
+/** PySide6 gallery_delete_confirmation (verbatim; the server sends it too): the question before chapter pictures go. */
+export function galleryDeleteConfirmation(count: number): string {
+  return `Delete ${count} image(s)?\nThe image files are deleted and their figures are removed from the chapter files (the text stays as it is).`;
+}
+
 /** PySide6 core USE_VERSION_LABEL (verbatim). */
 export const GALLERY_USE_VERSION_LABEL = "✔ Use this version";
 /** PySide6 core GALLERY_VERSIONS_PREFIX: the Chapter filter key of one character's versions. */

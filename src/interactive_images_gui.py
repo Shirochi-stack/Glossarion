@@ -5622,11 +5622,14 @@ FIX_MENU_ACTION = "Fix this image…"
 FIX_TOOLTIP = ("Send this picture back to the image model with a fix text (hands, faces, anatomy…) and replace it "
                "with the result")
 FIX_SAVE_TOOLTIP = "Save the text below as one of your presets"
+FIX_KEEP_TOOLTIP = "Keep the text below as this preset's text (a built-in one keeps your text until Reset to default)"
 
 
 class FixImageDialog(QDialog):
     """Fix this image: a preset dropdown (the built-in fixes, then your own), the editable text it fills in, and
-    Fix / Cancel / 💾 Save as preset. The text in the box is the whole request text; the picture goes with it."""
+    Fix / Cancel / 💾 Save / 💾 Save as preset / Reset to default. The text in the box is the whole request text; the
+    picture goes with it. Every preset is editable in place: 💾 Save (and Fix) keep the text as the preset's text, a
+    built-in one as your edit until Reset to default puts its own text back."""
 
     def __init__(self, owner, output_dir, image, parent=None, *, client_factory=None):
         super().__init__(parent)
@@ -5661,9 +5664,13 @@ class FixImageDialog(QDialog):
         self.combo = _house_combo(QComboBox())
         self.combo.setMinimumWidth(240)
         row.addWidget(self.combo, 1)
+        self.keep_btn = _button("💾 Save", 'primary', FIX_KEEP_TOOLTIP)
         self.save_btn = _button("💾 Save as preset…", 'primary', FIX_SAVE_TOOLTIP)
+        self.reset_btn = _button(core.FIX_RESET_LABEL, 'default', core.FIX_RESET_TOOLTIP)
         self.delete_btn = _button("🗑", 'danger', "Delete this preset of yours")
+        row.addWidget(self.keep_btn)
         row.addWidget(self.save_btn)
+        row.addWidget(self.reset_btn)
         row.addWidget(self.delete_btn)
         side.addLayout(row)
         info = QLabel("The text below is the whole request; the picture is sent with it and replaced by the "
@@ -5691,6 +5698,9 @@ class FixImageDialog(QDialog):
         layout.addLayout(buttons)
 
         self.combo.currentTextChanged.connect(self._on_select)
+        self.editor.textChanged.connect(self._update_reset)
+        self.keep_btn.clicked.connect(lambda: self.keep_text())
+        self.reset_btn.clicked.connect(self.reset_preset)
         self.save_btn.clicked.connect(lambda: self.save_preset())
         self.delete_btn.clicked.connect(self.delete_preset)
         self.fix_btn.clicked.connect(self.fix)
@@ -5716,7 +5726,47 @@ class FixImageDialog(QDialog):
     def _on_select(self, name):
         self.editor.setPlainText(core.fix_preset_text(_config(self.owner), name) or '')
         self.delete_btn.setEnabled(bool(name) and not core.is_builtin_fix_preset(name))
+        self._update_reset()
         self._show_note('')
+
+    def _update_reset(self):
+        """Reset to default: a built-in preset whose text (stored or in the box) is not its own."""
+        name = self.preset_name()
+        default = core.fix_preset_default(name)
+        self.reset_btn.setVisible(default is not None)
+        self.reset_btn.setEnabled(default is not None and (self.text() != default
+                                                            or core.is_fix_preset_edited(_config(self.owner), name)))
+
+    def keep_text(self):
+        """**💾 Save**: the text in the box becomes the preset's text (a built-in keeps it as your edit)."""
+        try:
+            changed = core.set_fix_preset_text(_config(self.owner), self.preset_name(), self.text())
+        except ValueError as exc:
+            self._show_note(str(exc))
+            return False
+        if changed:
+            _persist(self.owner)
+        self._update_reset()
+        try:
+            from qt_widget_helpers import flash_saved
+            flash_saved(self.keep_btn)
+        except Exception:
+            pass
+        return True
+
+    def reset_preset(self):
+        """**Reset to default**: the built-in preset gets its own text back (stored and in the box)."""
+        name = self.preset_name()
+        config = _config(self.owner)
+        edited = core.is_fix_preset_edited(config, name)
+        text = core.reset_fix_preset(config, name)
+        if text is None:
+            return False
+        if edited:
+            _persist(self.owner)
+        self.editor.setPlainText(text)
+        self._update_reset()
+        return True
 
     def _show_note(self, text):
         self.note.setText(text)
@@ -5771,8 +5821,15 @@ class FixImageDialog(QDialog):
             self._show_note(refused)
             return False
         config = _config(self.owner)
+        changed = False
         if config.get(core.FIX_LAST_PRESET_KEY) != self.preset_name():
             config[core.FIX_LAST_PRESET_KEY] = self.preset_name()
+            changed = True
+        try:   # the preset keeps the text it was fixed with (a built-in as your edit)
+            changed = core.set_fix_preset_text(config, self.preset_name(), text) or changed
+        except ValueError:
+            pass
+        if changed:
             _persist(self.owner)
         if not start_fix(self.owner, self.output_dir, self.file, text, client_factory=self.client_factory):
             self._show_note("Interactive Images could not start the fix (see the log).")

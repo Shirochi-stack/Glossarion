@@ -17,11 +17,13 @@ text model (``interactive_images_runner.generate_stylesheet``) and the scoped st
 reference art are made without a translation (``interactive_images_runner.build_character_references``); the
 counts are the job's ``references`` result. With ``regenerate_image`` (``{"file": <picture>}``: the Gallery viewer's
 Regenerate image) one chapter picture is drawn again (``interactive_images_runner.regenerate_image``); the old picture
-is kept as a version.
+is kept as a version. With ``fix_image`` (``{"file", "prompt"}``: the Gallery's Fix this image…) the picture is sent
+back to the image model with the prompt as written and replaced (``interactive_images_runner.fix_image``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from typing import Any
@@ -80,6 +82,10 @@ def run(ctx: Any) -> dict:
     redraw = ctx.params.get("regenerate_image")
     if isinstance(redraw, dict):
         return _run_regenerate_image(ctx, core, runner, owner, config, folder, str(redraw.get("file") or ""))
+    fix = ctx.params.get("fix_image")
+    if isinstance(fix, dict):
+        return _run_fix_image(ctx, core, runner, owner, config, folder, str(fix.get("file") or ""),
+                              str(fix.get("prompt") or ""))
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
     if ctx.params.get("tts_only"):
@@ -152,6 +158,28 @@ def _run_regenerate_image(ctx: Any, core: Any, runner: Any, owner: Any, config: 
     if result.error:
         return {"ok": False, "outputs": [], "error": result.error}
     ctx.phase("Picture regenerated")
+    return {"ok": True, "outputs": []}
+
+
+def _run_fix_image(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str, file: str,
+                   prompt: str) -> dict:
+    """Gallery › Fix this image: ``params["fix_image"]`` = ``{"file", "prompt"}`` runs
+    ``interactive_images_runner.fix_image`` (the desktop ``start_fix``) with the prompt exactly as written, on the
+    owner's config. Its one image request is paced like Regenerate image's: the translation's batch settings put the
+    API call delay in the client's environment while it runs (``fix_image`` takes no ``batch`` of its own)."""
+    ctx.phase(f"Fixing {file}")
+    _parallel, env_batch = runner.split_batch(runner.batch_settings_from_owner(owner),
+                                              core.settings_from_config(config).image_workers)
+    with (runner._batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+        result = runner.fix_image(config, folder, file, prompt, stop_event=_CtxStop(ctx), log=ctx.log,
+                                  recompile=runner.owner_recompiler(owner))
+    ctx.set_result(fix_image={"file": result.file, "stopped": result.stopped, "error": result.error,
+                              "references": result.references, "recompiled": result.recompiled})
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    if result.error:
+        return {"ok": False, "outputs": [], "error": result.error}
+    ctx.phase("Picture fixed")
     return {"ok": True, "outputs": []}
 
 

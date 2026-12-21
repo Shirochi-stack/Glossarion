@@ -487,6 +487,8 @@ enum CardWork {
     References { names: Vec<String>, step: crate::interactive_images::CardStep, versions: usize },
     /// 🔄 Regenerate image of one chapter picture (the gallery's viewer).
     Picture { file: String },
+    /// 🛠 Fix this image… of one chapter picture with the Fix window's text.
+    Fix { file: String, prompt: String },
 }
 
 struct ActiveRun {
@@ -1738,6 +1740,12 @@ impl JobEngine {
         self.submit_card_art_job(book_id_or_path, CardWork::Picture { file })
     }
 
+    /// **🛠 Fix this image…** of one chapter picture (`file` in `Interactive_Images/`) as its own job: sent back to the
+    /// image model with `prompt` and replaced by the result; Stop cancels it like any job (the picture stays unchanged).
+    pub fn submit_fix_image_job(&self, book_id_or_path: String, file: String, prompt: String) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, CardWork::Fix { file, prompt })
+    }
+
     /// A card's art job: Add additional art, Regenerate sheet, or Generate profile / art of the selected cards.
     fn submit_card_art_job(&self, book_id_or_path: String, work: CardWork) -> Result<JobInfo> {
         let book = self
@@ -1755,6 +1763,7 @@ impl JobEngine {
                 CardWork::Sheets { sheet: None, .. } => "interactive_images_additional_art",
                 CardWork::References { .. } => "interactive_images_references",
                 CardWork::Picture { .. } => "interactive_images_regenerate_image",
+                CardWork::Fix { .. } => "interactive_images_fix_image",
             }
             .into(),
             state: "running".into(),
@@ -1768,6 +1777,7 @@ impl JobEngine {
                 CardWork::References { names, step, .. } if names.len() == 1 => format!("{}: {}", step.label(), names[0]),
                 CardWork::References { names, step, .. } => format!("{}: {} entries", step.label(), names.len()),
                 CardWork::Picture { file } => format!("{}: {file}", crate::interactive_images_art::REGENERATE_IMAGE_TITLE),
+                CardWork::Fix { file, .. } => format!("Fix this image: {file}"),
             },
             inputs: vec![book.output_folder.clone()],
             progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
@@ -1807,6 +1817,7 @@ impl JobEngine {
                     crate::interactive_images::build_card_references(&env, &names, step, versions, progress).await
                 }
                 CardWork::Picture { file } => crate::interactive_images::regenerate_picture(&env, &file, progress).await,
+                CardWork::Fix { file, prompt } => crate::interactive_images::fix_picture(&env, &file, &prompt, progress).await,
             }
             .and_then(|r| if r.no_image_model.is_empty() { Ok(()) } else { Err(anyhow!(r.no_image_model)) });
             engine.finish_job(&job_id, res);

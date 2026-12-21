@@ -24,6 +24,7 @@ import flet as ft
 
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.library.fix_image import FIX_GIF_TOOLTIP, FIX_LABEL, FIX_TOOLTIP, config_snapshot
 from glossarion_mobile.ui.theme import HIT_TARGET
 
 __all__ = ["ALL_CHAPTERS", "ALL_CHARACTERS", "ImageViewer", "ImagesGallery", "PicturePicker", "THUMB_SIZE"]
@@ -62,12 +63,17 @@ class ImagesGallery:
 
     def __init__(self, ctx: Any, folder: str, *, open_chapter: Optional[Callable[[Any], Any]] = None,
                  on_changed: Optional[Callable[[], Any]] = None, key: str = "ixg", pictures: Any = None,
-                 regenerate_image: Optional[Callable[[Any], Any]] = None) -> None:
+                 regenerate_image: Optional[Callable[[Any], Any]] = None,
+                 fix_image: Optional[Callable[[Any, str], Any]] = None) -> None:
         from glossarion_mobile.ui.library.book_pictures import BookPictures
 
         self.ctx = ctx
         #: ``regenerate(image)`` (async): the viewer's Regenerate image job (None = the button is hidden)
         self._regenerate_image = regenerate_image
+        #: ``fix(image, prompt)`` (async): the Fix this image job (None = the viewer's Fix this image… is hidden)
+        self._fix_image = fix_image
+        self.fix_sheet: Any = None
+        self._fix_watch: Any = None
         self.folder = str(folder or "")
         self.open_chapter = open_chapter
         self.on_changed = on_changed
@@ -135,7 +141,7 @@ class ImagesGallery:
         images = ipc.gallery_images(model) + ipc.gallery_reference_sheets(self.folder, refs) + (
             ipc.gallery_art_versions(self.folder, self.versions_of, refs) if self.versions_of else [])
         names = core.character_names(core.load_glossary_entries(
-            self.folder, owner=core.glossary_resolver(self.ctx.config_snapshot())))
+            self.folder, owner=core.glossary_resolver(config_snapshot(self.ctx))))
         thumbs = {}
         for image in images:
             data = self.thumbs.get((image.id, os.path.getmtime(image.path)))
@@ -429,6 +435,70 @@ class ImagesGallery:
             self.ctx.push(self.note)
         return job
 
+    def fix_image(self, image: Any) -> Any:
+        """**🛠 Fix this image…**: the Fix sheet of a chapter picture (``fix_image.FixImageSheet``); its 🛠 Fix starts
+        the job (:meth:`start_fix`). None when it cannot open (no job, not a chapter picture, a GIF, busy)."""
+        from glossarion_mobile.ui.library.fix_image import FixImageSheet
+
+        if self._fix_image is None or not _is_chapter_picture(image) or getattr(image, "media", "") == "gif":
+            return None
+        busy = self.pictures.busy()
+        if busy:
+            self.note.value, self.note.visible = busy, True
+            self.ctx.push(self.note)
+            return None
+        sheet, self.fix_sheet = self.fix_sheet, None
+        if sheet is not None:
+            sheet.close()   # another picture's open sheet is replaced
+        self.fix_sheet = FixImageSheet(self.ctx, image, start=self.start_fix, key=f"{self.key}-fix")
+        page = self._page or getattr(self.ctx, "page", None)
+        if page is not None:
+            self.fix_sheet.show(page)
+        return self.fix_sheet
+
+    async def start_fix(self, image: Any, prompt: str) -> Any:
+        """The Fix sheet's 🛠 Fix: the Interactive Images job with ``prompt`` exactly as written (the desktop
+        ``start_fix``); the job list's Stop stops it. The gallery and the open viewer show the picture again when it
+        ends (the desktop gallery's ``_on_fix_finished``). The job id, None when it did not start."""
+        if self._fix_image is None or not _is_chapter_picture(image):
+            return None
+        busy = self.pictures.busy()
+        if busy:
+            self.note.value, self.note.visible = busy, True
+            self.ctx.push(self.note)
+            return None
+        job = await self._fix_image(image, prompt)
+        if job:
+            self.note.value, self.note.visible = (f"🛠 Fixing {image.file}… (the job list's Stop stops it)", True)
+            self.ctx.push(self.note)
+            self._watch_fix(job, image.file)
+        return job
+
+    def _watch_fix(self, job: Any, file: str) -> None:
+        from glossarion_mobile.ui.tools.common import JobWatch
+
+        if getattr(self.ctx, "jobs", None) is None:
+            return
+        if self._fix_watch is None:
+            self._fix_watch = JobWatch(self.ctx, lambda snap: self.ctx.spawn(self.on_fix_finished(snap)))
+        self._fix_watch.watch(job)
+
+    async def on_fix_finished(self, snap: Any) -> None:
+        """A fix ended: the new picture (cards and the open viewer), or why it did not change."""
+        result = dict(getattr(snap, "result", None) or {}).get("fix_image") or {}
+        file = str(result.get("file") or getattr(getattr(snap, "spec", None), "params", {}).get(
+            "fix_image", {}).get("file", "") or "the picture")
+        state = str(getattr(getattr(snap, "state", ""), "value", getattr(snap, "state", "")) or "")
+        if result.get("stopped") or state == "CANCELLED":
+            note = f"The fix of {file} was stopped; the picture is unchanged."
+        elif result.get("error") or state == "FAILED":
+            note = f"{file} was not fixed: {result.get('error') or getattr(snap, 'error', '') or 'failed'}"
+        else:
+            note = ""
+        self.note.value, self.note.visible = note, bool(note)
+        self.ctx.push(self.note)
+        await self.load()
+
     async def step_picture_version(self, image: Any, delta: int) -> Any:
         """◀ Previous version / Next version ▶ of a regenerated chapter picture: that version goes into the chapter.
         Returns ``(index, count)`` or None."""
@@ -454,6 +524,7 @@ class ImagesGallery:
                              pictures=self.pictures, after_change=self.load,
                              use_version=self.use_version if self.versions_of else None,
                              regenerate_image=self.regenerate_image if self._regenerate_image else None,
+                             fix_image=self.fix_image if self._fix_image else None,
                              step_version=self.step_picture_version)
         self.viewer = viewer
         page = self._page or getattr(self.ctx, "page", None)
@@ -507,6 +578,9 @@ class ImagesGallery:
 
     def close(self) -> None:
         self.poller.stop()
+        watch, self._fix_watch = self._fix_watch, None
+        if watch is not None:
+            watch.stop()
         sheet, self.sheet = self.sheet, None
         if sheet is not None and self._page is not None:
             close_dialog(self._page, sheet)
@@ -539,6 +613,13 @@ def _is_chapter_picture(image: Any) -> bool:
     return image is not None and getattr(image, "kind", "image") == "image"
 
 
+def _mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except (OSError, TypeError):
+        return 0.0
+
+
 def _picture_size(path: str) -> tuple:
     """``(width, height)`` of the picture (0, 0 when it cannot be read)."""
     try:
@@ -561,7 +642,8 @@ class ImageViewer:
 
     A character picture (``image.is_sheet``) offers the sheet actions of ``pictures`` (``book_pictures.BookPictures``):
     Regenerate sheet, Regenerate sheet from…, Rename, Move left / right (Alt+← / →), Delete sheet… (Delete key); a
-    chapter picture Go to chapter, the exports and Delete (``delete([image])``, async, the count deleted). A button
+    chapter picture Go to chapter, 🛠 Fix this image… (``fix_image(image)``: the gallery's Fix sheet), 🔄 Regenerate
+    image, the exports and Delete (``delete([image])``, async, the count deleted). A button
     whose callback is missing is hidden. ``after_change()`` (async) runs after a sheet action before the set is read
     again (the gallery reads its tiles)."""
 
@@ -572,12 +654,14 @@ class ImageViewer:
                  pictures: Any = None, after_change: Optional[Callable[[], Any]] = None,
                  use_version: Optional[Callable[[Any], Any]] = None,
                  regenerate_image: Optional[Callable[[Any], Any]] = None,
-                 step_version: Optional[Callable[[Any, int], Any]] = None) -> None:
+                 step_version: Optional[Callable[[Any, int], Any]] = None,
+                 fix_image: Optional[Callable[[Any], Any]] = None) -> None:
         self.ctx = ctx
         self.key = key
         self._delete = delete
         self._use_version = use_version
         self._regenerate_image = regenerate_image
+        self._fix_image = fix_image
         self._step_version = step_version
         self._items = items
         self._characters = characters
@@ -629,6 +713,8 @@ class ImageViewer:
         # a chapter picture
         self.chapter_button = ft.TextButton(content="📄 Go to chapter", key=f"{key}-viewer-chapter",
                                             on_click=lambda e: self.go_to_chapter())
+        self.fix_button = ft.TextButton(content=f"🛠 {FIX_LABEL}", tooltip=FIX_TOOLTIP, key=f"{key}-viewer-fix",
+                                        on_click=lambda e: self.fix_image())
         self.export_video_button = ft.TextButton(content="🎬 Export video", key=f"{key}-viewer-export-video",
                                                  on_click=lambda e: ctx.spawn(self.export(self.clip)))
         self.export_gif_button = ft.TextButton(content="🎞 Export GIF", key=f"{key}-viewer-export-gif",
@@ -671,7 +757,8 @@ class ImageViewer:
         self.version_row = ft.Row([self.previous_version_button, self.picture_version_text, self.next_version_button],
                                   spacing=4, visible=False, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                                   key=f"{key}-viewer-versions")
-        self.chapter_buttons = (self.chapter_button, self.regenerate_image_button, self.export_video_button,
+        self.chapter_buttons = (self.chapter_button, self.fix_button, self.regenerate_image_button,
+                                self.export_video_button,
                                 self.export_gif_button, self.delete_button)
         self.sheet_buttons = (self.regenerate_button, self.regenerate_from_button, self.rename_button,
                               self.move_left_button, self.move_right_button, self.delete_sheet_button)
@@ -740,7 +827,8 @@ class ImageViewer:
         # the same file, but another version of a regenerated picture in it: read it again
         same_file = (found.path == self.image.path
                      and getattr(found, "picture_version", 0) == getattr(self.image, "picture_version", 0)
-                     and getattr(found, "picture_versions", 1) == getattr(self.image, "picture_versions", 1))
+                     and getattr(found, "picture_versions", 1) == getattr(self.image, "picture_versions", 1)
+                     and _mtime(found.path) == self._mtime)   # a fixed picture: the same file, new bytes
         self.image, self.items = found, items
         if not same_file:
             self._load_picture()
@@ -779,6 +867,7 @@ class ImageViewer:
     def _load_picture(self) -> None:
         image = self.image
         data = None
+        self._mtime = _mtime(image.path)
         try:
             with open(image.path, "rb") as handle:
                 data = handle.read()
@@ -950,6 +1039,9 @@ class ImageViewer:
         self.delete_button.visible = self._delete is not None and not sheet and not other
         chapter_picture = _is_chapter_picture(image)
         busy = self.pictures.busy() if self.pictures is not None else ""
+        self.fix_button.visible = self._fix_image is not None and chapter_picture
+        self.fix_button.disabled = gif or bool(busy)
+        self.fix_button.tooltip = busy or (FIX_GIF_TOOLTIP if gif else FIX_TOOLTIP)
         self.regenerate_image_button.visible = self._regenerate_image is not None and chapter_picture
         self.regenerate_image_button.disabled = gif or bool(busy)
         self.regenerate_image_button.tooltip = busy or ("A GIF is made by the video model: rebuild its chapter "
@@ -987,6 +1079,12 @@ class ImageViewer:
         self._show_details()
         self._push()
         return job
+
+    def fix_image(self) -> Any:
+        """**🛠 Fix this image…** (the gallery's Fix sheet over the viewer)."""
+        if self._fix_image is None or not _is_chapter_picture(self.image) or getattr(self.image, "media", "") == "gif":
+            return None
+        return self._fix_image(self.image)
 
     async def step_picture_version(self, delta: int) -> Any:
         """◀ Previous version / Next version ▶ of a regenerated chapter picture (the gallery's)."""
