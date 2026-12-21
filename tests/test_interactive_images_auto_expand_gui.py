@@ -154,10 +154,13 @@ def test_a_card_marked_not_a_visible_thing_says_so_and_ask_again_clears_the_mark
         name = _names(editor)[0]
         card = editor._cards[name]
         assert not card.not_visible.isVisibleTo(card) and not card.ask_again_btn.isVisibleTo(card)
+        # the profile's type: the first card is a character (Other shows as the mark below instead)
+        assert card.kind.text() == "Character" and card.kind.isVisibleTo(card)
         core.set_not_visible(editor.refs, name)
         editor.save()
         editor._render()
         card = editor._cards[name]
+        assert not card.kind.isVisibleTo(card)
         assert card.not_visible.text() == "Not a visible thing" and card.not_visible.isVisibleTo(card)
         assert card.ask_again_btn.isVisibleTo(card) and card.ask_again_btn.text() == core.NOT_VISIBLE_CLEAR_LABEL
         card.ask_again_btn.click()

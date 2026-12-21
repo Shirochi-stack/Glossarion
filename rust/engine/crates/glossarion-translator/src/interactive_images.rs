@@ -187,7 +187,32 @@ pub const DEFAULT_PROFILE_PROMPT: &str = concat!(
     "{passages}\n",
     "Reply with only this JSON object, filled in:\n",
     "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. List every outfit they are known to wear in \"outfits\" (only outfits whose clothes the passages describe), the one they wear most often first: \"clothes\" and \"shoes\" describe it in full (an outfit that differs only in its shoes is an entry of its own), \"accessories\" names the accessories they wear with it, \"when\" says when they wear it. List each accessory once in \"accessories\" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with \"worn_on\" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character."
+);
+
+/// The outfits profile default of 2026-12-18 (1232 characters), before "(only outfits whose clothes the
+/// passages describe)"; a stored copy of it becomes the current default (PySide6 `ANY_OUTFITS_PROFILE_PROMPT`).
+pub const ANY_OUTFITS_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator.\n",
+    "{glossary_entry}\n",
+    "{gender}\n",
+    "{narrator}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}\n",
     "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. List every outfit they are known to wear in \"outfits\", the one they wear most often first: \"clothes\" and \"shoes\" describe it in full (an outfit that differs only in its shoes is an entry of its own), \"accessories\" names the accessories they wear with it, \"when\" says when they wear it. List each accessory once in \"accessories\" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with \"worn_on\" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character."
+);
+
+/// The outfit / accessory sheet default of 2026-12-18 (490 characters), before "even where the attached sheet
+/// wears something else"; a stored copy of it becomes the current default (PySide6
+/// `PRIOR_REFERENCE_VARIANT_PROMPT`).
+pub const PRIOR_REFERENCE_VARIANT_PROMPT: &str = concat!(
+    "Art style: the attached first reference sheet of {character_name}\n",
+    "Another reference sheet of {character_name}: the same character as the attached sheet, with the same face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\n",
+    "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
+    "Change only what this sheet wears: {sheet_outfit}\n",
+    "{reference_list}"
 );
 
 /// The JSON shape line and the rules line of the profile default before the outfit reference
@@ -249,7 +274,7 @@ pub const DEFAULT_REFERENCE_VARIANT_PROMPT: &str = concat!(
     "Art style: the attached first reference sheet of {character_name}\n",
     "Another reference sheet of {character_name}: the same character as the attached sheet, with the same face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\n",
     "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
-    "Change only what this sheet wears: {sheet_outfit}\n",
+    "Change only what this sheet wears, even where the attached sheet wears something else: {sheet_outfit}\n",
     "{reference_list}"
 );
 
@@ -276,10 +301,24 @@ pub const OLD_OBJECT_REFERENCE_PROMPT: &str = concat!(
 );
 
 /// The profile of a glossary entry that is not a character (its entry type has no gender field): what it looks
-/// like, from the passages that mention it. A reply whose "appearance" is "unspecified" marks the entry "Not a
-/// visible thing" and keeps its "comment" (PySide6 `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the owner's
-/// 720 character text of 2026-12-20 verbatim).
+/// like, from the passages that mention it. Its "type" is Object, or Other for something that cannot be drawn:
+/// Other marks the entry "Not a visible thing" and keeps its "comment" (PySide6
+/// `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the owner's 726 character text of 2026-12-21 verbatim).
 pub const DEFAULT_OBJECT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
+    "{glossary_entry}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"type\": \"Object\", \"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n",
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"type\": \"Other\", \"comment\": \"\"}, the comment filled in.\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+);
+
+/// The object profile default of 2026-12-20 (720 characters, before the profile's "type" field: the not-visible
+/// reply was {"appearance": "unspecified", ...}); a stored copy of it becomes the current default (PySide6
+/// `UNTYPED_OBJECT_PROFILE_PROMPT`).
+pub const UNTYPED_OBJECT_PROFILE_PROMPT: &str = concat!(
     "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
     "{glossary_entry}\n",
     "Passages from the novel that mention {character_name}:\n",
@@ -372,13 +411,15 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
     ("narrator_line", "{name} tells the story: \"I\" and \"my\" in the passages are {name}."),
     // owner-approved wording (2026-12-18)
     ("priority_characters", "Show these characters in more of the pictures, most important first: {names}."),
-    // owner-approved wording (2026-12-18): the accessories the character wears in the attached art-style pictures stay
+    // owner-approved wording (2026-12-18; "in the attached pictures" 2026-12-21)
     ("sheet_outfit_bare", SHEET_OUTFIT_BARE_TEXT),
     ("sheet_outfit_with", "{outfit}, wearing {accessories}."),
 ];
 
-/// The `sheet_outfit_bare` default (PySide6 `_SHEET_OUTFIT_BARE_TEXT`, owner-approved 2026-12-18).
-pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
+/// The `sheet_outfit_bare` default (PySide6 `_SHEET_OUTFIT_BARE_TEXT`, owner-approved 2026-12-18 and 2026-12-21).
+pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
+/// The `sheet_outfit_bare` default of 2026-12-18 ([`SHEET_ATTACHED_PICTURES_MIGRATION`] replaces a stored copy).
+pub const ART_STYLE_SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
 /// The `sheet_outfit_bare` default before 2026-12-18 ([`SHEET_ACCESSORIES_MIGRATION`] replaces a stored copy).
 pub const OLD_SHEET_OUTFIT_BARE_TEXT: &str =
     "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.";
@@ -388,9 +429,11 @@ pub const OLD_SHEET_OUTFIT_BARE_TEXT: &str =
 pub const STYLE_REFERENCE_TEXT: &str = "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches";
 /// The `style_reference` default before 2026-12-20 ([`STYLE_REFERENCE_ART_ONLY_MIGRATION`] replaces a stored copy).
 pub const OLD_STYLE_REFERENCE_TEXT: &str = "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours";
-/// The one-time placeholder-text migrations: `(migration id, placeholder, old default, new default)`.
-const PLACEHOLDER_MIGRATIONS: [(&str, &str, &str, &str); 2] = [
-    (SHEET_ACCESSORIES_MIGRATION, "sheet_outfit_bare", OLD_SHEET_OUTFIT_BARE_TEXT, SHEET_OUTFIT_BARE_TEXT),
+/// The one-time placeholder-text migrations: `(migration id, placeholder, old default, new default)`, oldest
+/// first (a text two defaults old goes through both).
+const PLACEHOLDER_MIGRATIONS: [(&str, &str, &str, &str); 3] = [
+    (SHEET_ACCESSORIES_MIGRATION, "sheet_outfit_bare", OLD_SHEET_OUTFIT_BARE_TEXT, ART_STYLE_SHEET_OUTFIT_BARE_TEXT),
+    (SHEET_ATTACHED_PICTURES_MIGRATION, "sheet_outfit_bare", ART_STYLE_SHEET_OUTFIT_BARE_TEXT, SHEET_OUTFIT_BARE_TEXT),
     (STYLE_REFERENCE_ART_ONLY_MIGRATION, "style_reference", OLD_STYLE_REFERENCE_TEXT, STYLE_REFERENCE_TEXT),
 ];
 
@@ -706,13 +749,20 @@ pub fn coerce_type_list(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-/// True when `text` is [`PRIOR_OBJECT_PROFILE_PROMPT`] or [`DRAFT_OBJECT_PROFILE_PROMPT`] with CRLF / trailing
+/// True when `text` is [`PRIOR_OBJECT_PROFILE_PROMPT`], [`DRAFT_OBJECT_PROFILE_PROMPT`] or
+/// [`UNTYPED_OBJECT_PROFILE_PROMPT`] with CRLF / trailing
 /// whitespace differences only.
 fn is_prior_object_profile_prompt(text: &str) -> bool {
+    let norm = norm_prompt(text);
+    norm == PRIOR_OBJECT_PROFILE_PROMPT || norm == DRAFT_OBJECT_PROFILE_PROMPT || norm == UNTYPED_OBJECT_PROFILE_PROMPT
+}
+
+/// `text` with CRLF line endings and trailing whitespace dropped, to compare with a default (PySide6
+/// `_norm_prompt`).
+fn norm_prompt(text: &str) -> String {
     let unix = text.replace("\r\n", "\n");
     let lines: Vec<&str> = unix.trim().split('\n').map(str::trim_end).collect();
-    let norm = lines.join("\n");
-    norm == PRIOR_OBJECT_PROFILE_PROMPT || norm == DRAFT_OBJECT_PROFILE_PROMPT
+    lines.join("\n")
 }
 
 pub fn upgrade_prompt(key: &str, text: String) -> String {
@@ -749,11 +799,17 @@ pub fn upgrade_prompt(key: &str, text: String) -> String {
             if text == PRIOR_DEFAULT_PROFILE_PROMPT
                 || text == PROSE_DEFAULT_PROFILE_PROMPT
                 || text == JSON_V1_DEFAULT_PROFILE_PROMPT
-                || text == OUTFITS_DEFAULT_PROFILE_PROMPT =>
+                || text == OUTFITS_DEFAULT_PROFILE_PROMPT
+                || norm_prompt(&text) == ANY_OUTFITS_PROFILE_PROMPT =>
         {
             DEFAULT_PROFILE_PROMPT.to_string()
         }
         "interactive_images_profile_prompt" => upgrade_profile_outfit_lines(&text),
+        // the 2026-12-18 outfit sheet default becomes the current one, line endings ignored (PySide6
+        // `upgrade_old_reference_variant_prompt`); an edited text stays
+        "interactive_images_reference_variant_prompt" if norm_prompt(&text) == PRIOR_REFERENCE_VARIANT_PROMPT => {
+            DEFAULT_REFERENCE_VARIANT_PROMPT.to_string()
+        }
         _ => text,
     }
 }
@@ -843,6 +899,11 @@ pub const SHEETS_PRIORITY_MIGRATION: &str = "sheets_priority";
 /// `SHEET_ACCESSORIES_MIGRATION`).
 pub const SHEET_ACCESSORIES_MIGRATION: &str = "sheet_outfit_accessories";
 
+/// 2026-12-21: the `sheet_outfit_bare` default of 2026-12-18 ("in the attached art-style pictures": an outfit
+/// sheet's only attached picture is the first sheet) becomes "in the attached pictures" (PySide6
+/// `SHEET_ATTACHED_PICTURES_MIGRATION`).
+pub const SHEET_ATTACHED_PICTURES_MIGRATION: &str = "sheet_outfit_attached_pictures";
+
 /// 2026-12: the `style_reference` placeholder text's old default (draw in exactly this picture's style) becomes
 /// the new one (use the picture's art style only; PySide6 `STYLE_REFERENCE_ART_ONLY_MIGRATION`).
 pub const STYLE_REFERENCE_ART_ONLY_MIGRATION: &str = "style_reference_art_only";
@@ -858,10 +919,10 @@ pub fn migration_pending(cfg: &Map<String, Value>, id: &str) -> bool {
         .is_some_and(|done| done.iter().any(|v| v.as_str() == Some(id)))
 }
 
-/// A stored `sheet_outfit_bare` text that is exactly the old default becomes the new default; an
+/// A stored `sheet_outfit_bare` text that is exactly an old default becomes the new default; an
 /// edited text stays (PySide6 `upgrade_sheet_outfit_bare`).
 pub fn upgrade_sheet_outfit_bare(text: &str) -> String {
-    if text == OLD_SHEET_OUTFIT_BARE_TEXT {
+    if text == OLD_SHEET_OUTFIT_BARE_TEXT || text == ART_STYLE_SHEET_OUTFIT_BARE_TEXT {
         SHEET_OUTFIT_BARE_TEXT.to_string()
     } else {
         text.to_string()
@@ -897,7 +958,8 @@ pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
         }
         text_ids.push(id);
         if let Some(Value::Object(stored)) = cfg.get(PLACEHOLDER_TEXTS_KEY) {
-            if stored.get(name).and_then(Value::as_str) == Some(old) {
+            let now = texts.as_ref().unwrap_or(stored);
+            if now.get(name).and_then(Value::as_str) == Some(old) {
                 texts.get_or_insert_with(|| stored.clone()).insert(name.into(), json!(new));
             }
         }
@@ -913,7 +975,12 @@ pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
         done.extend(text_ids.into_iter().map(|id| Value::String(id.into())));
         updates.insert(PROMPT_MIGRATIONS_KEY.into(), Value::Array(done));
     }
-    for key in ["interactive_images_profile_prompt", "interactive_images_object_reference_prompt"] {
+    for key in [
+        "interactive_images_profile_prompt",
+        "interactive_images_object_reference_prompt",
+        "interactive_images_object_profile_prompt",
+        "interactive_images_reference_variant_prompt",
+    ] {
         if let Some(text) = stored(key) {
             let new = upgrade_prompt(key, text.clone());
             if new != text {
@@ -1012,12 +1079,13 @@ impl Settings {
                     continue;
                 }
                 if let Some(Value::String(text)) = stored.get(*name) {
-                    // not migrated yet: an old default reads as the new one
-                    let text = PLACEHOLDER_MIGRATIONS
-                        .iter()
-                        .find(|mig| mig.1 == *name && mig.2 == text.as_str() && migration_pending(m, mig.0))
-                        .map(|mig| mig.3.to_string())
-                        .unwrap_or_else(|| text.clone());
+                    // not migrated yet: an old default reads as the new one (oldest migration first)
+                    let mut text = text.clone();
+                    for mig in PLACEHOLDER_MIGRATIONS.iter() {
+                        if mig.1 == *name && mig.2 == text.as_str() && migration_pending(m, mig.0) {
+                            text = mig.3.to_string();
+                        }
+                    }
                     placeholder_texts.insert(name.to_string(), text);
                 }
             }
@@ -3073,8 +3141,80 @@ const APPEARANCE_ALTERNATIVES: &str = concat!(
     r"jeans|dress|gown|robes?|cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|",
     r"earrings?|necklace|choker|collar|scarf|necktie|apron|blond|blonde|brunette|black-haired|white-haired|",
     r"silver-haired|red-haired|graying|greying|pale|tanned|youthful|elderly|wrinkles?|wrinkled|",
-    r"handsome|beautiful|appearance|looked like|looks like|resembled"
+    r"handsome|beautiful|appearance|looked like|looks like|resembled|",
+    r"stockings|tights|heels|sneakers|sandals|slippers|pajamas|cardigan|sweater|vest|helmet|goggles|headband|",
+    r"ribbon|hairpin|bracelet|",
+    r"looks no older|looked no older|looks older|looked older|looks younger|looked younger"
 );
+
+/// The appearance words that name a fixed trait of the body (hair, build, skin, age look): what a
+/// reference sheet needs most (PySide6 `TRAIT_WORDS`).
+const TRAIT_WORDS: &[&str] = &[
+    "hair", "haired", "eyed", "lashes", "complexion", "freckles", "scar", "scars", "tattoo", "tattoos", "beard",
+    "mustache", "moustache", "stubble", "bald", "ponytail", "braid", "braids", "bangs", "curl", "curls", "curly",
+    "tall", "slender", "slim", "petite", "plump", "stout", "muscular", "build", "height", "figure", "blond", "blonde",
+    "brunette", "black-haired", "white-haired", "silver-haired", "red-haired", "graying", "greying", "pale", "tanned",
+    "youthful", "elderly", "wrinkle", "wrinkles", "wrinkled", "handsome", "beautiful", "looks no older",
+    "looked no older", "looks older", "looked older", "looks younger", "looked younger",
+];
+
+/// The appearance words that also name a gesture or a likeness ("narrowed her eyes", "a sour
+/// face"): ranked after traits and what is worn (PySide6 `GESTURE_WORDS`).
+const GESTURE_WORDS: &[&str] = &[
+    "eye", "eyes", "eyebrow", "eyebrows", "brow", "brows", "face", "faced", "features", "cheek", "cheeks", "lips",
+    "nose", "jaw", "chin", "forehead", "shoulders", "skin", "wore", "wearing", "wears", "dressed", "looked like",
+    "looks like", "resembled",
+];
+
+/// Phrases that use an appearance word without describing looks ("wore a faint smile", "get
+/// under my skin", "by the collar") (PySide6 `NOT_LOOKS_PHRASES`).
+fn not_looks_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(
+        &CELL,
+        concat!(
+            r"(?i)\bunder\s+(?:[\w'-]+\s+)?skin\b",
+            r"|\b(?:wore|wearing|wears|wear)\s+(?:[\w'-]+\s+){0,3}?(?:smiles?|smirks?|grins?|frowns?|scowls?|expressions?|",
+            r"looks?)\b",
+            r"|\bby\s+the\s+collar\b|\bfigure\s+of\s+speech\b"
+        ),
+    )
+}
+
+/// How much a set of appearance words tells an illustrator, for ranking passages: (trait words,
+/// words that are no gesture, all words) (PySide6 `passage_rank`).
+fn passage_rank<'a, I: IntoIterator<Item = &'a String>>(words: I) -> (usize, usize, usize) {
+    let (mut traits, mut worn, mut all) = (0, 0, 0);
+    for w in words {
+        all += 1;
+        if TRAIT_WORDS.contains(&w.as_str()) {
+            traits += 1;
+        }
+        if !GESTURE_WORDS.contains(&w.as_str()) {
+            worn += 1;
+        }
+    }
+    (traits, worn, all)
+}
+
+/// [`appearance_words`] of a paragraph without what the narration says the narrator ("my") owns
+/// (quoted speech kept): the words of a passage picked for a character who is not the narrator
+/// (PySide6 `others_appearance_words`).
+pub fn others_appearance_words(text: &str) -> HashSet<String> {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    static MINE: OnceLock<Regex> = OnceLock::new();
+    let quoted = rx(&QUOTED, "\u{201c}[^\u{201d}]*\u{201d}|\"[^\"]*\"|\u{300c}[^\u{300d}]*\u{300d}|\u{300e}[^\u{300f}]*\u{300f}");
+    let mine = rx(&MINE, r"(?i)\bmy\b(?:\s+[\w'-]+){1,3}");
+    let mut out = String::new();
+    let mut last = 0;
+    for q in quoted.find_iter(text) {
+        out.push_str(&mine.replace_all(&text[last..q.start()], " "));
+        out.push_str(q.as_str());
+        last = q.end();
+    }
+    out.push_str(&mine.replace_all(&text[last..], " "));
+    appearance_words(&out)
+}
 
 /// Words between "my" and the thing it owns that show it is not owned by "my" ("my office was
 /// wearing") (PySide6 `_NOT_POSSESSED`).
@@ -3132,7 +3272,9 @@ pub fn narrator_looks(text: &str) -> bool {
 
 /// The different appearance words of a paragraph, lower case (PySide6 `appearance_words`).
 pub fn appearance_words(text: &str) -> HashSet<String> {
-    appearance_re().find_iter(text).map(|m| m.as_str().to_lowercase()).collect()
+    // a word inside a phrase that does not describe looks is not counted
+    let text = not_looks_re().replace_all(text, " ");
+    appearance_re().find_iter(&text).map(|m| m.as_str().to_lowercase()).collect()
 }
 
 /// How many different appearance words a paragraph has (PySide6 `appearance_score`).
@@ -3195,23 +3337,25 @@ pub fn find_passages<I: IntoIterator<Item = String>>(
     // (score, index, passage)
     type Mention = (usize, usize, String);
     for who in order_names {
+        // what the narration says the narrator owns ("my coat") tells nothing about another character's looks
+        let looks: fn(&str) -> HashSet<String> =
+            if Some(who) == narrator { appearance_words } else { others_appearance_words };
         let mut mentions: Vec<Mention> = Vec::new();
         for (index, text) in paragraphs.iter().enumerate() {
             if !named[index].contains(&who) {
                 continue;
             }
-            let (mut passage, mut score) = (text.clone(), appearance_score(text));
+            let mut passage = text.clone();
             if index + 1 < paragraphs.len() && named[index + 1].is_empty() && appearance_score(&paragraphs[index + 1]) > 0 {
                 passage = format!("{text} {}", paragraphs[index + 1]);
-                score = appearance_score(&passage);
             }
-            mentions.push((score, index, passage));
+            mentions.push((looks(&passage).len(), index, passage));
         }
         if mentions.is_empty() {
             continue;
         }
         let mut rest: Vec<(Mention, HashSet<String>)> =
-            mentions[1..].iter().map(|m| (m.clone(), appearance_words(&m.2))).collect();
+            mentions[1..].iter().map(|m| (m.clone(), looks(&m.2))).collect();
         let mut shared: HashMap<String, usize> = HashMap::new();
         for (_, words) in &rest {
             for w in words {
@@ -3219,11 +3363,11 @@ pub fn find_passages<I: IntoIterator<Item = String>>(
             }
         }
         let mut by_score: Vec<&(Mention, HashSet<String>)> = rest.iter().collect();
-        by_score.sort_by(|a, b| b.0 .0.cmp(&a.0 .0).then(a.0 .1.cmp(&b.0 .1)));
+        by_score.sort_by(|a, b| passage_rank(&b.1).cmp(&passage_rank(&a.1)).then(a.0 .1.cmp(&b.0 .1)));
         let top_n = ((limit + 1) / 2).saturating_sub(1);
         let top: Vec<usize> = by_score.iter().take(top_n).filter(|r| r.0 .0 > 0).map(|r| r.0 .1).collect();
         let mut order: Vec<Mention> = vec![mentions[0].clone()];
-        let mut covered = appearance_words(&mentions[0].2);
+        let mut covered = looks(&mentions[0].2);
         for t in &top {
             let r = rest.iter().find(|r| r.0 .1 == *t).expect("top mention");
             order.push(r.0.clone());
@@ -3234,10 +3378,11 @@ pub fn find_passages<I: IntoIterator<Item = String>>(
             let key = |r: &(Mention, HashSet<String>)| {
                 let new: Vec<&String> = r.1.iter().filter(|w| !covered.contains(*w)).collect();
                 let shared_sum: usize = new.iter().map(|w| shared.get(*w).copied().unwrap_or(0)).sum();
-                (new.len(), shared_sum, r.0 .0, std::cmp::Reverse(r.0 .1))
+                let (traits, worn, all) = passage_rank(new.iter().copied());
+                (traits, worn, all, shared_sum, r.0 .0, std::cmp::Reverse(r.0 .1))
             };
             let best = (0..rest.len()).max_by_key(|&i| key(&rest[i])).expect("rest");
-            if key(&rest[best]).0 == 0 {
+            if key(&rest[best]).2 == 0 {
                 break;
             }
             let (m, words) = rest.remove(best);
@@ -3664,7 +3809,139 @@ pub fn parse_not_visible_reply(reply: &str) -> (bool, String) {
 /// True when an object profile reply says the entry is not something that can be seen ([`parse_not_visible_reply`];
 /// PySide6 `object_profile_unspecified`).
 pub fn object_profile_unspecified(reply: &str) -> bool {
-    parse_not_visible_reply(reply).0
+    parse_object_type_reply(reply).0 == TYPE_OTHER
+}
+
+// The profile's own type (separate from the glossary entry's type column): "Character" (an entry whose glossary
+// type has "Include gender field" on: set by Glossarion, the model is not asked), "Object" (a thing that can be
+// drawn) or "Other" (cannot be drawn: the "Not a visible thing" mark) (PySide6 `PROFILE_TYPE_KEY` ...).
+pub const PROFILE_TYPE_KEY: &str = "type";
+pub const TYPE_CHARACTER: &str = "Character";
+pub const TYPE_OBJECT: &str = "Object";
+pub const TYPE_OTHER: &str = "Other";
+pub const PROFILE_TYPES: [&str; 3] = [TYPE_CHARACTER, TYPE_OBJECT, TYPE_OTHER];
+
+/// `Character` / `Object` / `Other` from a reply's `"type"` value (case and a final full stop ignored), '' for
+/// anything else (PySide6 `coerce_profile_type`).
+pub fn coerce_profile_type(value: &str) -> &'static str {
+    let text = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    let text = text.trim_end_matches(['.', '\u{3002}']).trim().to_lowercase();
+    PROFILE_TYPES.iter().copied().find(|k| k.to_lowercase() == text).unwrap_or("")
+}
+
+/// `(type, comment)` of an object profile reply: `Other` (not something that can be seen, with the reply's
+/// `"comment"`) or `Object`. A reply with no type is read the way the earlier prompts asked (`"appearance":
+/// "unspecified"`, the bare word `unspecified`: [`parse_not_visible_reply`]) (PySide6 `parse_object_type_reply`).
+pub fn parse_object_type_reply(reply: &str) -> (&'static str, String) {
+    if coerce_profile_type(reply) == TYPE_OTHER {
+        return (TYPE_OTHER, String::new());
+    }
+    match extract_json_object(reply) {
+        Ok(data) => {
+            if let Some(value) = data.get(PROFILE_TYPE_KEY) {
+                let kind = value.as_str().map(coerce_profile_type).unwrap_or("");
+                if kind == TYPE_OTHER {
+                    let comment = data.get("comment").and_then(Value::as_str).map(norm_space).unwrap_or_default();
+                    return (TYPE_OTHER, comment);
+                }
+                if !kind.is_empty() {
+                    return (TYPE_OBJECT, String::new());
+                }
+            }
+        }
+        Err(_) => {
+            // the prompt's own words without the braces: "type": "Other", "comment": "..."
+            static TYPE: OnceLock<Regex> = OnceLock::new();
+            static COMMENT: OnceLock<Regex> = OnceLock::new();
+            let found = rx(&TYPE, r#"(?i)"type"\s*:\s*"\s*([A-Za-z]+)\s*[.。]?\s*""#).captures(reply);
+            if found.and_then(|c| c.get(1)).map(|m| coerce_profile_type(m.as_str())) == Some(TYPE_OTHER) {
+                let comment = rx(&COMMENT, r#"(?is)"comment"\s*:\s*"((?:[^"\\]|\\.)*)""#)
+                    .captures(reply)
+                    .map(|c| {
+                        let raw = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                        serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
+                    })
+                    .map(|c| norm_space(&c))
+                    .unwrap_or_default();
+                return (TYPE_OTHER, comment);
+            }
+        }
+    }
+    let (unseen, comment) = parse_not_visible_reply(reply);
+    if unseen {
+        (TYPE_OTHER, comment)
+    } else {
+        (TYPE_OBJECT, String::new())
+    }
+}
+
+/// The `"type"` of a stored JSON profile, '' when it has none or is prose (PySide6 `profile_json_type`).
+pub fn profile_json_type(text: &str) -> &'static str {
+    match parse_profile_json(text).as_ref().and_then(|v| v.get(PROFILE_TYPE_KEY)) {
+        Some(ProfileValue::Str(s)) => coerce_profile_type(s),
+        _ => "",
+    }
+}
+
+/// A JSON profile with `"type": kind` as its first key (indented like [`normalize_profile_reply`]); a prose
+/// profile, or an unknown `kind`, as it is (PySide6 `with_profile_type`).
+pub fn with_profile_type(text: &str, kind: &str) -> String {
+    let kind = coerce_profile_type(kind);
+    let (Some(ProfileValue::Object(items)), false) = (parse_profile_json(text), kind.is_empty()) else {
+        return text.to_string();
+    };
+    let mut out = vec![(PROFILE_TYPE_KEY.to_string(), ProfileValue::Str(kind.to_string()))];
+    out.extend(items.into_iter().filter(|(k, _)| k != PROFILE_TYPE_KEY));
+    let mut s = String::new();
+    ProfileValue::Object(out).write_indented(&mut s, 0);
+    s
+}
+
+/// The type of `name`'s profile: `Other` for an entry marked "Not a visible thing", `Character` for an entry
+/// whose glossary type has the gender field, else `Object`; '' for an object entry with no profile yet (PySide6
+/// `profile_type`).
+pub fn profile_type(refs: &References, entries: &[GEntry], name: &str, types: &[EntryTypeConfig]) -> &'static str {
+    if refs.is_not_visible(name) {
+        return TYPE_OTHER;
+    }
+    if !is_object_entry(entries, name, types) {
+        return TYPE_CHARACTER;
+    }
+    let text = refs.profile_text(name);
+    if text.is_empty() {
+        return "";
+    }
+    if profile_json_type(&text) == TYPE_OTHER {
+        TYPE_OTHER
+    } else {
+        TYPE_OBJECT
+    }
+}
+
+/// Profiles saved before the `"type"` field get one: `Character` for an entry whose glossary type has the gender
+/// field, `Object` for any other entry's profile, `Other` for a profile of an entry marked "Not a visible thing". A
+/// prose profile and a profile that has a type stay. True when `refs` changed (PySide6 `migrate_profile_types`).
+pub fn migrate_profile_types(refs: &mut References, entries: &[GEntry], types: &[EntryTypeConfig]) -> bool {
+    let mut changed = false;
+    for i in 0..refs.profiles.len() {
+        let (name, text) = (refs.profiles[i].0.clone(), refs.profiles[i].1.text.clone());
+        if text.trim().is_empty() || parse_profile_json(&text).is_none() || !profile_json_type(&text).is_empty() {
+            continue;
+        }
+        let kind = if !is_object_entry(entries, &name, types) {
+            TYPE_CHARACTER
+        } else if refs.is_not_visible(&name) {
+            TYPE_OTHER
+        } else {
+            TYPE_OBJECT
+        };
+        let new = with_profile_type(&text, kind);
+        if new != text {
+            refs.profiles[i].1.text = new;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// True when `reply` is just the word `unspecified`: case-insensitive, ignoring surrounding quotes, a final full stop
@@ -4383,7 +4660,8 @@ pub struct Sheet {
 /// that do not clash (two clash when they are worn on the same body part) -- from sheet 1; 3. each
 /// other outfit, no accessories -- from sheet 1; 4. the outfits that differ from an earlier one only
 /// in the shoes -- from that outfit's sheet; 5. the other choices of clashing accessories, then the
-/// other outfits with their accessories -- from that outfit's sheet. A sheet identical to an earlier
+/// other outfits with their accessories -- from that outfit's sheet. An outfit with no clothes and
+/// no shoes given is the usual outfit (no sheet of its own). A sheet identical to an earlier
 /// one is skipped; one outfit and no accessories (or a prose profile) is one sheet. `max_sheets`
 /// cuts the list (the parents come first, so they stay).
 pub fn sheet_plan(text: &str, max_sheets: Option<usize>) -> Vec<Sheet> {
@@ -4397,7 +4675,10 @@ pub fn sheet_plan(text: &str, max_sheets: Option<usize>) -> Vec<Sheet> {
 
     let mut add = |sheets: &mut Vec<Sheet>, index: usize, items: &[String], parent: Option<String>| -> String {
         let outfit = &outfits[index];
-        let outfit_text = outfit.text();
+        // an outfit whose clothes and shoes the profile does not give is the usual outfit: no sheet of
+        // its own, its accessories are drawn on the usual outfit
+        let own = outfit.text();
+        let outfit_text = if own.is_empty() { outfits[0].text() } else { own };
         let mut parts: Vec<String> = items.iter().map(|i| norm_match(i)).collect();
         parts.sort();
         let key = (norm_match(&outfit_text), parts);
@@ -4472,7 +4753,11 @@ pub fn sheet_plan(text: &str, max_sheets: Option<usize>) -> Vec<Sheet> {
     }
     for index in 1..outfits.len() {
         if !base.contains_key(&index) {
-            let id = add(&mut sheets, index, &[], Some(bare[&0].clone()));
+            let id = if outfits[index].text().is_empty() {
+                bare[&0].clone()
+            } else {
+                add(&mut sheets, index, &[], Some(bare[&0].clone()))
+            };
             bare.insert(index, id);
         }
     }
@@ -4505,12 +4790,14 @@ pub fn sheet_outfit_text(s: &Settings, sheet: &Sheet) -> String {
         return String::new();
     }
     let name = if sheet.accessories.is_empty() { "sheet_outfit_bare" } else { "sheet_outfit_with" };
+    // the outfit's own closing full stop goes: the placeholder text goes on after it
+    let outfit = sheet.outfit_text.trim_end_matches([' ', '.']).to_string();
     let text = fill_placeholders(
         &s.placeholder_text(name),
-        &[("outfit", sheet.outfit_text.clone()), ("accessories", join_items(&sheet.accessories))],
+        &[("outfit", outfit.clone()), ("accessories", join_items(&sheet.accessories))],
         &[],
     );
-    if sheet.outfit_text.is_empty() {
+    if outfit.is_empty() {
         text.trim().trim_start_matches(|c: char| ",;: ".contains(c)).trim().to_string()
     } else {
         text.trim().to_string()
@@ -7061,6 +7348,12 @@ impl Ctx<'_> {
     /// "Not a visible thing" (no sheet), and a run that names no entries never asks a marked entry again.
     async fn build_references_with(&mut self, chapters: &[BookChapter], o: &RefOptions) -> Result<RefOutcome> {
         let mut outcome = RefOutcome::default();
+        // profiles saved before the "type" field get theirs (Character / Object / Other)
+        if migrate_profile_types(&mut self.refs, &self.entries, &self.s.entry_types) {
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
         // a card's button names its entries and draws them whatever their profile says
         let named = o.names.is_some();
         let names: Vec<String> = match &o.names {
@@ -7182,9 +7475,14 @@ impl Ctx<'_> {
             }
             for (name, reply) in replies {
                 let object = is_object_entry(&self.entries, &name, &self.s.entry_types);
+                // the profile's type: Character by the glossary type (the model is not asked), else the reply's
+                // Object or Other
+                let mut kind = TYPE_CHARACTER;
                 if let Ok(r) = &reply {
-                    let (unseen, comment) = if object { parse_not_visible_reply(r) } else { (false, String::new()) };
-                    if unseen {
+                    let (k, comment) =
+                        if object { parse_object_type_reply(r) } else { (TYPE_CHARACTER, String::new()) };
+                    kind = k;
+                    if kind == TYPE_OTHER {
                         // not something that can be seen (a surname, a title, a concept): no profile, no sheet,
                         // never asked again until the mark is cleared; its glossary line stays text, its comment kept
                         self.refs.set_not_visible_with_comment(&name, &comment);
@@ -7194,7 +7492,7 @@ impl Ctx<'_> {
                         continue;
                     }
                 }
-                match reply.map(|r| normalize_profile_reply(&r)) {
+                match reply.map(|r| with_profile_type(&normalize_profile_reply(&r), kind)) {
                     Ok(text) if !text.is_empty() => {
                         self.refs.set_profile(&name, &text);
                         if object {
@@ -9420,7 +9718,21 @@ mod tests {
     #[test]
     fn the_profile_prompt_is_pyside6s_json_default_and_old_defaults_upgrade() {
         // PySide6 test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths
-        assert_eq!(DEFAULT_PROFILE_PROMPT.chars().count(), 1232);
+        // + "(only outfits whose clothes the passages describe)" (owner-approved 2026-12-21; was 1232)
+        assert_eq!(DEFAULT_PROFILE_PROMPT.chars().count(), 1283);
+        assert_eq!(ANY_OUTFITS_PROFILE_PROMPT.chars().count(), 1232);
+        assert_eq!(
+            DEFAULT_PROFILE_PROMPT,
+            ANY_OUTFITS_PROFILE_PROMPT.replace(
+                "List every outfit they are known to wear in \"outfits\",",
+                "List every outfit they are known to wear in \"outfits\" (only outfits whose clothes the passages describe),"
+            )
+        );
+        // a saved copy of the 1232 text (CRLF too) gets the new default; an edited one stays
+        let crlf = ANY_OUTFITS_PROFILE_PROMPT.replace('\n', "\r\n");
+        assert_eq!(settings(json!({"interactive_images_profile_prompt": crlf})).profile_prompt, DEFAULT_PROFILE_PROMPT);
+        let mine = format!("{ANY_OUTFITS_PROFILE_PROMPT}\nMine.");
+        assert_eq!(upgrade_prompt("interactive_images_profile_prompt", mine.clone()), mine);
         assert!(DEFAULT_PROFILE_PROMPT.contains("{gender}\n{narrator}\nPassages"));
         let new = DEFAULT_PROFILE_PROMPT;
         // the default before the outfit reference sheets: its JSON and rules lines are replaced
@@ -9527,6 +9839,88 @@ mod tests {
     }
 
     #[test]
+    fn the_object_reply_type_is_object_or_other() {
+        let other = "```json\n{\"type\": \"other\", \"comment\": \"  A  family name.\"}\n```";
+        assert_eq!(parse_object_type_reply(other), (TYPE_OTHER, "A family name.".to_string()));
+        let thing = r#"{"type": "Object", "appearance": {"shape": "a key"}, "comment": "x"}"#;
+        assert_eq!(parse_object_type_reply(thing), (TYPE_OBJECT, String::new()));
+        // "Character" for a non-gender type still draws: an object sheet
+        assert_eq!(parse_object_type_reply(r#"{"type": "Character", "appearance": {}}"#).0, TYPE_OBJECT);
+        assert_eq!(parse_object_type_reply(" Other. "), (TYPE_OTHER, String::new()));
+        assert_eq!(parse_object_type_reply("\"type\": \"Other\", \"comment\": \"A skill.\""), (TYPE_OTHER, "A skill.".to_string()));
+        // the replies of the earlier prompts (no type) are still read
+        assert_eq!(parse_object_type_reply("unspecified"), (TYPE_OTHER, String::new()));
+        assert_eq!(parse_object_type_reply(r#"{"appearance": "unspecified", "comment": "A clan."}"#), (TYPE_OTHER, "A clan.".to_string()));
+        assert_eq!(parse_object_type_reply(r#"{"appearance": {"shape": "round"}, "comment": ""}"#).0, TYPE_OBJECT);
+        assert!(object_profile_unspecified(other) && !object_profile_unspecified(thing));
+        assert_eq!((coerce_profile_type("OBJECT."), coerce_profile_type("thing")), (TYPE_OBJECT, ""));
+    }
+
+    #[test]
+    fn the_profile_type_is_stored_first_and_migrated() {
+        let typed = with_profile_type("{\"appearance\": {\"hair\": \"black\"}, \"type\": \"x\", \"comment\": \"\"}", "character");
+        assert!(typed.starts_with("{\n  \"type\": \"Character\",\n  \"appearance\""), "{typed}");
+        assert_eq!(profile_json_type(&typed), TYPE_CHARACTER);
+        assert_eq!(with_profile_type("A tall woman.", TYPE_OBJECT), "A tall woman.");
+        let entries = expand_entries();
+        let types = Settings::default().entry_types;
+        let mut refs = References::default();
+        refs.set_profile("Mira", r#"{"appearance": {"hair": "red"}, "comment": ""}"#);
+        refs.set_profile("Silver Key", r#"{"appearance": {"shape": "long"}, "comment": ""}"#);
+        refs.set_profile("Old Mill", r#"{"appearance": "unspecified", "comment": ""}"#);
+        refs.set_not_visible("Old Mill", true);
+        refs.set_profile_from("Lantern", "My own words.", "edited");
+        assert!(migrate_profile_types(&mut refs, &entries, &types));
+        assert_eq!(profile_json_type(&refs.profile_text("Mira")), TYPE_CHARACTER);
+        assert_eq!(profile_json_type(&refs.profile_text("Silver Key")), TYPE_OBJECT);
+        assert_eq!(refs.profile_text("Lantern"), "My own words.");
+        assert!(!migrate_profile_types(&mut refs, &entries, &types), "a typed profile stays");
+        assert_eq!(profile_type(&refs, &entries, "Mira", &types), TYPE_CHARACTER);
+        assert_eq!(profile_type(&refs, &entries, "Silver Key", &types), TYPE_OBJECT);
+        assert_eq!(profile_type(&refs, &entries, "Old Mill", &types), TYPE_OTHER);
+        assert_eq!(profile_type(&refs, &entries, "Hand-added", &types), TYPE_CHARACTER);
+        refs.set_not_visible("Old Mill", false);
+        refs.set_profile("Old Mill", "");
+        assert_eq!(profile_type(&refs, &entries, "Old Mill", &types), "");
+    }
+
+    #[test]
+    fn an_outfit_with_no_clothes_is_the_usual_one() {
+        let text = r#"{"appearance": {"hair": "black"}, "outfits": [
+            {"name": "Work", "clothes": "A lab coat and a necktie.", "shoes": "", "accessories": [], "when": "at work"},
+            {"name": "Field", "clothes": "unspecified", "shoes": "unspecified", "accessories": ["Gas mask"], "when": "in combat"},
+            {"name": "Test", "clothes": "unspecified", "shoes": "", "accessories": [], "when": "in a test"}],
+            "accessories": [{"item": "Gas mask", "worn_on": "face", "when": ""}], "comment": ""}"#;
+        let plan = sheet_plan(text, None);
+        let labels: Vec<&str> = plan.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["Work", "Field + Gas mask"]);
+        assert_eq!(plan[1].outfit_text, "A lab coat and a necktie.");
+        assert_eq!(plan[1].parent.as_deref(), Some(plan[0].id.as_str()));
+        let s = Settings::default();
+        assert_eq!(sheet_outfit_text(&s, &plan[1]), "A lab coat and a necktie, wearing Gas mask.");
+    }
+
+    #[test]
+    fn passages_prefer_body_traits_and_skip_the_narrators_things() {
+        let mut paras = vec!["<p>Mira.</p>".to_string()];
+        for i in 0..6 {
+            paras.push(format!("<p>Mira narrowed her eyes and made a sour face, number {i}.</p>"));
+        }
+        paras.push("<p>I threw on my invisibility cloak while Mira waited.</p>".into());
+        paras.push("<p>Mira wore a faint smile and got under my skin.</p>".into());
+        paras.push("<p>A young woman with black hair stood there. Her tag said Mira.</p>".into());
+        let html = format!("<html><body>{}</body></html>", paras.join(""));
+        let found = find_passages(vec![html], &[("Mira".to_string(), vec!["Mira".to_string()])], 3, 0, None);
+        let picked = &found["Mira"];
+        assert_eq!(picked.len(), 3);
+        assert!(picked.iter().any(|p| p.contains("black hair")), "{picked:?}");
+        assert!(!picked.iter().any(|p| p.contains("cloak") || p.contains("faint smile")), "{picked:?}");
+        assert!(appearance_words("She wore a faint smile.").is_empty());
+        assert!(others_appearance_words("I threw on my long cloak.").is_empty());
+        assert_eq!(appearance_words("I threw on my long cloak."), HashSet::from(["cloak".to_string()]));
+    }
+
+    #[test]
     fn the_prior_object_profile_default_upgrades_and_an_edited_one_stays() {
         let key = "interactive_images_object_profile_prompt";
         let crlf = format!("{}  \r\n", PRIOR_OBJECT_PROFILE_PROMPT.replace('\n', "\r\n"));
@@ -9535,6 +9929,10 @@ mod tests {
         assert_eq!(upgrade_prompt(key, edited.clone()), edited);
         // the 690 character draft that never shipped upgrades too
         assert_eq!(upgrade_prompt(key, DRAFT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
+        // the default before the "type" field upgrades too; an edited copy of it stays
+        assert_eq!(upgrade_prompt(key, UNTYPED_OBJECT_PROFILE_PROMPT.replace('\n', "\r\n")), DEFAULT_OBJECT_PROFILE_PROMPT);
+        let mine = format!("{UNTYPED_OBJECT_PROFILE_PROMPT}\nShort answers.");
+        assert_eq!(upgrade_prompt(key, mine.clone()), mine);
         assert_eq!(upgrade_prompt(key, DEFAULT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
     }
 
@@ -9626,7 +10024,7 @@ mod tests {
         );
         assert_eq!(
             placeholder_default("sheet_outfit_bare"),
-            "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
+            "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
         assert_eq!(placeholder_default("sheet_outfit_with"), "{outfit}, wearing {accessories}.");
         let tokens = |n: &str| defs.iter().find(|d| d.name == n).unwrap().tokens.to_vec();
@@ -10092,7 +10490,19 @@ mod tests {
         assert_eq!(placeholder_default("priority_characters").chars().count(), 77);
         assert!(DEFAULT_REFERENCE_PROMPT.contains("Appearance: {character_profile}\nThis sheet: {sheet_outfit}\n{reference_list}"));
         assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.starts_with("Art style: the attached first reference sheet of {character_name}\n"));
-        assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.ends_with("Change only what this sheet wears: {sheet_outfit}\n{reference_list}"));
+        assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.ends_with(
+            "Change only what this sheet wears, even where the attached sheet wears something else: {sheet_outfit}\n{reference_list}"
+        ));
+        // owner-approved 2026-12-21 (was 490); a saved copy of the 490 text (CRLF too) gets it, an edited one stays
+        assert_eq!(DEFAULT_REFERENCE_VARIANT_PROMPT.chars().count(), 542);
+        assert_eq!(PRIOR_REFERENCE_VARIANT_PROMPT.chars().count(), 490);
+        let key = "interactive_images_reference_variant_prompt";
+        assert_eq!(upgrade_prompt(key, PRIOR_REFERENCE_VARIANT_PROMPT.replace('\n', "\r\n")), DEFAULT_REFERENCE_VARIANT_PROMPT);
+        let mine = format!("{PRIOR_REFERENCE_VARIANT_PROMPT}\nMine.");
+        assert_eq!(upgrade_prompt(key, mine.clone()), mine);
+        assert_eq!(settings(json!({key: PRIOR_REFERENCE_VARIANT_PROMPT})).reference_variant_prompt, DEFAULT_REFERENCE_VARIANT_PROMPT);
+        let stored = json!({key: PRIOR_REFERENCE_VARIANT_PROMPT, PROMPT_MIGRATIONS_KEY: []});
+        assert_eq!(stored_prompt_migration(stored.as_object().unwrap())[key], DEFAULT_REFERENCE_VARIANT_PROMPT);
         let lines: Vec<&str> = DEFAULT_PROFILE_PROMPT.split('\n').collect();
         assert!(lines.contains(&"{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}"));
         assert!(lines.iter().any(|l| l.starts_with("Keep to what the passages and the glossary say. Write \"unspecified\"")
@@ -10174,7 +10584,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(
             sheet_outfit_text(&s, &plan[0]),
-            "white lab coat, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
+            "white lab coat, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
         // a prose profile: one sheet with no outfit, and its "This sheet" line is removed (the request sent before)
         let prose = sheet_plan("A tall mage with silver hair.", None);
@@ -10217,7 +10627,7 @@ mod tests {
         assert_eq!(profile_prompt_text(&profile, false), "Age: 17; Hair: silver; Eyes: green; Build: slim");
         let first = reference_request_text(&s, "Mira", "Mira: a young mage", &profile, &[], Some(&sheets[0]));
         assert!(first.starts_with("Art style: Anime illustration\nCharacter reference sheet of Mira"));
-        assert!(first.ends_with("Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, pleated skirt, loafers, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."));
+        assert!(first.ends_with("Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, pleated skirt, loafers, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."));
         let other = reference_request_text(
             &s,
             "Mira",
@@ -10303,7 +10713,7 @@ mod tests {
         assert_eq!(updates["interactive_images_profile_prompt"], DEFAULT_PROFILE_PROMPT);
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
-            json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+            json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
         );
         let mut after = cfg.as_object().unwrap().clone();
         after.extend(updates);
@@ -10329,7 +10739,7 @@ mod tests {
         assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["narrator_line"], "{name} is I.");
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
-            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
         );
         let mut after = cfg.clone();
         after.extend(updates);
@@ -10338,6 +10748,16 @@ mod tests {
         after.insert(PLACEHOLDER_TEXTS_KEY.into(), json!({"sheet_outfit_bare": OLD_SHEET_OUTFIT_BARE_TEXT}));
         assert!(stored_prompt_migration(&after).is_empty());
         assert_eq!(Settings::from_map(&after).placeholder_text("sheet_outfit_bare"), OLD_SHEET_OUTFIT_BARE_TEXT);
+        // the 2026-12-18 text ("in the attached art-style pictures", 153 characters) migrates to the new one (143)
+        assert_eq!(ART_STYLE_SHEET_OUTFIT_BARE_TEXT.chars().count(), 153);
+        assert_eq!(SHEET_OUTFIT_BARE_TEXT.chars().count(), 143);
+        let mid = json!({PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": ART_STYLE_SHEET_OUTFIT_BARE_TEXT},
+            PROMPT_MIGRATIONS_KEY: [SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION]});
+        let mid = mid.as_object().unwrap();
+        assert_eq!(Settings::from_map(mid).placeholder_text("sheet_outfit_bare"), SHEET_OUTFIT_BARE_TEXT);
+        let updates = stored_prompt_migration(mid);
+        assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"], SHEET_OUTFIT_BARE_TEXT);
+        assert_eq!(upgrade_sheet_outfit_bare(ART_STYLE_SHEET_OUTFIT_BARE_TEXT), SHEET_OUTFIT_BARE_TEXT);
         // an edited text is never touched
         let edited = json!({PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": "{outfit}, bare."}});
         let updates = stored_prompt_migration(edited.as_object().unwrap());
@@ -10866,11 +11286,19 @@ mod tests {
             "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}"
         );
         assert_eq!(OLD_OBJECT_REFERENCE_PROMPT.chars().count(), 285);
-        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 720);
+        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 726);
+        assert_eq!(UNTYPED_OBJECT_PROFILE_PROMPT.chars().count(), 720);
+        // the "type" draft: the JSON line asks for "type": "Object", the not-visible reply is "type": "Other"
+        assert_eq!(
+            DEFAULT_OBJECT_PROFILE_PROMPT,
+            UNTYPED_OBJECT_PROFILE_PROMPT
+                .replace("{\"appearance\": {\"shape\"", "{\"type\": \"Object\", \"appearance\": {\"shape\"")
+                .replace("{\"appearance\": \"unspecified\", \"comment\": \"\"}", "{\"type\": \"Other\", \"comment\": \"\"}")
+        );
         assert_eq!(DRAFT_OBJECT_PROFILE_PROMPT.chars().count(), 690);
         assert_eq!(PRIOR_OBJECT_PROFILE_PROMPT.chars().count(), 675);
         assert_eq!(
-            DEFAULT_OBJECT_PROFILE_PROMPT,
+            UNTYPED_OBJECT_PROFILE_PROMPT,
             "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n{passages}\nReply with only this JSON object, filled in:\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\nIf {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\nKeep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
         );
         let s = Settings::default();
@@ -10912,7 +11340,7 @@ mod tests {
         assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["narrator_line"], "{name} is I.");
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
-            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
         );
         let mut after = cfg.clone();
         after.extend(updates);
@@ -10930,7 +11358,7 @@ mod tests {
         // the other default texts are not touched
         assert_eq!(
             SHEET_OUTFIT_BARE_TEXT,
-            "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
+            "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
     }
 
@@ -11507,9 +11935,9 @@ mod tests {
         assert!(text.contains("\nSilver Key: a key\nPassages from the novel that mention Silver Key:\nThe silver key shone.\nShe took the key.\nReply with only this JSON object"));
         // the not-visible line goes verbatim, its JSON braces kept as written (only known {names} are filled)
         assert!(text.contains(
-            "\nIf Silver Key is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\n"
+            "\nIf Silver Key is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"type\": \"Other\", \"comment\": \"\"}, the comment filled in.\n"
         ));
-        assert!(text.contains("\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n"));
+        assert!(text.contains("\n{\"type\": \"Object\", \"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n"));
         let bare = object_profile_request_text(&s, "Silver Key", "", &[]);
         assert!(!bare.contains("Silver Key: a key") && bare.contains("not a person.\nPassages from the novel"));
     }

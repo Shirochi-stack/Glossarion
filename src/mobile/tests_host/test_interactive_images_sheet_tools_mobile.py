@@ -408,13 +408,17 @@ def test_long_tooltips_wrap_at_the_theme_width():
 
 
 def test_the_sheet_outfit_bare_default_is_the_accessories_text_and_the_old_one_migrates():
-    new = ("{outfit}, with only the accessories this character wears in the attached art-style pictures: "
+    new = ("{outfit}, with only the accessories this character wears in the attached pictures: "
            "no other mask, goggles, glasses, headband, hat or jewellery.")
     assert core.placeholder_default("sheet_outfit_bare") == new
     config = {core.PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": core.OLD_SHEET_OUTFIT_BARE_TEXT}}
     assert core.migrate_placeholder_texts(config) is True
     assert config[core.PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"] == new
     assert core.SHEET_ACCESSORIES_MIGRATION in config[core.PROMPT_MIGRATIONS_KEY]
+    assert core.SHEET_ATTACHED_PICTURES_MIGRATION in config[core.PROMPT_MIGRATIONS_KEY]
+    # the 2026-12-18 text ("in the attached art-style pictures") migrates to it too
+    mid = {core.PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": core.ART_STYLE_SHEET_OUTFIT_BARE_TEXT}}
+    assert core.migrate_placeholder_texts(mid) is True and mid[core.PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"] == new
     assert core.migrate_placeholder_texts(config) is False   # once
     edited = {core.PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": "{outfit}, my own words."}}
     core.migrate_placeholder_texts(edited)

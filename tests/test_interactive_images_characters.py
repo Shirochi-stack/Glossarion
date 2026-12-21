@@ -41,7 +41,18 @@ def _png(color=(200, 20, 20)):
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
     # the JSON reply with the usual and other outfits and the {narrator} line (was 564: one clothing detail; 345: one paragraph)
     # the outfits / accessories lists of the outfit reference sheets (was 782 with usual_outfit / other_outfits)
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 1232
+    # + "(only outfits whose clothes the passages describe)" (owner-approved 2026-12-21; was 1232)
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 1283
+    assert len(core.ANY_OUTFITS_PROFILE_PROMPT) == 1232
+    assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT == core.ANY_OUTFITS_PROFILE_PROMPT.replace(
+        'List every outfit they are known to wear in "outfits",',
+        'List every outfit they are known to wear in "outfits" (only outfits whose clothes the passages describe),')
+    # a saved copy of the 1232 text (CRLF too) gets the new default; an edited one stays
+    old = core.ANY_OUTFITS_PROFILE_PROMPT
+    assert core.upgrade_old_profile_prompt(old.replace('\n', '\r\n')) == prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
+    assert core.upgrade_old_profile_prompt(old + '\nMine.') == old + '\nMine.'
+    assert core.settings_from_config({'interactive_images_profile_prompt': old}).profile_prompt == \
+        prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
     assert core.placeholder_default('narrator_line') == '{name} tells the story: "I" and "my" in the passages are {name}.'
     assert core.placeholder_default('style_reference') == "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 749   # 722 + the "This sheet" line (27)
@@ -359,7 +370,7 @@ PROFILE_REPLY = 'A tall mage with silver hair.'
 #: the default profile prompt's last lines (the JSON reply it asks for)
 PROFILE_TAIL = ("Reply with only this JSON object, filled in:\n"
             '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "other": ""}, "outfits": [{"name": "", "clothes": "", "shoes": "", "accessories": [""], "when": ""}], "accessories": [{"item": "", "worn_on": "", "when": ""}], "comment": ""}\n'
-            'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. List every outfit they are known to wear in "outfits", the one they wear most often first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character.')
+            'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. List every outfit they are known to wear in "outfits" (only outfits whose clothes the passages describe), the one they wear most often first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character.')
 
 
 def _tracker_entry(*occurrences):

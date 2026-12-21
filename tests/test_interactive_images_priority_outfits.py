@@ -43,8 +43,9 @@ def test_the_owner_approved_texts():
     assert len(core.placeholder_default('priority_characters')) == 77
     assert core.PLACEHOLDER_TEXT_TOKENS['priority_characters'] == ('names',)
     assert core.placeholder_default('sheet_outfit_bare') == (
-        '{outfit}, with only the accessories this character wears in the attached art-style pictures: '
+        '{outfit}, with only the accessories this character wears in the attached pictures: '
         'no other mask, goggles, glasses, headband, hat or jewellery.')
+    assert len(core.placeholder_default('sheet_outfit_bare')) == 143   # owner-approved 2026-12-21 (was 153)
     assert core.placeholder_default('sheet_outfit_with') == '{outfit}, wearing {accessories}.'
     assert core.PLACEHOLDER_TEXT_TOKENS['sheet_outfit_with'] == ('outfit', 'accessories')
     assert '{character_names}\n{priority_characters}\nStyle classes' in pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
@@ -56,8 +57,18 @@ def test_the_owner_approved_texts():
         "hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a "
         "close-up of the face, neutral pose, plain light background, no text.\n"
         "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n"
-        "Change only what this sheet wears: {sheet_outfit}\n"
+        "Change only what this sheet wears, even where the attached sheet wears something else: {sheet_outfit}\n"
         "{reference_list}")
+    # owner-approved 2026-12-21 (was 490); a saved copy of the 490 text (CRLF too) gets it, an edited one stays
+    assert len(pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT) == 542
+    old = core.PRIOR_REFERENCE_VARIANT_PROMPT
+    assert len(old) == 490 and pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT == old.replace(
+        "wears: {sheet_outfit}", "wears, even where the attached sheet wears something else: {sheet_outfit}")
+    assert core.upgrade_old_reference_variant_prompt(old.replace("\n", "\r\n")) == \
+        pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
+    assert core.upgrade_old_reference_variant_prompt(old + "\nMine.") == old + "\nMine."
+    assert core.settings_from_config({"interactive_images_reference_variant_prompt": old}).reference_variant_prompt \
+        == pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
     lines = pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT.split('\n')
     assert ('{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "other": ""}, "outfits": '
             '[{"name": "", "clothes": "", "shoes": "", "accessories": [""], "when": ""}], "accessories": [{"item": "", '
@@ -170,8 +181,8 @@ OUTFITS_PROFILE = json.dumps({
     "comment": "unspecified"}, indent=2)
 
 UNIFORM = 'navy blazer, pleated skirt, loafers'
-#: what the sheet_outfit_bare text adds after an outfit (the owner-approved default of 2026-12-18)
-BARE = (', with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, '
+#: what the sheet_outfit_bare text adds after an outfit (the owner-approved default of 2026-12-21)
+BARE = (', with only the accessories this character wears in the attached pictures: no other mask, goggles, '
         'glasses, headband, hat or jewellery.')
 
 
@@ -319,6 +330,7 @@ def test_the_saved_profiles_are_migrated_once_and_a_removed_line_stays_removed()
     assert profiles.profile_texts('Default')['planner'] == pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
     config = owner.config
     assert config[core.PROMPT_MIGRATIONS_KEY] == [core.SHEETS_PRIORITY_MIGRATION, core.SHEET_ACCESSORIES_MIGRATION,
+                                                   core.SHEET_ATTACHED_PICTURES_MIGRATION,
                                                    core.STYLE_REFERENCE_ART_ONLY_MIGRATION]
     assert config['interactive_images_planner_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
     assert config['interactive_images_reference_variant_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
@@ -402,7 +414,7 @@ def test_sheet_one_gets_the_style_reference_and_the_others_only_their_parent_she
         assert text.startswith('Art style: the attached first reference sheet of Mira\nAnother reference sheet')
         assert text.endswith('\nImage 1: Mira (school uniform)')             # all three are drawn from sheet 1
         assert [_colour_of(part) for part in content[1:]] == [(1, 0, 0)]     # sheet 1's picture only
-        labels.append(text.split('Change only what this sheet wears: ')[1].split('\n')[0])
+        labels.append(text.split('Change only what this sheet wears, even where the attached sheet wears something else: ')[1].split('\n')[0])
     assert sorted(labels) == sorted([
         'navy blazer, pleated skirt, loafers, wearing red headband and gold earrings.',
         'black bodysuit, combat boots' + BARE,
