@@ -105,8 +105,8 @@ describe("htmlCounterLabel", () => {
   it("words the counter like PySide6's _tag_label_text", () => {
     expect(htmlCounterLabel({ source_tag_label: "p(3)", target_tag_label: "p(3)" })).toBe("p(3)");
     expect(htmlCounterLabel({ source_tag_label: "p", target_tag_label: "h2(2)" })).toBe("p -> h2(2)");
-    expect(htmlCounterLabel({ source_tag_label: "p(4)", target_tag_label: "" })).toBe("Empty(4)");
-    expect(htmlCounterLabel({ source_tag_label: "", target_tag_label: "p(5)" })).toBe("Added(5)");
+    expect(htmlCounterLabel({ source_tag_label: "p(4)", target_tag_label: "" })).toBe("Empty p(4)");
+    expect(htmlCounterLabel({ source_tag_label: "", target_tag_label: "p(5)" })).toBe("Added p(5)");
     expect(htmlCounterLabel({ source_tag_label: "", target_tag_label: "text(2)", untagged: true })).toBe("text(2)");
     expect(htmlCounterLabel({})).toBe("-");
   });
@@ -121,7 +121,7 @@ describe("SdlxliffReviewModal untagged text and HTML counter", () => {
       expect(screen.getByText("untagged text")).toBeTruthy();
       expect(screen.getByText(/this output text sits outside any tag/)).toBeTruthy();
       const counters = screen.getAllByTestId("sdl-html-counter").map((el) => el.textContent);
-      expect(counters).toEqual(["h2", "p", "text", "Added(2)", "Added(2)"]);
+      expect(counters).toEqual(["h2", "p", "text", "Added h2(2)", "Added p(2)"]);
     });
   }
 

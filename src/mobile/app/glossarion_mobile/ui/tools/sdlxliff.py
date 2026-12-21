@@ -69,6 +69,22 @@ __all__ = ["ARGOS_REASON", "LAST_PREF", "LEGEND", "NOTEPAD_REASON", "PROVIDERS",
 
 log = logging.getLogger("glossarion.tools.sdlxliff")
 
+
+def review_tag_label(row: Mapping[str, Any]) -> str:
+    """A row's HTML counter in the desktop's words (``_tag_label_text``): ``p(2)``, ``h1 -> p``,
+    ``Added h2(2)`` / ``Empty p(3)`` for a one-sided row, ``text`` for untagged text."""
+    try:
+        from sdlxliff_review_core import SdlxliffReviewCoreMixin
+
+        label = SdlxliffReviewCoreMixin._tag_label_text(
+            row.get("source_tag"), row.get("target_tag"), row.get("source_tag_label"), row.get("target_tag_label"))
+        return "" if label == "-" else label
+    except Exception:
+        source_tag = str(row.get("source_tag_label") or row.get("source_tag") or "")
+        target_tag = str(row.get("target_tag_label") or row.get("target_tag") or "")
+        return source_tag if not target_tag or target_tag == source_tag else (
+            f"{source_tag} -> {target_tag}" if source_tag else target_tag)
+
 #: The dialog's legend (``_legend_status_label`` texts and statuses).
 LEGEND = (("green", "green ok"), ("yellow", "yellow density/tag-level"), ("purple", "purple MT inaccurate"),
           ("red", "red dropped/added/empty/untranslated"))
@@ -998,10 +1014,7 @@ class SdlxliffScreen(Screen):
         field_control.on_change = lambda e, i=index, f=field_control, p=piece_index: self._schedule_row_save(i, f, p)
         self.row_fields[index] = field_control
         self.row_base[index] = target
-        source_tag = str(row.get("source_tag_label") or row.get("source_tag") or "")
-        target_tag = str(row.get("target_tag_label") or row.get("target_tag") or "")
-        tag = source_tag if not target_tag or target_tag == source_tag else (
-            f"{source_tag}→{target_tag}" if source_tag else target_tag)
+        tag = review_tag_label(row)
         reason = str(row.get("reason") or "")
         head: list = [ft.Container(width=10, height=10, bgcolor=color, border_radius=5)]
         if tag:

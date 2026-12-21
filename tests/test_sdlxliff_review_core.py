@@ -254,6 +254,48 @@ UNTAGGED_TEXT_EDITS = {
         ),
     ],
 }
+#: Owner fix 2026-12-21 (review pairing parity with the Rust review): the review pairs rows with the
+#: Rust review's DP (``_pair_review_units``), flags the model's repeats and extra headers on their
+#: rows (``_flag_review_row_structure``), and a one-sided row names its tag (Added h2(2)).
+PAIRING_EDITS = {
+    "_build_piece": [
+        (
+            '                aligned_units = self._align_review_units(\n'
+            '                    source_review_units,\n'
+            '                    aligned_target_units,\n'
+            '                )\n',
+            '                aligned_units = self._pair_review_units(\n'
+            '                    source_review_units,\n'
+            '                    aligned_target_units,\n'
+            '                    manual_editing=manual_editing,\n'
+            '                )\n',
+        ),
+        (
+            '            source_count = self._review_piece_non_empty_count(rows, "source")\n',
+            '            # the model\'s repeats and extra headers are flagged on the rows that hold them\n'
+            '            if self._flag_review_row_structure(rows):\n'
+            '                red_count = sum(1 for row in rows if row.get("status") == "red")\n'
+            '                yellow_count = sum(1 for row in rows if row.get("status") == "yellow")\n'
+            '            source_count = self._review_piece_non_empty_count(rows, "source")\n',
+        ),
+    ],
+    "_recompute_piece_row_statuses": [(
+        '            except Exception:\n                continue\n',
+        '            except Exception:\n                continue\n'
+        '        self._flag_review_row_structure(rows)\n',
+    )],
+    "_tag_label_text": [(
+        '        elif source_tag:\n'
+        '            return f"Empty({source_ordinal.group(1)})" if source_ordinal else "Empty"\n'
+        '        elif target_tag:\n'
+        '            return f"Added({target_ordinal.group(1)})" if target_ordinal else f"+ {target_label}"\n',
+        '        elif source_tag:\n'
+        '            # a one-sided row names its tag with its counter: Empty p(3), Added h2(2)\n'
+        '            return f"Empty {source_label}"\n'
+        '        elif target_tag:\n'
+        '            return f"Added {target_label}"\n',
+    )],
+}
 #: ... and of the TEXT_TAGS constant (frozen module text 846-925).
 UNTAGGED_TEXT_TAGS_EDIT = (
     '    TEXT_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "hr")\n',
@@ -329,6 +371,9 @@ def _expected_moved(frozen, name):
     # owner fix 2026-12-21: text outside every unit (leaked model reasoning between blocks) is
     # its own in-memory "untagged-text" unit, labelled text(N); the marker never reaches disk.
     for old, new in UNTAGGED_TEXT_EDITS.get(name, ()):
+        assert src.count(old) == 1, (name, old)
+        src = src.replace(old, new)
+    for old, new in PAIRING_EDITS.get(name, ()):
         assert src.count(old) == 1, (name, old)
         src = src.replace(old, new)
     for method, var in (("_inject_machine_translation_to_target", "translated"),
@@ -1047,3 +1092,99 @@ def test_review_shows_untagged_text_as_its_own_row_and_edits_it_in_place(tmp_pat
         assert core.UNTAGGED_TEXT_TAG not in sidecar.read_text(encoding="utf-8")
     _, after = rows()
     assert [r["target"] for r in after][leak] == "Fixed & short"
+
+
+def _units(*items):
+    return [{"index": i, "tag": tag, "text": text} for i, (tag, text) in enumerate(items)]
+
+
+def _pairs(rows):
+    return [(s["tag"] if s else "-", t["tag"] if t else "-") for s, t in rows]
+
+
+def test_review_pairs_rows_like_the_rust_review_and_flags_repeats_and_extra_headers(tmp_path):
+    """Chapter 386: h2 and p pair with their source units; the model's repeat of the h2 + p are
+    output-only rows, flagged "repeated output" and (the h2) multiple_headers_2_found."""
+    from sdlxliff_sidecar_writer import _write_html_sdlxliff_sidecar
+
+    pl.make_epub(tmp_path / "Novel.epub", [("chapter0386.xhtml", UNTAGGED_SOURCE)])
+    out = tmp_path / "out" / "Novel"
+    out.mkdir(parents=True)
+    name = "response_chapter0386.html"
+    target = _untagged_target()
+    (out / name).write_text(target, encoding="utf-8")
+    _write_html_sdlxliff_sidecar(str(out), name, {"original_basename": "chapter0386.xhtml"},
+                                 UNTAGGED_SOURCE, target, raise_errors=True, record_freshness=False)
+    (out / "translation_progress.json").write_text(json.dumps({
+        "version": "2.1", "chapter_chunks": {}, "chapters": {"386": {
+            "actual_num": 386, "content_hash": "h", "output_file": name, "status": "completed",
+            "original_basename": "chapter0386.xhtml", "last_updated": 1000.0}}}), encoding="utf-8")
+    session = core.open_sdlxliff_review(str(out), dict(CONFIG), source_path=str(tmp_path / "Novel.epub"))
+    piece = session.pieces[0]
+    rows = piece["rows"]
+    assert [(r["source_tag_label"], r["target_tag_label"]) for r in rows] == [
+        ("h2", "h2"), ("p", "p"), ("", "text"), ("", "h2(2)"), ("", "p(2)")]
+    assert [(r["status"], r["reason"]) for r in rows[3:]] == [
+        ("red", "repeated output: h2; multiple_headers_2_found"), ("red", "repeated output: p")]
+    assert rows[0]["status"] == "green" and "multiple_headers" not in rows[0]["reason"]
+    assert piece["red_count"] == 3
+    label = core.SdlxliffReviewCoreMixin._tag_label_text
+    assert [label(r["source_tag"], r["target_tag"], r["source_tag_label"], r["target_tag_label"])
+            for r in rows] == ["h2", "p", "text", "Added h2(2)", "Added p(2)"]
+    assert label("p", "", "p(3)", "") == "Empty p(3)" and label("", "h1", "", "h1") == "Added h1"
+    # the sidebar counter still counts every output unit
+    assert session.piece_summary(0)["label"].endswith("| 2 -> 5")
+    # an edit re-computes the statuses and keeps the flags
+    mixin = core.SdlxliffReviewCoreMixin()
+    rows[1]["target"] = "Taking one day off."
+    mixin._recompute_piece_row_statuses(piece)
+    assert rows[3]["reason"] == "repeated output: h2; multiple_headers_2_found"
+
+
+def test_review_pairing_cases_follow_the_rust_review():
+    mixin = core.SdlxliffReviewCoreMixin()
+    pair = mixin._pair_review_units
+    a = "He pushed the door open. The room was pitch dark, only the moonlight spilling across the floor."
+    b = "She sat in the corner without a word, as if waiting for someone to come back."
+    c = "After a long while, he finally asked, \u201cWho are you waiting for?\u201d"
+    sa, sb, sc = ("他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。",
+                  "她坐在角落里，一言不发，像是在等待什么人回来。", "良久，他才开口问道：“你在等谁？”")
+    # a repeated header mid-chapter is an output-only row
+    rows = pair(_units(("h1", "第一章 归来"), ("p", sa), ("p", sb), ("p", sc)),
+                _units(("h1", "Chapter 1: Return"), ("p", a), ("h1", "Chapter 1: Return"), ("p", b), ("p", c)))
+    assert _pairs(rows) == [("h1", "h1"), ("p", "p"), ("-", "h1"), ("p", "p"), ("p", "p")]
+    # a translator's note gets no source unit
+    rows = pair(_units(("p", sa), ("p", sb), ("p", sc)),
+                _units(("p", a), ("p", b), ("p", "(Translator's note: the original uses a pun here.)"), ("p", c)))
+    assert [t["text"][:5] for s, t in rows if s is None] == ["(Tran"]
+    # a missing paragraph is a source-only row, the pairs around it stay
+    sd = "窗外的风吹得树叶沙沙作响，远处传来几声犬吠，街灯一盏接一盏地熄灭，整座城市仿佛都沉入了梦乡，只剩下这间屋子里的两个人还醒着。"
+    rows = pair(_units(("p", sa), ("p", sb), ("p", sd), ("p", sc)), _units(("p", a), ("p", b), ("p", c)))
+    assert [(s["text"][:3] if s else "-", t["text"][:3] if t else "-") for s, t in rows] == [
+        (sa[:3], a[:3]), (sb[:3], b[:3]), (sd[:3], "-"), (sc[:3], c[:3])]
+    # the author's refrain (repeated in the source too) keeps its source pairing
+    refrain_src = "月亮啊月亮，请照亮我回家的路，照亮我回家的路。"
+    refrain = "Oh moon, dear moon, light my way home, light my way home."
+    src = _units(("p", sa), ("p", refrain_src), ("p", sb), ("p", refrain_src), ("p", sc))
+    out = _units(("p", a), ("p", refrain), ("p", b), ("p", refrain), ("p", c))
+    rows = [{"source_tag": s["tag"], "source": s["text"], "target_tag": t["tag"], "target": t["text"],
+             "target_tag_label": t["tag"], "status": "green", "reason": "ok"} for s, t in pair(src, out)]
+    assert len(rows) == 5 and not mixin._flag_review_row_structure(rows)
+    # ... while a refrain only the output repeats is flagged
+    rows[3]["source"] = "远处传来几声犬吠，打破了夜的宁静，也打断了他的思绪。"
+    assert mixin._flag_review_row_structure(rows) and rows[3]["reason"] == "repeated output: p"
+    # text outside every unit goes in in document order
+    units = [{"index": 0, "tag": core.UNTAGGED_TEXT_TAG, "text": "Sure, here it is:"},
+             {"index": 1, "tag": "p", "text": a}, {"index": 2, "tag": core.UNTAGGED_TEXT_TAG, "text": "Hope it helps!"}]
+    assert _pairs(pair(_units(("p", sa)), units)) == [
+        ("-", core.UNTAGGED_TEXT_TAG), ("p", "p"), ("-", core.UNTAGGED_TEXT_TAG)]
+
+
+def test_review_units_never_hide_text_inside_another_unit():
+    mixin = core.SdlxliffReviewCoreMixin()
+    html = ("<html><body><div><p>A one</p>loose note<p>B two</p></div><p>C three<p>D four</p>"
+            "<table><tr><td>cell text</td></tr></table>tail</body></html>")
+    units = mixin._extract_text_units(core._wrap_untagged_review_text(html))
+    assert [(u["tag"], u["text"]) for u in units] == [
+        ("p", "A one"), (core.UNTAGGED_TEXT_TAG, "loose note"), ("p", "B two"), ("p", "C three"),
+        ("p", "D four"), (core.UNTAGGED_TEXT_TAG, "cell text"), (core.UNTAGGED_TEXT_TAG, "tail")]

@@ -323,7 +323,7 @@ function HtmlCounter({ row }: { row: SdlxliffReviewRow }) {
     <span
       data-testid="sdl-html-counter"
       title={`HTML: ${label}`}
-      className="mt-1 max-w-full truncate font-mono text-[10.5px] font-medium leading-none"
+      className="mt-1 max-w-full break-words text-center font-mono text-[10.5px] font-medium leading-tight"
     >
       {htmlCounterParts(label).map((part, i) =>
         part.ordinal ? (

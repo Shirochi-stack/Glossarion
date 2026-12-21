@@ -1644,6 +1644,259 @@ def _unwrap_untagged_review_text(html_text):
     return _UNTAGGED_MARKER_RE.sub("", text)
 
 
+# ---------------------------------------------------------------------------------------------
+# Review row pairing (a port of the Rust review's: rust/engine/crates/glossarion-qa/src/lib.rs,
+# `align_paragraphs` with the review's `AlignHints`). A banded DP over the two sides' blocks by
+# length ratio; headings pair with headings; an output block that repeats an earlier one (the
+# model wrote a passage twice) or a translator's note gets no source unit; the length ratio
+# starts from the median lengths and is refined from the first pass's 1:1 pairs. Each review row
+# holds one node per side, so a 1:2 split or a 2:1 merge comes out as a pair plus a one-sided row.
+# ---------------------------------------------------------------------------------------------
+#: The words the review shows on an output block that repeats an earlier one (the Rust GUI too).
+REPEATED_OUTPUT_LABEL = "repeated output"
+_REVIEW_REPEAT_WINDOW = 12
+_REVIEW_HEADING_RE = re.compile(r"h[1-6]")
+_REVIEW_TRANSLATOR_NOTE_RE = re.compile(
+    r"^\s*[(\[（【]?\s*(?:translator'?s?(?:\s*notes?)?|translation\s*notes?|editor'?s?\s*notes?"
+    r"|tl\s*notes?|t/n|tn)\s*[:：)\]）】-]",
+    re.IGNORECASE,
+)
+
+
+def _review_is_heading(tag):
+    return bool(_REVIEW_HEADING_RE.fullmatch(str(tag or "").strip().lower()))
+
+
+def _review_repeat_words(text):
+    return [word.lower() for word in re.split(r"[\W_]+", str(text or "")) if word]
+
+
+def _review_repeated_blocks(texts, heading):
+    """For every output block, the earlier block (within the last 12) it repeats: the same kind
+    and the same words, or nearly (80% shared words, a similar length). A body block needs 6+
+    words, since short lines ("Yes.") repeat legitimately in dialogue."""
+    words = [_review_repeat_words(text) for text in texts]
+    result = []
+    for j, current in enumerate(words):
+        is_heading = bool(heading[j]) if j < len(heading) else False
+        found = None
+        if current and (is_heading or len(current) >= 6):
+            for k in range(j - 1, max(0, j - _REVIEW_REPEAT_WINDOW) - 1, -1):
+                if (bool(heading[k]) if k < len(heading) else False) != is_heading or not words[k]:
+                    continue
+                if words[k] == current:
+                    found = k
+                    break
+                a, b = len(current), len(words[k])
+                if min(a, b) / max(a, b) < 0.8:
+                    continue
+                sa, sb = set(current), set(words[k])
+                if len(sa & sb) / max(1, len(sa | sb)) >= 0.8:
+                    found = k
+                    break
+        result.append(found)
+    return result
+
+
+def _review_repeated_source_blocks(texts, heading, min_len):
+    """The same for source blocks, compared by letters (CJK has no word breaks): 80% shared
+    letter pairs; a body block needs ``min_len`` letters."""
+    letters = [[ch.lower() for ch in str(text or "") if ch.isalnum()] for text in texts]
+    pairs = [{(l[i], l[i + 1]) for i in range(len(l) - 1)} for l in letters]
+    result = []
+    for j, current in enumerate(letters):
+        is_heading = bool(heading[j]) if j < len(heading) else False
+        found = None
+        if current and (is_heading or len(current) >= min_len):
+            for k in range(j - 1, max(0, j - _REVIEW_REPEAT_WINDOW) - 1, -1):
+                if (bool(heading[k]) if k < len(heading) else False) != is_heading or not letters[k]:
+                    continue
+                if letters[k] == current:
+                    found = k
+                    break
+                a, b = len(current), len(letters[k])
+                if min(a, b) / max(a, b) < 0.8:
+                    continue
+                if len(pairs[j] & pairs[k]) / max(1, len(pairs[j] | pairs[k])) >= 0.8:
+                    found = k
+                    break
+        result.append(found)
+    return result
+
+
+def _review_repeat_groups(repeat_of):
+    """[(first block, [its repeats])] of ``repeat_of``."""
+    groups = {}
+    for j, earlier in enumerate(repeat_of):
+        if earlier is None:
+            continue
+        root = j
+        while repeat_of[root] is not None:
+            root = repeat_of[root]
+        groups.setdefault(root, []).append(j)
+    return list(groups.items())
+
+
+def _review_drop_source_repeats(tr_repeat_of, src_repeat_of):
+    """The QA Scanner's source check (``has_repeating_sentences``): each repeat group of the
+    source accounts for one output repeat group of an equal or lower count, which then is the
+    author's own repetition - its blocks lose their repeat mark."""
+    source_counts = sorted(
+        (len(members) + 1 for _root, members in _review_repeat_groups(src_repeat_of)), reverse=True
+    )
+    groups = sorted(_review_repeat_groups(tr_repeat_of), key=lambda group: -len(group[1]))
+    for _root, members in groups:
+        count = len(members) + 1
+        match = next((i for i, n in enumerate(source_counts) if n >= count), None)
+        if match is None:
+            continue
+        source_counts.pop(match)
+        for j in members:
+            tr_repeat_of[j] = None
+    return tr_repeat_of
+
+
+def _review_source_repeat_min_len(source_texts, target_texts):
+    """The scanner's length floor scaled by the chapter's source/output ratio (10-21 letters)."""
+    source_chars = sum(len(re.sub(r"\s+", "", str(t or ""))) for t in source_texts)
+    target_chars = max(1, sum(len(re.sub(r"\s+", "", str(t or ""))) for t in target_texts))
+    return max(10, min(21, int(51 * source_chars / target_chars)))
+
+
+def _review_output_repeats(source_texts, source_heading, target_texts, target_heading):
+    """The earlier output block each output block repeats, the author's own repeats dropped."""
+    repeat_of = _review_repeated_blocks(target_texts, target_heading)
+    if any(r is not None for r in repeat_of):
+        src_repeat_of = _review_repeated_source_blocks(
+            source_texts, source_heading, _review_source_repeat_min_len(source_texts, target_texts)
+        )
+        _review_drop_source_repeats(repeat_of, src_repeat_of)
+    return repeat_of
+
+
+def _review_align_blocks(src_texts, tr_texts, src_heading, tr_heading, tr_extra, ratio=None):
+    """The banded DP: (source block or None, output block or None) pairs in order; a 2:1 merge
+    is (s1, t), (s2, None) and a 1:2 split (s, t1), (None, t2)."""
+    n, m = len(src_texts), len(tr_texts)
+    if not n or not m:
+        return [(i, None) for i in range(n)] + [(None, j) for j in range(m)]
+    src_lens = [len(t) for t in src_texts]
+    tr_lens = [len(t) for t in tr_texts]
+    # text the output kept as it is (an untranslated or copied line) anchors its own pair
+    src_keys = [" ".join(t.split()).casefold() for t in src_texts]
+    tr_keys = [" ".join(t.split()).casefold() for t in tr_texts]
+    if ratio is None:
+        ratio = sum(tr_lens) / max(1, sum(src_lens))
+    ratio = max(0.4, min(8.0, ratio))
+
+    def pair_cost(s_idx, t_idx):
+        s_chars = sum(src_lens[i] for i in s_idx)
+        t_chars = sum(tr_lens[j] for j in t_idx)
+        expected = max(12.0, s_chars * ratio)
+        cost = abs(t_chars - expected) / max(expected, t_chars, 18.0) * 1.45
+        if len(s_idx) == 1 and len(t_idx) == 1:
+            a, b = src_heading[s_idx[0]], tr_heading[t_idx[0]]
+            if a and b:
+                cost -= 0.3
+            elif a != b:
+                cost += 0.6
+            if src_keys[s_idx[0]] and src_keys[s_idx[0]] == tr_keys[t_idx[0]]:
+                cost -= 0.75
+        if len(s_idx) == 2 and src_heading[s_idx[0]] != src_heading[s_idx[1]]:
+            cost += 1.5
+        if len(t_idx) == 2 and tr_heading[t_idx[0]] != tr_heading[t_idx[1]]:
+            cost += 1.5
+        return cost + 0.9 * sum(1 for j in t_idx if tr_extra[j])
+
+    band = max(24, abs(n - m) + 18)
+    inf = float("inf")
+    dp = [[inf] * (m + 1) for _ in range(n + 1)]
+    back = [[0] * (m + 1) for _ in range(n + 1)]
+    dp[0][0] = 0.0
+
+    def in_band(i, j):
+        return abs(j - round(i * m / n)) <= band
+
+    for i in range(n + 1):
+        center = round(i * m / n)
+        for j in range(max(0, center - band), min(m, center + band) + 1):
+            if i == 0 and j == 0:
+                continue
+            best, op = inf, 0
+            if i and j and in_band(i - 1, j - 1) and dp[i - 1][j - 1] < inf:
+                cand = dp[i - 1][j - 1] + pair_cost([i - 1], [j - 1])
+                if cand < best:
+                    best, op = cand, 1
+            if i >= 2 and j and in_band(i - 2, j - 1) and dp[i - 2][j - 1] < inf:
+                cand = dp[i - 2][j - 1] + pair_cost([i - 2, i - 1], [j - 1]) + 0.55
+                if cand < best:
+                    best, op = cand, 2
+            if i and j >= 2 and in_band(i - 1, j - 2) and dp[i - 1][j - 2] < inf:
+                cand = dp[i - 1][j - 2] + pair_cost([i - 1], [j - 2, j - 1]) + 0.55
+                if cand < best:
+                    best, op = cand, 3
+            if i and in_band(i - 1, j) and dp[i - 1][j] < inf:
+                cand = dp[i - 1][j] + 1.35
+                if cand < best:
+                    best, op = cand, 4
+            if j and in_band(i, j - 1) and dp[i][j - 1] < inf:
+                cand = dp[i][j - 1] + (0.6 if tr_extra[j - 1] else 1.35)
+                if cand < best:
+                    best, op = cand, 5
+            dp[i][j] = best
+            back[i][j] = op
+    pairs = []
+    i, j = n, m
+    while i or j:
+        op = back[i][j]
+        if op == 1 or (op == 0 and i and j):
+            pairs.append((i - 1, j - 1, 1))
+            i, j = i - 1, j - 1
+        elif op == 2:
+            pairs.append((i - 1, None, 2))
+            pairs.append((i - 2, j - 1, 2))
+            i, j = i - 2, j - 1
+        elif op == 3:
+            pairs.append((None, j - 1, 3))
+            pairs.append((i - 1, j - 2, 3))
+            i, j = i - 1, j - 2
+        elif op == 4 or (op == 0 and i):
+            pairs.append((i - 1, None, 4))
+            i -= 1
+        else:
+            pairs.append((None, j - 1, 5))
+            j -= 1
+    pairs.reverse()
+    return pairs
+
+
+def _review_pair_blocks(src_texts, tr_texts, src_heading, tr_heading, tr_extra):
+    """Two passes: the median-length ratio first, then the median ratio of the 1:1 pairs."""
+
+    def median(values):
+        values = sorted(values)
+        if not values:
+            return 0.0
+        mid = len(values) // 2
+        return float(values[mid]) if len(values) % 2 else (values[mid - 1] + values[mid]) / 2.0
+
+    ms = median([len(t) for t in src_texts])
+    mt = median([len(t) for t in tr_texts])
+    pairs = _review_align_blocks(
+        src_texts, tr_texts, src_heading, tr_heading, tr_extra, (mt / ms) if ms and mt else None
+    )
+    ratios = sorted(
+        len(tr_texts[j]) / len(src_texts[i])
+        for i, j, op in pairs
+        if op == 1 and len(src_texts[i]) >= 4 and len(tr_texts[j]) >= 4
+    )
+    if len(ratios) >= 3:
+        pairs = _review_align_blocks(
+            src_texts, tr_texts, src_heading, tr_heading, tr_extra, ratios[len(ratios) // 2]
+        )
+    return [(i, j) for i, j, _op in pairs]
+
+
 class SdlxliffReviewCoreMixin:
     """The widget-free half of SDLXLIFFReviewDialog (see the module docstring)."""
 
@@ -2827,6 +3080,7 @@ class SdlxliffReviewCoreMixin:
                 row_data["reason"] = reason
             except Exception:
                 continue
+        self._flag_review_row_structure(rows)
 
     def _apply_manual_green_override_to_piece(self, piece, reason=None, content_hash=None):
         if not isinstance(piece, dict):
@@ -4585,6 +4839,93 @@ class SdlxliffReviewCoreMixin:
             or self._heading_paragraph_tag_changed(source_tag, target_tag)
         )
 
+    def _pair_review_units(self, source_units, target_units, manual_editing=False):
+        """The review's row pairing (see ``_review_align_blocks``). Manual editing and recorded user
+        insertions keep ``_align_review_units``, whose rules follow the rendered editor."""
+        source_units = list(source_units or [])
+        target_units = list(target_units or [])
+        if manual_editing or any(unit.get("user_added") for unit in target_units):
+            return self._align_review_units(source_units, target_units)
+        # text outside every unit is no translation of a source unit: it goes in in document order
+        blocks = [unit for unit in target_units if unit.get("tag") != UNTAGGED_TEXT_TAG]
+        loose = [unit for unit in target_units if unit.get("tag") == UNTAGGED_TEXT_TAG]
+        src_texts = [str(unit.get("text") or "") for unit in source_units]
+        tr_texts = [str(unit.get("text") or "") for unit in blocks]
+        src_heading = [_review_is_heading(unit.get("tag")) for unit in source_units]
+        tr_heading = [_review_is_heading(unit.get("tag")) for unit in blocks]
+        repeat_of = _review_output_repeats(src_texts, src_heading, tr_texts, tr_heading)
+        tr_extra = [
+            repeat_of[j] is not None
+            or bool(unit.get("translator_note"))
+            or bool(_REVIEW_TRANSLATOR_NOTE_RE.match(tr_texts[j]))
+            for j, unit in enumerate(blocks)
+        ]
+        rows = []
+        pending = list(loose)
+
+        def _position(unit):
+            value = unit.get("index")
+            return value if isinstance(value, int) else -1
+
+        for i, j in _review_pair_blocks(src_texts, tr_texts, src_heading, tr_heading, tr_extra):
+            tgt = blocks[j] if j is not None else None
+            if tgt is not None:
+                while pending and _position(pending[0]) < _position(tgt):
+                    rows.append((None, pending.pop(0)))
+            rows.append((source_units[i] if i is not None else None, tgt))
+        rows.extend((None, unit) for unit in pending)
+        return rows
+
+    def _review_check_multiple_headers_enabled(self):
+        """The QA Scanner's "multiple headers" check (qa_scanner_settings.check_multiple_headers)."""
+        for cfg in (
+            getattr(getattr(self, "_context_parent", None), "config", None),
+            getattr(self, "_config", None),
+        ):
+            try:
+                settings = cfg.get("qa_scanner_settings") if isinstance(cfg, dict) else None
+                if isinstance(settings, dict) and "check_multiple_headers" in settings:
+                    return bool(settings.get("check_multiple_headers"))
+            except Exception:
+                continue
+        return True
+
+    def _flag_review_row_structure(self, rows):
+        """Flag the rows that hold the model's own structure faults, as the Rust review does:
+        an output block that repeats an earlier one ("repeated output: <its tag>", unless the
+        source repeats it too) and a header beyond the source's count ("multiple_headers_N_found").
+        Such rows are red. Returns True when a row was flagged."""
+        rows = list(rows or [])
+        blocks = [
+            index for index, row in enumerate(rows)
+            if row.get("target_tag") and row.get("target_tag") != UNTAGGED_TEXT_TAG
+            and str(row.get("target") or "").strip()
+        ]
+        sources = [
+            index for index, row in enumerate(rows)
+            if row.get("source_tag") and str(row.get("source") or "").strip()
+        ]
+        tr_texts = [str(rows[i].get("target") or "") for i in blocks]
+        tr_heading = [_review_is_heading(rows[i].get("target_tag")) for i in blocks]
+        src_texts = [str(rows[i].get("source") or "") for i in sources]
+        src_heading = [_review_is_heading(rows[i].get("source_tag")) for i in sources]
+        flags = {}
+        for j, earlier in enumerate(_review_output_repeats(src_texts, src_heading, tr_texts, tr_heading)):
+            if earlier is None:
+                continue
+            first = rows[blocks[earlier]]
+            label = str(first.get("target_tag_label") or first.get("target_tag") or "")
+            flags.setdefault(blocks[j], []).append(f"{REPEATED_OUTPUT_LABEL}: {label}".rstrip(": "))
+        headers = [i for i, heading in zip(blocks, tr_heading) if heading]
+        allowance = max(1, sum(1 for heading in src_heading if heading))
+        if len(headers) > allowance and self._review_check_multiple_headers_enabled():
+            for index in headers[allowance:]:
+                flags.setdefault(index, []).append(f"multiple_headers_{len(headers)}_found")
+        for index, row_flags in flags.items():
+            rows[index]["status"] = "red"
+            rows[index]["reason"] = "; ".join(row_flags)
+        return bool(flags)
+
     def _align_review_units(self, source_units, target_units):
         source_units = list(source_units or [])
         target_units = list(target_units or [])
@@ -5252,9 +5593,10 @@ class SdlxliffReviewCoreMixin:
                         )
                 else:
                     aligned_target_units = target_review_units
-                aligned_units = self._align_review_units(
+                aligned_units = self._pair_review_units(
                     source_review_units,
                     aligned_target_units,
+                    manual_editing=manual_editing,
                 )
             if manual_editing:
                 # Pressing Enter in the rendered editor can create a genuinely
@@ -5317,6 +5659,10 @@ class SdlxliffReviewCoreMixin:
                     "status": status,
                     "reason": reason,
                 })
+            # the model's repeats and extra headers are flagged on the rows that hold them
+            if self._flag_review_row_structure(rows):
+                red_count = sum(1 for row in rows if row.get("status") == "red")
+                yellow_count = sum(1 for row in rows if row.get("status") == "yellow")
             source_count = self._review_piece_non_empty_count(rows, "source")
             target_count = self._review_piece_non_empty_count(rows, "target")
             count_ratio = (target_count / source_count) if source_count else (1.0 if not target_count else 0.0)
@@ -6136,9 +6482,10 @@ class SdlxliffReviewCoreMixin:
         if source_tag and target_tag:
             return source_label if source_label == target_label else f"{source_label} -> {target_label}"
         elif source_tag:
-            return f"Empty({source_ordinal.group(1)})" if source_ordinal else "Empty"
+            # a one-sided row names its tag with its counter: Empty p(3), Added h2(2)
+            return f"Empty {source_label}"
         elif target_tag:
-            return f"Added({target_ordinal.group(1)})" if target_ordinal else f"+ {target_label}"
+            return f"Added {target_label}"
         return "-"
 
     @staticmethod

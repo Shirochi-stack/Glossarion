@@ -999,6 +999,84 @@ fn repeated_blocks(texts: &[String], heading: &[bool]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// For every source block, the earlier source block (within the last 12) it repeats: the same
+/// kind and the same letters, or nearly (80% shared letter pairs and a similar length). Source
+/// text (CJK above all) has no word breaks, so it is compared by letters; a body block needs
+/// `min_len` letters.
+fn repeated_source_blocks(texts: &[String], heading: &[bool], min_len: usize) -> Vec<Option<usize>> {
+    let letters: Vec<Vec<char>> = texts
+        .iter()
+        .map(|t| t.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect())
+        .collect();
+    let pairs = |l: &[char]| -> HashSet<(char, char)> { l.windows(2).map(|w| (w[0], w[1])).collect() };
+    (0..texts.len())
+        .map(|j| {
+            let l = &letters[j];
+            let is_heading = heading.get(j).copied().unwrap_or(false);
+            if l.is_empty() || (!is_heading && l.len() < min_len) {
+                return None;
+            }
+            (j.saturating_sub(12)..j).rev().find(|&k| {
+                if heading.get(k).copied().unwrap_or(false) != is_heading || letters[k].is_empty() {
+                    return false;
+                }
+                if letters[k] == *l {
+                    return true;
+                }
+                let (a, b) = (l.len() as f64, letters[k].len() as f64);
+                if a.min(b) / a.max(b) < 0.8 {
+                    return false;
+                }
+                let (pa, pb) = (pairs(l), pairs(&letters[k]));
+                let shared = pa.intersection(&pb).count() as f64;
+                shared / (pa.union(&pb).count() as f64).max(1.0) >= 0.8
+            })
+        })
+        .collect()
+}
+
+/// The size of every repeat group (a block and its repeats, 2 or more) of `repeat_of`, keyed by the
+/// group's first block.
+fn repeat_groups(repeat_of: &[Option<usize>]) -> Vec<(usize, Vec<usize>)> {
+    let root = |mut j: usize| {
+        while let Some(Some(k)) = repeat_of.get(j) {
+            j = *k;
+        }
+        j
+    };
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for j in 0..repeat_of.len() {
+        if repeat_of[j].is_none() {
+            continue;
+        }
+        let r = root(j);
+        match groups.iter_mut().find(|(g, _)| *g == r) {
+            Some((_, members)) => members.push(j),
+            None => groups.push((r, vec![j])),
+        }
+    }
+    groups
+}
+
+/// The QA Scanner's source check (`has_repeating_sentences`): each repeat group of the source
+/// accounts for one output repeat group of an equal or lower count, which then is the author's
+/// own repetition, not the model's — its blocks lose their repeat mark and pair with the source.
+fn drop_source_repeats(tr_repeat_of: &mut [Option<usize>], src_repeat_of: &[Option<usize>]) {
+    let mut source_counts: Vec<usize> = repeat_groups(src_repeat_of).iter().map(|(_, m)| m.len() + 1).collect();
+    source_counts.sort_unstable_by(|a, b| b.cmp(a));
+    let mut groups = repeat_groups(tr_repeat_of);
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    for (_, members) in groups {
+        let count = members.len() + 1;
+        if let Some(i) = source_counts.iter().position(|&s| s >= count) {
+            source_counts.remove(i);
+            for j in members {
+                tr_repeat_of[j] = None;
+            }
+        }
+    }
+}
+
 /// Banded DP paragraph aligner supporting 1:1, 2:1 (LLM merged split source lines),
 /// 1:2 (LLM split a long block), 1:0, and 0:1 alignments using length-ratio + proper-noun
 /// glossary anchor scoring.
@@ -1118,6 +1196,9 @@ fn align_paragraphs_with_ratio(
         })
         .collect();
 
+    let text_key = |s: &String| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let same_key: Vec<String> = src_paras.iter().map(text_key).collect();
+    let tr_key: Vec<String> = tr_paras.iter().map(text_key).collect();
     let pair_cost = |s_idx: &[usize], t_idx: &[usize]| -> f64 {
         let s_chars: usize = s_idx.iter().map(|&i| src_lens[i]).sum();
         let t_chars: usize = t_idx.iter().map(|&j| tr_lens[j]).sum();
@@ -1149,6 +1230,10 @@ fn align_paragraphs_with_ratio(
                     (Some(true), Some(true)) => cost -= 0.3,
                     (Some(a), Some(b)) if a != b => cost += 0.6,
                     _ => {}
+                }
+                // text the output kept as it is (an untranslated or copied line) anchors its pair
+                if !same_key[*si].is_empty() && Some(&same_key[*si]) == tr_key.get(*tj) {
+                    cost -= 0.75;
                 }
             }
             if let [a, b] = s_idx {
@@ -1479,7 +1564,19 @@ fn analyze_chapter_diff_with(
             segs.iter().filter(|s| !s.untagged).map(|s| is_heading_tag(&s.tag)).collect()
         };
         let (src_heading, tr_heading) = (heading_of(&src_segs), heading_of(&tr_segs));
-        let tr_repeat_of = repeated_blocks(&tr_paras, &tr_heading);
+        let mut tr_repeat_of = repeated_blocks(&tr_paras, &tr_heading);
+        // the author's own repeats are no model repeats: the scanner's length floor, scaled by this
+        // chapter's source/output length ratio (10-21 letters)
+        let letters = |paras: &[String]| -> usize {
+            paras.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum()
+        };
+        let min_len = (51 * letters(&src_paras) / letters(&tr_paras).max(1)).clamp(10, 21);
+        let src_repeat_of = repeated_source_blocks(
+            &src_paras,
+            if src_heading.len() == src_paras.len() { &src_heading } else { &[] },
+            min_len,
+        );
+        drop_source_repeats(&mut tr_repeat_of, &src_repeat_of);
         let tr_note = tr_paras.iter().map(|t| translator_note_re().is_match(t)).collect();
         AlignHints {
             tr_note,
@@ -2972,6 +3069,11 @@ mod tests {
                 body("<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>After a long while, he finally asked, \u{201c}Who are you waiting for?\u{201d}</p>"),
             ),
             (
+                "author refrain",
+                body("<p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>月亮啊月亮，请照亮我回家的路，照亮我回家的路。</p><p>她坐在角落里，一言不发，像是在等待什么人回来。</p><p>月亮啊月亮，请照亮我回家的路，照亮我回家的路。</p><p>良久，他才开口问道：“你在等谁？”</p>"),
+                body("<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>Oh moon, dear moon, light my way home, light my way home.</p><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>Oh moon, dear moon, light my way home, light my way home.</p><p>After a long while, he finally asked, \u{201c}Who are you waiting for?\u{201d}</p>"),
+            ),
+            (
                 "split paragraph",
                 body("<p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。她坐在角落里，一言不发，像是在等待什么人回来。良久，他才开口问道：你在等谁？</p><p>她没有回答。</p>"),
                 body("<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word, as if waiting for someone to come back. After a long while, he finally asked, \u{201c}Who are you waiting for?\u{201d}</p><p>She did not answer.</p>"),
@@ -3060,6 +3162,13 @@ mod tests {
                 "p(3) -> - [-] ",
                 "p(4) -> p(3) [3] After a long while, he final",
             ]),
+            ("author refrain", vec![
+                "p -> p [1] He pushed the door open. The",
+                "p(2) -> p(2) [2] Oh moon, dear moon, light my",
+                "p(3) -> p(3) [3] She sat in the corner withou",
+                "p(4) -> p(4) [4] Oh moon, dear moon, light my",
+                "p(5) -> p(5) [5] After a long while, he final",
+            ]),
             ("split paragraph", vec![
                 "p -> p [1-2] He pushed the door open. The",
                 "p(2) -> p(3) [3] She did not answer.",
@@ -3071,6 +3180,22 @@ mod tests {
             assert_eq!(name, want_name);
             assert_eq!(review_rows(src, tr), *want, "case {name}");
         }
+    }
+
+    #[test]
+    fn a_refrain_only_the_output_repeats_is_flagged() {
+        let (_, src, tr) = review_cases().into_iter().find(|c| c.0 == "author refrain").unwrap();
+        // the source says the line once and something else the second time
+        let src = src.replacen(
+            "<p>月亮啊月亮，请照亮我回家的路，照亮我回家的路。</p><p>良久",
+            "<p>远处传来几声犬吠，打破了夜的宁静，也打断了他的思绪。</p><p>良久",
+            1,
+        );
+        let rows = review_rows(&src, &tr);
+        assert!(rows.iter().any(|r| r.contains("repeated output \u{b6}2")), "{rows:#?}");
+        // with the source repeating it too, the same output is the author's refrain
+        let (_, src, tr) = review_cases().into_iter().find(|c| c.0 == "author refrain").unwrap();
+        assert!(!review_rows(&src, &tr).iter().any(|r| r.contains("repeated output")));
     }
 
     #[test]

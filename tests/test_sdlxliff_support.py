@@ -1671,9 +1671,12 @@ def test_sdlxliff_review_count_mismatch_promotes_top_skewed_row_to_yellow(tmp_pa
     assert piece["yellow_count"] == 1
     promoted = [row for row in piece["rows"] if row.get("reason", "").startswith("top translated-column skew")]
     assert len(promoted) == 1
-    assert promoted[0]["source"] == "결국 그들은 경고를 지켰다."
-    assert promoted[0]["status"] == "yellow"
-    assert piece["rows"][-1]["status"] == "red"
+    # owner fix 2026-12-21: rows pair like the Rust review (by length): the far too long paragraph
+    # fits no source unit, so it is the output-only (red) row and the skew lands on the last pair
+    assert [(row["source"][:2], row["status"]) for row in piece["rows"]] == [
+        ("그들", "green"), ("", "red"), ("결국", "green"), ("마지", "yellow")]
+    assert piece["rows"][1]["target"].startswith("In the end")
+    assert promoted[0]["source"] == "마지막 문장입니다."
 
 
 def test_sdlxliff_review_count_mismatch_always_promotes_highest_ratio_row(tmp_path):
@@ -2338,8 +2341,9 @@ def test_sdlxliff_review_build_uses_machine_translation_for_top_skew(tmp_path):
     promoted = [row for row in piece["rows"] if row.get("reason", "").startswith("top translated-column skew")]
     assert len(promoted) == 1
     assert promoted[0]["source"] == "Synthetic source alpha."
-    assert piece["rows"][1]["status"] == "green"
-    assert piece["rows"][2]["status"] == "red"
+    # owner fix 2026-12-21: rows pair like the Rust review: beta has no output, gamma pairs with gamma
+    assert piece["rows"][1]["status"] == "red"
+    assert piece["rows"][2]["status"] == "green"
 
 
 def test_sdlxliff_review_heading_to_paragraph_mismatch_is_yellow(tmp_path):
@@ -7719,8 +7723,8 @@ def test_sdlxliff_review_treats_div_u_source_blocks_as_paragraph_units(tmp_path)
 def test_sdlxliff_review_numbered_tag_label_text_uses_compact_empty_labels():
     assert SDLXLIFFReviewDialog._tag_label_text("p", "p", "p(2)", "p(2)") == "p(2)"
     assert SDLXLIFFReviewDialog._tag_label_text("h1", "h2", "h1", "h2") == "h1 -> h2"
-    assert SDLXLIFFReviewDialog._tag_label_text("p", "", "p(3)", "") == "Empty(3)"
-    assert SDLXLIFFReviewDialog._tag_label_text("", "p", "", "p(4)") == "Added(4)"
+    assert SDLXLIFFReviewDialog._tag_label_text("p", "", "p(3)", "") == "Empty p(3)"
+    assert SDLXLIFFReviewDialog._tag_label_text("", "p", "", "p(4)") == "Added p(4)"
     assert SDLXLIFFReviewDialog._tag_label_rich_text("p(2)") == 'p<span style="font-size: 8pt;">(2)</span>'
     assert SDLXLIFFReviewDialog._tag_label_rich_text("Empty(33)") == 'Empty<span style="font-size: 8pt;">(33)</span>'
 
