@@ -7,8 +7,8 @@ import { SdlxliffReviewModal } from "./SdlxliffReviewModal";
 const LEAKED =
   'Wait, em dash rule: no em dash unless genuine interruption. Better use comma. Let me redo: "Taking one day off, normal updates resume tomorrow!!!!" Actually I must output only the translated text. Let me give the final version with comma.';
 
-/** Chapter 386 "请假条" as the engine reviews it: the leaked reasoning sits outside any tag, and the
- * source <p> came back as an <h2> + <p> pair, so its row holds the chapter's 2nd header. */
+/** Chapter 386 "请假条" as the engine reviews it: h2 and p pair with their source units, the leaked
+ * reasoning sits outside any tag, and the model's repeat of the h2 + p are output-only rows. */
 const SUMMARY: SdlxliffPieceSummary = {
   index: 0,
   label: "386 请假条",
@@ -16,7 +16,7 @@ const SUMMARY: SdlxliffPieceSummary = {
   output_name: "response_386.html",
   progress_key: "386",
   status_color: "red",
-  red_count: 2,
+  red_count: 3,
   yellow_count: 0,
   purple_count: 0,
   source_count: 2,
@@ -71,12 +71,17 @@ const PIECE: SdlxliffPieceDetail = {
   notepad_html: "",
   notepad_text: `Leave Note\n\nTaking one day off — normal updates resume tomorrow!!!!\n\n${LEAKED}\n\nLeave Note\n\nTaking one day off, normal updates resume tomorrow!!!!`,
   rows: [
-    row(0, "h2", "h2", "请假条", "Leave Note\nTaking one day off — normal updates resume tomorrow!!!!", "green", ""),
-    row(1, "", "text", "", LEAKED, "red", "untagged text", [
+    row(0, "h2", "h2", "请假条", "Leave Note", "green", ""),
+    row(1, "p", "p", "请假一天，明天恢复正常更新！！！！", "Taking one day off — normal updates resume tomorrow!!!!", "green", ""),
+    row(2, "", "text", "", LEAKED, "red", "untagged text", [
       { id: "untagged-1", category: "untagged_text", label: "untagged text", token: "", expected: "" },
     ]),
-    row(2, "p", "h2(2)", "请假一天，明天恢复正常更新！！！！", "Leave Note\nTaking one day off, normal updates resume tomorrow!!!!", "red", "multiple_headers_2_found", [
-      { id: "file-2", category: "headers", label: "multiple_headers_2_found", token: "", expected: "" },
+    row(3, "", "h2(2)", "", "Leave Note", "red", "repeated output: ¶1; multiple_headers_2_found", [
+      { id: "repeat-2", category: "repeated_output", label: "repeated output", token: "¶1", expected: "" },
+      { id: "file-3", category: "headers", label: "multiple_headers_2_found", token: "", expected: "" },
+    ]),
+    row(4, "", "p(2)", "", "Taking one day off, normal updates resume tomorrow!!!!", "red", "repeated output: ¶2", [
+      { id: "repeat-4", category: "repeated_output", label: "repeated output", token: "¶2", expected: "" },
     ]),
   ],
 } as SdlxliffPieceDetail;
@@ -116,7 +121,7 @@ describe("SdlxliffReviewModal untagged text and HTML counter", () => {
       expect(screen.getByText("untagged text")).toBeTruthy();
       expect(screen.getByText(/this output text sits outside any tag/)).toBeTruthy();
       const counters = screen.getAllByTestId("sdl-html-counter").map((el) => el.textContent);
-      expect(counters).toEqual(["h2", "text", "p -> h2(2)"]);
+      expect(counters).toEqual(["h2", "p", "text", "Added(2)", "Added(2)"]);
     });
   }
 
@@ -124,7 +129,7 @@ describe("SdlxliffReviewModal untagged text and HTML counter", () => {
     await openIn("Notepad");
     const notice = await screen.findByTestId("sdl-notepad-untagged");
     expect(within(notice).getByText("untagged text")).toBeTruthy();
-    expect(within(notice).getByText("¶2 text")).toBeTruthy();
+    expect(within(notice).getByText("¶3 text")).toBeTruthy();
     const pad = screen.getAllByRole("textbox").find((el) => el.tagName === "TEXTAREA") as HTMLTextAreaElement;
     expect(pad.value).toContain(LEAKED);
     fireEvent.click(within(notice).getByText(LEAKED));
@@ -151,11 +156,12 @@ describe("SdlxliffReviewModal chapter list", () => {
     await screen.findAllByTestId("sdl-html-counter");
     const tags = screen.getAllByText("multiple_headers_2_found");
     expect(tags.length).toBeGreaterThan(0);
-    // the tag is on the p -> h2(2) row (¶3), which is flagged, and not on ¶1
+    // the tag is on the repeated h2 row (¶4), which is flagged, and not on ¶1
     const counters = screen.getAllByTestId("sdl-html-counter");
     const rowOf = (el: Element) => el.closest("[data-row-index]")!;
-    expect(tags.every((tag) => rowOf(tag).contains(counters[2]))).toBe(true);
+    expect(tags.every((tag) => rowOf(tag).contains(counters[3]))).toBe(true);
     expect(rowOf(counters[0]).textContent).not.toContain("multiple_headers");
-    expect(screen.getByText(/Flagged/).parentElement!.textContent).toContain("2");
+    expect(rowOf(counters[3]).textContent).toContain("repeated output");
+    expect(screen.getByText(/Flagged/).parentElement!.textContent).toContain("3");
   });
 });

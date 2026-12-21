@@ -84,6 +84,8 @@ pub struct QaParagraph {
 
 /// The issue label of an untagged text row (Rust, PySide6 and Flet show the same words).
 pub const UNTAGGED_TEXT_LABEL: &str = "untagged text";
+/// The issue label of an output block that repeats an earlier one (its token names that row).
+pub const REPEATED_OUTPUT_LABEL: &str = "repeated output";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QaDiffData {
@@ -434,11 +436,30 @@ fn push_untagged_runs(gap: &str, base: usize, out: &mut Vec<HtmlSegment>) {
     flush(&mut run, out);
 }
 
-/// Split an HTML chapter into review entries in document order: every non-empty
-/// `<p>/<h1-6>/<div>/<li>/<blockquote>` block plus every untagged text run between them.
-/// `<head>`, `<style>`, `<script>` and comments are skipped. A document with no block at all
+fn is_block_tag(name: &str) -> bool {
+    matches!(name, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "div" | "li" | "blockquote")
+}
+
+/// An opening `block` tag implicitly closes the open `top` (HTML: a new block ends an open `<p>` or
+/// heading, a new `<li>` ends an open `<li>`); otherwise it nests inside it.
+fn block_closes(top: &str, block: &str) -> bool {
+    matches!(top, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || (top == "li" && block == "li")
+}
+
+/// Split an HTML chapter into review entries in document order: every non-empty innermost
+/// `<p>/<h1-6>/<div>/<li>/<blockquote>` block plus every run of text outside such a block — a bare
+/// text node between blocks or after the last one, text in a wrapper such as `<span>`, `<td>` or
+/// `<section>`, and text a container block (a `<div>` around `<p>`s) holds next to its child
+/// blocks. Unclosed blocks end where the next block starts, so no text hides inside another
+/// entry. `<head>`, `<style>`, `<script>` and comments are skipped. A document with no block at all
 /// (plain text) yields only untagged runs; callers keep their plain-text handling for it.
 pub fn html_segments(raw: &str) -> Vec<HtmlSegment> {
+    struct Open {
+        name: String,
+        outer_start: usize,
+        inner_start: usize,
+        has_children: bool,
+    }
     let (body_start, body_end) = body_inner_re()
         .captures(raw)
         .and_then(|c| c.get(1))
@@ -454,28 +475,90 @@ pub fn html_segments(raw: &str) -> Vec<HtmlSegment> {
         masked.replace_range(s..e, &" ".repeat(e - s));
     }
     let mut out = Vec::new();
-    let mut prev = 0usize;
-    for cap in block_re().captures_iter(&masked) {
-        let (Some(outer), Some(inner)) = (cap.get(0), cap.get(1)) else { continue };
-        push_untagged_runs(&masked[prev..outer.start()], body_start + prev, &mut out);
-        prev = outer.end();
-        let text = clean_segment_text(inner.as_str());
-        if text.is_empty() {
+    let mut stack: Vec<Open> = Vec::new();
+    // start of the text not yet given to an entry
+    let mut ctx = 0usize;
+    let loose = |a: usize, b: usize, out: &mut Vec<HtmlSegment>| {
+        if b > a {
+            push_untagged_runs(&masked[a..b], body_start + a, out);
+        }
+    };
+    // close the top block at `end` (its inner end) / `outer_end`
+    let close_top = |stack: &mut Vec<Open>, ctx: usize, end: usize, outer_end: usize, out: &mut Vec<HtmlSegment>| {
+        let Some(top) = stack.pop() else { return };
+        if top.has_children {
+            // a container: what it holds after its last child block is loose text
+            loose(ctx.max(top.inner_start), end, out);
+            return;
+        }
+        let text = clean_segment_text(&masked[top.inner_start..end]);
+        if !text.is_empty() {
+            out.push(HtmlSegment {
+                tag: top.name,
+                untagged: false,
+                text,
+                inner: (body_start + top.inner_start, body_start + end),
+                outer: (body_start + top.outer_start, body_start + outer_end),
+            });
+        }
+    };
+    for m in tag_strip_re().find_iter(&masked) {
+        let tag = m.as_str();
+        let Some(cap) = tag_name_re().captures(tag) else { continue };
+        let name = cap[1].to_ascii_lowercase();
+        if !is_block_tag(&name) {
             continue;
         }
-        let tag = tag_name_re()
-            .captures(outer.as_str())
-            .map(|c| c[1].to_ascii_lowercase())
-            .unwrap_or_default();
-        out.push(HtmlSegment {
-            tag,
-            untagged: false,
-            text,
-            inner: (body_start + inner.start(), body_start + inner.end()),
-            outer: (body_start + outer.start(), body_start + outer.end()),
-        });
+        let closing = tag.starts_with("</");
+        if closing {
+            let Some(idx) = stack.iter().rposition(|o| o.name == name) else {
+                // a stray end tag: a boundary only outside every block
+                if stack.is_empty() {
+                    loose(ctx, m.start(), &mut out);
+                    ctx = m.end();
+                }
+                continue;
+            };
+            // blocks left open inside it end here
+            while stack.len() > idx + 1 {
+                close_top(&mut stack, ctx, m.start(), m.start(), &mut out);
+                ctx = m.start();
+            }
+            close_top(&mut stack, ctx, m.start(), m.end(), &mut out);
+            ctx = m.end();
+            continue;
+        }
+        if tag.ends_with("/>") {
+            // a self-closed block holds no text; it still ends a run
+            if stack.last().map_or(true, |o| o.has_children) {
+                loose(ctx, m.start(), &mut out);
+                ctx = m.end();
+            }
+            continue;
+        }
+        // an opening block tag
+        while stack.last().is_some_and(|top| block_closes(&top.name, &name)) {
+            close_top(&mut stack, ctx, m.start(), m.start(), &mut out);
+            ctx = m.start();
+        }
+        match stack.last_mut() {
+            None => loose(ctx, m.start(), &mut out),
+            Some(top) if top.has_children => loose(ctx, m.start(), &mut out),
+            Some(top) => {
+                // the first child block: what the container held before it is loose text
+                loose(top.inner_start, m.start(), &mut out);
+                top.has_children = true;
+            }
+        }
+        stack.push(Open { name, outer_start: m.start(), inner_start: m.end(), has_children: false });
+        ctx = m.end();
     }
-    push_untagged_runs(&masked[prev..], body_start + prev, &mut out);
+    let end = masked.len();
+    while !stack.is_empty() {
+        close_top(&mut stack, ctx, end, end, &mut out);
+        ctx = end;
+    }
+    loose(ctx, end, &mut out);
     out
 }
 
@@ -851,6 +934,71 @@ impl AlignedRow {
     }
 }
 
+/// What the review knows about the blocks beyond their text: which are headings, which output
+/// blocks repeat an earlier output block (the model wrote a passage twice), and which are a
+/// translator's note (no source unit of their own).
+struct AlignHints {
+    src_heading: Vec<bool>,
+    tr_heading: Vec<bool>,
+    /// the earlier output block (0-based) this one repeats
+    tr_repeat_of: Vec<Option<usize>>,
+    tr_note: Vec<bool>,
+}
+
+impl AlignHints {
+    /// An output block that belongs to no source unit (a repeat or a translator's note).
+    fn tr_extra(&self, j: usize) -> bool {
+        self.tr_repeat_of.get(j).is_some_and(|r| r.is_some()) || self.tr_note.get(j).copied().unwrap_or(false)
+    }
+}
+
+fn translator_note_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*[(\[（【]?\s*(?:translator'?s?(?:\s*notes?)?|translation\s*notes?|editor'?s?\s*notes?|tl\s*notes?|t/n|tn)\s*[:：)\]）】-]")
+            .unwrap()
+    })
+}
+
+fn repeat_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect()
+}
+
+/// For every output block, the earlier block (within the last 12) it repeats: the same kind
+/// (heading or not) and the same words, or nearly (80% shared words and a similar length). Short
+/// body lines ("Yes.") repeat legitimately in dialogue, so a body block needs 6+ words.
+fn repeated_blocks(texts: &[String], heading: &[bool]) -> Vec<Option<usize>> {
+    let words: Vec<Vec<String>> = texts.iter().map(|t| repeat_words(t)).collect();
+    (0..texts.len())
+        .map(|j| {
+            let w = &words[j];
+            let is_heading = heading.get(j).copied().unwrap_or(false);
+            if w.is_empty() || (!is_heading && w.len() < 6) {
+                return None;
+            }
+            (j.saturating_sub(12)..j).rev().find(|&k| {
+                if heading.get(k).copied().unwrap_or(false) != is_heading || words[k].is_empty() {
+                    return false;
+                }
+                if words[k] == *w {
+                    return true;
+                }
+                let (a, b) = (w.len() as f64, words[k].len() as f64);
+                if a.min(b) / a.max(b) < 0.8 {
+                    return false;
+                }
+                let sa: HashSet<&String> = w.iter().collect();
+                let sb: HashSet<&String> = words[k].iter().collect();
+                let shared = sa.intersection(&sb).count() as f64;
+                shared / (sa.union(&sb).count() as f64).max(1.0) >= 0.8
+            })
+        })
+        .collect()
+}
+
 /// Banded DP paragraph aligner supporting 1:1, 2:1 (LLM merged split source lines),
 /// 1:2 (LLM split a long block), 1:0, and 0:1 alignments using length-ratio + proper-noun
 /// glossary anchor scoring.
@@ -858,6 +1006,48 @@ fn align_paragraphs(
     src_paras: &[String],
     tr_paras: &[String],
     anchor_terms: &[&GlossaryTerm],
+    hints: Option<&AlignHints>,
+) -> Vec<AlignedRow> {
+    if hints.is_none() {
+        return align_paragraphs_with_ratio(src_paras, tr_paras, anchor_terms, hints, None);
+    }
+    // The review: the chapter-wide length ratio is skewed by a dropped or an added passage, so
+    // start from the ratio of the median lengths, then align again with the median ratio of the
+    // 1:1 pairs the first pass found.
+    let median_len = |paras: &[String]| -> f64 {
+        let mut lens: Vec<usize> = paras.iter().map(|p| p.chars().count()).collect();
+        lens.sort_unstable();
+        match lens.len() {
+            0 => 0.0,
+            n if n % 2 == 1 => lens[n / 2] as f64,
+            n => (lens[n / 2 - 1] + lens[n / 2]) as f64 / 2.0,
+        }
+    };
+    let (ms, mt) = (median_len(src_paras), median_len(tr_paras));
+    let first = (ms > 0.0 && mt > 0.0).then(|| mt / ms);
+    let rows = align_paragraphs_with_ratio(src_paras, tr_paras, anchor_terms, hints, first);
+    let mut ratios: Vec<f64> = rows
+        .iter()
+        .filter(|r| r.src_start > 0 && r.src_start == r.src_end && r.tr_start > 0 && r.tr_start == r.tr_end)
+        .filter_map(|r| {
+            let (s, t) = (r.source.chars().count(), r.translation.chars().count());
+            (s >= 4 && t >= 4).then(|| t as f64 / s as f64)
+        })
+        .collect();
+    if ratios.len() < 3 {
+        return rows;
+    }
+    ratios.sort_by(|a, b| a.total_cmp(b));
+    let median = ratios[ratios.len() / 2];
+    align_paragraphs_with_ratio(src_paras, tr_paras, anchor_terms, hints, Some(median))
+}
+
+fn align_paragraphs_with_ratio(
+    src_paras: &[String],
+    tr_paras: &[String],
+    anchor_terms: &[&GlossaryTerm],
+    hints: Option<&AlignHints>,
+    ratio_override: Option<f64>,
 ) -> Vec<AlignedRow> {
     let n = src_paras.len();
     let m = tr_paras.len();
@@ -897,7 +1087,7 @@ fn align_paragraphs(
     let tr_lens: Vec<usize> = tr_paras.iter().map(|t| t.chars().count()).collect();
     let total_src: usize = src_lens.iter().sum::<usize>().max(1);
     let total_tr: usize = tr_lens.iter().sum::<usize>().max(1);
-    let ratio = (total_tr as f64 / total_src as f64).clamp(0.4, 8.0);
+    let ratio = ratio_override.unwrap_or(total_tr as f64 / total_src as f64).clamp(0.4, 8.0);
 
     // Precompute anchor term sets per source & translated paragraph for fast O(1) overlap checks.
     let src_anchors: Vec<Vec<usize>> = src_paras
@@ -949,7 +1139,39 @@ fn align_paragraphs(
         }
         cost -= (shared as f64) * 0.75;
         cost += (missed as f64) * 0.18;
+        if let Some(h) = hints {
+            let src_h = |i: usize| h.src_heading.get(i).copied();
+            let tr_h = |j: usize| h.tr_heading.get(j).copied();
+            // a heading pairs with a heading; a heading and a paragraph merged into one row hide
+            // one inside the other
+            if let ([si], [tj]) = (s_idx, t_idx) {
+                match (src_h(*si), tr_h(*tj)) {
+                    (Some(true), Some(true)) => cost -= 0.3,
+                    (Some(a), Some(b)) if a != b => cost += 0.6,
+                    _ => {}
+                }
+            }
+            if let [a, b] = s_idx {
+                if src_h(*a).is_some() && src_h(*a) != src_h(*b) {
+                    cost += 1.5;
+                }
+            }
+            if let [a, b] = t_idx {
+                if tr_h(*a).is_some() && tr_h(*a) != tr_h(*b) {
+                    cost += 1.5;
+                }
+            }
+            // a repeated passage or a translator's note belongs to no source unit
+            cost += 0.9 * t_idx.iter().filter(|&&j| h.tr_extra(j)).count() as f64;
+        }
         cost
+    };
+    let extra_cost = |j: usize| -> f64 {
+        if hints.is_some_and(|h| h.tr_extra(j)) {
+            0.6
+        } else {
+            1.35
+        }
     };
 
     // Band width wide enough to handle real chapter drift without O(n*m) explosion.
@@ -1025,7 +1247,7 @@ fn align_paragraphs(
             if j >= 1 && in_band(i, j - 1) {
                 let prev = dp[i * cols + (j - 1)];
                 if prev < inf * 0.5 {
-                    let cand = prev + 1.35;
+                    let cand = prev + extra_cost(j - 1);
                     if cand < best {
                         best = cand;
                         best_op = 5;
@@ -1251,7 +1473,22 @@ fn analyze_chapter_diff_with(
         })
         .collect();
 
-    let block_rows = align_paragraphs(&src_paras, &tr_paras, &anchor_terms);
+    // The review pairs headings with headings and keeps a repeated passage out of the source rows.
+    let hints = review.then(|| {
+        let heading_of = |segs: &[HtmlSegment]| -> Vec<bool> {
+            segs.iter().filter(|s| !s.untagged).map(|s| is_heading_tag(&s.tag)).collect()
+        };
+        let (src_heading, tr_heading) = (heading_of(&src_segs), heading_of(&tr_segs));
+        let tr_repeat_of = repeated_blocks(&tr_paras, &tr_heading);
+        let tr_note = tr_paras.iter().map(|t| translator_note_re().is_match(t)).collect();
+        AlignHints {
+            tr_note,
+            src_heading: if src_heading.len() == src_paras.len() { src_heading } else { Vec::new() },
+            tr_heading: if tr_heading.len() == tr_paras.len() { tr_heading } else { Vec::new() },
+            tr_repeat_of,
+        }
+    });
+    let block_rows = align_paragraphs(&src_paras, &tr_paras, &anchor_terms, hints.as_ref());
 
     // Put each untagged translated text run in as its own row, in document order, and turn the
     // rows' translated block numbers into segment numbers (what `apply_paragraph_fix_range` and
@@ -1323,6 +1560,30 @@ fn analyze_chapter_diff_with(
                 .iter()
                 .any(|(tn, tl, ts)| term_matches_text(term, tn, tl, ts))
         })
+        .collect();
+
+    // the output blocks (0-based) each row holds, and the row (0-based) each block sits in
+    let row_blocks: Vec<Vec<usize>> = aligned
+        .iter()
+        .map(|row| {
+            if row.tr_start == 0 {
+                return Vec::new();
+            }
+            (row.tr_start..=row.tr_end.max(row.tr_start))
+                .filter_map(|seg| {
+                    if tr_block_seg.is_empty() {
+                        Some(seg - 1)
+                    } else {
+                        tr_block_seg.iter().position(|&s| s == seg)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let block_row: HashMap<usize, usize> = row_blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(r, blocks)| blocks.iter().map(move |&b| (b, r)))
         .collect();
 
     let mut paragraphs = Vec::with_capacity(aligned.len());
@@ -1512,6 +1773,27 @@ fn analyze_chapter_diff_with(
                 severity: "high".into(),
                 reason: "Text outside any paragraph or heading tag".into(),
             });
+        }
+
+        // 4c. The review: an output block that repeats an earlier one (the model wrote it twice)
+        if let Some(h) = hints.as_ref() {
+            let earlier = row_blocks[r_idx]
+                .iter()
+                .find_map(|&b| h.tr_repeat_of.get(b).copied().flatten());
+            if let Some(k) = earlier {
+                issue_seq += 1;
+                let first_row = block_row.get(&k).map(|r| format!("¶{}", r + 1)).unwrap_or_default();
+                p_issues.push(QaIssue {
+                    id: format!("repeat-{issue_seq}"),
+                    paragraph: para_num,
+                    category: "repeated_output".into(),
+                    label: REPEATED_OUTPUT_LABEL.into(),
+                    token: first_row,
+                    expected: String::new(),
+                    severity: "high".into(),
+                    reason: "The output repeats an earlier passage".into(),
+                });
+            }
         }
 
         all_issues.extend(p_issues.clone());
@@ -2636,23 +2918,189 @@ mod tests {
         let html = leaked_translation(("", ""));
         let opts = QaScanOptions { checks: Some(checks::QaCheckSettings::default()), ..Default::default() };
         let d = analyze_chapter_review("386", "386.html", LEAKED_SOURCE, &html, &[], &opts);
-        // Rust's own rows: h2 + p together, the untagged text, then the source <p> as h2(2) + p(2)
+        // h2 and p pair with their source units; the repeated h2 + p are output-only rows
         let rows: Vec<(&str, &str)> =
             d.paragraphs.iter().map(|p| (p.source_tag_label.as_str(), p.target_tag_label.as_str())).collect();
-        assert_eq!(rows, vec![("h2", "h2"), ("", "text"), ("p", "h2(2)")]);
+        assert_eq!(rows, vec![("h2", "h2"), ("p", "p"), ("", "text"), ("", "h2(2)"), ("", "p(2)")]);
         // "2 headers found" sits on the row holding the 2nd header, not on the first row
         let headers = |i: usize| d.paragraphs[i].issues.iter().any(|x| x.label == "multiple_headers_2_found");
         assert!(d.issues.iter().any(|x| x.label == "multiple_headers_2_found"), "{:?}", d.issues);
-        assert!(headers(2), "{:?}", d.paragraphs[2].issues);
-        assert!(!headers(0) && !headers(1));
+        assert!(headers(3), "{:?}", d.paragraphs[3].issues);
+        assert!(!headers(0) && !headers(1) && !headers(2) && !headers(4));
+        // the repeats name the rows they repeat
+        let repeat = |i: usize| d.paragraphs[i].issues.iter().find(|x| x.category == "repeated_output").map(|x| x.token.clone());
+        assert_eq!((repeat(3), repeat(4)), (Some("\u{b6}1".to_string()), Some("\u{b6}2".to_string())));
+        assert_eq!((repeat(0), repeat(1)), (None, None));
         // the review counter of the chapter list: 2 source units -> 5 output units
         assert_eq!((d.source_unit_count, d.target_unit_count), (2, 5));
         assert_eq!(review_source_unit_count(LEAKED_SOURCE), 2);
         assert_eq!(review_target_unit_count(&html), 5);
-        // the QA Studio diff has the same rows and keeps the issue on its first row
+        // the QA Studio diff keeps its own pairing and the issue on its first row
         let qa = analyze_chapter_diff("386", "386.html", LEAKED_SOURCE, &html, &[], &opts);
-        assert_eq!(qa.paragraphs.len(), d.paragraphs.len());
+        assert!(!qa.issues.iter().any(|x| x.category == "repeated_output"));
         assert!(qa.paragraphs[0].issues.iter().any(|x| x.label == "multiple_headers_2_found"));
+    }
+
+    /// The review pairing cases (source, output) used by the tests below and the case dump.
+    fn review_cases() -> Vec<(&'static str, String, String)> {
+        let body = |s: &str| format!("<html><body>{s}</body></html>");
+        vec![
+            ("386", LEAKED_SOURCE.to_string(), leaked_translation(("", ""))),
+            (
+                "repeated header mid-chapter",
+                body("<h1>第一章 归来</h1><p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发，像是在等待什么人回来。</p><p>良久，他才开口问道：你在等谁？</p>"),
+                body("<h1>Chapter 1: Return</h1><p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><h1>Chapter 1: Return</h1><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>After a long while, he finally asked, \u{201c}Who are you waiting for?\u{201d}</p>"),
+            ),
+            (
+                "untagged text at start and end",
+                body("<p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发。</p>"),
+                body("Sure, here is the translation of the chapter:\n<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word.</p>\nI hope this helps! Let me know if you need anything else."),
+            ),
+            (
+                "hidden text in containers",
+                body("<p>他推开门，屋里一片漆黑。</p><p>她坐在角落里，一言不发。</p><p>良久，他才开口。</p>"),
+                body("<div class=\"chapter\"><p>He pushed the door open. The room was pitch dark.</p>Note: I kept the names unchanged.<p>She sat in the corner without a word.</p></div><p>After a long while, he spoke.<p>(Translator: this line was unclear.)</p><table><tr><td>Hidden cell text here</td></tr></table>"),
+            ),
+            (
+                "extra paragraph",
+                body("<p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发，像是在等待什么人回来。</p><p>良久，他才开口问道：你在等谁？</p>"),
+                body("<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>(Translator's note: the original uses a pun on the word for moon here.)</p><p>After a long while, he finally asked, \u{201c}Who are you waiting for?\u{201d}</p>"),
+            ),
+            (
+                "missing paragraph",
+                body("<p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。</p><p>她坐在角落里，一言不发，像是在等待什么人回来。</p><p>窗外的风吹得树叶沙沙作响，远处传来几声犬吠，街灯一盏接一盏地熄灭，整座城市仿佛都沉入了梦乡，只剩下这间屋子里的两个人还醒着。</p><p>良久，他才开口问道：“你在等谁？”</p>"),
+                body("<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word, as if waiting for someone to come back.</p><p>After a long while, he finally asked, \u{201c}Who are you waiting for?\u{201d}</p>"),
+            ),
+            (
+                "split paragraph",
+                body("<p>他推开门，屋里一片漆黑，只有窗外的月光洒在地板上。她坐在角落里，一言不发，像是在等待什么人回来。良久，他才开口问道：你在等谁？</p><p>她没有回答。</p>"),
+                body("<p>He pushed the door open. The room was pitch dark, only the moonlight from the window spilling across the floor.</p><p>She sat in the corner without a word, as if waiting for someone to come back. After a long while, he finally asked, \u{201c}Who are you waiting for?\u{201d}</p><p>She did not answer.</p>"),
+            ),
+        ]
+    }
+
+    fn review_rows(src: &str, tr: &str) -> Vec<String> {
+        let opts = QaScanOptions { checks: Some(checks::QaCheckSettings::default()), ..Default::default() };
+        analyze_chapter_review("c", "c.html", src, tr, &[], &opts)
+            .paragraphs
+            .iter()
+            .map(|p| {
+                let mut issues: Vec<String> = p
+                    .issues
+                    .iter()
+                    .filter(|i| matches!(i.category.as_str(), "headers" | "untagged_text" | "repeated_output"))
+                    .map(|i| if i.token.is_empty() { i.label.clone() } else { format!("{} {}", i.label, i.token) })
+                    .collect();
+                issues.dedup();
+                let tr: String = p.translation.chars().take(28).collect();
+                format!(
+                    "{} -> {} [{}] {}{}",
+                    if p.source_tag_label.is_empty() { "-" } else { &p.source_tag_label },
+                    if p.target_tag_label.is_empty() { "-" } else { &p.target_tag_label },
+                    if p.tr_index == 0 { "-".to_string() } else if p.tr_end > p.tr_index { format!("{}-{}", p.tr_index, p.tr_end) } else { p.tr_index.to_string() },
+                    tr.replace('\n', " / "),
+                    if issues.is_empty() { String::new() } else { format!("  <{}>", issues.join("; ")) },
+                )
+            })
+            .collect()
+    }
+
+    /// `cargo test -p glossarion-qa dump_review_cases -- --ignored --nocapture` prints the rows.
+    #[test]
+    #[ignore]
+    fn dump_review_cases() {
+        for (name, src, tr) in review_cases() {
+            println!("== {name}");
+            for r in review_rows(&src, &tr) {
+                println!("   {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn review_pairing_cases() {
+        let expected: Vec<(&str, Vec<&str>)> = vec![
+            ("386", vec![
+                "h2 -> h2 [1] Leave Note",
+                "p -> p [2] Taking one day off \u{2014} normal ",
+                "- -> text [3] Wait, em dash rule: no em da  <untagged text>",
+                "- -> h2(2) [4] Leave Note  <repeated output \u{b6}1; multiple_headers_2_found>",
+                "- -> p(2) [5] Taking one day off, normal u  <repeated output \u{b6}2>",
+            ]),
+            ("repeated header mid-chapter", vec![
+                "h1 -> h1 [1] Chapter 1: Return",
+                "p -> p [2] He pushed the door open. The",
+                "- -> h1(2) [3] Chapter 1: Return  <repeated output \u{b6}1; multiple_headers_2_found>",
+                "p(2) -> p(2) [4] She sat in the corner withou",
+                "p(3) -> p(3) [5] After a long while, he final",
+            ]),
+            ("untagged text at start and end", vec![
+                "- -> text [1] Sure, here is the translatio  <untagged text>",
+                "p -> p [2] He pushed the door open. The",
+                "p(2) -> p(2) [3] She sat in the corner withou",
+                "- -> text(2) [4] I hope this helps! Let me kn  <untagged text>",
+            ]),
+            ("hidden text in containers", vec![
+                "p -> p [1] He pushed the door open. The",
+                "- -> text [2] Note: I kept the names uncha  <untagged text>",
+                "p(2) -> p(2) [3] She sat in the corner withou",
+                "p(3) -> p(3) [4] After a long while, he spoke",
+                "- -> p(4) [5] (Translator: this line was u",
+                "- -> text(2) [6] Hidden cell text here  <untagged text>",
+            ]),
+            ("extra paragraph", vec![
+                "p -> p [1] He pushed the door open. The",
+                "p(2) -> p(2) [2] She sat in the corner withou",
+                "- -> p(3) [3] (Translator's note: the orig",
+                "p(3) -> p(4) [4] After a long while, he final",
+            ]),
+            ("missing paragraph", vec![
+                "p -> p [1] He pushed the door open. The",
+                "p(2) -> p(2) [2] She sat in the corner withou",
+                "p(3) -> - [-] ",
+                "p(4) -> p(3) [3] After a long while, he final",
+            ]),
+            ("split paragraph", vec![
+                "p -> p [1-2] He pushed the door open. The",
+                "p(2) -> p(3) [3] She did not answer.",
+            ]),
+        ];
+        let cases = review_cases();
+        assert_eq!(cases.len(), expected.len());
+        for ((name, src, tr), (want_name, want)) in cases.iter().zip(&expected) {
+            assert_eq!(name, want_name);
+            assert_eq!(review_rows(src, tr), *want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn html_segments_never_hide_text_inside_another_entry() {
+        let texts = |html: &str| -> Vec<(String, String)> {
+            html_segments(html).into_iter().map(|s| (if s.untagged { "text".into() } else { s.tag }, s.text)).collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // a <div> around <p>s: the blocks are the <p>s, the div's own text is untagged
+        assert_eq!(
+            texts("<div><p>A</p>loose<p>B</p>tail</div>"),
+            vec![pair("p", "A"), pair("text", "loose"), pair("p", "B"), pair("text", "tail")]
+        );
+        assert_eq!(texts("<div>lead<p>A</p></div>"), vec![pair("text", "lead"), pair("p", "A")]);
+        // an unclosed <p> ends where the next block starts
+        assert_eq!(texts("<p>A<p>B</p>"), vec![pair("p", "A"), pair("p", "B")]);
+        assert_eq!(texts("<h2>T<p>B</p>"), vec![pair("h2", "T"), pair("p", "B")]);
+        assert_eq!(texts("<ul><li>a<li>b</ul>"), vec![pair("li", "a"), pair("li", "b")]);
+        // text after the last block, in table cells and in <section>
+        assert_eq!(
+            texts("<p>A</p><table><tr><td>c1</td><td>c2</td></tr></table><section>s</section>end"),
+            vec![pair("p", "A"), pair("text", "c1"), pair("text", "c2"), pair("text", "s"), pair("text", "end")]
+        );
+        // a plain <div> is still one block; a stray end tag hides nothing
+        assert_eq!(texts("<div>x</div></p>y"), vec![pair("div", "x"), pair("text", "y")]);
+        // block ranges still cover exactly their inner HTML
+        let html = "<div><p>A <b>b</b></p></div>";
+        let s = &html_segments(html)[0];
+        assert_eq!(&html[s.inner.0..s.inner.1], "A <b>b</b>");
+        assert_eq!(&html[s.outer.0..s.outer.1], "<p>A <b>b</b></p>");
     }
 
     #[test]
