@@ -2924,6 +2924,13 @@ def test_real_async_snapshot_and_rpgmaker_scan(tmp_path, monkeypatch):
     assert zipped.error is None and zipped.game_dir.startswith(str(tmp_path / "work"))
     assert os.path.isfile(os.path.join(zipped.game_dir, "www", "data", "System.json"))
     assert rm.scan_game(str(tmp_path / "Inbox"), "").version in ("mv", "")  # the shallowest game root
+    # dialogue a plugin keeps outside www/data counts too
+    before = sum(len(v) for v in handler.extract_all(str(game), lambda *_a: None)[2].values())
+    (game / "www" / "scenario").mkdir()
+    (game / "www" / "scenario" / "Story.json").write_text(json.dumps(
+        {"序章": [{"code": 401, "indent": 0, "parameters": ["おはよう。"]}, {"code": 0, "indent": 0, "parameters": []}]}),
+        encoding="utf-8")
+    assert f"{before + 1} string" in rm.scan_game(str(game), "").summary
 
 
 def test_real_resolve_qa_preflight_and_job_on_a_fixture_workspace(tmp_path):

@@ -7027,7 +7027,7 @@ impl JobEngine {
     }
 
     pub fn submit_rpgmaker_job(&self, folder: String) -> Result<JobInfo> {
-        let files = crate::rpgmaker::discover_rpg_json_files(Path::new(&folder))?;
+        let (files, references) = crate::rpgmaker::discover_rpg_files(Path::new(&folder))?;
         if files.is_empty() {
             return Err(anyhow!("No RPG Maker JSON files found in {folder}"));
         }
@@ -7101,12 +7101,23 @@ impl JobEngine {
                     if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let raw = std::fs::read_to_string(file)?;
-                    let mut doc: Value = serde_json::from_str(&raw)?;
-                    let slots = crate::rpgmaker::extract_rpg_strings(&doc);
+                    // `Actors.json`, or the path from the game folder: `scenario/Scenario.json`
+                    let name = file.output.clone();
+                    let out_path = out_dir.join(&name);
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let (mut doc, before, after) = match file.read() {
+                        Ok(parts) => parts,
+                        Err(e) => {
+                            failed_files += 1;
+                            engine.bus.log_stage(&jid, "", "translate", "error", "rpg_error", format!("❌ {name}: could not be read: {e}"), None);
+                            continue;
+                        }
+                    };
+                    let slots = crate::rpgmaker::extract_rpg_file_strings(file, &doc, &references);
                     if slots.is_empty() {
-                        let _ = std::fs::write(out_dir.join(&name), raw);
+                        let _ = std::fs::copy(&file.path, &out_path);
                         continue;
                     }
                     let texts: Vec<String> = slots.iter().map(|s| s.original.clone()).collect();
@@ -7183,7 +7194,7 @@ impl JobEngine {
                         failed_files += 1;
                     }
                     let applied = crate::rpgmaker::apply_rpg_translations(&mut doc, &translated_map);
-                    let _ = atomic_write(&out_dir.join(&name), serde_json::to_string_pretty(&doc)?);
+                    let _ = atomic_write(&out_path, file.render(&doc, &before, &after)?);
                     engine.bus.log_stage(&jid, "", "translate", "info", "rpg_done", format!("💾 [{}/{}] Saved {name} ({applied}/{} strings)", idx + 1, files.len(), slots.len()), None);
                     let done = idx + 1;
                     let pct = (done as f64 / files.len().max(1) as f64) * 100.0;

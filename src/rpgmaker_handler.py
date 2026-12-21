@@ -24,6 +24,9 @@ _CHOICE_CODE = 102           # Show Choices
 _COND_CODE = 111             # Conditional Branch
 _NAME_CODE = 320             # Change Name (rare)
 _NICKNAME_CODE = 324         # Change Nickname
+_PROFILE_CODE = 325          # Change Profile
+_PLUGIN_MV_CODE = 356        # Plugin Command (MV): one "Command arg arg" line
+_PLUGIN_MZ_CODE = 357        # Plugin Command (MZ): [plugin, command, label, args]
 
 # Data files that contain translatable fields
 _DB_FILES = [
@@ -38,6 +41,8 @@ _TRANSLATABLE_FIELDS = ["name", "description", "message1", "message2",
 
 # System.json specific translatable paths
 _SYSTEM_FIELDS = ["gameTitle"]
+# Name lists of System.json the engine itself shows (Equip screen, skill command names)
+_SYSTEM_NAME_LISTS = ["equipTypes", "skillTypes"]
 _SYSTEM_TERMS_FIELDS = [
     "basic", "commands", "params", "messages"
 ]
@@ -132,11 +137,142 @@ def _is_translatable(text: str) -> bool:
     return True
 
 
-def _extract_event_strings(commands: list) -> List[Tuple[str, str]]:
+# ------------------------------------------------------------
+# Which plugin text is shown to the player
+# ------------------------------------------------------------
+# Plugin command arguments (codes 356 / 357) and plugin parameters mix display text with file
+# names, scenario ids, switch names and script code. Translating one of those breaks the game,
+# so a string is only taken when its parameter name or the string itself says it is text.
+
+# Chinese / Japanese / Korean letters
+_HAS_CJK = re.compile(
+    r'[\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u3400-\u9FFF\uAC00-\uD7AF\uFF66-\uFF9F]')
+
+# Words of a parameter name ("messageText", "Help_Text"). The last one decides: "eventText" is
+# text, "textFile" a file.
+_DISPLAY_WORDS = frozenset(
+    "text message msg title caption description desc help hint tooltip dialogue dialog sentence "
+    "speech subtitle vocab content notice speaker choice line".split())
+_TECHNICAL_WORDS = frozenset(
+    "id key file filename image img picture pic icon font face sprite sound se bgm bgs me voice "
+    "audio music movie video switch variable var script code eval js func function class symbol "
+    "scene color colour path folder dir directory event scenario map tag note meta regex pattern "
+    "plugin type mode animation motion command url align position layer target condition formula "
+    "sort category group parameter param arg".split())
+_DISPLAY_WORDS_CJK = ("テキスト", "メッセージ", "文章", "文言", "説明", "説明文", "表示名", "タイトル",
+                      "文字列", "ヘルプ", "セリフ", "台詞", "텍스트", "메시지", "설명", "文本", "说明", "描述", "标题")
+_TECHNICAL_WORDS_CJK = ("ファイル", "画像", "ピクチャ", "スイッチ", "変数", "スクリプト", "フォント", "番号",
+                        "識別子", "色", "カラー", "キー", "イベント", "タグ", "フォルダ", "シーン", "パス", "ID",
+                        "파일", "이미지", "스위치", "변수", "文件", "图片", "开关", "变量", "脚本")
+
+# A sentence, or text with an escape code: nobody names a switch or a file like that
+_SENTENCE = re.compile(r'[。！？!?…「」『』\n]|\\[A-Za-z]+\[\d+\]')
+_SCRIPT_CODE = re.compile(
+    r'\$(?:game|data|plugin)|\bfunction\s*\(|=>|\bthis\.|\breturn\b[^\n]*;|\b(?:var|let|const)\s+\w+\s*=|'
+    r'[=!]==?|&&|\|\||\b\w+\.\w+\(|^\s*//')
+_FILE_NAME = re.compile(
+    r'^\S*\.(?:png|jpe?g|webp|gif|bmp|svg|ogg|mp3|wav|m4a|mp4|webm|avi|json|js|txt|csv|css|html?|'
+    r'ttf|otf|woff2?|rpgmvp|rpgmvo|rpgmvm|png_|ogg_|m4a_|efkefc)$|^(?:www/)?(?:img|audio|movies|fonts|data|js)/',
+    re.IGNORECASE)
+
+
+def _param_kind(name: str) -> str:
+    """'display', 'technical' or 'neutral': what a plugin parameter's name says about its value."""
+    name = str(name or "").strip()
+    if _HAS_CJK.search(name):
+        bare = re.sub(r'[\s\d_:：()（）-]+$', '', name)
+        for words, kind in ((_DISPLAY_WORDS_CJK, "display"), (_TECHNICAL_WORDS_CJK, "technical")):
+            if bare.endswith(words):
+                return kind
+        return "technical" if any(w in bare for w in _TECHNICAL_WORDS_CJK) else "neutral"
+    words = [w.lower() for w in re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+', name)]
+
+    def known(word, group):
+        return word in group or (word.endswith("s") and word[:-1] in group)
+
+    if words[-2:] == ["display", "name"]:
+        return "display"
+    if words and known(words[-1], _DISPLAY_WORDS):
+        return "display"
+    if any(known(w, _TECHNICAL_WORDS) for w in words):
+        return "technical"
+    return "neutral"
+
+
+def _is_display_text(name: str, text: str, refs: "GameReferences" = None) -> bool:
+    """Is *text*, the value of the plugin parameter *name*, shown to the player?
+
+    * never: numbers, file names and paths, script code, anything under a technical name
+      (id, file, switch, variable, script, image, se, ...);
+    * a display name (text, message, title, description, help, ...): yes when it holds CJK letters
+      or at least two words, and is not a scenario name;
+    * any other name: only a CJK sentence (or text with an escape code) that is not the name of
+      something in the game (a scenario, switch, variable, event, map or file).
+    """
+    if not _is_translatable(text):
+        return False
+    stripped = text.strip()
+    if _FILE_NAME.search(stripped) or _SCRIPT_CODE.search(stripped):
+        return False
+    kind = _param_kind(name)
+    if kind == "technical":
+        return False
+    has_cjk = bool(_HAS_CJK.search(stripped))
+    if kind == "display":
+        return ((has_cjk or bool(re.search(r'[A-Za-z]{2,}\s+[A-Za-z]', stripped)))
+                and not (refs and refs.is_scenario(stripped)))
+    is_sentence = bool(_SENTENCE.search(stripped)) or len(stripped.split()) >= 3
+    return has_cjk and is_sentence and not (refs and refs.is_reference(stripped))
+
+
+_NOT_JSON = object()
+
+
+def _embedded_json(text: str):
+    """The value of a string that holds JSON itself (MZ struct / list / note arguments), or _NOT_JSON."""
+    if text[:1] not in '{["':
+        return _NOT_JSON
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return _NOT_JSON
+    return value if isinstance(value, (dict, list, str)) else _NOT_JSON
+
+
+def _escape_pointer(part) -> str:
+    return str(part).replace("~", "~0").replace("/", "~1").replace("#", "~2")
+
+
+def _split_pointer(pointer: str) -> List[str]:
+    """Parts of a JSON pointer made with _escape_pointer ("~j", the step into embedded JSON, stays)."""
+    return [p if p == "~j" else p.replace("~2", "#").replace("~1", "/").replace("~0", "~")
+            for p in pointer.split("/")[1:]]
+
+
+def _iter_param_texts(value, name: str, pointer: str):
+    """(innermost parameter name, pointer, text) of every string in a plugin parameter value."""
+    if isinstance(value, str):
+        inner = _embedded_json(value)
+        if inner is _NOT_JSON:
+            yield name, pointer, value
+        else:
+            yield from _iter_param_texts(inner, name, pointer + "/~j")
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            yield from _iter_param_texts(item, name, f"{pointer}/{i}")
+    elif isinstance(value, dict):
+        for k, item in value.items():
+            yield from _iter_param_texts(item, k, f"{pointer}/{_escape_pointer(k)}")
+
+
+def _extract_event_strings(commands: list, refs: "GameReferences" = None) -> List[Tuple[str, str]]:
     """Extract translatable strings from RPG Maker event command list.
 
     Groups consecutive code-401 lines into single message blocks so the AI
     translates each dialog box as one unit instead of line-by-line.
+    Script code (355/655), comments (108/408) and the editor's copy of a plugin
+    command's arguments (657) are never read. *refs* names what plugin command
+    arguments must not touch (see _is_display_text).
     Returns list of (key_suffix, text) tuples.
     """
     results = []
@@ -196,6 +332,25 @@ def _extract_event_strings(commands: list) -> List[Tuple[str, str]]:
             if isinstance(nick, str) and _is_translatable(nick):
                 results.append((f"chnick_{i}", nick))
 
+        elif code == _PROFILE_CODE and len(params) >= 2:
+            # Change Profile — params = [actor_id, new_profile]
+            profile = params[1]
+            if isinstance(profile, str) and _is_translatable(profile):
+                results.append((f"chprofile_{i}", profile))
+
+        elif code == _PLUGIN_MZ_CODE and len(params) >= 4:
+            # MZ plugin command — only the arguments, never the plugin / command names
+            for name, ptr, text in _iter_param_texts(params[3], "", "/3"):
+                if _is_display_text(name, text, refs):
+                    results.append((f"plugarg_{i}{ptr}", text))
+
+        elif code == _PLUGIN_MV_CODE and params and isinstance(params[0], str):
+            # MV plugin command — "Command arg arg"; the command says what its words are
+            tokens = params[0].split(" ")
+            for ti, token in enumerate(tokens[1:], 1):
+                if _HAS_CJK.search(token) and _is_display_text(tokens[0], token, refs):
+                    results.append((f"plugtok_{i}_{ti}", token))
+
         elif code == _COND_CODE and len(params) >= 4 and params[0] == 4:
             # Conditional Branch subtype 4: Actor name check
             # params = [4, actor_id, condition_type, name_string]
@@ -208,8 +363,8 @@ def _extract_event_strings(commands: list) -> List[Tuple[str, str]]:
     return results
 
 
-def extract_map_strings(data_dir: str, log: Callable = print
-                        ) -> Dict[str, Dict[str, str]]:
+def extract_map_strings(data_dir: str, log: Callable = print,
+                        refs: "GameReferences" = None) -> Dict[str, Dict[str, str]]:
     """Extract all translatable strings from Map*.json files.
 
     Returns {filename: {key: original_text}} where key encodes location.
@@ -222,8 +377,7 @@ def extract_map_strings(data_dir: str, log: Callable = print
     for mf in map_files:
         path = os.path.join(data_dir, mf)
         try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data = _read_game_json(path)[0]
         except Exception as e:
             log(f"⚠️ Failed to read {mf}: {e}")
             continue
@@ -248,7 +402,7 @@ def extract_map_strings(data_dir: str, log: Callable = print
                 if not page or not isinstance(page, dict):
                     continue
                 cmds = page.get("list", [])
-                for key_suffix, text in _extract_event_strings(cmds):
+                for key_suffix, text in _extract_event_strings(cmds, refs):
                     key = f"event_{ev_idx}_page_{pg_idx}_{key_suffix}"
                     strings[key] = text
 
@@ -259,8 +413,8 @@ def extract_map_strings(data_dir: str, log: Callable = print
     return all_strings
 
 
-def extract_db_strings(data_dir: str, log: Callable = print
-                       ) -> Dict[str, Dict[str, str]]:
+def extract_db_strings(data_dir: str, log: Callable = print,
+                       refs: "GameReferences" = None) -> Dict[str, Dict[str, str]]:
     """Extract translatable strings from database JSON files."""
     all_strings = {}
 
@@ -269,8 +423,7 @@ def extract_db_strings(data_dir: str, log: Callable = print
         if not os.path.exists(path):
             continue
         try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data = _read_game_json(path)[0]
         except Exception as e:
             log(f"⚠️ Failed to read {db_file}: {e}")
             continue
@@ -283,6 +436,15 @@ def extract_db_strings(data_dir: str, log: Callable = print
                 val = data.get(field, "")
                 if _is_translatable(val):
                     strings[field] = val
+            currency = data.get("currencyUnit", "")
+            if isinstance(currency, str) and len(currency.strip()) > 1 and _is_translatable(currency):
+                strings["currencyUnit"] = currency
+            for field in _SYSTEM_NAME_LISTS:
+                names = data.get(field)
+                for idx, val in enumerate(names if isinstance(names, list) else []):
+                    if isinstance(val, str) and _is_translatable(val) \
+                            and not (refs and refs.in_note_tag(val)):
+                        strings[f"{field}_{idx}"] = val
             # Terms
             terms = data.get("terms", {})
             for section in _SYSTEM_TERMS_FIELDS:
@@ -305,7 +467,7 @@ def extract_db_strings(data_dir: str, log: Callable = print
                     if _is_translatable(ev_name):
                         strings[f"ce_{idx}_name"] = ev_name
                     cmds = event.get("list", [])
-                    for key_suffix, text in _extract_event_strings(cmds):
+                    for key_suffix, text in _extract_event_strings(cmds, refs):
                         strings[f"ce_{idx}_{key_suffix}"] = text
         else:
             # Standard DB array (Actors, Items, etc.)
@@ -323,6 +485,229 @@ def extract_db_strings(data_dir: str, log: Callable = print
             log(f"   📦 {db_file}: {len(strings)} strings")
 
     return all_strings
+
+
+# ============================================================
+# MV / MZ text outside the fixed database and map fields
+# ============================================================
+# Many games keep their dialogue in files of their own (scenario/*.json, extra data/*.json) that
+# a plugin hands to the interpreter. They are found by what they hold, lists of RPG Maker event
+# commands, not by name. Troops.json (battle event pages) is one of them too.
+
+# Folders never searched: saves, GTool's own output, the browser runtime
+_SKIP_SCAN_DIRS = {"save", "gtool_translation", "translated_data", "locales", "node_modules",
+                   "swiftshader", ".git"}
+# Key of a string in such a file: "<JSON pointer to the command list>#<command suffix>"
+_LIBRARY_KEY = re.compile(r'((?:/[^#]*)?)#(.+)', re.DOTALL)
+_FONT_PATCH_PLUGIN = "GTool_FontPatch"
+
+
+def _read_game_json(path: str):
+    """(data, text) of a game's JSON file; a UTF-8 byte order mark is accepted."""
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        text = f.read()
+    return json.loads(text[1:] if text.startswith('\ufeff') else text), text
+
+
+def _write_game_json(path: str, data, original_text: str):
+    """Write patched game data back like the original: same byte order mark, compact if it was."""
+    compact = not re.search(r'(?<!\\)": ', original_text)
+    text = json.dumps(data, ensure_ascii=False, separators=(',', ':') if compact else None)
+    try:
+        payload = text.encode('utf-8')
+    except UnicodeEncodeError:  # a lone surrogate escape: keep escapes for the whole file
+        payload = json.dumps(data, separators=(',', ':') if compact else None).encode('ascii')
+    if original_text.startswith('\ufeff'):
+        payload = b'\xef\xbb\xbf' + payload
+    with open(path, 'wb') as f:
+        f.write(payload)
+
+
+def _is_event_list(value) -> bool:
+    """A list of RPG Maker event commands: every item has code, indent and parameters."""
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(c, dict) and isinstance(c.get("code"), int) and "indent" in c
+                    and isinstance(c.get("parameters"), list) for c in value))
+
+
+def _iter_event_lists(value, pointer: str = ""):
+    """(pointer, commands) of every event command list in *value*, in document order."""
+    if _is_event_list(value):
+        yield pointer, value
+    elif isinstance(value, (list, dict)):
+        items = value.items() if isinstance(value, dict) else enumerate(value)
+        for k, item in items:
+            if isinstance(item, (list, dict)):
+                yield from _iter_event_lists(item, f"{pointer}/{_escape_pointer(k)}")
+
+
+def find_event_libraries(game_dir: str, data_dir: str, log: Callable = print) -> Dict[str, object]:
+    """{path from the game folder: data} of every JSON file that holds event command lists,
+    apart from the database and map files the extractors above read."""
+    found = {}
+    data_dir = os.path.abspath(data_dir)
+    for root, dirs, files in os.walk(os.path.abspath(game_dir)):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _SKIP_SCAN_DIRS)
+        in_data = os.path.normcase(root) == os.path.normcase(data_dir)
+        if not in_data and "System.json" in files and "MapInfos.json" in files:
+            files, dirs[:] = [], []  # a second copy of the data folder: never pay for it twice
+        for name in sorted(files):
+            if not name.lower().endswith(".json"):
+                continue
+            if in_data and (name in _DB_FILES or re.match(r'^Map\d+\.json$', name)):
+                continue
+            path = os.path.join(root, name)
+            rel = os.path.relpath(path, game_dir).replace(os.sep, '/')
+            try:
+                with open(path, 'rb') as f:
+                    raw = f.read()
+                if b'"code"' not in raw or b'"parameters"' not in raw or b'"indent"' not in raw:
+                    continue
+                data = json.loads(raw.decode('utf-8-sig'))
+                if next(_iter_event_lists(data), None) is None:
+                    continue
+            except (OSError, ValueError, RecursionError) as e:
+                log(f"   ⚠️ Could not read {rel}: {e}")
+                continue
+            found[rel if '/' in rel else f"./{rel}"] = data
+    return found
+
+
+class GameReferences:
+    """Names the game looks things up by: a translation of one of them would not be found again."""
+
+    def __init__(self, game_dir: str, data_dir: str, libraries: Dict[str, object] = None):
+        self._game_dir, self._data_dir = game_dir, data_dir
+        self._libraries = libraries or {}
+        self._names = None
+        self._tags = None
+        self._scenarios = {part for data in self._libraries.values()
+                           for pointer, _commands in _iter_event_lists(data)
+                           for part in _split_pointer(pointer) if not part.isdigit()}
+
+    def _data(self, name):
+        try:
+            return _read_game_json(os.path.join(self._data_dir, name))[0]
+        except (OSError, ValueError):
+            return None
+
+    def _load_names(self):
+        names = set(self._scenarios)
+        system = self._data("System.json")
+        if isinstance(system, dict):
+            for field in ("switches", "variables"):
+                names.update(v for v in system.get(field) or [] if isinstance(v, str))
+        for file in ("CommonEvents.json", "MapInfos.json", "Troops.json"):
+            entries = self._data(file)
+            for entry in entries if isinstance(entries, list) else []:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    names.add(entry["name"])
+        for root, dirs, files in os.walk(self._game_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in _SKIP_SCAN_DIRS]
+            names.update(dirs)
+            for file in files:
+                names.add(file)
+                names.add(file.split(".", 1)[0])
+        return {n.strip() for n in names if n.strip()}
+
+    def is_scenario(self, text: str) -> bool:
+        """Is *text* the name an event library keeps a command list under?"""
+        return text.strip() in self._scenarios
+
+    def is_reference(self, text: str) -> bool:
+        """Is *text* the name of a switch, variable, event, map, scenario or file?"""
+        if self._names is None:
+            self._names = self._load_names()
+        text = text.strip()
+        return text in self._names or re.split(r'[\\/]', text)[-1] in self._names
+
+    def in_note_tag(self, text: str) -> bool:
+        """Does a database note tag (``<Equip Slot: ...>``) use *text*?"""
+        if self._tags is None:
+            tags = []
+            for file in _DB_FILES:
+                entries = self._data(file)
+                for entry in entries if isinstance(entries, list) else []:
+                    if isinstance(entry, dict) and isinstance(entry.get("note"), str):
+                        tags += re.findall(r'<[^>]+>', entry["note"])
+            self._tags = "\n".join(tags)
+        return text in self._tags
+
+
+def extract_library_strings(libraries: Dict[str, object], refs: "GameReferences" = None,
+                            log: Callable = print) -> Dict[str, Dict[str, str]]:
+    """Translatable strings of the find_event_libraries files, keyed by path from the game folder."""
+    all_strings = {}
+    for rel, data in libraries.items():
+        strings = {}
+        for pointer, commands in _iter_event_lists(data):
+            for key_suffix, text in _extract_event_strings(commands, refs):
+                # nothing to translate in "……" or in a speaker like "\N[74]A"
+                plain = _ESC_PATTERN.sub('', text).strip()
+                if any(c.isalpha() for c in plain) and not (len(plain) == 1 and plain.isascii()):
+                    strings[f"{pointer}#{key_suffix}"] = text
+        if strings:
+            all_strings[rel] = strings
+            log(f"   📜 {rel}: {len(strings)} strings (event scripts)")
+    return all_strings
+
+
+# -- js/plugins.js: the parameters set in the Plugin Manager ----------------
+
+def _is_plugins_js(filename: str) -> bool:
+    return filename.replace("\\", "/").endswith("js/plugins.js")
+
+
+def _read_plugins_js(path: str):
+    """(text, plugins, (start, end)) of js/plugins.js: ``var $plugins = [...]`` with its array's span."""
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        text = f.read()
+    match = re.search(r'\$plugins\s*=\s*(?=\[)', text)
+    if not match:
+        raise ValueError("no $plugins array")
+    plugins, end = json.JSONDecoder().raw_decode(text, match.end())
+    return text, plugins, (match.end(), end)
+
+
+def _write_plugins_js(path: str, text: str, plugins: list, span: Tuple[int, int]):
+    """Replace the array, one plugin per line as the editor writes it; the rest of the file stays."""
+    newline = '\r\n' if '\r\n' in text else '\n'
+    rows = [json.dumps(p, ensure_ascii=False, separators=(',', ':')) for p in plugins]
+    array = '[' + newline + (',' + newline).join(rows) + newline + ']'
+    payload = (text[:span[0]] + array + text[span[1]:]).encode('utf-8')
+    with open(path, 'wb') as f:
+        f.write(payload)
+
+
+def extract_plugin_param_strings(game_dir: str, data_dir: str, refs: "GameReferences" = None,
+                                 log: Callable = print) -> Dict[str, Dict[str, str]]:
+    """Display text among the parameters of the enabled plugins (key: /plugin name/parameter...)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(data_dir)), "js", "plugins.js")
+    if not os.path.isfile(path):
+        return {}
+    rel = os.path.relpath(path, game_dir).replace(os.sep, '/')
+    try:
+        _text, plugins, _span = _read_plugins_js(path)
+    except (OSError, ValueError, RecursionError) as e:
+        log(f"   ⚠️ Could not read {rel}: {e}")
+        return {}
+    strings = {}
+    seen = set()
+    for plugin in plugins:
+        if not isinstance(plugin, dict):
+            continue
+        name = plugin.get("name")
+        if name in seen or not plugin.get("status") or name == _FONT_PATCH_PLUGIN:
+            continue
+        seen.add(name)
+        for param, ptr, text in _iter_param_texts(
+                plugin.get("parameters"), "", f"/{_escape_pointer(name)}"):
+            if _is_display_text(param, text, refs):
+                strings[ptr] = text
+    if not strings:
+        return {}
+    log(f"   🧩 {rel}: {len(strings)} strings (plugin parameters)")
+    return {rel: strings}
 
 
 # ============================================================
@@ -841,6 +1226,19 @@ def extract_rm2k3_maps(game_dir: str, log: Callable = print
     return all_strings
 
 
+def _restore_destination(rel: str, data_dir: str, game_dir: str) -> str:
+    """Where a file of originals_backup goes back to.
+
+    With a subfolder ("www/data/Map001.json"): relative to the game folder. Without one: the
+    data folder (legacy flat backup), or the game folder for a file that lives in its root.
+    """
+    in_game = os.path.join(game_dir, rel)
+    if os.path.dirname(rel):
+        return in_game
+    in_data = os.path.join(data_dir, rel)
+    return in_game if not os.path.exists(in_data) and os.path.exists(in_game) else in_data
+
+
 def extract_all(game_dir: str, log: Callable = print
                 ) -> Tuple[str, str, Dict[str, Dict[str, str]]]:
     """Full extraction pipeline. Returns (version, data_dir, all_strings)."""
@@ -867,12 +1265,7 @@ def extract_all(game_dir: str, log: Callable = print
         if backed_files:
             log(f"🔄 Restoring {len(backed_files)} original files from backup...")
             for src, rel in backed_files:
-                # If rel has no subdirectory (flat/legacy backup), restore to data_dir
-                # If rel has subdirectory structure (new format), restore relative to game_dir
-                if os.path.dirname(rel):
-                    dst = os.path.join(game_dir, rel)
-                else:
-                    dst = os.path.join(data_dir, rel)
+                dst = _restore_destination(rel, data_dir, game_dir)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(src, dst)
             log("✅ Originals restored — extracting from clean data")
@@ -880,10 +1273,15 @@ def extract_all(game_dir: str, log: Callable = print
     # Compute the relative path from game root to data dir (e.g. "www/data" or "data")
     data_prefix = os.path.relpath(data_dir, game_dir).replace(os.sep, '/')
 
+    extra_strings = {}  # keyed by their path from the game folder already
     if version in (RPGMakerVersion.MV, RPGMakerVersion.MZ):
-        db_strings = extract_db_strings(data_dir, log)
-        map_strings = extract_map_strings(data_dir, log)
+        libraries = find_event_libraries(game_dir, data_dir, log)
+        refs = GameReferences(game_dir, data_dir, libraries)
+        db_strings = extract_db_strings(data_dir, log, refs)
+        map_strings = extract_map_strings(data_dir, log, refs)
         all_strings = {**db_strings, **map_strings}
+        extra_strings = extract_library_strings(libraries, refs, log)
+        extra_strings.update(extract_plugin_param_strings(game_dir, data_dir, refs, log))
     elif version == RPGMakerVersion.VX_ACE:
         log("📦 Parsing Ruby Marshal (.rvdata2) files...")
         all_strings = extract_marshal_data(data_dir, '.rvdata2', log)
@@ -915,6 +1313,7 @@ def extract_all(game_dir: str, log: Callable = print
             prefixed_key = f"{data_prefix}/{filename}"
             prefixed[prefixed_key] = strings
         all_strings = prefixed
+    all_strings.update(extra_strings)
 
     total = sum(len(v) for v in all_strings.values())
     log(f"📊 Total extractable strings: {total}")
@@ -1362,10 +1761,7 @@ def apply_translations(data_dir: str, trans_map_path: str,
         if backed_files:
             log(f"🔄 Restoring {len(backed_files)} original files from backup before patching...")
             for src, rel in backed_files:
-                if os.path.dirname(rel):
-                    dst = os.path.join(game_dir, rel)
-                else:
-                    dst = os.path.join(data_dir, rel)
+                dst = _restore_destination(rel, data_dir, game_dir)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(src, dst)
 
@@ -1387,6 +1783,9 @@ def apply_translations(data_dir: str, trans_map_path: str,
             _first_path_logged = True
         if not os.path.exists(file_path):
             continue
+        is_plugins_js = _is_plugins_js(filename)
+        if is_plugins_js and not any(e.get("translated") for e in entries.values()):
+            continue  # not a data file: leave it (and its backup) alone unless it changes
 
         # Backup original — preserve subfolder structure
         backup_path = os.path.join(backup_dir, filename)
@@ -1395,8 +1794,10 @@ def apply_translations(data_dir: str, trans_map_path: str,
             shutil.copy2(file_path, backup_path)
 
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            if is_plugins_js:
+                raw, data, span = _read_plugins_js(file_path)
+            else:
+                data, raw = _read_game_json(file_path)
         except Exception as e:
             log(f"⚠️ Failed to read {filename}: {e}")
             continue
@@ -1412,7 +1813,11 @@ def apply_translations(data_dir: str, trans_map_path: str,
 
             # Use basename for type detection (keys may be prefixed: www/data/Map001.json)
             base = os.path.basename(filename)
-            if base.startswith("Map"):
+            if is_plugins_js:
+                result = _patch_plugin_param(data, key, translated)
+            elif _LIBRARY_KEY.match(key):
+                result = _patch_library_entry(data, key, translated)
+            elif base.startswith("Map"):
                 result = _patch_map_entry(data, key, translated)
             elif base == "System.json":
                 result = _patch_system_entry(data, key, translated)
@@ -1428,8 +1833,10 @@ def apply_translations(data_dir: str, trans_map_path: str,
                 failed_patch_keys.append((filename, key))
 
         if file_patched > 0:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False)
+            if is_plugins_js:
+                _write_plugins_js(file_path, raw, data, span)
+            else:
+                _write_game_json(file_path, data, raw)
             patched += file_patched
 
         # Per-file log with breakdown
@@ -2672,6 +3079,114 @@ def _wrap_to_lines(text: str, num_lines: int) -> list:
     return lines
 
 
+def _set_param_text(container, parts: List[str], translated: str) -> bool:
+    """Set the string at *parts* (_split_pointer) in a plugin parameter value, re-encoding any
+    embedded JSON on the way ("~j")."""
+    index = int(parts[0]) if isinstance(container, list) else parts[0]
+    current = container[index]
+    if len(parts) == 1:
+        if not isinstance(current, str):
+            return False
+        container[index] = translated
+        return True
+    if parts[1] != "~j":
+        return _set_param_text(current, parts[1:], translated)
+    holder = [json.loads(current)]
+    if not _set_param_text(holder, ["0"] + parts[2:], translated):
+        return False
+    container[index] = json.dumps(holder[0], ensure_ascii=False, separators=(',', ':'))
+    return True
+
+
+def _patch_event_command(cmd_list: list, suffix: str, translated: str) -> int:
+    """Patch the text an _extract_event_strings suffix names into its event command list."""
+    m = re.match(r'(speaker|msg|choice|chname|chnick|chprofile|cond|plugarg|plugtok)_(\d+)'
+                 r'(?:_(\d+))?(/.*)?$', suffix, re.DOTALL)
+    if not m:
+        return 0
+    kind, first = m.group(1), int(m.group(2))
+    second = int(m.group(3)) if m.group(3) else None
+    try:
+        cmd = cmd_list[first]
+        code, params = cmd.get("code", 0), cmd.get("parameters", [])
+
+        if kind == "msg":
+            # Message block of commands first..second
+            num_lines = second - first + 1
+            # Split translated text into the same number of lines
+            trans_lines = translated.split("\n")
+            if len(trans_lines) < num_lines and num_lines > 1:
+                # AI returned fewer lines — word-wrap to fill original line count
+                full_text = " ".join(ln.strip() for ln in trans_lines if ln.strip())
+                trans_lines = _wrap_to_lines(full_text, num_lines)
+            elif len(trans_lines) > num_lines:
+                # Merge excess lines into the last slot
+                trans_lines = trans_lines[:num_lines - 1] + [" ".join(trans_lines[num_lines - 1:])]
+            for offset in range(num_lines):
+                if first + offset < len(cmd_list):
+                    line = cmd_list[first + offset]
+                    if isinstance(line, dict) and line.get("code", 0) in _DIALOG_CODES:
+                        line["parameters"][0] = trans_lines[offset]
+            return 1
+
+        if kind == "speaker" and code == 101 and len(params) > 4:
+            params[4] = translated
+            return 1
+
+        if kind == "choice" and code == _CHOICE_CODE:
+            choices = params[0]
+            if isinstance(choices, list) and second < len(choices):
+                choices[second] = translated
+                return 1
+
+        change_code = {"chname": _NAME_CODE, "chnick": _NICKNAME_CODE, "chprofile": _PROFILE_CODE}.get(kind)
+        if change_code and code == change_code and len(params) >= 2:
+            params[1] = translated
+            return 1
+
+        if kind == "cond" and code == _COND_CODE:
+            # Conditional Branch (actor name check)
+            if len(params) >= 4 and params[0] == 4 and params[2] == 1:
+                params[3] = translated
+                return 1
+
+        if kind == "plugarg" and code == _PLUGIN_MZ_CODE and m.group(4):
+            return int(_set_param_text(params, _split_pointer(m.group(4)), translated))
+
+        if kind == "plugtok" and code == _PLUGIN_MV_CODE:
+            tokens = params[0].split(" ")
+            # The engine splits the line at spaces: no-break spaces keep the text one argument
+            tokens[second] = re.sub(r'\s+', '\u00a0', translated.strip())
+            params[0] = " ".join(tokens)
+            return 1
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return 0
+
+
+def _patch_library_entry(data, key: str, translated: str) -> int:
+    """Patch a string of an event library file (key: _LIBRARY_KEY)."""
+    pointer, suffix = _LIBRARY_KEY.match(key).groups()
+    try:
+        for part in _split_pointer(pointer):
+            data = data[int(part)] if isinstance(data, list) else data[part]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+    return _patch_event_command(data, suffix, translated) if isinstance(data, list) else 0
+
+
+def _patch_plugin_param(plugins: list, key: str, translated: str) -> int:
+    """Patch a plugin parameter (key: /plugin name/parameter...)."""
+    parts = _split_pointer(key)
+    for plugin in plugins:
+        if isinstance(plugin, dict) and plugin.get("name") == parts[0] and plugin.get("status"):
+            try:
+                return int(_set_param_text(plugin["parameters"], parts[1:], translated))
+            except (IndexError, KeyError, TypeError, ValueError):
+                return 0
+    return 0
+
+
 def _patch_map_entry(data: dict, key: str, translated: str) -> int:
     """Patch a single map entry with translated text."""
     if key == "displayName":
@@ -2687,117 +3202,29 @@ def _patch_map_entry(data: dict, key: str, translated: str) -> int:
             return 1
         return 0
 
-    # Speaker name: event_E_page_P_speaker_I
-    m = re.match(r'event_(\d+)_page_(\d+)_speaker_(\d+)', key)
+    # Text of an event command: event_E_page_P_<suffix of _extract_event_strings>
+    m = re.match(r'event_(\d+)_page_(\d+)_(.+)', key, re.DOTALL)
     if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
         try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == 101 and len(cmd.get("parameters", [])) > 4:
-                cmd["parameters"][4] = translated
-                return 1
+            cmd_list = data["events"][int(m.group(1))]["pages"][int(m.group(2))]["list"]
         except (IndexError, KeyError, TypeError):
-            pass
-
-    # Grouped message block: event_E_page_P_msg_S_E
-    m = re.match(r'event_(\d+)_page_(\d+)_msg_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_start = int(m.group(3))
-        cmd_end = int(m.group(4))
-        try:
-            cmd_list = data["events"][ev_idx]["pages"][pg_idx]["list"]
-            num_lines = cmd_end - cmd_start + 1
-            # Split translated text into the same number of lines
-            trans_lines = translated.split("\n")
-            if len(trans_lines) < num_lines and num_lines > 1:
-                # AI returned fewer lines — word-wrap to fill original line count
-                full_text = " ".join(ln.strip() for ln in trans_lines if ln.strip())
-                trans_lines = _wrap_to_lines(full_text, num_lines)
-            elif len(trans_lines) > num_lines:
-                # Merge excess lines into the last slot
-                trans_lines = trans_lines[:num_lines - 1] + [" ".join(trans_lines[num_lines - 1:])]
-            for offset in range(num_lines):
-                ci = cmd_start + offset
-                if ci < len(cmd_list):
-                    cmd = cmd_list[ci]
-                    if isinstance(cmd, dict) and cmd.get("code", 0) in _DIALOG_CODES:
-                        cmd["parameters"][0] = trans_lines[offset]
-            return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Choice: event_E_page_P_choice_I_C
-    m = re.match(r'event_(\d+)_page_(\d+)_choice_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        choice_idx = int(m.group(4))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _CHOICE_CODE:
-                choices = cmd["parameters"][0]
-                if isinstance(choices, list) and choice_idx < len(choices):
-                    choices[choice_idx] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Name: event_E_page_P_chname_I
-    m = re.match(r'event_(\d+)_page_(\d+)_chname_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Nickname: event_E_page_P_chnick_I
-    m = re.match(r'event_(\d+)_page_(\d+)_chnick_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NICKNAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Conditional Branch (actor name check): event_E_page_P_cond_I
-    m = re.match(r'event_(\d+)_page_(\d+)_cond_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _COND_CODE:
-                params = cmd.get("parameters", [])
-                if len(params) >= 4 and params[0] == 4 and params[2] == 1:
-                    params[3] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
+            return 0
+        return _patch_event_command(cmd_list, m.group(3), translated)
 
     return 0
 
 
 def _patch_system_entry(data: dict, key: str, translated: str) -> int:
-    if key in _SYSTEM_FIELDS:
+    if key in _SYSTEM_FIELDS or key == "currencyUnit":
         data[key] = translated
         return 1
+    m = re.match(r'(equipTypes|skillTypes)_(\d+)$', key)
+    if m:
+        names, idx = data.get(m.group(1)), int(m.group(2))
+        if isinstance(names, list) and idx < len(names):
+            names[idx] = translated
+            return 1
+        return 0
     m = re.match(r'terms_(\w+)_(.+)', key)
     if m:
         section, sub = m.group(1), m.group(2)
@@ -2825,100 +3252,14 @@ def _patch_common_event(data: list, key: str, translated: str) -> int:
             return 1
         return 0
 
-    # Speaker name: ce_E_speaker_I
-    m = re.match(r'ce_(\d+)_speaker_(\d+)', key)
+    # Text of an event command: ce_E_<suffix of _extract_event_strings>
+    m = re.match(r'ce_(\d+)_(.+)', key, re.DOTALL)
     if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
         try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == 101 and len(cmd.get("parameters", [])) > 4:
-                cmd["parameters"][4] = translated
-                return 1
+            cmd_list = data[int(m.group(1))]["list"]
         except (IndexError, KeyError, TypeError):
-            pass
-
-    # Grouped message block: ce_E_msg_S_E
-    m = re.match(r'ce_(\d+)_msg_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_start = int(m.group(2))
-        cmd_end = int(m.group(3))
-        try:
-            cmd_list = data[ev_idx]["list"]
-            num_lines = cmd_end - cmd_start + 1
-            trans_lines = translated.split("\n")
-            if len(trans_lines) < num_lines and num_lines > 1:
-                full_text = " ".join(ln.strip() for ln in trans_lines if ln.strip())
-                trans_lines = _wrap_to_lines(full_text, num_lines)
-            elif len(trans_lines) > num_lines:
-                trans_lines = trans_lines[:num_lines - 1] + [" ".join(trans_lines[num_lines - 1:])]
-            for offset in range(num_lines):
-                ci = cmd_start + offset
-                if ci < len(cmd_list):
-                    cmd = cmd_list[ci]
-                    if isinstance(cmd, dict) and cmd.get("code", 0) in _DIALOG_CODES:
-                        cmd["parameters"][0] = trans_lines[offset]
-            return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Choice: ce_E_choice_I_C
-    m = re.match(r'ce_(\d+)_choice_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        choice_idx = int(m.group(3))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _CHOICE_CODE:
-                choices = cmd["parameters"][0]
-                if isinstance(choices, list) and choice_idx < len(choices):
-                    choices[choice_idx] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Name: ce_E_chname_I
-    m = re.match(r'ce_(\d+)_chname_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Nickname: ce_E_chnick_I
-    m = re.match(r'ce_(\d+)_chnick_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NICKNAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Conditional Branch (actor name check): ce_E_cond_I
-    m = re.match(r'ce_(\d+)_cond_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _COND_CODE:
-                params = cmd.get("parameters", [])
-                if len(params) >= 4 and params[0] == 4 and params[2] == 1:
-                    params[3] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
+            return 0
+        return _patch_event_command(cmd_list, m.group(2), translated)
 
     return 0
 

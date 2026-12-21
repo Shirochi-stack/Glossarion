@@ -1,11 +1,16 @@
 //! Native RPG Maker MV/MZ JSON extractor & in-place translator.
 //! Preserves all event codes, indentation, and non-text fields while translating
-//! dialogue (`401`, `102`, `405`) and database metadata (`name`, `description`, `nickname`, `message1..4`).
+//! dialogue (`101` speaker, `401`, `102`, `405`), database metadata (`name`, `description`, `nickname`,
+//! `message1..4`), and, like PySide6 `rpgmaker_handler`, the text kept elsewhere: event command
+//! lists of any other JSON file of the game (`scenario/*.json`), plugin command arguments (`356`, `357`)
+//! and plugin parameters (`js/plugins.js`).
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct RpgStringSlot {
@@ -27,20 +32,44 @@ const DB_TEXT_FIELDS: &[&str] = &[
     "currencyUnit",
 ];
 
+/// Name lists of System.json the engine itself shows (Equip screen, skill command names).
+const SYSTEM_NAME_LISTS: &[&str] = &["equipTypes", "skillTypes"];
+
+/// Folders never searched for text: saves, the app's own output, the browser runtime.
+const SKIP_SCAN_DIRS: &[&str] = &[
+    "save",
+    "gtool_translation",
+    "translated_data",
+    "locales",
+    "node_modules",
+    "swiftshader",
+    ".git",
+];
+
+/// In a slot id: the step from a string into the JSON it holds (MZ struct and list arguments).
+const INTO_JSON: char = '\u{1}';
+/// In a slot id: the word of an MV plugin command line.
+const WORD: char = '\u{2}';
+
 fn needs_translation(s: &str) -> bool {
     let t = s.trim();
-    !t.is_empty() && !t.is_ascii()
+    !t.is_ascii() && t.chars().any(char::is_alphabetic)
+}
+
+fn escape_pointer(part: &str) -> String {
+    part.replace('~', "~0").replace('/', "~1")
+}
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).unwrap())
 }
 
 /// Extract RPG Maker escape/control codes (`\N[1]`, `\V[2]`, `\C[3]`, `\I[4]`, `\P[1]`, `%1`)
 /// that exist in `original` and return any that were dropped in `translated`.
 pub fn missing_rpg_control_codes(original: &str, translated: &str) -> Vec<String> {
-    static CODE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = CODE_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\\(?:N|V|P|C|I)\[\d+\]|%\d+").unwrap()
-    });
+    static CODE_RE: OnceLock<Regex> = OnceLock::new();
     let mut missing = Vec::new();
-    for m in re.find_iter(original) {
+    for m in re(&CODE_RE, r"(?i)\\(?:N|V|P|C|I)\[\d+\]|%\d+").find_iter(original) {
         let code = m.as_str();
         if !translated.contains(code) && !missing.iter().any(|x| x == code) {
             missing.push(code.to_string());
@@ -49,63 +78,323 @@ pub fn missing_rpg_control_codes(original: &str, translated: &str) -> Vec<String
     missing
 }
 
-/// Walk a parsed RPG Maker JSON document and collect all translatable strings.
-pub fn extract_rpg_strings(doc: &Value) -> Vec<RpgStringSlot> {
-    let mut out = Vec::new();
-    walk_collect(doc, "", &mut out);
-    out
+// ---------------------------------------------------------------------------
+// Which plugin text is shown to the player (PySide6 `_is_display_text`)
+// ---------------------------------------------------------------------------
+
+const DISPLAY_WORDS: &[&str] = &[
+    "text", "message", "msg", "title", "caption", "description", "desc", "help", "hint", "tooltip", "dialogue",
+    "dialog", "sentence", "speech", "subtitle", "vocab", "content", "notice", "speaker", "choice", "line",
+];
+const TECHNICAL_WORDS: &[&str] = &[
+    "id", "key", "file", "filename", "image", "img", "picture", "pic", "icon", "font", "face", "sprite", "sound", "se",
+    "bgm", "bgs", "me", "voice", "audio", "music", "movie", "video", "switch", "variable", "var", "script", "code",
+    "eval", "js", "func", "function", "class", "symbol", "scene", "color", "colour", "path", "folder", "dir",
+    "directory", "event", "scenario", "map", "tag", "note", "meta", "regex", "pattern", "plugin", "type", "mode",
+    "animation", "motion", "command", "url", "align", "position", "layer", "target", "condition", "formula", "sort",
+    "category", "group", "parameter", "param", "arg",
+];
+const DISPLAY_WORDS_CJK: &[&str] = &[
+    "テキスト", "メッセージ", "文章", "文言", "説明", "説明文", "表示名", "タイトル", "文字列", "ヘルプ", "セリフ", "台詞",
+    "텍스트", "메시지", "설명", "文本", "说明", "描述", "标题",
+];
+const TECHNICAL_WORDS_CJK: &[&str] = &[
+    "ファイル", "画像", "ピクチャ", "スイッチ", "変数", "スクリプト", "フォント", "番号", "識別子", "色", "カラー", "キー",
+    "イベント", "タグ", "フォルダ", "シーン", "パス", "ID", "파일", "이미지", "스위치", "변수", "文件", "图片", "开关",
+    "变量", "脚本",
+];
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3040}'..='\u{30FF}' | '\u{3130}'..='\u{318F}'
+        | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{FF66}'..='\u{FF9F}')
 }
 
-fn walk_collect(val: &Value, path: &str, out: &mut Vec<RpgStringSlot>) {
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum ParamKind {
+    Display,
+    Technical,
+    Neutral,
+}
+
+/// The words of `messageText`, `Help_Text`, `MEVolume`, lower case.
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let starts = c.is_ascii_uppercase()
+            && (i == 0
+                || !chars[i - 1].is_ascii_uppercase()
+                || chars.get(i + 1).map(|n| n.is_ascii_lowercase()).unwrap_or(false));
+        if (starts || !c.is_ascii_alphabetic()) && !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+        if c.is_ascii_alphabetic() {
+            word.push(c.to_ascii_lowercase());
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// What a plugin parameter's name says about its value; the last word decides
+/// (`eventText` is text, `textFile` a file).
+fn param_kind(name: &str) -> ParamKind {
+    if name.chars().any(is_cjk) {
+        let bare = name.trim_end_matches(|c: char| {
+            c.is_whitespace() || c.is_ascii_digit() || matches!(c, '_' | ':' | '：' | '(' | ')' | '（' | '）' | '-')
+        });
+        if DISPLAY_WORDS_CJK.iter().any(|w| bare.ends_with(w)) {
+            return ParamKind::Display;
+        }
+        if TECHNICAL_WORDS_CJK.iter().any(|w| bare.contains(w)) {
+            return ParamKind::Technical;
+        }
+        return ParamKind::Neutral;
+    }
+    let words = name_words(name);
+    let known = |word: &str, group: &[&str]| {
+        group.contains(&word) || word.strip_suffix('s').map(|w| group.contains(&w)).unwrap_or(false)
+    };
+    let ends_display_name = words.len() >= 2 && words[words.len() - 2] == "display" && words[words.len() - 1] == "name";
+    if ends_display_name || words.last().map(|w| known(w, DISPLAY_WORDS)).unwrap_or(false) {
+        ParamKind::Display
+    } else if words.iter().any(|w| known(w, TECHNICAL_WORDS)) {
+        ParamKind::Technical
+    } else {
+        ParamKind::Neutral
+    }
+}
+
+/// Names the game looks things up by: a translation of one of them would not be found again.
+#[derive(Debug, Default)]
+pub struct RpgReferences {
+    /// Names event libraries keep their command lists under.
+    scenarios: HashSet<String>,
+    /// Switches, variables, common events, maps, troops, files.
+    names: HashSet<String>,
+    /// `<...>` note tags of the database.
+    note_tags: String,
+}
+
+impl RpgReferences {
+    fn is_reference(&self, text: &str) -> bool {
+        let last = text.rsplit(['/', '\\']).next().unwrap_or(text);
+        [text, last].iter().any(|t| self.scenarios.contains(*t) || self.names.contains(*t))
+    }
+}
+
+/// Is `text`, the value of the plugin parameter `name`, shown to the player? Never file names, paths,
+/// script code or anything under a technical name (id, file, switch, script, image, se, ...). Under a
+/// display name (text, message, title, help, ...) CJK text is. Under any other name only a CJK
+/// sentence (or text with an escape code) that is not the name of something in the game.
+fn is_display_text(name: &str, text: &str, refs: &RpgReferences) -> bool {
+    static SENTENCE: OnceLock<Regex> = OnceLock::new();
+    static SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static FILE: OnceLock<Regex> = OnceLock::new();
+    static TAGS: OnceLock<Regex> = OnceLock::new();
+    let text = text.trim();
+    if !text.chars().any(is_cjk)
+        || re(&TAGS, r"<[^>]+>").replace_all(text, "").trim().is_empty()
+        || re(
+            &FILE,
+            r"(?i)^\S*\.(?:png|jpe?g|webp|gif|bmp|svg|ogg|mp3|wav|m4a|mp4|webm|avi|json|js|txt|csv|css|html?|ttf|otf|woff2?|rpgmvp|rpgmvo|rpgmvm|png_|ogg_|m4a_|efkefc)$|^(?:www/)?(?:img|audio|movies|fonts|data|js)/",
+        )
+        .is_match(text)
+        || re(
+            &SCRIPT,
+            r"\$(?:game|data|plugin)|\bfunction\s*\(|=>|\bthis\.|\breturn\b[^\n]*;|\b(?:var|let|const)\s+\w+\s*=|[=!]==?|&&|\|\||\b\w+\.\w+\(|^\s*//",
+        )
+        .is_match(text)
+    {
+        return false;
+    }
+    match param_kind(name) {
+        ParamKind::Technical => false,
+        ParamKind::Display => !refs.scenarios.contains(text),
+        ParamKind::Neutral => {
+            (re(&SENTENCE, r"[。！？!?…「」『』\n]|\\[A-Za-z]+\[\d+\]").is_match(text)
+                || text.split_whitespace().count() >= 3)
+                && !refs.is_reference(text)
+        }
+    }
+}
+
+/// The value of a string that holds JSON itself.
+fn embedded_json(text: &str) -> Option<Value> {
+    if !text.starts_with(['{', '[', '"']) {
+        return None;
+    }
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(|v| v.is_object() || v.is_array() || v.is_string())
+}
+
+/// The display text in a plugin parameter value, `name` being the innermost parameter name.
+fn collect_params(val: &Value, name: &str, path: &str, refs: &RpgReferences, out: &mut Vec<RpgStringSlot>) {
     match val {
+        Value::String(s) => {
+            if let Some(inner) = embedded_json(s) {
+                collect_params(&inner, name, &format!("{path}{INTO_JSON}"), refs, out);
+            } else if is_display_text(name, s, refs) {
+                push(out, path.to_string(), s);
+            }
+        }
         Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
-                walk_collect(item, &format!("{path}/{i}"), out);
+                collect_params(item, name, &format!("{path}/{i}"), refs, out);
             }
         }
         Value::Object(map) => {
-            // RPG Maker event command: { "code": 401|405|102|320|324|325, "parameters": [...] }
-            if let Some(code) = map.get("code").and_then(|v| v.as_i64()) {
-                if let Some(params) = map.get("parameters").and_then(|v| v.as_array()) {
-                    match code {
-                        401 | 405 => {
-                            if let Some(s) = params.first().and_then(|v| v.as_str()) {
-                                if needs_translation(s) {
-                                    out.push(RpgStringSlot {
-                                        id: format!("{path}/parameters/0"),
-                                        original: s.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        320 | 324 | 325 => {
-                            // Change Name / Nickname / Profile: parameters = [actorId, newText]
-                            if let Some(s) = params.get(1).and_then(|v| v.as_str()) {
-                                if needs_translation(s) {
-                                    out.push(RpgStringSlot {
-                                        id: format!("{path}/parameters/1"),
-                                        original: s.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        102 => {
-                            if let Some(choices) = params.first().and_then(|v| v.as_array()) {
-                                for (ci, c) in choices.iter().enumerate() {
-                                    if let Some(s) = c.as_str() {
-                                        if needs_translation(s) {
-                                            out.push(RpgStringSlot {
-                                                id: format!("{path}/parameters/0/{ci}"),
-                                                original: s.to_string(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
+            for (k, v) in map {
+                collect_params(v, k, &format!("{path}/{}", escape_pointer(k)), refs, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extraction
+// ---------------------------------------------------------------------------
+
+fn push(out: &mut Vec<RpgStringSlot>, id: String, original: &str) {
+    out.push(RpgStringSlot {
+        id,
+        original: original.to_string(),
+    });
+}
+
+fn command(val: &Value) -> Option<(i64, &Vec<Value>)> {
+    let map = val.as_object()?;
+    Some((map.get("code")?.as_i64()?, map.get("parameters")?.as_array()?))
+}
+
+/// A list of event commands: every item has a code and parameters. A file that is not one of the
+/// engine's own must have the indent too (`strict`).
+fn is_event_list(arr: &[Value], strict: bool) -> bool {
+    !arr.is_empty() && arr.iter().all(|c| command(c).is_some() && (!strict || c.get("indent").is_some()))
+}
+
+/// The text of an event command list. Script code (355/655), comments (108/408) and the editor's copy
+/// of a plugin command's arguments (657) are never read. A dialogue box (consecutive 401 or 405 lines)
+/// is one slot with the id of its first line.
+fn collect_commands(list: &[Value], path: &str, refs: &RpgReferences, out: &mut Vec<RpgStringSlot>) {
+    let mut i = 0;
+    while i < list.len() {
+        let at = i;
+        i += 1;
+        let Some((code, params)) = command(&list[at]) else { continue };
+        let base = format!("{path}/{at}/parameters");
+        let mut text_at = |n: usize| {
+            if let Some(s) = params.get(n).and_then(Value::as_str).filter(|s| needs_translation(s)) {
+                push(out, format!("{base}/{n}"), s);
+            }
+        };
+        match code {
+            401 | 405 => {
+                let mut lines = vec![first_line(params)];
+                while let Some((_, next)) = list.get(i).and_then(command).filter(|(c, _)| *c == code) {
+                    lines.push(first_line(next));
+                    i += 1;
+                }
+                let block = lines.join("\n");
+                if needs_translation(&block) {
+                    push(out, format!("{base}/0"), &block);
+                }
+            }
+            // MZ Show Text header: the speaker name box
+            101 => text_at(4),
+            // Change Name / Nickname / Profile: parameters = [actorId, newText]
+            320 | 324 | 325 => text_at(1),
+            102 => {
+                for (ci, c) in params.first().and_then(Value::as_array).into_iter().flatten().enumerate() {
+                    if let Some(s) = c.as_str().filter(|s| needs_translation(s)) {
+                        push(out, format!("{base}/0/{ci}"), s);
                     }
                 }
+            }
+            // MZ plugin command: only the arguments, never the plugin / command names
+            357 => {
+                if let Some(args) = params.get(3) {
+                    collect_params(args, "", &format!("{base}/3"), refs, out);
+                }
+            }
+            // MV plugin command: "Command arg arg"
+            356 => {
+                let words: Vec<&str> = params.first().and_then(Value::as_str).unwrap_or("").split(' ').collect();
+                for (wi, word) in words.iter().enumerate().skip(1) {
+                    if is_display_text(words[0], word, refs) {
+                        push(out, format!("{base}/0{WORD}{wi}"), word);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn first_line(params: &[Value]) -> &str {
+    params.first().and_then(Value::as_str).unwrap_or("")
+}
+
+/// Walk a parsed RPG Maker JSON document and collect all translatable strings.
+pub fn extract_rpg_strings(doc: &Value) -> Vec<RpgStringSlot> {
+    let mut out = Vec::new();
+    walk_collect(doc, "", &RpgReferences::default(), &mut out);
+    out
+}
+
+/// The translatable strings of one file of [`discover_rpg_files`].
+pub fn extract_rpg_file_strings(file: &RpgFile, doc: &Value, refs: &RpgReferences) -> Vec<RpgStringSlot> {
+    let mut out = Vec::new();
+    match file.kind {
+        RpgFileKind::Database => walk_collect(doc, "", refs, &mut out),
+        RpgFileKind::EventLibrary => walk_library(doc, "", refs, &mut out),
+        RpgFileKind::PluginParameters => {
+            for (i, plugin) in doc.as_array().into_iter().flatten().enumerate() {
+                if plugin.get("status").and_then(Value::as_bool) == Some(true) {
+                    if let Some(params) = plugin.get("parameters") {
+                        collect_params(params, "", &format!("/{i}/parameters"), refs, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Only the event command lists of a document (a scenario file, Troops.json).
+fn walk_library(val: &Value, path: &str, refs: &RpgReferences, out: &mut Vec<RpgStringSlot>) {
+    match val {
+        Value::Array(arr) if is_event_list(arr, true) => collect_commands(arr, path, refs, out),
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                walk_library(item, &format!("{path}/{i}"), refs, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                walk_library(v, &format!("{path}/{}", escape_pointer(k)), refs, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_collect(val: &Value, path: &str, refs: &RpgReferences, out: &mut Vec<RpgStringSlot>) {
+    match val {
+        Value::Array(arr) if is_event_list(arr, false) => collect_commands(arr, path, refs, out),
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                walk_collect(item, &format!("{path}/{i}"), refs, out);
+            }
+        }
+        Value::Object(map) => {
+            // A single command (a move route), or a sound: {name, volume, pitch, pan} names an audio file
+            if map.contains_key("code") || (map.contains_key("volume") && map.contains_key("pitch")) {
                 return;
             }
             // System.json `terms` block: `basic`, `commands`, `params` (arrays) and `messages` (map)
@@ -115,25 +404,15 @@ fn walk_collect(val: &Value, path: &str, out: &mut Vec<RpgStringSlot>) {
                     match v {
                         Value::Array(arr) => {
                             for (i, item) in arr.iter().enumerate() {
-                                if let Some(s) = item.as_str() {
-                                    if needs_translation(s) {
-                                        out.push(RpgStringSlot {
-                                            id: format!("{child_path}/{i}"),
-                                            original: s.to_string(),
-                                        });
-                                    }
+                                if let Some(s) = item.as_str().filter(|s| needs_translation(s)) {
+                                    push(out, format!("{child_path}/{i}"), s);
                                 }
                             }
                         }
                         Value::Object(msgs) => {
                             for (mk, mv) in msgs {
-                                if let Some(s) = mv.as_str() {
-                                    if needs_translation(s) {
-                                        out.push(RpgStringSlot {
-                                            id: format!("{child_path}/{mk}"),
-                                            original: s.to_string(),
-                                        });
-                                    }
+                                if let Some(s) = mv.as_str().filter(|s| needs_translation(s)) {
+                                    push(out, format!("{child_path}/{}", escape_pointer(mk)), s);
                                 }
                             }
                         }
@@ -143,48 +422,292 @@ fn walk_collect(val: &Value, path: &str, out: &mut Vec<RpgStringSlot>) {
                 return;
             }
             for (k, v) in map {
-                let child_path = format!("{path}/{k}");
+                let child_path = format!("{path}/{}", escape_pointer(k));
                 if DB_TEXT_FIELDS.contains(&k.as_str()) {
-                    if let Some(s) = v.as_str() {
-                        if needs_translation(s) {
-                            out.push(RpgStringSlot {
-                                id: child_path,
-                                original: s.to_string(),
-                            });
-                            continue;
-                        }
+                    if let Some(s) = v.as_str().filter(|s| needs_translation(s)) {
+                        push(out, child_path, s);
+                        continue;
                     }
                 }
-                walk_collect(v, &child_path, out);
+                if path.is_empty() && SYSTEM_NAME_LISTS.contains(&k.as_str()) {
+                    for (i, item) in v.as_array().into_iter().flatten().enumerate() {
+                        // a name some note tag uses (`<Equip Slot: ...>`) has to stay
+                        if let Some(s) = item.as_str().filter(|s| needs_translation(s) && !refs.note_tags.contains(s)) {
+                            push(out, format!("{child_path}/{i}"), s);
+                        }
+                    }
+                    continue;
+                }
+                walk_collect(v, &child_path, refs, out);
             }
         }
         _ => {}
     }
 }
 
-/// Apply `pointer_path -> translated_string` back into the RPG Maker JSON document in-place.
-pub fn apply_rpg_translations(doc: &mut Value, translations: &HashMap<String, String>) -> usize {
-    let mut applied = 0usize;
-    for (ptr, tr) in translations {
-        if let Some(slot) = doc.pointer_mut(ptr) {
-            if slot.is_string() && !tr.trim().is_empty() {
-                *slot = Value::String(tr.clone());
-                applied += 1;
+// ---------------------------------------------------------------------------
+// Applying
+// ---------------------------------------------------------------------------
+
+/// Spread `text` over `count` message lines at word boundaries; empty lines are a space.
+fn wrap_to_lines(text: &str, count: usize) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let total: usize = words.iter().map(|w| w.chars().count()).sum::<usize>() + words.len().saturating_sub(1);
+    let target = total as f64 / count.max(1) as f64;
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in words {
+        let joined = line.chars().count() + word.chars().count() + usize::from(!line.is_empty());
+        if !line.is_empty() && joined as f64 > target && lines.len() + 1 < count {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    lines.push(line);
+    lines.resize(count.max(1), " ".into());
+    lines
+}
+
+/// Write a dialogue box back over the lines it was read from.
+fn apply_message(list: &mut [Value], first: usize, tr: &str) -> bool {
+    let code_at = |v: &Value| command(v).map(|(c, _)| c);
+    let Some(code) = list.get(first).and_then(code_at) else { return false };
+    let count = list[first..].iter().take_while(|v| code_at(v) == Some(code)).count();
+    let mut lines: Vec<String> = tr.split('\n').map(str::to_string).collect();
+    if lines.len() < count {
+        lines = wrap_to_lines(tr, count);
+    } else if lines.len() > count {
+        let rest = lines.split_off(count - 1).join(" ");
+        lines.push(rest);
+    }
+    for (cmd, line) in list[first..first + count].iter_mut().zip(lines) {
+        if let Some(slot) = cmd.pointer_mut("/parameters/0") {
+            *slot = Value::String(line);
+        }
+    }
+    true
+}
+
+fn apply_one(doc: &mut Value, id: &str, tr: &str) -> bool {
+    // into the JSON a string holds, then back into the string
+    if let Some((outer, inner)) = id.split_once(INTO_JSON) {
+        let Some(slot) = doc.pointer_mut(outer) else { return false };
+        let Some(mut value) = slot.as_str().and_then(embedded_json) else { return false };
+        if !apply_one(&mut value, inner, tr) {
+            return false;
+        }
+        *slot = Value::String(value.to_string());
+        return true;
+    }
+    if let Some((ptr, word)) = id.split_once(WORD) {
+        let Some(slot) = doc.pointer_mut(ptr) else { return false };
+        let mut words: Vec<String> = slot.as_str().unwrap_or("").split(' ').map(str::to_string).collect();
+        let Some(target) = word.parse::<usize>().ok().and_then(|i| words.get_mut(i)) else { return false };
+        // The engine splits the line at spaces: no-break spaces keep the text one argument
+        *target = tr.split_whitespace().collect::<Vec<_>>().join("\u{a0}");
+        *slot = Value::String(words.join(" "));
+        return true;
+    }
+    if let Some((list, first)) = id.strip_suffix("/parameters/0").and_then(|p| p.rsplit_once('/')) {
+        if let (Some(cmds), Ok(first)) = (doc.pointer_mut(list).and_then(Value::as_array_mut), first.parse::<usize>()) {
+            if matches!(cmds.get(first).and_then(command), Some((401 | 405, _))) {
+                return apply_message(cmds, first, tr);
             }
         }
     }
-    applied
+    match doc.pointer_mut(id) {
+        Some(slot) if slot.is_string() => {
+            *slot = Value::String(tr.to_string());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Apply `slot id -> translated_string` back into the RPG Maker JSON document in-place.
+pub fn apply_rpg_translations(doc: &mut Value, translations: &HashMap<String, String>) -> usize {
+    translations
+        .iter()
+        .filter(|(id, tr)| !tr.trim().is_empty() && apply_one(doc, id, tr))
+        .count()
+}
+
+// ---------------------------------------------------------------------------
+// The files of a game
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpgFileKind {
+    /// `data/*.json`: database, maps, common events.
+    Database,
+    /// Any other JSON file with event command lists; nothing but those lists is text.
+    EventLibrary,
+    /// `js/plugins.js`.
+    PluginParameters,
+}
+
+#[derive(Debug, Clone)]
+pub struct RpgFile {
+    pub path: PathBuf,
+    /// Where the translated copy goes in the output folder: the bare name for a file of the data
+    /// folder, else its path from the game folder (`scenario/Scenario.json`, `js/plugins.js`).
+    pub output: String,
+    pub kind: RpgFileKind,
+}
+
+impl RpgFile {
+    /// The document and the text around it (`js/plugins.js` is a script with one array).
+    pub fn read(&self) -> Result<(Value, String, String)> {
+        let raw = std::fs::read_to_string(&self.path)?;
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        if self.kind != RpgFileKind::PluginParameters {
+            return Ok((serde_json::from_str(raw)?, String::new(), String::new()));
+        }
+        static ARRAY: OnceLock<Regex> = OnceLock::new();
+        let start = re(&ARRAY, r"\$plugins\s*=\s*\[").find(raw).ok_or_else(|| anyhow!("no $plugins array"))?.end() - 1;
+        let mut stream = serde_json::Deserializer::from_str(&raw[start..]).into_iter::<Value>();
+        let doc = stream.next().ok_or_else(|| anyhow!("no $plugins array"))??;
+        let end = start + stream.byte_offset();
+        Ok((doc, raw[..start].to_string(), raw[end..].to_string()))
+    }
+
+    /// The file's text again after translating its document.
+    pub fn render(&self, doc: &Value, before: &str, after: &str) -> Result<String> {
+        if self.kind != RpgFileKind::PluginParameters {
+            return Ok(serde_json::to_string_pretty(doc)?);
+        }
+        let rows: Vec<String> = doc.as_array().into_iter().flatten().map(Value::to_string).collect();
+        Ok(format!("{before}[\n{}\n]{after}", rows.join(",\n")))
+    }
+}
+
+/// `(game folder, data folder)` of a project folder or of its data folder.
+fn game_layout(root: &Path) -> (PathBuf, PathBuf) {
+    for data in [root.join("data"), root.join("www").join("data")] {
+        if data.is_dir() {
+            return (root.to_path_buf(), data);
+        }
+    }
+    let is_data = root.file_name().map(|n| n.eq_ignore_ascii_case("data")).unwrap_or(false);
+    match root.parent().filter(|p| is_data && p.join("js").is_dir()) {
+        Some(game) => (game.to_path_buf(), root.to_path_buf()),
+        None => (root.to_path_buf(), root.to_path_buf()),
+    }
+}
+
+/// Every file below `dir`, sorted, without [`SKIP_SCAN_DIRS`] and second copies of the data folder.
+fn walk_files(dir: &Path, data_dir: &Path, out: &mut Vec<PathBuf>) {
+    if dir != data_dir && dir.join("System.json").is_file() && dir.join("MapInfos.json").is_file() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if !SKIP_SCAN_DIRS.contains(&name.as_str()) {
+                    walk_files(&e.path(), data_dir, out);
+                }
+            }
+            Ok(t) if t.is_file() => out.push(e.path()),
+            _ => {}
+        }
+    }
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).ok()
+}
+
+/// The names event command lists are kept under; `None` when the document holds no list.
+fn library_names(val: &Value, path: &mut Vec<String>, names: &mut HashSet<String>) -> bool {
+    match val {
+        Value::Array(arr) if is_event_list(arr, true) => {
+            names.extend(path.iter().cloned());
+            true
+        }
+        Value::Array(arr) => arr.iter().fold(false, |found, item| library_names(item, path, names) || found),
+        Value::Object(map) => map.iter().fold(false, |found, (k, v)| {
+            path.push(k.clone());
+            let here = library_names(v, path, names);
+            path.pop();
+            here || found
+        }),
+        _ => false,
+    }
+}
+
+/// Every file of the game that can hold text the player sees, and the names in it that must stay:
+/// the database and maps, every other JSON file whose content is event command lists (found by
+/// structure, not by name), and the plugin parameters.
+pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> {
+    let (game_dir, data_dir) = game_layout(root);
+    let mut refs = RpgReferences::default();
+    let mut files: Vec<RpgFile> = discover_rpg_json_files(root)?
+        .into_iter()
+        .map(|path| {
+            let output = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // Troop names are for the editor; the battle event pages are text
+            let kind = if output == "Troops.json" { RpgFileKind::EventLibrary } else { RpgFileKind::Database };
+            RpgFile { path, output, kind }
+        })
+        .collect();
+
+    let mut all = Vec::new();
+    walk_files(&game_dir, &data_dir, &mut all);
+    for path in &all {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        refs.names.insert(name.split('.').next().unwrap_or("").to_string());
+        let is_json = name.to_lowercase().ends_with(".json");
+        if !is_json || path.parent() == Some(data_dir.as_path()) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else { continue };
+        if !["\"code\"", "\"indent\"", "\"parameters\""].iter().all(|k| raw.contains(k)) {
+            continue;
+        }
+        if read_json(path).map(|doc| library_names(&doc, &mut Vec::new(), &mut refs.scenarios)) == Some(true) {
+            let output = path.strip_prefix(&game_dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            files.push(RpgFile { path: path.clone(), output, kind: RpgFileKind::EventLibrary });
+        }
+    }
+    let plugins = data_dir.parent().unwrap_or(&game_dir).join("js").join("plugins.js");
+    if plugins.is_file() {
+        let output = plugins.strip_prefix(&game_dir).unwrap_or(&plugins).to_string_lossy().replace('\\', "/");
+        files.push(RpgFile { path: plugins, output, kind: RpgFileKind::PluginParameters });
+    }
+
+    if let Some(system) = read_json(&data_dir.join("System.json")) {
+        for list in ["switches", "variables"] {
+            let names = system.get(list).and_then(Value::as_array).into_iter().flatten();
+            refs.names.extend(names.filter_map(Value::as_str).map(|s| s.trim().to_string()));
+        }
+    }
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    for path in all.iter().filter(|p| p.parent() == Some(data_dir.as_path())) {
+        let named = ["CommonEvents.json", "MapInfos.json", "Troops.json"].iter().any(|n| path.ends_with(n));
+        let doc = if path.extension().map(|e| e == "json").unwrap_or(false) { read_json(path) } else { None };
+        for entry in doc.as_ref().and_then(Value::as_array).into_iter().flatten() {
+            if let Some(name) = entry.get("name").and_then(Value::as_str).filter(|_| named) {
+                refs.names.insert(name.trim().to_string());
+            }
+            for tag in re(&TAG, r"<[^>]+>").find_iter(entry.get("note").and_then(Value::as_str).unwrap_or("")) {
+                refs.note_tags.push_str(tag.as_str());
+            }
+        }
+    }
+    Ok((files, refs))
 }
 
 /// Discover translatable RPG Maker `data/*.json` files in a project or data folder.
 pub fn discover_rpg_json_files(root: &Path) -> Result<Vec<PathBuf>> {
-    let data_dir = if root.join("data").is_dir() {
-        root.join("data")
-    } else if root.join("www").join("data").is_dir() {
-        root.join("www").join("data")
-    } else {
-        root.to_path_buf()
-    };
+    let (_, data_dir) = game_layout(root);
     let mut files = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&data_dir) {
         for e in rd.flatten() {
@@ -315,5 +838,141 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["Actors.json", "Map001.json"]);
+    }
+
+    fn cmd(code: i64, parameters: Value) -> Value {
+        json!({ "code": code, "indent": 0, "parameters": parameters })
+    }
+
+    fn write_json(path: PathBuf, doc: &Value) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, doc.to_string()).unwrap();
+    }
+
+    fn text_of(slots: &[RpgStringSlot]) -> Vec<&str> {
+        slots.iter().map(|s| s.original.as_str()).collect()
+    }
+
+    /// The same fixture idea as `tests/test_rpgmaker_all_text.py`: dialogue outside `data/`, battle
+    /// events, plugin text, next to ids, scripts, files and comments that must stay.
+    fn full_game(root: &Path) -> Value {
+        let lines = json!(["一行目", "二行目"]).to_string();
+        let args = json!({
+            "id": "序章_02", "text": "号外だ", "file": "扉。", "other": "序章_02", "extra": "本当に行くの？",
+            "struct": json!({ "image": "扉。", "lines": lines }).to_string(),
+        });
+        let scenario = json!({
+            "序章_01": [
+                cmd(108, json!(["コメント。訳さない！"])), cmd(355, json!(["$gameMessage.add('スクリプト。');"])),
+                cmd(357, json!(["Talk", "play", "再生", args])), cmd(657, json!(["本文 = 号外だ。"])),
+                cmd(101, json!(["", 0, 0, 2, "村長"])), cmd(401, json!(["おはよう。"])), cmd(401, json!(["いい天気だね。"])),
+                cmd(401, json!(["行こう。"])), cmd(101, json!(["", 0, 0, 2, "\\N[74]A"])), cmd(401, json!(["……"])),
+                cmd(102, json!([["見る", "見ない"], 1])), cmd(402, json!([0, "見る"])), cmd(0, json!([])),
+            ],
+            "序章_02": [
+                cmd(356, json!(["D_TEXT 新しい朝 24"])), cmd(356, json!(["PlaySe 鐘の音"])),
+                cmd(325, json!([1, "王都の少年。"])), cmd(0, json!([])),
+            ],
+        });
+        write_json(root.join("scenario/Scenario.json"), &scenario);
+        write_json(root.join("data/System.json"), &json!({
+            "gameTitle": "勇者", "equipTypes": ["", "武器", "盾"], "skillTypes": ["", "魔法"],
+            "switches": ["", "扉を開けた？"], "titleBgm": { "name": "夜明け", "pan": 0, "pitch": 100, "volume": 90 },
+        }));
+        write_json(root.join("data/Weapons.json"),
+            &json!([null, { "name": "木の剣", "description": "軽い剣。", "note": "<Equip Slot: 盾>" }]));
+        write_json(root.join("data/Enemies.json"), &json!([null, { "name": "スライム", "battlerName": "粘体" }]));
+        write_json(root.join("data/Troops.json"),
+            &json!([null, { "name": "スライム*2", "pages": [{ "list": [cmd(401, json!(["ぷるぷる。"])), cmd(0, json!([]))] }] }]));
+        write_json(root.join("save/file1.json"), &json!([cmd(401, json!(["セーブの文章。"]))]));
+        write_json(root.join("translated_data/old.json"), &json!([cmd(401, json!(["古い文章。"]))]));
+        write_json(root.join("img/sheet.json"), &json!({ "frames": { "剣.png": {} }, "code": 1, "indent": 0, "parameters": [] }));
+        write_json(root.join("js/rmmz_core.json"), &json!({}));
+        let plugins = json!([
+            { "name": "Menu", "status": true, "description": "メニュー。", "parameters": {
+                "Help Text": "持ち物を見る", "Title Image": "題字。", "actor1": "ロザリー", "Help Message": "序章_01",
+                "Open Script": "$gameMessage.add('こんにちは。')", "Popup": "扉を開けた？", "Label": "よろしいですか？" } },
+            { "name": "Off", "status": false, "description": "", "parameters": { "Help Text": "使わない" } },
+        ]);
+        std::fs::write(root.join("js/plugins.js"),
+            format!("// Generated by RPG Maker.\nvar $plugins =\n{};\n", serde_json::to_string_pretty(&plugins).unwrap())).unwrap();
+        scenario
+    }
+
+    #[test]
+    fn finds_text_outside_the_data_folder_and_leaves_lookup_names_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = full_game(tmp.path());
+        let (files, refs) = discover_rpg_files(tmp.path()).unwrap();
+        let outputs: Vec<&str> = files.iter().map(|f| f.output.as_str()).collect();
+        assert_eq!(outputs, vec!["Enemies.json", "System.json", "Troops.json", "Weapons.json",
+            "scenario/Scenario.json", "js/plugins.js"]);
+        // the data folder itself may be the picked folder
+        assert_eq!(discover_rpg_files(&tmp.path().join("data")).unwrap().0.len(), files.len());
+
+        let found = |output: &str| {
+            let file = files.iter().find(|f| f.output == output).unwrap();
+            let (doc, before, after) = file.read().unwrap();
+            let slots = extract_rpg_file_strings(file, &doc, &refs);
+            (file, doc, before, after, slots)
+        };
+        assert_eq!(text_of(&found("Enemies.json").4), vec!["スライム"]);
+        assert_eq!(text_of(&found("Troops.json").4), vec!["ぷるぷる。"]);
+        assert_eq!(text_of(&found("Weapons.json").4), vec!["軽い剣。", "木の剣"]);
+        // no BGM file name, no switch, and 盾 is used by a note tag
+        assert_eq!(text_of(&found("System.json").4), vec!["武器", "勇者", "魔法"]);
+
+        let (file, mut doc, before, after, slots) = found("scenario/Scenario.json");
+        assert_eq!(text_of(&slots), vec!["本当に行くの？", "一行目", "二行目", "号外だ", "村長",
+            "おはよう。\nいい天気だね。\n行こう。", "見る", "見ない", "新しい朝", "王都の少年。"]);
+        let translated: HashMap<String, String> =
+            slots.iter().map(|s| (s.id.clone(), format!("EN {}", s.original.replace('\n', " ")))).collect();
+        assert_eq!(apply_rpg_translations(&mut doc, &translated), slots.len());
+        let doc: Value = serde_json::from_str(&file.render(&doc, &before, &after).unwrap()).unwrap();
+        let (list, source) = (&doc["序章_01"], &original["序章_01"]);
+        for i in [0, 1, 3, 8, 9, 11, 12] {
+            assert_eq!(list[i], source[i]);
+        }
+        let args = &list[2]["parameters"][3];
+        assert_eq!(args["id"], "序章_02");
+        assert_eq!(args["other"], "序章_02");
+        assert_eq!(args["file"], "扉。");
+        assert_eq!(args["text"], "EN 号外だ");
+        let inner: Value = serde_json::from_str(args["struct"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["image"], "扉。");
+        assert_eq!(serde_json::from_str::<Value>(inner["lines"].as_str().unwrap()).unwrap(), json!(["EN 一行目", "EN 二行目"]));
+        let box_lines: Vec<&str> = (5..8).map(|i| list[i]["parameters"][0].as_str().unwrap()).collect();
+        assert_eq!(box_lines.join(" "), "EN おはよう。 いい天気だね。 行こう。");
+        assert!(box_lines.iter().all(|l| !l.is_empty()));
+        assert_eq!(doc["序章_02"][0]["parameters"][0], "D_TEXT EN\u{a0}新しい朝 24");
+        assert_eq!(doc["序章_02"][1], original["序章_02"][1]);
+
+        let (file, mut doc, before, after, slots) = found("js/plugins.js");
+        assert_eq!(text_of(&slots), vec!["持ち物を見る", "よろしいですか？"]);
+        let translated = slots.iter().map(|s| (s.id.clone(), "Shown \"text\"".to_string())).collect();
+        assert_eq!(apply_rpg_translations(&mut doc, &translated), 2);
+        let js = file.render(&doc, &before, &after).unwrap();
+        assert!(js.starts_with("// Generated by RPG Maker.\nvar $plugins =\n[\n{") && js.ends_with("}\n];\n"));
+        std::fs::write(&file.path, &js).unwrap();
+        let (again, _, _) = file.read().unwrap();
+        assert_eq!(again[0]["parameters"]["Help Text"], "Shown \"text\"");
+        assert_eq!(again[0]["parameters"]["actor1"], "ロザリー");
+        assert_eq!(again[1]["parameters"]["Help Text"], "使わない");
+    }
+
+    #[test]
+    fn display_text_rule_matches_pyside6() {
+        let refs = RpgReferences::default();
+        for (name, text, expected) in [
+            ("text", "号外だ", true), ("messageText", "号外だ", true), ("ヘルプ文章", "号外だ", true),
+            ("displayName", "村長", true), ("popup", "鍵を手に入れた！", true), ("popup", "\\C[2]鍵\\C[0]", true),
+            ("text", "OK", false), ("text", "120", false), ("text", "タイトル画面.png", false),
+            ("text", "img/pictures/題字", false), ("text", "$gameVariables.value(3) + '個'", false),
+            ("textColor", "赤。", false), ("textFile", "扉。", false), ("eventId", "号外だ！", false),
+            ("画像ファイル", "扉。", false), ("テキスト色", "赤。", false), ("actor1", "ロザリー", false),
+        ] {
+            assert_eq!(is_display_text(name, text, &refs), expected, "{name}: {text}");
+        }
+        assert_eq!(name_words("MEVolume help_Text2"), vec!["me", "volume", "help", "text"]);
     }
 }
