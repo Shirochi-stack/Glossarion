@@ -974,20 +974,16 @@ impl JobEngine {
         if !no_glossary && !extraction_merges {
             crate::glossary_engine::sync_unified_glossary(&self.config, &self.glossary, &self.bus, job_id, &book, "start");
         }
-        let multipass_enabled = !translate_only
-            && !options.skip_multipass
-            && (self
+        // the Multipass toggle (PySide6 `MULTIPASS_MODE`)
+        let multipass_toggle = self
+            .config
+            .get_bool_any(&["multipass_mode", "enable_multipass"], false)
+            || self
                 .config
-                .get_bool_any(&["multipass_mode", "enable_multipass"], false)
-                || self
-                    .config
-                    .get_str("multipass_mode")
-                    .map(|s| {
-                        !s.trim().is_empty()
-                            && !s.eq_ignore_ascii_case("off")
-                            && !s.eq_ignore_ascii_case("false")
-                    })
-                    .unwrap_or(false));
+                .get_str("multipass_mode")
+                .map(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+        let multipass_enabled = !translate_only && !options.skip_multipass && multipass_toggle;
 
         let (_, all_chapters) = self.progress.list_chapters(book_id)?;
         let chapter_range_raw = self.config.get_str("chapter_range").unwrap_or_default();
@@ -1304,26 +1300,19 @@ impl JobEngine {
                     None,
                 );
                 self.update_job_phase(job_id, "Refinement");
-                run_multipass_refinement(
-                    &self.config,
-                    &self.glossary,
-                    &self.progress,
-                    &self.providers,
-                    &self.bus,
+                // the configured multipass mode only while the Multipass toggle is on, else Full
+                let mode = crate::refinement::refinement_output_mode(&self.config, multipass_toggle);
+                self.run_refinement(
                     job_id,
                     &book,
-                    None,
+                    &mode,
                     options.chapter_keys.as_deref(),
+                    true,
+                    multipass_toggle,
                     options.force_refine,
+                    false,
                     cancel,
                     soft_stop,
-                    |done, total, failed| {
-                        let pct = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
-                        self.update_job_progress(
-                            job_id,
-                            JobProgress { completed: done, total, failed, percent: pct, eta_seconds: None },
-                        );
-                    },
                 )
                 .await?;
                 return Ok(());
@@ -1368,36 +1357,17 @@ impl JobEngine {
                 .or_else(|| self.config.get_str("multipass_refinement_mode"))
                 .unwrap_or_else(|| "full".into());
             self.update_job_phase(job_id, &format!("Multipass Refinement ({mp_mode})"));
-            run_multipass_refinement(
-                &self.config,
-                &self.glossary,
-                &self.progress,
-                &self.providers,
-                &self.bus,
+            self.run_refinement(
                 job_id,
                 &book,
-                Some(&mp_mode),
+                &mp_mode,
                 options.chapter_keys.as_deref(),
+                true,
+                true,
                 options.force_refine,
+                true,
                 cancel,
                 soft_stop,
-                |done, total, failed| {
-                    let pct = if total > 0 {
-                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
-                    } else {
-                        100.0
-                    };
-                    self.update_job_progress(
-                        job_id,
-                        JobProgress {
-                            completed: done,
-                            total,
-                            failed,
-                            percent: pct,
-                            eta_seconds: None,
-                        },
-                    );
-                },
             )
             .await?;
         }
@@ -1417,7 +1387,7 @@ impl JobEngine {
                 .config
                 .get_str("scan_phase_mode")
                 .unwrap_or_else(|| "quick-scan".into());
-            self.run_qa_scan_inline(job_id, &book, &mode_str).await?;
+            self.run_qa_scan_inline(job_id, &book, &mode_str, None).await?;
         }
 
         if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
@@ -3023,6 +2993,7 @@ impl JobEngine {
                                     &last_model_used,
                                     &last_key_used,
                                 );
+                                let _ = engine.progress.save_chunk_source(&book_id, &ch.key, c_idx, &chunk);
                             }
                             out_parts.push(chunk_html);
                         }
@@ -4624,6 +4595,7 @@ impl JobEngine {
         job_id: &str,
         book: &BookRecord,
         mode_str: &str,
+        only: Option<&[String]>,
     ) -> Result<glossarion_qa::QaScanReport> {
         let mode = glossarion_qa::QaScanMode::from_str_loose(mode_str);
         let mut opts = build_qa_options(&self.config, mode);
@@ -4636,8 +4608,12 @@ impl JobEngine {
         let eng = self.clone();
         let b = book.clone();
         let jid = job_id.to_string();
+        let only: Option<Vec<String>> = only.map(|k| k.to_vec());
         let report = tokio::task::spawn_blocking(move || -> Result<glossarion_qa::QaScanReport> {
-            let (_, chs) = eng.progress.list_chapters(&b.id)?;
+            let (_, mut chs) = eng.progress.list_chapters(&b.id)?;
+            if let Some(keys) = &only {
+                chs.retain(|c| keys.iter().any(|k| k == &c.key));
+            }
             let source_epub = Path::new(&b.source_path);
             let out_dir = Path::new(&b.output_folder);
             if opts.file_checks.warn_name_mismatch && opts.file_checks.check_word_count_ratio {
@@ -5312,6 +5288,86 @@ impl JobEngine {
     }
 
     /// Standalone Multipass Refinement job (`kind = "refine"` — Refine Only without re-translating!).
+    /// Multipass Refinement / the Refinement output mode on a book: the run's chapter selection and
+    /// (`apply_range`) chapter range, then (`prescan`) a QA scan of those chapters with the
+    /// configured scan mode and QA settings (PySide6 scans before it picks QA-failed targets).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_refinement(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        mode: &str,
+        chapter_keys: Option<&[String]>,
+        apply_range: bool,
+        multipass_active: bool,
+        force: bool,
+        prescan: bool,
+        cancel: &CancellationToken,
+        soft_stop: &AtomicBool,
+    ) -> Result<crate::refinement::RefinementSummary> {
+        let (_, chapters) = self.progress.list_chapters(&book.id)?;
+        let mut selected: Vec<&glossarion_core::progress::ChapterProgress> = chapters.iter().collect();
+        if let Some(keys) = chapter_keys.filter(|k| !k.is_empty()) {
+            selected.retain(|c| keys.iter().any(|k| k == &c.key));
+        }
+        let mut range_active = false;
+        if apply_range {
+            let raw = self.config.get_str("chapter_range").unwrap_or_default();
+            if let Some(ranges) = parse_chapter_range(&raw) {
+                range_active = true;
+                let numbers = book_chapter_numbers(&self.config, book, &chapters);
+                let before = selected.len();
+                selected.retain(|c| numbers.in_ranges(c, &ranges));
+                self.bus.log_stage(
+                    job_id,
+                    &book.id,
+                    "refine",
+                    "info",
+                    "chapter_range",
+                    format!("🎯 Chapter range filter '{raw}' active: {} of {before} chapters selected for refinement", selected.len()),
+                    None,
+                );
+            }
+        }
+        let keys: Vec<String> = selected.iter().map(|c| c.key.clone()).collect();
+        if prescan && !keys.is_empty() && !(cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst)) {
+            let scan_mode = self.config.get_str("scan_phase_mode").unwrap_or_else(|| "quick-scan".into());
+            self.bus.log_stage(
+                job_id,
+                &book.id,
+                "refine",
+                "info",
+                "refine_prescan",
+                format!("🔍 QA scan ({scan_mode}) of {} chapter(s) before refinement", keys.len()),
+                None,
+            );
+            self.run_qa_scan_inline(job_id, book, &scan_mode, Some(&keys)).await?;
+        }
+        run_multipass_refinement(
+            &self.config,
+            &self.glossary,
+            &self.progress,
+            &self.providers,
+            &self.bus,
+            job_id,
+            book,
+            crate::refinement::RefinementOptions {
+                mode_override: Some(mode),
+                chapter_keys: Some(&keys),
+                force,
+                multipass_active,
+                range_active,
+            },
+            cancel,
+            soft_stop,
+            |done, total, failed| {
+                let pct = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
+                self.update_job_progress(job_id, JobProgress { completed: done, total, failed, percent: pct, eta_seconds: None });
+            },
+        )
+        .await
+    }
+
     pub fn submit_refinement_job(
         &self,
         book_id_or_path: String,
@@ -5375,39 +5431,10 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let res = run_multipass_refinement(
-                &engine.config,
-                &engine.glossary,
-                &engine.progress,
-                &engine.providers,
-                &engine.bus,
-                &jid,
-                &book,
-                mode_override.as_deref(),
-                chapter_keys.as_deref(),
-                force,
-                &cancel,
-                &soft_stop,
-                |done, total, failed| {
-                    let pct = if total > 0 {
-                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
-                    } else {
-                        100.0
-                    };
-                    engine.update_job_progress(
-                        &jid,
-                        JobProgress {
-                            completed: done,
-                            total,
-                            failed,
-                            percent: pct,
-                            eta_seconds: None,
-                        },
-                    );
-                },
-            )
-            .await
-            .map(|_| ());
+            let res = engine
+                .run_refinement(&jid, &book, &norm_mode, chapter_keys.as_deref(), false, true, force, true, &cancel, &soft_stop)
+                .await
+                .map(|_| ());
             engine.finish_job(&job_id, res);
         });
         Ok(info)
@@ -5746,7 +5773,7 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let res = match engine.run_qa_scan_inline(&jid, &book, &mode_str).await {
+            let res = match engine.run_qa_scan_inline(&jid, &book, &mode_str, None).await {
                 Ok(report) => {
                     engine.update_job_progress(
                         &jid,
@@ -7669,5 +7696,36 @@ mod tests {
         let wrapped = "Here is the translated metadata:\n{\"title\": \"Sanatorium Love\", \"description\": \"\", \"subjects\": []}\nHope this helps!";
         let v2 = parse_metadata_json_response(wrapped).expect("should parse embedded JSON");
         assert_eq!(v2["title"], "Sanatorium Love");
+    }
+}
+
+#[cfg(test)]
+mod refinement_scope_tests {
+    use super::*;
+    use crate::refinement::tests::{env, server, user_text, KO};
+
+    fn engine(e: &crate::refinement::tests::Env) -> JobEngine {
+        JobEngine::new(e.db.clone(), e.config.clone(), e.glossary.clone(), e.progress.clone(), e.providers.clone(), e.bus.clone())
+    }
+
+    // B1 / B2: the multipass phase keeps to the chapter range, and its QA pre-scan (configured scan
+    // mode) is what makes a chapter with leftover foreign text a Partial target.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipass_applies_chapter_range_and_prescans() {
+        let srv = server(std::sync::Arc::new(|_, _: &Value| "<p>Fixed.</p>".to_string()), None).await;
+        let mut e = env(&srv.base, json!({"chapter_range": "2", "scan_phase_mode": "quick-scan"}));
+        e.book.source_path = e.out.parent().unwrap().join("book.txt").to_string_lossy().into_owned();
+        for n in 1..=3 {
+            // translated and not yet scanned: only the pre-scan finds the Korean text
+            e.chapter(n, &format!("<html><body><p>Chapter {n} English.</p><p>{n}장 {KO}</p></body></html>"), "completed", &[]);
+        }
+        let eng = engine(&e);
+        let (cancel, soft) = (CancellationToken::new(), AtomicBool::new(false));
+        eng.run_refinement("job", &e.book, "partial", None, true, true, false, true, &cancel, &soft).await.unwrap();
+        let seen = srv.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "only the chapter in range");
+        assert!(user_text(&seen[0]).contains(&format!("2장 {KO}")), "{}", user_text(&seen[0]));
+        assert!(e.read(2).contains("<p>Fixed.</p>"));
+        assert!(e.read(1).contains(KO) && e.read(3).contains(KO));
     }
 }

@@ -2257,7 +2257,7 @@ pub fn check_pairs_progress(
 /// `json.dumps(..., indent=2)` does (serde_json's `Map` sorts its keys; its `preserve_order`
 /// feature would change every map the engine writes).
 #[derive(Debug, Clone, PartialEq)]
-enum OrderedJson {
+pub enum OrderedJson {
     Object(Vec<(String, OrderedJson)>),
     Array(Vec<OrderedJson>),
     Scalar(Value),

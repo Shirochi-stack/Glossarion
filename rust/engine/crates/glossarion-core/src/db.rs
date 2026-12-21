@@ -411,6 +411,12 @@ impl Db {
                 "refinement_status",
                 "TEXT NOT NULL DEFAULT ''",
             )?;
+            ensure_column(
+                c,
+                "chapter_chunks",
+                "source_html",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
 
             ensure_column(
                 c,
