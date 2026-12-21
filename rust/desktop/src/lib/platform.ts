@@ -91,6 +91,7 @@ export async function pickFiles(): Promise<string[]> {
         { name: "Books & Glossaries", extensions: ["epub", "pdf", "txt", "md", "html", "htm", "xhtml", "zip", "cbz", "srt", "vtt", "ass", "ssa", "sbv", "lrc", "sdlxliff", "csv", "json"] },
         // single pictures and videos (engine image_job.rs): each file is translated as one request
         { name: "Images & Videos", extensions: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "heif", "avif", "jxl", "mp4", "mov", "avi", "mkv", "webm"] },
+        { name: "RPG Maker MV / MZ game", extensions: ["exe"] },
       ],
     });
     return picked ? ([] as string[]).concat(picked) : [];

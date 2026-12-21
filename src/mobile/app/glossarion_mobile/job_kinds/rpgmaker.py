@@ -47,11 +47,9 @@ def run(ctx: Any) -> dict:
         raise JobError(str(exc)) from exc
     ctx.log(f"🎮 Game folder: {game_dir}")
     ctx.set_result(rpgmaker_game_dir=str(game_dir))
-    result = run_translation(ctx, [str(game_dir)])
-    translation_dir = os.path.join(str(game_dir), "GTool_Translation")
-    if os.path.isdir(translation_dir):
-        ctx.set_output_dir(translation_dir)
-    return result
+    # known before the run: its progress (one entry per data file) drives the job card and the Progress manager
+    ctx.set_output_dir(os.path.join(str(game_dir), "GTool_Translation"))
+    return run_translation(ctx, [str(game_dir)])
 
 
 KINDS = {

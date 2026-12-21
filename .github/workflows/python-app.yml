@@ -165,6 +165,7 @@ jobs:
           tests/test_sdlxliff_review_core.py \
           tests/test_image_job.py \
           tests/test_rpgmaker_job.py \
+          tests/test_rpgmaker_progress.py \
           tests/test_async_batch_core.py \
           tests/test_review_run_core.py \
           tests/test_u7_tool_cores.py \

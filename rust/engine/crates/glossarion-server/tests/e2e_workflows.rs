@@ -1809,3 +1809,142 @@ async fn config_import_decrypts_glossarion_enc_keys_with_its_key_file() {
 
     server_task.abort();
 }
+
+/// An RPG Maker game: Game.exe is opened as a book, the Progress Manager lists every data file with
+/// text and the chunks of a long one, a failed request marks its chunk and file, the next run sends
+/// only what is missing, and resetting a chunk or a file sends exactly its strings again.
+#[tokio::test]
+async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("My Game v1.0");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(root.join("Game.exe"), b"MZ").unwrap();
+    let write = |name: &str, v: Value| std::fs::write(data.join(name), v.to_string()).unwrap();
+    write("Actors.json", json!([null, { "id": 1, "name": "勇者" }]));
+    write("Items.json", json!([null]));
+    let line = |i: usize| format!("第{i}話、{}", "王都の長い物語。".repeat(24));
+    let list: Vec<Value> = (0..12).map(|i| json!({ "code": 401, "indent": 0, "parameters": [line(i)] })).collect();
+    write("Map001.json", json!({ "displayName": "", "events": [null, { "id": 1, "pages": [{ "list": list }] }] }));
+
+    // every numbered entry gets a translation; the requests with line 11 fail while `broken` is on
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail = broken.clone();
+    let handler: MockHandler = Arc::new(move |call, _idx| {
+        if fail.load(std::sync::atomic::Ordering::SeqCst) && call.user_prompt.contains("第11話") {
+            return (StatusCode::BAD_REQUEST, vec![], json!({ "error": { "message": "invalid request" } }).to_string(), false);
+        }
+        let reply: Vec<String> = call
+            .user_prompt
+            .lines()
+            .filter_map(|l| l.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(n, _)| format!("[{n}] Line {n}")))
+            .collect();
+        (StatusCode::OK, vec![], json_chat_reply(&reply.join("\n")), false)
+    });
+    let (mock_url, calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-rpg".to_string();
+    let (addr, server_task) =
+        start_server(&tmp.path().join("app"), "127.0.0.1:0".parse().unwrap(), token.clone()).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1", "delay": 0, "api_key": "sk-rpg", "max_output_tokens": 1700,
+            "compression_factor": 3.0, "enable_streaming": false, "max_retries": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let exe = root.join("Game.exe").to_string_lossy().into_owned();
+    let post = |path: &str, body: Value| {
+        let req = client.post(format!("{base}{path}")).bearer_auth(&token).json(&body);
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let progress = || {
+        let req = client.get(format!("{base}/api/progress")).query(&[("folder", exe.as_str())]).bearer_auth(&token);
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let translate = || async {
+        let job = post("/api/jobs", json!({ "kind": "translate", "inputs": [exe], "params": {} })).await;
+        let done = wait_for_job_state(&client, &base, &token, job["id"].as_str().unwrap(), &["done", "failed"]).await;
+        assert_eq!(done["state"], "done", "{done}");
+    };
+    let statuses = |rows: &Value| -> Vec<String> {
+        rows.as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap().to_string()).collect()
+    };
+
+    // opened: every file with text, not translated yet, no metadata.json row
+    let imported = post("/api/library/import", json!({ "paths": [exe] })).await;
+    assert_eq!(imported["selected_path"], exe.as_str(), "{imported}");
+    let view = progress().await;
+    assert_eq!(view["game"], true);
+    let keys: Vec<&str> = view["chapters"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["Actors.json", "Map001.json"]);
+    assert_eq!(statuses(&view["chapters"]), ["pending", "pending"]);
+    assert_eq!((view["summary"]["total"].as_u64(), view["summary"]["pending"].as_u64()), (Some(2), Some(2)));
+    assert!(view["chapters"][0].get("chunk_rows").is_none());
+    let chunks = view["chapters"][1]["chunk_rows"].as_array().unwrap().len();
+    assert!(chunks >= 3, "{view}");
+
+    // the first run: the last chunk fails, and the file with it
+    translate().await;
+    let view = progress().await;
+    assert_eq!(statuses(&view["chapters"]), ["completed", "failed"]);
+    assert_eq!((view["summary"]["completed"].as_u64(), view["summary"]["failed"].as_u64()), (Some(1), Some(1)));
+    let rows = statuses(&view["chapters"][1]["chunk_rows"]);
+    assert!(rows[..chunks - 1].iter().all(|s| s == "completed"), "{rows:?}");
+    assert_eq!(rows[chunks - 1], "failed");
+
+    // the second run sends the failed chunk only
+    broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    calls.lock().unwrap().clear();
+    translate().await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let view = progress().await;
+    assert_eq!(statuses(&view["chapters"]), ["completed", "completed"]);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("translated_data/Map001.json")).unwrap()).unwrap();
+    let texts: Vec<&str> = saved["events"][1]["pages"][0]["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["parameters"][0].as_str().unwrap())
+        .collect();
+    assert!(texts.iter().all(|t| t.starts_with("Line ")), "{texts:?}");
+
+    // Retranslate Selected on chunk 2: only its strings go out again
+    calls.lock().unwrap().clear();
+    let reset = post("/api/progress/reset", json!({ "folder": exe, "keys": ["Map001.json::chunk_2"], "delete_files": true })).await;
+    assert_eq!(reset["reset"], 1);
+    assert_eq!(statuses(&reset["chapters"]), ["completed", "pending"]);
+    assert_eq!(statuses(&reset["chapters"][1]["chunk_rows"])[..3], ["completed", "pending", "completed"]);
+    translate().await;
+    {
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].user_prompt.contains("第0話") && !sent[0].user_prompt.contains("第11話"));
+    }
+
+    // ... and on the file: all of it, its translated file removed first
+    calls.lock().unwrap().clear();
+    let reset = post("/api/progress/reset", json!({ "folder": exe, "keys": ["Map001.json"], "delete_files": true })).await;
+    assert_eq!(reset["deleted_files"], 1);
+    assert_eq!(statuses(&reset["chapters"][1]["chunk_rows"]), vec!["pending"; chunks]);
+    translate().await;
+    assert_eq!(calls.lock().unwrap().len(), chunks);
+    assert_eq!(statuses(&progress().await["chapters"]), ["completed", "completed"]);
+
+    // the card counts the files
+    let library: Value =
+        client.get(format!("{base}/api/library")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    let card = &library["books"][0];
+    assert_eq!((card["title"].as_str(), card["total_chapters"].as_i64()), (Some("My Game v1.0"), Some(2)));
+    assert_eq!(card["completed_chapters"], 2);
+
+    server_task.abort();
+    mock_task.abort();
+}

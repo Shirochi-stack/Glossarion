@@ -471,6 +471,10 @@ impl ProgressStore {
                 "#,
                 params![now, book_id],
             )?;
+            c.execute(
+                "UPDATE chapter_chunks SET status = 'pending', updated_at = ?1 WHERE book_id = ?2 AND status = 'in_progress'",
+                params![now, book_id],
+            )?;
             Ok(changed)
         })?;
         self.sync_book_counts(book_id)?;
@@ -856,6 +860,76 @@ impl ProgressStore {
         })
     }
 
+    /// One chunk's state with what it brought so far (`pending`, `in_progress`, `failed` or
+    /// `completed`); `save_chunk_v2` is the completed-only form the book translator uses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_chunk(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        chunk_index: usize,
+        total_chunks: usize,
+        status: &str,
+        result: &str,
+        fingerprint: &str,
+        model_name: &str,
+    ) -> Result<()> {
+        self.save_chunk_v2(book_id, chapter_key, chunk_index, total_chunks, result, fingerprint, model_name, "")?;
+        if status == "completed" {
+            return Ok(());
+        }
+        self.db.with_conn(|c| {
+            c.execute(
+                "UPDATE chapter_chunks SET status = ?1 WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4",
+                params![status, book_id, chapter_key, chunk_index as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The chunk records of a chapter that is about to be translated in `fingerprints.len()` requests:
+    /// a record of the same text stays, every other one becomes a pending one.
+    pub fn plan_chunks(&self, book_id: &str, chapter_key: &str, fingerprints: &[String]) -> Result<()> {
+        let total = fingerprints.len();
+        let old = self.list_chapter_chunks(book_id, chapter_key)?;
+        for (idx, print) in fingerprints.iter().enumerate() {
+            let same = old
+                .iter()
+                .any(|c| c.chunk_index == idx && c.total_chunks == total && c.budget_fingerprint == *print);
+            if !same {
+                self.set_chunk(book_id, chapter_key, idx, total, "pending", "", print, "")?;
+            }
+        }
+        self.db.with_conn(|c| {
+            c.execute(
+                "DELETE FROM chapter_chunks WHERE book_id = ?1 AND chapter_key = ?2 AND chunk_index >= ?3",
+                params![book_id, chapter_key, total as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Send only this chunk of the chapter again: its result is dropped, the chapter is pending and
+    /// keeps its other chunks. False when there is no such chunk.
+    pub fn reset_chunk(&self, book_id: &str, chapter_key: &str, chunk_index: usize) -> Result<bool> {
+        let now = Utc::now().timestamp();
+        let changed = self.db.with_conn(|c| {
+            Ok(c.execute(
+                r#"
+                UPDATE chapter_chunks
+                SET status = 'pending', result_html = '', model_name = '', key_identifier = '',
+                    qa_failed = 0, qa_issues_json = '[]', refinement_status = '', updated_at = ?1
+                WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4
+                "#,
+                params![now, book_id, chapter_key, chunk_index as i64],
+            )?)
+        })?;
+        if changed > 0 {
+            self.mark_status(book_id, chapter_key, "pending", "")?;
+        }
+        Ok(changed > 0)
+    }
+
     pub fn load_completed_chunks(
         &self,
         book_id: &str,
@@ -1016,6 +1090,36 @@ mod tests {
         let parsed2 = extract_marked_chunks(&replaced);
         assert_eq!(parsed2[0].2, "<p>One</p>");
         assert_eq!(parsed2[1].2, "<p>Two Refined</p>");
+    }
+
+    #[test]
+    fn chunk_states_are_planned_reset_and_restored() {
+        let db = Db::open_in_memory().unwrap();
+        let store = ProgressStore::new(db.clone());
+        let prints = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let states = || -> Vec<(String, String)> {
+            let rows = store.list_chapter_chunks("b1", "Map001.json").unwrap();
+            rows.into_iter().map(|c| (c.status, c.result_html)).collect()
+        };
+        let state = |s: &str, r: &str| (s.to_string(), r.to_string());
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"])).unwrap();
+        assert_eq!(states(), vec![state("pending", ""); 3]);
+        store.set_chunk("b1", "Map001.json", 0, 3, "completed", "one", "a", "m").unwrap();
+        store.set_chunk("b1", "Map001.json", 1, 3, "failed", "part", "b", "m").unwrap();
+        store.set_chunk("b1", "Map001.json", 2, 3, "in_progress", "", "c", "m").unwrap();
+        // the same plan keeps every record
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"])).unwrap();
+        assert_eq!(states(), [state("completed", "one"), state("failed", "part"), state("in_progress", "")]);
+        // a stopped run leaves nothing in progress
+        store.restore_in_progress_to_previous("b1").unwrap();
+        assert_eq!(states()[2], state("pending", ""));
+        // one chunk again: the others stay
+        assert!(store.reset_chunk("b1", "Map001.json", 0).unwrap());
+        assert!(!store.reset_chunk("b1", "Map001.json", 9).unwrap());
+        assert_eq!(states(), [state("pending", ""), state("failed", "part"), state("pending", "")]);
+        // the text of the second one changed, and the file has one chunk less
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "x"])).unwrap();
+        assert_eq!(states(), vec![state("pending", ""); 2]);
     }
 
     #[test]

@@ -12,6 +12,8 @@
 * **Translate**: an ``rpgmaker`` job (``job_kinds.rpgmaker``: the shared runner applies the
   translation into the game's data folder; Image output mode translates its images). While it
   runs: phase, Stop, the job log. Afterwards "Share game as ZIP" exports the translated game.
+* **Progress manager**: the game's data files and their chunks (the Book page's Chapters tab on
+  ``<game>/GTool_Translation``), from a scan on.
 """
 
 from __future__ import annotations
@@ -152,7 +154,11 @@ class RpgMakerScreen(Screen):
                                            key="rpg-export",
                                            reason=None if self.last_game_dir else "Translate the game first")
         self.export_holder = ft.Container(content=self.export_button, key="rpg-export-holder")
-        run = card("Run", [ft.Row([self.translate_button, self.stop_button], wrap=True, spacing=8), self.progress,
+        self.manager_button = ft.OutlinedButton(content="Progress manager", icon=ft.Icons.LIST_ALT,
+                                                on_click=lambda e: self.ctx.spawn(self.open_progress()),
+                                                key="rpg-progress-manager")
+        run = card("Run", [ft.Row([self.translate_button, self.stop_button, self.manager_button], wrap=True,
+                                  spacing=8), self.progress,
                            self.run_status, self.export_holder,
                            hint_text("Text output mode translates the game's text; Image output mode its images.")],
                    icon="PLAY_CIRCLE", key="rpg-run")
@@ -177,6 +183,38 @@ class RpgMakerScreen(Screen):
         busy = self.watch.active() is not None or self.scanning
         self.scan_button.disabled = busy or not self.source
         self.translate_button.disabled = busy or not self.source or (self.scan is not None and bool(self.scan.error))
+        self.manager_button.disabled = self.scanning or not (self.source or self.game_dir())
+
+    def game_dir(self) -> str:
+        """The game the Progress manager opens: the running job's, the scanned one, else the last one translated."""
+        snap = self.watch.active()
+        running = str((getattr(snap, "result", None) or {}).get("rpgmaker_game_dir") or "") if snap is not None else ""
+        return running or (self.scan.game_dir if self.scan is not None else "") or self.last_game_dir
+
+    async def open_progress(self) -> Optional[str]:
+        """The game's files and chunks in the Progress manager; a game not scanned yet is scanned first."""
+        if not self.game_dir() and self.watch.active() is None:
+            await self.run_scan()
+        game_dir = self.game_dir()
+        if not game_dir:
+            self.ctx.say((self.scan.error if self.scan is not None else None) or "The game is still being prepared")
+            return None
+
+        def workspace() -> Optional[str]:
+            from rpgmaker_job import GTOOL_FOLDER
+
+            folder = os.path.join(game_dir, GTOOL_FOLDER)
+            os.makedirs(folder, exist_ok=True)
+            return self.ctx.bid_for_folder(folder)
+
+        try:
+            bid = await self.ctx.io(workspace)
+        except (ImportError, OSError) as exc:
+            self.ctx.say(f"The Progress manager could not be opened: {exc}")
+            return None
+        if bid:
+            self.ctx.go("tools.progress", None, {"out": bid})
+        return bid
 
     def set_source(self, path: str) -> None:
         self.source = path or ""

@@ -129,6 +129,7 @@ impl Db {
                 "#,
                 [],
             )?;
+            let _ = c.execute("UPDATE chapter_chunks SET status = 'pending' WHERE status = 'in_progress'", []);
             let _ = c.execute(
                 "UPDATE glossary_refinement_progress SET status = 'not_refined' WHERE status = 'in_progress'",
                 [],
