@@ -167,6 +167,12 @@ def _core() -> Any:
     return interactive_images_core
 
 
+def _ipc() -> Any:
+    import interactive_images_progress_core
+
+    return interactive_images_progress_core
+
+
 def _presets() -> Any:
     import interactive_css_presets
 
@@ -2170,12 +2176,46 @@ class InteractiveImagesScreen(Screen):
             select_buttons=True, key_prefix="ix-pick", on_save=self.save_pick,
             search="Search names…", kinds=dict(pool),
             groups=core.entry_genders(self.glossary_entries, names), group_texts=PICK_GENDER_TEXTS,
+            sorts=core.PICK_SORT_TEXTS, sort_tooltip=core.PICK_SORT_TOOLTIP,
             prompt=(f"Tick the glossary entries that get a profile and a reference picture in this book "
                     f"({len(pool)} entries of every type)."),
             empty_text="No glossary entries: this book has no glossary in use.",
             note="Characters added with + Character are always included. Unticking a character keeps the profile "
                  "and pictures it already has.")
-        return self.pick_editor.show()
+        shown = self.pick_editor.show()
+        if names:
+            spellings = core.pick_spellings(self.glossary_entries, names)
+            remembered = _ipc().remembered_pick_frequencies(self.folder, spellings)
+            if remembered is not None:
+                self._show_pick_counts(self.pick_editor, names, remembered)
+            else:
+                self.pick_editor.set_sort_note(core.PICK_COUNTING_TEXT)
+            self.pick_count_task = self.ctx.spawn(self._count_pick_mentions(self.pick_editor, self.folder, names,
+                                                                            spellings))
+        return shown
+
+    def _show_pick_counts(self, editor: Any, names: Sequence[str], counts: dict) -> None:
+        """Each Pick characters name with its mention count ("Mira (Female) · 412"), Most frequent re-sorted."""
+        core = _core()
+        editor.pick_counts = dict(counts)
+        editor.set_sort_note("")
+        editor.set_badges({name: core.pick_count_text(counts.get(name, 0)) for name in names})
+        editor.set_order(0, core.frequency_order(names, counts))
+
+    async def _count_pick_mentions(self, editor: Any, folder: str, names: Sequence[str], spellings: dict) -> None:
+        """Pick characters' Most frequent order: the mentions are counted off the UI thread (desktop
+        ``count_pick_mentions``; cached per book); the list keeps glossary order with "counting…" until then. A sheet
+        closed meanwhile ignores the result (the count is kept for the next opening)."""
+        try:
+            found = await self.ctx.io(_ipc().pick_frequencies, folder, spellings)
+        except Exception:   # a book that cannot be read: glossary order, no counts
+            found = None
+        if editor.closed or found is None:
+            if not editor.closed:
+                editor.set_sort_note("")
+            return
+        if found[0] != getattr(editor, 'pick_counts', None):
+            self._show_pick_counts(editor, names, found[0])
 
     async def save_pick(self, ticked: Sequence[str]) -> Optional[str]:
         """The sheet's Save: the ticked characters become this book's pick (references.json)."""

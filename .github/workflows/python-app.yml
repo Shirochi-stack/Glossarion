@@ -235,6 +235,7 @@ jobs:
           tests/test_interactive_images_style_reference.py \
           tests/test_interactive_images_style_reference_gui.py \
           tests/test_interactive_images_pick_characters.py \
+          tests/test_interactive_images_pick_frequency.py \
           tests/test_interactive_images_priority_outfits.py \
           tests/test_interactive_images_additional_art.py \
           tests/test_interactive_images_sheet_tools.py \

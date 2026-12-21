@@ -2817,6 +2817,168 @@ pub fn pick_state_text(entries: &[GEntry], s: &Settings, refs: &References) -> S
     }
 }
 
+// ---- Pick characters: how often each entry is mentioned --------------------------------------------------------
+
+/// The Pick characters sort dropdown (PySide6 `PICK_SORT_TEXTS`): Most frequent (the default) / Glossary order.
+pub const PICK_SORT_TEXTS: [&str; 2] = ["Most frequent", "Glossary order"];
+/// The grey note beside the sort dropdown while the mentions are being counted (PySide6 `PICK_COUNTING_TEXT`).
+pub const PICK_COUNTING_TEXT: &str = "counting…";
+/// The sort dropdown's tooltip (PySide6 `PICK_SORT_TOOLTIP`).
+pub const PICK_SORT_TOOLTIP: &str = "Most frequent: the entries the book's source text mentions most come first \
+(every spelling and alias of an entry counts). Glossary order: the order of the glossary file.";
+
+/// `{name: every folded spelling of its glossary entries}` of the Pick characters list, in its order (PySide6
+/// `pick_spellings`: translated name, raw name, aliases, from the spelling index).
+pub fn pick_spellings(entries: &[GEntry]) -> Vec<(String, Vec<String>)> {
+    let index = SpellingIndex::new(entries);
+    pick_pool_names(entries)
+        .into_iter()
+        .map(|name| {
+            let mut spellings: Vec<String> = index.name_spellings(&name).into_iter().collect();
+            spellings.sort();
+            (name, spellings)
+        })
+        .collect()
+}
+
+fn has_latin(s: &str) -> bool {
+    s.chars().any(|c| c.is_alphabetic() && (c as u32) < 0x250)
+}
+
+fn word_char(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// `{name: how many times the texts mention it}` (PySide6 `mention_counts`): one pass over the folded text with
+/// every spelling at once (Aho-Corasick), the longest spelling winning where several start at the same place. A
+/// spelling with Latin letters must be a whole word; one in another script counts anywhere. A one-character
+/// spelling is not counted. A spelling several names share counts for each of them.
+pub fn mention_counts<I, S>(texts: I, spellings_by_name: &[(String, Vec<String>)]) -> HashMap<String, usize>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut counts: HashMap<String, usize> = spellings_by_name.iter().map(|(n, _)| (n.clone(), 0)).collect();
+    let mut owners: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_name, spellings)) in spellings_by_name.iter().enumerate() {
+        for s in spellings {
+            let s = fold(&norm_space(s));
+            if s.chars().count() >= 2 {
+                let rows = owners.entry(s).or_default();
+                if !rows.contains(&i) {
+                    rows.push(i);
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        return counts;
+    }
+    let patterns: Vec<String> = owners.keys().cloned().collect();
+    let latin: Vec<bool> = patterns.iter().map(|p| has_latin(p)).collect();
+    let Ok(finder) = aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(&patterns)
+    else {
+        return counts;
+    };
+    let mut hits = vec![0usize; patterns.len()];
+    for text in texts {
+        let text = fold(&norm_space(&glossarion_qa::glossary_name_check::html_to_text(text.as_ref())));
+        for m in finder.find_iter(&text) {
+            let p = m.pattern().as_usize();
+            if latin[p] && (word_char(text[..m.start()].chars().next_back()) || word_char(text[m.end()..].chars().next())) {
+                continue;
+            }
+            hits[p] += 1;
+        }
+    }
+    for (p, n) in hits.into_iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        for &i in &owners[&patterns[p]] {
+            *counts.entry(spellings_by_name[i].0.clone()).or_default() += n;
+        }
+    }
+    counts
+}
+
+/// `names` with the most mentioned first (PySide6 `frequency_order`); ties keep their order.
+pub fn frequency_order(names: &[String], counts: &HashMap<String, usize>) -> Vec<String> {
+    let mut order = names.to_vec();
+    order.sort_by_key(|n| std::cmp::Reverse(counts.get(n).copied().unwrap_or(0)));
+    order
+}
+
+/// What Pick characters counts the mentions in (PySide6 `frequency_sources`): the book's source file (EPUB, PDF,
+/// text), kind "source"; else the translated chapters, kind "translated"; else nothing ("").
+fn frequency_texts(source: &Path, translated: &[PathBuf]) -> (&'static str, Vec<String>) {
+    if source.is_file() {
+        let rules = crate::review::SpecialFileRules::new(true, "", "");
+        let texts: Vec<String> =
+            crate::review::extract_chapter_texts(source, &rules, &mut |_| {}).into_iter().map(|(_, t)| t).collect();
+        if !texts.is_empty() {
+            return ("source", texts);
+        }
+    }
+    let texts: Vec<String> = translated.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
+    if texts.is_empty() {
+        ("", Vec::new())
+    } else {
+        ("translated", texts)
+    }
+}
+
+fn files_signature(files: &[&Path]) -> Vec<(PathBuf, u64, u128)> {
+    files
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            let changed = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (p.to_path_buf(), meta.map(|m| m.len()).unwrap_or(0), changed)
+        })
+        .collect()
+}
+
+type FrequencyCacheEntry = (Vec<(PathBuf, u64, u128)>, Vec<(String, Vec<String>)>, HashMap<String, usize>, &'static str);
+
+fn frequency_cache() -> &'static Mutex<HashMap<PathBuf, FrequencyCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, FrequencyCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `({name: mentions}, kind)` for Pick characters' Most frequent order (PySide6 `pick_frequencies`): the book's
+/// source text (else its translated chapters, `translated`) counted with [`mention_counts`]. Cached per output
+/// folder while the files and the glossary's spellings stay the same. Slow on a long book: off the UI thread.
+pub fn pick_frequencies(
+    out: &Path,
+    source: &Path,
+    translated: &[PathBuf],
+    spellings: &[(String, Vec<String>)],
+) -> (HashMap<String, usize>, &'static str) {
+    // the files of the text that is counted: the source file, or (none) the translated chapters
+    let files: Vec<&Path> =
+        if source.is_file() { vec![source] } else { translated.iter().map(PathBuf::as_path).collect() };
+    let signature = files_signature(&files);
+    if let Some((sig, sp, counts, kind)) = frequency_cache().lock().ok().and_then(|c| c.get(out).cloned()) {
+        if sig == signature && sp == spellings {
+            return (counts, kind);
+        }
+    }
+    let (kind, texts) = frequency_texts(source, translated);
+    let counts = mention_counts(&texts, spellings);
+    if let Ok(mut cache) = frequency_cache().lock() {
+        cache.insert(out.to_path_buf(), (signature, spellings.to_vec(), counts.clone(), kind));
+    }
+    (counts, kind)
+}
+
 /// How the translated text mentions `name`: its full name, the glossary's aliases, and each name
 /// part of at least three letters that no other glossary entry shares.
 /// For many names, ask one [`SpellingIndex`].
@@ -6335,7 +6497,8 @@ pub struct BookChapter {
 }
 
 impl BookChapter {
-    fn translation_completed(&self) -> bool {
+    /// Its translation is done and written (what the profile passages and Pick characters' counts read).
+    pub fn translation_completed(&self) -> bool {
         self.status.starts_with("completed")
             && !matches!(self.status.as_str(), "completed_image_only" | "completed_empty")
             && self.path.is_file()
@@ -8579,6 +8742,90 @@ mod tests {
             description: description.into(),
             ..Default::default()
         }
+    }
+
+    fn pick_entries() -> Vec<GEntry> {
+        let mut tomas = entry("character", "Tomas", "토마스", "male", "");
+        tomas.aliases = vec!["Tom".into()];
+        vec![
+            entry("character", "Mira", "미라", "female", ""),
+            tomas,
+            entry("character", "Hana", "하나", "female", ""),
+            entry("location", "Greyhaven", "그레이", "", ""),
+        ]
+    }
+
+    fn counts_of(pairs: &[(&str, usize)]) -> HashMap<String, usize> {
+        pairs.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+    }
+
+    #[test]
+    fn pick_mentions_count_every_spelling_in_any_case() {
+        let spellings = pick_spellings(&pick_entries());
+        assert_eq!(spellings[1], ("Tomas".to_string(), vec!["tom".to_string(), "tomas".into(), "토마스".into()]));
+        let text = "<p>TOMAS met Mira.</p><p>\"Tom!\" Mira called. tomas waved.</p><p>Greyhaven slept.</p>";
+        assert_eq!(
+            mention_counts([text], &spellings),
+            counts_of(&[("Mira", 2), ("Tomas", 3), ("Hana", 0), ("Greyhaven", 1)])
+        );
+    }
+
+    #[test]
+    fn pick_mentions_count_cjk_raw_names_anywhere() {
+        let spellings = pick_spellings(&pick_entries());
+        let chapters = ["<p>미라는 토마스를 보았다.</p>", "<p>토마스가 웃었다. 미라와 토마스는 그레이로 갔다.</p>"];
+        assert_eq!(
+            mention_counts(chapters, &spellings),
+            counts_of(&[("Mira", 2), ("Tomas", 3), ("Hana", 0), ("Greyhaven", 1)])
+        );
+    }
+
+    #[test]
+    fn pick_mentions_are_whole_latin_words_and_the_longest_spelling_wins() {
+        let entries = vec![
+            entry("character", "Kim Cheolsu", "김철수", "", ""),
+            entry("character", "Kim", "김", "", ""),
+            entry("character", "Mira", "", "", ""),
+        ];
+        let text = "Kim Cheolsu nodded. Kim smiled. Mirage, Miranda and Mira. kim  cheolsu again. Kimchi.<br/>\
+                    <!-- Mira --><script>Mira</script>김철수와 김";
+        assert_eq!(
+            mention_counts([text], &pick_spellings(&entries)),
+            counts_of(&[("Kim Cheolsu", 3), ("Kim", 1), ("Mira", 1)])
+        );
+        // a spelling two entries share counts for both
+        let mut lee = entry("character", "Lee", "", "", "");
+        lee.aliases = vec!["Teacher".into()];
+        let mut park = entry("character", "Park", "", "", "");
+        park.aliases = vec!["Teacher".into()];
+        assert_eq!(
+            mention_counts(["Teacher Lee and the teacher."], &pick_spellings(&[lee, park])),
+            counts_of(&[("Lee", 3), ("Park", 2)])
+        );
+    }
+
+    #[test]
+    fn pick_frequency_order_keeps_glossary_order_for_ties_and_caches() {
+        let names: Vec<String> = ["Mira", "Tomas", "Hana", "Greyhaven"].iter().map(|s| s.to_string()).collect();
+        let counts = counts_of(&[("Mira", 1), ("Tomas", 5), ("Hana", 1), ("Greyhaven", 0)]);
+        assert_eq!(frequency_order(&names, &counts), vec!["Tomas", "Mira", "Hana", "Greyhaven"]);
+        assert_eq!(PICK_SORT_TEXTS, ["Most frequent", "Glossary order"]);
+        // no source file: the translated chapters; cached until a file changes
+        let dir = tempfile::tempdir().unwrap();
+        let chapter = dir.path().join("response_001.html");
+        std::fs::write(&chapter, "<p>하나 하나 토마스</p>").unwrap();
+        let spellings = pick_spellings(&pick_entries());
+        let missing = dir.path().join("no-source.epub");
+        let (counts, kind) = pick_frequencies(dir.path(), &missing, &[chapter.clone()], &spellings);
+        assert_eq!((kind, counts["Hana"], counts["Tomas"]), ("translated", 2, 1));
+        std::fs::write(&chapter, "<p>하나 하나 하나 하나 토마스</p>").unwrap();
+        let (counts, _) = pick_frequencies(dir.path(), &missing, &[chapter.clone()], &spellings);
+        assert_eq!(counts["Hana"], 4);
+        // a source text file wins over the translation
+        let source = dir.path().join("book.txt");
+        std::fs::write(&source, "미라 미라 미라").unwrap();
+        let (counts, kind) = pick_frequencies(dir.path(), &source, &[chapter], &spellings);
+        assert_eq!((kind, counts["Mira"], counts["Hana"]), ("source", 3, 0));
     }
 
     fn geum_entries() -> Vec<GEntry> {
