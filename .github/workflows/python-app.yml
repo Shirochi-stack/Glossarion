@@ -249,6 +249,7 @@ jobs:
           tests/test_description_tracker_gui.py \
           tests/test_interactive_images_not_visible_comment.py \
           tests/test_interactive_images_previous_descriptions.py \
+          tests/test_interactive_images_profile_type.py \
           tests/test_interactive_images_art_no_tts_pool.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \

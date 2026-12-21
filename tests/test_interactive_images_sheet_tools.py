@@ -262,7 +262,7 @@ def test_the_gallery_lists_the_characters_pictures_under_reference_sheets_only(b
 # The sheet_outfit_bare migration (owner-approved text)
 # ---------------------------------------------------------------------------------------------
 
-NEW_BARE = ('{outfit}, with only the accessories this character wears in the attached art-style pictures: no other '
+NEW_BARE = ('{outfit}, with only the accessories this character wears in the attached pictures: no other '
             'mask, goggles, glasses, headband, hat or jewellery.')
 
 
@@ -276,6 +276,7 @@ def test_the_new_bare_outfit_text_and_the_one_time_migration():
     assert core.migrate_placeholder_texts(old)
     assert old[core.PLACEHOLDER_TEXTS_KEY] == {'sheet_outfit_bare': NEW_BARE, 'gender_male': 'man'}
     assert core.SHEET_ACCESSORIES_MIGRATION in old[core.PROMPT_MIGRATIONS_KEY]
+    assert core.SHEET_ATTACHED_PICTURES_MIGRATION in old[core.PROMPT_MIGRATIONS_KEY]
     assert not core.migrate_placeholder_texts(old)                                     # once
     # an edited text stays; a copy of the old text typed after the migration stays too
     edited = {core.PLACEHOLDER_TEXTS_KEY: {'sheet_outfit_bare': '{outfit}, bare.'}}
@@ -284,6 +285,14 @@ def test_the_new_bare_outfit_text_and_the_one_time_migration():
     old[core.PLACEHOLDER_TEXTS_KEY]['sheet_outfit_bare'] = core.OLD_SHEET_OUTFIT_BARE_TEXT
     assert not core.migrate_placeholder_texts(old)
     assert core.placeholder_text(old, 'sheet_outfit_bare') == core.OLD_SHEET_OUTFIT_BARE_TEXT
+    # the 2026-12-18 default ("in the attached art-style pictures", 153 characters) gets the new one too
+    assert len(core.ART_STYLE_SHEET_OUTFIT_BARE_TEXT) == 153 and len(NEW_BARE) == 143
+    assert core.ART_STYLE_SHEET_OUTFIT_BARE_TEXT == NEW_BARE.replace("attached pictures", "attached art-style pictures")
+    mid = {core.PLACEHOLDER_TEXTS_KEY: {'sheet_outfit_bare': core.ART_STYLE_SHEET_OUTFIT_BARE_TEXT},
+           core.PROMPT_MIGRATIONS_KEY: [core.SHEET_ACCESSORIES_MIGRATION]}
+    assert core.placeholder_text(mid, 'sheet_outfit_bare') == NEW_BARE
+    assert core.migrate_placeholder_texts(mid) and mid[core.PLACEHOLDER_TEXTS_KEY]['sheet_outfit_bare'] == NEW_BARE
+    assert core.upgrade_sheet_outfit_bare(core.ART_STYLE_SHEET_OUTFIT_BARE_TEXT) == NEW_BARE
     # opening the prompt profiles runs it
     from types import SimpleNamespace
     owner = SimpleNamespace(config={core.PLACEHOLDER_TEXTS_KEY: {'sheet_outfit_bare': core.OLD_SHEET_OUTFIT_BARE_TEXT}})

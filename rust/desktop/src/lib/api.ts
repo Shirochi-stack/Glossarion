@@ -584,7 +584,10 @@ export interface InteractiveCharacter {
   narrator?: boolean;
   /** The JSON profile gives no appearance (every detail but the age is "unspecified"). */
   appearance_unspecified?: boolean;
-  /** An object entry whose profile reply was just "unspecified": "Not a visible thing", no sheet until Ask again. */
+  /** The profile's type: "Character", "Object" or "Other" ('' = an object entry not asked yet). The card shows
+   * Character and Object; Other is the "Not a visible thing" mark. */
+  profile_type?: string;
+  /** An object entry whose profile reply said it cannot be drawn (type Other): "Not a visible thing", no sheet until Ask again. */
   not_visible?: boolean;
   /** The profile reply's "comment" of a "Not a visible thing" entry ('' when none). */
   not_visible_comment?: string;

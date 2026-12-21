@@ -6,7 +6,7 @@ import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { InteractiveImagesPanel, MAX_REGENERATE_VERSIONS, NEXT_VERSION_LABEL, PREVIOUS_VERSION_LABEL, REPLACE_ART_LABEL, USE_VERSION_LABEL,
   REGENERATE_IMAGE_LABEL, REGENERATE_IMAGE_TIP, REGENERATE_IMAGE_WORKING, STYLE_GENERATED_CHOOSE, STYLE_GENERATED_NONE, STYLE_GENERATED_PICKER_TITLE,
-  VIEW_VERSIONS_LABEL, replaceArtPickerTitle, versionsToDraw, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
+  VIEW_VERSIONS_LABEL, replaceArtPickerTitle, versionsToDraw, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, PROFILE_TYPE_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
   pick: {
@@ -276,6 +276,31 @@ describe("InteractiveImagesPanel", () => {
     // the words are the engine's when it sends none (an older engine): the same ones
     expect(NOT_VISIBLE_LABEL).toBe("Not a visible thing");
     expect(NOT_VISIBLE_CLEAR_LABEL).toBe("Ask again");
+  });
+
+  it("shows the profile's type on the card: Character, Object, and Other as the Not a visible thing mark", async () => {
+    const api = makeApi();
+    const typed: InteractiveReferences = {
+      ...refs,
+      characters: [
+        { ...refs.characters[0], profile_type: "Character" },
+        { name: "Silver Key", profile: "{}", profile_source: "auto", profile_updated: "", user_images: [], drawn_images: [], profile_type: "Object" },
+        { name: "Lantern", profile: "", profile_source: "", profile_updated: "", user_images: [], drawn_images: [], profile_type: "Other", not_visible: true },
+        { name: "Old Mill", profile: "", profile_source: "", profile_updated: "", user_images: [], drawn_images: [], profile_type: "" },
+      ],
+    };
+    api.interactiveReferences.mockImplementation(async () => typed);
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+    const name = typed.characters[0].name;
+    expect((await screen.findByTestId(`profile-type-${name}`)).textContent).toBe("Character");
+    expect(screen.getByTestId("profile-type-Silver Key").textContent).toBe("Object");
+    expect(screen.getByTestId("profile-type-Silver Key").getAttribute("title")).toBe(PROFILE_TYPE_TOOLTIP);
+    // Other shows as the mark, not as a type; an object not asked yet shows none
+    expect(screen.queryByTestId("profile-type-Lantern")).toBeNull();
+    expect(screen.getByTestId("not-visible-Lantern").textContent).toBe("Not a visible thing");
+    expect(screen.queryByTestId("profile-type-Old Mill")).toBeNull();
   });
 
   it("lists the Object profile and Object art prompts next to the character ones", async () => {

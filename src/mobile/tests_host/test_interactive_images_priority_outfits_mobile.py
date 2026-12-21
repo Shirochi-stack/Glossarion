@@ -357,7 +357,7 @@ def test_the_new_placeholder_texts_are_listed_and_editable(tmp_path):
                     ("priority_characters",
                      "Show these characters in more of the pictures, most important first: {names}."),
                     ("sheet_outfit_bare",
-                     "{outfit}, with only the accessories this character wears in the attached art-style pictures: "
+                     "{outfit}, with only the accessories this character wears in the attached pictures: "
                      "no other mask, goggles, glasses, headband, hat or jewellery."),
                     ("sheet_outfit_with", "{outfit}, wearing {accessories}.")):
                 assert core.placeholder_default(name) == default

@@ -93,7 +93,8 @@ def test_the_previous_default_migrates_and_an_edited_text_stays():
 
 
 def test_runner_uses_the_parser():
-    # the runner reads the reply through parse_not_visible_reply (the bare-word wrapper stays for old callers)
+    # the runner reads the reply through parse_object_type_reply (which still reads the "appearance": "unspecified"
+    # replies of the earlier prompts through parse_not_visible_reply; the bare-word wrapper stays for old callers)
     import inspect
     source = inspect.getsource(runner._build_references)
-    assert 'parse_not_visible_reply' in source and 'object_profile_unspecified' not in source
+    assert 'parse_object_type_reply' in source and 'object_profile_unspecified' not in source
