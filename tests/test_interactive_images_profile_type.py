@@ -84,8 +84,8 @@ def test_a_character_is_typed_without_asking_and_an_object_reply_decides(tmp_pat
     assert json.loads(core.profile_text(refs, 'Lantern'))['type'] == 'Object'
     assert not core.is_not_visible(refs, 'Lantern') and len(rig.sheets('Lantern')) == 1
     # the character profile request is the user's prompt as it is: no type is asked for in code
-    assert not any('"type"' in rig.fleet.text(r) for r in rig.fleet.of('text') if 'Mira' in rig.fleet.text(r)
-                   and 'looks' in rig.fleet.text(r))
+    asked = [rig.fleet.text(r) for r in rig.fleet.of('text') if rig.fleet.text(r).startswith('Describe how Mira')]
+    assert asked and not any('"type"' in text for text in asked)
 
 
 def test_an_other_reply_is_not_a_visible_thing(tmp_path):

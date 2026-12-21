@@ -276,10 +276,24 @@ pub const OLD_OBJECT_REFERENCE_PROMPT: &str = concat!(
 );
 
 /// The profile of a glossary entry that is not a character (its entry type has no gender field): what it looks
-/// like, from the passages that mention it. A reply whose "appearance" is "unspecified" marks the entry "Not a
-/// visible thing" and keeps its "comment" (PySide6 `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the owner's
-/// 720 character text of 2026-12-20 verbatim).
+/// like, from the passages that mention it. Its "type" is Object, or Other for something that cannot be drawn:
+/// Other marks the entry "Not a visible thing" and keeps its "comment" (PySide6
+/// `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the 726 character DRAFT of 2026-12-21 verbatim).
 pub const DEFAULT_OBJECT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
+    "{glossary_entry}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"type\": \"Object\", \"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n",
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"type\": \"Other\", \"comment\": \"\"}, the comment filled in.\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+);
+
+/// The object profile default of 2026-12-20 (720 characters, before the profile's "type" field: the not-visible
+/// reply was {"appearance": "unspecified", ...}); a stored copy of it becomes the current default (PySide6
+/// `UNTYPED_OBJECT_PROFILE_PROMPT`).
+pub const UNTYPED_OBJECT_PROFILE_PROMPT: &str = concat!(
     "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
     "{glossary_entry}\n",
     "Passages from the novel that mention {character_name}:\n",
@@ -706,13 +720,14 @@ pub fn coerce_type_list(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-/// True when `text` is [`PRIOR_OBJECT_PROFILE_PROMPT`] or [`DRAFT_OBJECT_PROFILE_PROMPT`] with CRLF / trailing
+/// True when `text` is [`PRIOR_OBJECT_PROFILE_PROMPT`], [`DRAFT_OBJECT_PROFILE_PROMPT`] or
+/// [`UNTYPED_OBJECT_PROFILE_PROMPT`] with CRLF / trailing
 /// whitespace differences only.
 fn is_prior_object_profile_prompt(text: &str) -> bool {
     let unix = text.replace("\r\n", "\n");
     let lines: Vec<&str> = unix.trim().split('\n').map(str::trim_end).collect();
     let norm = lines.join("\n");
-    norm == PRIOR_OBJECT_PROFILE_PROMPT || norm == DRAFT_OBJECT_PROFILE_PROMPT
+    norm == PRIOR_OBJECT_PROFILE_PROMPT || norm == DRAFT_OBJECT_PROFILE_PROMPT || norm == UNTYPED_OBJECT_PROFILE_PROMPT
 }
 
 pub fn upgrade_prompt(key: &str, text: String) -> String {
@@ -9596,6 +9611,10 @@ mod tests {
         assert_eq!(upgrade_prompt(key, edited.clone()), edited);
         // the 690 character draft that never shipped upgrades too
         assert_eq!(upgrade_prompt(key, DRAFT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
+        // the default before the "type" field upgrades too; an edited copy of it stays
+        assert_eq!(upgrade_prompt(key, UNTYPED_OBJECT_PROFILE_PROMPT.replace('\n', "\r\n")), DEFAULT_OBJECT_PROFILE_PROMPT);
+        let mine = format!("{UNTYPED_OBJECT_PROFILE_PROMPT}\nShort answers.");
+        assert_eq!(upgrade_prompt(key, mine.clone()), mine);
         assert_eq!(upgrade_prompt(key, DEFAULT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
     }
 
@@ -10927,11 +10946,19 @@ mod tests {
             "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}"
         );
         assert_eq!(OLD_OBJECT_REFERENCE_PROMPT.chars().count(), 285);
-        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 720);
+        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 726);
+        assert_eq!(UNTYPED_OBJECT_PROFILE_PROMPT.chars().count(), 720);
+        // the "type" draft: the JSON line asks for "type": "Object", the not-visible reply is "type": "Other"
+        assert_eq!(
+            DEFAULT_OBJECT_PROFILE_PROMPT,
+            UNTYPED_OBJECT_PROFILE_PROMPT
+                .replace("{\"appearance\": {\"shape\"", "{\"type\": \"Object\", \"appearance\": {\"shape\"")
+                .replace("{\"appearance\": \"unspecified\", \"comment\": \"\"}", "{\"type\": \"Other\", \"comment\": \"\"}")
+        );
         assert_eq!(DRAFT_OBJECT_PROFILE_PROMPT.chars().count(), 690);
         assert_eq!(PRIOR_OBJECT_PROFILE_PROMPT.chars().count(), 675);
         assert_eq!(
-            DEFAULT_OBJECT_PROFILE_PROMPT,
+            UNTYPED_OBJECT_PROFILE_PROMPT,
             "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n{passages}\nReply with only this JSON object, filled in:\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\nIf {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\nKeep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
         );
         let s = Settings::default();
@@ -11568,9 +11595,9 @@ mod tests {
         assert!(text.contains("\nSilver Key: a key\nPassages from the novel that mention Silver Key:\nThe silver key shone.\nShe took the key.\nReply with only this JSON object"));
         // the not-visible line goes verbatim, its JSON braces kept as written (only known {names} are filled)
         assert!(text.contains(
-            "\nIf Silver Key is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\n"
+            "\nIf Silver Key is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"type\": \"Other\", \"comment\": \"\"}, the comment filled in.\n"
         ));
-        assert!(text.contains("\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n"));
+        assert!(text.contains("\n{\"type\": \"Object\", \"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n"));
         let bare = object_profile_request_text(&s, "Silver Key", "", &[]);
         assert!(!bare.contains("Silver Key: a key") && bare.contains("not a person.\nPassages from the novel"));
     }

@@ -1525,8 +1525,8 @@ class InteractiveImagesDialog(QDialog):
             "from an earlier sheet, the only image attached.")
         self.editors['object_profile'].setToolTip(
             "The request for the profile of a glossary entry that is not a character (its entry type has no gender "
-            "field: an item, a place...). A reply of just the word unspecified marks the entry \"Not a visible "
-            "thing\": no sheet is made for it.")
+            "field: an item, a place...). A reply whose \"type\" is Other (it cannot be drawn) marks the entry \"Not a "
+            "visible thing\": no sheet is made for it; Object gets an object sheet.")
         self.editors['object_reference'].setToolTip(
             "The request for the reference sheet of a glossary entry that is not a character (an item, a place...): "
             "Auto Expand Profiles draws it before a picture that shows the object, when its type is selected; "

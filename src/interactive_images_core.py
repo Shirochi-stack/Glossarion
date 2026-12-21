@@ -3551,14 +3551,29 @@ DRAFT_OBJECT_PROFILE_PROMPT = (
     'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
 
 
+#: the object profile default of 2026-12-20 (the not-visible reply was {"appearance": "unspecified", ...}, before the
+#: profile's "type" field): a stored copy of it gets the current default
+UNTYPED_OBJECT_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n'
+    '{glossary_entry}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Reply with only this JSON object, filled in:\n'
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply '
+    'instead with only {"appearance": "unspecified", "comment": ""}, the comment filled in.\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+
+
 def upgrade_old_object_profile_prompt(text):
-    """A stored object profile prompt that is an earlier default (:data:`PRIOR_OBJECT_PROFILE_PROMPT` or
-    :data:`DRAFT_OBJECT_PROFILE_PROMPT`, line endings and trailing whitespace ignored) becomes the current default;
-    any text the user edited stays as it is."""
+    """A stored object profile prompt that is an earlier default (:data:`PRIOR_OBJECT_PROFILE_PROMPT`,
+    :data:`DRAFT_OBJECT_PROFILE_PROMPT` or :data:`UNTYPED_OBJECT_PROFILE_PROMPT`, line endings and trailing
+    whitespace ignored) becomes the current default; any text the user edited stays as it is."""
     import prompt_defaults as pd
 
     norm = '\n'.join(line.rstrip() for line in str(text).replace('\r\n', '\n').strip().split('\n'))
-    if norm in (PRIOR_OBJECT_PROFILE_PROMPT, DRAFT_OBJECT_PROFILE_PROMPT):
+    if norm in (PRIOR_OBJECT_PROFILE_PROMPT, DRAFT_OBJECT_PROFILE_PROMPT, UNTYPED_OBJECT_PROFILE_PROMPT):
         return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
     return text
 
