@@ -1645,22 +1645,14 @@ def _unwrap_untagged_review_text(html_text):
 
 
 # ---------------------------------------------------------------------------------------------
-# Review row pairing (a port of the Rust review's: rust/engine/crates/glossarion-qa/src/lib.rs,
-# `align_paragraphs` with the review's `AlignHints`). A banded DP over the two sides' blocks by
-# length ratio; headings pair with headings; an output block that repeats an earlier one (the
-# model wrote a passage twice) or a translator's note gets no source unit; the length ratio
-# starts from the median lengths and is refined from the first pass's 1:1 pairs. Each review row
-# holds one node per side, so a 1:2 split or a 2:1 merge comes out as a pair plus a one-sided row.
+# Review row flags: an output block that repeats an earlier one (the model wrote a passage
+# twice) unless the source repeats it too, and a header beyond the source's count. The rows
+# themselves pair positionally (`_align_review_units`).
 # ---------------------------------------------------------------------------------------------
 #: The words the review shows on an output block that repeats an earlier one (the Rust GUI too).
 REPEATED_OUTPUT_LABEL = "repeated output"
 _REVIEW_REPEAT_WINDOW = 12
 _REVIEW_HEADING_RE = re.compile(r"h[1-6]")
-_REVIEW_TRANSLATOR_NOTE_RE = re.compile(
-    r"^\s*[(\[（【]?\s*(?:translator'?s?(?:\s*notes?)?|translation\s*notes?|editor'?s?\s*notes?"
-    r"|tl\s*notes?|t/n|tn)\s*[:：)\]）】-]",
-    re.IGNORECASE,
-)
 
 
 def _review_is_heading(tag):
@@ -1772,129 +1764,6 @@ def _review_output_repeats(source_texts, source_heading, target_texts, target_he
         )
         _review_drop_source_repeats(repeat_of, src_repeat_of)
     return repeat_of
-
-
-def _review_align_blocks(src_texts, tr_texts, src_heading, tr_heading, tr_extra, ratio=None):
-    """The banded DP: (source block or None, output block or None) pairs in order; a 2:1 merge
-    is (s1, t), (s2, None) and a 1:2 split (s, t1), (None, t2)."""
-    n, m = len(src_texts), len(tr_texts)
-    if not n or not m:
-        return [(i, None) for i in range(n)] + [(None, j) for j in range(m)]
-    src_lens = [len(t) for t in src_texts]
-    tr_lens = [len(t) for t in tr_texts]
-    # text the output kept as it is (an untranslated or copied line) anchors its own pair
-    src_keys = [" ".join(t.split()).casefold() for t in src_texts]
-    tr_keys = [" ".join(t.split()).casefold() for t in tr_texts]
-    if ratio is None:
-        ratio = sum(tr_lens) / max(1, sum(src_lens))
-    ratio = max(0.4, min(8.0, ratio))
-
-    def pair_cost(s_idx, t_idx):
-        s_chars = sum(src_lens[i] for i in s_idx)
-        t_chars = sum(tr_lens[j] for j in t_idx)
-        expected = max(12.0, s_chars * ratio)
-        cost = abs(t_chars - expected) / max(expected, t_chars, 18.0) * 1.45
-        if len(s_idx) == 1 and len(t_idx) == 1:
-            a, b = src_heading[s_idx[0]], tr_heading[t_idx[0]]
-            if a and b:
-                cost -= 0.3
-            elif a != b:
-                cost += 0.6
-            if src_keys[s_idx[0]] and src_keys[s_idx[0]] == tr_keys[t_idx[0]]:
-                cost -= 0.75
-        if len(s_idx) == 2 and src_heading[s_idx[0]] != src_heading[s_idx[1]]:
-            cost += 1.5
-        if len(t_idx) == 2 and tr_heading[t_idx[0]] != tr_heading[t_idx[1]]:
-            cost += 1.5
-        return cost + 0.9 * sum(1 for j in t_idx if tr_extra[j])
-
-    band = max(24, abs(n - m) + 18)
-    inf = float("inf")
-    dp = [[inf] * (m + 1) for _ in range(n + 1)]
-    back = [[0] * (m + 1) for _ in range(n + 1)]
-    dp[0][0] = 0.0
-
-    def in_band(i, j):
-        return abs(j - round(i * m / n)) <= band
-
-    for i in range(n + 1):
-        center = round(i * m / n)
-        for j in range(max(0, center - band), min(m, center + band) + 1):
-            if i == 0 and j == 0:
-                continue
-            best, op = inf, 0
-            if i and j and in_band(i - 1, j - 1) and dp[i - 1][j - 1] < inf:
-                cand = dp[i - 1][j - 1] + pair_cost([i - 1], [j - 1])
-                if cand < best:
-                    best, op = cand, 1
-            if i >= 2 and j and in_band(i - 2, j - 1) and dp[i - 2][j - 1] < inf:
-                cand = dp[i - 2][j - 1] + pair_cost([i - 2, i - 1], [j - 1]) + 0.55
-                if cand < best:
-                    best, op = cand, 2
-            if i and j >= 2 and in_band(i - 1, j - 2) and dp[i - 1][j - 2] < inf:
-                cand = dp[i - 1][j - 2] + pair_cost([i - 1], [j - 2, j - 1]) + 0.55
-                if cand < best:
-                    best, op = cand, 3
-            if i and in_band(i - 1, j) and dp[i - 1][j] < inf:
-                cand = dp[i - 1][j] + 1.35
-                if cand < best:
-                    best, op = cand, 4
-            if j and in_band(i, j - 1) and dp[i][j - 1] < inf:
-                cand = dp[i][j - 1] + (0.6 if tr_extra[j - 1] else 1.35)
-                if cand < best:
-                    best, op = cand, 5
-            dp[i][j] = best
-            back[i][j] = op
-    pairs = []
-    i, j = n, m
-    while i or j:
-        op = back[i][j]
-        if op == 1 or (op == 0 and i and j):
-            pairs.append((i - 1, j - 1, 1))
-            i, j = i - 1, j - 1
-        elif op == 2:
-            pairs.append((i - 1, None, 2))
-            pairs.append((i - 2, j - 1, 2))
-            i, j = i - 2, j - 1
-        elif op == 3:
-            pairs.append((None, j - 1, 3))
-            pairs.append((i - 1, j - 2, 3))
-            i, j = i - 1, j - 2
-        elif op == 4 or (op == 0 and i):
-            pairs.append((i - 1, None, 4))
-            i -= 1
-        else:
-            pairs.append((None, j - 1, 5))
-            j -= 1
-    pairs.reverse()
-    return pairs
-
-
-def _review_pair_blocks(src_texts, tr_texts, src_heading, tr_heading, tr_extra):
-    """Two passes: the median-length ratio first, then the median ratio of the 1:1 pairs."""
-
-    def median(values):
-        values = sorted(values)
-        if not values:
-            return 0.0
-        mid = len(values) // 2
-        return float(values[mid]) if len(values) % 2 else (values[mid - 1] + values[mid]) / 2.0
-
-    ms = median([len(t) for t in src_texts])
-    mt = median([len(t) for t in tr_texts])
-    pairs = _review_align_blocks(
-        src_texts, tr_texts, src_heading, tr_heading, tr_extra, (mt / ms) if ms and mt else None
-    )
-    ratios = sorted(
-        len(tr_texts[j]) / len(src_texts[i])
-        for i, j, op in pairs
-        if op == 1 and len(src_texts[i]) >= 4 and len(tr_texts[j]) >= 4
-    )
-    if len(ratios) >= 3:
-        pairs = _review_align_blocks(
-            src_texts, tr_texts, src_heading, tr_heading, tr_extra, ratios[len(ratios) // 2]
-        )
-    return [(i, j) for i, j, _op in pairs]
 
 
 class SdlxliffReviewCoreMixin:
@@ -4839,40 +4708,27 @@ class SdlxliffReviewCoreMixin:
             or self._heading_paragraph_tag_changed(source_tag, target_tag)
         )
 
-    def _pair_review_units(self, source_units, target_units, manual_editing=False):
-        """The review's row pairing (see ``_review_align_blocks``). Manual editing and recorded user
-        insertions keep ``_align_review_units``, whose rules follow the rendered editor."""
-        source_units = list(source_units or [])
+    def _pair_review_units(self, source_units, target_units):
+        """The review's positional row pairing (``_align_review_units``). Text outside every unit
+        is no translation of a source unit: it stays out of the pairing and goes in as a row of
+        its own in document order."""
         target_units = list(target_units or [])
-        if manual_editing or any(unit.get("user_added") for unit in target_units):
-            return self._align_review_units(source_units, target_units)
-        # text outside every unit is no translation of a source unit: it goes in in document order
         blocks = [unit for unit in target_units if unit.get("tag") != UNTAGGED_TEXT_TAG]
-        loose = [unit for unit in target_units if unit.get("tag") == UNTAGGED_TEXT_TAG]
-        src_texts = [str(unit.get("text") or "") for unit in source_units]
-        tr_texts = [str(unit.get("text") or "") for unit in blocks]
-        src_heading = [_review_is_heading(unit.get("tag")) for unit in source_units]
-        tr_heading = [_review_is_heading(unit.get("tag")) for unit in blocks]
-        repeat_of = _review_output_repeats(src_texts, src_heading, tr_texts, tr_heading)
-        tr_extra = [
-            repeat_of[j] is not None
-            or bool(unit.get("translator_note"))
-            or bool(_REVIEW_TRANSLATOR_NOTE_RE.match(tr_texts[j]))
-            for j, unit in enumerate(blocks)
-        ]
-        rows = []
-        pending = list(loose)
+        pending = [unit for unit in target_units if unit.get("tag") == UNTAGGED_TEXT_TAG]
+        pairs = self._align_review_units(source_units, blocks)
+        if not pending:
+            return pairs
 
         def _position(unit):
             value = unit.get("index")
             return value if isinstance(value, int) else -1
 
-        for i, j in _review_pair_blocks(src_texts, tr_texts, src_heading, tr_heading, tr_extra):
-            tgt = blocks[j] if j is not None else None
+        rows = []
+        for src, tgt in pairs:
             if tgt is not None:
                 while pending and _position(pending[0]) < _position(tgt):
                     rows.append((None, pending.pop(0)))
-            rows.append((source_units[i] if i is not None else None, tgt))
+            rows.append((src, tgt))
         rows.extend((None, unit) for unit in pending)
         return rows
 
@@ -5596,7 +5452,6 @@ class SdlxliffReviewCoreMixin:
                 aligned_units = self._pair_review_units(
                     source_review_units,
                     aligned_target_units,
-                    manual_editing=manual_editing,
                 )
             if manual_editing:
                 # Pressing Enter in the rendered editor can create a genuinely
