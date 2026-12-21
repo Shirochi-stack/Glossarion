@@ -149,5 +149,22 @@
     "approx_size": 157286400,
     "variant_of": "",
     "delegate": "local_voice"
+  },
+  {
+    "id": "ffmpeg",
+    "title": "Video subtitles (ffmpeg)",
+    "purpose": "Reads video and audio files and adds translated subtitles to them (ffmpeg and ffprobe).",
+    "group": "optional",
+    "needs_any": [],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 59768832,
+    "variant_of": "",
+    "delegate": "ffmpeg"
   }
 ]

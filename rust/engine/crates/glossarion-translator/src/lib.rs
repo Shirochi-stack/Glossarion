@@ -60,6 +60,7 @@ pub mod script_ban;
 pub mod source_check;
 pub mod source_update;
 pub mod torch_deps;
+pub mod video_media;
 pub mod torch_runner;
 pub mod tsettings;
 pub mod vision_prepass;

@@ -527,14 +527,15 @@ def test_module_runs_as_a_script(env):
 
 def test_real_catalog_ids_groups_and_words():
     ids = [p.id for p in rp.CATALOG]
-    assert ids == ["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos", "local_voice"]
+    assert ids == ["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos", "local_voice",
+                   "ffmpeg"]
     by_id = {p.id: p for p in rp.CATALOG}
     assert by_id["app"].locked and by_id["manga"].group == "recommended"
     assert by_id["gpu"].replaces == ("pytorch",) and by_id["pytorch"].conflicts == ("gpu",)
     assert by_id["gpu"].priority < by_id["manga"].priority   # onnxruntime-gpu wins over onnxruntime
     for package_id in ("huggingface", "qa_truncation", "argos"):
         assert by_id[package_id].needs_any == ("pytorch", "gpu")
-    assert by_id["local_voice"].delegate == "local_voice"
+    assert by_id["local_voice"].delegate == "local_voice" and by_id["ffmpeg"].delegate == "ffmpeg"
     assert set(bpm.PACKAGE_REQUIREMENTS) == {p.id for p in rp.CATALOG if not p.delegate}
 
 

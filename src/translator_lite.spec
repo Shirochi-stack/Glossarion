@@ -148,6 +148,8 @@ app_files = [
     ('chrome_for_testing.py', '.'),
     ('tts_reasoning.py', '.'),
     ('verified_download.py', '.'),
+    ('ffmpeg_deps.py', '.'),
+    ('video_media.py', '.'),
     ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
     
@@ -491,6 +493,8 @@ app_modules = [
     'chrome_for_testing',
     'tts_reasoning',
     'verified_download',
+    'ffmpeg_deps',
+    'video_media',
     'gguf_shards',
     'google_free_translate',
     'chapter_splitter',

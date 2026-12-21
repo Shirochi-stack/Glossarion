@@ -1289,7 +1289,7 @@ export interface TorchStatus {
   progress: MangaDepsProgress;
 }
 
-/** ffmpeg, an optional runtime download (engine ffmpeg_deps.rs): a pinned static build, never bundled. */
+/** ffmpeg and ffprobe, an optional runtime download (engine ffmpeg_deps.rs): pinned static builds, never bundled. */
 export interface FfmpegStatus {
   version: string;
   supported: boolean;

@@ -69,6 +69,8 @@ jobs:
         # tests/conftest.py (which puts src/ on sys.path locally) is not tracked.
         PYTHONPATH: ${{ github.workspace }}/src
         QT_QPA_PLATFORM: offscreen
+        # test_video_media.py: also install the pinned ffmpeg / ffprobe and run them on generated videos.
+        GLOSSARION_FFMPEG_E2E: '1'
       run: |
         pip install --no-cache-dir pytest
         # Own process: this file's UnifiedClient tests and the tests of the list
@@ -115,6 +117,7 @@ jobs:
           tests/test_multipass_keeps_refined_rows.py \
           tests/test_qa_stop_instant.py \
           tests/test_subtitle_formats.py \
+          tests/test_video_media.py \
           tests/test_block_other_scripts.py \
           tests/test_ollamapull_batch_readiness.py \
           tests/test_hf_search_core.py \
@@ -312,6 +315,8 @@ jobs:
             "relations_tracking",
             # a 404 on a custom prefix searches the real endpoint (desktop and mobile share it)
             "custom_endpoint_discovery",
+            # video and audio files for the subtitle feature (tracks, sidecar files, mux) and the ffmpeg pins
+            "video_media", "ffmpeg_deps",
         )
         failed = []
         for name in SHARED:

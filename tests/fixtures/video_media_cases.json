@@ -1,0 +1,1054 @@
+{
+ "about": "Shared cases of src/video_media.py and rust video_media.rs. '@/name' is a file in the test's own folder.",
+ "languages": [
+  ["en", "eng", "English"],
+  ["es", "spa", "Spanish"],
+  ["fr", "fra", "French"],
+  ["de", "deu", "German"],
+  ["it", "ita", "Italian"],
+  ["pt", "por", "Portuguese"],
+  ["ru", "rus", "Russian"],
+  ["ar", "ara", "Arabic"],
+  ["hi", "hin", "Hindi"],
+  ["bn", "ben", "Bengali"],
+  ["ur", "urd", "Urdu"],
+  ["mr", "mar", "Marathi"],
+  ["pa", "pan", "Punjabi"],
+  ["gu", "guj", "Gujarati"],
+  ["ta", "tam", "Tamil"],
+  ["te", "tel", "Telugu"],
+  ["kn", "kan", "Kannada"],
+  ["ml", "mal", "Malayalam"],
+  ["ne", "nep", "Nepali"],
+  ["si", "sin", "Sinhala"],
+  ["zh", "zho", "Chinese"],
+  ["ja", "jpn", "Japanese"],
+  ["ko", "kor", "Korean"],
+  ["tr", "tur", "Turkish"],
+  ["az", "aze", "Azerbaijani"],
+  ["kk", "kaz", "Kazakh"],
+  ["uz", "uzb", "Uzbek"],
+  ["vi", "vie", "Vietnamese"],
+  ["id", "ind", "Indonesian"],
+  ["ms", "msa", "Malay"],
+  ["fil", "fil", "Filipino"],
+  ["th", "tha", "Thai"],
+  ["my", "mya", "Burmese"],
+  ["km", "khm", "Khmer"],
+  ["lo", "lao", "Lao"],
+  ["nl", "nld", "Dutch"],
+  ["pl", "pol", "Polish"],
+  ["uk", "ukr", "Ukrainian"],
+  ["fa", "fas", "Persian"],
+  ["he", "heb", "Hebrew"],
+  ["el", "ell", "Greek"],
+  ["ro", "ron", "Romanian"],
+  ["sv", "swe", "Swedish"],
+  ["cs", "ces", "Czech"],
+  ["ca", "cat", "Catalan"],
+  ["bg", "bul", "Bulgarian"],
+  ["hr", "hrv", "Croatian"],
+  ["sr", "srp", "Serbian"],
+  ["sk", "slk", "Slovak"],
+  ["sl", "slv", "Slovenian"],
+  ["hu", "hun", "Hungarian"],
+  ["da", "dan", "Danish"],
+  ["fi", "fin", "Finnish"],
+  ["no", "nor", "Norwegian"],
+  ["sw", "swa", "Swahili"],
+  ["af", "afr", "Afrikaans"],
+  ["am", "amh", "Amharic"],
+  ["ha", "hau", "Hausa"],
+  ["yo", "yor", "Yoruba"],
+  ["zu", "zul", "Zulu"],
+  ["is", "isl", "Icelandic"],
+  ["et", "est", "Estonian"],
+  ["lv", "lav", "Latvian"],
+  ["lt", "lit", "Lithuanian"],
+  ["ka", "kat", "Georgian"],
+  ["hy", "hye", "Armenian"],
+  ["mn", "mon", "Mongolian"],
+  ["mk", "mkd", "Macedonian"],
+  ["sq", "sqi", "Albanian"],
+  ["bs", "bos", "Bosnian"],
+  ["ga", "gle", "Irish"],
+  ["cy", "cym", "Welsh"],
+  ["eu", "eus", "Basque"],
+  ["gl", "glg", "Galician"],
+  ["la", "lat", "Latin"]
+ ],
+ "language_codes": [
+  ["jpn", "ja"],
+  ["JA", "ja"],
+  ["ja-JP", "ja"],
+  ["ja_JP", "ja"],
+  ["Japanese", "ja"],
+  ["jp", "ja"],
+  ["zh-Hans", "zh"],
+  ["zh-TW", "zh"],
+  ["chi", "zh"],
+  ["cn", "zh"],
+  ["Chinese (Simplified)", "zh"],
+  ["chinese  (traditional)", "zh"],
+  ["Brazilian Portuguese", "pt"],
+  ["fre", "fr"],
+  ["ger", "de"],
+  ["nb", "no"],
+  ["tgl", "fil"],
+  ["Tagalog", "fil"],
+  ["Farsi", "fa"],
+  ["und", ""],
+  ["", ""],
+  ["auto", ""],
+  ["Auto (from metadata)", ""],
+  ["Signs", ""],
+  ["Full", ""],
+  ["xx", ""],
+  ["xx-YY", ""],
+  ["1080p", ""]
+ ],
+ "probes": [
+  {
+   "name": "mkv",
+   "json": {
+    "format": {"duration": "1440.023000"},
+    "streams": [
+     {
+      "index": 0,
+      "codec_type": "video",
+      "codec_name": "h264",
+      "tags": {},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 1,
+      "codec_type": "audio",
+      "codec_name": "aac",
+      "tags": {"language": "eng"},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 2,
+      "codec_type": "audio",
+      "codec_name": "flac",
+      "tags": {"language": "jpn", "title": "Commentary"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 1, "hearing_impaired": 0}
+     },
+     {
+      "index": 3,
+      "codec_type": "audio",
+      "codec_name": "aac",
+      "tags": {"language": "jpn"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 4,
+      "codec_type": "subtitle",
+      "codec_name": "ass",
+      "tags": {"language": "jpn", "title": "Signs & Songs"},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 5,
+      "codec_type": "subtitle",
+      "codec_name": "subrip",
+      "tags": {"language": "jpn", "title": "Dialogue"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 6,
+      "codec_type": "subtitle",
+      "codec_name": "ass",
+      "tags": {"language": "jpn", "title": "Full"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 1}
+     },
+     {
+      "index": 7,
+      "codec_type": "subtitle",
+      "codec_name": "hdmv_pgs_subtitle",
+      "tags": {"language": "eng"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 8,
+      "codec_type": "subtitle",
+      "codec_name": "subrip",
+      "tags": {"language": "eng"},
+      "disposition": {"default": 0, "forced": 1, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 9,
+      "codec_type": "video",
+      "codec_name": "mjpeg",
+      "tags": {"filename": "cover.jpg", "mimetype": "image/jpeg"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 1, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 10,
+      "codec_type": "attachment",
+      "codec_name": "ttf",
+      "tags": {"filename": "a.ttf", "mimetype": "application/x-truetype-font"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 11,
+      "codec_type": "attachment",
+      "tags": {"filename": "odd.bin"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     }
+    ]
+   },
+   "duration": 1440.023,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "h264",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "aac",
+     "position": 0,
+     "language": "en",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 2,
+     "kind": "audio",
+     "codec": "flac",
+     "position": 1,
+     "language": "ja",
+     "title": "Commentary",
+     "flags": ["comment"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 3,
+     "kind": "audio",
+     "codec": "aac",
+     "position": 2,
+     "language": "ja",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 4,
+     "kind": "subtitle",
+     "codec": "ass",
+     "position": 0,
+     "language": "ja",
+     "title": "Signs & Songs",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": true,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 5,
+     "kind": "subtitle",
+     "codec": "subrip",
+     "position": 1,
+     "language": "ja",
+     "title": "Dialogue",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": true,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 6,
+     "kind": "subtitle",
+     "codec": "ass",
+     "position": 2,
+     "language": "ja",
+     "title": "Full",
+     "flags": ["hearing_impaired"],
+     "filename": "",
+     "mimetype": "",
+     "text": true,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 7,
+     "kind": "subtitle",
+     "codec": "hdmv_pgs_subtitle",
+     "position": 3,
+     "language": "en",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": true,
+     "cover": false
+    },
+    {
+     "index": 8,
+     "kind": "subtitle",
+     "codec": "subrip",
+     "position": 4,
+     "language": "en",
+     "title": "",
+     "flags": ["forced"],
+     "filename": "",
+     "mimetype": "",
+     "text": true,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 9,
+     "kind": "video",
+     "codec": "mjpeg",
+     "position": 1,
+     "language": "",
+     "title": "",
+     "flags": ["attached_pic"],
+     "filename": "cover.jpg",
+     "mimetype": "image/jpeg",
+     "text": false,
+     "picture": false,
+     "cover": true
+    },
+    {
+     "index": 10,
+     "kind": "attachment",
+     "codec": "ttf",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "a.ttf",
+     "mimetype": "application/x-truetype-font",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 11,
+     "kind": "attachment",
+     "codec": "",
+     "position": 1,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "odd.bin",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    }
+   ],
+   "audio": {"": 1, "Japanese": 3, "Korean": 1},
+   "subtitle": {"": 6, "Japanese": 6, "English": 6}
+  },
+  {
+   "name": "mp4",
+   "json": {
+    "format": {"duration": "4.039841"},
+    "streams": [
+     {
+      "index": 0,
+      "codec_type": "video",
+      "codec_name": "h264",
+      "tags": {"language": "und", "handler_name": "VideoHandler"},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 1,
+      "codec_type": "audio",
+      "codec_name": "aac",
+      "tags": {"language": "und", "handler_name": "SoundHandler"},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 2,
+      "codec_type": "subtitle",
+      "codec_name": "mov_text",
+      "tags": {"language": "kor", "handler_name": "Korean full"},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 3,
+      "codec_type": "subtitle",
+      "codec_name": "mov_text",
+      "tags": {"language": "eng", "handler_name": "SubtitleHandler"},
+      "disposition": {"default": 0, "forced": 1, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 4,
+      "codec_type": "data",
+      "codec_name": "bin_data",
+      "tags": {"handler_name": "SubtitleHandler"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 5,
+      "codec_type": "data",
+      "tags": {"handler_name": "TimeCodeHandler"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 6,
+      "codec_type": "video",
+      "codec_name": "png",
+      "tags": {},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 1, "comment": 0, "hearing_impaired": 0}
+     }
+    ]
+   },
+   "duration": 4.039841,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "h264",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "aac",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 2,
+     "kind": "subtitle",
+     "codec": "mov_text",
+     "position": 0,
+     "language": "ko",
+     "title": "Korean full",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": true,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 3,
+     "kind": "subtitle",
+     "codec": "mov_text",
+     "position": 1,
+     "language": "en",
+     "title": "",
+     "flags": ["forced"],
+     "filename": "",
+     "mimetype": "",
+     "text": true,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 4,
+     "kind": "data",
+     "codec": "bin_data",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 5,
+     "kind": "data",
+     "codec": "",
+     "position": 1,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 6,
+     "kind": "video",
+     "codec": "png",
+     "position": 1,
+     "language": "",
+     "title": "",
+     "flags": ["attached_pic"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": true
+    }
+   ],
+   "audio": {"": 1, "Japanese": 1, "Korean": 1},
+   "subtitle": {"": 2, "Japanese": 2, "English": 2}
+  },
+  {
+   "name": "webm",
+   "json": {
+    "format": {},
+    "streams": [
+     {
+      "index": 0,
+      "codec_type": "video",
+      "codec_name": "vp9",
+      "tags": {},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 1,
+      "codec_type": "audio",
+      "codec_name": "opus",
+      "tags": {},
+      "disposition": {"default": 1, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 2,
+      "codec_type": "subtitle",
+      "codec_name": "webvtt",
+      "tags": {"language": "fre"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     }
+    ]
+   },
+   "duration": 0.0,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "vp9",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "opus",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["default"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 2,
+     "kind": "subtitle",
+     "codec": "webvtt",
+     "position": 0,
+     "language": "fr",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": true,
+     "picture": false,
+     "cover": false
+    }
+   ],
+   "audio": {"": 1, "Japanese": 1, "Korean": 1},
+   "subtitle": {"": 2, "Japanese": 2, "English": 2}
+  },
+  {
+   "name": "avi",
+   "json": {
+    "format": {"duration": "60"},
+    "streams": [
+     {
+      "index": 0,
+      "codec_type": "video",
+      "codec_name": "mpeg4",
+      "tags": {},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 1,
+      "codec_type": "audio",
+      "codec_name": "mp3",
+      "tags": {},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     }
+    ]
+   },
+   "duration": 60.0,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "mpeg4",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "mp3",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    }
+   ],
+   "audio": {"": 1, "Japanese": 1, "Korean": 1},
+   "subtitle": {"": null, "Japanese": null, "English": null}
+  },
+  {
+   "name": "mp3",
+   "json": {
+    "format": {"duration": "200.5"},
+    "streams": [
+     {
+      "index": 0,
+      "codec_type": "audio",
+      "codec_name": "mp3",
+      "tags": {},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 1,
+      "codec_type": "video",
+      "codec_name": "mjpeg",
+      "tags": {"comment": "Other"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 1, "comment": 0, "hearing_impaired": 0}
+     }
+    ]
+   },
+   "duration": 200.5,
+   "has_video": false,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "audio",
+     "codec": "mp3",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "video",
+     "codec": "mjpeg",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": ["attached_pic"],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": true
+    }
+   ],
+   "audio": {"": 0, "Japanese": 0, "Korean": 0},
+   "subtitle": {"": null, "Japanese": null, "English": null}
+  },
+  {
+   "name": "bluray",
+   "json": {
+    "format": {"duration": "100"},
+    "streams": [
+     {
+      "index": 0,
+      "codec_type": "video",
+      "codec_name": "hevc",
+      "tags": {},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 1,
+      "codec_type": "audio",
+      "codec_name": "truehd",
+      "tags": {},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 2,
+      "codec_type": "subtitle",
+      "codec_name": "hdmv_pgs_subtitle",
+      "tags": {"language": "jpn"},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     },
+     {
+      "index": 3,
+      "codec_type": "subtitle",
+      "codec_name": "xsub",
+      "tags": {},
+      "disposition": {"default": 0, "forced": 0, "attached_pic": 0, "comment": 0, "hearing_impaired": 0}
+     }
+    ]
+   },
+   "duration": 100.0,
+   "has_video": true,
+   "streams": [
+    {
+     "index": 0,
+     "kind": "video",
+     "codec": "hevc",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 1,
+     "kind": "audio",
+     "codec": "truehd",
+     "position": 0,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": false,
+     "cover": false
+    },
+    {
+     "index": 2,
+     "kind": "subtitle",
+     "codec": "hdmv_pgs_subtitle",
+     "position": 0,
+     "language": "ja",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": true,
+     "cover": false
+    },
+    {
+     "index": 3,
+     "kind": "subtitle",
+     "codec": "xsub",
+     "position": 1,
+     "language": "",
+     "title": "",
+     "flags": [],
+     "filename": "",
+     "mimetype": "",
+     "text": false,
+     "picture": true,
+     "cover": false
+    }
+   ],
+   "audio": {"": 1, "Japanese": 1, "Korean": 1},
+   "subtitle": {"": null, "Japanese": null, "English": null}
+  }
+ ],
+ "sidecars": [
+  {
+   "video": "ep01.mkv",
+   "files": [
+    "ep01.mkv", "ep01.srt", "EP01.ja.ASS", "ep01.Japanese.vtt", "ep01.Signs.en.forced.srt", "ep01.zh-Hans.lrc", "ep01.5.mkv", "ep01.5.srt",
+    "ep01.5.en.srt", "ep010.srt", "ep01 (2).srt", "ep01.txt", "ep01.sbv", "ep01.Full.Dialogue.eng.ssa", "ep02.srt"
+   ],
+   "found": [
+    {
+     "file": "ep01.Full.Dialogue.eng.ssa",
+     "codec": "ssa",
+     "language": "en",
+     "title": "Full Dialogue",
+     "forced": false,
+     "default": false,
+     "partial": false
+    },
+    {"file": "EP01.ja.ASS", "codec": "ass", "language": "ja", "title": "", "forced": false, "default": false, "partial": false},
+    {"file": "ep01.Japanese.vtt", "codec": "vtt", "language": "ja", "title": "", "forced": false, "default": false, "partial": false},
+    {"file": "ep01.sbv", "codec": "sbv", "language": "", "title": "", "forced": false, "default": true, "partial": false},
+    {"file": "ep01.Signs.en.forced.srt", "codec": "srt", "language": "en", "title": "Signs", "forced": true, "default": false, "partial": true},
+    {"file": "ep01.srt", "codec": "srt", "language": "", "title": "", "forced": false, "default": true, "partial": false},
+    {"file": "ep01.zh-Hans.lrc", "codec": "lrc", "language": "zh", "title": "", "forced": false, "default": false, "partial": false}
+   ],
+   "picked": {"": "ep01.sbv", "Japanese": "EP01.ja.ASS", "English": "ep01.Full.Dialogue.eng.ssa"}
+  },
+  {
+   "video": "a.b.mp4",
+   "files": ["a.b.mp4", "a.srt", "a.b.srt", "a.b.ko.srt"],
+   "found": [
+    {"file": "a.b.ko.srt", "codec": "srt", "language": "ko", "title": "", "forced": false, "default": false, "partial": false},
+    {"file": "a.b.srt", "codec": "srt", "language": "", "title": "", "forced": false, "default": true, "partial": false}
+   ],
+   "picked": {"": "a.b.srt", "Japanese": "a.b.srt", "English": "a.b.srt"}
+  },
+  {
+   "video": "song.mp3",
+   "files": ["song.mp3", "song.lrc"],
+   "found": [{"file": "song.lrc", "codec": "lrc", "language": "", "title": "", "forced": false, "default": true, "partial": false}],
+   "picked": {"": "song.lrc", "Japanese": "song.lrc", "English": "song.lrc"}
+  }
+ ],
+ "silences": [
+  {
+   "text": "[silencedetect @ 0x1] silence_start: -0.002\n[silencedetect @ 0x1] silence_end: 1.5 | silence_duration: 1.5\nsilence_start: 9.25\n",
+   "duration": 12.0,
+   "expected": [[0.0, 1.5], [9.25, 12.0]]
+  },
+  {
+   "text": "silence_end: 3 | silence_duration: 1\nsilence_start: 5\nsilence_end: 6.5 | silence_duration: 1.5",
+   "duration": 10.0,
+   "expected": [[5.0, 6.5]]
+  },
+  {"text": "", "duration": 10.0, "expected": []},
+  {"text": "silence_start: 10", "duration": 10.0, "expected": []}
+ ],
+ "parts": [
+  {"duration": 100.0, "silences": [], "max": 200.0, "expected": [[0.0, 100.0]]},
+  {"duration": 0.0, "silences": [], "max": 60.0, "expected": []},
+  {"duration": 100.0, "silences": [], "max": 40.0, "expected": [[0.0, 40.0], [40.0, 80.0], [80.0, 100.0]]},
+  {"duration": 100.0, "silences": [[10, 12], [30, 31], [38, 44], [70, 71]], "max": 40.0, "expected": [[0.0, 30.5], [30.5, 70.5], [70.5, 100.0]]},
+  {"duration": 100.0, "silences": [[1, 2], [3, 4]], "max": 50.0, "expected": [[0.0, 50.0], [50.0, 100.0]]},
+  {"duration": 120.0, "silences": [[59.5, 60.5]], "max": 60.0, "expected": [[0.0, 60.0], [60.0, 120.0]]}
+ ],
+ "fits": [[26214400, 819.198625], [20000000, 624.998625], [0, 1.0]],
+ "mux": [
+  {
+   "name": "mkv, two languages, fonts, covers",
+   "probe": "mkv",
+   "file": "ep01.mkv",
+   "container": "same",
+   "tracks": [["en.ass", "English", ""], ["es.srt", "es", "Spanish test"]],
+   "fonts": ["Font.ttf", "Other.otf"],
+   "output": "ep01.translated.mkv",
+   "warns": false,
+   "args": [
+    "-i", "@/ep01.mkv", "-i", "@/en.ass", "-i", "@/es.srt", "-map", "0:0", "-map", "0:1", "-map", "0:2", "-map", "0:3", "-map", "1:0", "-map", "2:0",
+    "-map", "0:4", "-map", "0:5", "-map", "0:6", "-map", "0:7", "-map", "0:8", "-map", "0:10", "-c", "copy", "-metadata:s:s:0", "language=eng",
+    "-metadata:s:s:0", "title=English (Glossarion)", "-disposition:s:0", "default", "-metadata:s:s:1", "language=spa", "-metadata:s:s:1",
+    "title=Spanish test", "-disposition:s:1", "0", "-disposition:s:2", "0", "-disposition:s:3", "0", "-disposition:s:4", "hearing_impaired",
+    "-disposition:s:5", "0", "-disposition:s:6", "forced", "-attach", "@/covers/cover.jpg", "-metadata:s:t:1", "mimetype=image/jpeg", "-metadata:s:t:1",
+    "filename=cover.jpg", "-attach", "@/Font.ttf", "-metadata:s:t:2", "mimetype=application/x-truetype-font", "-metadata:s:t:2", "filename=Font.ttf",
+    "-attach", "@/Other.otf", "-metadata:s:t:3", "mimetype=application/vnd.ms-opentype", "-metadata:s:t:3", "filename=Other.otf", "-f", "matroska",
+    "@/out.partial"
+   ],
+   "covers": [[9, "cover.jpg"]],
+   "dropped": [11]
+  },
+  {
+   "name": "mp4 as it is",
+   "probe": "mp4",
+   "file": "ep01.mp4",
+   "container": "same",
+   "tracks": [["en.ass", "English", ""], ["ja.srt", "Japanese", ""]],
+   "fonts": ["Font.ttf"],
+   "output": "ep01.translated.mp4",
+   "warns": true,
+   "args": [
+    "-i", "@/ep01.mp4", "-i", "@/en.ass", "-i", "@/ja.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "2:0", "-map", "0:2", "-map", "0:3",
+    "-map", "0:6", "-c", "copy", "-c:s:0", "mov_text", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English (Glossarion)",
+    "-metadata:s:s:0", "handler_name=English (Glossarion)", "-disposition:s:0", "default", "-c:s:1", "mov_text", "-metadata:s:s:1", "language=jpn",
+    "-metadata:s:s:1", "title=Japanese (Glossarion)", "-metadata:s:s:1", "handler_name=Japanese (Glossarion)", "-disposition:s:1", "0",
+    "-disposition:s:2", "0", "-disposition:s:3", "forced", "-strict", "experimental", "-f", "mp4", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": []
+  },
+  {
+   "name": "mp4 to mkv",
+   "probe": "mp4",
+   "file": "ep01.mp4",
+   "container": "mkv",
+   "tracks": [["en.ass", "English", ""]],
+   "fonts": ["Font.ttf"],
+   "output": "ep01.translated.mkv",
+   "warns": false,
+   "args": [
+    "-fflags", "+genpts", "-i", "@/ep01.mp4", "-i", "@/en.ass", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "0:2", "-map", "0:3", "-c", "copy",
+    "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-disposition:s:0", "default", "-c:s:1", "srt",
+    "-disposition:s:1", "0", "-c:s:2", "srt", "-disposition:s:2", "forced", "-attach", "@/covers/cover.png", "-metadata:s:t:0", "mimetype=image/png",
+    "-metadata:s:t:0", "filename=cover.png", "-attach", "@/Font.ttf", "-metadata:s:t:1", "mimetype=application/x-truetype-font", "-metadata:s:t:1",
+    "filename=Font.ttf", "-f", "matroska", "@/out.partial"
+   ],
+   "covers": [[6, "cover.png"]],
+   "dropped": []
+  },
+  {
+   "name": "mov",
+   "probe": "mp4",
+   "file": "ep01.mov",
+   "container": "same",
+   "tracks": [["en.srt", "English", ""]],
+   "fonts": [],
+   "output": "ep01.translated.mov",
+   "warns": true,
+   "args": [
+    "-i", "@/ep01.mov", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "0:2", "-map", "0:3", "-map", "0:6", "-c", "copy",
+    "-c:s:0", "mov_text", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-metadata:s:s:0",
+    "handler_name=English (Glossarion)", "-disposition:s:0", "default", "-disposition:s:1", "0", "-disposition:s:2", "forced", "-strict",
+    "experimental", "-f", "mov", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": []
+  },
+  {
+   "name": "webm",
+   "probe": "webm",
+   "file": "ep01.webm",
+   "container": "same",
+   "tracks": [["en.ass", "Chinese (Simplified)", ""]],
+   "fonts": ["Font.ttf"],
+   "output": "ep01.translated.webm",
+   "warns": false,
+   "args": [
+    "-i", "@/ep01.webm", "-i", "@/en.ass", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "0:2", "-c", "copy", "-c:s:0", "webvtt",
+    "-metadata:s:s:0", "language=zho", "-metadata:s:s:0", "title=Chinese (Simplified) (Glossarion)", "-disposition:s:0", "default", "-disposition:s:1",
+    "0", "-strict", "experimental", "-f", "webm", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": []
+  },
+  {
+   "name": "avi becomes mkv",
+   "probe": "avi",
+   "file": "ep01.avi",
+   "container": "same",
+   "tracks": [["en.ass", "English", ""]],
+   "fonts": [],
+   "output": "ep01.translated.mkv",
+   "warns": false,
+   "args": [
+    "-fflags", "+genpts", "-i", "@/ep01.avi", "-i", "@/en.ass", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-c", "copy", "-metadata:s:s:0",
+    "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-disposition:s:0", "default", "-f", "matroska", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": []
+  },
+  {
+   "name": "mp3 becomes mka",
+   "probe": "mp3",
+   "file": "song.mp3",
+   "container": "same",
+   "tracks": [["en.srt", "", ""]],
+   "fonts": [],
+   "output": "song.translated.mka",
+   "warns": false,
+   "args": [
+    "-fflags", "+genpts", "-i", "@/song.mp3", "-i", "@/en.srt", "-map", "0:0", "-map", "1:0", "-c", "copy", "-metadata:s:s:0", "language=und",
+    "-metadata:s:s:0", "title=Glossarion", "-disposition:s:0", "default", "-attach", "@/covers/cover.jpg", "-metadata:s:t:0", "mimetype=image/jpeg",
+    "-metadata:s:t:0", "filename=cover.jpg", "-f", "matroska", "@/out.partial"
+   ],
+   "covers": [[1, "cover.jpg"]],
+   "dropped": []
+  },
+  {
+   "name": "picture subtitles into mp4",
+   "probe": "bluray",
+   "file": "movie.mp4",
+   "container": "same",
+   "tracks": [["en.srt", "English", ""]],
+   "fonts": [],
+   "output": "movie.translated.mp4",
+   "warns": true,
+   "args": [
+    "-i", "@/movie.mp4", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-c", "copy", "-c:s:0", "mov_text", "-metadata:s:s:0",
+    "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-metadata:s:s:0", "handler_name=English (Glossarion)", "-disposition:s:0",
+    "default", "-strict", "experimental", "-f", "mp4", "@/out.partial"
+   ],
+   "covers": [],
+   "dropped": [2, 3]
+  },
+  {
+   "name": "nothing added",
+   "probe": "mkv",
+   "file": "ep01.mkv",
+   "container": "mkv",
+   "tracks": [],
+   "fonts": [],
+   "output": "ep01.translated.mkv",
+   "warns": false,
+   "args": [
+    "-i", "@/ep01.mkv", "-map", "0:0", "-map", "0:1", "-map", "0:2", "-map", "0:3", "-map", "0:4", "-map", "0:5", "-map", "0:6", "-map", "0:7", "-map",
+    "0:8", "-map", "0:10", "-c", "copy", "-disposition:s:0", "default", "-disposition:s:1", "0", "-disposition:s:2", "hearing_impaired",
+    "-disposition:s:3", "0", "-disposition:s:4", "forced", "-attach", "@/covers/cover.jpg", "-metadata:s:t:1", "mimetype=image/jpeg", "-metadata:s:t:1",
+    "filename=cover.jpg", "-f", "matroska", "@/out.partial"
+   ],
+   "covers": [[9, "cover.jpg"]],
+   "dropped": [11]
+  }
+ ]
+}

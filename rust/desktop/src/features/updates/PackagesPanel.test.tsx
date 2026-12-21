@@ -30,6 +30,7 @@ function list(over: Record<string, Partial<PackageStatus>> = {}, busy: string | 
     pkg("huggingface", "Hugging Face models", "optional", "unavailable", { installable: false, reason: "Glossarion Rust runs RT-DETR in Manga translation and has no Qwen-Image-Edit cleaning." }),
     pkg("qa_truncation", "QA truncation check", "optional", "missing", { size_text: "86 MB" }),
     pkg("argos", "Offline translator", "optional", "unavailable", { installable: false, reason: "Glossarion Rust has no Argos Translate." }),
+    pkg("ffmpeg", "Video subtitles (ffmpeg)", "optional", "missing", { size_text: "56 MB" }),
   ].map((p) => ({ ...p, ...(over[p.id] ?? {}) }));
   return {
     packages: rows,
@@ -100,6 +101,9 @@ describe("PackagesPanel", () => {
     expect(within(optional).getByText("Glossarion Rust has no Argos Translate.")).toBeTruthy();
     const argos = within(optional).getByRole("listitem", { name: "Offline translator" });
     expect(within(argos).queryByRole("button")).toBeNull();
+    const ffmpeg = within(optional).getByRole("listitem", { name: "Video subtitles (ffmpeg)" });
+    expect(within(ffmpeg).getByText("56 MB")).toBeTruthy();
+    expect(within(ffmpeg).getByRole("button", { name: /Install/ })).toBeTruthy();
     expect(screen.getByText("Saved in /data/deps")).toBeTruthy();
   });
 

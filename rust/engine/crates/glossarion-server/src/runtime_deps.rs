@@ -10,7 +10,7 @@
 //! - `POST /api/runtime-deps/torch/download` `{"device": "cpu"|"gpu"}`: save the choice, download that libtorch
 //! - `POST /api/runtime-deps/torch/cancel`   stop the libtorch download (it resumes later)
 //! - `POST /api/runtime-deps/torch/check`    open the installed libtorch once and report whether it loads
-//! - `POST /api/runtime-deps/ffmpeg/download` download the pinned ffmpeg (`ffmpeg_deps`, never bundled)
+//! - `POST /api/runtime-deps/ffmpeg/download` download the pinned ffmpeg and ffprobe (`ffmpeg_deps`, never bundled)
 //! - `POST /api/runtime-deps/ffmpeg/cancel`   stop the ffmpeg download (it resumes later)
 //! - `POST /api/runtime-deps/pdfium/download` download the PDF page renderer (PDFium)
 //! - `POST /api/runtime-deps/pdfium/cancel`   stop the PDFium download (it resumes later)
@@ -379,7 +379,7 @@ mod tests {
         let (code, v) = body_of(packages_route(State(st.clone()), HeaderMap::new()).await).await;
         assert_eq!(code, StatusCode::OK);
         let ids: Vec<&str> = v["packages"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, vec!["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos"]);
+        assert_eq!(ids, vec!["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos", "ffmpeg"]);
         assert_eq!(v["packages"][0]["label"], json!("Built in"));
         assert_eq!(v["groups"][0], json!(["mandatory", "Mandatory"]));
         assert_eq!(v["busy"], Value::Null);
@@ -398,7 +398,7 @@ mod tests {
         let (code, v) = body_of(packages_remove_route(State(st.clone()), HeaderMap::new(), Json(json!({"id": "qa_truncation"}))).await).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(v["removed"], json!({"removed": "qa_truncation", "restart_required": false}));
-        assert_eq!(v["packages"].as_array().unwrap().len(), 7);
+        assert_eq!(v["packages"].as_array().unwrap().len(), 8);
     }
 
     #[test]

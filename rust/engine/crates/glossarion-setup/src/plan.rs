@@ -104,8 +104,8 @@ pub fn gpu_name() -> Option<String> {
     glossarion_translator::compute::nvidia_gpu_name()
 }
 
-/// PySide6: the catalog's packages that exist for Windows and are in the manifest (the local voice is
-/// downloaded by the app itself and is listed with its catalog estimate).
+/// PySide6: the catalog's packages that exist for Windows and are in the manifest (the local voice and
+/// ffmpeg are downloaded by the app itself and are listed with their catalog estimate).
 pub fn pyside_list(app_size: u64, manifest: &Manifest, gpu: Option<&str>) -> PackageList {
     let mut packages = vec![app_choice(AppId::Pyside6, app_size)];
     for e in python_catalog() {
@@ -114,7 +114,7 @@ pub fn pyside_list(app_size: u64, manifest: &Manifest, gpu: Option<&str>) -> Pac
         }
         let (size, approx) = match manifest.sizes.get(&e.id) {
             Some(s) => (*s, false),
-            None if e.delegate == "local_voice" => (e.approx_size, true),
+            None if !e.delegate.is_empty() => (e.approx_size, true),
             None => continue,
         };
         packages.push(PackageChoice {
@@ -329,6 +329,7 @@ mod tests {
         assert_eq!(g("manga").size_text, "78 MB");
         // the voice is not in the manifest: catalog estimate
         assert!(g("local_voice").approx);
+        assert!(g("ffmpeg").approx && !g("ffmpeg").ticked);
         assert!(!g("manga").approx);
     }
 

@@ -43,6 +43,9 @@ function packagesFor(id: AppChoice["id"]): PackageList {
       pkg("local_voice", "Local voice engine", "Reads books aloud with the Halgakos voice on this computer.", "optional", 150, { needs_any: ["pytorch", "gpu"], approx: true }),
     );
   }
+  list.push(id === "rust"
+    ? pkg("ffmpeg", "Video subtitles (ffmpeg)", "Reads video and audio files, adds translated subtitles to them and makes Interactive Images GIFs (ffmpeg and ffprobe).", "optional", 56)
+    : pkg("ffmpeg", "Video subtitles (ffmpeg)", "Reads video and audio files and adds translated subtitles to them (ffmpeg and ffprobe).", "optional", 57, { approx: true }));
   return { app: id, app_size: a.size, packages: list, groups, gpu_name: gpu, note: "" };
 }
 

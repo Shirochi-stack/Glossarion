@@ -134,7 +134,8 @@ class Package:
     #: another build of that package, offered as a choice beside it (``gpu`` is the GPU build of ``pytorch``): every
     #: GUI shows the two as one "PyTorch" entry with a CPU / GPU choice, the base package chosen by default
     variant_of: str = ""
-    #: "" = wheels from the manifest; "local_voice" = tts_voice_setup does the work; "app" = the app itself
+    #: "" = wheels from the manifest; "ffmpeg" = the pinned programs of ffmpeg_deps (no wheels, not importable);
+    #: "local_voice" = tts_voice_setup does the work; "app" = the app itself
     delegate: str = ""
 
     @property
@@ -167,6 +168,9 @@ CATALOG: List[Package] = [
     Package("local_voice", "Local voice engine", "Reads books aloud with the Halgakos voice on this computer.",
             "optional", modules=("qwen_tts",), needs_any=("pytorch", "gpu"), platforms=("windows", "linux", "macos"),
             approx_size=150 * _MB, priority=90, delegate="local_voice"),
+    Package("ffmpeg", "Video subtitles (ffmpeg)",
+            "Reads video and audio files and adds translated subtitles to them (ffmpeg and ffprobe).", "optional",
+            approx_size=57 * _MB, priority=95, delegate="ffmpeg"),
 ]
 
 
@@ -551,7 +555,7 @@ def _bundled_torch_has_cuda() -> bool:
 def _built_in(package: Package) -> bool:
     if package.delegate == "app":
         return True
-    if package.delegate == "local_voice":
+    if package.delegate in ("local_voice", "ffmpeg"):
         return False
     if not package.modules or not all(_bundle_has(name) for name in package.modules):
         return False
@@ -671,6 +675,15 @@ def _cache_path(target: str) -> str:
 def _read_manifest_file(path: str, target: str) -> Manifest:
     with open(path, encoding="utf-8") as stream:
         return parse_manifest(json.load(stream), target, source=path)
+
+
+def ffmpeg_manifest() -> Manifest:
+    """The downloads of the ``ffmpeg`` package as a package list: the pins of :mod:`ffmpeg_deps`, the same for every
+    release (none for a computer without a build)."""
+    import ffmpeg_deps
+    files = [Wheel(a.tool, ffmpeg_deps.VERSION, a.archive, a.url, a.sha256, a.size)
+             for a in ffmpeg_deps.current_assets()]
+    return Manifest(_app_version(), current_target(), {"ffmpeg": files} if files else {}, source="pinned")
 
 
 _MANIFESTS: Dict[str, Manifest] = {}
@@ -942,7 +955,9 @@ def statuses(manifest: Optional[Manifest] = None) -> List[PackageStatus]:
     phone = on_phone()
     here = os_name()
     result: Dict[str, PackageStatus] = {}
+    release = manifest
     for package in CATALOG:
+        manifest = ffmpeg_manifest() if package.delegate == "ffmpeg" else release
         st = PackageStatus(package.id, package.title, package.purpose, effective_group(package), STATE_MISSING,
                            needs_any=package.needs_any, conflicts=package.conflicts, locked=package.locked,
                            active=package.id in _ACTIVE)
@@ -952,7 +967,7 @@ def statuses(manifest: Optional[Manifest] = None) -> List[PackageStatus]:
             st.state = STATE_BUILT_IN
         elif phone:
             st.state, st.reason = STATE_UNAVAILABLE, ERR_PHONE
-        elif here not in package.platforms:
+        elif here not in package.platforms or (package.delegate == "ffmpeg" and not manifest.has(package.id)):
             st.state, st.reason = STATE_UNAVAILABLE, ERR_PLATFORM.format(title=package.title)
         elif package.delegate == "local_voice":
             _local_voice_status(st)
@@ -971,7 +986,7 @@ def statuses(manifest: Optional[Manifest] = None) -> List[PackageStatus]:
                 st.restart_required, st.reason = True, RESTART_NOTE
             if package.id in _REMOVED_ACTIVE:
                 st.restart_required, st.reason = True, RESTART_NOTE
-        if st.state == STATE_MISSING and not package.delegate:
+        if st.state == STATE_MISSING and package.delegate in ("", "ffmpeg"):
             if manifest is not None and manifest.has(package.id):
                 st.size, st.exact_size = manifest.total_size(package.id), True
             else:
@@ -1198,6 +1213,10 @@ def plan_install(package_ids: Sequence[str], manifest: Optional[Manifest] = None
         for old in package.replaces:
             if read_marker(old):
                 plan.replaced.append(old)
+        if package.delegate == "ffmpeg":
+            plan.wheels[package_id] = ffmpeg_manifest().wheels(package_id)
+            plan.total_bytes += sum(w.size for w in plan.wheels[package_id])
+            continue
         if package.delegate:
             plan.total_bytes += package.approx_size
             continue
@@ -1312,6 +1331,17 @@ def unpack_wheel(archive: str, folder: str) -> None:
             shutil.rmtree(data, ignore_errors=True)
 
 
+def _unpack(package: Package, archive: str, folder: str) -> None:
+    if package.delegate == "ffmpeg":
+        import ffmpeg_deps
+        try:
+            ffmpeg_deps.unpack(archive, folder)
+        except ffmpeg_deps.BadBinary as exc:
+            raise PackageError(ERR_CHECKSUM.format(filename=os.path.basename(archive))) from exc
+    else:
+        unpack_wheel(archive, folder)
+
+
 def _folder_size(folder: str) -> int:
     total = 0
     for root, _dirs, files in os.walk(folder):
@@ -1368,7 +1398,7 @@ def _install_wheels(package: Package, wheels: List[Wheel], report, cancel, offse
     shutil.rmtree(staging, ignore_errors=True)
     os.makedirs(staging)
     for path in files:
-        unpack_wheel(path, staging)
+        _unpack(package, path, staging)
     modules = top_level_modules(staging)
     return {"schema_version": SCHEMA_VERSION, "id": package.id, "target": current_target(),
             "app_version": _app_version(), "installed_at": time.time(),
@@ -1403,7 +1433,7 @@ def _place(package: Package, marker: dict) -> tuple:
         _REMOVED_ACTIVE.discard(package.id)
         restart = bool(clash)
         live = not restart
-        if live:
+        if live and not package.delegate:   # programs (ffmpeg) are started, not imported
             _ACTIVE[package.id] = current
             _sync_import_path()
     for path in files:
@@ -1456,7 +1486,7 @@ def install(package_ids: Sequence[str], progress: Optional[Callable[[InstallProg
             wheels = plan.wheels.get(package_id, [])
             marker = _install_wheels(package, wheels, report, cancel, done, plan.total_bytes)
             done += sum(w.size for w in wheels)
-            if not marker["modules"] and wheels:
+            if not marker["modules"] and wheels and not package.delegate:
                 raise PackageError(ERR_INCOMPLETE.format(title=package.title))
             with _LOCK:
                 live, restart = _place(package, marker)
@@ -1628,9 +1658,15 @@ def _smoke_local_voice() -> str:
     return "qwen_tts found"
 
 
+def _smoke_ffmpeg() -> str:
+    import video_media
+    return ", ".join(video_media.FfmpegBackend().versions())
+
+
 SMOKES: Dict[str, Callable[[], str]] = {
     "manga": _smoke_manga, "gpu": _smoke_gpu, "pytorch": _smoke_torch, "huggingface": _smoke_huggingface,
     "qa_truncation": _smoke_qa, "argos": _smoke_argos, "local_voice": _smoke_local_voice,
+    "ffmpeg": _smoke_ffmpeg,
 }
 
 
