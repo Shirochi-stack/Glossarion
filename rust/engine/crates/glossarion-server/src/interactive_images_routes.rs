@@ -290,6 +290,9 @@ fn references_json(
                 // the card's Priority slider (0 = none, 5 = most important)
                 "priority": refs.character_priority(&name),
                 "narrator": refs.is_narrator(&name),
+                // the profile's type: Character / Object / Other ('' = an object not asked yet); the card
+                // shows Character and Object, Other is the "Not a visible thing" mark
+                "profile_type": ii::profile_type(refs, entries, &name, &s.entry_types),
                 // the card's "Not a visible thing" mark (its Ask again button clears it)
                 "not_visible": refs.is_not_visible(&name),
                 // the profile reply's "comment" of a "Not a visible thing" entry ('' when none)
@@ -349,9 +352,13 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let (out, source) = book_output(&st2, &folder)?;
-        let refs = ii::References::load(&out);
+        let mut refs = ii::References::load(&out);
         let cfg = st2.config.get_all().unwrap_or_default();
         let entries = book_entries(&st2, &folder, &out, &cfg);
+        // profiles saved before the "type" field get theirs (PySide6 ReferencesEditor._render_cards)
+        if ii::migrate_profile_types(&mut refs, &entries, &ii::Settings::from_map(&cfg).entry_types) {
+            refs.save(&out).map_err(|e| e.to_string())?;
+        }
         Ok(references_json(&out, &source, &refs, &cfg, &entries))
     })
     .await;
@@ -871,6 +878,9 @@ mod tests {
             .map(|c| (c["name"].as_str().unwrap().to_string(), c["not_visible"].as_bool().unwrap()))
             .collect();
         assert_eq!(marks, vec![("Mira".to_string(), false), ("Lantern".to_string(), true)]);
+        // the profile's type: a character (no glossary entry: added by hand) and the Other of the mark
+        let kinds: Vec<&str> = v["characters"].as_array().unwrap().iter().map(|c| c["profile_type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["Character", "Other"]);
         assert_eq!(v["not_visible_label"], "Not a visible thing");
         assert_eq!(v["not_visible_clear_label"], "Ask again");
         assert_eq!(v["not_visible_tooltip"], ii::NOT_VISIBLE_TOOLTIP);

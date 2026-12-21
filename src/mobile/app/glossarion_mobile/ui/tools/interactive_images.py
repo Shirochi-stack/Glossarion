@@ -557,6 +557,8 @@ class _CharacterCard:
         self.note = ft.Text("", theme_style=small, color=ft.Colors.ORANGE, visible=False, key=f"ix-ref-note-{n}")
         self.status = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-status-{n}")
         self.state = ft.Text("", theme_style=small, color=muted, key=f"ix-ref-state-{n}")
+        # the profile's type: Character / Object (Other shows as the "Not a visible thing" mark)
+        self.kind = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-type-{n}")
         # "Not a visible thing": the object profile reply said it cannot be seen; Ask again clears the mark
         core_ = _core()
         self.not_visible = ft.Text(core_.NOT_VISIBLE_LABEL, theme_style=small, color=ft.Colors.ORANGE, visible=False,
@@ -602,7 +604,7 @@ class _CharacterCard:
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      self.not_visible, self.not_visible_comment, self.ask_again_button, priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
+                      self.kind, self.not_visible, self.not_visible_comment, self.ask_again_button, priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
                       self.undo_art_button, self.redo_art_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
@@ -637,6 +639,10 @@ class _CharacterCard:
         status = "working…" if n in screen.working else ""
         self.status.value, self.status.visible = status, bool(status)
         self.state.value = screen._profile_state(n)
+        types = (settings if settings is not None else screen.character_settings()).entry_types or None
+        kind = core.profile_type(screen.refs, screen.glossary_entries or [], n, types)
+        kind = kind if kind in (core.TYPE_CHARACTER, core.TYPE_OBJECT) else ''
+        self.kind.value, self.kind.visible = kind, bool(kind)
         unseen = core.is_not_visible(screen.refs, n)
         self.not_visible.visible = self.ask_again_button.visible = unseen
         comment = core.not_visible_comment(screen.refs, n) if unseen else ''
@@ -2046,7 +2052,11 @@ class InteractiveImagesScreen(Screen):
         core = _core()
         refs = core.load_references(folder)
         path = self.glossary_in_use()
-        entries = core.load_glossary_entries(folder, path, config=self.ctx.config_snapshot()) if path else []
+        config = self.ctx.config_snapshot()
+        entries = core.load_glossary_entries(folder, path, config=config) if path else []
+        # profiles saved before the "type" field get theirs (desktop ReferencesEditor._render_cards)
+        if core.migrate_profile_types(refs, entries, core.settings_from_config(config).entry_types or None):
+            core.save_references(folder, refs)
         return refs, path, entries
 
     @staticmethod

@@ -1596,7 +1596,8 @@ def sheet_plan(text, max_sheets=None):
     clash (two clash when they are worn on the same body part) -- from sheet 1; 3. each other outfit, no
     accessories -- from sheet 1; 4. the outfits that differ from an earlier one only in the shoes -- from that
     outfit's sheet; 5. the other choices of clashing accessories, then the other outfits with their accessories --
-    from that outfit's sheet. A sheet identical to an earlier one is skipped; a character with one outfit and no
+    from that outfit's sheet. An outfit with no clothes and no shoes given is the usual outfit (no sheet of its
+    own; its accessories are drawn on the usual outfit). A sheet identical to an earlier one is skipped; a character with one outfit and no
     accessories (or no outfit at all: a prose profile) has one sheet. ``max_sheets`` cuts the list (the parents
     come first, so they stay)."""
     info = profile_outfits(text)
@@ -1607,7 +1608,10 @@ def sheet_plan(text, max_sheets=None):
 
     def add(index, items, parent):
         outfit = outfits[index]
-        outfit_text = _outfit_text(outfit)
+        # an outfit whose clothes and shoes the profile does not give ("unspecified": it is known only by when it is
+        # worn) has nothing of its own to draw: it is the usual outfit, so it adds no sheet of its own, and its
+        # accessories are drawn on the usual outfit
+        outfit_text = _outfit_text(outfit) or _outfit_text(outfits[0])
         key = (_norm_match(outfit_text), tuple(sorted(_norm_match(item) for item in items)))
         if key in ids:
             return ids[key]
@@ -1653,7 +1657,7 @@ def sheet_plan(text, max_sheets=None):
                 break
     for index in range(1, len(outfits)):
         if index not in base:
-            bare[index] = add(index, [], bare[0])
+            bare[index] = add(index, [], bare[0]) if _outfit_text(outfits[index]) else bare[0]
     for index in range(1, len(outfits)):
         if index in base:
             bare[index] = add(index, [], bare[base[index]])
@@ -1673,7 +1677,8 @@ def sheet_outfit_text(settings, sheet):
     accessory (a prose profile: the request it sent before)."""
     if not sheet:
         return ''
-    outfit, items = sheet.get('outfit_text') or '', list(sheet.get('accessories') or ())
+    # the outfit's own closing full stop goes: the placeholder text goes on after it ("..., wearing a mask.")
+    outfit, items = (sheet.get('outfit_text') or '').rstrip(' .'), list(sheet.get('accessories') or ())
     if not outfit and not items and not sheet.get('any_accessories'):
         return ''
     name = 'sheet_outfit_with' if items else 'sheet_outfit_bare'
@@ -4816,8 +4821,124 @@ def parse_not_visible_reply(reply):
 
 def object_profile_unspecified(reply):
     """True when an object profile reply says the entry is not something that can be seen
-    (:func:`parse_not_visible_reply`)."""
-    return parse_not_visible_reply(reply)[0]
+    (:func:`parse_object_type_reply`)."""
+    return parse_object_type_reply(reply)[0] == TYPE_OTHER
+
+
+# The profile's own type (separate from the glossary entry's type column): "Character" (an entry whose glossary
+# type has "Include gender field" on: set by Glossarion, the model is not asked), "Object" (a thing that can be
+# drawn) or "Other" (cannot be drawn: a concept, a skill, a surname... -- the "Not a visible thing" mark). The
+# object profile reply decides between Object and Other.
+PROFILE_TYPE_KEY = 'type'
+TYPE_CHARACTER, TYPE_OBJECT, TYPE_OTHER = 'Character', 'Object', 'Other'
+PROFILE_TYPES = (TYPE_CHARACTER, TYPE_OBJECT, TYPE_OTHER)
+#: what an entry's card shows for each type ("Other" keeps the words of the "Not a visible thing" mark)
+PROFILE_TYPE_LABELS = {TYPE_CHARACTER: TYPE_CHARACTER, TYPE_OBJECT: TYPE_OBJECT, TYPE_OTHER: NOT_VISIBLE_LABEL}
+#: a ``"type"`` value that is no JSON object (the braces left out): ``"type": "Other"``
+_TYPE_RE = re.compile(r'"type"\s*:\s*"\s*([A-Za-z]+)\s*[.。]?\s*"', re.IGNORECASE)
+
+
+def coerce_profile_type(value):
+    """``Character`` / ``Object`` / ``Other`` from a reply's ``"type"`` value (case and a final full stop
+    ignored), '' for anything else."""
+    text = str(value or '').strip().strip('"\'').rstrip('.。').strip().casefold()
+    return next((kind for kind in PROFILE_TYPES if kind.casefold() == text), '')
+
+
+def parse_object_type_reply(reply):
+    """``(type, comment)`` of an object profile reply: ``Other`` (not something that can be seen, with the reply's
+    ``"comment"``) or ``Object``. ``"type": "Other"`` (in a JSON object, or the prompt's own words without the
+    braces, or the bare word Other) is Other; ``"type": "Object"`` (or ``Character``: it can be drawn) is Object.
+    A reply with no type is read the way the earlier prompts asked: ``"appearance": "unspecified"`` or the bare
+    word ``unspecified`` is Other (:func:`parse_not_visible_reply`), anything else Object."""
+    if coerce_profile_type(reply) == TYPE_OTHER:
+        return TYPE_OTHER, ''
+    try:
+        data = extract_json_object(reply)
+    except PlanError:
+        data = None
+    if isinstance(data, dict) and PROFILE_TYPE_KEY in data:
+        kind = coerce_profile_type(data.get(PROFILE_TYPE_KEY))
+        if kind == TYPE_OTHER:
+            comment = data.get('comment')
+            return TYPE_OTHER, _norm_space(comment) if isinstance(comment, str) else ''
+        if kind:
+            return TYPE_OBJECT, ''
+    elif data is None:
+        found = _TYPE_RE.search(str(reply or ''))
+        if found and coerce_profile_type(found.group(1)) == TYPE_OTHER:
+            comment = _COMMENT_RE.search(str(reply or ''))
+            if not comment:
+                return TYPE_OTHER, ''
+            try:
+                text = json.loads('"' + comment.group(1) + '"')
+            except ValueError:
+                text = comment.group(1)
+            return TYPE_OTHER, _norm_space(text)
+    unseen, comment = parse_not_visible_reply(reply)
+    return (TYPE_OTHER, comment) if unseen else (TYPE_OBJECT, '')
+
+
+def profile_json_type(text):
+    """The ``"type"`` of a stored JSON profile (:func:`coerce_profile_type`), '' when it has none or is prose."""
+    value = parse_profile_json(text)
+    return coerce_profile_type(value.get(PROFILE_TYPE_KEY)) if value is not None else ''
+
+
+def with_profile_type(text, kind):
+    """A JSON profile with ``"type": kind`` as its first key (indented like :func:`normalize_profile_reply`); a
+    prose profile, or an unknown ``kind``, as it is."""
+    kind = coerce_profile_type(kind)
+    value = parse_profile_json(text)
+    if value is None or not kind:
+        return text
+    out = {PROFILE_TYPE_KEY: kind}
+    out.update((k, v) for k, v in value.items() if k != PROFILE_TYPE_KEY)
+    return json.dumps(out, ensure_ascii=False, indent=2)
+
+
+def profile_type(refs, entries, name, entry_types=None):
+    """The type of ``name``'s profile: ``Other`` for an entry marked "Not a visible thing", ``Character`` for an
+    entry whose glossary type has the gender field (and a character added by hand), else the stored profile's
+    ``"type"`` (``Object`` when it has none); '' for an object entry with no profile yet (the reply decides)."""
+    if is_not_visible(refs, name):
+        return TYPE_OTHER
+    if not is_object_entry(entries, name, entry_types):
+        return TYPE_CHARACTER
+    text = profile_text(refs, name)
+    if not text:
+        return ''
+    kind = profile_json_type(text)
+    return TYPE_OTHER if kind == TYPE_OTHER else TYPE_OBJECT
+
+
+def profile_type_label(refs, entries, name, entry_types=None):
+    """What an entry's card shows for its type (:data:`PROFILE_TYPE_LABELS`), '' when it is not known yet."""
+    return PROFILE_TYPE_LABELS.get(profile_type(refs, entries, name, entry_types), '')
+
+
+def migrate_profile_types(refs, entries, entry_types=None):
+    """Profiles saved before the ``"type"`` field get one (``refs`` mutated; the caller saves): ``Character`` for an
+    entry whose glossary type has the gender field, ``Object`` for the profile of any other entry (an object
+    profile), ``Other`` for a profile of an entry marked "Not a visible thing" (the mark itself is how an Other
+    entry is stored: it keeps no profile). A prose profile and a profile that has a type stay. Returns True when
+    ``refs`` changed."""
+    changed = False
+    for key, value in list(((refs or {}).get('profiles') or {}).items()):
+        if not isinstance(value, dict):
+            continue
+        text = str(value.get('text') or '')
+        if not text.strip() or parse_profile_json(text) is None or profile_json_type(text):
+            continue
+        if not is_object_entry(entries, key, entry_types):
+            kind = TYPE_CHARACTER
+        else:
+            kind = TYPE_OTHER if is_not_visible(refs, key) else TYPE_OBJECT
+        new = with_profile_type(text, kind)
+        if new != text:
+            value['text'] = new
+            changed = True
+    return changed
 
 
 def not_visible_comment(refs, name):
@@ -5316,8 +5437,33 @@ _APPEARANCE_ALTERNATIVES = (
     r"jeans|dress|gown|robes?|cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|"
     r"earrings?|necklace|choker|collar|scarf|necktie|apron|blond|blonde|brunette|black-haired|white-haired|"
     r"silver-haired|red-haired|graying|greying|pale|tanned|youthful|elderly|wrinkles?|wrinkled|"
-    r"handsome|beautiful|appearance|looked like|looks like|resembled")
+    r"handsome|beautiful|appearance|looked like|looks like|resembled|"
+    r"stockings|tights|heels|sneakers|sandals|slippers|pajamas|cardigan|sweater|vest|helmet|goggles|headband|"
+    r"ribbon|hairpin|bracelet|"
+    r"looks no older|looked no older|looks older|looked older|looks younger|looked younger")
 APPEARANCE_WORDS = re.compile(r"\b(?:" + _APPEARANCE_ALTERNATIVES + r")\b", re.I)
+#: the appearance words that name a fixed trait of the body (hair, build, skin, age look): what a reference sheet
+#: needs most, so a mention with one goes before mentions that only name clothes or a gesture
+TRAIT_WORDS = frozenset((
+    "hair", "haired", "eyed", "lashes", "complexion", "freckles", "scar", "scars", "tattoo", "tattoos", "beard",
+    "mustache", "moustache", "stubble", "bald", "ponytail", "braid", "braids", "bangs", "curl", "curls", "curly",
+    "tall", "slender", "slim", "petite", "plump", "stout", "muscular", "build", "height", "figure", "blond", "blonde",
+    "brunette", "black-haired", "white-haired", "silver-haired", "red-haired", "graying", "greying", "pale", "tanned",
+    "youthful", "elderly", "wrinkle", "wrinkles", "wrinkled", "handsome", "beautiful", "looks no older",
+    "looked no older", "looks older", "looked older", "looks younger", "looked younger"))
+#: the appearance words that also name a gesture or a likeness ("narrowed her eyes", "a sour face", "resembled"):
+#: a mention whose new words are only these goes after one that names a trait or something worn
+GESTURE_WORDS = frozenset((
+    "eye", "eyes", "eyebrow", "eyebrows", "brow", "brows", "face", "faced", "features", "cheek", "cheeks", "lips",
+    "nose", "jaw", "chin", "forehead", "shoulders", "skin", "wore", "wearing", "wears", "dressed",
+    "looked like", "looks like", "resembled"))
+#: phrases that use an appearance word without describing looks ("wore a faint smile", "get under my skin",
+#: "grabbed him by the collar"): they count no appearance word
+NOT_LOOKS_PHRASES = re.compile(
+    r"\bunder\s+(?:[\w'-]+\s+)?skin\b"
+    r"|\b(?:wore|wearing|wears|wear)\s+(?:[\w'-]+\s+){0,3}?(?:smiles?|smirks?|grins?|frowns?|scowls?|expressions?|"
+    r"looks?)\b"
+    r"|\bby\s+the\s+collar\b|\bfigure\s+of\s+speech\b", re.I)
 #: what a character says aloud ("I" in a quote is the speaker, not the narrator)
 _QUOTED = re.compile(r'\u201c[^\u201d]*\u201d|"[^"]*"|\u300c[^\u300d]*\u300d|\u300e[^\u300f]*\u300f')
 #: first-person narration about the narrator's own looks: "my lab coat", "I threw on ...", a mirror
@@ -5348,8 +5494,40 @@ def narrator_looks(text):
 
 
 def appearance_words(text):
-    """The different appearance words of a paragraph (:data:`APPEARANCE_WORDS`), lower case."""
-    return {m.group(0).casefold() for m in APPEARANCE_WORDS.finditer(str(text or ''))}
+    """The different appearance words of a paragraph (:data:`APPEARANCE_WORDS`), lower case; a word inside a
+    phrase that does not describe looks (:data:`NOT_LOOKS_PHRASES`) is not counted."""
+    text = NOT_LOOKS_PHRASES.sub(' ', str(text or ''))
+    return {m.group(0).casefold() for m in APPEARANCE_WORDS.finditer(text)}
+
+
+#: "my" and the words it owns in narration ("threw on my invisibility cloak"): the narrator's things, not those of
+#: the character a passage is picked for
+_NARRATOR_MINE = re.compile(r"\bmy\b(?:\s+[\w'-]+){1,3}", re.I)
+
+
+def others_appearance_words(text):
+    """:func:`appearance_words` of a paragraph without what the narration says the narrator ("my") owns (quoted
+    speech is kept: "my" there is the speaker's): the words of a passage picked for a character who is not the
+    narrator."""
+    text = str(text or '')
+    out, last = [], 0
+    for quote in _QUOTED.finditer(text):
+        out.append(_NARRATOR_MINE.sub(' ', text[last:quote.start()]))
+        out.append(quote.group(0))
+        last = quote.end()
+    out.append(_NARRATOR_MINE.sub(' ', text[last:]))
+    return appearance_words(''.join(out))
+
+
+def trait_words(words):
+    """The trait words (:data:`TRAIT_WORDS`) of a set of appearance words."""
+    return {word for word in words if word in TRAIT_WORDS}
+
+
+def passage_rank(words):
+    """How much a set of appearance words tells an illustrator, for ranking passages: (trait words, words that
+    are no gesture -- traits and what is worn --, all words)."""
+    return len(trait_words(words)), sum(1 for word in words if word not in GESTURE_WORDS), len(words)
 
 
 def appearance_score(text):
@@ -5360,8 +5538,10 @@ def appearance_score(text):
 def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_tokens=None, budget=0, narrator=None):
     """``{name: [passage text]}``: for each character up to ``max_passages`` paragraphs that mention it (one of its
     spellings, or the regex given in their place: :func:`character_pattern`), in reading order. Every mention in
-    the book is weighed: the first one; then for half of the passages the ones with the most appearance words
-    (:func:`appearance_score`); then each time the one that adds the most appearance words the picked ones do not
+    the book is weighed: the first one; then for half of the passages the ones that tell the most
+    (:func:`passage_rank`: trait words of the body such as hair or build, then words for what is worn, then all
+    appearance words: :func:`appearance_score`); then each time the one that adds the most such words the picked
+    ones do not
     have yet (:func:`appearance_words`; ties: words that more of its mentions share -- what it wears most --, then
     more appearance words, then earlier), so a lab coat worn all the time is not crowded out by a few paragraphs
     about combat gear; then the others by appearance words and reading order. A mention whose next paragraph describes looks without naming anyone of the list
@@ -5392,33 +5572,34 @@ def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_token
             if narrator not in named[index] and narrator_looks(text):
                 named[index].add(narrator)
     for name in list(patterns) + ([narrator] if narrator is not None and narrator not in patterns else []):
+        # what the narration says the narrator owns ("my coat") tells nothing about another character's looks
+        looks = appearance_words if name == narrator else others_appearance_words
         mentions = []   # (score, index, passage)
         for index, text in enumerate(paragraphs):
             if name not in named[index]:
                 continue
-            passage, score = text, appearance_score(text)
+            passage = text
             if index + 1 < len(paragraphs) and not named[index + 1]:
                 extra = appearance_score(paragraphs[index + 1])
                 if extra:
-                    passage, score = text + ' ' + paragraphs[index + 1], appearance_score(
-                        text + ' ' + paragraphs[index + 1])
-            mentions.append((score, index, passage))
+                    passage = text + ' ' + paragraphs[index + 1]
+            mentions.append((len(looks(passage)), index, passage))
         if not mentions:
             continue
-        rest = [(m, appearance_words(m[2])) for m in mentions[1:]]
+        rest = [(m, looks(m[2])) for m in mentions[1:]]
         shared = {}   # appearance word -> how many of this character's mentions have it
         for _m, words in rest:
             for word in words:
                 shared[word] = shared.get(word, 0) + 1
-        by_score = sorted(rest, key=lambda r: (-r[0][0], r[0][1]))
+        by_score = sorted(rest, key=lambda r: tuple(-n for n in passage_rank(r[1])) + (r[0][1],))
         top = [r for r in by_score[:max(0, (limit + 1) // 2 - 1)] if r[0][0] > 0]
-        order, covered = [mentions[0]] + [m for m, _words in top], appearance_words(mentions[0][2])
+        order, covered = [mentions[0]] + [m for m, _words in top], looks(mentions[0][2])
         for _m, words in top:
             covered |= words
         rest = [r for r in rest if not any(r is t for t in top)]
         while rest:
-            best = max(rest, key=lambda r: (len(r[1] - covered), sum(shared[w] for w in r[1] - covered), r[0][0],
-                                            -r[0][1]))
+            best = max(rest, key=lambda r: passage_rank(r[1] - covered) + (
+                sum(shared[w] for w in r[1] - covered), r[0][0], -r[0][1]))
             if not best[1] - covered:
                 break
             order.append(best[0])

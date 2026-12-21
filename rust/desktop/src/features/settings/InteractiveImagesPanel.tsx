@@ -478,6 +478,10 @@ export const NOT_VISIBLE_CLEAR_LABEL = "Ask again";
 export const NOT_VISIBLE_TOOLTIP =
   "The profile reply said this is not something that can be seen, so Auto Expand Profiles makes no sheet for it " +
   "and its glossary line stays text. Ask again clears the mark.";
+/** The tooltip of a card's profile type (PySide6 CharacterCard.kind). */
+export const PROFILE_TYPE_TOOLTIP =
+  "The profile's type: Character (an entry type with the gender field), Object (a thing that can be drawn) or " +
+  `Other (it cannot be drawn: "${NOT_VISIBLE_LABEL}")`;
 /** The card's Priority slider tooltip (PySide6 PRIORITY_TOOLTIP, verbatim). */
 export const PRIORITY_TOOLTIP =
   "Priority 0-5 (this book): the planner lists higher-priority characters first and is asked to " +
@@ -709,6 +713,12 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
             {c.gender && <span className="text-[12px] text-muted" data-testid={`gender-${c.name}`}>{c.gender}</span>}
             <span className="flex-1" />
             <span className="text-[11.5px] text-muted" data-testid={`profile-state-${c.name}`}>{profileStateText(c, draft)}</span>
+            {(c.profile_type === "Character" || c.profile_type === "Object") && !c.not_visible && (
+              <span className="text-[11.5px] text-muted" data-testid={`profile-type-${c.name}`}
+                title={PROFILE_TYPE_TOOLTIP}>
+                {c.profile_type}
+              </span>
+            )}
             {c.not_visible && (
               <>
                 <span className="rounded-[6px] border border-hairline px-1.5 py-0.5 text-[11.5px] text-accent"

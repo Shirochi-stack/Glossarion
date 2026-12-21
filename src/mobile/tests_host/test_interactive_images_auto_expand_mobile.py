@@ -255,6 +255,9 @@ def test_a_marked_entry_shows_not_a_visible_thing_and_ask_again_clears_the_mark(
             assert "The name of a town gate." in card.not_visible.tooltip
             assert not screen.cards["Tomas"].not_visible.visible and not screen.cards["Tomas"].ask_again_button.visible
             assert not screen.cards["Tomas"].not_visible_comment.visible
+            # the profile's type: Character for a gender-field type; Other shows as the mark, not as a type
+            assert screen.cards["Tomas"].kind.visible and screen.cards["Tomas"].kind.value == "Character"
+            assert not card.kind.visible
             await screen.clear_not_visible("Greyhaven")
             assert not core.is_not_visible(core.load_references(str(folder)), "Greyhaven")
             assert not screen.cards["Greyhaven"].not_visible.visible

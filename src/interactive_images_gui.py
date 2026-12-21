@@ -2591,6 +2591,13 @@ class CharacterCard(QFrame):
         head.addWidget(self.status)
         self.state = self._label("", 'card_quiet')
         head.addWidget(self.state)
+        # the profile's type (Character / Object; Other shows as the "Not a visible thing" mark below)
+        self.kind = self._label("", 'card_quiet')
+        self.kind.setObjectName('profile_type')
+        self.kind.setToolTip("The profile's type: Character (an entry type with the gender field), Object (a thing "
+                             "that can be drawn) or Other (it cannot be drawn: \"" + core.NOT_VISIBLE_LABEL + "\")")
+        self.kind.hide()
+        head.addWidget(self.kind)
         # an object entry whose profile said it cannot be seen: no sheet is made for it until the mark is cleared
         self.not_visible = self._label(core.NOT_VISIBLE_LABEL, 'card_status')
         self.not_visible.setToolTip(core.NOT_VISIBLE_TOOLTIP)
@@ -2955,6 +2962,11 @@ class CharacterCard(QFrame):
             self.state.setText("profile: unsaved changes")
         else:
             self.state.setText(core.profile_state_text(profile))
+        kind = core.profile_type(refs, getattr(self.editor, '_entries', None) or [], self.name,
+                                 getattr(self.editor, '_entry_types', None))
+        shown_kind = kind if kind in (core.TYPE_CHARACTER, core.TYPE_OBJECT) else ''
+        self.kind.setText(shown_kind)
+        self.kind.setVisible(bool(shown_kind))
         unseen = core.is_not_visible(refs, self.name)
         self.not_visible.setVisible(unseen)
         comment = core.not_visible_comment(refs, self.name) if unseen else ''
@@ -3081,6 +3093,7 @@ class ReferencesEditor(QWidget):
         self.refs = core.empty_references()
         self.output_dir = None
         self._entries = []
+        self._entry_types = None   # the glossary's entry-type configuration (None = the defaults)
         self._drafts = {}
         self._cards = {}
         self._card_names = None
@@ -3707,6 +3720,10 @@ class ReferencesEditor(QWidget):
             "No glossary in use for this book (translation uses none), so no characters are listed from one."
             if enabled else "")
         settings = self._settings()
+        self._entry_types = settings.entry_types or None   # what the cards' type (Character / Object) reads
+        # profiles saved before the "type" field get theirs
+        if self.output_dir and core.migrate_profile_types(self.refs, self._entries, self._entry_types):
+            self.save()
         rows = self._card_rows()
         names = [name for name, _note in rows]
         if names != self._card_names:

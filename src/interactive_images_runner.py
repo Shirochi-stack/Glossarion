@@ -766,8 +766,10 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     whole step.
 
     A glossary entry that is not a character (:func:`core.is_object_entry`: its entry type has no gender field) gets
-    the object profile prompt and is drawn with the object reference sheet prompt, one sheet. An object profile reply
-    whose appearance is "unspecified" marks the entry "Not a visible thing" (:data:`core.NOT_VISIBLE_KEY`, its comment
+    the object profile prompt and is drawn with the object reference sheet prompt, one sheet. Each stored profile
+    carries its ``"type"`` (:func:`core.with_profile_type`): Character for a character entry (set here, the model is
+    not asked); an object profile reply of type Other (or, from the earlier prompts, an "unspecified" appearance)
+    marks the entry "Not a visible thing" (:data:`core.NOT_VISIBLE_KEY`, its comment
     kept under :data:`core.NOT_VISIBLE_COMMENTS_KEY`): no
     profile, no sheet, and a run that names no entries never asks again (a card's own button does). ``refs`` /
     ``lock``: the run's own references and the lock that guards them (Auto Expand Profiles makes entries while
@@ -776,6 +778,10 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     if refs is None:
         refs = core.load_references(output_dir)
     lock = lock if lock is not None else threading.RLock()
+    with lock:
+        # profiles saved before the "type" field get theirs (Character / Object / Other)
+        if core.migrate_profile_types(refs, entries, settings.entry_types or None):
+            core.save_references(output_dir, refs)
     # Generate all missing and a run (no names given) draw no picture of a character whose profile gives no
     # appearance; a card's own button names its character and draws it anyway
     implicit = names is None
@@ -877,8 +883,10 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                 else:
                     reply = ask(prompt)
                 is_object = core.is_object_entry(entries, name, settings.entry_types or None)
-                unseen, comment = core.parse_not_visible_reply(reply) if is_object else (False, '')
-                if unseen:
+                # the profile's type: Character by the glossary type (the model is not asked), else the reply's
+                # Object or Other
+                kind, comment = core.parse_object_type_reply(reply) if is_object else (core.TYPE_CHARACTER, '')
+                if kind == core.TYPE_OTHER:
                     # not something that can be seen (a surname, a title, a concept): no profile, no sheet, never
                     # asked again until the mark is cleared; its glossary line stays text
                     with lock:
@@ -889,7 +897,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                         + (f" ({comment})" if comment else ""))
                     _notify(on_progress, name, 'skip', None)
                     return
-                text = core.normalize_profile_reply(reply)
+                text = core.with_profile_type(core.normalize_profile_reply(reply), kind)
                 if not text:
                     raise RuntimeError("the text model returned no profile")
                 with lock:
