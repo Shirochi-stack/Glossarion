@@ -1401,7 +1401,7 @@ pub(crate) fn build_qa_diff(
     folder: &str,
     chapter_key: &str,
 ) -> glossarion_qa::QaDiffData {
-    // the SDLXLIFF review: one row per HTML text unit, paired as the PySide6 review pairs them
+    // the SDLXLIFF review: the multiple-headers issue sits on the row holding the extra header
     build_qa_diff_inner(st, folder, chapter_key, false, true)
 }
 
@@ -1683,40 +1683,6 @@ fn review_chapter_numbers(chapters: &[glossarion_core::progress::ChapterProgress
         .collect()
 }
 
-/// The tag of a review tag label (`h2(2)` -> `h2`, `text(3)` -> `untagged-text`).
-fn review_label_tag(label: &str) -> &str {
-    let tag = label.split('(').next().unwrap_or("").trim();
-    if tag == "text" {
-        "untagged-text"
-    } else {
-        tag
-    }
-}
-
-/// PySide6's `_tag_mismatch_status` for a row whose source and output tags differ: p <-> li is
-/// green, a heading level change and a heading <-> paragraph change are yellow, anything else is a
-/// red "tag mismatch". `None` when the tags match or a side has no tag.
-fn review_tag_mismatch_status(
-    source_label: &str,
-    target_label: &str,
-) -> Option<(&'static str, &'static str)> {
-    let (s, t) = (review_label_tag(source_label), review_label_tag(target_label));
-    if s.is_empty() || t.is_empty() || s == t {
-        return None;
-    }
-    let heading = |x: &str| matches!(x, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
-    let block = |x: &str| matches!(x, "p" | "li");
-    Some(if block(s) && block(t) {
-        ("green", "paragraph/list-item text unit")
-    } else if heading(s) && heading(t) {
-        ("yellow", "heading level changed")
-    } else if (heading(s) && block(t)) || (block(s) && heading(t)) {
-        ("yellow", "heading/paragraph tag changed")
-    } else {
-        ("red", "tag mismatch")
-    })
-}
-
 fn build_sdlxliff_piece_with_key(
     st: &AppState,
     folder: &str,
@@ -1788,19 +1754,8 @@ fn build_sdlxliff_piece_with_key(
                 red_count += 1;
                 ("red", "dropped / empty translation".into())
             } else if s_len == 0 && t_len > 0 {
-                // PySide6's `_row_status`: a row with only one side is red "dropped/added"
-                red_count += 1;
-                ("red", "dropped/added".into())
-            } else if let Some((status, reason)) =
-                review_tag_mismatch_status(&p.source_tag_label, &p.target_tag_label)
-            {
-                // PySide6's `_tag_mismatch_status` (it overrides the text checks)
-                if status == "red" {
-                    red_count += 1;
-                } else if status == "yellow" {
-                    yellow_count += 1;
-                }
-                (status, reason.to_string())
+                yellow_count += 1;
+                ("yellow", "extra translated paragraph".into())
             } else if s_len > 0 {
                 let ratio = t_len as f64 / s_len as f64;
                 let density_off = (s_len < 12 && t_len > 180)
@@ -2782,15 +2737,5 @@ mod review_list_tests {
         assert_eq!(chapter_number_from_name("cover.xhtml"), 0);
         let chapters = vec![chapter(4, "cover.xhtml", "response_cover.html"), chapter(-1, "x/ch7.html", "")];
         assert_eq!(review_chapter_numbers(&chapters), vec![(5, 0), (2, 7)]);
-    }
-
-    #[test]
-    fn tag_mismatch_status_follows_pyside6() {
-        assert_eq!(review_tag_mismatch_status("p", "h2(2)"), Some(("yellow", "heading/paragraph tag changed")));
-        assert_eq!(review_tag_mismatch_status("h1", "h2"), Some(("yellow", "heading level changed")));
-        assert_eq!(review_tag_mismatch_status("p(3)", "li(3)"), Some(("green", "paragraph/list-item text unit")));
-        assert_eq!(review_tag_mismatch_status("p", "div"), Some(("red", "tag mismatch")));
-        assert_eq!(review_tag_mismatch_status("p", "p(2)"), None);
-        assert_eq!(review_tag_mismatch_status("", "h2(2)"), None);
     }
 }

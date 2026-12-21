@@ -875,6 +875,7 @@ export function SdlxliffReviewModal({
                       return (
                         <div
                           key={row.row_index}
+                          data-row-index={row.row_index}
                           className={`flex items-stretch gap-3 rounded-[10px] border bg-card transition-colors ${
                             STATUS_BORDER[row.status] ?? "border-hairline"
                           } ${compact ? "px-3 py-2" : "px-4 py-3"}`}
