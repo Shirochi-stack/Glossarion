@@ -1233,7 +1233,10 @@ def test_review_rows_match_the_shared_pairing_fixture(tmp_path):
     (out / "translation_progress.json").write_text(json.dumps(progress), encoding="utf-8")
     session = core.open_sdlxliff_review(str(out), dict(CONFIG), source_path=str(tmp_path / "Novel.epub"))
     assert len(session.pieces) == len(cases)
-    for case, piece in zip(cases, session.pieces):
+    # match pieces to chapters by file name (the review's own order may differ by platform)
+    by_name = {os.path.basename(str(piece.get("path") or "")).split(".")[0]: piece for piece in session.pieces}
+    for i, case in enumerate(cases):
+        piece = by_name[f"response_chapter{i + 1:04d}"]
         rows = [[row["source"] or None, row["target"] or None] for row in piece["rows"]]
         assert rows == case["rows"], case["name"]
 
