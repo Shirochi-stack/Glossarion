@@ -158,7 +158,7 @@ _TECHNICAL_WORDS = frozenset(
     "audio music movie video switch variable var script code eval js func function class symbol "
     "scene color colour path folder dir directory event scenario map tag note meta regex pattern "
     "plugin type mode animation motion command url align position layer target condition formula "
-    "sort category group parameter param arg".split())
+    "sort category group parameter param arg arrayfunc arrayeval".split())
 _DISPLAY_WORDS_CJK = ("テキスト", "メッセージ", "文章", "文言", "説明", "説明文", "表示名", "タイトル",
                       "文字列", "ヘルプ", "セリフ", "台詞", "텍스트", "메시지", "설명", "文本", "说明", "描述", "标题")
 _TECHNICAL_WORDS_CJK = ("ファイル", "画像", "ピクチャ", "スイッチ", "変数", "スクリプト", "フォント", "番号",
@@ -176,9 +176,14 @@ _FILE_NAME = re.compile(
     re.IGNORECASE)
 
 
+# The type some plugins (VisuStella MZ) add to a parameter name: "Text:str", "Help:json",
+# "List:arraystruct". ":func" and ":eval" stay on the name: they mean script code.
+_PARAM_TYPE = re.compile(r':(?:array)?(?:str|json|num|struct)$', re.IGNORECASE)
+
+
 def _param_kind(name: str) -> str:
     """'display', 'technical' or 'neutral': what a plugin parameter's name says about its value."""
-    name = str(name or "").strip()
+    name = _PARAM_TYPE.sub('', str(name or "").strip())
     if _HAS_CJK.search(name):
         bare = re.sub(r'[\s\d_:：()（）-]+$', '', name)
         for words, kind in ((_DISPLAY_WORDS_CJK, "display"), (_TECHNICAL_WORDS_CJK, "technical")):
@@ -622,14 +627,15 @@ class GameReferences:
         return text in self._names or re.split(r'[\\/]', text)[-1] in self._names
 
     def in_note_tag(self, text: str) -> bool:
-        """Does a database note tag (``<Equip Slot: ...>``) use *text*?"""
+        """Does a database note tag use *text*? Inline (``<Equip Slot: ...>``) or on the lines
+        between two tags (``<Equip Slot>`` ... ``</Equip Slot>``)."""
         if self._tags is None:
             tags = []
             for file in _DB_FILES:
                 entries = self._data(file)
                 for entry in entries if isinstance(entries, list) else []:
                     if isinstance(entry, dict) and isinstance(entry.get("note"), str):
-                        tags += re.findall(r'<[^>]+>', entry["note"])
+                        tags += re.findall(r'<.*>', entry["note"], re.DOTALL)  # first tag to last
             self._tags = "\n".join(tags)
         return text in self._tags
 
@@ -1226,17 +1232,23 @@ def extract_rm2k3_maps(game_dir: str, log: Callable = print
     return all_strings
 
 
-def _restore_destination(rel: str, data_dir: str, game_dir: str) -> str:
-    """Where a file of originals_backup goes back to.
+# Subfolder of originals_backup for files of the game folder itself ("./story.json"): a backup
+# without a subfolder is a data file of an older version
+_ROOT_BACKUP = "_game_root"
 
-    With a subfolder ("www/data/Map001.json"): relative to the game folder. Without one: the
-    data folder (legacy flat backup), or the game folder for a file that lives in its root.
-    """
-    in_game = os.path.join(game_dir, rel)
-    if os.path.dirname(rel):
-        return in_game
-    in_data = os.path.join(data_dir, rel)
-    return in_game if not os.path.exists(in_data) and os.path.exists(in_game) else in_data
+
+def _backup_name(filename: str) -> str:
+    """Path inside originals_backup of a translation map file (undone by _restore_destination)."""
+    return f"{_ROOT_BACKUP}/{filename[2:]}" if filename.startswith("./") else filename
+
+
+def _restore_destination(rel: str, data_dir: str, game_dir: str) -> str:
+    """Where a file of originals_backup goes back to: its path from the game folder, or the data
+    folder for a legacy backup without a subfolder."""
+    folder, _, name = rel.replace(os.sep, '/').rpartition('/')
+    if folder == _ROOT_BACKUP:
+        return os.path.join(game_dir, name)
+    return os.path.join(game_dir if folder else data_dir, rel)
 
 
 def extract_all(game_dir: str, log: Callable = print
@@ -1788,7 +1800,7 @@ def apply_translations(data_dir: str, trans_map_path: str,
             continue  # not a data file: leave it (and its backup) alone unless it changes
 
         # Backup original — preserve subfolder structure
-        backup_path = os.path.join(backup_dir, filename)
+        backup_path = os.path.join(backup_dir, _backup_name(filename))
         os.makedirs(os.path.dirname(backup_path), exist_ok=True)
         if not os.path.exists(backup_path):
             shutil.copy2(file_path, backup_path)

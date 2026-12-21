@@ -725,6 +725,9 @@ impl ProgressStore {
         let mut files_deleted = 0usize;
         if delete_files {
             if let Ok((_, chapters)) = self.list_chapters(book_id) {
+                // another row's own file (a game's `Map001.json` next to `scenario/Map001.json`)
+                let own: std::collections::HashSet<String> =
+                    chapters.iter().map(|c| c.output_file.clone()).collect();
                 let mut seen_paths = std::collections::HashSet::new();
                 let mut remove_if_exists = |p: std::path::PathBuf| {
                     if !seen_paths.insert(p.clone()) {
@@ -746,7 +749,7 @@ impl ProgressStore {
                         } else {
                             candidates.push(output_folder.join(raw));
                         }
-                        if let Some(fname) = raw.file_name() {
+                        if let Some(fname) = raw.file_name().filter(|n| !own.contains(n.to_string_lossy().as_ref())) {
                             candidates.push(output_folder.join(fname));
                         }
                     }

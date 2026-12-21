@@ -1,13 +1,14 @@
-//! An RPG Maker game in the Progress Manager: the game is a book of the library, each `data/*.json`
-//! file with text is one of its chapter rows, and a file sent in several requests has its chunk
-//! records under it (the same `ProgressStore` tables the book translator writes).
+//! An RPG Maker game in the Progress Manager: the game is a book of the library, each file with text
+//! (`data/*.json`, `scenario/*.json`, `js/plugins.js`: `discover_rpg_files`) is one of its chapter
+//! rows, and a file sent in several requests has its chunk records under it (the same
+//! `ProgressStore` tables the book translator writes).
 //!
 //! A chunk record keeps the translations it brought as `{string id: translation}`, so the next run
 //! sends only what is missing, and resetting a file or a chunk sends exactly its strings again.
 
 use crate::chunker::count_tokens;
 use crate::events::EventBus;
-use crate::rpgmaker::{discover_rpg_json_files, extract_rpg_strings, RpgStringSlot};
+use crate::rpgmaker::{discover_rpg_files, discover_rpg_json_files, extract_rpg_file_strings, RpgStringSlot};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use glossarion_core::config::ConfigStore;
@@ -18,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// The folder the translated `data` files are written to, below the game folder.
+/// The folder the translated files are written to, below the game folder.
 const OUTPUT_FOLDER: &str = "translated_data";
 
 /// The game folder of a `Game.exe`, a game folder or its `www` / `data` folder.
@@ -115,12 +116,12 @@ fn game_book(db: &Db, path: &Path, root: &Path) -> Result<BookRecord> {
     Ok(book)
 }
 
-/// The library book of a game, its rows brought up to date with the `data` folder: one row per file
+/// The library book of a game, its rows brought up to date with the game folder: one row per file
 /// with text (files without any are only copied, so they are not listed), and the chunk rows of a
 /// file that takes several requests. What is already translated stays.
 pub fn open_game(db: &Db, progress: &ProgressStore, config: &ConfigStore, path: &Path) -> Result<BookRecord> {
     let root = game_folder(path);
-    let files = discover_rpg_json_files(&root)?;
+    let (files, references) = discover_rpg_files(&root)?;
     if files.is_empty() {
         return Err(anyhow!("No RPG Maker JSON files found in {}", root.display()));
     }
@@ -131,11 +132,11 @@ pub fn open_game(db: &Db, progress: &ProgressStore, config: &ConfigStore, path: 
     let budget = chunk_budget(config);
     let mut index = 0i64;
     for file in &files {
-        let name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(doc) = std::fs::read_to_string(file).ok().and_then(|raw| serde_json::from_str(&raw).ok()) else {
+        let name = file.output.clone();
+        let Ok((doc, _, _)) = file.read() else {
             continue;
         };
-        let slots = extract_rpg_strings(&doc);
+        let slots = extract_rpg_file_strings(file, &doc, &references);
         if slots.is_empty() {
             continue;
         }
@@ -152,7 +153,7 @@ pub fn open_game(db: &Db, progress: &ProgressStore, config: &ConfigStore, path: 
         }
         row.spine_index = index;
         row.subtitle = format!("{} string{}", slots.len(), if slots.len() == 1 { "" } else { "s" });
-        row.source_href = file.to_string_lossy().into_owned();
+        row.source_href = file.path.to_string_lossy().into_owned();
         row.content_hash = hash;
         index += 1;
         if !done {
@@ -344,6 +345,48 @@ mod tests {
         std::fs::remove_file(tmp.path().join("data/Map001.json")).unwrap();
         open_game(&db, &progress, &config, &exe).unwrap();
         assert_eq!(status(), [pair("Actors.json", "pending")]);
+    }
+
+    #[test]
+    fn text_outside_the_data_folder_has_rows_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = game(tmp.path(), 1);
+        let write = |name: &str, text: String| {
+            let path = tmp.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let line = |i: usize| json!({ "code": 401, "indent": 0, "parameters": [format!("第{i}話、{}", "王都の長い物語。".repeat(24))] });
+        let story: Vec<serde_json::Value> =
+            (0..12).flat_map(|i| [json!({ "code": 101, "indent": 0, "parameters": ["", 0, 0, 2] }), line(i)]).collect();
+        write("scenario/Scenario.json", json!({ "序章_01": story }).to_string());
+        write("Map001.json", json!([[line(1)]]).to_string());
+        write("js/plugins.js", "var $plugins =\n[{\"name\":\"Menu\",\"status\":true,\"parameters\":{\"Help Text\":\"持ち物\"}}];\n".into());
+
+        let (db, progress, config) = stores();
+        config.patch(json!({ "max_output_tokens": 1700 }).as_object().unwrap()).unwrap();
+        let book = open_game(&db, &progress, &config, &exe).unwrap();
+        let rows = progress.list_chapters(&book.id).unwrap().1;
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["Actors.json", "Map001.json", "_game_root/Map001.json", "scenario/Scenario.json", "js/plugins.js"]);
+        let chunks = progress.list_chapter_chunks(&book.id, "scenario/Scenario.json").unwrap();
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.len() as i64, rows[3].chunks);
+
+        // resetting a file removes its own translation, not that of the data file with its name
+        let out = output_dir(tmp.path());
+        for row in &rows {
+            let path = out.join(&row.output_file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "[]").unwrap();
+            progress.mark_status(&book.id, &row.key, "completed", "m").unwrap();
+        }
+        let reset = ["_game_root/Map001.json".to_string(), "scenario/Scenario.json".to_string()];
+        assert_eq!(progress.reset_chapters_and_files_detailed(&book.id, &out, &reset, true).unwrap(), (2, 2));
+        open_game(&db, &progress, &config, &exe).unwrap();
+        let pending: Vec<String> =
+            progress.list_chapters(&book.id).unwrap().1.into_iter().filter(|r| !r.is_done()).map(|r| r.key).collect();
+        assert_eq!(pending, reset);
     }
 
     #[test]

@@ -35,6 +35,14 @@ const DB_TEXT_FIELDS: &[&str] = &[
 /// Name lists of System.json the engine itself shows (Equip screen, skill command names).
 const SYSTEM_NAME_LISTS: &[&str] = &["equipTypes", "skillTypes"];
 
+const ENGINE_FILES: &[&str] = &[
+    "Actors.json", "Armors.json", "Classes.json", "CommonEvents.json", "Enemies.json", "Items.json", "Skills.json",
+    "States.json", "System.json", "Weapons.json",
+];
+
+/// Folder of the output for files of the game folder itself.
+const ROOT_OUTPUT: &str = "_game_root";
+
 /// Folders never searched for text: saves, the app's own output, the browser runtime.
 const SKIP_SCAN_DIRS: &[&str] = &[
     "save",
@@ -92,7 +100,7 @@ const TECHNICAL_WORDS: &[&str] = &[
     "eval", "js", "func", "function", "class", "symbol", "scene", "color", "colour", "path", "folder", "dir",
     "directory", "event", "scenario", "map", "tag", "note", "meta", "regex", "pattern", "plugin", "type", "mode",
     "animation", "motion", "command", "url", "align", "position", "layer", "target", "condition", "formula", "sort",
-    "category", "group", "parameter", "param", "arg",
+    "category", "group", "parameter", "param", "arg", "arrayfunc", "arrayeval",
 ];
 const DISPLAY_WORDS_CJK: &[&str] = &[
     "テキスト", "メッセージ", "文章", "文言", "説明", "説明文", "表示名", "タイトル", "文字列", "ヘルプ", "セリフ", "台詞",
@@ -142,6 +150,11 @@ fn name_words(name: &str) -> Vec<String> {
 /// What a plugin parameter's name says about its value; the last word decides
 /// (`eventText` is text, `textFile` a file).
 fn param_kind(name: &str) -> ParamKind {
+    // The type some plugins (VisuStella MZ) add to a name: `Text:str`, `Help:json`, `List:arraystruct`.
+    // `:func` and `:eval` stay on it: they mean script code.
+    static TYPE: OnceLock<Regex> = OnceLock::new();
+    let name = re(&TYPE, r"(?i):(?:array)?(?:str|json|num|struct)$").replace(name.trim(), "");
+    let name = name.as_ref();
     if name.chars().any(is_cjk) {
         let bare = name.trim_end_matches(|c: char| {
             c.is_whitespace() || c.is_ascii_digit() || matches!(c, '_' | ':' | '：' | '(' | ')' | '（' | '）' | '-')
@@ -175,7 +188,7 @@ pub struct RpgReferences {
     scenarios: HashSet<String>,
     /// Switches, variables, common events, maps, troops, files.
     names: HashSet<String>,
-    /// `<...>` note tags of the database.
+    /// The note tags of the database, with the lines between them.
     note_tags: String,
 }
 
@@ -553,7 +566,8 @@ pub enum RpgFileKind {
 pub struct RpgFile {
     pub path: PathBuf,
     /// Where the translated copy goes in the output folder: the bare name for a file of the data
-    /// folder, else its path from the game folder (`scenario/Scenario.json`, `js/plugins.js`).
+    /// folder, else its path from the game folder (`scenario/Scenario.json`, `js/plugins.js`), below
+    /// `_game_root` for a file of the game folder itself (it may share its name with a data file).
     pub output: String,
     pub kind: RpgFileKind,
 }
@@ -625,6 +639,12 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).ok()
 }
 
+/// The database and map files, whose event lists have no names.
+fn is_engine_file(name: &str) -> bool {
+    static MAP: OnceLock<Regex> = OnceLock::new();
+    ENGINE_FILES.contains(&name) || re(&MAP, r"^Map\d+\.json$").is_match(name)
+}
+
 /// The names event command lists are kept under; `None` when the document holds no list.
 fn library_names(val: &Value, path: &mut Vec<String>, names: &mut HashSet<String>) -> bool {
     match val {
@@ -664,16 +684,22 @@ pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> 
     for path in &all {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         refs.names.insert(name.split('.').next().unwrap_or("").to_string());
-        let is_json = name.to_lowercase().ends_with(".json");
-        if !is_json || path.parent() == Some(data_dir.as_path()) {
+        // the text of the data folder's files is in `files` already; a scenario file kept there
+        // still names its event lists
+        let in_data = path.parent() == Some(data_dir.as_path());
+        if !name.to_lowercase().ends_with(".json") || (in_data && is_engine_file(&name)) {
             continue;
         }
         let Ok(raw) = std::fs::read_to_string(path) else { continue };
         if !["\"code\"", "\"indent\"", "\"parameters\""].iter().all(|k| raw.contains(k)) {
             continue;
         }
-        if read_json(path).map(|doc| library_names(&doc, &mut Vec::new(), &mut refs.scenarios)) == Some(true) {
-            let output = path.strip_prefix(&game_dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        let has_lists = read_json(path).map(|doc| library_names(&doc, &mut Vec::new(), &mut refs.scenarios));
+        if has_lists == Some(true) && !in_data {
+            let mut output = path.strip_prefix(&game_dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            if !output.contains('/') {
+                output = format!("{ROOT_OUTPUT}/{output}");
+            }
             files.push(RpgFile { path: path.clone(), output, kind: RpgFileKind::EventLibrary });
         }
     }
@@ -697,8 +723,11 @@ pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> 
             if let Some(name) = entry.get("name").and_then(Value::as_str).filter(|_| named) {
                 refs.names.insert(name.trim().to_string());
             }
-            for tag in re(&TAG, r"<[^>]+>").find_iter(entry.get("note").and_then(Value::as_str).unwrap_or("")) {
-                refs.note_tags.push_str(tag.as_str());
+            // from the first tag to the last: `<Equip Slot: X>`, or X between `<Equip Slot>` and its end tag
+            let note = entry.get("note").and_then(Value::as_str).unwrap_or("");
+            if let Some(tags) = re(&TAG, r"(?s)<.*>").find(note) {
+                refs.note_tags.push_str(tags.as_str());
+                refs.note_tags.push('\n');
             }
         }
     }
@@ -876,11 +905,13 @@ mod tests {
         });
         write_json(root.join("scenario/Scenario.json"), &scenario);
         write_json(root.join("data/System.json"), &json!({
-            "gameTitle": "勇者", "equipTypes": ["", "武器", "盾"], "skillTypes": ["", "魔法"],
+            "gameTitle": "勇者", "equipTypes": ["", "武器", "盾", "兜"], "skillTypes": ["", "魔法"],
             "switches": ["", "扉を開けた？"], "titleBgm": { "name": "夜明け", "pan": 0, "pitch": 100, "volume": 90 },
         }));
         write_json(root.join("data/Weapons.json"),
             &json!([null, { "name": "木の剣", "description": "軽い剣。", "note": "<Equip Slot: 盾>" }]));
+        write_json(root.join("data/Classes.json"),
+            &json!([null, { "name": "", "note": "<Equip Slot>\n盾\n兜\n</Equip Slot>\n武器は自由。" }]));
         write_json(root.join("data/Enemies.json"), &json!([null, { "name": "スライム", "battlerName": "粘体" }]));
         write_json(root.join("data/Troops.json"),
             &json!([null, { "name": "スライム*2", "pages": [{ "list": [cmd(401, json!(["ぷるぷる。"])), cmd(0, json!([]))] }] }]));
@@ -905,7 +936,7 @@ mod tests {
         let original = full_game(tmp.path());
         let (files, refs) = discover_rpg_files(tmp.path()).unwrap();
         let outputs: Vec<&str> = files.iter().map(|f| f.output.as_str()).collect();
-        assert_eq!(outputs, vec!["Enemies.json", "System.json", "Troops.json", "Weapons.json",
+        assert_eq!(outputs, vec!["Classes.json", "Enemies.json", "System.json", "Troops.json", "Weapons.json",
             "scenario/Scenario.json", "js/plugins.js"]);
         // the data folder itself may be the picked folder
         assert_eq!(discover_rpg_files(&tmp.path().join("data")).unwrap().0.len(), files.len());
@@ -919,7 +950,7 @@ mod tests {
         assert_eq!(text_of(&found("Enemies.json").4), vec!["スライム"]);
         assert_eq!(text_of(&found("Troops.json").4), vec!["ぷるぷる。"]);
         assert_eq!(text_of(&found("Weapons.json").4), vec!["軽い剣。", "木の剣"]);
-        // no BGM file name, no switch, and 盾 is used by a note tag
+        // no BGM file name, no switch, and note tags use 盾 (inline) and 兜 (between two tags)
         assert_eq!(text_of(&found("System.json").4), vec!["武器", "勇者", "魔法"]);
 
         let (file, mut doc, before, after, slots) = found("scenario/Scenario.json");
@@ -961,6 +992,35 @@ mod tests {
     }
 
     #[test]
+    fn a_scenario_file_in_the_data_folder_protects_its_names_and_root_files_keep_their_own_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let list = |text: &str| json!([cmd(401, json!([text])), cmd(0, json!([]))]);
+        write_json(root.join("data/System.json"), &json!({ "gameTitle": "勇者" }));
+        write_json(root.join("data/Scenario.json"), &json!({ "外伝_01": list("昔の話。") }));
+        write_json(root.join("data/Troops.json"), &json!([null, { "name": "", "pages": [{ "list": list("ぷるぷる。") }] }]));
+        write_json(root.join("Troops.json"), &json!([list("根の敵。")]));
+        let plugins = json!([{ "name": "Menu", "status": true, "parameters": {
+            "Help Message": "外伝_01", "Title:str": "設定" } }]);
+        std::fs::create_dir_all(root.join("js")).unwrap();
+        std::fs::write(root.join("js/plugins.js"), format!("var $plugins =\n{plugins};\n")).unwrap();
+
+        let (files, refs) = discover_rpg_files(root).unwrap();
+        let found: Vec<(&str, Vec<String>)> = files
+            .iter()
+            .map(|f| {
+                let slots = extract_rpg_file_strings(f, &f.read().unwrap().0, &refs);
+                (f.output.as_str(), slots.into_iter().map(|s| s.original).collect())
+            })
+            .collect();
+        let texts = |t: &str| vec![t.to_string()];
+        assert_eq!(found, vec![
+            ("Scenario.json", texts("昔の話。")), ("System.json", texts("勇者")), ("Troops.json", texts("ぷるぷる。")),
+            ("_game_root/Troops.json", texts("根の敵。")), ("js/plugins.js", texts("設定")),
+        ]);
+    }
+
+    #[test]
     fn display_text_rule_matches_pyside6() {
         let refs = RpgReferences::default();
         for (name, text, expected) in [
@@ -970,6 +1030,11 @@ mod tests {
             ("text", "img/pictures/題字", false), ("text", "$gameVariables.value(3) + '個'", false),
             ("textColor", "赤。", false), ("textFile", "扉。", false), ("eventId", "号外だ！", false),
             ("画像ファイル", "扉。", false), ("テキスト色", "赤。", false), ("actor1", "ロザリー", false),
+            // the type VisuStella MZ plugins add to a name
+            ("Text:str", "はじめる", true), ("Title:str", "設定", true), ("Help:json", "持ち物", true),
+            ("Text:arraystr", "はじめる", true), ("ヘルプ:str", "持ち物", true),
+            ("Filename:str", "扉。", false), ("Text:func", "号外だ！", false), ("Text:eval", "号外だ！", false),
+            ("Text:arrayeval", "号外だ！", false), ("Name:str", "ロザリー", false),
         ] {
             assert_eq!(is_display_text(name, text, &refs), expected, "{name}: {text}");
         }

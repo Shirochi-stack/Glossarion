@@ -132,7 +132,7 @@ describe("Progress Manager: an RPG Maker game", () => {
       game: true,
       summary: { total: 2, completed: 1, failed: 1, in_progress: 0, pending: 0, qa_failed: 0 },
       chapters: [
-        file("Actors.json", "completed"),
+        file("js/plugins.js", "completed"),
         file("Map001.json", "failed", {
           chunks: 3,
           chunk_rows: [chunk(1, "completed"), chunk(2, "in_progress"), chunk(3, "failed")],
@@ -140,8 +140,9 @@ describe("Progress Manager: an RPG Maker game", () => {
       ],
     };
     const resetProgress = vi.fn(async () => game);
+    const getProgressFile = vi.fn(async () => ({ content: "var $plugins = [];", segments: [] }));
     useWorkspace.setState({
-      api: { progress: vi.fn(async () => game), resetProgress } as unknown as Api,
+      api: { progress: vi.fn(async () => game), resetProgress, getProgressFile } as unknown as Api,
       books: [
         { path: "/games/one/Game.exe", source_path: "/games/one/Game.exe", output_folder: "/games/one/translated_data" },
       ] as never,
@@ -168,6 +169,9 @@ describe("Progress Manager: an RPG Maker game", () => {
     await waitFor(() =>
       expect(resetProgress).toHaveBeenCalledWith("/games/one/translated_data", ["Map001.json::chunk_3"], true),
     );
+    // a game file opens as it is, js/plugins.js too: it has no pages to review
+    fireEvent.click(screen.getAllByTitle("Open the translated file")[0]);
+    await waitFor(() => expect(getProgressFile).toHaveBeenCalledWith("/games/one/translated_data", "js/plugins.js"));
     unmount();
   });
 });

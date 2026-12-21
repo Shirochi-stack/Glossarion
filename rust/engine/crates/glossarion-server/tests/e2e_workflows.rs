@@ -1824,8 +1824,18 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     write("Actors.json", json!([null, { "id": 1, "name": "勇者" }]));
     write("Items.json", json!([null]));
     let line = |i: usize| format!("第{i}話、{}", "王都の長い物語。".repeat(24));
-    let list: Vec<Value> = (0..12).map(|i| json!({ "code": 401, "indent": 0, "parameters": [line(i)] })).collect();
+    // one dialogue box a line (consecutive 401 lines are one box, one string)
+    let list: Vec<Value> = (0..12)
+        .flat_map(|i| {
+            [json!({ "code": 101, "indent": 0, "parameters": ["", 0, 0, 2] }), json!({ "code": 401, "indent": 0, "parameters": [line(i)] })]
+        })
+        .collect();
     write("Map001.json", json!({ "displayName": "", "events": [null, { "id": 1, "pages": [{ "list": list }] }] }));
+
+    // dialogue a plugin reads from its own folder
+    std::fs::create_dir_all(root.join("scenario")).unwrap();
+    let story = json!({ "序章_01": [{ "code": 401, "indent": 0, "parameters": ["昔の話。"] }] });
+    std::fs::write(root.join("scenario/Scenario.json"), story.to_string()).unwrap();
 
     // every numbered entry gets a translation; the requests with line 11 fail while `broken` is on
     let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1883,9 +1893,9 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     let view = progress().await;
     assert_eq!(view["game"], true);
     let keys: Vec<&str> = view["chapters"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
-    assert_eq!(keys, ["Actors.json", "Map001.json"]);
-    assert_eq!(statuses(&view["chapters"]), ["pending", "pending"]);
-    assert_eq!((view["summary"]["total"].as_u64(), view["summary"]["pending"].as_u64()), (Some(2), Some(2)));
+    assert_eq!(keys, ["Actors.json", "Map001.json", "scenario/Scenario.json"]);
+    assert_eq!(statuses(&view["chapters"]), ["pending", "pending", "pending"]);
+    assert_eq!((view["summary"]["total"].as_u64(), view["summary"]["pending"].as_u64()), (Some(3), Some(3)));
     assert!(view["chapters"][0].get("chunk_rows").is_none());
     let chunks = view["chapters"][1]["chunk_rows"].as_array().unwrap().len();
     assert!(chunks >= 3, "{view}");
@@ -1893,8 +1903,8 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     // the first run: the last chunk fails, and the file with it
     translate().await;
     let view = progress().await;
-    assert_eq!(statuses(&view["chapters"]), ["completed", "failed"]);
-    assert_eq!((view["summary"]["completed"].as_u64(), view["summary"]["failed"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(statuses(&view["chapters"]), ["completed", "failed", "completed"]);
+    assert_eq!((view["summary"]["completed"].as_u64(), view["summary"]["failed"].as_u64()), (Some(2), Some(1)));
     let rows = statuses(&view["chapters"][1]["chunk_rows"]);
     assert!(rows[..chunks - 1].iter().all(|s| s == "completed"), "{rows:?}");
     assert_eq!(rows[chunks - 1], "failed");
@@ -1905,22 +1915,27 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     translate().await;
     assert_eq!(calls.lock().unwrap().len(), 1);
     let view = progress().await;
-    assert_eq!(statuses(&view["chapters"]), ["completed", "completed"]);
+    assert_eq!(statuses(&view["chapters"]), ["completed", "completed", "completed"]);
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("translated_data/Map001.json")).unwrap()).unwrap();
     let texts: Vec<&str> = saved["events"][1]["pages"][0]["list"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|c| c["code"] == 401)
         .map(|c| c["parameters"][0].as_str().unwrap())
         .collect();
+    assert_eq!(texts.len(), 12);
     assert!(texts.iter().all(|t| t.starts_with("Line ")), "{texts:?}");
+    let story: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("translated_data/scenario/Scenario.json")).unwrap()).unwrap();
+    assert_eq!(story["序章_01"][0]["parameters"][0], "Line 1");
 
     // Retranslate Selected on chunk 2: only its strings go out again
     calls.lock().unwrap().clear();
     let reset = post("/api/progress/reset", json!({ "folder": exe, "keys": ["Map001.json::chunk_2"], "delete_files": true })).await;
     assert_eq!(reset["reset"], 1);
-    assert_eq!(statuses(&reset["chapters"]), ["completed", "pending"]);
+    assert_eq!(statuses(&reset["chapters"]), ["completed", "pending", "completed"]);
     assert_eq!(statuses(&reset["chapters"][1]["chunk_rows"])[..3], ["completed", "pending", "completed"]);
     translate().await;
     {
@@ -1936,14 +1951,14 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     assert_eq!(statuses(&reset["chapters"][1]["chunk_rows"]), vec!["pending"; chunks]);
     translate().await;
     assert_eq!(calls.lock().unwrap().len(), chunks);
-    assert_eq!(statuses(&progress().await["chapters"]), ["completed", "completed"]);
+    assert_eq!(statuses(&progress().await["chapters"]), ["completed", "completed", "completed"]);
 
     // the card counts the files
     let library: Value =
         client.get(format!("{base}/api/library")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
     let card = &library["books"][0];
-    assert_eq!((card["title"].as_str(), card["total_chapters"].as_i64()), (Some("My Game v1.0"), Some(2)));
-    assert_eq!(card["completed_chapters"], 2);
+    assert_eq!((card["title"].as_str(), card["total_chapters"].as_i64()), (Some("My Game v1.0"), Some(3)));
+    assert_eq!(card["completed_chapters"], 3);
 
     server_task.abort();
     mock_task.abort();

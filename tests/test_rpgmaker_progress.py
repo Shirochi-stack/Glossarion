@@ -168,6 +168,19 @@ def test_a_run_lists_every_file_with_its_chunks(owner, tmp_path):
     assert LONG_LINES[0][:12] in page and "EN(" in page
 
 
+def test_text_outside_the_data_folder_has_rows_too(owner, tmp_path):
+    game = _game(tmp_path, long_map=False)
+    (game / "scenario").mkdir()
+    story = [{"code": 401, "indent": 0, "parameters": [line]} for line in ["昔の話。"]]
+    (game / "scenario" / "Scenario.json").write_text(json.dumps({"序章": story}, ensure_ascii=False), encoding="utf-8")
+    plugins = [{"name": "Menu", "status": True, "description": "", "parameters": {"Help Text": "持ち物を見る"}}]
+    (game / "js" / "plugins.js").write_text(f"var $plugins =\n{json.dumps(plugins, ensure_ascii=False)};\n", encoding="utf-8")
+    names = {"Actors.json", "System.json", "Map001.json", "Map002.json", "Scenario.json", "plugins.js"}
+    assert _files(_book(owner, game)) == dict.fromkeys(names, "not_translated")
+    assert _run(owner, game) is True, owner.logs[-10:]
+    assert _files(_book(owner, game)) == dict.fromkeys(names, "completed")
+
+
 def test_rows_move_to_in_progress_while_their_request_runs(owner, tmp_path):
     game = _game(tmp_path)
     seen = []

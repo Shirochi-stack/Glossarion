@@ -200,7 +200,7 @@ const ChapterRow = memo(function ChapterRow({
             e.stopPropagation();
             onEdit(ch);
           }}
-          title={ch.output_file.endsWith(".json") ? "Open the translated file" : "Open SDLXLIFF Source → Output Review"}
+          title={/\.js(on)?$/.test(ch.output_file) ? "Open the translated file" : "Open SDLXLIFF Source → Output Review"}
           className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-card px-2.5 py-1 text-[11.5px] font-medium text-fg hover:border-accent/50 hover:text-accent"
         >
           <FileEdit size={12} /> Edit
@@ -444,7 +444,7 @@ export function ProgressWorkspace() {
         ch.key === "-1" ||
         ch.key === "-2" ||
         ch.key === "-3" ||
-        ch.output_file.endsWith(".json") ||
+        /\.js(on)?$/.test(ch.output_file) || // a game's files: *.json, js/plugins.js
         ch.output_file.endsWith(".txt");
       if (isArtifact) void openEditor(ch, "raw");
       else setReviewOpenKey(ch.key);
