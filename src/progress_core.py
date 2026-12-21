@@ -823,6 +823,33 @@ def _persist_progress_manager_source_link(file_path, output_dir, registry_cb=Non
     return linked
 
 
+def rpgmaker_progress_dir(file_path):
+    """``<game>/GTool_Translation`` of an RPG Maker game input (``rpgmaker_job.game_progress_dir``), else None."""
+    path = str(file_path or "")
+    if not path or not (path.lower().endswith(".exe") or os.path.isdir(path)):
+        return None
+    try:
+        from rpgmaker_job import game_progress_dir
+        return game_progress_dir(path)
+    except (ImportError, OSError):
+        return None
+
+
+def rpgmaker_file_of(info):
+    """The game file (``data/Map001.json``) of a row or progress entry of an RPG Maker game, else ''."""
+    if not isinstance(info, dict):
+        return ""
+    for source in (info, info.get("info"), info.get("progress_entry"), info.get("parent_info")):
+        if isinstance(source, dict) and source.get("rpgmaker_file"):
+            return str(source["rpgmaker_file"])
+    return ""
+
+
+def _is_rpgmaker_view(data):
+    spine = data.get("spine_chapters") if isinstance(data, dict) else None
+    return bool(spine) and bool(rpgmaker_file_of(spine[0]))
+
+
 def _progress_path_signature(path):
     """Cheap signature used to avoid parsing unchanged progress files."""
     try:
@@ -1528,6 +1555,9 @@ class ProgressViewMixin:
         """True when a Progress Manager entry is a skipped special file —
         i.e. one of the rows the "Show skipped files" toggle reveals."""
         if not isinstance(ch, dict):
+            return False
+        # Actors.json, System.json ... are translated like the maps: the book rules do not apply
+        if rpgmaker_file_of(ch):
             return False
         if self._progress_epub_cover_status(ch, data) is not None:
             return False
@@ -3119,6 +3149,8 @@ class ProgressViewMixin:
         if not override_dir and hasattr(self, 'config'):
             override_dir = self.config.get('output_directory')
             
+        # An RPG Maker game keeps its progress in its own folder, whatever the output folder is
+        resolved_output_dir = resolved_output_dir or rpgmaker_progress_dir(file_path)
         if resolved_output_dir:
             output_dir = os.path.abspath(str(resolved_output_dir))
         elif override_dir:
@@ -3154,11 +3186,38 @@ class ProgressViewMixin:
                 return False
         return True
 
+    @staticmethod
+    def _read_rpgmaker_progress_files(file_path):
+        """The rows of an RPG Maker game: its data files with text, in translation order ([] for other sources)."""
+        if not rpgmaker_progress_dir(file_path):
+            return []
+        from rpgmaker_job import game_progress_files
+        rows = []
+        for name, label in game_progress_files(file_path).items():
+            position = len(rows)
+            rows.append({
+                'id': name,
+                'filename': label,
+                'href': name,
+                'position': position,
+                'file_chapter_num': position + 1,
+                'display_chapter_num': position + 1,
+                'status': 'unknown',  # Will be updated
+                'output_file': None,    # Will be updated
+                'is_special': False,
+                'rpgmaker_file': name,
+            })
+        return rows
+
     def _read_progress_view_spine(self, file_path):
         """Read the source EPUB's OPF spine (RG 21041-21146).
 
         Returns ``(spine_chapters, opf_chapter_order, is_epub, opf_parsed)``.
+        An RPG Maker game has no spine: its data files are listed in the same shape.
         """
+        game_files = self._read_rpgmaker_progress_files(file_path)
+        if game_files:
+            return game_files, {row['filename']: row['position'] for row in game_files}, False, True
         spine_chapters = []
         opf_chapter_order = {}
         is_epub = file_path.lower().endswith('.epub')
@@ -3303,9 +3362,13 @@ class ProgressViewMixin:
         # Persist its exact raw input now, before OPF parsing, so a Library
         # scan can recover this EPUB's cover and full spine even when no
         # translation run has started yet.
-        _persist_progress_manager_source_link(
-            file_path, output_dir, registry_cb=self._progress_raw_input_recorder()
-        )
+        if rpgmaker_progress_dir(file_path):  # a game is not a Library book
+            from rpgmaker_job import adopt_game_progress
+            adopt_game_progress(file_path)
+        else:
+            _persist_progress_manager_source_link(
+                file_path, output_dir, registry_cb=self._progress_raw_input_recorder()
+            )
         
         progress_file = os.path.join(output_dir, "translation_progress.json")
         if not os.path.exists(progress_file):
@@ -3975,6 +4038,8 @@ class ProgressViewMixin:
                     'is_special': spine_ch.get('is_special', False),
                     'progress_key': spine_ch.get('progress_key')
                 }
+                if spine_ch.get('rpgmaker_file'):
+                    display_info['rpgmaker_file'] = spine_ch['rpgmaker_file']
                 chapter_display_info.append(display_info)
         else:
             # Fallback to original logic if no OPF
@@ -4151,7 +4216,9 @@ class ProgressViewMixin:
                     except Exception:
                         override_dir = None
 
-                expected_output_dir = os.path.join(override_dir, epub_base) if override_dir else epub_base
+                expected_output_dir = rpgmaker_progress_dir(file_path) or (
+                    os.path.join(override_dir, epub_base) if override_dir else epub_base
+                )
                 # On macOS .app bundles, cwd can be '/' (read-only root).
                 # Resolve relative output paths against the input file's directory.
                 # Only on macOS — on Windows this would change the output dir and break progress tracking.
@@ -4918,6 +4985,8 @@ class ProgressViewMixin:
                 'is_special': spine_ch.get('is_special', False),
                 'progress_key': spine_ch.get('progress_key')
             }
+            if spine_ch.get('rpgmaker_file'):
+                display_info['rpgmaker_file'] = spine_ch['rpgmaker_file']
             chapter_display_info.append(display_info)
         
         if append_auxiliary:
@@ -5465,6 +5534,8 @@ class ProgressViewMixin:
     
     def _current_progress_output_mode(self, data=None, entry=None):
         """Prefer the live GUI output mode over stale mode values saved in progress JSON."""
+        if rpgmaker_file_of(entry) or _is_rpgmaker_view(data):
+            return 'text'  # a game's text has no refinement or audio stage
         candidates = []
 
         combo = getattr(self, '_output_mode_combo', None)
@@ -6228,6 +6299,8 @@ class ProgressViewMixin:
                         if pdf_parent.is_integer()
                         else f"Section {chapter_num}"
                     )
+                elif rpgmaker_file_of(info):
+                    chapter_label = info.get('original_filename')
                 else:
                     chapter_label = (
                         f"Ch.{int(chapter_num):03d}"
@@ -6319,6 +6392,11 @@ class ProgressViewMixin:
             display = (
                 f"Subtitle {int(chapter_num):03d} | {icon} {status_label:11s} | "
                 f"{original_file}{arrow_column_suffix}{batch_label}"
+            )
+        elif rpgmaker_file_of(info) and 'opf_position' in info:
+            display = (
+                f"[{info['opf_position'] + 1:03d}] {icon} {status_label:11s} | "
+                f"{info.get('original_filename', ''):<{max_original_len}}{arrow_column_suffix}"
             )
         elif 'opf_position' in info:
             original_file = info.get('original_filename', '')
@@ -6629,6 +6707,7 @@ def present_row(owner, info, data, *, show_special_files=None, widths=None):
     if kind == 'chunk':
         base = (
             _chapter_label(num, 'Section ') if info.get('pdf_toc_section')
+            else str(info.get('original_filename')) if rpgmaker_file_of(info)
             else _chapter_label(num)
         )
         title = f"↳ {base} · Chunk {info.get('chunk_index')}/{info.get('total_chunks')}"
@@ -6662,6 +6741,8 @@ def present_row(owner, info, data, *, show_special_files=None, widths=None):
             completed_batches = total_batches = 0
         if total_batches > 1:
             title += f" · Batches {completed_batches}/{total_batches}"
+    elif kind == 'chapter' and rpgmaker_file_of(info):
+        title = f"{_chapter_label(num, '')} · {info.get('original_filename', '')}"
     elif kind == 'chapter':
         title = f"{_chapter_label(num)} · {info.get('original_filename', '')}"
     else:

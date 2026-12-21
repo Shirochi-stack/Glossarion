@@ -7026,8 +7026,16 @@ impl JobEngine {
         Ok(parsed)
     }
 
+    /// A game's library book with a row per file with text (see `rpg_progress`).
+    pub fn open_rpgmaker_game(&self, path: &Path) -> Result<BookRecord> {
+        crate::rpg_progress::open_game(&self.db, &self.progress, &self.config, path)
+    }
+
+    /// Translate a game's files (`discover_rpg_files`). `folder`: the game folder, its `data` folder or `Game.exe`.
     pub fn submit_rpgmaker_job(&self, folder: String) -> Result<JobInfo> {
-        let (files, references) = crate::rpgmaker::discover_rpg_files(Path::new(&folder))?;
+        use crate::rpg_progress as rpg_rows;
+        let root = rpg_rows::game_folder(Path::new(&folder));
+        let (files, references) = crate::rpgmaker::discover_rpg_files(&root)?;
         if files.is_empty() {
             return Err(anyhow!("No RPG Maker JSON files found in {folder}"));
         }
@@ -7055,12 +7063,17 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
+            let mut game_id = String::new();
             let res: Result<()> = async {
                 // Output mode Image (image translation on): the game's image assets only (PySide6
                 // `rpgmaker_job`, `translate_game_images`).
                 if engine.config.get_bool_any(&["enable_image_translation"], false) {
-                    return engine.run_rpgmaker_images(&jid, &folder, &cancel, &soft_stop).await;
+                    return engine.run_rpgmaker_images(&jid, &root.to_string_lossy(), &cancel, &soft_stop).await;
                 }
+                let book = engine.open_rpgmaker_game(Path::new(&folder))?;
+                game_id = book.id.clone();
+                let rows = rpg_rows::GameRows { progress: &engine.progress, bus: &engine.bus, job_id: &jid, book_id: &book.id };
+                let translated_before = rows.done_files();
                 let model_spec = engine.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
                 let rotators = build_context_rotators(
                     &engine.config,
@@ -7068,7 +7081,7 @@ impl JobEngine {
                     KeyContext::Translation,
                     &model_spec,
                 );
-                let out_dir = Path::new(&folder).join("translated_data");
+                let out_dir = rpg_rows::output_dir(&root);
                 std::fs::create_dir_all(&out_dir)?;
 
                 // Target language, prompt, temperature, token limits and glossary come from the same
@@ -7083,17 +7096,8 @@ impl JobEngine {
                 // `rpgmaker_job`: the Output Token Limit (default 128000) on every request, chunks of
                 // max(500, (limit - 200) / compression factor) tokens (factor 3.0 when not positive).
                 let max_out = crate::tsettings::max_output_tokens(&engine.config) as usize;
-                let compression = Some(engine.config.get_f64_any(&["compression_factor"], 3.0))
-                    .filter(|f| *f > 0.0)
-                    .unwrap_or(3.0);
-                let budget = (((max_out as f64 - 200.0) / compression) as usize).max(500);
-                let glossary_book = engine
-                    .db
-                    .get_book(&folder)
-                    .ok()
-                    .flatten()
-                    .map(|b| b.id)
-                    .unwrap_or_else(|| "global".to_string());
+                let budget = rpg_rows::chunk_budget(&engine.config);
+                let glossary_book = book.id.clone();
                 let use_glossary = !engine.config.get_bool_any(&["rpgmaker_no_glossary", "no_glossary"], false);
 
                 let mut failed_files = 0usize;
@@ -7120,22 +7124,43 @@ impl JobEngine {
                         let _ = std::fs::copy(&file.path, &out_path);
                         continue;
                     }
+                    if translated_before.contains(&name) {
+                        engine.bus.log_stage(&jid, "", "translate", "info", "rpg_done", format!("⏭️ [{}/{}] {name} is already translated", idx + 1, files.len()), None);
+                        let pct = ((idx + 1) as f64 / files.len().max(1) as f64) * 100.0;
+                        engine.update_job_progress(&jid, JobProgress { completed: idx + 1, total: files.len(), failed: failed_files, percent: pct, eta_seconds: None });
+                        continue;
+                    }
                     let texts: Vec<String> = slots.iter().map(|s| s.original.clone()).collect();
                     let keys: Vec<String> = slots.iter().map(|s| s.id.clone()).collect();
-                    let groups = crate::rpg_translate::build_chunks(&texts, budget, |t| count_tokens(t) as usize);
+                    let groups = rpg_rows::chunk_groups(&slots, budget);
+                    let total_chunks = groups.len();
                     let mut translated_map = std::collections::HashMap::new();
                     let mut chunk_failures = 0usize;
-                    for group in groups {
+                    rows.file(&name, "in_progress", &model_spec, total_chunks);
+                    for (chunk_idx, group) in groups.into_iter().enumerate() {
                         if cancel.is_cancelled() {
                             break;
                         }
-                        let chunk_keys: Vec<String> = group.iter().map(|&i| keys[i].clone()).collect();
-                        let chunk_texts: Vec<String> = group.iter().map(|&i| texts[i].clone()).collect();
-                        let chunk = crate::rpg_translate::format_chunk(chunk_keys, &chunk_texts);
-                        if chunk.prompt.trim().is_empty() {
-                            translated_map.extend(crate::rpg_translate::parse_chunk("", &chunk));
+                        let fingerprint = rpg_rows::strings_fingerprint(group.iter().map(|&i| &slots[i]));
+                        let row = rpg_rows::GameChunk { file: &name, index: chunk_idx, total: total_chunks, fingerprint: &fingerprint };
+                        // what an earlier run brought is kept; only the rest is sent
+                        let mut saved = rows.saved(&row);
+                        let to_send: Vec<usize> = group.iter().copied().filter(|&i| !saved.contains_key(&keys[i])).collect();
+                        if to_send.is_empty() {
+                            rows.chunk(&row, "completed", &saved, "");
+                            translated_map.extend(saved);
                             continue;
                         }
+                        let chunk_keys: Vec<String> = to_send.iter().map(|&i| keys[i].clone()).collect();
+                        let chunk_texts: Vec<String> = to_send.iter().map(|&i| texts[i].clone()).collect();
+                        let chunk = crate::rpg_translate::format_chunk(chunk_keys, &chunk_texts);
+                        if chunk.prompt.trim().is_empty() {
+                            saved.extend(crate::rpg_translate::parse_chunk("", &chunk));
+                            rows.chunk(&row, "completed", &saved, "");
+                            translated_map.extend(saved);
+                            continue;
+                        }
+                        rows.chunk(&row, "in_progress", &saved, &model_spec);
                         let mut system = base_prompt.clone();
                         if use_glossary {
                             if let Ok(inj) = engine.glossary.format_glossary_prompt(
@@ -7182,19 +7207,32 @@ impl JobEngine {
                         {
                             Ok(res) => {
                                 let reply = glossarion_providers::adapter::strip_thinking_tags(&res.response.text);
-                                translated_map.extend(crate::rpg_translate::parse_chunk(&reply, &chunk));
+                                saved.extend(crate::rpg_translate::parse_chunk(&reply, &chunk));
+                                let missing = to_send.iter().filter(|&&i| !saved.contains_key(&keys[i])).count();
+                                if missing > 0 {
+                                    chunk_failures += 1;
+                                    engine.bus.log_stage(&jid, "", "translate", "warn", "rpg_error", format!("⚠️ {name}: {missing} of {} strings came back without a translation", to_send.len()), None);
+                                }
+                                rows.chunk(&row, if missing > 0 { "failed" } else { "completed" }, &saved, &model_spec);
                             }
+                            // stopped: the request did not fail, it is sent again next time
+                            Err(_) if cancel.is_cancelled() => rows.chunk(&row, "pending", &saved, ""),
                             Err(e) => {
                                 chunk_failures += 1;
                                 engine.bus.log_stage(&jid, "", "translate", "error", "rpg_error", format!("❌ {name}: request failed: {e}"), None);
+                                rows.chunk(&row, "failed", &saved, &model_spec);
                             }
                         }
+                        translated_map.extend(saved);
                     }
                     if chunk_failures > 0 {
                         failed_files += 1;
                     }
                     let applied = crate::rpgmaker::apply_rpg_translations(&mut doc, &translated_map);
                     let _ = atomic_write(&out_path, file.render(&doc, &before, &after)?);
+                    if !cancel.is_cancelled() {
+                        rows.file(&name, if chunk_failures > 0 { "failed" } else { "completed" }, &model_spec, total_chunks);
+                    }
                     engine.bus.log_stage(&jid, "", "translate", "info", "rpg_done", format!("💾 [{}/{}] Saved {name} ({applied}/{} strings)", idx + 1, files.len(), slots.len()), None);
                     let done = idx + 1;
                     let pct = (done as f64 / files.len().max(1) as f64) * 100.0;
@@ -7203,6 +7241,10 @@ impl JobEngine {
                 Ok(())
             }
             .await;
+            // a stopped or broken run leaves no file or chunk in progress
+            if !game_id.is_empty() {
+                let _ = engine.progress.restore_in_progress_to_previous(&game_id);
+            }
             engine.finish_job(&job_id, res);
         });
         Ok(info)

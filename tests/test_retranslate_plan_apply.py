@@ -122,7 +122,12 @@ PLAN_BLOCKS = [
     # (frozen start, end, edits) -- dedented 12 -> 4 inside plan_retranslation
     (21925, 22006, []),
     (22095, 22207, [("manual_editing_retranslation = _manual_editing_enabled()",
-                     "manual_editing_retranslation = _manual_editing_enabled()", 1)]),
+                     "manual_editing_retranslation = _manual_editing_enabled()", 1),
+                    # 2026-12-22: the rows of an RPG Maker game are named by their file
+                    ("f\"{'Section' if chapter.get('pdf_toc_section') else 'Ch.'}\"\n"
+                     "            f\"{chapter.get('num')} chunk \"",
+                     "f\"{_row_label(chapter, 'Section' if chapter.get('pdf_toc_section') else 'Ch.')} chunk \"", 1),
+                    ("else f\"Ch.{ch['num']}\"", "else _row_label(ch)", 1)]),
     (22210, 22235, []),
     (22245, 22253, []),
 ]

@@ -4581,3 +4581,27 @@ the self-test suite `background` (`ci/android_smoke.sh` presses HOME while it wa
   ("busy") now gives the host the window's `_is_any_process_running` and expects the new message text, everything
   else unchanged. Harness hosts without `_is_any_process_running` are idle, so the other frozen comparisons are
   unaffected.
+
+## RPG Maker games in the Progress Manager (2026-12-22, desktop, mobile and Rust)
+
+- **Why.** Owner: "the rpg maker translation doesn't display its progress in the progress manager for all the .json
+  files and respective chunks". A GTool run wrote only its string map (`GTool_Translation/progress.json`), never the
+  `translation_progress.json` the Progress Manager reads, and for a `Game.exe` input the window looked in
+  `<output folder>/Game`.
+- **Change.** `rpgmaker_job.GameProgress` records every data file with text (`chapters`, keyed `data/Map001.json`,
+  marked `rpgmaker_file`) and, for a file split over several requests, its chunks (`chapter_chunks`, the books'
+  schema) in `<game>/GTool_Translation/translation_progress.json`, with a readable `response_<file>.html` (original /
+  translation table). `_process_rpgmaker_game` calls it before, during and after its requests; the prompts, the split,
+  `progress.json`, `translation_map.json` and the game files are as before (`tests/test_rpgmaker_job.py` EDITS lists
+  the added lines and leaves the new files out of the comparison).
+- **Rows.** `progress_core` resolves a game input (`Game.exe` or its folder) to `GTool_Translation`, lists the data
+  files in translation order in the shape of a spine, shows their file name instead of "Ch.NNN", keeps the output mode
+  at text and does not apply the special-file rules to them. Files without text are not listed: nothing of them is
+  sent. A game translated before this change is listed from its saved strings. A file sent in one piece has no chunk
+  rows, like a book's chapter. Non-game inputs take none of these branches (`tests/test_progress_core.py`,
+  `tests/test_retranslate_plan_apply.py`: documented edits against the frozen methods).
+- **Retranslate Selected** on a file or a chunk marks it Pending; the next run drops exactly those strings from
+  `progress.json` and sends them again.
+- **Mobile.** Tools > RPG Maker has a Progress Manager button that opens the Book page on the game; Run translation
+  there queues the `rpgmaker` job. The Book page's "Translation in progress - d/t chapters" strip is not shown for a
+  game (it counts output pages); the At a glance chips count its files.
