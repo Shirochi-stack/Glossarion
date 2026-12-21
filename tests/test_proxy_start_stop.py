@@ -35,7 +35,9 @@ def _clean_stop_state(monkeypatch):
     monkeypatch.setenv("GLOSSARION_HTTP_LOG", "0")
     monkeypatch.setenv("GRACEFUL_STOP", "0")
     monkeypatch.setenv("GRACEFUL_STOP_COMPLETED", "0")
-    monkeypatch.delenv("TRANSLATION_CANCELLED", raising=False)
+    # setenv, not delenv: delenv of an unset name records nothing, so a value a stop
+    # sets during the test would outlive it and cancel later tests' work.
+    monkeypatch.setenv("TRANSLATION_CANCELLED", "0")
     antigravity_proxy.reset_cancel()
     yield
     antigravity_proxy.reset_cancel()
