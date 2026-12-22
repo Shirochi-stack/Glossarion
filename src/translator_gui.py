@@ -23080,7 +23080,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
             toolbar_items.append(("🖼️ Manga Translator", self.open_manga_translator, "primary"))
 
         toolbar_items.extend([
-            ("📦 Async Translator", self.open_async_processing, "success"),
             ("💾 Save Config", self.save_config, "secondary"),
             ("📄 Load Glossary", self.load_glossary, "glossary"),
             ("Profiles", self._profiles_button_clicked, "secondary"),
@@ -23107,21 +23106,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 self._register_startup_prewarm_button(
                     'glossary_settings', btn, loading_text="Loading..."
                 )
-            elif lbl == "ðŸ“¦ Async Translator":
-                self.async_translator_btn = btn
-                self._register_startup_prewarm_button(
-                    'async_translator', btn, loading_text="Loading..."
-                )
-            
+
             if "Glossary Settings" in lbl:
                 self.glossary_settings_btn = btn
                 self._register_startup_prewarm_button(
                     'glossary_settings', btn, loading_text="Loading..."
-                )
-            elif "Async Translator" in lbl:
-                self.async_translator_btn = btn
-                self._register_startup_prewarm_button(
-                    'async_translator', btn, loading_text="Loading..."
                 )
             elif "Manga Translator" in lbl:
                 self.manga_translator_btn = btn
@@ -23139,12 +23128,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
             if lbl in ["Profiles"]:
                 btn.setMinimumWidth(60)
                 btn.setMaximumWidth(120)
-                btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-
-            # Keep Async Translator compact (but slightly wider)
-            if lbl in ["📦 Async Translator"]:
-                btn.setMinimumWidth(85)
-                btn.setMaximumWidth(155)
                 btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
 
             # Keep Save/Load buttons from eating horizontal space (but slightly wider)
@@ -23205,7 +23188,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             try:
                 if lbl == "Progress Manager":
                     _add_toolbar_button(btn, 4)
-                elif lbl in ("📦 Async Translator", "💾 Save Config", "📄 Load Glossary", "Profiles", "⚙️ Glossary Settings", "🖼️ Manga Translator", "Extract Glossary", "EPUB Converter"):
+                elif lbl in ("💾 Save Config", "📄 Load Glossary", "Profiles", "⚙️ Glossary Settings", "🖼️ Manga Translator", "Extract Glossary", "EPUB Converter"):
                     _add_toolbar_button(btn, 0)
                 else:
                     _add_toolbar_button(btn, 0)
@@ -23424,9 +23407,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
                         border-color: #555555;
                     }}
                 """)
-            elif lbl == "📦 Async Translator":
-                # Track for enable/disable updates
-                self.async_button = btn
             elif lbl == "Progress Manager":
                 # Build a custom button with spinning Halgakos icon and label
                 pm_widget = QWidget()
