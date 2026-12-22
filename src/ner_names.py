@@ -7,8 +7,9 @@ WordPiece tokenizer, so it needs neither PyTorch nor ``tokenizers``. The model (
 (``ONNX_CACHE_DIR``), verified and resumable like the manga models.
 
 Available where ONNX Runtime, NumPy and ``manga_models`` ship (Heavy / NoCuda desktop builds and
-Glossarion Mobile); the standard builds have none of them, so the name check keeps its
-capitalization heuristic there (``runtime_available()`` is False).
+Glossarion Mobile); a packages build without ONNX Runtime gets it from the Manga translation package
+(``glossary_name_check.install_ner``). Without it (``runtime_available()`` is False) the name check
+checks no names: it has no other way to find them.
 """
 
 from __future__ import annotations

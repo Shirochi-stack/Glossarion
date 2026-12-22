@@ -65,7 +65,6 @@ SETTINGS_MAP_ORDER = ('model',
  'payload_cleanup_limit_mb',
  'payload_summary_auto_update',
  'payload_summary_decode_images',
- 'glossary_name_check_use_ner',
  'glossary_name_check_match_numbers',
  'glossary_name_check_workers',
  'glossary_name_check_plural_exclusion',
@@ -497,7 +496,7 @@ DESKTOP_SETTINGS_MAP = (('model', ('model_var',), ('value', None), ('str',)),
   ('value', 3),
   ('safe_int', 3, 0, 10, 'max_min')),
  ('glossary_name_check', ('glossary_name_check_var',), ('value', False), ('bool',)),
- ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'auto'), ('str',)),
+ ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'review'), ('str',)),
  ('glossary_name_check_min_chars',
   ('glossary_name_check_min_chars_var',),
   ('value', 2),
@@ -515,7 +514,6 @@ DESKTOP_SETTINGS_MAP = (('model', ('model_var',), ('value', None), ('str',)),
   ('payload_summary_decode_images_var',),
   ('value', False),
   ('bool',)),
- ('glossary_name_check_use_ner', ('glossary_name_check_use_ner_var',), ('value', True), ('bool',)),
  ('glossary_name_check_match_numbers',
   ('glossary_name_check_match_numbers_var',),
   ('value', True),
@@ -1418,7 +1416,6 @@ DESKTOP_BOOL_VARS = (('rolling_summary_var', 'use_rolling_summary', ('value', Fa
  ('emergency_image_restore_var', 'emergency_image_restore', ('value', False)),
  ('emergency_glossary_compliance_var', 'emergency_glossary_compliance', ('value', False)),
  ('glossary_name_check_var', 'glossary_name_check', ('value', False)),
- ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', ('value', True)),
  ('glossary_name_check_match_numbers_var', 'glossary_name_check_match_numbers', ('value', True)),
  ('glossary_name_check_plural_exclusion_var',
   'glossary_name_check_plural_exclusion',
@@ -1486,7 +1483,7 @@ DESKTOP_STR_VARS = (('REMOVE_AI_ARTIFACTS_var', 'REMOVE_AI_ARTIFACTS', ('value',
  ('emergency_glossary_compliance_mode_var',
   'emergency_glossary_compliance_mode',
   ('value', 'characters')),
- ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'auto')),
+ ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'review')),
  ('gemini_safety_threshold_var', 'gemini_safety_threshold', ('value', 'BLOCK_NONE')))
 
 SETTINGS = {
@@ -5341,23 +5338,8 @@ SETTINGS = {
      'dialog_default': False,
      'env': (('GLOSSARY_NAME_CHECK', 'translation', False),),
      'init_default': False,
-     'label': 'Glossary Name Check After Translation (Experimental)',
      'origins': ('settings_map', 'init', 'dialog', 'env'),
      'save_default': False,
-     'tooltip': '<b>Glossary Name Check After Translation (Experimental)</b><br><br>After each '
-                'chapter is saved, every glossary name found in the source chapter is looked up in '
-                'the translation. When it is missing, the translation is searched for a close '
-                'spelling the model used instead (e.g. <i>Walter Argent</i> for glossary <i>Valter '
-                'Argent</i>, <i>Gang Si-hyeon</i> for <i>Kang '
-                'Si-hyeon</i>).<br><br><b>Auto-fix</b> replaces what <i>Auto-fix strength</i> '
-                'allows (default: exactly one close spelling of a <i>character</i> name); anything '
-                'less certain is only logged.<br><b>Review first</b> only logs what it finds; fix '
-                'chapters later with QA Scanner settings → <i>Check glossary names in existing '
-                'output…</i><br><br>Every finding is also listed in '
-                "<i>glossary_name_check/report.html</i> in the book's output folder (fixed / to "
-                'review, with context); the end of the run logs its path.<br><br>Uses the entry '
-                'types set here for Emergency Glossary Compliance (it works without turning that '
-                'on) and its own minimum raw entry length (default 2; 0 = every length).',
      'type': 'bool',
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing',),
@@ -5423,13 +5405,13 @@ SETTINGS = {
      'ui_sites': ('other.processing',),
      'var_names': ('glossary_name_check_min_chars_var',)},
     'glossary_name_check_mode': {'converter': ('str',),
-     'default': 'auto',
+     'default': 'review',
      'default_source': 'init',
-     'dialog_default': 'auto',
-     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'auto'),),
-     'init_default': 'auto',
+     'dialog_default': 'review',
+     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'review'),),
+     'init_default': 'review',
      'origins': ('settings_map', 'init', 'dialog', 'env'),
-     'save_default': 'auto',
+     'save_default': 'review',
      'type': 'str',
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing',),
@@ -5456,28 +5438,6 @@ SETTINGS = {
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing',),
      'var_names': ('glossary_name_check_tense_exclusion_var',)},
-    'glossary_name_check_use_ner': {'converter': ('bool',),
-     'default': True,
-     'default_source': 'init',
-     'dialog_default': True,
-     'env': (('GLOSSARY_NAME_CHECK_USE_NER', 'translation', True),),
-     'init_default': True,
-     'origins': ('settings_map', 'init', 'dialog', 'env'),
-     'save_default': True,
-     'tooltip': 'Flags chapters where a glossary name from the source chapter was translated with '
-                'a\n'
-                "different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
-                'Names are found with a named-entity recognition model (NER, 104 MB, downloaded '
-                'on\n'
-                'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\n'
-                'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\n'
-                "The settings below are the same as the name check's in Other Settings (a change "
-                'in\n'
-                'either shows in both). Flagged chapters count as QA failures like other issues.',
-     'type': 'bool',
-     'ui_group': 'Processing Options',
-     'ui_sites': ('other.processing', 'qa'),
-     'var_names': ('glossary_name_check_use_ner_var',)},
     'glossary_name_check_workers': {'converter': ('safe_int', 0, 0, 32, 'max_min'),
      'default': 0,
      'default_source': 'save',
@@ -5493,8 +5453,7 @@ SETTINGS = {
                 'loaded model checks them all; the cores are shared out between the checks (at '
                 "most 4 each).<br><b>Auto</b> (default): the QA Scanner's <i>Maximum parallel "
                 'workers</i> ÷ 4 (2 with 8 workers, 4 with 16 or All cores).<br>More is faster '
-                'until the CPU is busy. The capitalization heuristic checks one chapter at a time, '
-                'and the check after each translated chapter is not affected.',
+                'until the CPU is busy. The check after each translated chapter is not affected.',
      'type': 'int',
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing', 'qa'),
@@ -9954,16 +9913,6 @@ SETTINGS = {
      'nested_default': False,
      'origins': ('nested', 'dialog', 'env'),
      'parent': 'qa_scanner_settings',
-     'tooltip': 'Flags chapters where a glossary name from the source chapter was translated with '
-                'a\n'
-                "different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
-                'Names are found with a named-entity recognition model (NER, 104 MB, downloaded '
-                'on\n'
-                'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\n'
-                'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\n'
-                "The settings below are the same as the name check's in Other Settings (a change "
-                'in\n'
-                'either shows in both). Flagged chapters count as QA failures like other issues.',
      'type': 'bool',
      'ui_group': 'Detection Options',
      'ui_sites': ('qa',)},

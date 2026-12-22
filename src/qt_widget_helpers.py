@@ -368,11 +368,13 @@ def center_messagebox_buttons(
                 button.setMinimumHeight(min_button_height)
 
 
-def run_with_progress(parent, title, work, *, text="Working...", on_tick=None, thread_name="ProgressWork"):
+def run_with_progress(parent, title, work, *, text="Working...", on_tick=None, thread_name="ProgressWork",
+                      partial=False):
     """Run ``work(state, cancelled)`` on a worker thread behind a modal progress window, so the GUI
     keeps responding. ``work`` updates ``state`` (``text``; ``value`` / ``maximum``, maximum 0 = busy)
     and checks ``cancelled()``. ``on_tick()`` runs on the GUI thread every 100 ms (e.g. to flush log
-    lines). Returns what ``work`` returned; None when cancelled; re-raises ``work``'s error."""
+    lines). Returns what ``work`` returned; None when cancelled; re-raises ``work``'s error. With
+    ``partial`` the button is Stop, and a stop returns what ``work`` had done until then."""
     import threading
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QDialog, QProgressBar, QVBoxLayout
@@ -405,7 +407,7 @@ def run_with_progress(parent, title, work, *, text="Working...", on_tick=None, t
     layout.addWidget(bar)
     # a centered, wider Cancel (QProgressDialog keeps its button at the right)
     cancel_row = QHBoxLayout()
-    cancel_button = QPushButton("Cancel")
+    cancel_button = QPushButton("Stop" if partial else "Cancel")
     cancel_button.setMinimumWidth(120)
     cancel_button.setMinimumHeight(36)
     cancel_row.addStretch()
@@ -444,7 +446,7 @@ def run_with_progress(parent, title, work, *, text="Working...", on_tick=None, t
     dialog.close()
     if on_tick is not None:
         on_tick()
-    if cancel.is_set():
+    if cancel.is_set() and (not partial or outcome["error"] is not None):
         return None
     if outcome["error"] is not None:
         raise outcome["error"]

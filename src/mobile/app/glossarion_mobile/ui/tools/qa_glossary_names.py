@@ -30,17 +30,16 @@ from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET
 from glossarion_mobile.ui.tools.common import ask, hint_text, section_header
 
-__all__ = ["GlossaryNameFixSheet", "NER_KEY", "chapters_at_once", "name_check_scope", "use_ner"]
+__all__ = ["GlossaryNameFixSheet", "chapters_at_once", "name_check_scope", "ner_status", "offer_ner_install"]
 
 log = logging.getLogger("glossarion.tools.qa")
 
-NER_KEY = "glossary_name_check_use_ner"
 SCOPE_KEYS = ("emergency_glossary_compliance_mode", "emergency_glossary_compliance_custom_types",
               "glossary_name_check_min_chars", "glossary_name_check_autofix_level",
               "glossary_name_check_match_numbers", "glossary_name_check_plural_exclusion",
               "glossary_name_check_tense_exclusion", "glossary_name_check_inflection_skip_types",
               "output_language")
-TITLE = "Check Glossary Names"
+TITLE = "Check Glossary Names"  # glossary_name_check.DIALOG_TITLE
 INTRO = ("Checked rows are replaced with the glossary name. Rows are pre-checked when one close spelling of a "
          "character name was found; review the others before checking them. Each changed file is backed up to "
          "glossary_name_check_backup first.")
@@ -56,13 +55,6 @@ def name_check_scope(ctx: Any) -> dict:
         if value is not None:
             config[key] = value
     return name_check.settings_from_config(config)
-
-
-def use_ner(ctx: Any) -> bool:
-    """Settings › "Use Named Entity Recognition model (NER)" (default on)."""
-    import glossary_name_check as name_check
-
-    return name_check.use_ner_from_config({"glossary_name_check_use_ner": ctx.cfg(NER_KEY, True)})
 
 
 def chapters_at_once(ctx: Any) -> int:
@@ -82,27 +74,53 @@ def glossary_layer_settings(ctx: Any) -> dict:
     return name_check.layer_settings_from_config({key: ctx.cfg(key) for key in keys if ctx.cfg(key) is not None})
 
 
-def ner_needs_download() -> bool:
+def ner_status() -> str:
+    """Blocking: ``glossary_name_check.ner_status()`` (ready / no_model / no_runtime / unsupported); the status
+    line beside the name check switches shows ``NER_STATUS_TEXTS`` of it (the PySide6 and Rust words)."""
     try:
-        import ner_names
+        import glossary_name_check as name_check
     except ImportError:
-        return False
-    return ner_names.runtime_available() and not ner_names.model_installed()
+        return "unsupported"
+    return name_check.ner_status()
 
 
-async def offer_ner_download(ctx: Any, manager: Any = None) -> bool:
-    """Switching "Check glossary names" on while the NER model is not on the device: the model download
-    question the manga tools ask (``ensure_models``: Download now with the Models sheet's row, Download in
-    the run = on first use, or Cancel). True when the model is there or will download with the scan."""
-    if not ner_needs_download():
+def ner_needs_download() -> bool:
+    """Blocking: ONNX Runtime is here (always on phones), the NER model is not."""
+    return ner_status() == "no_model"
+
+
+async def offer_ner_install(ctx: Any, manager: Any = None) -> bool:
+    """A name check switch was turned on (or the check started) without NER: "Install NER?" (what it downloads;
+    never PyTorch; Install / Not now), as PySide6 and the Rust app ask. The model (phones: ONNX Runtime is
+    built in) downloads with progress and Cancel in the Models sheet; a computer build without ONNX Runtime
+    gets it from the Packages system, with progress and Cancel in Settings › Updates. True when NER is
+    ready."""
+    import glossary_name_check as name_check
+
+    state = await ctx.io(ner_status)
+    if state == name_check.NER_READY:
         return True
-    import manga_models
+    if not name_check.ner_needs_install(state):
+        return False
+    title, text = await ctx.io(name_check.ner_install_question, state)
+    answer = await ask(ctx, title, text, [("later", name_check.NER_INSTALL_LATER, "text"),
+                                          ("install", name_check.NER_INSTALL_BUTTON, "filled")], key="gn-ner-install")
+    if answer != "install":
+        return False
+    if state == name_check.NER_NO_MODEL:
+        import manga_models
 
-    from glossarion_mobile.services import manga as svc
-    from glossarion_mobile.ui.tools.manga.models import ensure_models
+        from glossarion_mobile.services import manga as svc
+        from glossarion_mobile.ui.tools.manga.models import ensure_models
 
-    return await ensure_models(ctx, manager or svc.ModelManager(), {}, model_ids=(manga_models.NER_MODEL_KEY,),
-                               action="Check glossary names")
+        return await ensure_models(ctx, manager or svc.ModelManager(), {},
+                                   model_ids=(manga_models.NER_MODEL_KEY,), confirmed=True)
+    from glossarion_mobile.services.packages import shared_service
+
+    service = shared_service()
+    ctx.spawn(service.install([name_check.NER_RUNTIME_PACKAGE]))  # progress + Cancel: Settings › Updates
+    ctx.go("settings.updates")
+    return False
 
 
 def _workspace_title(folder: str) -> str:
@@ -129,20 +147,20 @@ async def start_name_check(ctx: Any, folders: Sequence[str], *, output_file: str
     if jobs is None or not jobs.has_kind("glossary_names"):
         ctx.say("Glossary name checks are unavailable in this session")
         return None
-    with_ner = use_ner(ctx)
-    if with_ner and await ctx.io(ner_needs_download):
-        answer = await ask(ctx, TITLE, "Download the 104 MB named-entity model for this check?",
-                           [("heuristic", "Use capitalization", "text"), ("download", "Download model", "filled")],
-                           key="gn-ner-download")
-        if answer not in ("heuristic", "download"):
-            return None
-        with_ner = answer == "download"
+    # NER only (owner 2026-12-21): without it no names are checked, so it is installed first
+    import glossary_name_check as name_check
+
+    state = await ctx.io(ner_status)
+    if state != name_check.NER_READY and not await offer_ner_install(ctx):
+        state = await ctx.io(ner_status)
+        ctx.say(name_check.NO_NER.format(status=name_check.NER_STATUS_TEXTS[state]))
+        return None
     if len(folders) == 1:
         label = await ctx.io(_workspace_title, folders[0]) or title or os.path.basename(folders[0].rstrip("/\\"))
         origin = {"type": "library", "bid": bid} if bid else {}
     else:
         label, origin = f"{len(folders)} folders", {}
-    params = {"scope": name_check_scope(ctx), "ner": with_ner, "layers": glossary_layer_settings(ctx),
+    params = {"scope": name_check_scope(ctx), "layers": glossary_layer_settings(ctx),
               "workers": chapters_at_once(ctx), "output_file": output_file, "progress_path": progress_path}
     result = jobs.submit(JobSpec(kind="glossary_names", title=label, inputs=folders, params=params, origin=origin))
     job_id = await result if inspect.isawaitable(result) else result
@@ -163,7 +181,7 @@ def _preview_snippets(folder: str, output_file: str, finding: Any, progress_path
 
 
 class GlossaryNamesScreen(Screen):
-    title = "Glossary name mismatches"
+    title = TITLE
 
     def __init__(self, match: Any, ctx: Any) -> None:
         super().__init__(match)
@@ -176,8 +194,10 @@ class GlossaryNamesScreen(Screen):
                                     disabled=True, on_click=self._scan)
 
     def build_body(self) -> ft.Control:
+        import glossary_name_check as name_check
+
         return ft.ListView([
-            hint_text("Compare the translation with its glossary and preview name mismatches before fixing them."),
+            hint_text(name_check.DIALOG_HINT),
             self._label,
             ft.Row([ft.OutlinedButton("Choose output", icon=ft.Icons.FOLDER_OPEN, on_click=self._pick),
                     self._run], wrap=True),
@@ -233,7 +253,7 @@ class GlossaryNamesScreen(Screen):
     def _pick(self, _event: Any) -> None:
         from glossarion_mobile.ui.tools.source_picker import SourcePicker
 
-        picker = SourcePicker(self.ctx, title="Choose output to check", multi=False,
+        picker = SourcePicker(self.ctx, title="Select Output Folder to Check Glossary Names", multi=False,
                               eligible=self._ineligible, on_done=self._select, find_folder=True)
         if self.ctx.page is not None:
             picker.show(self.ctx.page)
@@ -265,8 +285,7 @@ class GlossaryNameFixSheet:
                              wrap=True, spacing=8)
         self.intro = ft.Text(INTRO, theme_style=ft.TextThemeStyle.BODY_SMALL, visible=False, key="gn-intro")
         body = fitted_column([
-            ft.Text("Resolve QA issue · Glossary names" if output_file else TITLE,
-                    theme_style=ft.TextThemeStyle.TITLE_LARGE, weight=ft.FontWeight.W_600),
+            ft.Text(TITLE, theme_style=ft.TextThemeStyle.TITLE_LARGE, weight=ft.FontWeight.W_600),
             self.intro,
             self.status,
             self.results,
@@ -295,11 +314,15 @@ class GlossaryNameFixSheet:
         for review in self.reviews:
             if len(self.reviews) > 1 or review.problem:
                 controls.append(section_header(os.path.basename(review.folder.rstrip("/\\")) or review.folder))
+            if review.stopped:
+                controls.append(ft.Text(name_check.STOPPED_EARLY, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                        weight=ft.FontWeight.W_600, color=ft.Colors.TERTIARY,
+                                        key=f"gn-stopped-{len(controls)}"))
             if review.problem:
                 controls.append(hint_text(review.problem, key=f"gn-problem-{len(controls)}"))
                 continue
             if not review.chapters:
-                controls.append(hint_text(name_check.ALL_MATCH))
+                controls.append(hint_text(review.nothing_text))
                 continue
             for chapter in review.chapters:
                 chapters += 1
@@ -312,7 +335,7 @@ class GlossaryNameFixSheet:
                         value=finding.fixable and not self.output_file, key=f"gn-row-{len(self.rows)}")
                     self.rows.append((box, review.folder, chapter.output_file, finding))
                     controls.append(ft.Row([ft.Container(content=box, expand=True), ft.IconButton(
-                        icon=ft.Icons.VISIBILITY, tooltip="Preview translation and raw source", size_constraints=HIT_TARGET,
+                        icon=ft.Icons.VISIBILITY, tooltip="Preview", size_constraints=HIT_TARGET,
                         on_click=lambda e, folder=review.folder, name=chapter.output_file, found=finding:
                         self.ctx.spawn(self.preview(folder, name, found)), key=f"gn-preview-{len(self.rows) - 1}")]))
         self.results.controls = controls
@@ -320,8 +343,7 @@ class GlossaryNameFixSheet:
             glossaries = {os.path.basename(r.glossary_path) for r in self.reviews if r.glossary_path}
             self.status.value = (f"{total} name(s) in {chapters} file(s) differ from "
                                  f"{', '.join(sorted(glossaries))}.")
-        else:
-            self.status.value = "Nothing to fix."
+        self.status.visible = bool(total)  # else each folder says why (FolderReview.nothing_text)
         self.footer.visible = self.intro.visible = bool(self.rows)
         for button in (self.check_all, self.uncheck_all, self.apply_button):
             button.disabled = not self.rows
@@ -375,10 +397,11 @@ class GlossaryNameFixSheet:
             self.ctx.say("No rows are checked.")
             return None
         files = sum(len(chapters) for chapters in plan.values())
+        where = f" in {len(plan)} output folders" if len(plan) > 1 else ""
         answer = await ask(self.ctx, TITLE,
-                           f"Replace the checked names in {files} file(s)?\n"
+                           f"Replace the checked names in {files} file(s){where}?\n"
                            "The original files are backed up to glossary_name_check_backup.",
-                           [("no", "Cancel", "text"), ("yes", "Replace", "filled")], key="gn-confirm")
+                           [("no", "No", "text"), ("yes", "Yes", "filled")], key="gn-confirm")
         if answer != "yes":
             return None
 

@@ -1,14 +1,16 @@
 //! The Glossary Name Check's translator side: its settings and glossary layers, and the
-//! named-entity model (NER) it finds the names in the output with ("Use Named Entity Recognition
-//! model (NER)", `glossary_name_check_use_ner`), ported from `src/ner_names.py` onto ONNX Runtime.
+//! named-entity model (NER) it finds the names in the output with, ported from `src/ner_names.py`
+//! onto ONNX Runtime.
 //! The checks themselves live in [`glossarion_qa::glossary_name_check`].
 //!
 //! The model is the one PySide6 downloads: dslim/bert-base-NER (CoNLL-2003, cased) as the int8 ONNX
 //! export Xenova/bert-base-NER, pinned to one revision, under `<data>/models/ner/bert-base-NER/`.
 //! ONNX Runtime is the build the local manga models load ([`crate::manga_deps`]); when it is not
 //! downloaded yet it is downloaded first, like the model. Where neither can run (no official
-//! ONNX Runtime build for the system, no network) the capitalization heuristic is used and the log
-//! says why, once per process, as in PySide6.
+//! ONNX Runtime build for the system, no network) no names are checked and the log says why, once
+//! per process, as in PySide6. NER needs ONNX Runtime and the model files only, never PyTorch:
+//! [`ner_status`] says what is missing and [`start_ner_install`] downloads it (the toggles' status
+//! line and their Install).
 
 use anyhow::{anyhow, Result};
 use glossarion_core::config::ConfigStore;
@@ -167,6 +169,355 @@ pub(crate) async fn ensure_runtime(
     let client = crate::manga_deps::download_client();
     crate::manga_deps::install_ort(&client, data_dir, cancel, &mut |_| {}, &|_| {}).await?;
     crate::manga_deps::ensure_ort(data_dir)
+}
+
+// ---------------------------------------------------------------------------------------------
+// What NER needs here, and its install (the toggles' status line, PySide6 / Flet alike)
+// ---------------------------------------------------------------------------------------------
+
+/// The log line when this system has no ONNX Runtime build (once per process).
+pub const NER_UNSUPPORTED_LOG: &str =
+    "ℹ️ Glossary name check: skipped, NER is not available in this build (no names are checked)";
+
+pub const NER_READY: &str = "ready";
+pub const NER_NO_MODEL: &str = "no_model";
+pub const NER_NO_RUNTIME: &str = "no_runtime";
+pub const NER_UNSUPPORTED: &str = "unsupported";
+
+/// The status line under the Glossary Name Check toggles, per state (the same words in all 3 GUIs).
+pub fn ner_status_text(state: &str) -> &'static str {
+    match state {
+        NER_READY => "NER installed",
+        NER_NO_MODEL => "NER model not installed",
+        NER_NO_RUNTIME => "NER not installed: ONNX Runtime missing",
+        _ => "NER not available in this build",
+    }
+}
+
+/// The state from what is here: an ONNX Runtime build for the system, the runtime, the model.
+pub fn ner_state_of(supported: bool, runtime: bool, model: bool) -> &'static str {
+    if !supported {
+        NER_UNSUPPORTED
+    } else if !runtime {
+        NER_NO_RUNTIME
+    } else if !model {
+        NER_NO_MODEL
+    } else {
+        NER_READY
+    }
+}
+
+/// What the glossary name check's NER needs here and what is missing: ONNX Runtime (the build the
+/// CPU / GPU choice picks, shared with the manga models) and the NER model. Never PyTorch.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NerStatus {
+    /// `ready` / `no_model` / `no_runtime` / `unsupported`.
+    pub state: String,
+    pub text: String,
+    pub items: Vec<crate::manga_deps::DepItem>,
+    /// Bytes still to download for everything missing.
+    pub download_bytes: u64,
+    pub progress: crate::manga_deps::InstallProgress,
+}
+
+fn model_download_bytes(data_dir: &Path) -> u64 {
+    let dir = ner_dir(data_dir);
+    NER_FILES
+        .iter()
+        .filter(|(_, local, _, size)| !file_ready(&dir.join(local), *size))
+        .map(|(_, _, _, size)| *size)
+        .sum()
+}
+
+pub fn ner_status(data_dir: &Path) -> NerStatus {
+    let asset = crate::manga_deps::chosen_ort_asset(data_dir);
+    let supported = crate::manga_deps::current_ort_asset().is_some() && asset.is_some();
+    let runtime = crate::manga_deps::ort_library_path(data_dir).is_some();
+    let model = model_installed(data_dir);
+    let state = ner_state_of(supported, runtime, model);
+    let mut items = Vec::new();
+    if let Some(a) = asset {
+        items.push(crate::manga_deps::DepItem {
+            id: "onnxruntime".into(),
+            name: if a.gpu {
+                format!("ONNX Runtime {} (GPU)", crate::manga_deps::ORT_VERSION)
+            } else {
+                format!("ONNX Runtime {}", crate::manga_deps::ORT_VERSION)
+            },
+            description: "Runs the named-entity model (shared with the manga models).".into(),
+            installed: runtime,
+            download_bytes: if runtime { 0 } else { a.size },
+        });
+    }
+    items.push(crate::manga_deps::DepItem {
+        id: "ner_model".into(),
+        name: NER_TITLE.into(),
+        description: format!("{NER_REPO} (int8 ONNX), {}", format_size(NER_FILES[0].3)),
+        installed: model,
+        download_bytes: model_download_bytes(data_dir),
+    });
+    NerStatus {
+        state: state.into(),
+        text: ner_status_text(state).into(),
+        download_bytes: if supported { items.iter().map(|i| i.download_bytes).sum() } else { 0 },
+        items,
+        progress: crate::manga_deps::installer_for(data_dir, "ner").progress(),
+    }
+}
+
+/// Download what NER is missing in the background (ONNX Runtime, then the model files); resumable,
+/// stopped with [`cancel_ner_install`]. `false` when an install was already going on.
+pub fn start_ner_install(data_dir: &Path) -> bool {
+    let data = data_dir.to_path_buf();
+    crate::manga_deps::spawn_install(data_dir, "ner", move |inst, token| async move {
+        let st = ner_status(&data);
+        if st.state == NER_UNSUPPORTED {
+            return Err(anyhow!(
+                "ONNX Runtime has no official build for {} {}; NER cannot run here.",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+        }
+        inst.update(|p| {
+            p.total_bytes = st.download_bytes;
+            p.done_bytes = 0;
+        });
+        let client = crate::manga_deps::download_client();
+        let mut base = 0u64;
+        for item in st.items.iter().filter(|i| !i.installed) {
+            inst.update(|p| {
+                p.item = item.name.clone();
+                p.phase = "downloading".into();
+            });
+            if item.id == "onnxruntime" {
+                let start = base;
+                let mut on_bytes = |done: u64| inst.update(|p| p.done_bytes = start + done);
+                crate::manga_deps::install_ort(&client, &data, &token, &mut on_bytes, &|phase: &str| {
+                    inst.update(|p| p.phase = phase.into());
+                })
+                .await?;
+                base += item.download_bytes;
+            } else {
+                let dir = ner_dir(&data);
+                for (file, local, sha, size) in NER_FILES {
+                    let dest = dir.join(local);
+                    if file_ready(&dest, size) {
+                        continue;
+                    }
+                    let start = base;
+                    let mut on_bytes = |done: u64| inst.update(|p| p.done_bytes = start + done);
+                    let url = format!("https://huggingface.co/{NER_REPO}/resolve/{NER_REVISION}/{file}");
+                    crate::manga_deps::download_verified(&client, &url, &dest, Some(size), Some(sha), &token, &mut on_bytes)
+                        .await?;
+                    base += size;
+                }
+            }
+            inst.update(|p| p.done_bytes = base);
+        }
+        // the next check loads the new files (a failed load is tried again)
+        ner_state().lock().await.notes.remove("failed");
+        Ok(())
+    })
+}
+
+/// Stop the running NER install; finished files stay, the current one resumes next time.
+pub fn cancel_ner_install(data_dir: &Path) {
+    crate::manga_deps::cancel_install_of(data_dir, "ner");
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Check glossary names in existing output…" (PySide6 / Flet review_folder + fix_files)
+// ---------------------------------------------------------------------------------------------
+
+/// Where the last review of a book's output is kept for the dialog.
+pub const REVIEW_FILE: &str = "review.json";
+
+pub const NO_GLOSSARY: &str = "No glossary was found for this output folder.";
+pub const NO_ENTRIES: &str =
+    "No glossary entries match the Emergency Glossary Compliance entry types and the name check's minimum raw entry length.";
+
+/// Why nothing was checked without NER (`glossary_name_check.NO_NER`), with the status line's text.
+pub fn no_ner_text(status: &str) -> String {
+    format!("No names were checked: the named-entity model (NER) cannot run here ({status}).")
+}
+
+pub fn review_path(folder: &Path) -> PathBuf {
+    folder.join(gnc::REPORT_DIR).join(REVIEW_FILE)
+}
+
+/// The review of `chapters` (`(source text, output file path)`) and the folder's title files:
+/// every chapter checked (`workers` at once) and the findings recorded in the book's report. Nothing
+/// is changed in any mode (`mode` is only shown): fixes wait for the user's "Apply checked" (
+/// [`apply_checked`]). Without a tagger nothing is checked. `progress(done, total)` after each chapter; `stop` ends it early.
+#[allow(clippy::too_many_arguments)]
+pub fn review_folder(
+    folder: &Path,
+    chapters: &[(String, PathBuf)],
+    entries: &gnc::NameEntries,
+    tagger: Option<&dyn NameTagger>,
+    mode: &str,
+    workers: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "folder": folder.to_string_lossy(),
+        "mode": mode,
+        "problem": "",
+        "files": [],
+        "report": "",
+        "stopped": false,
+    });
+    let Some(tagger) = tagger else { return out };
+    let pairs: Vec<(String, String, String)> = chapters
+        .iter()
+        .map(|(source, path)| {
+            let markup = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            (source.clone(), markup, name)
+        })
+        .collect();
+    let total = pairs.len();
+    let seen = AtomicUsize::new(0);
+    let tick = || {
+        if stop() {
+            return true;
+        }
+        // check_pairs asks once per chapter, just before checking it
+        let n = seen.fetch_add(1, Ordering::SeqCst);
+        progress(n, total);
+        false
+    };
+    let flagged = gnc::check_pairs(&pairs, entries, Some(tagger), workers, &tick);
+    if let Some(e) = tagger.take_error() {
+        // the model failed: nothing is listed or recorded (Python's dialog says the check failed)
+        out["problem"] = serde_json::Value::String(format!("The glossary name check failed: the NER model failed: {e}"));
+        return out;
+    }
+    let stopped = stop();
+    let mut files: Vec<(String, Vec<gnc::Finding>)> = Vec::new();
+    for (i, result) in &flagged {
+        let (_, markup, name) = &pairs[*i];
+        gnc::record_findings(folder, name, &result.reportable(), markup, false);
+        files.push((name.clone(), result.reportable()));
+    }
+    if !stopped {
+        // chapters that are clean now lose an older record
+        for (_, _, name) in pairs.iter().filter(|(_, _, n)| !files.iter().any(|(f, _)| f == n)) {
+            gnc::record_findings(folder, name, &[], "", false);
+        }
+        if let Ok(titles) = gnc::check_and_fix_titles(folder, entries, false, Some(tagger), &gnc::TITLE_FILES, true) {
+            for (result, _) in titles {
+                files.push((result.output_file.clone(), result.reportable()));
+            }
+        }
+    }
+    progress(total, total);
+    let record = gnc::load_findings(folder);
+    let rows: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(name, findings)| {
+            let recorded = record.get(name).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let items: Vec<serde_json::Value> = findings
+                .iter()
+                .map(|f| {
+                    let row = recorded.iter().find(|r| {
+                        r.get("raw").and_then(|v| v.as_str()) == Some(f.raw.as_str())
+                            && r.get("variants") == Some(&serde_json::json!(f.variants))
+                    });
+                    let mut v = gnc::finding_json(f, "", gnc::STATUS_REVIEW);
+                    if let Some(row) = row {
+                        v["status"] = row.get("status").cloned().unwrap_or_default();
+                        v["snippets"] = row.get("snippets").cloned().unwrap_or_default();
+                    }
+                    v
+                })
+                .collect();
+            serde_json::json!({ "file": name, "findings": items })
+        })
+        .collect();
+    out["files"] = serde_json::Value::Array(rows);
+    out["stopped"] = serde_json::Value::Bool(stopped);
+    out["report"] = serde_json::Value::String(
+        gnc::write_report(folder, None).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+    );
+    out
+}
+
+/// Save the review for the dialog (reopened later, updated by "Apply checked").
+pub fn save_review(folder: &Path, review: &serde_json::Value) {
+    let path = review_path(folder);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(review).unwrap_or_default());
+}
+
+pub fn load_review(folder: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(review_path(folder)).ok()?).ok()
+}
+
+/// A plain file name inside the output folder (never a path out of it).
+pub fn plain_file_name(file: &str) -> bool {
+    !file.is_empty() && Path::new(file).file_name().map(|n| n.to_string_lossy() == file).unwrap_or(false)
+}
+
+/// The dialog's per-finding Preview (Flet `_preview_snippets`): `{translation, source}`, where the
+/// variants are in the output file and the raw name in `source_text` (the source chapter as text);
+/// `source` is `null` for a title file.
+pub fn preview(folder: &Path, item: &serde_json::Value, source_text: &str) -> Result<serde_json::Value> {
+    let file = item.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    if !plain_file_name(file) {
+        return Err(anyhow!("Not a file of this output folder: {file}"));
+    }
+    let finding = gnc::finding_from_json(item).ok_or_else(|| anyhow!("No name to preview"))?;
+    let markup = String::from_utf8_lossy(&std::fs::read(folder.join(file))?).into_owned();
+    let (translation, source) = gnc::preview_snippets(file, &markup, source_text, &finding);
+    Ok(serde_json::json!({ "file": file, "translation": translation, "source": source }))
+}
+
+/// "Apply checked": `items` are `{file, raw, expected, variants, entry_type, kind}`; each file is
+/// backed up once (glossary_name_check_backup/) and its rows count as fixed in the report and the
+/// saved review. Returns `{changed: [{file, replaced}], report}`.
+pub fn apply_checked(folder: &Path, items: &[serde_json::Value]) -> Result<serde_json::Value> {
+    let mut plan: Vec<(String, Vec<gnc::Finding>)> = Vec::new();
+    for item in items {
+        let file = item.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        // only a plain file name inside the output folder
+        if file.is_empty() || Path::new(&file).file_name().map(|n| n.to_string_lossy() != file).unwrap_or(true) {
+            continue;
+        }
+        let Some(f) = gnc::finding_from_json(item) else { continue };
+        match plan.iter_mut().find(|(n, _)| *n == file) {
+            Some((_, list)) => list.push(f),
+            None => plan.push((file, vec![f])),
+        }
+    }
+    let changed = gnc::fix_files(folder, &plan, None)?;
+    if let Some(mut review) = load_review(folder) {
+        if let Some(files) = review.get_mut("files").and_then(|v| v.as_array_mut()) {
+            for entry in files.iter_mut() {
+                let name = entry.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let Some((_, done)) = plan.iter().find(|(n, _)| *n == name && changed.iter().any(|(c, _)| c == n)) else {
+                    continue;
+                };
+                for row in entry.get_mut("findings").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+                    let hit = done.iter().any(|f| {
+                        row.get("raw").and_then(|v| v.as_str()) == Some(f.raw.as_str())
+                            && row.get("variants") == Some(&serde_json::json!(f.variants))
+                    });
+                    if hit {
+                        row["status"] = serde_json::Value::String(gnc::STATUS_FIXED_REVIEWED.into());
+                    }
+                }
+            }
+        }
+        save_review(folder, &review);
+    }
+    Ok(serde_json::json!({
+        "changed": changed.iter().map(|(f, n)| serde_json::json!({ "file": f, "replaced": n })).collect::<Vec<_>>(),
+        "report": gnc::report_path(folder).to_string_lossy(),
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -460,6 +811,8 @@ pub struct NerTagger {
     next: AtomicUsize,
     attention_mask: bool,
     token_type_ids: bool,
+    /// The first failure since the last [`NameTagger::take_error`] (logged by the caller).
+    error: Mutex<Option<String>>,
     cache: EntityCache,
 }
 
@@ -532,6 +885,7 @@ impl NerTagger {
             next: AtomicUsize::new(0),
             attention_mask: names.contains("attention_mask"),
             token_type_ids: names.contains("token_type_ids"),
+            error: Mutex::new(None),
             cache: EntityCache::default(),
         })
     }
@@ -595,13 +949,21 @@ impl NerTagger {
 
 impl NameTagger for NerTagger {
     fn entity_texts(&self, text: &str) -> Vec<String> {
-        match self.entities(text, 0.5) {
-            Ok(found) => found,
-            Err(e) => {
-                tracing::warn!("Glossary name check: NER failed on a text: {e}");
-                Vec::new()
-            }
-        }
+        self.try_entity_texts(text).unwrap_or_default()
+    }
+
+    fn try_entity_texts(&self, text: &str) -> Result<Vec<String>, String> {
+        self.entities(text, 0.5).map_err(|e| {
+            let message = e.to_string();
+            tracing::warn!("Glossary name check: NER failed on a text: {message}");
+            let mut slot = self.error.lock().unwrap_or_else(|p| p.into_inner());
+            slot.get_or_insert_with(|| message.clone());
+            message
+        })
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 }
 
@@ -621,26 +983,21 @@ fn ner_state() -> &'static tokio::sync::Mutex<NerState> {
     C.get_or_init(|| tokio::sync::Mutex::new(NerState::default()))
 }
 
-/// The NER tagger for `workers` chapters at once when "Use Named Entity Recognition model (NER)" is
-/// on and it can run here (downloading ONNX Runtime and the model on first use); `None` means the
-/// capitalization heuristic. Each fallback reason is logged once per process; a failed load is not
-/// tried again until a `retry` call.
+/// The NER tagger for `workers` chapters at once when it can run here (downloading ONNX Runtime and
+/// the model on first use); `None` means no names are checked. Each reason is logged once per
+/// process; a failed load is not tried again until a `retry` call.
 pub async fn resolve_ner(
     data_dir: &Path,
-    use_ner: bool,
     workers: usize,
     log: &(dyn Fn(String) + Sync),
     cancel: &CancellationToken,
     retry: bool,
 ) -> Option<Arc<NerTagger>> {
-    if !use_ner {
-        return None;
-    }
     // parallel chapters wait here for the first load instead of each starting the download
     let mut state = ner_state().lock().await;
     if crate::manga_deps::current_ort_asset().is_none() || data_dir.as_os_str().is_empty() {
         if state.notes.insert("unsupported") {
-            log("ℹ️ Glossary name check: NER is not supported in this build; using the capitalization heuristic".into());
+            log(NER_UNSUPPORTED_LOG.into());
         }
         return None;
     }
@@ -676,9 +1033,7 @@ pub async fn resolve_ner(
                 return None; // the user stopped the download; a later run may download it
             }
             if !state.notes.contains("failed") {
-                log(format!(
-                    "⚠️ Glossary name check: the NER model could not be loaded ({e}); using the capitalization heuristic"
-                ));
+                log(format!("⚠️ Glossary name check: skipped, the NER model could not be loaded ({e})"));
             }
             state.notes.insert("failed");
             None
@@ -743,6 +1098,193 @@ mod tests {
             GlossaryRow { origin: String::new(), ..Default::default() },
         ];
         assert_eq!(layer_names(&rows), "Book glossary + Global Glossary");
+    }
+
+    #[test]
+    fn ner_status_states_and_texts() {
+        assert_eq!(ner_state_of(false, true, true), NER_UNSUPPORTED);
+        assert_eq!(ner_state_of(true, false, false), NER_NO_RUNTIME);
+        assert_eq!(ner_state_of(true, true, false), NER_NO_MODEL);
+        assert_eq!(ner_state_of(true, true, true), NER_READY);
+        assert_eq!(ner_status_text(NER_READY), "NER installed");
+        assert_eq!(ner_status_text(NER_NO_MODEL), "NER model not installed");
+        assert_eq!(ner_status_text(NER_NO_RUNTIME), "NER not installed: ONNX Runtime missing");
+        assert_eq!(ner_status_text(NER_UNSUPPORTED), "NER not available in this build");
+        assert_eq!(
+            no_ner_text(ner_status_text(NER_UNSUPPORTED)),
+            "No names were checked: the named-entity model (NER) cannot run here (NER not available in this build)."
+        );
+    }
+
+    #[test]
+    fn ner_status_lists_runtime_and_model_never_pytorch() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = ner_status(dir.path());
+        assert!(st.items.iter().all(|i| !i.name.to_lowercase().contains("torch")), "{:?}", st.items);
+        let model = st.items.iter().find(|i| i.id == "ner_model").unwrap();
+        assert!(!model.installed);
+        assert_eq!(model.download_bytes, NER_FILES.iter().map(|f| f.3).sum::<u64>());
+        if crate::manga_deps::current_ort_asset().is_some() {
+            assert_eq!(st.state, NER_NO_RUNTIME);
+            assert_eq!(st.text, "NER not installed: ONNX Runtime missing");
+            assert!(st.items.iter().any(|i| i.id == "onnxruntime" && !i.installed && i.download_bytes > 0));
+            assert_eq!(st.download_bytes, st.items.iter().map(|i| i.download_bytes).sum::<u64>());
+        } else {
+            assert_eq!(st.state, NER_UNSUPPORTED);
+        }
+        // the model files in place: nothing left to download for it
+        for (_, local, _, size) in NER_FILES {
+            let path = ner_dir(dir.path()).join(local);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        }
+        let st = ner_status(dir.path());
+        let model = st.items.iter().find(|i| i.id == "ner_model").unwrap();
+        assert!(model.installed && model.download_bytes == 0);
+    }
+
+    struct FakeTagger(Vec<&'static str>);
+    impl NameTagger for FakeTagger {
+        fn entity_texts(&self, text: &str) -> Vec<String> {
+            self.0.iter().filter(|n| text.contains(**n)).map(|n| n.to_string()).collect()
+        }
+    }
+
+    fn walter_book() -> (tempfile::TempDir, Vec<(String, PathBuf)>, gnc::NameEntries) {
+        let dir = tempfile::tempdir().unwrap();
+        let ch = dir.path().join("response_001.html");
+        std::fs::write(&ch, "<p>Walter Argent drew the blade.</p>").unwrap();
+        let clean = dir.path().join("response_002.html");
+        std::fs::write(&clean, "<p>Valter Argent slept.</p>").unwrap();
+        let rows = vec![GlossaryRow {
+            raw: "발터 아르겐트".into(),
+            translated: "Valter Argent".into(),
+            entry_type: "character".into(),
+            origin: String::new(),
+        }];
+        let entries = gnc::build_entries(&rows, &gnc::NameCheckScope::default());
+        let chapters = vec![("발터 아르겐트".to_string(), ch), ("발터 아르겐트".to_string(), clean)];
+        (dir, chapters, entries)
+    }
+
+    #[test]
+    fn folder_review_reports_only_in_review_mode() {
+        let (dir, chapters, entries) = walter_book();
+        let tagger = FakeTagger(vec!["Walter Argent", "Valter Argent"]);
+        let ticks = Mutex::new(Vec::new());
+        let review = review_folder(dir.path(), &chapters, &entries, Some(&tagger), "review", 2, &|| false, &|d, t| {
+            ticks.lock().unwrap().push((d, t))
+        });
+        assert_eq!(review["mode"], "review");
+        let files = review["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["file"], "response_001.html");
+        let f = &files[0]["findings"][0];
+        assert_eq!((f["expected"].as_str(), f["status"].as_str()), (Some("Valter Argent"), Some(gnc::STATUS_REVIEW)));
+        assert_eq!(f["variants"], serde_json::json!(["Walter Argent"]));
+        assert_eq!(f["fixable"], true);
+        assert!(f["snippets"][0][1] == "Walter Argent");
+        assert!(std::fs::read_to_string(&chapters[0].1).unwrap().contains("Walter"));
+        assert!(Path::new(review["report"].as_str().unwrap()).is_file());
+        assert_eq!(ticks.lock().unwrap().last(), Some(&(2, 2)));
+        assert_eq!(review["stopped"], false);
+
+        // "Apply checked" on the saved review: backup, fix, marked fixed
+        save_review(dir.path(), &review);
+        let mut item = f.clone();
+        item["file"] = "response_001.html".into();
+        let done = apply_checked(dir.path(), &[item]).unwrap();
+        assert_eq!(done["changed"][0]["replaced"], 1);
+        assert_eq!(std::fs::read_to_string(&chapters[0].1).unwrap(), "<p>Valter Argent drew the blade.</p>");
+        let backup = dir.path().join(gnc::BACKUP_DIR).join("response_001.html");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "<p>Walter Argent drew the blade.</p>");
+        let saved = load_review(dir.path()).unwrap();
+        assert_eq!(saved["files"][0]["findings"][0]["status"], gnc::STATUS_FIXED_REVIEWED);
+        // a path outside the folder is never touched
+        let outside = serde_json::json!({ "file": "../x.html", "raw": "a", "expected": "B", "variants": ["C"] });
+        assert!(apply_checked(dir.path(), &[outside]).unwrap()["changed"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn folder_review_never_fixes_on_its_own_and_checks_nothing_without_ner() {
+        let (dir, chapters, entries) = walter_book();
+        let none = review_folder(dir.path(), &chapters, &entries, None, "auto", 1, &|| false, &|_, _| {});
+        assert!(none["files"].as_array().unwrap().is_empty());
+        assert!(std::fs::read_to_string(&chapters[0].1).unwrap().contains("Walter"));
+
+        // Auto-fix mode too: only listed, the file waits for "Apply checked"
+        let tagger = FakeTagger(vec!["Walter Argent"]);
+        let review = review_folder(dir.path(), &chapters, &entries, Some(&tagger), "auto", 1, &|| false, &|_, _| {});
+        assert_eq!(review["mode"], "auto");
+        assert_eq!(review["files"][0]["findings"][0]["status"], gnc::STATUS_REVIEW);
+        assert_eq!(std::fs::read_to_string(&chapters[0].1).unwrap(), "<p>Walter Argent drew the blade.</p>");
+        assert!(!dir.path().join(gnc::BACKUP_DIR).exists());
+    }
+
+    #[test]
+    fn a_stopped_folder_review_keeps_what_it_found_and_says_so() {
+        let (dir, mut chapters, entries) = walter_book();
+        let third = dir.path().join("response_003.html");
+        std::fs::write(&third, "<p>Walter Argent left.</p>").unwrap();
+        chapters.push(("발터 아르겐트".to_string(), third));
+        std::fs::write(
+            dir.path().join(gnc::HEADERS_FILE),
+            "Chapter 1:\n  Original: 발터 아르겐트\n  Translated: Walter Argent\n",
+        )
+        .unwrap();
+        let tagger = FakeTagger(vec!["Walter Argent", "Valter Argent"]);
+        // Stop is clicked while the first chapter is checked
+        let clicked = std::sync::atomic::AtomicBool::new(false);
+        let review = review_folder(
+            dir.path(),
+            &chapters,
+            &entries,
+            Some(&tagger),
+            "review",
+            1,
+            &|| clicked.load(Ordering::SeqCst),
+            &|_, _| clicked.store(true, Ordering::SeqCst),
+        );
+        assert_eq!(review["stopped"], true);
+        let files: Vec<&str> = review["files"].as_array().unwrap().iter().filter_map(|f| f["file"].as_str()).collect();
+        assert_eq!(files, vec!["response_001.html"]);
+        // the dialog reads the saved review
+        save_review(dir.path(), &review);
+        assert_eq!(load_review(dir.path()).unwrap()["stopped"], true);
+    }
+
+    #[test]
+    fn preview_shows_the_translation_and_the_source_chapter() {
+        let (dir, _, _) = walter_book();
+        let item = serde_json::json!({
+            "file": "response_001.html", "raw": "발터 아르겐트", "expected": "Valter Argent", "variants": ["Walter Argent"],
+        });
+        let p = preview(dir.path(), &item, "그때 발터 아르겐트가 검을 뽑았다.").unwrap();
+        assert_eq!(p["translation"], serde_json::json!([["", "Walter Argent", " drew the blade."]]));
+        assert_eq!(p["source"], serde_json::json!([["그때 ", "발터 아르겐트", "가 검을 뽑았다."]]));
+        // a title file has no source section
+        std::fs::write(dir.path().join(gnc::HEADERS_FILE), "Chapter 1:\n  Translated: Walter Argent's Oath\n").unwrap();
+        let mut title = item.clone();
+        title["file"] = gnc::HEADERS_FILE.into();
+        let p = preview(dir.path(), &title, "").unwrap();
+        assert!(p["source"].is_null());
+        assert_eq!(p["translation"][0][1], "Walter Argent");
+        // never a file outside the folder
+        let mut outside = item.clone();
+        outside["file"] = "../x.html".into();
+        assert!(preview(dir.path(), &outside, "").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_ner_logs_one_line_when_it_cannot_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let log = |l: String| lines.lock().unwrap().push(l);
+        let cancel = CancellationToken::new();
+        cancel.cancel(); // no download: the load fails at once
+        assert!(resolve_ner(dir.path(), 1, &log, &cancel, false).await.is_none());
+        let got = lines.lock().unwrap().clone();
+        assert!(got.iter().all(|l| !l.contains("heuristic")), "{got:?}");
     }
 
     #[test]
