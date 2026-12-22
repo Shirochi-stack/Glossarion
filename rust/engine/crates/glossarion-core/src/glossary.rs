@@ -1245,7 +1245,7 @@ impl GlossaryStore {
     pub fn book_ids(&self) -> Result<Vec<String>> {
         self.db.with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT DISTINCT book_id FROM glossary_terms ORDER BY book_id",
+                "SELECT DISTINCT book_id FROM glossary_terms WHERE instr(book_id, '::') = 0 ORDER BY book_id",
             )?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))?

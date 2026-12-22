@@ -232,14 +232,14 @@ export const AUTO_PROVIDER_LABEL = "Auto (from model)";
 /** key_pool_service.missing_model_error */
 export const MISSING_MODEL_ERROR = "Please enter a model name";
 
-export function KeyPoolsPanel() {
+export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string }) {
   const { api, modelItems } = useWorkspace(
     useShallow((s) => ({ api: s.api, modelItems: s.modelItems })),
   );
   const { config, setValue } = useSettings();
   const [data, setData] = useState<KeyPoolsView | null>(null);
   const [providers, setProviders] = useState<ProviderManifest[]>([]);
-  const [activePoolId, setActivePoolId] = useState("multi");
+  const [activePoolId, setActivePoolId] = useState(initialPool);
   const [formOpen, setFormOpen] = useState(false);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -641,6 +641,18 @@ export function KeyPoolsPanel() {
                 />
               </div>
             ))}
+            <label
+              className="flex w-full cursor-pointer items-center gap-2 text-fg"
+              title={"Off: a video uses the last answers without asking (the choices beside this one, and the last\noutput and languages picked in the questions)."}
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(config.video_subtitle_ask_again ?? true)}
+                onChange={(e) => setValue("video_subtitle_ask_again", e.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              Ask how to translate videos when a run starts
+            </label>
           </div>
         )}
 

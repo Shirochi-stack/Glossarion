@@ -2486,11 +2486,9 @@ async fn answer_job(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let answer = body
-        .as_ref()
-        .and_then(|Json(v)| v.get("answer").and_then(|b| b.as_bool()))
-        .unwrap_or(true);
-    match st.jobs.answer_question(&id, answer) {
+    // true / false for the glossary, an object for the questions about videos (null: closed)
+    let answer = body.as_ref().and_then(|Json(v)| v.get("answer").cloned()).unwrap_or(json!(true));
+    match st.jobs.answer_question(&id, answer.clone()) {
         Ok(delivered) => {
             Json(json!({ "ok": true, "delivered": delivered, "answer": answer })).into_response()
         }

@@ -1,5 +1,5 @@
-//! Single image and video files as input (PySide6 `image_job.ImageJobMixin._process_image_file` and
-//! the media branch of `translation_pipeline`): each picture or clip goes to the translation model as
+//! Single image files as input (PySide6 `image_job.ImageJobMixin._process_image_file` and the media
+//! branch of `translation_pipeline`; videos: `video_job.rs`): each picture goes to the translation model as
 //! an attachment with the active profile's system prompt (and the glossary), and the answer becomes
 //! `response_NNN_<name>.html` in the book's output folder (or the generated picture / clip, saved as
 //! `response_NNN_<name>.<ext>`).
@@ -11,10 +11,6 @@
 //! Progress is also kept the way PySide6 keeps it, in `translation_progress.json` of the output folder
 //! (`{"images": {sha256: {...}}, "content_hashes": {...}, "version": "1.0"}`), so a finished file is not
 //! sent again and the two apps read each other's folders.
-//!
-//! A video goes as the attachment too (MIME from its first bytes, as PySide6's `send_image`). For a
-//! NanoGPT video model its path, length and size are passed on (`NANOGPT_SOURCE_VIDEO_PATH`): the
-//! length and size come from the downloaded ffmpeg when it is installed, else from the MP4 boxes.
 
 use crate::dispatch::{build_context_rotators, dispatch_completion, DispatchContext};
 use crate::events::EventBus;
@@ -36,8 +32,6 @@ use tokio_util::sync::CancellationToken;
 /// `IMAGE_ATTACHMENT_EXTENSIONS` (the pictures `translation_pipeline` runs through the image job).
 pub const IMAGE_EXTENSIONS: [&str; 14] =
     ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "heif", "avif", "jxl"];
-/// The videos it runs the same way.
-pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "avi", "mkv", "webm"];
 
 const PROGRESS_FILE: &str = "translation_progress.json";
 
@@ -45,19 +39,17 @@ fn ext_of(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
-pub fn is_video_path(path: &Path) -> bool {
-    VIDEO_EXTENSIONS.contains(&ext_of(path).as_str())
+pub fn is_image_path(path: &Path) -> bool {
+    IMAGE_EXTENSIONS.contains(&ext_of(path).as_str())
 }
 
-/// A picture or video file the image job takes.
-pub fn is_media_path(path: &Path) -> bool {
-    let ext = ext_of(path);
-    IMAGE_EXTENSIONS.contains(&ext.as_str()) || VIDEO_EXTENSIONS.contains(&ext.as_str())
-}
-
-/// A book imported from picture / video files: every chapter's source is one.
+/// A book imported from picture files: every chapter's source is one (old books have videos among them).
 pub fn is_media_book(rows: &[ChapterProgress]) -> bool {
-    !rows.is_empty() && rows.iter().all(|r| is_media_path(Path::new(&r.source_href)))
+    let media = |r: &ChapterProgress| {
+        let path = Path::new(&r.source_href);
+        is_image_path(path) || crate::video_job::is_media(path)
+    };
+    !rows.is_empty() && rows.iter().all(media)
 }
 
 /// `response_{index:03}_{base}.html`: the chapter file of the `index`-th (1-based) picked file.
@@ -325,7 +317,6 @@ pub async fn run_book(
     env.log("info", format!("📊 Progress tracking in: {}", output_dir.join(PROGRESS_FILE).display()));
     let model = TSettings::new(env.config).string("model", glossarion_core::taxonomy::DEFAULT_MODEL).trim().to_string();
     let rotators = build_context_rotators(env.config, env.providers, KeyContext::Translation, &model);
-    let ffmpeg = crate::ffmpeg_deps::ffmpeg_path(env.data_dir);
     let total = rows.len();
     let mut rows = rows;
     rows.sort_by_key(|r| r.spine_index);
@@ -337,7 +328,7 @@ pub async fn run_book(
         }
         let path = PathBuf::from(&row.source_href);
         let index = row.spine_index.max(0) as usize + 1;
-        let status = process_file(env, &mut progress, row, &path, index, combined, forced, &output_dir, &model, &rotators, ffmpeg.as_deref()).await;
+        let status = process_file(env, &mut progress, row, &path, index, combined, forced, &output_dir, &model, &rotators).await;
         match status {
             FileOutcome::Done => result.completed += 1,
             FileOutcome::Skipped => result.skipped += 1,
@@ -372,7 +363,6 @@ async fn process_file(
     output_dir: &Path,
     model: &str,
     rotators: &crate::dispatch::ContextRotators,
-    ffmpeg: Option<&Path>,
 ) -> FileOutcome {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let base = base_name(path);
@@ -438,19 +428,6 @@ async fn process_file(
     let max_tokens = s.int("max_output_tokens", 128_000).clamp(1, u32::MAX as i64) as u32;
     let mut settings: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     settings.insert("media_output_dir".into(), output_dir.to_string_lossy().into_owned());
-    if is_video_path(path) {
-        // NANOGPT_SOURCE_VIDEO_PATH: a NanoGPT video model gets the clip's length and size
-        settings.insert("nanogpt_source_video_path".into(), path.to_string_lossy().into_owned());
-        if let Some(bin) = ffmpeg {
-            let (b, p) = (bin.to_path_buf(), path.to_path_buf());
-            if let Ok(Ok(info)) = tokio::task::spawn_blocking(move || crate::ffmpeg_deps::probe(&b, &p, None)).await {
-                let meta = crate::ffmpeg_deps::video_metadata(&info);
-                if !meta.is_empty() {
-                    settings.insert("nanogpt_source_video_meta".into(), Value::Object(meta).to_string());
-                }
-            }
-        }
-    }
     env.log("info", "🌐 Sending image to vision API...");
     env.log("info", format!("   System prompt length: {} chars", system.chars().count()));
     env.log("info", format!("   Temperature: {temperature}"));
@@ -679,11 +656,12 @@ mod tests {
 
     #[test]
     fn media_files_are_recognised() {
-        for f in ["a.PNG", "b.jpeg", "c.webp", "d.gif", "e.mp4", "f.MOV", "g.mkv", "h.webm", "i.avi", "j.jxl"] {
-            assert!(is_media_path(Path::new(f)), "{f}");
+        for f in ["a.PNG", "b.jpeg", "c.webp", "d.gif", "j.jxl"] {
+            assert!(is_image_path(Path::new(f)), "{f}");
         }
-        assert!(!is_media_path(Path::new("a.epub")) && !is_media_path(Path::new("a.html")));
-        assert!(is_video_path(Path::new("x.Mp4")) && !is_video_path(Path::new("x.png")));
+        for f in ["a.epub", "a.html", "e.mp4", "f.MOV"] {
+            assert!(!is_image_path(Path::new(f)), "{f}");
+        }
         assert_eq!(sniff_mime(b"\x89PNG\r\n\x1a\n"), "image/png");
         assert_eq!(sniff_mime(b"\0\0\0\x20ftypisom"), "video/mp4");
         assert_eq!(sniff_mime(b"\0\0\0\x18ftypmp42"), "video/mp4");

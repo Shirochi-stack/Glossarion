@@ -2,11 +2,12 @@ import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useSta
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { AlertCircle, BookMarked, Check, CheckCircle2, Clock, Eye, EyeOff, FileEdit, FolderOpen, Replace, RotateCcw, Save, Search, Sparkles, Star, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import type { ProgressChapter, ProgressFileData, ProgressView, SdlxliffSegment } from "../../lib/api";
-import { revealPath } from "../../lib/platform";
+import type { ProgressChapter, ProgressFileData, ProgressView, SdlxliffSegment, VideoProgress } from "../../lib/api";
+import { isVideoOrAudio, revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { canUpdateEpub } from "../library/UpdateEpub";
+import { VideoPage } from "../video/VideoPage";
 import { SdlxliffReviewModal } from "./SdlxliffReviewModal";
 import { HALGAKOS_ICON, UPDATE_TAB_TITLE, UpdateEpubTab } from "./UpdateEpubTab";
 
@@ -214,7 +215,27 @@ export function ProgressWorkspace() {
       ),
     [books, progressTarget],
   );
-  const activeFolder = progressBook?.output_folder;
+  // A video or audio file has a page of its own (its steps) and one per language (that language's batches).
+  const bookPath = progressBook?.source_path || progressBook?.path || "";
+  const videoPath = isVideoOrAudio(bookPath) ? bookPath : "";
+  const [video, setVideo] = useState<VideoProgress | null>(null);
+  const [videoTab, setVideoTab] = useState("");
+  const [videoVersion, setVideoVersion] = useState(0);
+  useEffect(() => {
+    setVideo(null);
+    setVideoTab("");
+  }, [videoPath]);
+  useEffect(() => {
+    if (!api || !videoPath) return;
+    let current = true;
+    void api.videoProgress(videoPath).then((res) => current && setVideo(res)).catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [api, videoPath, jobState, progressVersion, videoVersion]);
+  const videoLanguages = videoPath ? (video?.stages ?? []).filter((r) => r.kind === "language" && r.book_id) : [];
+  const language = videoLanguages.find((r) => r.book_id === videoTab)?.book_id ?? "";
+  const activeFolder = videoPath ? language : progressBook?.output_folder;
   // "📖 Translation" / "+ Update EPUB" (EPUB books only). The Update EPUB tab builds on first open.
   const [pmTab, setPmTab] = useState<PmTab>("translation");
   const [updateTabOpened, setUpdateTabOpened] = useState(false);
@@ -227,7 +248,7 @@ export function ProgressWorkspace() {
 
   const load = useCallback(
     (clearSelection = false) => {
-      if (!api) return;
+      if (!api || activeFolder === "") return; // a video's own page is open
       const seq = ++loadSeqRef.current;
       void api.progress(activeFolder).then((res) => {
         if (seq !== loadSeqRef.current) return;
@@ -539,7 +560,28 @@ export function ProgressWorkspace() {
           <UpdateEpubTab key={progressBook.id} api={api} book={progressBook} statusLabel={formatChapterStatus} />
         </div>
       )}
-      <div className={tab === "translation" ? "contents" : "hidden"}>
+      {videoPath && (
+        <div role="tablist" aria-label="Video pages" className="flex items-end gap-1 overflow-x-auto border-b border-hairline px-7 pt-2.5">
+          {[["", "🎬 Video"], ...videoLanguages.map((r) => [r.book_id!, r.label])].map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={language === id}
+              onClick={() => setVideoTab(id)}
+              className={`-mb-px shrink-0 rounded-t-[8px] border px-3.5 py-1.5 text-[12.5px] font-medium transition-colors ${
+                language === id
+                  ? "border-hairline border-b-[var(--canvas)] bg-canvas text-fg"
+                  : "border-transparent text-muted hover:text-fg"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      {videoPath && !language && <VideoPage book={videoPath} video={video} onChanged={() => setVideoVersion((n) => n + 1)} />}
+      <div className={tab === "translation" && (!videoPath || language) ? "contents" : "hidden"}>
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-7 py-4">
         <div>
           <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-fg">Progress Manager</h1>

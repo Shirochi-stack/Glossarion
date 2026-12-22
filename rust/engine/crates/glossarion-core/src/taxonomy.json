@@ -20655,6 +20655,28 @@
               "visible_rule": null
             },
             {
+              "key": "video_subtitle_ask_again",
+              "label": "Ask How to Translate Videos",
+              "tooltip": "Asked when a run with a video or audio file starts.\nOff: a video uses the last answers without asking.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "network",
+              "subtab": "Keys & Endpoints",
+              "section": "keys.pools",
+              "group": "Key Pool Toggles & Rotation",
+              "sort_rank": 70,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "fallback_keys",
               "label": "Fallback Keys",
               "tooltip": "",

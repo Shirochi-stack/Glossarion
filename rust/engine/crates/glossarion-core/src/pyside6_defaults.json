@@ -1340,6 +1340,7 @@
     "use_truncation_retry_keys": false,
     "use_tts_keys": false,
     "vertex_ai_location": "global",
+    "video_subtitle_ask_again": true,
     "video_transcribe_backend": "ask",
     "vision_ocr_batch_size": -1,
     "vision_ocr_batch_translation": true,

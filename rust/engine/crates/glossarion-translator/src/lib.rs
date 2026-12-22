@@ -61,6 +61,7 @@ pub mod source_check;
 pub mod source_update;
 pub mod torch_deps;
 pub mod transcription;
+pub mod video_job;
 pub mod video_media;
 pub mod torch_runner;
 pub mod tsettings;

@@ -194,7 +194,8 @@ export interface JobInfo {
   created: number;
   started: number | null;
   finished: number | null;
-  question: { type?: string; path?: string } | null;
+  /** What a "waiting" job asks: the glossary review (`path`), or about its videos (`kind`). */
+  question: ({ type?: string; path?: string; kind?: string } & Record<string, unknown>) | null;
 }
 
 export interface JobsSnapshot {
@@ -2014,6 +2015,15 @@ export class Api {
   answerJob = (jobId: string, answer: unknown) =>
     this.request<{ ok: boolean }>(`/api/jobs/${jobId}/answer`, { method: "POST", body: JSON.stringify({ answer }) });
 
+  /** A video's page of the Progress manager (engine video_routes.rs). */
+  videoProgress = (book: string) => this.request<VideoProgress>(`/api/video/progress?book=${encodeURIComponent(book)}`);
+  videoBackends = () => this.request<{ backends: Array<[string, string]> }>("/api/video/backends");
+  retranslateVideo = (book: string, tag: string) =>
+    this.request<{ ok: boolean }>("/api/video/retranslate", { method: "POST", body: JSON.stringify({ book, tag }) });
+  retranscribeVideo = (book: string, parts: number[]) =>
+    this.request<{ ok: boolean }>("/api/video/retranscribe", { method: "POST", body: JSON.stringify({ book, parts }) });
+  videoOutput = (book: string) => this.request<JobInfo>("/api/video/output", { method: "POST", body: JSON.stringify({ book }) });
+
   logs = (params?: {
     job_id?: string;
     book?: string;
@@ -2256,6 +2266,67 @@ export class Api {
   /** Put the local Halgakos voice first in the Audio / TTS pool (its model downloads when it first speaks). */
   setupLocalVoice = (model = "") =>
     this.request<TtsState>("/api/extras/tts/local-voice", { method: "POST", body: JSON.stringify({ model }) });
+}
+
+/** One step of a video (engine `video_job::stage_rows`). */
+export interface VideoStage {
+  kind: "source" | "part" | "language" | "output";
+  key: string | number;
+  label: string;
+  status: string;
+  text: string;
+  detail: string;
+  /** The file of the step, when it is there. */
+  path?: string;
+  /** A language's own book: its batches. */
+  book_id?: string;
+}
+
+export interface VideoProgress {
+  book_id: string;
+  title: string;
+  folder: string;
+  stages: VideoStage[];
+}
+
+/** "Subtitles found" (engine `video_job::source_question`). */
+export interface VideoSourceQuestion {
+  kind: "video_source";
+  title: string;
+  text: string;
+  /** `choice` null: picture subtitles. */
+  rows: Array<{ label: string; choice: { kind: string; index: number; path: string } | null }>;
+  transcribe: string;
+  selected: { kind: string; index: number; path: string };
+  others: boolean;
+  others_before: string;
+  others_after: string;
+  other_languages: Array<[string, string]>;
+  other_language: string;
+  dont_ask: string;
+}
+
+/** "Video translation" (engine `video_job::options_question`). */
+export interface VideoOptionsQuestion {
+  kind: "video_options";
+  title: string;
+  /** Show the transcription part. */
+  transcribe: boolean;
+  backend_text: string;
+  backends: Array<[string, string]>;
+  backend: string;
+  keys: string;
+  audio_language_text: string;
+  audio_languages: Array<[string, string]>;
+  audio_language: string;
+  output_text: string;
+  output_modes: Array<[string, string]>;
+  output_mode: string;
+  languages_text: string;
+  languages_tip: string;
+  no_language: string;
+  languages: Array<[string, boolean]>;
+  dont_ask: string;
 }
 
 /** A one-time download the engine asks about before it starts (engine download_confirm.rs). */

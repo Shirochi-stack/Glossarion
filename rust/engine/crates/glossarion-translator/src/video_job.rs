@@ -1,0 +1,2004 @@
+//! Video and audio inputs of a translation run: their subtitles (or their speech, transcribed) are translated into
+//! every wanted language by normal subtitle runs, then added to a copy of the file or written beside each other.
+//! Port of `src/video_subtitle_job.py` and `src/subtitle_settings.py`; `tests/fixtures/video_job_cases.json` checks
+//! both.
+//!
+//! * **The run.** `JobEngine::submit_translation_with_options` sends every video and audio book here, whatever the
+//!   output mode says. [`JobEngine::prepare_videos`] asks the two questions once and gets each file's source subtitle,
+//!   [`JobEngine::run_video_book`] runs the subtitle pipeline once per language and then [`write_output`].
+//! * **Languages.** Each output language is a book of its own (`db::LANGUAGE_BOOK_MARK`), so its batches resume, are
+//!   checked and are retranslated like any subtitle's. The names' glossary is the video's; all languages share it.
+//! * **Folders.** `<out>/<name>/source/<name>.srt` (what is translated), `<out>/<name>/<lang>/` (that language's
+//!   workspace), `<out>/<name>/<name>.<lang>.srt` and `<out>/<name>/<name>.translated.mkv`.
+//! * **video_job.json** beside them records the source, each transcription part, each language and the output. A run
+//!   continues from it, and the Progress Manager shows it. The Python apps read and write the same file.
+
+use crate::events::EventBus;
+use crate::runner::{atomic_write, AnswerSlot, JobEngine, JobInfo, JobProgress, PipelineOptions};
+use crate::transcription::{self, AudioRequest, Cue, Transcriber};
+use crate::video_media::{self, language_code, FfmpegTools, MediaInfo, MuxTrack, SubtitleSource};
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::Utc;
+use futures::StreamExt;
+use glossarion_core::book_formats;
+use glossarion_core::config::ConfigStore;
+use glossarion_core::db::{language_book_parts, BookRecord, LANGUAGE_BOOK_MARK};
+use glossarion_core::glossary::NewGlossaryTerm;
+use glossarion_core::progress::ChapterProgress;
+use glossarion_providers::local_models::{SttStop, STT_BACKEND_KEY};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio_util::sync::CancellationToken;
+
+pub const RECORD_NAME: &str = "video_job.json";
+pub const SOURCE_FOLDER: &str = "source";
+
+const NO_RECORD: &str = "This video has not been translated yet.";
+const NO_LANGUAGE_DONE: &str = "No language is finished yet.";
+const CLOSED: &str = "⏹️ Translation not started: the video questions were closed.";
+const STOPPED: &str = "⏹️ Stopped. The next run continues from here.";
+
+/// `source.state` and what the Progress manager calls it.
+const SOURCE_STATES: &[(&str, &str)] = &[
+    ("copied", "Copied"),
+    ("extracted", "Taken from the file"),
+    ("transcribed", "Transcribed"),
+    ("pending", "Pending"),
+    ("failed", "Failed"),
+];
+const STATUS_LABELS: &[(&str, &str)] = &[
+    ("pending", "Pending"),
+    ("in progress", "In progress"),
+    ("done", "Done"),
+    ("failed", "Failed"),
+    ("muxed", "Video written"),
+    ("files written", "Files written"),
+];
+
+fn label_of(table: &[(&str, &str)], key: &str) -> String {
+    table.iter().find(|(k, _)| *k == key).map(|(_, l)| l.to_string()).unwrap_or_else(|| key.to_string())
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn stem_of(path: &Path) -> String {
+    path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The extension in lower case with its dot.
+fn extension_of(path: &Path) -> String {
+    path.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default()
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// A video or audio file, by its extension.
+pub fn is_media(path: &Path) -> bool {
+    let extension = extension_of(path);
+    video_media::VIDEO_EXTENSIONS.iter().chain(video_media::AUDIO_EXTENSIONS).any(|e| *e == extension)
+}
+
+/// A book of one video or audio file (an old book of several pictures and videos is still the image job's).
+pub fn is_video_book(book: &BookRecord, chapters: usize) -> bool {
+    language_book_parts(&book.id).is_none() && chapters <= 1 && is_media(Path::new(&book.source_path))
+}
+
+/// The library row of a video: its one "chapter".
+pub fn import_row(book_id: &str, path: &Path) -> ChapterProgress {
+    row(book_id, 0, stem_of(path), name_of(path), path.to_string_lossy().into_owned(), String::new())
+}
+
+fn row(book_id: &str, index: usize, title: String, subtitle: String, source: String, output: String) -> ChapterProgress {
+    ChapterProgress {
+        book_id: book_id.to_string(),
+        key: (index + 1).to_string(),
+        spine_index: index as i64,
+        title,
+        subtitle,
+        source_href: source,
+        output_file: output,
+        status: "pending".into(),
+        previous_status: String::new(),
+        model: String::new(),
+        key_identifier: String::new(),
+        chunks: 1,
+        qa_failed: false,
+        qa_issues: Vec::new(),
+        qa_issue_previews: Vec::new(),
+        content_hash: String::new(),
+        refinement_status: String::new(),
+        refinement_model: String::new(),
+        refined_at: None,
+        refinement_error: String::new(),
+        unrefined_backup_file: String::new(),
+        qa_ignored: false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings and the two questions
+// ---------------------------------------------------------------------------------------------
+
+pub const SOURCES: &[(&str, &str)] =
+    &[("ask", "Ask me"), ("existing", "Use the video's subtitles"), ("transcribe", "Transcribe the audio")];
+pub const OUTPUT_MODES: &[(&str, &str)] =
+    &[("mux", "Video with translated subtitles added (no re-encode)"), ("files", "Subtitle files only")];
+pub const CONTAINERS: &[(&str, &str)] = &[("same", "Same as input"), ("mkv", "MKV")];
+
+/// The languages every app offers (`language_options.TARGET_LANGUAGES`).
+#[rustfmt::skip]
+pub const TARGET_LANGUAGES: &[&str] = &[
+    "English", "Spanish", "French", "German", "Italian", "Portuguese", "Russian", "Arabic", "Hindi", "Bengali",
+    "Urdu", "Marathi", "Punjabi", "Gujarati", "Tamil", "Telugu", "Kannada", "Malayalam", "Nepali", "Sinhala",
+    "Chinese", "Chinese (Simplified)", "Chinese (Traditional)", "Japanese", "Korean", "Turkish", "Azerbaijani",
+    "Kazakh", "Uzbek", "Vietnamese", "Bahasa Indonesia", "Malay", "Filipino", "Thai", "Burmese", "Khmer", "Lao",
+    "Dutch", "Polish", "Ukrainian", "Persian", "Hebrew", "Greek", "Romanian", "Swedish", "Czech", "Catalan",
+    "Bulgarian", "Croatian", "Serbian", "Slovak", "Slovenian", "Hungarian", "Danish", "Finnish", "Norwegian",
+    "Swahili", "Afrikaans", "Amharic", "Hausa", "Yoruba", "Zulu",
+];
+
+/// The video settings (`video_subtitle_*`, `video_output_*`). `source` / `backend` may be "ask" (nothing picked yet);
+/// `languages` is never empty.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct VideoSettings {
+    pub source: String,
+    pub source_language: String,
+    pub backend: String,
+    pub output_mode: String,
+    pub container: String,
+    pub languages: Vec<String>,
+    pub ask_again: bool,
+}
+
+impl VideoSettings {
+    pub fn load(cfg: &ConfigStore) -> VideoSettings {
+        let word = |key: &str| cfg.get_str(key).unwrap_or_default().trim().to_string();
+        let choice = |key: &str, choices: &[&str], default: &str| {
+            let value = word(key).to_lowercase();
+            if choices.contains(&value.as_str()) { value } else { default.to_string() }
+        };
+        let keys = |table: &[(&'static str, &str)]| table.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        let mut languages: Vec<String> = Vec::new();
+        if let Ok(Some(Value::Array(names))) = cfg.get("video_output_languages") {
+            for name in names.iter().filter_map(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
+                if !languages.iter().any(|l| l == name) {
+                    languages.push(name.to_string());
+                }
+            }
+        }
+        if languages.is_empty() {
+            let main = word("output_language");
+            languages.push(if main.is_empty() { "English".into() } else { main });
+        }
+        let code = language_code(&word("video_subtitle_source_language"));
+        VideoSettings {
+            source: choice("video_subtitle_source", &keys(SOURCES), "ask"),
+            source_language: if code.is_empty() { "auto" } else { code }.into(),
+            backend: choice(STT_BACKEND_KEY, &["local", "api"], "ask"),
+            output_mode: choice("video_output_mode", &keys(OUTPUT_MODES), "mux"),
+            container: choice("video_output_container", &keys(CONTAINERS), "same"),
+            languages,
+            ask_again: cfg.get_bool_any(&["video_subtitle_ask_again"], true),
+        }
+    }
+}
+
+/// What is translated. `kind`: `track` (`index`: the stream's number in the file), `file` (`path`) or `transcribe`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SourceChoice {
+    pub kind: String,
+    pub index: i64,
+    pub path: String,
+}
+
+impl SourceChoice {
+    pub fn transcribe() -> Self {
+        SourceChoice { kind: "transcribe".into(), index: -1, path: String::new() }
+    }
+
+    fn of(source: Option<&SubtitleSource>) -> Self {
+        match source {
+            None => Self::transcribe(),
+            Some(s) => match (&s.stream, &s.path) {
+                (Some(stream), _) => SourceChoice { kind: "track".into(), index: stream.index as i64, path: String::new() },
+                (None, path) => SourceChoice {
+                    kind: "file".into(),
+                    index: -1,
+                    path: path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                },
+            },
+        }
+    }
+
+    fn from_record(value: &Value) -> Self {
+        let kind = text(value, "kind");
+        SourceChoice {
+            kind: if kind.is_empty() { "transcribe" } else { kind }.into(),
+            index: value.get("index").and_then(Value::as_i64).unwrap_or(-1),
+            path: text(value, "path").into(),
+        }
+    }
+
+    fn transcribes(&self) -> bool {
+        self.kind == "transcribe"
+    }
+}
+
+fn codec_name(codec: &str) -> String {
+    let known = match codec {
+        "subrip" | "srt" => "SRT",
+        "ass" => "ASS",
+        "ssa" => "SSA",
+        "webvtt" => "VTT",
+        "mov_text" => "MP4 text",
+        "text" => "text",
+        "hdmv_pgs_subtitle" => "PGS",
+        "dvd_subtitle" => "VobSub",
+        "dvb_subtitle" => "DVB",
+        "xsub" => "XSUB",
+        "" => "unknown format",
+        other => return other.to_uppercase(),
+    };
+    known.into()
+}
+
+fn language_name(code: &str) -> &'static str {
+    let code = language_code(code);
+    video_media::LANGUAGES.iter().find(|l| !code.is_empty() && l.0 == code).map(|l| l.2).unwrap_or("")
+}
+
+/// `(label, choice)`; a picture track has no choice.
+fn source_rows(info: &MediaInfo, sidecars: &[SubtitleSource]) -> Vec<(String, Option<SourceChoice>)> {
+    let mut out = Vec::new();
+    for stream in info.subtitles() {
+        let name = language_name(&stream.language);
+        let mut parts = vec![
+            format!("Track {}", stream.index),
+            if name.is_empty() { "unknown language" } else { name }.to_string(),
+            codec_name(&stream.codec),
+        ];
+        if !stream.is_text() {
+            out.push((format!("{} (picture subtitles, can't be read as text)", parts.join(" · ")), None));
+            continue;
+        }
+        if !stream.title.is_empty() {
+            parts.push(format!("\"{}\"", stream.title));
+        }
+        let notes: Vec<&str> = ["default", "forced"].into_iter().filter(|f| stream.has(f)).collect();
+        let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
+        let choice = SourceChoice { kind: "track".into(), index: stream.index as i64, path: String::new() };
+        out.push((parts.join(" · ") + &notes, Some(choice)));
+    }
+    for source in sidecars {
+        let name = source.path.as_deref().map(name_of).unwrap_or_default();
+        out.push((format!("{name} (file next to the video)"), Some(SourceChoice::of(Some(source)))));
+    }
+    out
+}
+
+/// The choice when nobody is asked: the subtitles in the wanted language when there are any (a track without a
+/// language counts as that language only when no other does), otherwise the audio.
+fn automatic_choice(info: &MediaInfo, sidecars: &[SubtitleSource], source: &str, source_language: &str) -> SourceChoice {
+    if source == "transcribe" {
+        return SourceChoice::transcribe();
+    }
+    let mut sources = video_media::subtitle_sources(info, sidecars.to_vec());
+    let want = language_code(source_language);
+    if !want.is_empty() {
+        let known: Vec<_> = sources.iter().filter(|s| s.language == want).cloned().collect();
+        sources = if known.is_empty() { sources.into_iter().filter(|s| s.language.is_empty()).collect() } else { known };
+    }
+    let mut picked = video_media::pick_subtitle(&sources, want);
+    if picked.is_none() && info.audio().is_empty() {
+        picked = sources.first(); // nothing to transcribe: forced or signs subtitles are all there is
+    }
+    SourceChoice::of(picked)
+}
+
+type Video<'a> = (&'a MediaInfo, &'a [SubtitleSource]);
+
+/// "Subtitles found": which video it is about (the first one with usable subtitles) and the question for the app.
+fn source_question(videos: &[Video], settings: &VideoSettings) -> Option<(usize, Value)> {
+    let usable = |(info, sidecars): &Video| video_media::subtitle_sources(info, sidecars.to_vec());
+    let at = videos.iter().position(|v| !usable(v).is_empty())?;
+    let (info, sidecars) = videos[at];
+    let mut codes: Vec<String> = videos.iter().flat_map(usable).map(|s| s.language).filter(|l| !l.is_empty()).collect();
+    if settings.source_language != "auto" {
+        codes.push(settings.source_language.clone());
+    }
+    codes.sort_by_key(|c| language_name(c));
+    codes.dedup();
+    let mut languages = vec![json!(["auto", "any language"])];
+    languages.extend(codes.iter().map(|c| json!([c, language_name(c)])));
+    let name = name_of(&info.path);
+    let rows: Vec<Value> =
+        source_rows(info, sidecars).into_iter().map(|(label, choice)| json!({"label": label, "choice": choice})).collect();
+    let question = json!({
+        "kind": "video_source",
+        "title": "Subtitles found",
+        "name": name,
+        "text": format!("{name} already has subtitles. What should Glossarion translate?"),
+        "rows": rows,
+        "transcribe": "Transcribe the audio instead",
+        "selected": automatic_choice(info, sidecars, &settings.source, &settings.source_language),
+        "others": videos.len() > 1,
+        "others_before": "For the other videos: use the subtitle track in",
+        "others_after": "when there is one, otherwise transcribe.",
+        "other_languages": languages,
+        "other_language": settings.source_language,
+        "dont_ask": DONT_ASK,
+    });
+    Some((at, question))
+}
+
+const DONT_ASK: &str = "Don't ask again (change it in Transcription Keys)";
+
+/// The first enabled API entry of the Transcription keys.
+fn first_api_entry(cfg: &ConfigStore) -> String {
+    let Ok(Some(Value::Array(keys))) = cfg.get(transcription::KEYS) else { return String::new() };
+    keys.iter()
+        .filter(|k| k.is_object() && !transcription::is_local_entry(k))
+        .find(|k| k.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .map(|k| transcription::entry_model(text(k, "provider"), text(k, "model")))
+        .unwrap_or_default()
+}
+
+/// The transcription choices of "Video translation".
+pub fn backend_choices(cfg: &ConfigStore) -> Value {
+    let entry = first_api_entry(cfg);
+    let entry = if entry.is_empty() { "no API entry yet" } else { &entry };
+    json!([
+        ["local", "On this computer: free (KoboldCpp + Whisper)"],
+        ["api", format!("With an API key (Transcription Keys): {entry}")],
+    ])
+}
+
+/// "Video translation". `transcribe`: false hides its first part.
+fn options_question(cfg: &ConfigStore, settings: &VideoSettings, transcribe: bool) -> Value {
+    let main = cfg.get_str("output_language").unwrap_or_default().trim().to_string();
+    let mut ticked = settings.languages.clone();
+    if !main.is_empty() && !ticked.contains(&main) {
+        ticked.insert(0, main);
+    }
+    let mut languages: Vec<Value> = ticked.iter().map(|n| json!([n, true])).collect();
+    languages.extend(TARGET_LANGUAGES.iter().filter(|n| !ticked.iter().any(|t| t == *n)).map(|n| json!([n, false])));
+    let mut spoken: Vec<_> = video_media::LANGUAGES.iter().map(|l| (l.0, l.2)).collect();
+    spoken.sort_by_key(|l| l.1);
+    let mut audio_languages = vec![json!(["auto", "Auto-detect"])];
+    audio_languages.extend(spoken.iter().map(|(code, name)| json!([code, name])));
+    json!({
+        "kind": "video_options",
+        "title": "Video translation",
+        "transcribe": transcribe,
+        "backend_text": "How should the audio be transcribed?",
+        "backends": backend_choices(cfg),
+        "backend": if settings.backend == "api" { "api" } else { "local" },
+        "keys": "🔑 Transcription Keys",
+        "audio_language_text": "Audio language:",
+        "audio_languages": audio_languages,
+        "audio_language": settings.source_language,
+        "output_text": "What should Glossarion make?",
+        "output_modes": OUTPUT_MODES,
+        "output_mode": settings.output_mode,
+        "languages_text": "Translate into:",
+        "languages_tip": "Drag to change the order. The first one is the default track.",
+        "no_language": "Tick at least one language.",
+        "languages": languages,
+        "dont_ask": DONT_ASK,
+    })
+}
+
+struct SourceAnswer {
+    choice: SourceChoice,
+    other_language: String,
+    dont_ask: bool,
+}
+
+struct OptionsAnswer {
+    backend: String,
+    audio_language: String,
+    output_mode: String,
+    languages: Vec<String>,
+    dont_ask: bool,
+}
+
+/// None when the question was closed.
+fn source_answer(value: &Value) -> Option<SourceAnswer> {
+    value.is_object().then(|| SourceAnswer {
+        choice: SourceChoice::from_record(&value["choice"]),
+        other_language: match language_code(text(value, "other_language")) {
+            "" => "auto".into(),
+            code => code.into(),
+        },
+        dont_ask: value["dont_ask"].as_bool().unwrap_or(false),
+    })
+}
+
+fn options_answer(value: &Value) -> Option<OptionsAnswer> {
+    let languages: Vec<String> = rows(value, "languages").iter().filter_map(Value::as_str).map(String::from).collect();
+    (!languages.is_empty()).then(|| OptionsAnswer {
+        backend: if text(value, "backend") == "api" { "api" } else { "local" }.into(),
+        audio_language: match language_code(text(value, "audio_language")) {
+            "" => "auto".into(),
+            code => code.into(),
+        },
+        output_mode: if text(value, "output_mode") == "files" { "files" } else { "mux" }.into(),
+        languages,
+        dont_ask: value["dont_ask"].as_bool().unwrap_or(false),
+    })
+}
+
+/// The run's settings after the questions, and the config keys that keep the answers for the next run.
+fn answered(
+    settings: &VideoSettings,
+    source: Option<&SourceAnswer>,
+    options: &OptionsAnswer,
+    transcribe: bool,
+) -> (VideoSettings, Map<String, Value>) {
+    let mut result = settings.clone();
+    let mut changed = Map::new();
+    let mut keep = |key: &str, value: Value| changed.insert(key.to_string(), value);
+    result.output_mode = options.output_mode.clone();
+    result.languages = options.languages.clone();
+    keep("video_output_mode", json!(options.output_mode));
+    keep("video_output_languages", json!(options.languages));
+    if let Some(source) = source {
+        result.source = if source.choice.transcribes() { "transcribe" } else { "existing" }.into();
+        result.source_language = source.other_language.clone();
+        keep("video_subtitle_source", json!(result.source));
+    }
+    if transcribe {
+        result.backend = options.backend.clone();
+        result.source_language = options.audio_language.clone();
+        keep(STT_BACKEND_KEY, json!(options.backend));
+    }
+    if source.is_some() || transcribe {
+        keep("video_subtitle_source_language", json!(result.source_language));
+    }
+    if options.dont_ask || source.is_some_and(|s| s.dont_ask) {
+        result.ask_again = false;
+        keep("video_subtitle_ask_again", json!(false));
+    }
+    (result, changed)
+}
+
+fn regex<'a>(cell: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
+}
+
+/// The language in file and folder names: `en`, `zh-Hans` for "Chinese (Simplified)", `pt-BR`.
+pub fn language_tag(name: &str) -> String {
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = name.to_lowercase();
+    let words: Vec<&str> = regex(&WORD, r"\w+").find_iter(&lower).map(|m| m.as_str()).collect();
+    let code = language_code(&name);
+    let Some(known) = video_media::LANGUAGES.iter().find(|l| !code.is_empty() && l.0 == code) else {
+        return if words.is_empty() { "und".into() } else { words.join("-") };
+    };
+    if regex(&TAG, r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})+$").is_match(&name) {
+        return name;
+    }
+    let plain = |word: &str| word == known.0 || word == known.1 || word == known.2.to_lowercase() || known.3.contains(&word);
+    let mut tag = code.to_string();
+    if !plain(&lower) {
+        for word in words.into_iter().filter(|w| !plain(w)) {
+            tag.push('-');
+            tag.push_str(match word {
+                "simplified" => "Hans",
+                "traditional" => "Hant",
+                "brazil" | "brazilian" => "BR",
+                other => other,
+            });
+        }
+    }
+    tag
+}
+
+// ---------------------------------------------------------------------------------------------
+// video_job.json
+// ---------------------------------------------------------------------------------------------
+
+pub fn record_path(folder: &Path) -> PathBuf {
+    folder.join(RECORD_NAME)
+}
+
+pub fn load_record(folder: &Path) -> Option<Value> {
+    let record: Value = serde_json::from_slice(&std::fs::read(record_path(folder)).ok()?).ok()?;
+    record.get("source").is_some_and(Value::is_object).then_some(record)
+}
+
+/// Apply `change` to the record on disk and save it whole.
+fn change_record(folder: &Path, change: impl FnOnce(&mut Value)) -> Result<Value> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut record = load_record(folder).unwrap_or_else(|| json!({}));
+    change(&mut record);
+    std::fs::create_dir_all(folder)?;
+    atomic_write(&record_path(folder), serde_json::to_vec_pretty(&record)?)?;
+    Ok(record)
+}
+
+/// The subtitle file that is translated, "" while there is none.
+fn source_path(folder: &Path, record: &Value) -> Option<PathBuf> {
+    let name = text(&record["source"], "file");
+    (!name.is_empty()).then(|| folder.join(SOURCE_FOLDER).join(name))
+}
+
+fn language_entry<'a>(record: &'a Value, tag: &str) -> Option<&'a Value> {
+    rows(record, "languages").iter().find(|e| text(e, "tag") == tag)
+}
+
+fn change_language(folder: &Path, tag: &str, values: Value) -> Result<Value> {
+    change_record(folder, |record| {
+        let entry = record["languages"].as_array_mut().and_then(|l| l.iter_mut().find(|e| text(e, "tag") == tag));
+        if let (Some(Value::Object(entry)), Value::Object(values)) = (entry, values) {
+            entry.extend(values);
+        }
+    })
+}
+
+fn languages_pending(record: &mut Value, tag: Option<&str>) {
+    for entry in record["languages"].as_array_mut().into_iter().flatten() {
+        if tag.map_or(true, |t| text(entry, "tag") == t) {
+            entry["status"] = json!("pending");
+        }
+    }
+    if record["output"].is_object() {
+        record["output"]["status"] = json!("pending");
+    }
+}
+
+fn file_identity(path: &Path) -> Result<Value> {
+    let meta = std::fs::metadata(path).with_context(|| path.display().to_string())?;
+    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Ok(json!({"size": meta.len(), "modified": modified}))
+}
+
+/// The record a run starts with. The one of an earlier run is continued: its transcription and source are kept when
+/// the file and what to translate of it are the same, a language's status when the language is still wanted.
+fn begin(folder: &Path, video: &Path, choice: &SourceChoice, settings: &VideoSettings) -> Result<Value> {
+    let identity = file_identity(video)?;
+    let choice_record = json!(choice);
+    change_record(folder, |record| {
+        let source = record["source"].clone();
+        let same = record["file"] == identity
+            && source["choice"] == choice_record
+            && (!choice.transcribes() || text(&source, "asked_language") == settings.source_language);
+        if !same {
+            record["source"] = json!({
+                "state": "pending", "choice": choice_record, "language": "", "asked_language": settings.source_language,
+                "file": text(&source, "file"), "hash": text(&source, "hash"),
+            });
+            record["parts"] = json!([]);
+        }
+        let mut languages: Vec<Value> = Vec::new();
+        for name in &settings.languages {
+            let tag = language_tag(name);
+            if languages.iter().all(|e| text(e, "tag") != tag) {
+                let mut entry =
+                    language_entry(record, &tag).cloned().unwrap_or_else(|| json!({"tag": tag, "status": "pending", "file": ""}));
+                entry["name"] = json!(name);
+                languages.push(entry);
+            }
+        }
+        record["version"] = json!(1);
+        record["video"] = json!(video.to_string_lossy());
+        record["file"] = identity;
+        record["languages"] = json!(languages);
+        let output = record["output"].clone();
+        if text(&output, "mode") != settings.output_mode || text(&output, "container") != settings.container {
+            record["output"] = json!({"status": "pending", "file": text(&output, "file")});
+        }
+        record["output"]["mode"] = json!(settings.output_mode);
+        record["output"]["container"] = json!(settings.container);
+    })
+}
+
+fn file_hash(path: &Path) -> Result<String> {
+    Ok(Sha256::digest(std::fs::read(path)?).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `path` (in the source folder) is what gets translated now; when its text changed, every language and the output
+/// are pending again (the finished batches that still match are kept, see `language_book`).
+fn keep_source(folder: &Path, path: PathBuf, state: &str, language: &str) -> Result<PathBuf> {
+    let (digest, name) = (file_hash(&path)?, name_of(&path));
+    for other in std::fs::read_dir(folder.join(SOURCE_FOLDER))?.flatten().map(|e| e.path()) {
+        if name_of(&other) != name && video_media::SUBTITLE_EXTENSIONS.contains(&extension_of(&other).as_str()) {
+            std::fs::remove_file(&other)?;
+        }
+    }
+    change_record(folder, |record| {
+        if text(&record["source"], "hash") != digest {
+            languages_pending(record, None);
+        }
+        for (key, value) in [("state", state), ("file", &name), ("hash", &digest), ("language", language), ("error", "")] {
+            record["source"][key] = json!(value);
+        }
+    })?;
+    Ok(path)
+}
+
+/// The source subtitle of an earlier run, when it is still there unchanged.
+fn ready_source(folder: &Path, record: &Value) -> Option<PathBuf> {
+    let path = source_path(folder, record)?;
+    let source = &record["source"];
+    (matches!(text(source, "state"), "copied" | "extracted" | "transcribed")
+        && path.is_file()
+        && file_hash(&path).is_ok_and(|h| h == text(source, "hash")))
+    .then_some(path)
+}
+
+/// Take the chosen track or file (`copied` / `extracted`); transcribing is `JobEngine::transcribe_video`.
+fn existing_source(
+    folder: &Path,
+    info: &MediaInfo,
+    sidecars: &[SubtitleSource],
+    choice: &SourceChoice,
+    tools: &FfmpegTools,
+    cancel: &CancellationToken,
+) -> Result<PathBuf> {
+    let target = folder.join(SOURCE_FOLDER).join(stem_of(&info.path));
+    std::fs::create_dir_all(folder.join(SOURCE_FOLDER))?;
+    if choice.kind == "track" {
+        let subtitles = info.subtitles();
+        let stream = subtitles
+            .iter()
+            .find(|s| s.index as i64 == choice.index)
+            .ok_or_else(|| anyhow!("{} has no track {} any more.", name_of(&info.path), choice.index))?;
+        let path = tools.extract_subtitle(info, stream, &target, Some(cancel))?;
+        return keep_source(folder, path, "extracted", &stream.language);
+    }
+    let key = |p: &Path| crate::glossary_files::normalize_key(&p.to_string_lossy());
+    let wanted = Path::new(&choice.path);
+    let sidecar = sidecars
+        .iter()
+        .find(|s| s.path.as_deref().is_some_and(|p| key(p) == key(wanted)))
+        .ok_or_else(|| anyhow!("{} is not beside the video any more.", name_of(wanted)))?;
+    let from = sidecar.path.clone().unwrap_or_default();
+    let path = PathBuf::from(format!("{}{}", target.to_string_lossy(), extension_of(&from)));
+    std::fs::copy(&from, &path)?;
+    keep_source(folder, path, "copied", &sidecar.language)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transcription
+// ---------------------------------------------------------------------------------------------
+
+fn seconds(part: &Value, key: &str) -> f64 {
+    part.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+/// The record's parts, planned on the first run. An unfinished part that is too long for the service used now is cut
+/// again; finished ones stay.
+fn plan_parts(
+    record: &Value,
+    duration: f64,
+    max_seconds: f64,
+    silences: impl FnOnce() -> Result<Vec<(f64, f64)>>,
+) -> Result<Vec<Value>> {
+    let done = |p: &Value| text(p, "status") == "done";
+    let mut old: Vec<Value> =
+        rows(record, "parts").iter().filter(|p| seconds(p, "end") > seconds(p, "start")).cloned().collect();
+    if !old.is_empty() && old.iter().all(|p| done(p) || seconds(p, "end") - seconds(p, "start") <= max_seconds + 0.001) {
+        return Ok(old);
+    }
+    let silences = if duration > max_seconds { silences()? } else { Vec::new() };
+    if old.is_empty() {
+        old = vec![json!({"start": 0.0, "end": duration, "status": "pending"})];
+    }
+    let mut parts = Vec::new();
+    for part in old {
+        if done(&part) {
+            parts.push(part);
+            continue;
+        }
+        let (start, end) = (seconds(&part, "start"), seconds(&part, "end"));
+        let inside: Vec<(f64, f64)> = silences
+            .iter()
+            .filter(|(a, b)| *b > start && *a < end)
+            .map(|(a, b)| (a.max(start) - start, b.min(end) - start))
+            .collect();
+        parts.extend(
+            video_media::plan_parts(end - start, &inside, max_seconds)
+                .into_iter()
+                .map(|cut| json!({"start": start + cut.start, "end": start + cut.end, "status": "pending"})),
+        );
+    }
+    Ok(parts)
+}
+
+fn part_cues(part: &Value) -> Vec<Cue> {
+    rows(part, "cues")
+        .iter()
+        .map(|c| Cue {
+            start: c[0].as_i64().unwrap_or(0),
+            end: c[1].as_i64().unwrap_or(0),
+            text: c[2].as_str().unwrap_or("").to_string(),
+        })
+        .collect()
+}
+
+/// The transcript of the finished parts: the source subtitle, and a copy beside the results.
+fn write_transcript(folder: &Path, info: &MediaInfo, language: &str, log: &dyn Fn(&str, String)) -> Result<PathBuf> {
+    let record = load_record(folder).unwrap_or_default();
+    let parts: Vec<_> = rows(&record, "parts")
+        .iter()
+        .map(|p| (seconds(p, "start"), Some(seconds(p, "end")), part_cues(p)))
+        .collect();
+    let cues = transcription::split_cues(transcription::merge_parts(&parts));
+    if cues.is_empty() {
+        bail!("No speech was found in {}.", name_of(&info.path));
+    }
+    let stem = stem_of(&info.path);
+    let path = folder.join(SOURCE_FOLDER).join(format!("{stem}.srt"));
+    std::fs::create_dir_all(folder.join(SOURCE_FOLDER))?;
+    atomic_write(&path, transcription::to_srt(&cues))?;
+    let asked = language_code(language);
+    let spoken = if asked.is_empty() {
+        video_media::pick_audio(info, language).map(|s| s.language.clone()).unwrap_or_default()
+    } else {
+        asked.to_string()
+    };
+    let own = !spoken.is_empty() && language_entry(&record, &spoken).is_none();
+    let transcript = format!("{stem}.{}.srt", if own { &spoken } else { "original" });
+    std::fs::copy(&path, folder.join(&transcript))?;
+    log("info", format!("📝 Transcript: {} subtitles in {transcript}", cues.len()));
+    keep_source(folder, path, "transcribed", &spoken)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The output
+// ---------------------------------------------------------------------------------------------
+
+fn clock(hours: &str, minutes: &str, seconds: &str, fraction: &str) -> i64 {
+    let n = |s: &str| s.parse::<i64>().unwrap_or(0);
+    let thousandths: String = format!("{fraction:0<3}").chars().take(3).collect();
+    ((n(hours) * 60 + n(minutes)) * 60 + n(seconds)) * 1000 + n(&thousandths)
+}
+
+/// An `.lrc` or `.sbv` file as SRT: the formats a video can't hold. A lyric line lasts until the next one, at most
+/// seven seconds.
+pub fn lyrics_to_srt(content: &str, extension: &str) -> String {
+    static SBV: OnceLock<Regex> = OnceLock::new();
+    static OFFSET: OnceLock<Regex> = OnceLock::new();
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    static STAMP: OnceLock<Regex> = OnceLock::new();
+    static BLANK: OnceLock<Regex> = OnceLock::new();
+    let mut cues = Vec::new();
+    if extension == ".sbv" {
+        let cue = regex(&SBV, r"^\s*(\d+):(\d+):(\d+)[.,](\d+)\s*,\s*(\d+):(\d+):(\d+)[.,](\d+)\s*$");
+        for block in regex(&BLANK, r"\n\s*\n").split(&content.replace("\r\n", "\n")) {
+            let lines: Vec<&str> = block.split('\n').filter(|l| !l.trim().is_empty()).collect();
+            if let (Some(m), true) = (lines.first().and_then(|l| cue.captures(l)), lines.len() > 1) {
+                cues.push(Cue {
+                    start: clock(&m[1], &m[2], &m[3], &m[4]),
+                    end: clock(&m[5], &m[6], &m[7], &m[8]),
+                    text: lines[1..].join("\n"),
+                });
+            }
+        }
+        return transcription::to_srt(&cues);
+    }
+    let shift = regex(&OFFSET, r"(?im)^\[offset:\s*([+-]?\d+)\s*\]")
+        .captures(content)
+        .and_then(|m| m[1].trim_start_matches('+').parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut timed: Vec<(i64, String)> = Vec::new();
+    for line in content.lines() {
+        let Some(m) = regex(&LINE, r"^((?:\[\d+:\d+(?:[.:]\d+)?\])+)(.*)$").captures(line.trim()) else { continue };
+        for stamp in regex(&STAMP, r"\[(\d+):(\d+)(?:[.:](\d+))?\]").captures_iter(&m[1]) {
+            let at = clock("0", &stamp[1], &stamp[2], stamp.get(3).map_or("", |f| f.as_str()));
+            timed.push(((at - shift).max(0), m[2].trim().to_string()));
+        }
+    }
+    timed.sort_by_key(|row| row.0);
+    for (n, (start, words)) in timed.iter().enumerate() {
+        let following = timed.get(n + 1).map_or(start + transcription::MAX_MS, |next| next.0);
+        if !words.is_empty() && following > *start {
+            cues.push(Cue { start: *start, end: following.min(start + transcription::MAX_MS), text: words.clone() });
+        }
+    }
+    transcription::to_srt(&cues)
+}
+
+/// The last step, from the record: the copy with the finished languages added as tracks, or only their files. Returns
+/// what was written. The error is the text to show.
+pub fn write_output(
+    folder: &Path,
+    data_dir: &Path,
+    info: Option<&MediaInfo>,
+    cancel: &CancellationToken,
+    log: &dyn Fn(&str, String),
+) -> Result<PathBuf> {
+    let record = load_record(folder).ok_or_else(|| anyhow!(NO_RECORD))?;
+    let mut converted = Vec::new();
+    let result = make_output(folder, &record, data_dir, info, cancel, log, &mut converted);
+    for path in converted {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(error) = &result {
+        let error = error.to_string();
+        change_record(folder, |record| {
+            if cancel.is_cancelled() {
+                record["output"]["status"] = json!("pending");
+            } else {
+                record["output"]["status"] = json!("failed");
+                record["output"]["error"] = json!(error);
+            }
+        })?;
+    }
+    result
+}
+
+fn make_output(
+    folder: &Path,
+    record: &Value,
+    data_dir: &Path,
+    info: Option<&MediaInfo>,
+    cancel: &CancellationToken,
+    log: &dyn Fn(&str, String),
+    converted: &mut Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let done: Vec<&Value> = rows(record, "languages")
+        .iter()
+        .filter(|e| text(e, "status") == "done" && !text(e, "file").is_empty() && folder.join(text(e, "file")).is_file())
+        .collect();
+    if done.is_empty() {
+        bail!(NO_LANGUAGE_DONE);
+    }
+    let written = |status: &str, file: &str| {
+        change_record(folder, |record| {
+            for (key, value) in [("status", status), ("file", file), ("error", "")] {
+                record["output"][key] = json!(value);
+            }
+        })
+    };
+    let output = &record["output"];
+    if text(output, "mode") == "files" {
+        written("files written", "")?;
+        log("info", format!("✅ {} subtitle file(s) in {}", done.len(), folder.display()));
+        return Ok(folder.to_path_buf());
+    }
+    let tools = FfmpegTools::find(data_dir)?;
+    let probed;
+    let info = match info {
+        Some(info) => info,
+        None => {
+            probed = tools.probe(Path::new(text(record, "video")), Some(cancel))?;
+            &probed
+        }
+    };
+    let mut tracks = Vec::new();
+    for entry in done {
+        let mut path = folder.join(text(entry, "file"));
+        let extension = extension_of(&path);
+        if matches!(extension.as_str(), ".lrc" | ".sbv") {
+            let (content, _) = glossarion_core::subtitle_formats::decode_subtitle(&std::fs::read(&path)?);
+            path = folder.join(SOURCE_FOLDER).join(format!("{}.track.srt.tmp.srt", text(entry, "tag")));
+            std::fs::write(&path, lyrics_to_srt(&content, &extension))?;
+            converted.push(path.clone());
+        }
+        tracks.push(MuxTrack { path, language: text(entry, "name").into(), title: String::new() });
+    }
+    let container = match text(output, "container") {
+        "" => "same",
+        other => other,
+    };
+    if let Some(warning) = video_media::style_warning(info, container) {
+        if tracks.iter().any(|t| matches!(extension_of(&t.path).as_str(), ".ass" | ".ssa")) {
+            log("warn", format!("⚠️ {warning}"));
+        }
+    }
+    let name = video_media::output_name(info, container);
+    let target = folder.join(&name);
+    log("info", format!("🎬 Adding {} subtitle track(s) to {name}...", tracks.len()));
+    for stream in tools.mux(info, &tracks, &target, container, &[], Some(cancel))? {
+        let what = if stream.codec.is_empty() { &stream.kind } else { &stream.codec };
+        let format = extension_of(&target).trim_start_matches('.').to_uppercase();
+        log("warn", format!("Track {} ({what}) cannot be kept in {format}, so it is left out.", stream.index));
+    }
+    let old = text(output, "file").to_string();
+    written("muxed", &name)?;
+    if !old.is_empty() && old != name {
+        let _ = std::fs::remove_file(folder.join(old)); // the copy of the other container choice
+    }
+    log("info", format!("✅ {}", target.display()));
+    Ok(target)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Progress manager
+// ---------------------------------------------------------------------------------------------
+
+fn time_text(seconds: f64) -> String {
+    let s = seconds.max(0.0) as i64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+fn first_of<'a>(value: &'a Value, keys: [&str; 2]) -> &'a str {
+    match text(value, keys[0]) {
+        "" => text(value, keys[1]),
+        found => found,
+    }
+}
+
+/// The video's page of the Progress manager: `{kind, key, label, status, text, detail}` with `kind` source | part |
+/// language | output, `status` a key of `STATUS_LABELS` or `SOURCE_STATES`.
+pub fn stage_rows(record: &Value) -> Vec<Value> {
+    let status_of = |value: &Value, key: &str| match text(value, key) {
+        "" => "pending".to_string(),
+        found => found.to_string(),
+    };
+    let source = &record["source"];
+    let state = status_of(source, "state");
+    let spoken = language_name(text(source, "language"));
+    let mut out = vec![json!({
+        "kind": "source", "key": "source", "status": state, "text": label_of(SOURCE_STATES, &state),
+        "label": if spoken.is_empty() { "Subtitles".into() } else { format!("Subtitles ({spoken})") },
+        "detail": first_of(source, ["error", "file"]),
+    })];
+    if text(&source["choice"], "kind") == "transcribe" {
+        for (number, part) in rows(record, "parts").iter().enumerate() {
+            let status = status_of(part, "status");
+            let lines = if status == "done" { format!("{} lines", rows(part, "cues").len()) } else { String::new() };
+            let error = text(part, "error");
+            out.push(json!({
+                "kind": "part", "key": number, "status": status, "text": label_of(STATUS_LABELS, &status),
+                "label": format!("Audio part {} · {} to {}", number + 1, time_text(seconds(part, "start")), time_text(seconds(part, "end"))),
+                "detail": if error.is_empty() { &lines } else { error },
+            }));
+        }
+    }
+    for entry in rows(record, "languages") {
+        let status = status_of(entry, "status");
+        out.push(json!({
+            "kind": "language", "key": text(entry, "tag"), "label": first_of(entry, ["name", "tag"]), "status": status,
+            "text": label_of(STATUS_LABELS, &status), "detail": first_of(entry, ["error", "file"]),
+        }));
+    }
+    let output = &record["output"];
+    let status = status_of(output, "status");
+    let mode = OUTPUT_MODES.iter().find(|(k, _)| *k == text(output, "mode")).map_or("video", |(_, l)| *l);
+    out.push(json!({
+        "kind": "output", "key": "output", "status": status, "text": label_of(STATUS_LABELS, &status),
+        "label": format!("Output: {mode}"), "detail": first_of(output, ["error", "file"]),
+    }));
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------------------------
+
+/// One video of a run, ready to translate.
+pub(crate) struct VideoInput {
+    folder: PathBuf,
+    info: MediaInfo,
+    sidecars: Vec<SubtitleSource>,
+}
+
+/// Stop for ffmpeg and the transcription: fires on Force stop and on the graceful stop of the run.
+fn stop_token(cancel: &CancellationToken, soft_stop: &Arc<AtomicBool>) -> (CancellationToken, tokio_util::sync::DropGuard) {
+    let token = cancel.child_token();
+    let (watched, soft) = (token.clone(), soft_stop.clone());
+    tokio::spawn(async move {
+        while !watched.is_cancelled() {
+            if soft.load(Ordering::SeqCst) {
+                watched.cancel();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+    (token.clone(), token.drop_guard())
+}
+
+fn logger(bus: &EventBus, job_id: &str, book_id: &str) -> impl Fn(&str, String) + Clone + Send + Sync + 'static {
+    let (bus, job_id, book_id) = (bus.clone(), job_id.to_string(), book_id.to_string());
+    move |level: &str, line: String| {
+        bus.log_stage(&job_id, &book_id, "video", level, "video_job", line, None);
+    }
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| anyhow!(e.to_string()))?
+}
+
+fn as_new_terms(terms: Vec<glossarion_core::glossary::GlossaryTerm>) -> Vec<NewGlossaryTerm> {
+    terms
+        .into_iter()
+        .map(|t| NewGlossaryTerm {
+            source: t.source,
+            translation: t.translation,
+            category: t.category,
+            gender: t.gender,
+            aliases: t.aliases,
+            note: t.note,
+            auto_inject: t.auto_inject,
+            extra: t.extra,
+        })
+        .collect()
+}
+
+/// The settings one language of a video is translated with: this language, plain text output, and from the second
+/// language on no names of its own (all languages share the glossary the first one made).
+fn language_values(cfg: &ConfigStore, name: &str, first: bool) -> Map<String, Value> {
+    let mut values = Map::new();
+    let mut set = |key: &str, value: Value| values.insert(key.to_string(), value);
+    set("output_language", json!(name));
+    set("qa_scanner_settings.target_language", json!(name.to_lowercase()));
+    if let Ok(Some(Value::Object(mut qa))) = cfg.get("qa_scanner_settings") {
+        qa.insert("target_language".into(), json!(name.to_lowercase()));
+        set("qa_scanner_settings", Value::Object(qa));
+    }
+    for (key, value) in glossarion_core::output_mode::mode_flag_values("text") {
+        set(key, value);
+    }
+    // its title is the video's with the language after it: nothing to translate or to put into the glossary
+    for key in ["interactive_images_auto_after_translation", "translate_book_title", "auto_inject_book_title"] {
+        set(key, json!(false));
+    }
+    if !first {
+        set("enable_unified_glossary", json!(false)); // it is kept per output language
+        if glossarion_core::glossary_rules::auto_glossary_mode(cfg).is_some_and(|m| m.trim().eq_ignore_ascii_case("single_pass")) {
+            set("auto_glossary_mode", json!("balanced")); // it would extract the names once more
+        }
+    }
+    values
+}
+
+impl JobEngine {
+    /// This engine with the settings of `book`: those of its language when it is one language of a video.
+    pub(crate) fn for_book(&self, book: &BookRecord) -> JobEngine {
+        let Some((video_id, tag)) = language_book_parts(&book.id) else { return self.clone() };
+        let record = self.db.get_book(video_id).ok().flatten().and_then(|v| load_record(Path::new(&v.output_folder)));
+        let languages = record.as_ref().map(|r| rows(r, "languages")).unwrap_or(&[]);
+        match languages.iter().position(|e| text(e, "tag") == tag) {
+            Some(at) => self.for_language(text(&languages[at], "name"), at == 0),
+            None => self.clone(),
+        }
+    }
+
+    fn for_language(&self, name: &str, first: bool) -> JobEngine {
+        let mut engine = self.clone();
+        engine.config = self.config.with_values(language_values(&self.config, name, first));
+        engine
+    }
+
+    /// Read every video of the run, ask the two questions and get each one's source subtitle. The videos that can't
+    /// be translated are left out (`.1`: why); None: nothing is left to do (Stop, or a question was closed).
+    pub(crate) async fn prepare_videos(
+        &self,
+        job_id: &str,
+        books: &[BookRecord],
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+        answers: &AnswerSlot,
+    ) -> Result<Option<(HashMap<String, VideoInput>, Vec<String>)>> {
+        let mut videos = Vec::new();
+        for book in books {
+            if is_video_book(book, self.progress.list_chapters(&book.id)?.1.len()) {
+                videos.push(book);
+            }
+        }
+        if videos.is_empty() {
+            return Ok(Some(Default::default()));
+        }
+        let (stop, _guard) = stop_token(cancel, soft_stop);
+        self.update_job_phase(job_id, "Reading videos");
+        let tools = FfmpegTools::find(&self.data_dir).inspect_err(|e| logger(&self.bus, job_id, &videos[0].id)("error", format!("❌ {e}")))?;
+        let mut failed = Vec::new();
+        let mut folders: HashMap<String, String> = HashMap::new();
+        let mut found: Vec<(&BookRecord, VideoInput)> = Vec::new();
+        for book in videos {
+            let log = logger(&self.bus, job_id, &book.id);
+            let path = std::path::absolute(&book.source_path)?;
+            let name = name_of(&path);
+            let same_folder = folders.insert(crate::glossary_files::normalize_key(&book.output_folder), name.clone());
+            log("info", format!("🎬 Reading {name}..."));
+            let read = async {
+                if let Some(other) = same_folder {
+                    bail!("{name} would use the same output folder as another selected file ({other}); it is left out.");
+                }
+                let (tools, stop, path) = (tools.clone(), stop.clone(), path.clone());
+                let (info, sidecars) = blocking(move || {
+                    let info = tools.probe(&path, Some(&stop))?;
+                    let sidecars = video_media::find_sidecars(&path);
+                    Ok((info, sidecars))
+                })
+                .await?;
+                if info.audio().is_empty() && video_media::subtitle_sources(&info, sidecars.clone()).is_empty() {
+                    bail!("{name} has no audio track and no subtitles that can be read as text.");
+                }
+                Ok(VideoInput { folder: PathBuf::from(&book.output_folder), info, sidecars })
+            };
+            match read.await {
+                _ if stop.is_cancelled() => return Ok(None),
+                Ok(input) => found.push((book, input)),
+                Err(e) => {
+                    log("error", format!("❌ {e}"));
+                    failed.push(e.to_string());
+                }
+            }
+        }
+        let mut ready = HashMap::new();
+        if !found.is_empty() {
+            let list: Vec<Video> = found.iter().map(|(_, v)| (&v.info, v.sidecars.as_slice())).collect();
+            let answers = self.ask_about_videos(job_id, &found[0].0.id, &list, cancel, answers).await?;
+            let Some((settings, choices)) = answers.filter(|_| !stop.is_cancelled()) else {
+                logger(&self.bus, job_id, &found[0].0.id)("warn", CLOSED.into());
+                soft_stop.store(true, Ordering::SeqCst);
+                return Ok(None);
+            };
+            for ((book, input), choice) in found.into_iter().zip(choices) {
+                let log = logger(&self.bus, job_id, &book.id);
+                let name = name_of(&input.info.path);
+                let done = self.prepare_source(job_id, book, &input, &choice, &settings, &tools, &stop).await;
+                if stop.is_cancelled() {
+                    log("warn", STOPPED.into());
+                    return Ok(None);
+                }
+                match done {
+                    Ok(record) => {
+                        let wanted: Vec<&str> = rows(&record, "languages").iter().map(|e| text(e, "name")).collect();
+                        let state = label_of(SOURCE_STATES, text(&record["source"], "state")).to_lowercase();
+                        log("info", format!("📝 {name}: {state}; translating into {}", wanted.join(", ")));
+                        ready.insert(book.id.clone(), input);
+                    }
+                    Err(e) => {
+                        log("error", format!("❌ {name}: {e}"));
+                        self.note_video(book, "failed", "");
+                        failed.push(format!("{name}: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(Some((ready, failed)))
+    }
+
+    /// The run's settings and what to translate of each video. Without a window to ask (a headless server), or with
+    /// "Don't ask again", the saved answers are used. None: a question was closed.
+    async fn ask_about_videos(
+        &self,
+        job_id: &str,
+        book_id: &str,
+        videos: &[Video<'_>],
+        cancel: &CancellationToken,
+        slot: &AnswerSlot,
+    ) -> Result<Option<(VideoSettings, Vec<SourceChoice>)>> {
+        let mut settings = VideoSettings::load(&self.config);
+        if !settings.ask_again || !glossarion_providers::download_confirm::can_ask() {
+            let choices =
+                videos.iter().map(|(i, s)| automatic_choice(i, s, &settings.source, &settings.source_language)).collect();
+            return Ok(Some((settings, choices)));
+        }
+        let mut choices = vec![SourceChoice::transcribe(); videos.len()];
+        let mut source = None;
+        if let Some((at, question)) = source_question(videos, &settings) {
+            let Some(answer) = source_answer(&self.ask_question(job_id, book_id, "Subtitles found", question, slot, cancel).await)
+            else {
+                return Ok(None);
+            };
+            choices = videos.iter().map(|(i, s)| automatic_choice(i, s, "existing", &answer.other_language)).collect();
+            choices[at] = answer.choice.clone();
+            settings.source_language = answer.other_language.clone();
+            source = Some(answer);
+        }
+        let transcribe = choices.iter().any(SourceChoice::transcribes);
+        let question = options_question(&self.config, &settings, transcribe);
+        let Some(options) = options_answer(&self.ask_question(job_id, book_id, "Video translation", question, slot, cancel).await)
+        else {
+            return Ok(None);
+        };
+        let (settings, changed) = answered(&settings, source.as_ref(), &options, transcribe);
+        self.config.patch(&changed)?;
+        Ok(Some((settings, choices)))
+    }
+
+    /// The source subtitle of one video, made when it is not there yet; returns the record.
+    async fn prepare_source(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        input: &VideoInput,
+        choice: &SourceChoice,
+        settings: &VideoSettings,
+        tools: &FfmpegTools,
+        stop: &CancellationToken,
+    ) -> Result<Value> {
+        let folder = input.folder.clone();
+        let record = begin(&folder, &input.info.path, choice, settings)?;
+        if ready_source(&folder, &record).is_some() {
+            return Ok(record);
+        }
+        let made = if !choice.transcribes() {
+            let (folder, info, sidecars) = (folder.clone(), input.info.clone(), input.sidecars.clone());
+            let (choice, tools, stop) = (choice.clone(), tools.clone(), stop.clone());
+            blocking(move || existing_source(&folder, &info, &sidecars, &choice, &tools, &stop)).await
+        } else if input.info.audio().is_empty() {
+            Err(anyhow!("{} has no audio track and no subtitles that can be read as text.", name_of(&input.info.path)))
+        } else {
+            self.transcribe_video(job_id, book, input, settings, tools, stop).await
+        };
+        if let Err(e) = &made {
+            if !stop.is_cancelled() {
+                let error = e.to_string();
+                change_record(&folder, |r| {
+                    r["source"]["state"] = json!("failed");
+                    r["source"]["error"] = json!(error);
+                })?;
+            }
+        }
+        made?;
+        load_record(&folder).ok_or_else(|| anyhow!(NO_RECORD))
+    }
+
+    /// Transcribe the audio in parts, as many at once as the batch size, and write the transcript. Every part's
+    /// answer is saved, so a later run sends only the parts that are missing.
+    async fn transcribe_video(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        input: &VideoInput,
+        settings: &VideoSettings,
+        tools: &FfmpegTools,
+        stop: &CancellationToken,
+    ) -> Result<PathBuf> {
+        let (folder, name) = (input.folder.clone(), name_of(&input.info.path));
+        let log = logger(&self.bus, job_id, &book.id);
+        let record = load_record(&folder).unwrap_or_default();
+        let done = |p: &Value| text(p, "status") == "done";
+        if rows(&record, "parts").is_empty() || !rows(&record, "parts").iter().all(done) {
+            self.update_job_phase(job_id, "Transcribing");
+            let transcriber = Transcriber::new(&self.config, &self.data_dir, Some(&settings.backend))?;
+            let wav = folder.join(SOURCE_FOLDER).join("audio.wav");
+            log("info", format!("🎧 Taking the audio out of {name}..."));
+            let max_seconds = video_media::seconds_that_fit(transcriber.max_part_bytes());
+            let parts = {
+                let (tools, stop, wav, info) = (tools.clone(), stop.clone(), wav.clone(), input.info.clone());
+                let language = settings.source_language.clone();
+                blocking(move || {
+                    std::fs::create_dir_all(wav.parent().unwrap_or(Path::new(".")))?;
+                    tools.extract_audio(&info, &wav, video_media::pick_audio(&info, &language), Some(&stop))?;
+                    let duration = video_media::wav_seconds(&wav)?;
+                    let mut parts =
+                        plan_parts(&record, duration, max_seconds, || tools.detect_silences(&wav, Some(&stop)))?;
+                    for part in parts.iter_mut().filter(|p| text(p, "status") != "done") {
+                        part["status"] = json!("pending");
+                    }
+                    Ok(parts)
+                })
+                .await?
+            };
+            change_record(&folder, |r| r["parts"] = json!(parts))?;
+            self.send_parts(&folder, &wav, &parts, book, settings, &transcriber, stop, &log).await?;
+            let _ = std::fs::remove_file(&wav);
+            if stop.is_cancelled() {
+                bail!("Cancelled");
+            }
+            let record = load_record(&folder).unwrap_or_default();
+            let all = rows(&record, "parts");
+            let failed: Vec<&Value> = all.iter().filter(|p| !done(p)).collect();
+            if !failed.is_empty() {
+                let mut message = format!(
+                    "{} of {} audio parts could not be transcribed. Run again to send only those.",
+                    failed.len(),
+                    all.len()
+                );
+                if let Some(error) = failed.iter().map(|p| text(p, "error")).find(|e| !e.is_empty()) {
+                    message = format!("{message} {error}");
+                }
+                bail!(message);
+            }
+        }
+        write_transcript(&folder, &input.info, &settings.source_language, &log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_parts(
+        &self,
+        folder: &Path,
+        wav: &Path,
+        parts: &[Value],
+        book: &BookRecord,
+        settings: &VideoSettings,
+        transcriber: &Transcriber,
+        stop: &CancellationToken,
+        log: &(impl Fn(&str, String) + Clone + Send + Sync + 'static),
+    ) -> Result<()> {
+        let batch = crate::tsettings::TranslateSettings::load(&self.config);
+        let workers = if batch.batch_enabled { batch.batch_size.max(1) } else { 1 };
+        let mode = glossarion_core::glossary_rules::auto_glossary_mode(&self.config).unwrap_or_default();
+        let terms: Vec<String> = if mode.trim().eq_ignore_ascii_case("no_glossary") {
+            Vec::new()
+        } else {
+            // the glossary the user loaded for the file; its names help the transcription
+            crate::glossary_files::apply_run_glossary(&self.config, &self.glossary, &self.bus, "", book, &mode);
+            self.glossary.list(&book.id)?.into_iter().map(|t| t.source).collect()
+        };
+        let prompt = transcription::profile_prompt(&self.config);
+        let lines: Arc<dyn Fn(String) + Send + Sync> = {
+            let log = log.clone();
+            Arc::new(move |line| log("info", line))
+        };
+        let waiting: Vec<usize> = (0..parts.len()).filter(|n| text(&parts[*n], "status") != "done").collect();
+        log("info", format!("🎙️ Transcribing {} of {} audio part(s)", waiting.len(), parts.len()));
+        let give_up = AtomicBool::new(false); // an answer every other part would get too (no key, declined download)
+        let note = |number: usize, values: Value| {
+            change_record(folder, |record| {
+                if let (Some(part), Value::Object(values)) = (record["parts"][number].as_object_mut(), values) {
+                    part.extend(values);
+                }
+            })
+        };
+        let (terms, prompt, lines, give_up, note) = (&terms, &prompt, &lines, &give_up, &note);
+        let work = |number: usize| async move {
+            if give_up.load(Ordering::SeqCst) || stop.is_cancelled() {
+                return Ok(());
+            }
+            let mut path = wav.to_path_buf();
+            if parts.len() > 1 {
+                path = wav.with_file_name(format!("part_{:03}.wav", number + 1));
+                let (from, to) = (wav.to_path_buf(), path.clone());
+                let part = video_media::AudioPart {
+                    index: number,
+                    start: seconds(&parts[number], "start"),
+                    end: seconds(&parts[number], "end"),
+                };
+                blocking(move || video_media::cut_wav(&from, &part, &to)).await?;
+            }
+            note(number, json!({"status": "in progress", "error": ""}))?;
+            let request =
+                AudioRequest { path: &path, language: &settings.source_language, prompt, glossary_terms: terms };
+            let answer = transcriber.transcribe(request, stop, lines).await;
+            if path != wav {
+                let _ = std::fs::remove_file(&path);
+            }
+            match answer {
+                Ok(cues) => {
+                    let saved: Vec<Value> = cues.iter().map(|c| json!([c.start, c.end, c.text])).collect();
+                    note(number, json!({"status": "done", "cues": saved}))?;
+                    log("info", format!("🎙️ Part {}/{} transcribed ({} lines)", number + 1, parts.len(), cues.len()));
+                }
+                Err(_) if stop.is_cancelled() => {
+                    note(number, json!({"status": "pending"}))?;
+                }
+                Err(e) => {
+                    let message = e.to_string();
+                    let everyone = [transcription::NO_API_KEYS, transcription::NO_LOCAL].contains(&message.as_str());
+                    if everyone || e.downcast_ref::<SttStop>().is_some() {
+                        give_up.store(true, Ordering::SeqCst);
+                    }
+                    log("error", format!("❌ Part {}/{} could not be transcribed: {message}", number + 1, parts.len()));
+                    note(number, json!({"status": "failed", "error": message}))?;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        let results: Vec<Result<()>> =
+            futures::stream::iter(waiting.into_iter().map(work)).buffer_unordered(workers).collect().await;
+        results.into_iter().collect()
+    }
+
+    /// The video's one row in the library: `status` and the file to open.
+    fn note_video(&self, book: &BookRecord, status: &str, file: &str) {
+        if let Ok((_, chapters)) = self.progress.list_chapters(&book.id) {
+            let mut row = chapters.into_iter().next().unwrap_or_else(|| import_row(&book.id, Path::new(&book.source_path)));
+            row.output_file = file.to_string();
+            let _ = self.progress.upsert_chapter(&row);
+            let _ = self.progress.mark_status(&book.id, &row.key, status, "");
+        }
+    }
+
+    /// The book of one language of a video, its batches following the source subtitle: a batch whose text changed is
+    /// pending again, the others keep their translation.
+    fn language_book(&self, video: &BookRecord, folder: &Path, source: &Path, tag: &str, name: &str) -> Result<BookRecord> {
+        let id = format!("{}{LANGUAGE_BOOK_MARK}{tag}", video.id);
+        let work = folder.join(tag);
+        let cache = work.join(".source_chapters");
+        std::fs::create_dir_all(&cache)?;
+        let batches = book_formats::cue_batches(source)?;
+        let (_, old) = self.progress.list_chapters(&id)?;
+        let now = Utc::now().timestamp();
+        let known = self.db.get_book(&id)?;
+        let book = BookRecord {
+            id: id.clone(),
+            title: format!("{} · {name}", video.title),
+            translated_title: None,
+            author: String::new(),
+            source_path: source.to_string_lossy().into_owned(),
+            output_folder: work.to_string_lossy().into_owned(),
+            cover_href: None,
+            accent: video.accent.clone(),
+            total_chapters: batches.len() as i64,
+            completed_chapters: known.as_ref().map_or(0, |b| b.completed_chapters),
+            status: known.as_ref().map_or_else(|| "ready".into(), |b| b.status.clone()),
+            created_at: known.as_ref().map_or(now, |b| b.created_at),
+            updated_at: now,
+        };
+        self.db.upsert_book(&book)?;
+        for batch in &batches {
+            let key = (batch.index + 1).to_string();
+            let page = format!("sub_{:04}.html", batch.index + 1);
+            let from = cache.join(&page);
+            let exists = old.iter().any(|c| c.key == key);
+            if exists && std::fs::read_to_string(&from).is_ok_and(|text| text == batch.html) {
+                continue;
+            }
+            std::fs::write(&from, &batch.html)?;
+            if exists {
+                self.progress.reset_chapters_and_files(&id, &work, &[key], true)?;
+            } else {
+                let from = from.to_string_lossy().into_owned();
+                self.progress.upsert_chapter(&row(&id, batch.index, batch.title.clone(), page.clone(), from, page))?;
+            }
+        }
+        let gone: Vec<String> =
+            old.into_iter().map(|c| c.key).filter(|k| k.parse::<usize>().map_or(true, |n| n > batches.len())).collect();
+        if !gone.is_empty() {
+            self.progress.reset_chapters_and_files(&id, &work, &gone, true)?;
+            for key in &gone {
+                self.db.delete_chapter_row(&id, key)?;
+            }
+        }
+        crate::script_ban::note_inputs([(book.id.as_str(), book.source_path.as_str())]);
+        Ok(book)
+    }
+
+    /// Nothing is left to do for the language: its file is there and no batch waits for a translation.
+    fn language_finished(&self, book_id: &str, folder: &Path, entry: &Value) -> bool {
+        text(entry, "status") == "done"
+            && !text(entry, "file").is_empty()
+            && folder.join(text(entry, "file")).is_file()
+            && self.progress.list_chapters(book_id).is_ok_and(|(_, rows)| !rows.is_empty() && rows.iter().all(|c| c.is_done()))
+    }
+
+    /// Translate one prepared video into every wanted language, then write the output. False: something is missing.
+    pub(crate) async fn run_video_book(
+        &self,
+        job_id: &str,
+        video: &BookRecord,
+        input: &VideoInput,
+        options: &PipelineOptions,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+        answers: &AnswerSlot,
+    ) -> Result<bool> {
+        let folder = &input.folder;
+        let log = logger(&self.bus, job_id, &video.id);
+        let stopped = || cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst);
+        let mode = glossarion_core::glossary_rules::auto_glossary_mode(&self.config).unwrap_or_else(|| "off".into());
+        crate::glossary_files::apply_run_glossary(&self.config, &self.glossary, &self.bus, job_id, video, mode.trim());
+        self.note_video(video, "in_progress", "");
+        let record = load_record(folder).ok_or_else(|| anyhow!(NO_RECORD))?;
+        let languages = rows(&record, "languages");
+        let (mut complete, mut translated) = (true, false);
+        for (number, entry) in languages.iter().enumerate() {
+            if stopped() {
+                break;
+            }
+            let (tag, name) = (text(entry, "tag"), text(entry, "name"));
+            if languages.len() > 1 {
+                log("info", format!("🌐 Language {}/{}: {name}", number + 1, languages.len()));
+            }
+            let source = source_path(folder, &record).ok_or_else(|| anyhow!(NO_RECORD))?;
+            let book = self.language_book(video, folder, &source, tag, name)?;
+            if self.language_finished(&book.id, folder, entry) {
+                log("info", format!("⏭️ {name} is already translated: {}", text(entry, "file")));
+                continue;
+            }
+            translated = true;
+            complete &= self.run_language(job_id, video, &book, number == 0, options, cancel, soft_stop, answers).await?;
+        }
+        if stopped() {
+            self.note_video(video, "pending", "");
+            return Ok(false);
+        }
+        let record = load_record(folder).unwrap_or_default();
+        let output = &record["output"];
+        let there = match text(output, "status") {
+            "files written" => true,
+            "muxed" => folder.join(text(output, "file")).is_file(),
+            _ => false,
+        };
+        if !translated && there {
+            log("info", format!("⏭️ The output is already there: {}", folder.join(text(output, "file")).display()));
+            self.note_output(job_id, video, &record);
+            return Ok(true);
+        }
+        let written = self.finish_video(job_id, video, folder, Some(input.info.clone()), cancel, soft_stop).await?;
+        Ok(complete && written)
+    }
+
+    /// One language: the normal subtitle run with the video's glossary, then its file beside the video's others.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_language(
+        &self,
+        job_id: &str,
+        video: &BookRecord,
+        book: &BookRecord,
+        first: bool,
+        options: &PipelineOptions,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+        answers: &AnswerSlot,
+    ) -> Result<bool> {
+        let folder = PathBuf::from(&video.output_folder);
+        let (_, tag) = language_book_parts(&book.id).ok_or_else(|| anyhow!(NO_RECORD))?;
+        let record = change_language(&folder, tag, json!({"status": "in progress", "error": ""}))?;
+        let entry = language_entry(&record, tag).ok_or_else(|| anyhow!(NO_RECORD))?;
+        let final_name = format!("{}.{tag}{}", stem_of(Path::new(&video.source_path)), extension_of(Path::new(&book.source_path)));
+        let engine = self.for_language(text(entry, "name"), first);
+        let terms = as_new_terms(self.glossary.list(&video.id)?);
+        if !terms.is_empty() {
+            self.glossary.replace_all(&book.id, &terms)?;
+            let _ = self.glossary.export_book_files(&book.id, Path::new(&book.output_folder));
+        }
+        let mut options = PipelineOptions { auto_compile: Some(false), ..options.clone() };
+        options.skip_glossary_extract |= !first;
+        let result = engine.run_pipeline_for_book(job_id, &book.id, &options, cancel, soft_stop, answers).await;
+        if cancel.is_cancelled() {
+            let _ = self.progress.restore_in_progress_to_previous(&book.id);
+        }
+        if first {
+            let made = as_new_terms(self.glossary.list(&book.id)?);
+            if !made.is_empty() {
+                self.glossary.replace_all(&video.id, &made)?;
+                let _ = self.glossary.export_book_files(&video.id, &folder);
+            }
+        }
+        if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+            change_language(&folder, tag, json!({"status": "pending"}))?;
+            return Ok(false);
+        }
+        let missing = self.missing_batches(book)?;
+        let error = match &result {
+            Err(e) => e.to_string(),
+            Ok(()) if missing > 0 => format!("{missing} batch(es) could not be translated. Run again to send only those."),
+            Ok(()) => String::new(),
+        };
+        if error.is_empty() {
+            engine.make_language_file(job_id, book, &folder.join(&final_name), cancel).await?;
+            change_language(&folder, tag, json!({"status": "done", "file": final_name}))?;
+        } else {
+            change_language(&folder, tag, json!({"status": "failed", "error": error}))?;
+            self.note_video(video, "failed", "");
+        }
+        result.map(|_| error.is_empty())
+    }
+
+    /// The batches of a language without a translation.
+    fn missing_batches(&self, book: &BookRecord) -> Result<usize> {
+        let work = Path::new(&book.output_folder);
+        let (_, chapters) = self.progress.list_chapters(&book.id)?;
+        let translated = |c: &ChapterProgress| (c.is_completed() || c.status == "qa_failed") && work.join(&c.output_file).is_file();
+        Ok(chapters.iter().filter(|c| !translated(c)).count())
+    }
+
+    /// Build the language's subtitle file from its batches (`self` has the language's settings).
+    async fn make_language_file(&self, job_id: &str, book: &BookRecord, target: &Path, cancel: &CancellationToken) -> Result<()> {
+        let made = self.compile_book_output_inline(job_id, book, cancel, false).await?;
+        std::fs::rename(&made, target).with_context(|| target.display().to_string())?;
+        self.push_job_output(job_id, target.to_string_lossy().into_owned());
+        Ok(())
+    }
+
+    /// The last step ([`write_output`]) and the video's row in the library.
+    async fn finish_video(
+        &self,
+        job_id: &str,
+        video: &BookRecord,
+        folder: &Path,
+        info: Option<MediaInfo>,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+    ) -> Result<bool> {
+        self.update_job_phase(job_id, "Writing the output");
+        let (stop, _guard) = stop_token(cancel, soft_stop);
+        let log = logger(&self.bus, job_id, &video.id);
+        let (to, data_dir, token, lines) = (folder.to_path_buf(), self.data_dir.clone(), stop.clone(), log.clone());
+        let written = blocking(move || write_output(&to, &data_dir, info.as_ref(), &token, &lines)).await;
+        let record = load_record(folder).unwrap_or_default();
+        self.note_output(job_id, video, &record);
+        match written {
+            Ok(_) => Ok(true),
+            Err(_) if stop.is_cancelled() => Ok(false),
+            Err(e) => {
+                log("error", format!("❌ {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn note_output(&self, job_id: &str, video: &BookRecord, record: &Value) {
+        let output = &record["output"];
+        let all_done = rows(record, "languages").iter().all(|e| text(e, "status") == "done");
+        let file = match text(output, "status") {
+            "muxed" => text(output, "file"),
+            "files written" => rows(record, "languages").iter().map(|e| text(e, "file")).find(|f| !f.is_empty()).unwrap_or(""),
+            _ => "",
+        };
+        if !file.is_empty() {
+            self.push_job_output(job_id, Path::new(&video.output_folder).join(file).to_string_lossy().into_owned());
+        }
+        let status = match (file.is_empty(), all_done) {
+            (false, true) => "completed",
+            _ if text(output, "status") == "failed" => "failed",
+            _ => "pending",
+        };
+        self.note_video(video, status, file);
+    }
+
+    /// A run of one language's book (its batches were picked in its own progress): that language, then the output.
+    pub(crate) async fn run_language_book(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        options: &PipelineOptions,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+        answers: &AnswerSlot,
+    ) -> Result<bool> {
+        let (video, folder, _) = self.video_of(&book.id)?;
+        let record = load_record(&folder).ok_or_else(|| anyhow!(NO_RECORD))?;
+        let first = rows(&record, "languages").first().is_some_and(|e| book.id.ends_with(&format!("{LANGUAGE_BOOK_MARK}{}", text(e, "tag"))));
+        let done = self.run_language(job_id, &video, book, first, options, cancel, soft_stop, answers).await?;
+        if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        Ok(self.finish_video(job_id, &video, &folder, None, cancel, soft_stop).await? && done)
+    }
+
+    // ---- the Progress manager -------------------------------------------------------------------
+
+    /// `(the video's book, its folder, its record)` for a video or one of its languages.
+    fn video_of(&self, book_ref: &str) -> Result<(BookRecord, PathBuf, Option<Value>)> {
+        let id = language_book_parts(book_ref).map_or(book_ref, |(video, _)| video);
+        let book = self.db.get_book(id)?.ok_or_else(|| anyhow!("Book not found: {book_ref}"))?;
+        let folder = PathBuf::from(&book.output_folder);
+        let record = load_record(&folder);
+        Ok((book, folder, record))
+    }
+
+    /// The books of a video's languages, in the record's order; None: `book` is not a video.
+    pub(crate) fn video_language_books(&self, book: &BookRecord) -> Result<Option<Vec<BookRecord>>> {
+        if !is_video_book(book, self.progress.list_chapters(&book.id)?.1.len()) {
+            return Ok(None);
+        }
+        let record = load_record(Path::new(&book.output_folder)).unwrap_or_default();
+        let mut books = Vec::new();
+        for entry in rows(&record, "languages") {
+            books.extend(self.db.get_book(&format!("{}{LANGUAGE_BOOK_MARK}{}", book.id, text(entry, "tag")))?);
+        }
+        Ok(Some(books))
+    }
+
+    /// The video's page: its [`stage_rows`]; a language that has been started names its book.
+    pub fn video_progress(&self, book_ref: &str) -> Result<Value> {
+        let (book, folder, record) = self.video_of(book_ref)?;
+        let mut stages = record.as_ref().map(stage_rows).unwrap_or_default();
+        for stage in stages.iter_mut() {
+            let detail = text(stage, "detail").to_string();
+            let file = match text(stage, "kind") {
+                "source" => folder.join(SOURCE_FOLDER).join(&detail),
+                "language" => {
+                    let id = format!("{}{LANGUAGE_BOOK_MARK}{}", book.id, text(stage, "key"));
+                    if self.db.get_book(&id)?.is_some() {
+                        stage["book_id"] = json!(id);
+                    }
+                    folder.join(&detail)
+                }
+                _ => folder.join(&detail),
+            };
+            if !detail.is_empty() && file.is_file() {
+                stage["path"] = json!(file.to_string_lossy());
+            }
+        }
+        Ok(json!({"book_id": book.id, "title": book.title, "folder": book.output_folder, "stages": stages}))
+    }
+
+    fn change_allowed(&self) -> Result<()> {
+        if !self.is_idle() {
+            bail!("A job is already running");
+        }
+        Ok(())
+    }
+
+    /// "Retranslate language": the next run translates all of it again. None: every language.
+    pub fn retranslate_video(&self, book_ref: &str, tag: Option<&str>) -> Result<()> {
+        self.change_allowed()?;
+        let (video, folder, record) = self.video_of(book_ref)?;
+        let record = record.ok_or_else(|| anyhow!(NO_RECORD))?;
+        let tags: Vec<&str> =
+            rows(&record, "languages").iter().map(|e| text(e, "tag")).filter(|t| tag.map_or(true, |wanted| wanted == *t)).collect();
+        if tags.is_empty() {
+            bail!(NO_RECORD);
+        }
+        for tag in &tags {
+            let id = format!("{}{LANGUAGE_BOOK_MARK}{tag}", video.id);
+            self.progress.reset_chapters_and_files(&id, &folder.join(tag), &[], true)?;
+        }
+        change_record(&folder, |r| {
+            for tag in &tags {
+                languages_pending(r, Some(tag));
+            }
+        })?;
+        self.note_video(&video, "pending", "");
+        Ok(())
+    }
+
+    /// Batches of one language were set back to pending in its own progress: the video's page says so too.
+    pub fn language_batches_reset(&self, book_ref: &str) -> Result<()> {
+        if let (Some((_, tag)), (video, folder, Some(_))) = (language_book_parts(book_ref), self.video_of(book_ref)?) {
+            change_record(&folder, |r| languages_pending(r, Some(tag)))?;
+            self.note_video(&video, "pending", "");
+        }
+        Ok(())
+    }
+
+    /// "Transcribe again": the next run sends these parts, rebuilds the transcript and translates the batches that
+    /// cover them.
+    pub fn retranscribe_video(&self, book_ref: &str, numbers: &[usize]) -> Result<()> {
+        self.change_allowed()?;
+        let (video, folder, record) = self.video_of(book_ref)?;
+        let record = record.ok_or_else(|| anyhow!(NO_RECORD))?;
+        let parts = rows(&record, "parts");
+        let numbers: Vec<usize> = numbers.iter().copied().filter(|n| *n < parts.len()).collect();
+        if numbers.is_empty() {
+            bail!(NO_RECORD);
+        }
+        let spans: Vec<(f64, f64)> = numbers.iter().map(|n| (seconds(&parts[*n], "start"), seconds(&parts[*n], "end"))).collect();
+        let keys = source_path(&folder, &record).map(|p| batches_between(&p, &spans)).unwrap_or_default();
+        if !keys.is_empty() {
+            for entry in rows(&record, "languages") {
+                let tag = text(entry, "tag");
+                let id = format!("{}{LANGUAGE_BOOK_MARK}{tag}", video.id);
+                self.progress.reset_chapters_and_files(&id, &folder.join(tag), &keys, true)?;
+            }
+        }
+        change_record(&folder, |r| {
+            for (number, (start, end)) in numbers.iter().zip(&spans) {
+                r["parts"][*number] = json!({"start": start, "end": end, "status": "pending"});
+            }
+            r["source"]["state"] = json!("pending");
+            languages_pending(r, None);
+        })?;
+        self.note_video(&video, "pending", "");
+        Ok(())
+    }
+
+    /// "Make the output again": the files of the finished languages from their batches, then the output, as a job.
+    pub fn submit_video_output(&self, book_ref: &str) -> Result<JobInfo> {
+        let (video, folder, record) = self.video_of(book_ref)?;
+        let record = record.ok_or_else(|| anyhow!(NO_RECORD))?;
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "compile".into(),
+            state: "running".into(),
+            phase: "Writing the output".into(),
+            inputs: vec![video.source_path.clone()],
+            progress: JobProgress::default(),
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let work = async {
+                for (number, entry) in rows(&record, "languages").iter().enumerate() {
+                    let id = format!("{}{LANGUAGE_BOOK_MARK}{}", video.id, text(entry, "tag"));
+                    let file = text(entry, "file");
+                    let Some(book) = engine.db.get_book(&id)?.filter(|_| text(entry, "status") == "done" && !file.is_empty()) else {
+                        continue;
+                    };
+                    if engine.missing_batches(&book)? == 0 {
+                        let language = engine.for_language(text(entry, "name"), number == 0);
+                        language.make_language_file(&job_id, &book, &folder.join(file), &cancel).await?;
+                    }
+                }
+                engine.finish_video(&job_id, &video, &folder, None, &cancel, &soft_stop).await.map(|_| ())
+            };
+            let result = work.await;
+            engine.finish_job(&job_id, result);
+        });
+        Ok(info)
+    }
+}
+
+/// The keys of the batches of a source subtitle whose lines are shown inside one of `spans` (seconds).
+fn batches_between(source: &Path, spans: &[(f64, f64)]) -> Vec<String> {
+    static TIMING: OnceLock<Regex> = OnceLock::new();
+    let Ok(bytes) = std::fs::read(source) else { return Vec::new() };
+    let (content, _) = glossarion_core::subtitle_formats::decode_subtitle(&bytes);
+    let timing = regex(&TIMING, r"(\d+):(\d+):(\d+)[,.](\d+) --> (\d+):(\d+):(\d+)[,.](\d+)");
+    let mut batches: BTreeMap<usize, bool> = BTreeMap::new();
+    for (n, cue) in glossarion_core::srt::parse_subtitles(&content).cues.iter().enumerate() {
+        let Some(m) = timing.captures(&cue.timing) else { continue };
+        let start = clock(&m[1], &m[2], &m[3], &m[4]) as f64 / 1000.0;
+        let end = clock(&m[5], &m[6], &m[7], &m[8]) as f64 / 1000.0;
+        *batches.entry(n / book_formats::CUES_PER_BATCH).or_default() |= spans.iter().any(|(a, b)| start < *b && end > *a);
+    }
+    batches.into_iter().filter(|(_, inside)| *inside).map(|(n, _)| (n + 1).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video_media::Stream;
+    use glossarion_core::db::Db;
+
+    fn cases() -> Value {
+        serde_json::from_str(include_str!("../../../../../tests/fixtures/video_job_cases.json")).unwrap()
+    }
+
+    fn config(values: &Value) -> ConfigStore {
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        cfg.with_values(values.as_object().unwrap().clone())
+    }
+
+    fn info_of(case: &Value) -> MediaInfo {
+        let streams = rows(case, "streams")
+            .iter()
+            .map(|s| Stream {
+                index: s["index"].as_u64().unwrap() as u32,
+                kind: text(s, "kind").into(),
+                codec: text(s, "codec").into(),
+                position: 0,
+                language: text(s, "language").into(),
+                title: text(s, "title").into(),
+                flags: rows(s, "flags").iter().map(|f| f.as_str().unwrap().into()).collect(),
+                filename: String::new(),
+                mimetype: String::new(),
+                sample_format: String::new(),
+            })
+            .collect();
+        MediaInfo { path: text(case, "path").into(), duration: 0.0, streams }
+    }
+
+    fn sidecars_of(case: &Value) -> Vec<SubtitleSource> {
+        rows(case, "sidecars")
+            .iter()
+            .map(|s| SubtitleSource {
+                codec: text(s, "codec").into(),
+                language: text(s, "language").into(),
+                title: String::new(),
+                default: s["default"].as_bool().unwrap_or(false),
+                forced: false,
+                stream: None,
+                path: Some(text(s, "path").into()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_settings_and_lyrics_match_python() {
+        let c = cases();
+        for case in rows(&c, "tags") {
+            assert_eq!(language_tag(text(case, "name")), text(case, "tag"));
+        }
+        for case in rows(&c, "settings") {
+            assert_eq!(json!(VideoSettings::load(&config(&case["config"]))), case["settings"]);
+        }
+        for case in rows(&c, "lyrics") {
+            assert_eq!(lyrics_to_srt(text(case, "text"), text(case, "extension")), text(case, "srt"));
+        }
+        let python = include_str!("../../../../../src/language_options.py");
+        let names: Vec<&str> = python.lines().filter_map(|l| l.trim().strip_prefix('"')?.strip_suffix("\",")).collect();
+        assert_eq!(names, TARGET_LANGUAGES);
+    }
+
+    #[test]
+    fn the_questions_and_answers_match_python() {
+        let c = cases();
+        for case in rows(&c, "sources") {
+            let settings = VideoSettings::load(&config(&case["config"]));
+            let videos: Vec<_> = rows(case, "videos").iter().map(|v| (info_of(v), sidecars_of(v))).collect();
+            let list: Vec<Video> = videos.iter().map(|(i, s)| (i, s.as_slice())).collect();
+            let automatic: Vec<_> =
+                list.iter().map(|(i, s)| automatic_choice(i, s, &settings.source, &settings.source_language)).collect();
+            assert_eq!(json!(automatic), case["automatic"]);
+            let question = source_question(&list, &settings);
+            assert_eq!(question.as_ref().map_or(-1, |(at, _)| *at as i64), case["at"].as_i64().unwrap());
+            if let Some((_, question)) = question {
+                for (key, value) in case["question"].as_object().unwrap() {
+                    assert_eq!(&question[key], value, "{key}");
+                }
+            }
+        }
+        for case in rows(&c, "options") {
+            let cfg = config(&case["config"]);
+            let transcribe = case["transcribe"].as_bool().unwrap();
+            let question = options_question(&cfg, &VideoSettings::load(&cfg), transcribe);
+            for key in ["transcribe", "backend", "backends", "audio_language", "output_mode"] {
+                assert_eq!(question[key], case[key], "{key}");
+            }
+            let languages = rows(&question, "languages");
+            assert_eq!(json!(languages.len()), case["count"]);
+            assert_eq!(json!(languages.iter().take(4).map(|l| &l[0]).collect::<Vec<_>>()), case["first"]);
+            assert_eq!(json!(languages.iter().filter(|l| l[1] == true).map(|l| &l[0]).collect::<Vec<_>>()), case["ticked"]);
+        }
+        for case in rows(&c, "answers") {
+            let (source, options) = (source_answer(&case["source"]), options_answer(&case["options"]).unwrap());
+            let settings = VideoSettings::load(&config(&json!({})));
+            let (result, changed) = answered(&settings, source.as_ref(), &options, case["transcribe"].as_bool().unwrap());
+            assert_eq!(Value::Object(changed.clone()), case["changed"]);
+            let loaded = VideoSettings::load(&config(&Value::Object(changed)));
+            assert_eq!(loaded, VideoSettings { backend: loaded.backend.clone(), ..result });
+        }
+        assert!(source_answer(&Value::Null).is_none() && options_answer(&json!(false)).is_none());
+    }
+
+    #[test]
+    fn the_record_continues_an_earlier_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (video, folder) = (tmp.path().join("ep01.mkv"), tmp.path().join("out"));
+        std::fs::write(&video, "video").unwrap();
+        let mut settings = VideoSettings { languages: vec!["English".into(), "Korean".into()], ..VideoSettings::load(&config(&json!({}))) };
+        settings.source_language = "ko".into();
+        let start = |settings: &VideoSettings| begin(&folder, &video, &SourceChoice::transcribe(), settings).unwrap();
+        start(&settings);
+        let silences = || Ok(vec![(8.0, 9.0)]);
+        let parts = plan_parts(&load_record(&folder).unwrap(), 20.0, 12.0, silences).unwrap();
+        assert_eq!(parts.iter().map(|p| seconds(p, "end")).collect::<Vec<_>>(), [8.5, 20.0]);
+        change_record(&folder, |r| {
+            r["parts"] = json!(parts);
+            r["parts"][0]["status"] = json!("done");
+            r["parts"][0]["cues"] = json!([[1000, 2000, "하나"], [3000, 4000, "둘"]]);
+        })
+        .unwrap();
+        let record = start(&settings);
+        // a service that takes shorter parts: only the unfinished part is cut again
+        let again = plan_parts(&record, 20.0, 8.0, silences).unwrap();
+        assert_eq!((again.len(), text(&again[0], "status"), seconds(&again[1], "start")), (3, "done", 8.5));
+        assert_eq!(text(&stage_rows(&record)[1], "label"), "Audio part 1 · 0:00 to 0:08");
+        change_record(&folder, |r| r["parts"] = json!([again[0]])).unwrap();
+        let info = MediaInfo { path: video.clone(), duration: 20.0, streams: vec![] };
+        let path = write_transcript(&folder, &info, "ko", &|_, _| {}).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("00:00:03,000 --> 00:00:04,000\n둘"));
+        assert!(folder.join("ep01.original.srt").is_file(), "ep01.ko.srt is the Korean translation");
+        assert_eq!(ready_source(&folder, &load_record(&folder).unwrap()), Some(path.clone()));
+        assert_eq!(batches_between(&path, &[(0.0, 1.5)]), ["1"]);
+        assert!(batches_between(&path, &[(4.5, 9.0)]).is_empty());
+
+        // without ffmpeg only the files can be written
+        let no_log = |_: &str, _: String| {};
+        let token = CancellationToken::new();
+        let write = || write_output(&folder, tmp.path(), None, &token, &no_log);
+        assert_eq!(write().unwrap_err().to_string(), NO_LANGUAGE_DONE);
+        std::fs::write(folder.join("ep01.en.srt"), "1\n").unwrap();
+        change_language(&folder, "en", json!({"status": "done", "file": "ep01.en.srt"})).unwrap();
+        settings.output_mode = "files".into();
+        assert_eq!(text(&start(&settings)["output"], "status"), "pending");
+        assert_eq!(write().unwrap(), folder);
+        let record = load_record(&folder).unwrap();
+        assert_eq!(text(stage_rows(&record).last().unwrap(), "text"), "Files written");
+
+        // another language of the audio is another transcript
+        settings.source_language = "ja".into();
+        let record = start(&settings);
+        assert_eq!((rows(&record, "parts").len(), text(&record["source"], "state")), (0, "pending"));
+        assert_eq!(text(&record["languages"][0], "status"), "done", "until the new transcript is there and differs");
+    }
+}

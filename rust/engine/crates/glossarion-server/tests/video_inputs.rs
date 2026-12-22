@@ -1,0 +1,291 @@
+//! Video inputs through the server: the two questions, transcription in parts that continues where it stopped, one
+//! subtitle run per language with one glossary, the output, and the Progress manager's buttons. ffmpeg and ffprobe
+//! are a small program built here (the "video" is the JSON ffprobe answers with); the real ones are tested in
+//! `video_media.rs`.
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::{Json, Router};
+use glossarion_server::start_server;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TOOL: &str = r#"
+use std::io::Write;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let last = args.last().unwrap().clone();
+    if args[0].to_lowercase().replace(".exe", "").ends_with("ffprobe") {
+        return print!("{}", std::fs::read_to_string(last).unwrap());
+    }
+    let format = args.iter().rposition(|a| a == "-f").map(|at| args[at + 1].clone()).unwrap_or_default();
+    match format.as_str() {
+        "null" => eprintln!("[silencedetect] silence_start: 700\n[silencedetect] silence_end: 702 | silence_duration: 2"),
+        "wav" => {
+            let size = 800u32 * 32000;
+            let mut out = Vec::from(&b"RIFF"[..]);
+            out.extend((36 + size).to_le_bytes());
+            out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            out.extend(16000u32.to_le_bytes());
+            out.extend(32000u32.to_le_bytes());
+            out.extend(b"\x02\0\x10\0data");
+            out.extend(size.to_le_bytes());
+            out.resize(44 + size as usize, 0);
+            std::fs::File::create(last).unwrap().write_all(&out).unwrap();
+        }
+        "srt" => std::fs::write(last, "1\n00:00:01,000 --> 00:00:02,000\nこんばんは\n").unwrap(),
+        _ => std::fs::write(last, args.join("\n")).unwrap(),
+    }
+}
+"#;
+
+#[derive(Clone, Default)]
+struct Mock {
+    /// The language each translation asked for, and "glossary" for a glossary request.
+    chat: Arc<Mutex<Vec<String>>>,
+    /// The size of each transcribed part; one after the first fails until `ready`.
+    parts: Arc<Mutex<Vec<usize>>>,
+    ready: Arc<Mutex<bool>>,
+}
+
+async fn chat(State(mock): State<Mock>, Json(body): Json<Value>) -> Json<Value> {
+    let texts = |role: &str| -> String {
+        let messages = body["messages"].as_array().unwrap().iter();
+        messages.filter(|m| m["role"] == role).filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n")
+    };
+    let (system, user) = (texts("system"), texts("user"));
+    let content = if let Some(language) = ["TO English", "TO Korean"].into_iter().find(|l| system.contains(l)) {
+        mock.chat.lock().unwrap().push(format!("{} {}", &language[3..], system.contains("Aoi")));
+        user.replace("こんにちは、アオイ", &format!("Hello {language}, Aoi")).replace("さようなら", "Bye").replace("こんばんは", "Evening")
+    } else {
+        mock.chat.lock().unwrap().push("glossary".into());
+        r#"[{"source":"アオイ","translation":"Aoi","category":"character","gender":"female"}]"#.into()
+    };
+    Json(json!({"model": "mock", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}))
+}
+
+async fn transcribe(State(mock): State<Mock>, body: Bytes) -> (StatusCode, Json<Value>) {
+    let mut parts = mock.parts.lock().unwrap();
+    parts.push(body.len());
+    let first = body.len() > 10_000_000;
+    if !first && !*mock.ready.lock().unwrap() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "no such file"}})));
+    }
+    let text = if first { "こんにちは、アオイ" } else { "さようなら" };
+    (StatusCode::OK, Json(json!({"text": text, "language": "japanese", "segments": [{"start": 1.0, "end": 3.0, "text": text}]})))
+}
+
+struct Client {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl Client {
+    async fn get(&self, path: &str) -> Value {
+        self.http.get(format!("{}{path}", self.base)).bearer_auth("t").send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        self.http.post(format!("{}{path}", self.base)).bearer_auth("t").json(&body).send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn job(&self, body: Value) -> String {
+        let job = self.post("/api/jobs", body).await;
+        job["id"].as_str().unwrap_or_else(|| panic!("{job}")).to_string()
+    }
+
+    /// The job once it is waiting for an answer to `kind`, or finished.
+    async fn wait(&self, id: &str, kind: &str) -> Value {
+        for _ in 0..1200 {
+            let jobs = self.get("/api/jobs").await;
+            let history = jobs["history"].as_array().cloned().unwrap_or_default();
+            for job in std::iter::once(&jobs["current"]).chain(&history).filter(|j| j["id"] == id) {
+                let state = job["state"].as_str().unwrap();
+                if matches!(state, "done" | "failed" | "stopped") || (state == "waiting" && job["question"]["kind"] == kind) {
+                    return job.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("job {id} did not finish");
+    }
+
+    /// `(label, text, detail)` of a video's stages.
+    async fn stages(&self, book: &str) -> Vec<String> {
+        let page = self.get(&format!("/api/video/progress?book={book}")).await;
+        let row = |s: &Value| format!("{} = {} {}", s["label"].as_str().unwrap(), s["text"].as_str().unwrap(), s["detail"].as_str().unwrap());
+        page["stages"].as_array().unwrap_or_else(|| panic!("{page}")).iter().map(row).collect()
+    }
+}
+
+fn build_tools(folder: &Path) {
+    let source = folder.join("tool.rs");
+    std::fs::write(&source, TOOL).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let program = folder.join(format!("ffmpeg{suffix}"));
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    assert!(std::process::Command::new(rustc).arg(&source).arg("-o").arg(&program).status().unwrap().success());
+    std::fs::copy(&program, folder.join(format!("ffprobe{suffix}"))).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let all = std::iter::once(folder.to_path_buf()).chain(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(all).unwrap());
+}
+
+fn video(path: &Path, subtitles: bool) {
+    let mut streams = vec![
+        json!({"index": 0, "codec_type": "video", "codec_name": "h264"}),
+        json!({"index": 1, "codec_type": "audio", "codec_name": "aac", "tags": {"language": "jpn"}}),
+    ];
+    if subtitles {
+        streams.push(json!({"index": 2, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "jpn"}}));
+    }
+    std::fs::write(path, json!({"format": {"duration": "800"}, "streams": streams}).to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn videos_are_translated_into_every_language() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_tools(tmp.path());
+    let mock = Mock::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/audio/transcriptions", post(transcribe))
+        .layer(DefaultBodyLimit::disable())
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let data = tmp.path().join("data");
+    let (addr, _server) = start_server(&data, "127.0.0.1:0".parse().unwrap(), "t".into()).await.unwrap();
+    let c = Client { http: reqwest::Client::new(), base: format!("http://{addr}") };
+    c.post(
+        "/api/providers",
+        json!({"id": "mockllm", "name": "Mock", "adapter": "openai_compatible", "base_url": mock_url, "default_models": ["mockllm/test-1"],
+            "route_prefixes": ["mockllm/"], "supports_streaming": true, "supports_reasoning": true, "requires_api_key": true}),
+    )
+    .await;
+    let out = tmp.path().join("out");
+    let config = json!({
+        "model": "mockllm/test-1", "delay": 0, "api_key": "k", "enable_streaming": false, "batch_translation": false,
+        "auto_glossary_mode": "balanced", "output_language": "English", "output_mode": "image",
+        "active_profile": "Test", "prompt_profiles": {"Test": "TO {target_lang}. Keep the tags."},
+        "output_directory": out, "use_transcription_keys": true,
+        "transcription_keys": [{"provider": "custom", "model": "my-whisper", "api_key": "k", "custom_endpoint": mock_url, "use_individual_endpoint": true}],
+    });
+    c.http.patch(format!("{}/api/config", c.base)).bearer_auth("t").json(&config).send().await.unwrap();
+    c.get("/api/download-confirm").await; // a window is there: the run asks
+
+    let (ep01, ep02) = (tmp.path().join("ep01.mkv"), tmp.path().join("ep02.mkv"));
+    video(&ep01, false);
+    video(&ep02, true);
+    let imported = c.post("/api/library/import", json!({"paths": [ep01, ep02]})).await;
+    assert_eq!(imported["imported"].as_array().unwrap().len(), 2, "each file is a book of its own: {imported}");
+    let library = c.get("/api/library").await;
+    let books = library["books"].as_array().unwrap();
+    let find = |name: &str| books.iter().find(|b| b["title"] == name).unwrap().clone();
+    let (one, two) = (find("ep01"), find("ep02"));
+    let (id, id2) = (one["id"].as_str().unwrap().to_string(), two["id"].as_str().unwrap().to_string());
+    let folder = Path::new(one["output_folder"].as_str().unwrap()).to_path_buf();
+    let folder2 = Path::new(two["output_folder"].as_str().unwrap()).to_path_buf();
+
+    // closing a question starts nothing
+    let run = || json!({"kind": "translate", "inputs": [id, id2]});
+    let job = c.job(run()).await;
+    assert_eq!(c.wait(&job, "video_source").await["state"], "waiting");
+    c.post(&format!("/api/jobs/{job}/answer"), json!({"answer": null})).await;
+    c.wait(&job, "").await;
+    assert!(mock.parts.lock().unwrap().is_empty() && mock.chat.lock().unwrap().is_empty());
+
+    // ep02 has subtitles, ep01 only speech
+    let job = c.job(run()).await;
+    let question = c.wait(&job, "video_source").await["question"].clone();
+    assert_eq!((&question["name"], &question["others"]), (&json!("ep02.mkv"), &json!(true)));
+    let choice = question["rows"][0]["choice"].clone();
+    c.post(&format!("/api/jobs/{job}/answer"), json!({"answer": {"choice": choice, "other_language": "auto", "dont_ask": false}})).await;
+    let question = c.wait(&job, "video_options").await["question"].clone();
+    assert_eq!(question["transcribe"], true, "for ep01");
+    let answer = json!({"backend": "api", "audio_language": "ja", "output_mode": "mux", "languages": ["English", "Korean"], "dont_ask": true});
+    c.post(&format!("/api/jobs/{job}/answer"), json!({"answer": answer})).await;
+    let done = c.wait(&job, "").await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert!(done["error"].as_str().unwrap().contains("ep01.mkv: 1 of 2 audio parts could not be transcribed."), "{done}");
+    assert_eq!(
+        c.stages(&id2).await,
+        [
+            "Subtitles (Japanese) = Taken from the file ep02.srt",
+            "English = Done ep02.en.srt",
+            "Korean = Done ep02.ko.srt",
+            "Output: Video with translated subtitles added (no re-encode) = Video written ep02.translated.mkv",
+        ]
+    );
+    assert!(std::fs::read_to_string(folder2.join("ep02.en.srt")).unwrap().contains("Evening"));
+    let mux = std::fs::read_to_string(folder2.join("ep02.translated.mkv")).unwrap();
+    assert!(mux.contains("ep02.en.srt") && mux.contains("ep02.ko.srt"), "{mux}");
+    let progress = c.get(&format!("/api/progress?book={id2}")).await;
+    let row = progress["chapters"].as_array().unwrap().iter().find(|r| r["key"] == "1").unwrap();
+    assert_eq!((&row["status"], &row["output_file"]), (&json!("completed"), &json!("ep02.translated.mkv")));
+
+    // the next run asks nothing and sends the missing part only; both languages use the names of the first
+    assert_eq!(mock.parts.lock().unwrap().len(), 2);
+    *mock.ready.lock().unwrap() = true;
+    mock.chat.lock().unwrap().clear();
+    let job = c.job(run()).await;
+    let done = c.wait(&job, "").await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(mock.parts.lock().unwrap().len(), 3);
+    assert_eq!(*mock.chat.lock().unwrap(), ["glossary", "English true", "Korean true"]);
+    let stages = c.stages(&id).await;
+    assert_eq!(
+        stages[..4],
+        [
+            "Subtitles (Japanese) = Transcribed ep01.srt",
+            "Audio part 1 · 0:00 to 11:41 = Done 1 lines",
+            "Audio part 2 · 11:41 to 13:20 = Done 1 lines",
+            "English = Done ep01.en.srt",
+        ]
+    );
+    let korean = std::fs::read_to_string(folder.join("ep01.ko.srt")).unwrap();
+    assert!(korean.contains("00:00:01,000 -->") && korean.contains("Hello TO Korean") && korean.contains("00:11:42,000 -->"), "{korean}");
+    assert!(folder.join("ep01.ja.srt").is_file(), "the transcript");
+    assert_eq!(c.get("/api/library").await["books"].as_array().unwrap().len(), 2, "the languages are not books of their own");
+
+    // the Progress manager: a language again, a part again, the output again
+    let calls = |mock: &Mock| std::mem::take(&mut *mock.chat.lock().unwrap());
+    calls(&mock);
+    assert_eq!(c.post("/api/video/retranslate", json!({"book": id, "tag": "ko"})).await["ok"], true);
+    assert!(c.stages(&id).await[4].starts_with("Korean = Pending"));
+    let again = json!({"kind": "translate", "inputs": [id]});
+    assert_eq!(c.wait(&c.job(again.clone()).await, "").await["state"], "done");
+    assert_eq!(calls(&mock), ["Korean true"]);
+
+    let page = c.get(&format!("/api/video/progress?book={id}")).await;
+    let english = page["stages"][3]["book_id"].as_str().unwrap().to_string();
+    let progress = c.get(&format!("/api/progress?book={english}")).await;
+    assert!(progress["chapters"].as_array().unwrap().iter().any(|r| r["key"] == "1" && r["status"] == "completed"), "{progress}");
+    let batch = json!({"kind": "retranslate", "inputs": [english], "params": {"chapter_keys": ["1"]}});
+    assert_eq!(c.wait(&c.job(batch).await, "").await["state"], "done");
+    assert_eq!(calls(&mock), ["English true"], "a batch of one language");
+
+    assert_eq!(c.post("/api/video/retranscribe", json!({"book": id, "parts": [1]})).await["ok"], true);
+    assert_eq!(c.wait(&c.job(again.clone()).await, "").await["state"], "done");
+    assert_eq!(mock.parts.lock().unwrap().len(), 4);
+    assert_eq!(calls(&mock), ["English true", "Korean true"], "the batch that covers the part");
+
+    std::fs::remove_file(folder.join("ep01.translated.mkv")).unwrap();
+    std::fs::remove_file(folder.join("ep01.en.srt")).unwrap();
+    let job = c.post("/api/video/output", json!({"book": id})).await;
+    assert_eq!(c.wait(job["id"].as_str().unwrap(), "").await["state"], "done");
+    assert!(folder.join("ep01.translated.mkv").is_file() && folder.join("ep01.en.srt").is_file());
+    assert!(calls(&mock).is_empty());
+
+    // nothing is left to do
+    assert_eq!(c.wait(&c.job(again).await, "").await["state"], "done");
+    assert!(calls(&mock).is_empty());
+    assert_eq!(mock.parts.lock().unwrap().len(), 4);
+}

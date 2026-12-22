@@ -815,7 +815,7 @@ export function TranslateWorkspace() {
         )}
 
         {/* Glossary Review Gate Banner */}
-        {currentJob?.state === "waiting" && (
+        {currentJob?.state === "waiting" && !currentJob.question?.kind && (
           <div className="flex items-center justify-between gap-4 rounded-[10px] border border-warn/40 bg-warn/10 px-5 py-3">
             <div>
               <div className="text-[13.5px] font-semibold text-fg">Glossary extraction ready for review</div>
