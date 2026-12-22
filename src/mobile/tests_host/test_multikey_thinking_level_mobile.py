@@ -20,6 +20,7 @@ for entry in (str(MOBILE_DIR / "app"), str(MOBILE_DIR.parent), str(REPO_DIR / "t
 
 pytest.importorskip("google.genai")
 
+from test_gemini_thinking_off_routes import service_account  # noqa: E402,F401  (fixture)
 from test_multikey_thinking_level import (  # noqa: E402,F401  (the fixture runs here too)
     gemini_server,
     key,
@@ -97,3 +98,28 @@ def test_the_effort_list_offers_every_level_for_a_model_the_table_does_not_have(
     monkeypatch.setattr(gemini_policy, "_POLLED_THINKING_LEVELS", {model.rsplit("/", 1)[-1]: ("low", "high")})
     control = effort_control(model, stored.get)
     assert (control.value, [choice.value for choice in control.choices]) == ("high", ["off", "low", "high"])
+
+
+@pytest.mark.parametrize("model, level", [("gemini-4-neon", "low"), ("gemini-3-flash-preview", "minimal")])
+def test_thinking_off_in_the_app_reaches_a_vertex_request(gemini_server, service_account, monkeypatch, tmp_path, model, level):
+    """Off in the Effort list, with xhigh still stored: vertex/ requests went out with xhigh."""
+    import app_paths
+    from glossarion_mobile.services.thinking_effort import effort_control
+    from headless_owner import HeadlessOwner
+    from test_gemini_thinking_off_routes import send, sent
+
+    config = {"model": "vertex/" + model, "api_key": service_account, "thinking_level": "xhigh", "thinking_budget": -1}
+    off = next(c for c in effort_control("vertex/" + model, {**config, "enable_gemini_thinking": True}.get).choices
+               if c.value == "off")
+    config.update(off.writes)
+    assert config["enable_gemini_thinking"] is False
+    monkeypatch.setattr(app_paths, "CONFIG_FILE", str(tmp_path / "config.json"))
+    owner = HeadlessOwner(config, host=types.SimpleNamespace(log=lambda _message: None))
+    env = owner._get_environment_variables(str(tmp_path / "book.epub"), owner.api_key_entry.text())
+    for name in ("GEMINI_THINKING_LEVEL", "ENABLE_GEMINI_THINKING", "THINKING_BUDGET"):
+        monkeypatch.setenv(name, str(env[name]))
+    assert env["GEMINI_THINKING_LEVEL"] == "xhigh"
+    send("vertex/" + model, service_account, tmp_path)
+    request, lines = sent(gemini_server)
+    assert request == (model, level, None)
+    assert lines[-1].endswith(f"(thinking level: {level}, raised from off)")

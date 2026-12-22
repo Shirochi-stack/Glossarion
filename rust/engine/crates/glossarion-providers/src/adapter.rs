@@ -186,18 +186,20 @@ const GEMINI_THINKING_PARAMS: [&str; 2] = ["thinking_config", "thinkingConfig"];
 
 /// `generationConfig.thinkingConfig` of a Gemini request: the key's own `thinking_config` custom
 /// parameter when it has one, else the request's thinking level (Gemini 3 and later, as the model
-/// accepts it) or thinking budget (older models). None sends no thinking settings.
+/// accepts it) or thinking budget (older models). The effort `off` sends what turns thinking off, or
+/// the least the model takes ([`crate::long_decode::thinking_off`]). None sends no thinking settings.
 pub fn gemini_thinking_config(req: &CompletionRequest) -> Option<Value> {
     let mut cfg = Map::new();
     let own = GEMINI_THINKING_PARAMS
         .iter()
         .find_map(|name| req.extra_params.as_ref()?.get(*name)?.as_object())
         .filter(|own| !own.is_empty());
-    let level = req
-        .reasoning_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none"));
+    let effort = req.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let off = effort.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "off" | "none"));
+    let (level, budget) = match req.thinking_budget {
+        None if off => crate::long_decode::thinking_off(&req.model),
+        budget => (effort.filter(|_| !off).map(String::from), budget),
+    };
     if let Some(own) = own {
         for (name, value) in own {
             let name = match name.as_str() {
@@ -208,11 +210,11 @@ pub fn gemini_thinking_config(req: &CompletionRequest) -> Option<Value> {
             };
             cfg.insert(name.into(), value.clone());
         }
-    } else if let (true, Some(level)) = (crate::long_decode::uses_thinking_level(&req.model), level) {
+    } else if let (true, Some(level)) = (crate::long_decode::uses_thinking_level(&req.model), level.as_deref()) {
         // Sending both `thinkingLevel` and `thinkingBudget` is rejected.
         let level = crate::long_decode::thinking_level(&req.model, level);
         cfg.insert("thinkingLevel".into(), json!(level.to_ascii_uppercase()));
-    } else if let Some(budget) = req.thinking_budget {
+    } else if let Some(budget) = budget {
         cfg.insert("thinkingBudget".into(), json!(budget));
     } else if level.is_some() && crate::long_decode::thinks_by_budget(&req.model) {
         // Gemini 2.5 rejects a thinking level: -1 lets the model choose (`thinking_budget` -1).
@@ -224,7 +226,10 @@ pub fn gemini_thinking_config(req: &CompletionRequest) -> Option<Value> {
     if !cfg.contains_key("includeThoughts") {
         // Include Model Reasoning Metadata (`enable_thoughts`) or streamed thinking logs; the
         // dispatcher passes the result as `gemini_include_thoughts`.
-        cfg.insert("includeThoughts".into(), json!(req.setting("gemini_include_thoughts", "", "1") != "0"));
+        // A budget of 0 leaves no thoughts to include.
+        let thinks = cfg.get("thinkingBudget").and_then(Value::as_i64) != Some(0);
+        let include = thinks && req.setting("gemini_include_thoughts", "", "1") != "0";
+        cfg.insert("includeThoughts".into(), json!(include));
     }
     Some(Value::Object(cfg))
 }
@@ -2479,6 +2484,9 @@ mod tests {
         req.thinking_budget = Some(2048);
         let thinking = a.build_request_body(&req)["generationConfig"]["thinkingConfig"].clone();
         assert_eq!(thinking, json!({"thinkingBudget": 2048, "includeThoughts": true}));
+        (req.reasoning_effort, req.thinking_budget) = (Some("off".into()), None);
+        let thinking = a.build_request_body(&req)["generationConfig"]["thinkingConfig"].clone();
+        assert_eq!(thinking, json!({"thinkingBudget": 0, "includeThoughts": false}));
     }
 
     #[test]
@@ -2540,6 +2548,9 @@ mod sent_thinking_tests {
             ("gemini", "gemini-4-neon", Some("minimal"), &[][..], "low", ", raised from minimal"),
             ("gemini", "gemini-4-neon", Some("xhigh"), &[][..], "xhigh", ""),
             ("gemini", "gemini-4-neon", None, &[][..], "", ""),
+            ("gemini", "gemini-4-neon", Some("off"), &[][..], "low", ", raised from off"),
+            ("vertex", "gemini-3-flash-preview", Some("off"), &[][..], "minimal", ", raised from off"),
+            ("vertex", "gemini-3-pro-image-preview", Some("off"), &[][..], "", ""),
             ("authgem", "gemini-4-hydrogen", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),
             ("authgem", "gemini-4-hydrogen", Some("medium"), &[][..], "medium", ""),
             ("authgrok", "grok-4.5", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),

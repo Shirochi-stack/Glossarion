@@ -111,6 +111,24 @@ pub fn thinking_level(model: &str, level: &str) -> String {
     }
 }
 
+/// `gemini_request_thinking` with thinking off: the `(level, budget)` sent for `model`. A model that
+/// cannot turn thinking off gets the least instead: `minimal` for Flash and `low` for the others, as
+/// far as the model takes them, and a budget of 128 for Gemini 2.5 Pro. Neither for a model without
+/// thinking settings.
+pub fn thinking_off(model: &str) -> (Option<String>, Option<u32>) {
+    let id = gemini_model_id(model);
+    if id.contains("image") {
+        (None, None)
+    } else if uses_thinking_level(model) {
+        let least = if id.contains("flash") { "minimal" } else { "low" };
+        (Some(thinking_level(model, least)), None)
+    } else if thinks_by_budget(model) {
+        (None, Some(if id.contains("gemini-2.5-pro") { 128 } else { 0 }))
+    } else {
+        (None, None)
+    }
+}
+
 /// `gemini_ignores_sampling`: Gemini 3.5 and later and unnumbered ids ignore temperature, top_p
 /// and top_k; Gemini 3 and 3.1 still use them.
 pub fn ignores_sampling(model: &str) -> bool {

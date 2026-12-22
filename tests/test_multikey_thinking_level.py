@@ -32,6 +32,9 @@ IN_PROGRESS = re.compile(r"\[(?P<thread>[^\]]+)\] API call in progress \(model=(
 
 class MockGemini(BaseHTTPRequestHandler):
     def do_POST(self):
+        if self.path == "/token":                   # a Google Cloud service account (Vertex AI)
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            return self.answer(json.dumps({"access_token": "mock-token", "expires_in": 3600, "token_type": "Bearer"}).encode())
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         if self.path.endswith("/v1/messages"):
             return self.answer_claude(body)
@@ -46,8 +49,11 @@ class MockGemini(BaseHTTPRequestHandler):
                   "modelVersion": model}
         stream = "streamGenerateContent" in self.path
         data = (b"data: " + json.dumps(answer).encode() + b"\r\n\r\n") if stream else json.dumps(answer).encode()
+        self.answer(data, "text/event-stream" if stream else "application/json")
+
+    def answer(self, data, content_type="application/json"):
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

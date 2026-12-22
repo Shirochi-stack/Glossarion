@@ -939,7 +939,10 @@ pub fn resolve_thinking_params(
             }
         }
         "gemini" | "authgem" => {
-            if cfg.get_bool_any(&["enable_gemini_thinking"], true) {
+            // a thinking budget of 0 turns thinking off too
+            let budget = cfg.get("thinking_budget").ok().flatten();
+            let budget_off = budget.is_some_and(|v| v.as_i64() == Some(0) || v.as_str().map(str::trim) == Some("0"));
+            if cfg.get_bool_any(&["enable_gemini_thinking"], true) && !budget_off {
                 (
                     cfg_effort_or("thinking_level", "high"),
                     cfg_i64_budget("thinking_budget"),
@@ -1008,6 +1011,69 @@ fn thinking_provider<'a>(manifest: &'a glossarion_providers::ProviderManifest, m
             "gemini"
         }
         _ => &manifest.id,
+    }
+}
+
+/// The thinking settings of one request (`req.reasoning_effort`, `req.thinking_budget`), for the
+/// provider and model of the key it goes out with. Gemini thinking that is off goes out as the effort
+/// `off` (the Gemini adapters send what the model takes for it): a request without any thinking
+/// settings thinks at the model's default level.
+fn apply_thinking(
+    cfg: &ConfigStore,
+    stage: &str,
+    tag: &str,
+    manifest: &glossarion_providers::ProviderManifest,
+    key: &KeyPoolEntry,
+    req: &mut CompletionRequest,
+) {
+    // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
+    // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
+    // unless this stage explicitly disabled thinking in Settings.
+    let stage_thinking_disabled = (stage == "manga_ocr"
+        && cfg.get_bool_any(
+            &["manga_settings.ocr.manga_ocr_disable_thinking"],
+            true,
+        ))
+        || (stage == "manga_manual_translate"
+            && cfg.get_bool_any(
+                &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
+                true,
+            ))
+        || (stage == "glossary"
+            && cfg.get_bool_any(
+                &["disable_glossary_thinking", "glossary_disable_thinking"],
+                false,
+            ));
+    if !stage_thinking_disabled {
+        // Book title, metadata and TOC requests think a little (Lightweight thinking level)
+        // when their "skip thinking" switch is on.
+        let thinking_provider = thinking_provider(manifest, &req.model);
+        let (resolved_eff, resolved_bud) =
+            if crate::request_settings::lightweight_context(cfg, stage, tag).is_some() {
+                crate::request_settings::lightweight_thinking(cfg, thinking_provider, &req.model)
+            } else {
+                resolve_thinking_params(cfg, thinking_provider)
+            };
+        req.reasoning_effort = resolved_eff;
+        req.thinking_budget = resolved_bud;
+    }
+    let gemini = matches!(manifest.adapter, AdapterKind::Gemini | AdapterKind::Vertex | AdapterKind::AuthGemVertex)
+        && req.model.to_ascii_lowercase().contains("gemini");
+    if let Some(ref re) = key.reasoning_effort {
+        if matches!(re.to_ascii_lowercase().as_str(), "off" | "none") {
+            req.reasoning_effort = None;
+            if gemini {
+                req.thinking_budget = None;
+            }
+        } else {
+            req.reasoning_effort = Some(re.clone());
+        }
+    }
+    if let Some(tb) = key.thinking_budget {
+        req.thinking_budget = if tb == 0 { None } else { Some(tb) };
+    }
+    if gemini && req.reasoning_effort.is_none() && req.thinking_budget.is_none() {
+        req.reasoning_effort = Some("off".into());
     }
 }
 
@@ -1466,50 +1532,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         if let Some(over) = route.base_url_override.clone() {
             req.base_url_override = over;
         }
-        // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
-        // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
-        // unless this stage explicitly disabled thinking in Settings.
-        let stage_thinking_disabled = (ctx.stage == "manga_ocr"
-            && ctx.config.get_bool_any(
-                &["manga_settings.ocr.manga_ocr_disable_thinking"],
-                true,
-            ))
-            || (ctx.stage == "manga_manual_translate"
-                && ctx.config.get_bool_any(
-                    &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
-                    true,
-                ))
-            || (ctx.stage == "glossary"
-                && ctx.config.get_bool_any(
-                    &["disable_glossary_thinking", "glossary_disable_thinking"],
-                    false,
-                ));
-        if !stage_thinking_disabled {
-            // Book title, metadata and TOC requests think a little (Lightweight thinking level)
-            // when their "skip thinking" switch is on.
-            let thinking_provider = thinking_provider(&manifest, &model_id);
-            let (resolved_eff, resolved_bud) =
-                if crate::request_settings::lightweight_context(ctx.config, ctx.stage, ctx.tag).is_some() {
-                    crate::request_settings::lightweight_thinking(ctx.config, thinking_provider, &model_id)
-                } else {
-                    resolve_thinking_params(ctx.config, thinking_provider)
-                };
-            req.reasoning_effort = resolved_eff;
-            req.thinking_budget = resolved_bud;
-        }
         if let Some(t) = chosen_entry.temperature {
             req.temperature = Some(t);
         }
-        if let Some(ref re) = chosen_entry.reasoning_effort {
-            if matches!(re.to_ascii_lowercase().as_str(), "off" | "none") {
-                req.reasoning_effort = None;
-            } else {
-                req.reasoning_effort = Some(re.clone());
-            }
-        }
-        if let Some(tb) = chosen_entry.thinking_budget {
-            req.thinking_budget = if tb == 0 { None } else { Some(tb) };
-        }
+        apply_thinking(ctx.config, ctx.stage, ctx.tag, &manifest, &chosen_entry, &mut req);
         if let Some(mt) = chosen_entry.max_output_tokens {
             req.max_tokens = Some(mt);
         }
@@ -2722,6 +2748,11 @@ mod tests {
     /// Sends one parallel request per entry of `keys` through the real key rotation with the thinking
     /// level set to `xhigh`: what the server got, sorted, and the "API call in progress" lines.
     async fn rotate(keys: Vec<Value>) -> (Vec<(String, String, Value)>, Vec<String>) {
+        rotate_with(keys, &[]).await
+    }
+
+    /// [`rotate`] with other settings on top.
+    async fn rotate_with(keys: Vec<Value>, settings: &[(&str, Value)]) -> (Vec<(String, String, Value)>, Vec<String>) {
         let (base, seen) = gemini_server().await;
         let sends = keys.len();
         let keys: Vec<Value> = keys
@@ -2734,7 +2765,7 @@ mod tests {
                 key
             })
             .collect();
-        let cfg = checks_cfg(&[
+        let mut all = vec![
             ("model", json!("gemini-helium")),
             ("thinking_level", json!("xhigh")),
             ("enable_gemini_thinking", json!(true)),
@@ -2746,7 +2777,9 @@ mod tests {
             ("use_fallback_keys", json!(false)),
             ("enable_streaming", json!(false)),
             ("delay", json!(0)),
-        ]);
+        ];
+        all.extend_from_slice(settings);
+        let cfg = checks_cfg(&all);
         let dir = tempfile::tempdir().unwrap();
         // Gemini keys ignore custom endpoints: the provider itself points at the mock server.
         let mut registry = ProviderRegistry::load(dir.path()).unwrap();
@@ -2867,6 +2900,78 @@ mod tests {
         assert_eq!((sent[0].2.as_str(), sent[1].2.as_str()), ("XHIGH", "LOW"));
         assert_eq!(sent[2].2.to_ascii_lowercase(), "medium");
         assert!(lines.iter().all(|l| !l.contains(" from ")), "{lines:?}");
+    }
+
+    /// What thinking off sends (`gemini_request_thinking`): the model, its level and its budget.
+    const THINKING_OFF: [(&str, Option<&str>, Option<i64>); 9] = [
+        ("gemini-4-neon", Some("LOW"), None),
+        ("gemini-4-carbon", Some("LOW"), None),
+        ("gemini-helium", Some("LOW"), None),
+        ("gemini-3-pro-preview", Some("LOW"), None),
+        ("gemini-3-flash-preview", Some("MINIMAL"), None),
+        // a Flash model without minimal
+        ("gemini-3.8-flash", Some("LOW"), None),
+        // not in the levels table yet
+        ("gemini-5-krypton-flash", Some("MINIMAL"), None),
+        ("gemini-2.5-flash", None, Some(0)),
+        // cannot turn thinking off
+        ("gemini-2.5-pro", None, Some(128)),
+    ];
+
+    /// Thinking off was sent as no thinking settings at all: the model then thought at its default
+    /// level, and the log said "thinking disabled".
+    #[tokio::test]
+    async fn thinking_off_is_sent_to_the_gemini_api() {
+        for off in [("enable_gemini_thinking", json!(false)), ("thinking_budget", json!(0))] {
+            let keys = THINKING_OFF.iter().map(|(model, ..)| json!({"model": model})).collect();
+            let (got, lines) = rotate_with(keys, &[off]).await;
+            for (i, (model, level, budget)) in THINKING_OFF.iter().enumerate() {
+                let (sent_model, _, thinking) = &got[i];
+                assert_eq!(sent_model, model);
+                assert_eq!(thinking["thinkingLevel"].as_str(), *level, "{model}");
+                assert_eq!(thinking["thinkingBudget"].as_i64(), *budget, "{model}");
+                let label = match (level, budget) {
+                    (Some(level), _) => format!("(reasoning={}, raised from off ·", level.to_lowercase()),
+                    (None, Some(0)) => "(thinking disabled ·".into(),
+                    (None, budget) => format!("(thinking budget={} ·", budget.unwrap()),
+                };
+                let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
+                assert!(line.contains(&label), "{line}");
+            }
+        }
+    }
+
+    /// The same settings on vertex/ and authgem-vertex/ (nothing is sent: Vertex has no test address).
+    #[test]
+    fn thinking_off_is_the_same_on_vertex() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::load(dir.path()).unwrap();
+        let thinking = |settings: &[(&str, Value)], stage: &str, key: Option<&str>, spec: &str| {
+            let (manifest, model) = registry.resolve_model(spec);
+            let mut req = CompletionRequest { model, ..Default::default() };
+            let key = KeyPoolEntry { reasoning_effort: key.map(String::from), ..Default::default() };
+            apply_thinking(&checks_cfg(settings), stage, "ch", manifest, &key, &mut req);
+            let body = glossarion_providers::adapter_apis::vertex_gemini_body(&req);
+            let sent = body["generationConfig"]["thinkingConfig"].clone();
+            assert_eq!(sent, glossarion_providers::adapter::gemini_thinking_config(&req).unwrap_or_default());
+            (sent["thinkingLevel"].as_str().map(String::from), sent["thinkingBudget"].as_i64())
+        };
+        let stored = ("thinking_level", json!("xhigh"));
+        let off = [stored.clone(), ("enable_gemini_thinking", json!(false))];
+        for route in ["vertex", "authgem-vertex"] {
+            for (model, level, budget) in THINKING_OFF {
+                let spec = format!("{route}/{model}");
+                let expected = (level.map(String::from), budget);
+                assert_eq!(thinking(&off, "translate", None, &spec), expected, "{spec}");
+                // thinking switched off for one stage or one key only
+                let ocr = thinking(&[stored.clone()], "manga_ocr", None, &spec);
+                assert_eq!(ocr, expected, "{spec}");
+                let key = thinking(&[stored.clone()], "translate", Some("off"), &spec);
+                assert_eq!(key, expected, "{spec}");
+            }
+            let on = thinking(&[stored.clone()], "translate", None, &format!("{route}/gemini-4-neon"));
+            assert_eq!(on, (Some("XHIGH".into()), None));
+        }
     }
 
     #[test]

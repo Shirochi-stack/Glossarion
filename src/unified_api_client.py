@@ -184,14 +184,14 @@ try:
                                gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
                                new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
                                supports_native_system_instruction, split_system_messages, all_thinking_levels,
-                               configured_gemini_thinking_level)
+                               configured_gemini_thinking_level, gemini_thinking_is_off, gemini_request_thinking)
 except ImportError:
     from .gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                 gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                 gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
                                 new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
                                 supports_native_system_instruction, split_system_messages, all_thinking_levels,
-                                configured_gemini_thinking_level)
+                                configured_gemini_thinking_level, gemini_thinking_is_off, gemini_request_thinking)
 try:
     from multi_api_key_manager import APIKeyPool, APIKeyEntry, RateLimitCache
 except ImportError:
@@ -17463,21 +17463,8 @@ class UnifiedClient:
                 # gemini-3.1-flash-image-preview and non-image models support it fine.
                 _vertex_pro_image = enable_image_output and 'gemini-3-pro-image-preview' in _model_lower_vertex
                 if _supports_thinking_vertex and not _vertex_pro_image:
-                    # Thinking budget (Gemini 2.x)
-                    try:
-                        _thinking_budget_v = int(os.getenv("THINKING_BUDGET", "-1"))
-                    except Exception:
-                        _thinking_budget_v = -1
-                    if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0":
-                        _thinking_budget_v = 0
-
-                    # Thinking level (Gemini 3)
-                    _thinking_level_v = gemini_thinking_level(
-                        _model_lower_vertex, os.getenv("GEMINI_THINKING_LEVEL", "high"))
-
-                    # Gemini 2.5 Pro cannot fully disable thinking (budget=0 → error)
-                    if "gemini-2.5-pro" in _model_lower_vertex and _thinking_budget_v == 0:
-                        _thinking_budget_v = 128
+                    # Thinking level (Gemini 3) and budget (Gemini 2.x), as the native route sends them
+                    _thinking_level_v, _thinking_budget_v = gemini_request_thinking(_model_lower_vertex)
 
                     # Emit thought parts in the response when the user has
                     # enabled thinking streaming (mirrors _send_gemini).
@@ -18690,18 +18677,12 @@ class UnifiedClient:
                     is_gemini_3 = self._is_gemini_3_model()
                 except Exception:
                     is_gemini_3 = uses_gemini_thinking_level(model_lower)
+            level, budget = gemini_request_thinking(_model_for_detect)
             if is_gemini_3:
-                level = gemini_thinking_level(_model_for_detect, os.getenv('GEMINI_THINKING_LEVEL', 'high'))
                 # an image model gets no thinking settings at all: nothing was lowered
                 note = effort_change_note(configured_gemini_thinking_level(), level) if self._supports_thinking() else ''
                 return f" (thinking level: {level}{note})"
             # Gemini 2.x / Gemma: budget-based
-            try:
-                budget = int(os.getenv("THINKING_BUDGET", "-1"))
-            except Exception:
-                budget = -1
-            if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0":
-                budget = 0
             if budget == 0:
                 return " (thinking disabled)"
             if budget == -1:
@@ -23609,54 +23590,26 @@ class UnifiedClient:
         disable_safety_env = os.getenv("DISABLE_GEMINI_SAFETY", "0")
         disable_safety = disable_safety_env in ("1", "true", "True", "TRUE")
         
-        # Get thinking budget from environment
-        thinking_budget = int(os.getenv("THINKING_BUDGET", "-1"))
-        
-        # Check if thinking is explicitly disabled
-        if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0":
-            thinking_budget = 0
-        
-        # Get thinking level for Gemini 3 (minimal/low/medium/high)
-        thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "high").lower()
+        # Thinking level (Gemini 3 and later) and budget (Gemini 2.5) this model is sent for the settings
         model_lower = request_model.lower() if request_model else ""
+        thinking_level, thinking_budget = gemini_request_thinking(model_lower)
 
-        # Normalize unexpected values defensively (a level the catalog poll found in Google's table is valid)
-        if thinking_level not in all_thinking_levels():
-            thinking_level = "high"
-
-        # If user tries to disable thinking via budget=0, map to the lowest supported level per model
-        # Skip warning if caller already set thinking_level=minimal (e.g. QA scanner disable_thinking)
-        if self._is_gemini_3_model() and thinking_budget == 0 and thinking_level != "minimal":
-            if "flash" in model_lower:
-                thinking_level = "minimal"
-                if not getattr(self.__class__, '_gemini3_flash_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {request_model} does not support disabled thinking; using minimal instead of 0")
-                    self.__class__._gemini3_flash_thinking_alert_shown = True
-            else:
-                thinking_level = "low"
-                if not getattr(self.__class__, '_gemini3_pro_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {request_model} does not support disabled thinking; using low instead of 0")
-                    self.__class__._gemini3_pro_thinking_alert_shown = True
-            thinking_budget = -1  # avoid sending 0 budget for Gemini 3
-        elif self._is_gemini_3_model() and thinking_budget == 0 and thinking_level == "minimal":
-            thinking_budget = -1  # silently fix budget — caller already set minimal
-
-        # Gemini 2.5 Pro cannot disable thinking. A budget of 0 leads to API errors.
-        # Fallback to the minimum functional budget.
-        if "gemini-2.5-pro" in model_lower and thinking_budget == 0:
-            thinking_budget = 128
+        # Say once per model when it does not take what is set: thinking off, or a level it does not have
+        _set_level = configured_gemini_thinking_level()
+        if self._is_gemini_3_model():
+            _alert = ""
+            if _set_level == "off":
+                _alert = f"does not support disabled thinking; using {thinking_level} instead of 0"
+            elif _set_level != thinking_level and _set_level in all_thinking_levels():
+                _alert = f"does not support thinking_level={_set_level}; using {thinking_level}"
+            _alert_key = f"_gemini_level_alert_{_set_level}_{model_lower}"
+            if _alert and not getattr(self.__class__, _alert_key, False) and not self._is_stop_requested():
+                print(f"   ⚠️ {request_model} {_alert}")
+                setattr(self.__class__, _alert_key, True)
+        elif "gemini-2.5-pro" in model_lower and gemini_thinking_is_off():
             if not self._is_stop_requested() and not getattr(self, '_gemini25_thinking_alert_shown', False):
                 print("   ⚠️ Gemini 2.5 Pro does not support disabled thinking; using minimal budget of 128 instead of 0")
                 self._gemini25_thinking_alert_shown = True
-        # Levels a model does not have (minimal on Gemini 3 Pro / Gemini 4, xhigh outside
-        # Gemini 4 Neon/Hydrogen) fall back to the nearest one it accepts.
-        _supported_level = gemini_thinking_level(model_lower, thinking_level)
-        if _supported_level != thinking_level:
-            _alert_key = f"_gemini_level_alert_{thinking_level}_{model_lower}"
-            if not getattr(self.__class__, _alert_key, False) and not self._is_stop_requested():
-                print(f"   ⚠️ {request_model} does not support thinking_level={thinking_level}; using {_supported_level}")
-                setattr(self.__class__, _alert_key, True)
-            thinking_level = _supported_level
 
         # A thinking_config in this key's custom request parameters is sent instead of the setting (native API)
         key_thinking_config = self._active_request_parameters().get("thinking_config")
@@ -23685,7 +23638,6 @@ class UnifiedClient:
         # The level as this request's log lines show it: with the one that is set when the model does not take that
         # one. A key's own thinking_config is what was set; an image model gets no thinking settings, and neither
         # does the OpenAI endpoint while thinking is off.
-        _set_level = configured_gemini_thinking_level()
         _level_note = "" if (key_thinking_config or (use_openai_endpoint and _set_level == "off")
                              or not (supports_thinking or use_openai_endpoint)
                              ) else effort_change_note(_set_level, thinking_level)

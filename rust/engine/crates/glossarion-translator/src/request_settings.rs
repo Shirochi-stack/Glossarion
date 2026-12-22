@@ -320,17 +320,8 @@ pub fn lightweight_level(cfg: &ConfigStore) -> usize {
     (raw.round() as i64).clamp(1, 5) as usize
 }
 
-fn gemini_generation(model_lc: &str) -> Option<u32> {
-    let idx = model_lc.find("gemini-")?;
-    model_lc[idx + 7..]
-        .chars()
-        .next()
-        .and_then(|c| c.to_digit(10))
-}
-
-/// `(reasoning_effort, thinking_budget)` of a lightweight request: Gemini thinking off (Gemini 3+
-/// cannot switch it off, so Flash thinks `minimal` and the others `low`; 2.5 Pro keeps the
-/// smallest budget, 128), DeepSeek and Anthropic thinking off, GPT-style reasoning only above
+/// `(reasoning_effort, thinking_budget)` of a lightweight request: Gemini thinking off
+/// ([`glossarion_providers::long_decode::thinking_off`]), DeepSeek and Anthropic thinking off, GPT-style reasoning only above
 /// level 1 with the slider's effort (2 low, 3 medium, 4 high, 5 xhigh).
 pub fn lightweight_thinking(
     cfg: &ConfigStore,
@@ -345,19 +336,9 @@ pub fn lightweight_thinking(
             (None, None)
         }
     };
-    let model_lc = model.to_ascii_lowercase();
     match provider_id {
         "anthropic" | "authcd" | "deepseek" => (None, None),
-        "gemini" | "authgem" => {
-            if gemini_generation(&model_lc).map(|g| g >= 3).unwrap_or(false) {
-                let level = if model_lc.contains("flash") { "minimal" } else { "low" };
-                (Some(level.to_string()), None)
-            } else if model_lc.contains("gemini-2.5-pro") {
-                (None, Some(128))
-            } else {
-                (None, Some(0))
-            }
-        }
+        "gemini" | "authgem" => glossarion_providers::long_decode::thinking_off(model),
         "openai" | "openrouter" | "nvidia" | "authnd" | "literouter" | "authgpt" | "authgrok" => gpt(),
         _ => {
             if cfg.get_bool_any(&["pass_thinking_all_openai"], false) {
@@ -1067,6 +1048,7 @@ mod tests {
             lightweight_thinking(&cfg, "gemini", "gemini-3-pro-preview"),
             (Some("low".into()), None)
         );
+        assert_eq!(lightweight_thinking(&cfg, "gemini", "gemini-helium"), (Some("low".into()), None));
         assert_eq!(lightweight_thinking(&cfg, "gemini", "gemini-2.5-pro"), (None, Some(128)));
         assert_eq!(lightweight_thinking(&cfg, "gemini", "gemini-2.5-flash"), (None, Some(0)));
         let (_t, cfg) = cfg_with(&[
