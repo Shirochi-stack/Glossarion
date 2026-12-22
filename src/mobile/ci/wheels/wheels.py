@@ -1912,6 +1912,8 @@ SITE_PROFILES = {
         "min_build": 1000,
         "android_system": ("libc.so", "libm.so", "libdl.so", "libz.so", "liblog.so", "libandroid.so"),
         "android_cxx": "libc++_shared.so",
+        # FFmpeg's configure links these to every library on Apple systems; all three are in iOS 13
+        "ios_frameworks": dict.fromkeys(FFMPEG_LIBS, ("CoreFoundation", "CoreVideo", "CoreMedia")),
         # every library says how it was built (avutil_configuration()) and under which licence
         "lgpl": True,
     },
