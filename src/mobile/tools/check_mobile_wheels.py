@@ -1813,6 +1813,9 @@ def run_check(project: Project, fetcher: Fetcher, transitive: bool = True, host:
         for r in res.direct:
             if r.key in local:
                 continue
+            if r.key.startswith("flet-lib"):   # a C library for phones only: no computer installs it
+                res.host[r.key] = {ht.key: ("n/a (phones only)", "") for ht in HOST_TARGETS}
+                continue
             res.host[r.key] = {}
             pypi_files = [f for f in fetcher.files(r.key) if f.source == "pypi"]
             for ht in HOST_TARGETS:

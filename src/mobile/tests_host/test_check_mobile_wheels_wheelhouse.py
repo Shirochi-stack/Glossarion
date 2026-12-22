@@ -809,6 +809,18 @@ def test_video_wheels_are_device_only_lgpl_and_patched():
             assert f"  - {patch}" in text and b"\r\n" not in (folder / "patches" / patch).read_bytes()
 
 
+def test_a_phone_only_c_library_needs_no_pypi_wheel_for_the_ci_host():
+    project = cmw.load_project(cmw.DEFAULT_PYPROJECT)
+    alone = cmw.Project.__new__(cmw.Project)
+    alone.__dict__.update(project.__dict__)
+    alone.common, alone.ios, alone.android_archs, alone.ios_archs = [], [], [], []
+    alone.android = [r for r in project.android if r.key in ("flet-libffmpeg", "psutil")]
+    index = types.SimpleNamespace(flet_projects=lambda: None, prefetch=lambda *a: None, files=lambda name: [])
+    result = cmw.run_check(alone, index, transitive=False)
+    assert result.host["flet-libffmpeg"]["host-linux"] == ("n/a (phones only)", "")
+    assert result.errors and all(error.startswith("psutil") for error in result.errors)   # an app's package needs one
+
+
 def test_ffmpeg_libraries_must_be_the_lgpl_build():
     good = b"\0--disable-encoders --enable-shared\0libavutil license: LGPL version 2.1 or later\0"
     assert wh.lgpl_errors("libavutil.so", good) == []
