@@ -50,6 +50,8 @@ pub mod postprocess;
 pub mod partial_targets;
 pub mod refinement;
 pub mod rpg_images;
+pub mod rpg_plugin_code;
+pub mod rpg_progress;
 pub mod request_settings;
 pub mod remote_images;
 pub mod review;

@@ -2090,9 +2090,14 @@ def test_rpgmaker_screen_scans_translates_and_exports(tmp_path, monkeypatch):
     (game / "www" / "data" / "System.json").write_text("{}", encoding="utf-8")
     monkeypatch.setitem(sys.modules, "rpgmaker_job", _module(
         "rpgmaker_job", prepare_rpgmaker_game=lambda source, work_dir, log=print, fresh=False: source))
+    plugin_code_seen = []
+
+    def extract_all(d, log, plugin_code=True):
+        plugin_code_seen.append(plugin_code)
+        return "mv", os.path.join(d, "www", "data"), ["a", "b", "c"]
+
     monkeypatch.setitem(sys.modules, "rpgmaker_handler", _module(
-        "rpgmaker_handler", detect_version=lambda d: ("mv", os.path.join(d, "www", "data")),
-        extract_all=lambda d, log: ("mv", os.path.join(d, "www", "data"), ["a", "b", "c"])))
+        "rpgmaker_handler", detect_version=lambda d: ("mv", os.path.join(d, "www", "data")), extract_all=extract_all))
     import flet as ft
 
     from glossarion_mobile.ui.router import parse_route
@@ -2115,6 +2120,11 @@ def test_rpgmaker_screen_scans_translates_and_exports(tmp_path, monkeypatch):
         screen.set_source(str(game))
         await screen.run_scan()
         assert screen.scan_text.value == "RPG Maker MV · 3 strings" and not screen.translate_button.disabled
+        # the scan follows the option for the words in plugin code (on by default)
+        assert plugin_code_seen[-1] is True
+        ctx.store[rm.OPTION_KEYS[0]] = False
+        await screen.run_scan()
+        assert plugin_code_seen[-1] is False
         # a scan alone prepares a copy, it translates nothing: reopening the tool keeps Share disabled
         again = rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx)
         again.get_body()
@@ -2151,6 +2161,36 @@ def test_rpgmaker_screen_scans_translates_and_exports(tmp_path, monkeypatch):
         with zipfile.ZipFile(archive) as zf:
             assert "www/data/System.json" in zf.namelist()
         assert rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx).last_game_dir == str(game)  # a run does
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_rpgmaker_screen_shows_the_gtool_options(tmp_path):
+    from glossarion_mobile.state.config_store import MobileConfigStore
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.settings.context import SettingsContext
+    from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+    from glossarion_mobile.ui.tools import rpgmaker as rm
+
+    path = tmp_path / "config.json"
+    path.write_text("{}", encoding="utf-8")
+    schema = SchemaAccess()
+    store = MobileConfigStore(path, debounce=10, defaults=schema.effective_default,
+                              reader=lambda p, decrypt=True: json.loads(Path(p).read_text(encoding="utf-8")),
+                              writer=lambda disk, p, backup=False: Path(p).write_text(json.dumps(disk), encoding="utf-8"))
+    store.load()
+
+    async def scenario():
+        _conn, session = _tb()._fake_session("android")
+        page = session.page
+        ctx = _tools_ctx(page, store=store, jobs=U7Jobs(),
+                         settings=SettingsContext(page=page, store=store, schema=schema))
+        screen = rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx)
+        _tools()._mount(page, screen.get_body())
+        assert tuple(screen.prompt_tiles) == rm.OPTION_KEYS
+        assert screen.prompt_tiles["gtool_translate_plugin_code"].spec.default is True
         screen.dispose()
 
     asyncio.run(scenario())
@@ -2924,6 +2964,19 @@ def test_real_async_snapshot_and_rpgmaker_scan(tmp_path, monkeypatch):
     assert zipped.error is None and zipped.game_dir.startswith(str(tmp_path / "work"))
     assert os.path.isfile(os.path.join(zipped.game_dir, "www", "data", "System.json"))
     assert rm.scan_game(str(tmp_path / "Inbox"), "").version in ("mv", "")  # the shallowest game root
+    # dialogue a plugin keeps outside www/data counts too
+    before = sum(len(v) for v in handler.extract_all(str(game), lambda *_a: None)[2].values())
+    (game / "www" / "scenario").mkdir()
+    (game / "www" / "scenario" / "Story.json").write_text(json.dumps(
+        {"序章": [{"code": 401, "indent": 0, "parameters": ["おはよう。"]}, {"code": 0, "indent": 0, "parameters": []}]}),
+        encoding="utf-8")
+    assert f"{before + 1} string" in rm.scan_game(str(game), "").summary
+    # and so do the menu words in the code of a plugin, unless the option is off
+    (game / "www" / "js" / "plugins").mkdir(parents=True)
+    (game / "www" / "js" / "plugins.js").write_text('var $plugins = [{"name":"Vocab","status":true}];', encoding="utf-8")
+    (game / "www" / "js" / "plugins" / "Vocab.js").write_text("TextManager.memory = '回想';\n", encoding="utf-8")
+    assert f"{before + 2} string" in rm.scan_game(str(game), "").summary
+    assert f"{before + 1} string" in rm.scan_game(str(game), "", False).summary
 
 
 def test_real_resolve_qa_preflight_and_job_on_a_fixture_workspace(tmp_path):

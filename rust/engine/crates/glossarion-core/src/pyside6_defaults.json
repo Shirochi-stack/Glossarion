@@ -404,6 +404,7 @@
     "graceful_stop": true,
     "groq_base_url": "",
     "group_affiliation_trim_count": 1,
+    "gtool_translate_plugin_code": true,
     "gui_font_scale": 1.0,
     "gui_scale_factor": 1.0,
     "headers_per_batch": -1,

@@ -122,7 +122,12 @@ PLAN_BLOCKS = [
     # (frozen start, end, edits) -- dedented 12 -> 4 inside plan_retranslation
     (21925, 22006, []),
     (22095, 22207, [("manual_editing_retranslation = _manual_editing_enabled()",
-                     "manual_editing_retranslation = _manual_editing_enabled()", 1)]),
+                     "manual_editing_retranslation = _manual_editing_enabled()", 1),
+                    # 2026-12-22: the rows of an RPG Maker game are named by their file
+                    ("f\"{'Section' if chapter.get('pdf_toc_section') else 'Ch.'}\"\n"
+                     "            f\"{chapter.get('num')} chunk \"",
+                     "f\"{_row_label(chapter, 'Section' if chapter.get('pdf_toc_section') else 'Ch.')} chunk \"", 1),
+                    ("else f\"Ch.{ch['num']}\"", "else _row_label(ch)", 1)]),
     (22210, 22235, []),
     (22245, 22253, []),
 ]
@@ -169,7 +174,30 @@ def test_apply_body_is_verbatim():
         anchor + "        if sidecar_workers_override is not None:\n"
                  "            sidecar_workers = sidecar_workers_override\n",
         1,
-    )])
+    ),
+        # 2026-12-22: RPG Maker games (DISCREPANCIES.md): a chunk without translations has no block in the
+        # game's page, a file reset takes its partly answered chunks too, and rows are named by their file
+        ("                            chunk_segment_deleted_count += len(removed)\n"
+         "                        response_segment_removed = True\n",
+         "                            chunk_segment_deleted_count += len(removed)\n"
+         "                        response_segment_removed = True\n"
+         "                    elif rpgmaker_file_of(parent_entry):\n"
+         "                        # a game's page has no block for a chunk without any translation\n"
+         "                        response_segment_removed = True\n", 1),
+        ("actual_num,\n                                \",\".join(",
+         "_row_label(ch_info, \"Section \"),\n                                \",\".join(", 1),
+        ("actual_num,\n                            \",\".join(",
+         "_row_label(ch_info, \"Section \"),\n                            \",\".join(", 1),
+        ("                    reset = reset_chunks_for_retranslation(\n"
+         "                        parent_chunk_entry,\n"
+         "                        list(parent_chunk_entry.get(\"chunks\", {})),\n",
+         "                    # A game's failed chunk keeps the strings its reply did bring\n"
+         "                    # outside \"chunks\": every record is reset, not only the results.\n"
+         "                    reset = reset_chunks_for_retranslation(\n"
+         "                        parent_chunk_entry,\n"
+         "                        list(parent_chunk_entry.get(\n"
+         "                            \"entries\" if rpgmaker_file_of(ch_entry) else \"chunks\", {})),\n", 1),
+    ])
     assert body in apply_source
     # the two path closures the body uses are the frozen ones
     assert _legacy_lines(21748, 21757, 8, 4) in apply_source
@@ -191,6 +219,9 @@ def test_result_message_is_verbatim():
          "        return ('info', \"Success\", success_msg)", 1),
         ("        self._styled_msgbox(QMessageBox.Information, data.get('dialog', self), \"Info\", \"No changes made.\")",
          "        return ('info', \"Info\", \"No changes made.\")", 1),
+        # 2026-12-22: the row's label comes with the failure ("Section 3", or an RPG Maker game's file name)
+        ("f\"Section {chapter_num} chunk {chunk_index}: \"", "f\"{label} chunk {chunk_index}: \"", 1),
+        ("for chapter_num, chunk_index, path, reason", "for label, chunk_index, path, reason", 1),
     ])
     assert block in message_source
 

@@ -49,6 +49,15 @@ pub struct ChapterProgress {
 /// What a copied chapter shows in the model column (PySide6 `model_name="COPIED"`).
 pub const COPIED_MODEL: &str = "COPIED";
 
+/// What a newly planned chunk has from the requests of an earlier plan.
+#[derive(Debug, Clone, Default)]
+pub struct CarriedChunk {
+    /// Nothing is missing.
+    pub complete: bool,
+    pub result: String,
+    pub model: String,
+}
+
 /// PySide6's completed statuses: `completed`, and the copies it records without a request —
 /// `completed_empty` (an empty page) and the older `completed_image_only`. All three count as
 /// completed, show as Completed and are skipped on resume (`check_chapter_status`).
@@ -474,6 +483,10 @@ impl ProgressStore {
                 "#,
                 params![now, book_id],
             )?;
+            c.execute(
+                "UPDATE chapter_chunks SET status = 'pending', updated_at = ?1 WHERE book_id = ?2 AND status = 'in_progress'",
+                params![now, book_id],
+            )?;
             Ok(changed)
         })?;
         self.sync_book_counts(book_id)?;
@@ -724,6 +737,9 @@ impl ProgressStore {
         let mut files_deleted = 0usize;
         if delete_files {
             if let Ok((_, chapters)) = self.list_chapters(book_id) {
+                // another row's own file (a game's `Map001.json` next to `scenario/Map001.json`)
+                let own: std::collections::HashSet<String> =
+                    chapters.iter().map(|c| c.output_file.clone()).collect();
                 let mut seen_paths = std::collections::HashSet::new();
                 let mut remove_if_exists = |p: std::path::PathBuf| {
                     if !seen_paths.insert(p.clone()) {
@@ -745,7 +761,7 @@ impl ProgressStore {
                         } else {
                             candidates.push(output_folder.join(raw));
                         }
-                        if let Some(fname) = raw.file_name() {
+                        if let Some(fname) = raw.file_name().filter(|n| !own.contains(n.to_string_lossy().as_ref())) {
                             candidates.push(output_folder.join(fname));
                         }
                     }
@@ -857,6 +873,85 @@ impl ProgressStore {
             )?;
             Ok(())
         })
+    }
+
+    /// One chunk's state with what it brought so far (`pending`, `in_progress`, `failed` or
+    /// `completed`); `save_chunk_v2` is the completed-only form the book translator uses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_chunk(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        chunk_index: usize,
+        total_chunks: usize,
+        status: &str,
+        result: &str,
+        fingerprint: &str,
+        model_name: &str,
+    ) -> Result<()> {
+        self.save_chunk_v2(book_id, chapter_key, chunk_index, total_chunks, result, fingerprint, model_name, "")?;
+        if status == "completed" {
+            return Ok(());
+        }
+        self.db.with_conn(|c| {
+            c.execute(
+                "UPDATE chapter_chunks SET status = ?1 WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4",
+                params![status, book_id, chapter_key, chunk_index as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The chunk records of a chapter that is about to be translated in `fingerprints.len()` requests:
+    /// a record of the same text stays, every other one becomes a new one with what `carry` has for it
+    /// (completed when that is all of it, else pending).
+    pub fn plan_chunks(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        fingerprints: &[String],
+        carry: impl Fn(usize) -> CarriedChunk,
+    ) -> Result<()> {
+        let total = fingerprints.len();
+        let old = self.list_chapter_chunks(book_id, chapter_key)?;
+        for (idx, print) in fingerprints.iter().enumerate() {
+            let same = old
+                .iter()
+                .any(|c| c.chunk_index == idx && c.total_chunks == total && c.budget_fingerprint == *print);
+            if !same {
+                let kept = carry(idx);
+                let status = if kept.complete { "completed" } else { "pending" };
+                self.set_chunk(book_id, chapter_key, idx, total, status, &kept.result, print, &kept.model)?;
+            }
+        }
+        self.db.with_conn(|c| {
+            c.execute(
+                "DELETE FROM chapter_chunks WHERE book_id = ?1 AND chapter_key = ?2 AND chunk_index >= ?3",
+                params![book_id, chapter_key, total as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Send only this chunk of the chapter again: its result is dropped, the chapter is pending and
+    /// keeps its other chunks. False when there is no such chunk.
+    pub fn reset_chunk(&self, book_id: &str, chapter_key: &str, chunk_index: usize) -> Result<bool> {
+        let now = Utc::now().timestamp();
+        let changed = self.db.with_conn(|c| {
+            Ok(c.execute(
+                r#"
+                UPDATE chapter_chunks
+                SET status = 'pending', result_html = '', model_name = '', key_identifier = '',
+                    qa_failed = 0, qa_issues_json = '[]', refinement_status = '', updated_at = ?1
+                WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4
+                "#,
+                params![now, book_id, chapter_key, chunk_index as i64],
+            )?)
+        })?;
+        if changed > 0 {
+            self.mark_status(book_id, chapter_key, "pending", "")?;
+        }
+        Ok(changed > 0)
     }
 
     pub fn load_completed_chunks(
@@ -1075,6 +1170,40 @@ mod tests {
         let parsed2 = extract_marked_chunks(&replaced);
         assert_eq!(parsed2[0].2, "<p>One</p>");
         assert_eq!(parsed2[1].2, "<p>Two Refined</p>");
+    }
+
+    #[test]
+    fn chunk_states_are_planned_reset_and_restored() {
+        let db = Db::open_in_memory().unwrap();
+        let store = ProgressStore::new(db.clone());
+        let prints = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let states = || -> Vec<(String, String)> {
+            let rows = store.list_chapter_chunks("b1", "Map001.json").unwrap();
+            rows.into_iter().map(|c| (c.status, c.result_html)).collect()
+        };
+        let state = |s: &str, r: &str| (s.to_string(), r.to_string());
+        let nothing = |_: usize| CarriedChunk::default();
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"]), nothing).unwrap();
+        assert_eq!(states(), vec![state("pending", ""); 3]);
+        store.set_chunk("b1", "Map001.json", 0, 3, "completed", "one", "a", "m").unwrap();
+        store.set_chunk("b1", "Map001.json", 1, 3, "failed", "part", "b", "m").unwrap();
+        store.set_chunk("b1", "Map001.json", 2, 3, "in_progress", "", "c", "m").unwrap();
+        // the same plan keeps every record
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"]), nothing).unwrap();
+        assert_eq!(states(), [state("completed", "one"), state("failed", "part"), state("in_progress", "")]);
+        // a stopped run leaves nothing in progress
+        store.restore_in_progress_to_previous("b1").unwrap();
+        assert_eq!(states()[2], state("pending", ""));
+        // one chunk again: the others stay
+        assert!(store.reset_chunk("b1", "Map001.json", 0).unwrap());
+        assert!(!store.reset_chunk("b1", "Map001.json", 9).unwrap());
+        assert_eq!(states(), [state("pending", ""), state("failed", "part"), state("pending", "")]);
+        // the text of the second one changed, and the file has one chunk less
+        let carry = |idx: usize| CarriedChunk { complete: idx == 0, result: format!("kept {idx}"), model: "m".into() };
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "x"]), carry).unwrap();
+        assert_eq!(states(), [state("completed", "kept 0"), state("pending", "kept 1")]);
+        store.plan_chunks("b1", "Map001.json", &prints(&["y"]), nothing).unwrap();
+        assert_eq!(states(), [state("pending", "")]);
     }
 
     #[test]

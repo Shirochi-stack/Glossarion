@@ -387,8 +387,10 @@ def spine_rows(model: Any, *, show_raw_title: bool = False) -> tuple:
 
 def _source_for(service: Any, book: Mapping[str, Any]) -> str:
     """The raw source, else a path named like the workspace (never created, never linked; a run's workspace
-    that does not exist yet, in its glossary stage, still names the book)."""
-    source = service.raw_source(book)
+    that does not exist yet, in its glossary stage, still names the book). An RPG Maker game's workspace has the
+    game's folder, whose data files are its rows."""
+    game = getattr(service, "game_folder", None)
+    source = (game(book) if callable(game) else "") or service.raw_source(book)
     if source:
         return source
     folder = book_workspace(service, book) or str(book.get("output_folder") or "")

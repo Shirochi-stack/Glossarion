@@ -7,11 +7,14 @@
 * **Scan**: ``rpgmaker_job.prepare_rpgmaker_game`` (the shared mobile entry: extract / copy
   into a writable work folder, find the game root) + ``rpgmaker_handler.detect_version`` and
   ``extract_all`` on the io pool: "RPG Maker MV · 1,234 strings".
-* **GTool prompts**: the Settings tiles of ``gtool_filter_user_prompt`` /
-  ``gtool_scan_user_prompt`` (the desktop "Configure GTool Scan Prompt" sub-dialog).
+* **GTool options**: the Settings tiles of ``gtool_translate_plugin_code`` (menu and UI words in
+  the code of the game's plugins) and of ``gtool_filter_user_prompt`` / ``gtool_scan_user_prompt``
+  (the desktop "Configure GTool Scan Prompt" sub-dialog).
 * **Translate**: an ``rpgmaker`` job (``job_kinds.rpgmaker``: the shared runner applies the
   translation into the game's data folder; Image output mode translates its images). While it
   runs: phase, Stop, the job log. Afterwards "Share game as ZIP" exports the translated game.
+* **Progress manager**: the game's data files and their chunks (the Book page's Chapters tab on
+  ``<game>/GTool_Translation``), from a scan on.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ log = logging.getLogger("glossarion.tools.rpgmaker")
 
 KIND = "rpgmaker"
 WORK_FOLDER = "RPG Maker"
-PROMPT_KEYS = ("gtool_filter_user_prompt", "gtool_scan_user_prompt")
+OPTION_KEYS = ("gtool_translate_plugin_code", "gtool_filter_user_prompt", "gtool_scan_user_prompt")
 FOLDER_PICK_REASON = "Android does not let apps read a picked folder directly: pick a ZIP of the game instead."
 VERSION_LABELS = {"mv": "RPG Maker MV", "mz": "RPG Maker MZ", "vxace": "RPG Maker VX Ace", "vx": "RPG Maker VX",
                   "xp": "RPG Maker XP"}
@@ -66,7 +69,7 @@ def work_dir_for(ctx: Any) -> str:
     return os.path.join(root, WORK_FOLDER) if root else ""
 
 
-def scan_game(source: str, work_dir: str) -> GameScan:
+def scan_game(source: str, work_dir: str, plugin_code: bool = True) -> GameScan:
     """Blocking: the shared game-folder entry + version detection + the translatable string count."""
     try:
         import rpgmaker_handler
@@ -80,7 +83,8 @@ def scan_game(source: str, work_dir: str) -> GameScan:
         return GameScan(source, error=str(exc))
     strings = None
     try:
-        _version, _data, all_strings = rpgmaker_handler.extract_all(game_dir, lambda *_a, **_k: None)
+        _version, _data, all_strings = rpgmaker_handler.extract_all(game_dir, lambda *_a, **_k: None,
+                                                                    plugin_code=plugin_code)
         strings = len(all_strings or ())
     except Exception:
         log.debug("counting the game strings failed", exc_info=True)
@@ -116,6 +120,7 @@ class RpgMakerScreen(Screen):
         self.scan: Optional[GameScan] = self.state.get("scan")
         self.watch = JobWatch(ctx, self._on_job_end, self._on_job_change)
         self.last_game_dir: str = self.state.get("game_dir") or ""
+        self.last_source: str = self.state.get("game_source") or ""  # what that game was picked as
         # A scan extracts / copies into the same work folder the job prepares: Scan and Translate
         # wait for it (the shared entry also serialises the two on the folder).
         self.scanning = False
@@ -139,8 +144,8 @@ class RpgMakerScreen(Screen):
                           hint_text("Replaces the desktop .exe picker: the game folder (www/data or data/) "
                                     "or a ZIP of it.")]
         game = card("Game", game_controls, icon="VIDEOGAME_ASSET", key="rpg-game")
-        tiles, self.prompt_tiles = schema_tiles(self.ctx, PROMPT_KEYS)
-        prompts = card("GTool prompts", tiles or [hint_text("Settings › Image & vision › GTool scan prompt")],
+        tiles, self.prompt_tiles = schema_tiles(self.ctx, OPTION_KEYS)
+        prompts = card("GTool options", tiles or [hint_text("Settings › Image & vision › GTool")],
                        icon="EDIT_NOTE", key="rpg-prompts")
         self.translate_button = ft.FilledButton(content="Translate game", icon=ft.Icons.PLAY_ARROW,
                                                 on_click=lambda e: self.ctx.spawn(self.start()), key="rpg-start")
@@ -152,7 +157,11 @@ class RpgMakerScreen(Screen):
                                            key="rpg-export",
                                            reason=None if self.last_game_dir else "Translate the game first")
         self.export_holder = ft.Container(content=self.export_button, key="rpg-export-holder")
-        run = card("Run", [ft.Row([self.translate_button, self.stop_button], wrap=True, spacing=8), self.progress,
+        self.manager_button = ft.OutlinedButton(content="Progress manager", icon=ft.Icons.LIST_ALT,
+                                                on_click=lambda e: self.ctx.spawn(self.open_progress()),
+                                                key="rpg-progress-manager")
+        run = card("Run", [ft.Row([self.translate_button, self.stop_button, self.manager_button], wrap=True,
+                                  spacing=8), self.progress,
                            self.run_status, self.export_holder,
                            hint_text("Text output mode translates the game's text; Image output mode its images.")],
                    icon="PLAY_CIRCLE", key="rpg-run")
@@ -177,6 +186,40 @@ class RpgMakerScreen(Screen):
         busy = self.watch.active() is not None or self.scanning
         self.scan_button.disabled = busy or not self.source
         self.translate_button.disabled = busy or not self.source or (self.scan is not None and bool(self.scan.error))
+        self.manager_button.disabled = self.scanning or not (self.source or self.game_dir())
+
+    def game_dir(self) -> str:
+        """The game the Progress manager opens: the running job's, the scanned one, else the last one translated
+        (not once another game is picked: that one is scanned first)."""
+        snap = self.watch.active()
+        running = str((getattr(snap, "result", None) or {}).get("rpgmaker_game_dir") or "") if snap is not None else ""
+        last = self.last_game_dir if self.source in ("", self.last_source) else ""
+        return running or (self.scan.game_dir if self.scan is not None else "") or last
+
+    async def open_progress(self) -> Optional[str]:
+        """The game's files and chunks in the Progress manager; a game not scanned yet is scanned first."""
+        if not self.game_dir() and self.watch.active() is None:
+            await self.run_scan()
+        game_dir = self.game_dir()
+        if not game_dir:
+            self.ctx.say((self.scan.error if self.scan is not None else None) or "The game is still being prepared")
+            return None
+
+        def workspace() -> Optional[str]:
+            from rpgmaker_job import GTOOL_FOLDER
+
+            folder = os.path.join(game_dir, GTOOL_FOLDER)
+            os.makedirs(folder, exist_ok=True)
+            return self.ctx.bid_for_folder(folder)
+
+        try:
+            bid = await self.ctx.io(workspace)
+        except (ImportError, OSError) as exc:
+            self.ctx.say(f"The Progress manager could not be opened: {exc}")
+            return None
+        if bid:
+            self.ctx.go("tools.progress", None, {"out": bid})
+        return bid
 
     def set_source(self, path: str) -> None:
         self.source = path or ""
@@ -218,7 +261,8 @@ class RpgMakerScreen(Screen):
         self.scan_text.value = "Scanning…"
         self._push(self.body)
         try:
-            scan = await self.ctx.io(scan_game, self.source, work_dir_for(self.ctx))
+            scan = await self.ctx.io(scan_game, self.source, work_dir_for(self.ctx),
+                                     bool(self.ctx.cfg(OPTION_KEYS[0], True)))
         finally:
             self.scanning = False
         self.scan = scan
@@ -271,7 +315,8 @@ class RpgMakerScreen(Screen):
         game_dir = str(result.get("rpgmaker_game_dir") or "")
         if game_dir:
             self.last_game_dir = game_dir
-            self.state["game_dir"] = game_dir
+            self.last_source = next(iter(snap.spec.inputs), "")
+            self.state.update(game_dir=game_dir, game_source=self.last_source)
         error = getattr(snap, "error", None)
         text = "Stopped" if getattr(snap, "stopped", False) else (f"Failed: {error}" if error else
                                                                   f"Done · applied to {os.path.basename(game_dir)}")
