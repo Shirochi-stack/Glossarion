@@ -73,7 +73,7 @@ dependencies = [
 
   # PDF
   "pymupdf==1.27.2.3",
-  "pypdf==6.21.4",
+  "pypdf==7.2.0",
 
   # Images / on-device ONNX
   "pillow==13.0.0",  # mobile: ci/wheels/wheelhouse.toml (Android self-built; iOS PyPI's official wheel, retagged)
