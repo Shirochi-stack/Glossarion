@@ -1,5 +1,5 @@
 """video_media and ffmpeg_deps: the cases shared with Rust (fixtures/video_media_cases.json), the pins, the ``ffmpeg``
-runtime package, Stop, and the real programs on generated videos."""
+runtime package, Stop, and both back ends (the real programs; PyAV, which phones use) on generated videos."""
 from __future__ import annotations
 
 import gzip
@@ -417,6 +417,27 @@ def ff(tmp_path_factory):
         os.environ[rp.PACKAGES_DIR_ENV] = previous
 
 
+@pytest.fixture(params=["ffmpeg", "PyAV"])
+def engine(request, ff, monkeypatch):
+    """The real tests run once per back end; PyAV (``pip install av``) stands in for the phones' build."""
+    if request.param == "ffmpeg":
+        monkeypatch.setattr(vm, "BACKENDS", [ff])
+        return ff
+    pytest.importorskip("av")
+    backend = vm.AvBackend()
+    monkeypatch.setattr(vm, "BACKENDS", [backend])
+    monkeypatch.setattr(backend, "available", lambda: True)
+    return backend
+
+
+def needs_our_pyav(engine):
+    """What only the phones' build can do (mobile/ci/wheels/recipes/av/patches/glossarion.patch)."""
+    if engine.name == "PyAV":
+        from av.subtitles.subtitle import BitmapSubtitle
+        if not hasattr(BitmapSubtitle, "palette"):
+            pytest.skip("this PyAV does not give the colours of picture subtitles")
+
+
 SRT = "1\n00:00:00,500 --> 00:00:01,500\nHello <i>there</i>\n\n2\n00:00:02,000 --> 00:00:03,000\nBye\n"
 ASS = ("[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, "
        "SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
@@ -470,7 +491,7 @@ def test_real_versions(ff, monkeypatch):
     assert ff.versions() == lines
 
 
-def test_real_mkv_keeps_everything_and_gets_the_new_tracks_first(media, tmp_path):
+def test_real_mkv_keeps_everything_and_gets_the_new_tracks_first(engine, media, tmp_path):
     info = vm.probe(str(media / "in.mkv"))
     out = str(tmp_path / vm.output_name(info))
     vm.mux(info, [vm.MuxTrack(str(media / "a.ass"), "English"), vm.MuxTrack(str(media / "a.srt"), "Spanish")], out,
@@ -490,7 +511,7 @@ def test_real_mkv_keeps_everything_and_gets_the_new_tracks_first(media, tmp_path
     assert "Style: Fancy,Comic Test,30" in text and "Styled line" in text
 
 
-def test_real_mp4_same_container_and_mkv(media, tmp_path):
+def test_real_mp4_same_container_and_mkv(engine, media, tmp_path):
     info = vm.probe(str(media / "in.mp4"))
     assert {"video", "audio", "subtitle", "data"} == {s.kind for s in info.streams}   # chapter / timecode data tracks
     new = [vm.MuxTrack(str(media / "a.ass"), "Korean")]
@@ -509,7 +530,7 @@ def test_real_mp4_same_container_and_mkv(media, tmp_path):
     assert [s.codec for s in made.streams if s.is_cover] == ["mjpeg"]
 
 
-def test_real_styled_vtt(media, tmp_path):
+def test_real_styled_vtt(engine, media, tmp_path):
     """ffmpeg 6.1 finds no line in a VTT file with a STYLE block; the ASS track made from it keeps lines and look."""
     import subtitle_style as st
 
@@ -523,10 +544,11 @@ def test_real_styled_vtt(media, tmp_path):
         made = vm.probe(vm.mux(info, [vm.MuxTrack(str(tmp_path / name), "English")], str(tmp_path / f"{codec}.mkv")))
         assert made.subtitles[0].codec == codec
         back = Path(vm.extract_subtitle(made, made.subtitles[0], str(tmp_path / f"{codec}_back"))).read_text("utf-8")
-        assert ("there" in back) is ("Comic Test" in back) is kept
+        assert ("Comic Test" in back) is kept
+        assert ("there" in back) is (kept or engine.name == "PyAV")   # the newer FFmpeg there finds the VTT's lines
 
 
-def test_real_avi_and_audio_files(media, tmp_path):
+def test_real_avi_and_audio_files(engine, media, tmp_path):
     new = [vm.MuxTrack(str(media / "a.srt"), "English")]
     avi = vm.probe(str(media / "in.avi"))
     vm.mux(avi, new, str(tmp_path / vm.output_name(avi)))
@@ -540,7 +562,7 @@ def test_real_avi_and_audio_files(media, tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["in.translated.mka", "in.translated.mkv"]
 
 
-def test_real_tracks_the_output_cannot_hold(ff, media, tmp_path):
+def test_real_tracks_the_output_cannot_hold(engine, ff, media, tmp_path):
     at = lambda name: str(tmp_path / name)
     new = [vm.MuxTrack(str(media / "a.srt"), "English")]
     # Blu-ray LPCM (16 and 24 bits) and AAC: Matroska gets the same samples as plain PCM, AAC as it is
@@ -579,8 +601,9 @@ def test_real_tracks_the_output_cannot_hold(ff, media, tmp_path):
 
 
 @pytest.mark.parametrize("name, codec", [("disc.mkv", "copy"), ("dvd.mkv", "dvdsub"), ("tv.ts", "dvbsub")])
-def test_real_pictures(ff, media, tmp_path, name, codec):
+def test_real_pictures(engine, ff, media, tmp_path, name, codec):
     """The same four pictures as PGS, VobSub and DVB; a TV recording's clock starts late."""
+    needs_our_pyav(engine)
     import pgs_subtitles as pgs
     from PIL import Image
     sup, disc, path = tmp_path / "a.sup", tmp_path / "disc.mkv", tmp_path / name
@@ -610,8 +633,9 @@ def test_real_pictures(ff, media, tmp_path, name, codec):
     assert not os.path.exists(str(folder) + ".partial")
 
 
-def test_real_pictures_that_start_later_than_their_packets(ff, tmp_path):
+def test_real_pictures_that_start_later_than_their_packets(engine, ff, tmp_path):
     """``fixtures/vobsub_late.mkv``: three VobSub pictures; the display start of the first two is 102 ms."""
+    needs_our_pyav(engine)
     path, lines = shutil.copy(Path(ROOT, "tests/fixtures/vobsub_late.mkv"), tmp_path), []
     info = vm.probe(str(path))
     pictures = vm.extract_pictures(info, info.subtitles[0], str(tmp_path / "pictures"), log=lines.append)
@@ -619,7 +643,7 @@ def test_real_pictures_that_start_later_than_their_packets(ff, tmp_path):
     assert all(os.path.isfile(p.path) for p in pictures)
 
 
-def test_real_audio_and_silences(media, tmp_path):
+def test_real_audio_and_silences(engine, media, tmp_path):
     info = vm.probe(str(media / "in.mkv"))
     wav = vm.extract_audio(info, str(tmp_path / "a.wav"))
     with wave.open(wav, "rb") as audio:
@@ -635,14 +659,44 @@ def test_real_audio_and_silences(media, tmp_path):
     assert start == 0 and abs(end - 1.5) < 0.1
 
 
-def test_real_errors_and_stop(ff, media, tmp_path):
+def test_real_tv_recording(engine, ff, media, tmp_path):
+    """A recording that starts in the middle of a scene, with a jump of its clock and a change to 5.1 sound; and an
+    anamorphic video, whose shape the copy keeps."""
+    at = lambda name: str(tmp_path / name)
+    picture = ["-f", "lavfi", "-i", "testsrc=duration=6:size=720x480:rate=25", "-f", "lavfi", "-i",
+               "sine=frequency=440:duration=6,volume='if(between(t,3,4),0,1)':eval=frame", "-c:v", "mpeg2video", "-g", "50"]
+    ff._ffmpeg([*picture, "-c:a", "ac3", "-ac", "2", "-f", "mpegts", "-output_ts_offset", "900", at("one.ts")], "test")
+    ff._ffmpeg([*picture, "-c:a", "ac3", "-ac", "6", "-f", "mpegts", at("two.ts")], "test")
+    ff._ffmpeg([*picture, "-vf", "setsar=32/27", "-c:a", "ac3", at("wide.mkv")], "test")
+    one, two = Path(at("one.ts")).read_bytes(), Path(at("two.ts")).read_bytes()
+    cut = 188 * (len(one) // 188 // 6)
+    Path(at("tv.ts")).write_bytes(one[:188 * 3] + one[cut:] + two)
+    info = vm.probe(at("tv.ts"))
+    assert info.start > 890 and [s.codec for s in info.streams] == ["mpeg2video", "ac3"]
+    out = vm.mux(info, [vm.MuxTrack(str(media / "a.srt"), "English")], at("tv.mkv"))
+    made = vm.probe(out)
+    assert 10 < made.duration < 12.5 and [s.codec for s in made.streams] == ["mpeg2video", "ac3", "subrip"]
+    if engine.name == "PyAV":   # the program starts the 5.1 part again from zero, with silence before it
+        wav = vm.extract_audio(info, at("tv.wav"))
+        first, second = vm.detect_silences(wav)
+        assert abs(vm.wav_seconds(wav) - made.duration) < 0.5 and abs(second[0] - first[0] - 6) < 0.3
+        from av.subtitles.subtitle import BitmapSubtitle
+        if not hasattr(BitmapSubtitle, "palette"):
+            return   # so is the aspect ratio
+    wide = vm.mux(vm.probe(at("wide.mkv")), [], at("wide_out.mkv"))
+    _code, shown, _err = vm._run([ff.tool("ffprobe"), "-v", "error", "-select_streams", "v", "-show_entries",
+                                  "stream=sample_aspect_ratio,avg_frame_rate", "-of", "csv=p=0", wide])
+    assert shown.decode().strip().strip(",") == "32:27,25/1"
+
+
+def test_real_errors_and_stop(engine, ff, media, tmp_path):
     broken = tmp_path / "broken.mp4"
     broken.write_bytes(b"not a video")
     with pytest.raises(vm.MediaError, match="broken.mp4"):
         vm.probe(str(broken))
     shutil.copy(media / "in.mkv", tmp_path / "in.mkv")
     info = vm.probe(str(tmp_path / "in.mkv"))
-    with pytest.raises(vm.MediaError, match="in.mkv"):
+    with pytest.raises(vm.MediaError, match="in.mkv|missing.srt"):
         vm.mux(info, [vm.MuxTrack(str(tmp_path / "missing.srt"))], str(tmp_path / "out" / "x.mkv"))
     with pytest.raises(vm.MediaCancelled):
         vm.mux(info, [], str(tmp_path / "out" / "x.mkv"), cancel=lambda: True)

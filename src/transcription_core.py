@@ -22,6 +22,8 @@ from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 import video_media
 
 LOCAL_MODEL = "koboldpull/whisper-large-v3-turbo"
+#: The first local entry on a phone, where the same file sizes take several times longer (:func:`local_model`).
+PHONE_MODEL = "koboldpull/whisper-small"
 LOCAL_PREFIX = "koboldpull/"
 KEYS = "transcription_keys"
 TOGGLE = "use_transcription_keys"
@@ -51,6 +53,9 @@ GPU_TEXT = "{gpu} found. The GPU build of KoboldCpp transcribes several times fa
 GPU_ANSWERS = (("gpu", "Use GPU (download about {size})"), ("cpu", "Continue on CPU"), ("api", "Use an API key instead"))
 GPU_REMEMBER = "Don't ask again (change it in Transcription Keys)"
 
+PHONE_WHERE = "this device"
+_WHERE = "this computer"
+
 NO_API_KEYS = "Transcription Keys has no enabled API entry. Add one (for example groq/whisper-large-v3-turbo)."
 NO_LOCAL = "Transcription Keys has no enabled koboldpull/ entry."
 NO_TIMES = "{model} returned text without times, so it can't be made into subtitles."
@@ -62,8 +67,23 @@ class TranscriptionError(ValueError):
 
 # ---- the pool -----------------------------------------------------------------------------------------------------
 
+def _on_device() -> bool:
+    import koboldpull
+    return koboldpull.on_device()
+
+
+def local_model() -> str:
+    """The Whisper model a new local entry gets."""
+    return PHONE_MODEL if _on_device() else LOCAL_MODEL
+
+
+def here(text: str) -> str:
+    """A text about the local entries as it reads on a phone, where they run in the app itself."""
+    return text.replace(_WHERE, PHONE_WHERE).replace(LOCAL_MODEL, PHONE_MODEL) if _on_device() else text
+
+
 def is_local_entry(entry: Any) -> bool:
-    """A ``koboldpull/`` entry: Whisper on this computer (or on the user's own KoboldCpp)."""
+    """A ``koboldpull/`` entry: Whisper on this computer (or on the user's own KoboldCpp), inside the app on phones."""
     return isinstance(entry, dict) and str(entry.get("model") or "").strip().lower().startswith(LOCAL_PREFIX)
 
 
@@ -76,7 +96,7 @@ def ensure_local_transcription_entry(config: dict) -> bool:
     if any(is_local_entry(key) for key in keys):
         return False
     import key_pool_service
-    config[KEYS] = keys + [key_pool_service.new_key_entry("", LOCAL_MODEL)]
+    config[KEYS] = keys + [key_pool_service.new_key_entry("", local_model())]
     config[TOGGLE] = True
     return True
 
@@ -119,7 +139,7 @@ def configure_key_pool(config: dict, backend: Optional[str] = None, log: Optiona
             rotation_frequency=config.get("rotation_frequency", 1))
         if log:
             count = len([key for key in entries_for(keys, backend) if key.get("enabled", True)])
-            log(f"🎙️ Transcription: {'on this computer' if backend == 'local' else 'API keys'} ({count} entries)")
+            log(here(f"🎙️ Transcription: {'on this computer' if backend == 'local' else 'API keys'} ({count} entries)"))
     else:
         UnifiedClient.clear_in_memory_transcription_keys()
     return backend
@@ -189,8 +209,8 @@ def pick_route(model: Any, endpoint: str = "", groq_url: str = "") -> Route:
         return Route("openai", "whisper-1", _endpoint(OPENAI_URL))
     if re.fullmatch(r"whisper-large-v3(-turbo)?", lower):   # Groq is the service with these names
         return Route("openai", name, _endpoint(groq_url or GROQ_URL))
-    raise TranscriptionError(f"{name or 'This entry'} can't transcribe audio. Use {LOCAL_MODEL} (free, on this "
-                             "computer), groq/whisper-large-v3-turbo, whisper-1, voxtral-mini-latest, a Gemini "
+    raise TranscriptionError(f"{name or 'This entry'} can't transcribe audio. Use " + here(f"{LOCAL_MODEL} (free, on this "
+                             "computer)") + ", groq/whisper-large-v3-turbo, whisper-1, voxtral-mini-latest, a Gemini "
                              "model, or an entry with its own endpoint.")
 
 

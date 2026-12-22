@@ -298,7 +298,10 @@ class OptionsQuestion:
 
     @property
     def backends(self) -> List[Tuple[str, str]]:
-        return [("local", BACKEND_LOCAL), ("api", f"{BACKEND_API}: {self.api_entry or NO_API_ENTRY}")]
+        import transcription_core
+        local = BACKEND_LOCAL.replace("KoboldCpp + ", "") if transcription_core.here("this computer") != "this computer" \
+            else BACKEND_LOCAL
+        return [("local", transcription_core.here(local)), ("api", f"{BACKEND_API}: {self.api_entry or NO_API_ENTRY}")]
 
 
 @dataclass

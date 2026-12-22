@@ -10,10 +10,11 @@ the first backend of
 :data:`BACKENDS` that works here and own what every backend needs: whole files only (written beside the target and
 renamed, removed on failure or Stop) and the same errors. Computers use :class:`FfmpegBackend` (the ``ffmpeg``
 runtime package, else ffmpeg and ffprobe on PATH), every run a process killed on Stop: PySide6 and Flet Mini
-alike. Phones cannot start programs; an in-process backend joins :data:`BACKENDS` there.
+alike. Phones cannot start programs: :class:`AvBackend` does the same with FFmpeg's libraries inside the app (PyAV).
 
 What needs no media library is plain functions: :func:`parse_probe`, :func:`find_sidecars`, :func:`pick_subtitle`,
-:func:`picture_times`, :func:`pick_audio`, :func:`plan_parts`, :func:`cut_wav`, :func:`mux_command`.
+:func:`picture_times`, :func:`pick_audio`, :func:`plan_parts`, :func:`cut_wav`, :func:`mux_plan`,
+:func:`mux_command`.
 
 ``cancel`` everywhere is a ``threading.Event`` or a callable that returns True to stop (:class:`MediaCancelled`).
 """
@@ -44,6 +45,7 @@ VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".m2
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".mka", ".wma")
 
 NOT_INSTALLED = "ffmpeg is not installed. Install \"Video subtitles (ffmpeg)\" under Packages in Settings."
+NOT_IN_THIS_APP = "This version of the app cannot open video and audio files."
 ERR_NO_AUDIO = "{name} has no audio track."
 ERR_NOT_TEXT = "Track {track} of {name} has no text to extract ({codec})."
 ERR_NOT_PICTURES = "Track {track} of {name} has no pictures to read ({codec})."
@@ -598,92 +600,117 @@ def _format_of(extension: str) -> str:
     return _MP4_FAMILY.get(extension) or ("webm" if extension == ".webm" else "matroska")
 
 
-def mux_command(info: MediaInfo, tracks: Sequence[MuxTrack], out: str, container: str = "same",
-                fonts: Sequence[str] = (), cover_folder: str = "") -> MuxCommand:
-    """ffmpeg's arguments for a copy of ``info`` with ``tracks`` added, written to ``out``.
+@dataclass
+class MuxPlan:
+    """What the copy holds, for every backend. ``media``: the video and audio tracks with their encoder ("copy", or
+    the PCM a refused one becomes); ``added``: the new tracks with encoder and title; ``originals``: the kept subtitle
+    tracks with encoder and flags; ``cover_tracks``: covers that stay tracks (MP4); ``attachments``: kept as they are;
+    ``cover_files``: covers that are attached, with name and MIME type; ``font_files``: path and MIME type."""
+
+    fmt: str
+    genpts: bool = False
+    media: List[Tuple[Stream, str]] = field(default_factory=list)
+    added: List[Tuple[MuxTrack, str, str]] = field(default_factory=list)
+    originals: List[Tuple[Stream, str, Tuple[str, ...]]] = field(default_factory=list)
+    cover_tracks: List[Stream] = field(default_factory=list)
+    attachments: List[Stream] = field(default_factory=list)
+    cover_files: List[Tuple[Stream, str, str]] = field(default_factory=list)
+    font_files: List[Tuple[str, str]] = field(default_factory=list)
+    dropped: List[Stream] = field(default_factory=list)
+
+
+def mux_plan(info: MediaInfo, tracks: Sequence[MuxTrack], container: str = "same",
+             fonts: Sequence[str] = ()) -> MuxPlan:
+    """A copy of ``info`` with ``tracks`` added.
 
     Nothing is re-encoded; only audio the output cannot hold becomes plain PCM. The new tracks come before the
-    original subtitle tracks, the first one is the default track and the originals keep their other flags. Tracks are
-    mapped one by one: a plain ``-map 0`` fails on the timecode and chapter data tracks of MP4 files. ``fonts`` and
-    the covers are attached (MKV / MKA only; the caller first writes ``covers`` into ``cover_folder``). MP4 keeps
-    covers as tracks, WebM and MOV cannot hold them."""
-    extension = output_extension(info, container)
-    fmt = _format_of(extension)
+    original subtitle tracks, the first one is the default track and the originals keep their other flags. ``fonts``
+    and the covers are attached (MKV / MKA only). MP4 keeps covers as tracks, WebM and MOV cannot hold them."""
+    fmt = _format_of(output_extension(info, container))
     matroska = fmt == "matroska"
-    command = MuxCommand()
+    # AVI stores no timestamps; MKV refuses packets without one
+    plan = MuxPlan(fmt, genpts=matroska and os.path.splitext(info.path)[1].lower() not in (".mkv", ".mka"))
+    covers = [s for s in info.streams if s.is_cover]
+    for stream in info.subtitles:
+        flags = tuple(f for f in stream.flags if f != "default") if tracks else stream.flags
+        if stream.codec in _KEPT_SUBTITLES[fmt]:
+            plan.originals.append((stream, "copy", flags))
+        elif stream.is_text:
+            plan.originals.append((stream, _TEXT_ENCODER[fmt], flags))
+        else:
+            plan.dropped.append(stream)
+    for stream in info.streams:
+        if stream.kind in ("video", "audio") and not stream.is_cover:
+            if not stream.codec:
+                plan.dropped.append(stream)
+            elif stream.kind == "audio" and stream.codec in _REFUSED_AUDIO.get(fmt, ()):
+                plan.media.append((stream, _PCM.get(stream.sample_format.rstrip("p"), "pcm_s16le")))
+            else:
+                plan.media.append((stream, "copy"))
+    for track in tracks:
+        title = track.title or (f"{track.language} (Glossarion)" if track.language else "Glossarion")
+        plan.added.append((track, "copy" if matroska else _TEXT_ENCODER[fmt], title))
+    if fmt == "mp4":
+        plan.cover_tracks = covers
+    elif not matroska:
+        plan.dropped += covers
+    for stream in info.streams:
+        if stream.kind == "attachment":
+            (plan.attachments if matroska and stream.filename and stream.mimetype else plan.dropped).append(stream)
+    if matroska:
+        for stream in covers:
+            kind = _COVERS.get(stream.codec)
+            if kind is None:
+                plan.dropped.append(stream)
+                continue
+            number = len(plan.cover_files)
+            plan.cover_files.append((stream, f"cover{number + 1 if number else ''}{kind[0]}", kind[1]))
+        plan.font_files = [(os.path.abspath(f), _FONT_MIMETYPES.get(os.path.splitext(f)[1].lower(),
+                                                                    "application/x-truetype-font")) for f in fonts]
+    return plan
+
+
+def mux_command(info: MediaInfo, tracks: Sequence[MuxTrack], out: str, container: str = "same",
+                fonts: Sequence[str] = (), cover_folder: str = "") -> MuxCommand:
+    """ffmpeg's arguments for :func:`mux_plan`, written to ``out``. Tracks are mapped one by one: a plain ``-map 0``
+    fails on the timecode and chapter data tracks of MP4 files. The caller first writes ``covers`` into
+    ``cover_folder``."""
+    plan = mux_plan(info, tracks, container, fonts)
+    fmt = plan.fmt
+    command = MuxCommand(covers=[(stream, name) for stream, name, _mimetype in plan.cover_files], dropped=plan.dropped)
     args = command.args
-    if matroska and os.path.splitext(info.path)[1].lower() not in (".mkv", ".mka"):
-        args += ["-fflags", "+genpts"]   # AVI stores no timestamps; MKV refuses packets without one
+    if plan.genpts:
+        args += ["-fflags", "+genpts"]
     for path in (info.path, *(t.path for t in tracks)):
         args += ["-i", os.path.abspath(path)]
 
-    covers = [s for s in info.streams if s.is_cover]
-    attachments = [s for s in info.streams if s.kind == "attachment"]
-    originals, encoders, audio = [], [], []
-    for stream in info.subtitles:
-        if stream.codec in _KEPT_SUBTITLES[fmt]:
-            originals.append(stream)
-            encoders.append("copy")
-        elif stream.is_text:
-            originals.append(stream)
-            encoders.append(_TEXT_ENCODER[fmt])
-        else:
-            command.dropped.append(stream)
-    for stream in info.streams:
-        if stream.kind in ("video", "audio") and not stream.is_cover:
-            if stream.codec:
-                args += ["-map", f"0:{stream.index}"]
-                audio += [stream] if stream.kind == "audio" else []
-            else:
-                command.dropped.append(stream)
-    for number in range(len(tracks)):
-        args += ["-map", f"{number + 1}:0"]
-    for stream in originals:
+    for stream, _encoder in plan.media:
         args += ["-map", f"0:{stream.index}"]
-    if fmt == "mp4":
-        for stream in covers:
-            args += ["-map", f"0:{stream.index}"]
-    elif not matroska:
-        command.dropped += covers
-    kept_attachments = [s for s in attachments if matroska and s.filename and s.mimetype]
-    command.dropped += [s for s in attachments if s not in kept_attachments]
-    for stream in kept_attachments:
+    for number in range(len(plan.added)):
+        args += ["-map", f"{number + 1}:0"]
+    for stream in (*(s for s, _encoder, _flags in plan.originals), *plan.cover_tracks, *plan.attachments):
         args += ["-map", f"0:{stream.index}"]
 
     args += ["-c", "copy"]
-    for number, stream in enumerate(audio):
-        if stream.codec in _REFUSED_AUDIO.get(fmt, ()):
-            args += [f"-c:a:{number}", _PCM.get(stream.sample_format.rstrip("p"), "pcm_s16le")]
-    for number, track in enumerate(tracks):
-        if not matroska:
-            args += [f"-c:s:{number}", _TEXT_ENCODER[fmt]]
-        title = track.title or (f"{track.language} (Glossarion)" if track.language else "Glossarion")
+    for number, encoder in enumerate(encoder for stream, encoder in plan.media if stream.kind == "audio"):
+        if encoder != "copy":
+            args += [f"-c:a:{number}", encoder]
+    for number, (track, encoder, title) in enumerate(plan.added):
+        if encoder != "copy":
+            args += [f"-c:s:{number}", encoder]
         args += [f"-metadata:s:s:{number}", f"language={iso639_2(track.language)}",
                  f"-metadata:s:s:{number}", f"title={title}"]
         if fmt in ("mp4", "mov"):
             args += [f"-metadata:s:s:{number}", f"handler_name={title}"]   # MP4 players show this one
         args += [f"-disposition:s:{number}", "default" if number == 0 else "0"]
-    for number, (stream, encoder) in enumerate(zip(originals, encoders), len(tracks)):
+    for number, (_stream, encoder, flags) in enumerate(plan.originals, len(plan.added)):
         if encoder != "copy":
             args += [f"-c:s:{number}", encoder]
-        flags = [f for f in stream.flags if f != "default"] if tracks else list(stream.flags)
         args += [f"-disposition:s:{number}", "+".join(flags) or "0"]
 
-    if matroska:
-        attached = []
-        for stream in covers:
-            kind = _COVERS.get(stream.codec)
-            if kind is None:
-                command.dropped.append(stream)
-                continue
-            number = len(command.covers)
-            name = f"cover{number + 1 if number else ''}{kind[0]}"
-            command.covers.append((stream, name))
-            attached.append((os.path.join(cover_folder, name), kind[1]))
-        for font in fonts:
-            attached.append((os.path.abspath(font), _FONT_MIMETYPES.get(os.path.splitext(font)[1].lower(),
-                                                                       "application/x-truetype-font")))
-        for number, (path, mimetype) in enumerate(attached, len(kept_attachments)):
+    if fmt == "matroska":
+        attached = [(os.path.join(cover_folder, name), mimetype) for _stream, name, mimetype in plan.cover_files]
+        for number, (path, mimetype) in enumerate(attached + plan.font_files, len(plan.attachments)):
             # without a name of its own the attachment gets the whole path, the user's folder names included
             args += ["-attach", path, f"-metadata:s:t:{number}", f"mimetype={mimetype}",
                      f"-metadata:s:t:{number}", f"filename={os.path.basename(path)}"]
@@ -869,6 +896,400 @@ class FfmpegBackend(MediaBackend):
         return command.dropped
 
 
+@dataclass
+class _AvRoute:
+    """Where the packets of an input track go: ``out`` is the output track; ``encode`` turns a packet into the
+    packets to write (None: written as they are)."""
+
+    out: Any
+    encode: Optional[Callable[[Any], Iterable[Any]]] = None
+    last: Optional[int] = None
+    started: bool = False
+
+
+class AvBackend(MediaBackend):
+    """FFmpeg's libraries inside the app, for phones: PyAV with the build in ``mobile/ci/wheels/recipes``. It follows
+    what the ffmpeg program does with :func:`mux_command` and the other arguments here."""
+
+    name = "PyAV"
+
+    def available(self) -> bool:
+        if not runtime_packages.on_phone():
+            return False
+        try:
+            import av  # noqa: F401
+        except ImportError:
+            return False
+        return True
+
+    @contextmanager
+    def _errors(self, about: str):
+        """PyAV's errors as a :class:`MediaError` that names the file."""
+        import av
+        try:
+            yield
+        except (av.FFmpegError, OSError, ValueError) as exc:
+            text = getattr(exc, "strerror", "") or str(exc) or type(exc).__name__
+            raise MediaError(f"{os.path.basename(about)}: {text}") from exc
+
+    @staticmethod
+    def _open(path: str, **options: str):
+        import av
+        return av.open(path, options=options)
+
+    @staticmethod
+    def _flag(container: Any, name: str) -> bool:
+        from av.format import Flags
+        return bool(int(container.format.flags) & int(Flags[name].value))
+
+    @staticmethod
+    def _codec(stream: Any) -> str:
+        """ffprobe's ``codec_name``; "" for one the build cannot decode, which PyAV cannot copy either."""
+        context = stream.codec_context
+        return context.codec.canonical_name if context is not None else ""
+
+    def _track(self, source: Any, stream: Stream) -> Any:
+        if stream.index >= len(source.streams) or source.streams[stream.index].codec_context is None:
+            raise MediaError(f"track {stream.index} cannot be read ({stream.codec or 'unknown'})")
+        return source.streams[stream.index]
+
+    def probe(self, path: str, cancel: Any = None) -> MediaInfo:
+        if cancelled(cancel):
+            raise MediaCancelled(ERR_STOPPED)
+        try:
+            with self._errors(path), self._open(path) as source:
+                streams = []
+                for stream in source.streams:
+                    raw = {"index": stream.index, "codec_type": stream.type, "codec_name": self._codec(stream),
+                           "tags": stream.metadata, "disposition": {flag.name: 1 for flag in stream.disposition}}
+                    if stream.type == "audio" and stream.codec_context is not None and stream.codec_context.format:
+                        raw["sample_fmt"] = stream.codec_context.format.name
+                    elif stream.type == "video" and stream.codec_context is not None:
+                        raw.update(width=stream.codec_context.width, height=stream.codec_context.height)
+                    streams.append(raw)
+                data = {"streams": streams, "format": {"duration": (source.duration or 0) / 1e6,
+                                                       "start_time": (source.start_time or 0) / 1e6}}
+        except MediaError as exc:
+            raise MediaError(f"{os.path.basename(path)} could not be read: {str(exc).partition(': ')[2]}") from exc
+        if not streams:
+            raise MediaError(f"{os.path.basename(path)} could not be read: it has no tracks")
+        return parse_probe(data, path)
+
+    @staticmethod
+    def _packets(source: Any, streams: Sequence[Any], cancel: Any = None, as_stored: bool = False) -> Iterable[Any]:
+        """The packets of ``streams``. Unless ``as_stored``, times count from the start of the file, a jump of the
+        clock in a TV recording is taken out and a packet without a time gets the next one, as the ffmpeg program
+        does it."""
+        shift = -(source.start_time or 0)
+        jumps = AvBackend._flag(source, "ts_discont")
+        units, following, before, last = {}, {}, {}, None  # type: ignore[var-annotated]
+        for stream in streams:
+            base = stream.time_base
+            units[stream.index] = (base.numerator * 1_000_000, base.denominator)
+        for packet in source.demux(list(streams)):
+            if cancelled(cancel):
+                raise MediaCancelled(ERR_STOPPED)
+            if not packet.size:   # the end of a track
+                continue
+            index = packet.stream_index
+            if as_stored:
+                yield packet
+                continue
+            up, down = units[index]
+            media = packet.stream.type in ("video", "audio")
+            dts, pts = packet.dts, packet.pts
+            if index not in following:
+                context, rate = packet.stream.codec_context, getattr(packet.stream, "average_rate", None)
+                delay = int(getattr(context, "has_b_frames", 0) or 0) * 1_000_000 / rate if rate else 0
+                first = (pts * up // down + shift if pts is not None else 0) - int(delay)
+            else:
+                first = following[index]
+            if dts is None:
+                now = first
+            else:
+                now = dts * up // down + shift
+                expected = following.get(index, last)
+                if jumps and media and expected is not None:
+                    jump = now - expected
+                    if abs(jump) > 10_000_000 or (index in before and now + 100_000 < before[index]):
+                        shift -= jump
+                        now -= jump
+                last = now if media else last
+            before[index] = now
+            step = packet.duration or 0
+            following[index] = now + step * up // down
+            offset = (shift * down * 2 + up) // (up * 2)   # to the nearest tick
+            packet.dts = dts + offset if dts is not None else now * down // up
+            packet.pts = pts + offset if pts is not None else None
+            yield packet
+
+    # -- writing --
+
+    def _copied(self, target: Any, stream: Any) -> _AvRoute:
+        out = target.add_stream_from_template(stream, opaque=True)
+        out.metadata.update(stream.metadata)
+        out.disposition = stream.disposition
+        return _AvRoute(out)
+
+    def _text(self, target: Any, stream: Any, encoder: str) -> _AvRoute:
+        """A text track in another format."""
+        decoder = stream.codec_context
+        decoder.open(strict=False)
+        out = target.add_stream(encoder)
+        out.codec_context.subtitle_header = decoder.subtitle_header
+        out.metadata.update({k: v for k, v in stream.metadata.items() if k.lower() != "encoder"})
+        out.disposition = stream.disposition
+
+        def encode(packet: Any) -> Iterable[Any]:
+            lines = decoder.decode2(packet)
+            if lines is None or not len(lines):
+                return
+            made = out.codec_context.encode_subtitle(lines)
+            made.time_base = packet.time_base
+            made.pts = made.dts = packet.pts
+            made.duration = packet.duration or 0
+            yield made
+
+        return _AvRoute(out, encode)
+
+    def _pcm(self, target: Any, stream: Any, encoder: str) -> _AvRoute:
+        import av
+        out = target.add_stream(encoder, rate=stream.codec_context.sample_rate)
+        out.codec_context.layout = stream.codec_context.layout
+        out.metadata.update({k: v for k, v in stream.metadata.items() if k.lower() != "encoder"})
+        out.disposition = stream.disposition
+
+        def encode(packet: Any) -> Iterable[Any]:
+            try:
+                frames = stream.codec_context.decode(packet)
+            except av.error.InvalidDataError:
+                return   # a damaged piece; the rest is read
+            for frame in frames:
+                yield from out.codec_context.encode(frame)
+
+        return _AvRoute(out, encode)
+
+    @staticmethod
+    def _write(target: Any, route: _AvRoute, packet: Any) -> None:
+        """One packet of an input track, with times the format accepts."""
+        if route.encode is None and route.out.type == "video" and not route.started and not packet.is_keyframe:
+            return   # a recording that starts in the middle of a scene: nothing can be shown before the first keyframe
+        route.started = True
+        for made in route.encode(packet) if route.encode else (packet,):
+            made.stream = route.out
+            made.rescale_ts(route.out.time_base)
+            dts, pts = made.dts, made.pts
+            if dts is not None and pts is not None and dts > pts:
+                after = route.last + 1 if route.last is not None else min(dts, pts)
+                dts = pts = sorted((dts, pts, after))[1]
+            strict = 0 if AvBackend._flag(target, "ts_nonstrict") else 1
+            if dts is not None and route.last is not None and dts < route.last + strict:
+                pts = max(pts, route.last + strict) if pts is not None and pts >= dts else pts
+                dts = route.last + strict
+            route.last = dts if dts is not None else route.last
+            made.dts, made.pts = dts, pts if pts is not None else dts
+            target.mux_one(made)
+
+    def extract_subtitle(self, path: str, stream: Stream, extension: str, out: str, cancel: Any = None) -> None:
+        import av
+        fmt = {".ass": "ass", ".vtt": "webvtt"}.get(extension, "srt")
+        with self._errors(path), self._open(path) as source, av.open(out, "w", format=fmt) as target:
+            track = self._track(source, stream)
+            copy = stream.codec in ("subrip", "srt", "webvtt", *_ASS_CODECS)
+            route = self._copied(target, track) if copy else self._text(target, track, "srt")
+            target.start_encoding()
+            for packet in self._packets(source, [track], cancel):
+                self._write(target, route, packet)
+
+    def extract_pictures(self, info: MediaInfo, stream: Stream, folder: str,
+                         cancel: Any = None) -> List[Tuple[int, int, int]]:
+        frames, images = [], {}
+        with self._errors(info.path), self._open(info.path) as source:
+            track = self._track(source, stream)
+            decoder, base = track.codec_context, track.time_base
+            for packet in self._packets(source, [track], cancel, as_stored=True):
+                shown = decoder.decode2(packet)
+                if shown is None:
+                    continue
+                # libavcodec gives microseconds; without a time in the packet there is none to use
+                if packet.pts is None:
+                    continue
+                at = float(packet.pts * base)
+                frames.append({"pts_time": at, "num_rects": len(shown), "start_display_time": shown.start_display_time,
+                               "end_display_time": shown.end_display_time})
+                image = _drawn([rect for rect in shown if rect.type == b"bitmap"])
+                if image is not None:
+                    late = shown.start_display_time
+                    number = (int(at * 1000 + 0.5) if at >= 0 else 0) + (late if late < _FOREVER else 0)
+                    image.save(os.path.join(folder, f"{number}.png"), compress_level=1)
+        return picture_times(frames, info.start, info.duration)
+
+    def extract_audio(self, path: str, stream: Stream, out: str, cancel: Any = None) -> None:
+        import av
+        with self._errors(path), self._open(path) as source, wave.open(out, "wb") as target:
+            track = self._track(source, stream)
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(SAMPLE_RATE)
+            graph, shape, written, begun = None, None, 0, 0
+
+            def drain() -> None:
+                nonlocal written
+                while graph is not None:
+                    try:
+                        ready = graph.pull()
+                    except (av.error.BlockingIOError, av.error.EOFError):
+                        return
+                    target.writeframesraw(bytes(ready.planes[0])[:ready.samples * 2])
+                    written += ready.samples
+
+            def frames() -> Iterable[Any]:
+                for packet in self._packets(source, [track], cancel):
+                    try:
+                        yield from track.codec_context.decode(packet)
+                    except av.error.InvalidDataError:
+                        continue   # a damaged piece; the rest is read
+                yield from track.codec_context.decode(None)
+
+            for frame in frames():
+                now = (frame.format.name, frame.layout.name, frame.sample_rate, frame.time_base)
+                if now != shape:   # a recording can go from stereo to 5.1 and back
+                    if graph is not None:
+                        graph.push(None)
+                        drain()
+                    shape, begun = now, written
+                    graph = av.filter.Graph()
+                    graph.link_nodes(
+                        graph.add_abuffer(format=now[0], layout=now[1], sample_rate=now[2], time_base=now[3]),
+                        graph.add("aresample", "async=1:first_pts=0"),
+                        graph.add("aformat", f"sample_fmts=s16:sample_rates={SAMPLE_RATE}:channel_layouts=mono"),
+                        graph.add("abuffersink")).configure()
+                if begun and frame.pts is not None:   # this graph starts at the sample the last one ended with
+                    frame.pts -= int(begun / SAMPLE_RATE / float(frame.time_base))
+                graph.push(frame)
+                drain()
+            if graph is not None:
+                graph.push(None)
+                drain()
+
+    def detect_silences(self, path: str, noise_db: float, min_seconds: float,
+                        cancel: Any = None) -> List[Tuple[float, float]]:
+        import av
+        found = []
+        with self._errors(path), self._open(path) as source:
+            track, graph = source.streams.audio[0], av.filter.Graph()
+            graph.link_nodes(graph.add_abuffer(template=track),
+                             graph.add("silencedetect", f"noise={noise_db:g}dB:d={min_seconds:g}"),
+                             graph.add("abuffersink")).configure()
+
+            def drain() -> None:
+                while True:
+                    try:
+                        tags = graph.pull().metadata
+                    except (av.error.BlockingIOError, av.error.EOFError):
+                        return
+                    marks = [(float(tags[f"lavfi.silence_{kind}"]), kind) for kind in ("start", "end")
+                             if f"lavfi.silence_{kind}" in tags]
+                    found.extend(f"silence_{kind}: {at}" for at, kind in sorted(marks))
+
+            for packet in self._packets(source, [track], cancel, as_stored=True):
+                for frame in track.codec_context.decode(packet):
+                    graph.push(frame)
+                    drain()
+            graph.push(None)
+            drain()
+        return parse_silences("\n".join(found), wav_seconds(path))
+
+    def mux(self, info: MediaInfo, tracks: Sequence[MuxTrack], out: str, container: str = "same",
+            fonts: Sequence[str] = (), cancel: Any = None) -> List[Stream]:
+        import av
+        plan = mux_plan(info, tracks, container, fonts)
+        strict = {} if plan.fmt == "matroska" else {"strict": "experimental"}
+        files = []
+        with self._errors(info.path):
+            covers = [(name, mimetype, self._cover(info.path, stream)) for stream, name, mimetype in plan.cover_files]
+            with self._open(info.path, **({"fflags": "+genpts"} if plan.genpts else {})) as source, \
+                    av.open(out, "w", format=plan.fmt, container_options=strict) as target:
+                try:
+                    routes, start = {}, source.start_time or 0
+                    target.metadata.update({k: v for k, v in source.metadata.items() if k.lower() not in _NOT_COPIED})
+                    target.set_chapters([self._chapter(c, start) for c in source.chapters()])
+                    for stream, encoder in plan.media:
+                        track = self._track(source, stream)
+                        routes[stream.index] = self._copied(target, track) if encoder == "copy" \
+                            else self._pcm(target, track, encoder)
+                    for number, (track, encoder, title) in enumerate(plan.added):
+                        with self._errors(track.path):
+                            files.append((track.path, self._open(track.path)))
+                            read = files[-1][1].streams.subtitles[0]
+                            route = self._copied(target, read) if encoder == "copy" else self._text(target, read, encoder)
+                        route.out.metadata.update(language=iso639_2(track.language), title=title)
+                        if plan.fmt in ("mp4", "mov"):
+                            route.out.metadata["handler_name"] = title   # MP4 players show this one
+                        route.out.disposition = av.stream.Disposition.default if number == 0 else 0
+                        files[-1] += (read, route)
+                    for stream, encoder, flags in plan.originals:
+                        track = self._track(source, stream)
+                        route = self._copied(target, track) if encoder == "copy" else self._text(target, track, encoder)
+                        route.out.disposition = sum(int(av.stream.Disposition[flag]) for flag in flags)
+                        routes[stream.index] = route
+                    for stream in plan.cover_tracks:
+                        routes[stream.index] = self._copied(target, self._track(source, stream))
+                    for stream in plan.attachments:
+                        target.add_stream_from_template(source.streams[stream.index])
+                    for name, mimetype, data in covers:
+                        target.add_attachment(name, mimetype, data)
+                    for path, mimetype in plan.font_files:
+                        with open(path, "rb") as font:
+                            target.add_attachment(os.path.basename(path), mimetype, font.read())
+                    target.start_encoding()
+                    # the new lines first: libavformat puts the packets of all tracks into order
+                    for path, opened, read, route in files:
+                        with self._errors(path):
+                            for packet in self._packets(opened, [read], cancel):
+                                self._write(target, route, packet)
+                    for packet in self._packets(source, [source.streams[i] for i in routes], cancel):
+                        self._write(target, routes[packet.stream_index], packet)
+                finally:
+                    for file in files:
+                        file[1].close()
+        return plan.dropped
+
+    @staticmethod
+    def _chapter(chapter: Dict[str, Any], start: int) -> Dict[str, Any]:
+        shift = int(start / 1e6 / float(chapter["time_base"]))
+        return {**chapter, "start": max(0, chapter["start"] - shift), "end": max(0, chapter["end"] - shift)}
+
+    def _cover(self, path: str, stream: Stream) -> bytes:
+        with self._open(path) as source:
+            for packet in source.demux(self._track(source, stream)):
+                if packet.size:
+                    return bytes(packet)
+        return b""
+
+
+#: What ffmpeg leaves out when it copies a file's tags: they describe the old file.
+_NOT_COPIED = ("creation_time", "company_name", "product_name", "product_version", "encoder")
+
+
+def _drawn(rects: Sequence[Any]) -> Any:
+    """The pictures of one moment as one transparent image, cut to where they are; None without any."""
+    from PIL import Image
+    rects = [r for r in rects if r.width > 0 and r.height > 0 and len(r.planes)]
+    if not rects:
+        return None
+    left, top = min(r.x for r in rects), min(r.y for r in rects)
+    image = Image.new("RGBA", (max(r.x + r.width for r in rects) - left, max(r.y + r.height for r in rects) - top))
+    for rect in rects:
+        argb = rect.palette   # words in this CPU's order: B, G, R, A on every phone
+        colours = bytearray(len(argb))
+        colours[0::4], colours[1::4], colours[2::4], colours[3::4] = argb[2::4], argb[1::4], argb[0::4], argb[3::4]
+        part = Image.frombytes("P", (rect.width, rect.height), bytes(rect.planes[0]))
+        part.putpalette(bytes(colours), "RGBA")
+        image.paste(part.convert("RGBA"), (rect.x - left, rect.y - top))
+    return image
+
+
 def subtitle_extension(codec: str) -> str:
     """The file a text track is extracted to: ``.ass`` and ``.vtt`` as they are, everything else as ``.srt``."""
     return ".ass" if codec in _ASS_CODECS else ".vtt" if codec == "webvtt" else ".srt"
@@ -902,14 +1323,14 @@ def _last_line(text: str) -> str:
 
 
 #: Tried in order; the first one that is available is used.
-BACKENDS: List[MediaBackend] = [FfmpegBackend()]
+BACKENDS: List[MediaBackend] = [FfmpegBackend(), AvBackend()]
 
 
 def backend() -> MediaBackend:
     for candidate in BACKENDS:
         if candidate.available():
             return candidate
-    raise MediaToolsMissing(NOT_INSTALLED)
+    raise MediaToolsMissing(NOT_IN_THIS_APP if runtime_packages.on_phone() else NOT_INSTALLED)
 
 
 @contextmanager

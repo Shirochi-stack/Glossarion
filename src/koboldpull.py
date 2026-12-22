@@ -15,6 +15,9 @@ an OpenAI-compatible server. This module does for it what ``ollamapull`` does fo
 Model names: ``koboldpull/hf.co/<user>/<repo>/<file.gguf>`` (one file) or ``koboldpull/hf.co/<user>/<repo>:<QUANT>``
 (the repository's one GGUF with that quant in its name). ``hf.co/`` may be left out. Transcription (kind ``stt``) also
 takes the names in :data:`STT_MODELS` (``koboldpull/whisper-large-v3-turbo``).
+
+A phone cannot start KoboldCpp. It uses one on the user's PC (``KOBOLDPULL_BASE_URL``); without that, transcription runs
+inside the app with the same Whisper files (:func:`on_device`, :func:`transcribe_here`; ``whisper_on_device``).
 """
 from __future__ import annotations
 
@@ -156,22 +159,22 @@ def _size(n: float) -> str:
     return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
 
 
-def _ask(items: list[dict[str, Any]], what: str) -> None:
+def _ask(items: list[dict[str, Any]], what: str, who: str = "KoboldCpp") -> None:
     """Ask once for everything ``what`` needs to download; a "No" is remembered for this run."""
     key = tuple(sorted(item["target"] for item in items))
     if key in _declined:
-        raise KoboldPullCancelled(f"KoboldCpp: the download for {what} was declined (restart to be asked again).")
+        raise KoboldPullCancelled(f"{who}: the download for {what} was declined (restart to be asked again).")
     total = sum(item["size"] for item in items)
     lines = "\n".join(f"  • {item['label']}: {_size(item['size'])} ({item['source']})" for item in items)
     text = (f"{what} needs a one-time download of {_size(total)}:\n\n{lines}\n\n"
             f"Into: {root_dir()}\n\nDownload now?")
     callback = _confirm[0]
     if callback is None:
-        print(f"⬇️ KoboldCpp: {text.replace(chr(10) + chr(10), chr(10))}")
+        print(f"⬇️ {who}: {text.replace(chr(10) + chr(10), chr(10))}")
         return
-    if not callback("KoboldCpp download", text):
+    if not callback(f"{who} download", text):
         _declined.add(key)
-        raise KoboldPullCancelled(f"KoboldCpp: the download for {what} was declined.")
+        raise KoboldPullCancelled(f"{who}: the download for {what} was declined.")
 
 
 def _http(url: str, timeout: float = 60, stream: bool = False, *, who: str = "KoboldCpp", error=None):
@@ -453,6 +456,70 @@ def _phone() -> bool:
     """No programs can be started here: a phone. Not ``mobile_runtime.subprocesses_available()``: that is False in every
     Flet run, and the Flet app on a computer runs KoboldCpp like the Qt app does."""
     return runtime_packages.on_phone()
+
+
+# ---- transcription inside the app: phones -----------------------------------------------------------------------
+
+def on_device() -> bool:
+    """Transcription runs inside this app: a phone without the address of a KoboldCpp on a PC."""
+    if not _phone() or remote_url():
+        return False
+    import whisper_on_device
+    return whisper_on_device.available()
+
+
+def stt_models() -> list[dict[str, Any]]:
+    """The Whisper models with their size and whether they are downloaded, smallest first (for a settings page)."""
+    rows = [{"model": PREFIX + name, "name": name, "size": size, "path": str(_model_path(STT_REPO, file)),
+             "downloaded": _model_path(STT_REPO, file).is_file()} for name, (file, size, _sha256) in STT_MODELS.items()]
+    return sorted(rows, key=lambda row: row["size"])
+
+
+def delete_stt_model(model: str) -> bool:
+    """Remove a downloaded Whisper model; False when it was not there."""
+    repo, file, _quant = parse_model(model)
+    if on_device():
+        import whisper_on_device
+        whisper_on_device.unload()
+    path = _model_path(repo, file)
+    if not file or not path.is_file():
+        return False
+    path.unlink()
+    return True
+
+
+def transcribe_here(model: str, wav: str, *, language: str = "", hint: str = "",
+                    progress: Optional[Callable[[str], None]] = None,
+                    should_stop: Optional[Callable[[], bool]] = None) -> dict[str, Any]:
+    """KoboldCpp's transcription answer from Whisper inside the app (:func:`on_device`); the model is downloaded on
+    first use, after asking."""
+    import whisper_on_device
+    report = progress or (lambda message: print(f"🎙️ Whisper: {message}"))
+    name = model[len(PREFIX):] if is_koboldpull(model) else model
+    with _lock:
+        need = plan(model, "stt")
+        if not need["model"].lower().endswith(".bin"):
+            raise KoboldPullError(f"Only Whisper .bin models transcribe on this device, not {model}. "
+                                  f"Use {PREFIX}whisper-small.")
+        if need["downloads"]:
+            _ask(need["downloads"], f"Transcription model {name}", "Whisper")
+            for item in need["downloads"]:
+                _download(item, report, should_stop, who="Whisper")
+    try:
+        return whisper_on_device.transcribe(need["model"], wav, language=language, hint=hint, should_stop=should_stop,
+                                            progress=lambda done: report(f"{name} {done}"))
+    except whisper_on_device.WhisperStopped as exc:
+        raise KoboldPullCancelled(str(exc)) from exc
+    except whisper_on_device.WhisperError as exc:
+        raise KoboldPullError(str(exc)) from exc
+
+
+def transcription_done() -> None:
+    """The audio of a file is transcribed: a phone gives the model's memory back (it may load a translation model
+    next). KoboldCpp keeps running for the next file."""
+    if on_device():
+        import whisper_on_device
+        whisper_on_device.unload()
 
 
 def _voice_dir() -> str:

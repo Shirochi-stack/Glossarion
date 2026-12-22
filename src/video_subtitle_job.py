@@ -979,6 +979,7 @@ class VideoSubtitleMixin:
 
     def _transcribe_video(self, folder, info, settings) -> str:
         """:func:`transcribe_video` with the Transcription keys and the run's batch size and delays."""
+        import koboldpull
         import large_env
         from job_runner import scoped_process_state
         from unified_api_client import UnifiedClient
@@ -1003,6 +1004,7 @@ class VideoSubtitleMixin:
                 transcription_core.max_part_bytes(entries), int(self.batch_size_var) if batch else 1,
                 self._video_cancelled, self.append_log)
         finally:
+            koboldpull.transcription_done()
             state.restore()
 
     def _read_video_pictures(self, folder, info, stream, settings) -> str:

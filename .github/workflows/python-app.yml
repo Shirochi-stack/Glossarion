@@ -72,7 +72,7 @@ jobs:
         # test_video_media.py: also install the pinned ffmpeg / ffprobe and run them on generated videos.
         GLOSSARION_FFMPEG_E2E: '1'
       run: |
-        pip install --no-cache-dir pytest
+        pip install --no-cache-dir pytest av==19.0.2
         # Own process: this file's UnifiedClient tests and the tests of the list
         # below change shared client state for each other.
         python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic -rs --junitxml=build/test-results/ocagy.xml \
@@ -322,6 +322,7 @@ jobs:
             "custom_endpoint_discovery",
             # video and audio files for the subtitle feature (tracks, sidecar files, mux) and the ffmpeg pins
             "video_media", "ffmpeg_deps", "transcription_core", "subtitle_settings", "subtitle_style", "video_subtitle_job",
+            "whisper_on_device",
             # picture subtitles read into text
             "subtitle_ocr", "ppocr_engine",
         )

@@ -4,7 +4,9 @@
 #
 # PyAV, the in-process FFmpeg of src/video_media.py on phones. Only these values differ from upstream: version 19.0.2
 # (upstream 18.1.0) with FFmpeg 8.1.3, build number 1000 and IPHONEOS_DEPLOYMENT_TARGET. patches/mobile.patch is
-# upstream's file (iOS: preload the FFmpeg dylibs before the first extension import).
+# upstream's file (iOS: preload the FFmpeg dylibs before the first extension import). patches/glossarion.patch is ours,
+# for copying the tracks of a video: a copied track keeps its aspect ratio and frame rates, every codec the ffmpeg
+# program copies is accepted (WMV), and a picture subtitle gives its palette.
 package:
   name: av
   version: "19.0.2"
@@ -21,6 +23,7 @@ build:
 
 patches:
   - mobile.patch
+  - glossarion.patch
 
 requirements:
   host:

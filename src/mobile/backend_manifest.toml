@@ -100,8 +100,9 @@ modules = [
   "share_hosting", "share_hosting_gofile", "share_hosting_litterbox", "share_hosting_pixeldrain", "share_hosting_send",
   "share_hosting_transferit", "google_drive_core", "drive_sync_core",
   # Video and audio files for the subtitle feature: tracks, sidecar files, audio cutting, mux (Flet Mini runs the
-  # ffmpeg back end; phones have no back end yet, so video_media reports that nothing is installed there).
+  # ffmpeg back end, phones the PyAV one), and Whisper inside the app for phones.
   "video_media", "ffmpeg_deps", "transcription_core", "subtitle_settings", "subtitle_style", "video_subtitle_job",
+  "whisper_on_device",
   # Picture subtitles read into text, and the PP-OCR engine it shares with ocr_manager.
   "subtitle_ocr", "ppocr_engine",
   # Hugging Face GGUF search + repo listing (the on-device downloads' services/local_llm/hf is this module;

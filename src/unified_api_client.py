@@ -11400,11 +11400,17 @@ class UnifiedClient:
             raise UnifiedClientError(str(exc), error_type="api_error") from exc
 
     def _transcribe_koboldpull(self, route, path, audio, fields):
-        """Whisper in the managed KoboldCpp (koboldpull/): installed on first use, after asking."""
+        """Whisper in the managed KoboldCpp (koboldpull/): installed on first use, after asking. On a phone without the
+        address of a KoboldCpp it runs inside the app."""
         import koboldpull
         import transcription_core
         try:
             with koboldpull.transcription_turn(self._should_abort_retry):
+                if koboldpull.on_device():
+                    told = dict(fields)
+                    return transcription_core.parse_response(koboldpull.transcribe_here(
+                        route.model, path, language=told.get("language", ""), hint=told.get("prompt", ""),
+                        should_stop=self._should_abort_retry), route.model)
                 url = koboldpull.ensure_ready(route.model, "stt", should_stop=self._should_abort_retry)
                 try:
                     data = self._transcription_post(
