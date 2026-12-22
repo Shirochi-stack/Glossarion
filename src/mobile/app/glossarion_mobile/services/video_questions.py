@@ -26,6 +26,7 @@ class VideoQuestions(KoboldConfirm):
     Transcription Keys page."""
 
     refused = None
+    about = "The video question"
 
     def __init__(self, *, store: Any = None, open_keys: Optional[Callable[[], Any]] = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -74,7 +75,7 @@ class VideoQuestions(KoboldConfirm):
             problem = problem_of()
             warning.value, warning.visible = problem, bool(problem)
             if problem:
-                dialog.update()
+                page.update(dialog)
             else:
                 finish(True)
 
@@ -191,7 +192,8 @@ class VideoQuestions(KoboldConfirm):
         listing = ft.ReorderableListView(
             controls=[ft.Row([ft.Container(box, expand=True),
                               ft.ReorderableDragHandle(content=ft.Icon(ft.Icons.DRAG_HANDLE),
-                                                       mouse_cursor=ft.MouseCursor.GRAB)], spacing=0,
+                                                       mouse_cursor=ft.MouseCursor.GRAB),
+                              ft.Container(width=16)], spacing=0,   # the scroll bar's place
                              key=f"row-{box.key}") for box in languages],
             show_default_drag_handles=False, height=210, key="video-languages")
 

@@ -29,6 +29,7 @@ from typing import Any, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.services.workspace_sync import is_video_folder
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
 from glossarion_mobile.ui.components.skeleton import Skeleton
@@ -294,6 +295,7 @@ class OverviewTab:
         self.raw_only = opens_raw_only(book, details.get("chapters_info"))
         self.read_button.content = OPEN_READER
         elsewhere = opens_in_another_app(book)  # the card menus' rule: no Reader for it, ↗ Share instead
+        self.read_button.visible = not is_video_folder(pm.book_workspace(service, book))  # a video has no text to read
         self.read_button.disabled = elsewhere
         self.read_button.tooltip = OPENS_ELSEWHERE_REASON if elsewhere else None
         self._render_continue()

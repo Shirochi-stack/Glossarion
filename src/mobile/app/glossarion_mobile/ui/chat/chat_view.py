@@ -56,6 +56,7 @@ import flet as ft
 
 from glossarion_mobile.services.background import IOS_BACKGROUND_NOTICE
 from glossarion_mobile.services.jobs import JobAlreadyActive, already_active_text, position_line
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
 from glossarion_mobile.state.app_state import AppState, ChatContext, JobStripModel
 from glossarion_mobile.ui.chat.cards import (
     LIBRARY_WAIT_REASON,

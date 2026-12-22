@@ -1970,6 +1970,10 @@ class _OutputDirResolver:
                 except Exception:
                     return None
             return None
+        if job.output_dir and os.path.isfile(os.path.join(job.output_dir, "video_job.json")):
+            from video_subtitle_job import progress_folder  # a video: the language being translated
+
+            return progress_folder(job.output_dir)
         return job.output_dir
 
 

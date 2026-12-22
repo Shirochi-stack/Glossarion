@@ -589,6 +589,46 @@ def _same_folder(a: str, b: str) -> bool:
     return same_dir(a, b)
 
 
+_STAGE_ICONS = {"completed": "\u2705", "in_progress": "\U0001f504", "failed": "\u274c", "pending": "\u23f3"}
+
+
+def run_row(service: Any, book: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The row a run of ``book`` is for: the video's when ``book`` is one of its languages, else ``book``."""
+    import video_subtitle_job
+
+    folder = video_subtitle_job.video_folder(str(book.get("output_folder") or "") or book_workspace(service, book))
+    if not folder:
+        return book
+    name = os.path.basename(folder)
+    return {"name": name, "folder_name": name, "path": folder, "output_folder": folder, "type": "in_progress",
+            "is_in_progress": True, "in_library": False, "raw_source_path": video_subtitle_job.raw_of(folder)}
+
+
+def load_video_view(folder: str) -> ProgressView:
+    """Blocking: a video's stages (``video_subtitle_job.stage_rows``) as rows; ``raw`` of a language row is what its
+    own page opens (``language_views``), ``progress_key`` the part number or language tag of the actions."""
+    import video_subtitle_job as job
+
+    record = job.load_record(folder)
+    if record is None:
+        return ProgressView(output_dir=folder, error="Progress file could not be read", unreadable=True)
+    views = {os.path.basename(view[2]): view for view in job.language_views(folder, record) if os.path.isdir(view[2])}
+    rows = []
+    for row in job.stage_rows(folder, record):
+        status = {"pending": "pending", "failed": "failed", "in progress": "in_progress"}.get(row["status"], "completed")
+        rows.append(RowVM(
+            key=f"{row['kind']}:{row['key']}", kind=row["kind"], status=status, icon=_STAGE_ICONS[status],
+            label=row["text"], title=row["label"], subtitle=row["detail"], progress_key=str(row["key"]),
+            output_file=job.row_file(folder, record, row), raw=views.get(row["key"])))
+    languages = [row for row in rows if row.kind == "language"]
+    done = sum(row.status == "completed" for row in languages)
+    path = job.record_path(folder)
+    stat = os.stat(path)
+    return ProgressView(rows=tuple(rows), total_text=f"{done} of {len(languages)} languages finished", completed=done,
+                        total=len(languages), output_dir=folder, progress_file=path,
+                        signature=(stat.st_mtime_ns, stat.st_size))
+
+
 def load_progress_view(service: Any, book: Mapping[str, Any], *, show_special: bool = False,
                        show_model_info: bool = True, full: bool = False,
                        previous: Optional[ProgressView] = None) -> ProgressView:
@@ -601,6 +641,10 @@ def load_progress_view(service: Any, book: Mapping[str, Any], *, show_special: b
     # The resolved workspace is the fixed output folder: an organized book opens the workspace it came
     # from, never a new Output/<raw stem> (``build_book_progress`` derives and creates one without it).
     output_dir = book_workspace(service, book)
+    from glossarion_mobile.services.workspace_sync import is_video_folder
+
+    if is_video_folder(output_dir):
+        return load_video_view(output_dir)
     previous_state = previous.state if previous is not None else None
     if previous_state is not None and output_dir and previous.output_dir and not _same_folder(previous.output_dir,
                                                                                               output_dir):

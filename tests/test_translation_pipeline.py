@@ -223,6 +223,26 @@ EDITS = {
         # U7: a game folder the mobile RPG Maker entry registered is dispatched like a game .exe
         ("elif ext == '.exe':",
          "elif ext == '.exe' or file_path in (getattr(self, RPGMAKER_GAME_INPUTS_ATTR, None) or ()):", 1),
+        # 2026-12-22: videos and audio files are translated by video_subtitle_job (by file type, whatever the output mode)
+        ("            total_files = len(self.selected_files)\n            successful = 0\n            failed = 0\n",
+         "            total_files = len(self.selected_files)\n            successful = 0\n            failed = 0\n"
+         "            if self._video_sources is not None:  # videos that could not be read or transcribed\n"
+         "                failed = self._video_inputs_failed\n"
+         "                total_files += failed\n", 1),
+        ("            image_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)\n"
+         "            video_extensions = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}\n"
+         "            media_extensions = image_extensions | video_extensions\n",
+         "            media_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)\n", 1),
+        ("                    if ext in media_extensions:\n"
+         "                        # Process as image/video with combined output directory if applicable\n",
+         "                    if self._video_source_info(file_path):\n"
+         "                        # A video or audio file: one subtitle run per language, then the output\n"
+         "                        if self._process_video_source(file_path):\n"
+         "                            successful += 1\n"
+         "                        else:\n"
+         "                            failed += 1\n"
+         "                    elif ext in media_extensions:\n"
+         "                        # Process as image with combined output directory if applicable\n", 1),
     ],
     "_await_direct_text_glossary_approval": [
         ("self.direct_text_glossary_approval_signal.emit(", "self._ui_request(\n            'direct_text_glossary_approval',", 1),
@@ -445,6 +465,15 @@ WORKER_EDITS = [
      "                self.append_log(f\"⚠️ Interactive Images after translation failed: {e}\")\n"
      "            \n"
      "            # Post-translation scanning phase\n", 1),
+    # 2026-12-22: the subtitles (or the speech) of videos and audio files take their place for the run
+    ("            \n            # Check for large EPUBs and set optimization parameters\n",
+     "\n            # Videos and audio files: their subtitles (or their speech) take their place for this run\n"
+     "            if not getattr(self, '_metadata_only_run', False) and not self._prepare_video_inputs():\n"
+     "                return False\n"
+     "\n            # Check for large EPUBs and set optimization parameters\n", 1),
+    ("            self._clear_translation_run_overrides()\n            self._single_qa_resolution_request = None\n",
+     "            self._restore_video_inputs()\n            self._clear_translation_run_overrides()\n"
+     "            self._single_qa_resolution_request = None\n", 1),
 ]
 #: U3 fix pass: the set-up's Library raw-input registry write is the _record_library_raw_inputs
 #: hook (TranslatorGUI's override keeps the epub_library import; the GUI-free default skips it)
@@ -842,7 +871,8 @@ def test_u7_runners_replaced_the_placeholders():
     import translation_pipeline as tp
 
     assert tp.TranslationPipelineMixin.__bases__[0] is tp.GlossaryPipelineMixin
-    assert [c.__name__ for c in tp.TranslationPipelineMixin.__bases__[1:]] == ["ImageJobMixin", "RpgMakerJobMixin"]
+    assert [c.__name__ for c in tp.TranslationPipelineMixin.__bases__[1:]] == [
+        "ImageJobMixin", "RpgMakerJobMixin", "VideoSubtitleMixin"]
     for name, mixin in U7_RUNNERS.items():
         owners = [k.__name__ for k in headless_owner.HeadlessOwner.__mro__ if name in vars(k)]
         assert owners == [mixin], (name, owners)

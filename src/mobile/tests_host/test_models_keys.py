@@ -1329,6 +1329,9 @@ def test_keys_screen_pools_cards_bulk_actions_and_import_export(tmp_path):
         assert screen.backend_picker.value == "ask"
         screen.backend_picker.on_select(types.SimpleNamespace(control=types.SimpleNamespace(value="api")))
         assert store.get("video_transcribe_backend") == "api"
+        assert screen.ask_again.value is True
+        screen.ask_again.on_change(types.SimpleNamespace(control=types.SimpleNamespace(value=False)))
+        assert store.get("video_subtitle_ask_again") is False
         store.set("transcription_keys", [])
         screen.render()
         assert store.get("transcription_keys") == []  # removed while shown: not added back at once
@@ -1721,7 +1724,7 @@ def test_feature_on_the_real_app_shell(app_env, monkeypatch):
                 for key in (spec.config_key, spec.toggle_key):
                     linked = feature.keys_section_screen(parse_route(f"/settings/s/keys.pools#{key}"))
                     assert linked.pool == spec.id
-            for key in ("transcription_local_device", "video_transcribe_backend"):
+            for key in ("transcription_local_device", "video_transcribe_backend", "video_subtitle_ask_again"):
                 covered.add(key)
                 assert feature.keys_section_screen(parse_route(f"/settings/s/keys.pools#{key}")).pool == "transcription"
             assert set(feature.ctx.schema.section("keys.pools").keys) <= covered

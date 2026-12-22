@@ -29,6 +29,8 @@ from urllib.parse import unquote
 import zipfile
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
+
 __all__ = [
     "BATCH_EXTENSIONS",
     "NO_FILES_TEXT",

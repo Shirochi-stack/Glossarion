@@ -527,12 +527,61 @@ def language_views(folder: str, record: Optional[dict]) -> List[Tuple[str, str, 
             for entry in record.get("languages") or ()]
 
 
+def row_file(folder: str, record: Optional[dict], row: dict) -> str:
+    """The file a row of :func:`stage_rows` is about; "" while there is none."""
+    record = record or {}
+    if row["kind"] == "source":
+        path = source_path(folder, record)
+    else:
+        name = {"language": (language_entry(record, row["key"]) or {}).get("file"),
+                "output": (record.get("output") or {}).get("file")}.get(row["kind"])
+        path = os.path.join(folder, name) if name else ""
+    return path if path and os.path.isfile(path) else ""
+
+
+def result_files(folder: str) -> List[str]:
+    """What a run made in ``folder``: the video first, then the subtitle file of each finished language."""
+    record = load_record(folder)
+    rows = stage_rows(folder, record)
+    rows = [row for row in rows if row["kind"] == "output"] + [row for row in rows if row["kind"] == "language"]
+    return list(filter(None, (row_file(folder, record, row) for row in rows
+                              if row["status"] in ("done", "muxed", "files written"))))
+
+
+def progress_folder(folder: str) -> str:
+    """The workspace whose batches are being translated: the language in progress of a video, else ``folder``."""
+    entry = next((entry for entry in (load_record(folder) or {}).get("languages") or ()
+                  if entry.get("status") == "in progress"), None)
+    return work_folder(folder, entry["tag"]) if entry else folder
+
+
+def video_of(source: str) -> str:
+    """The video a source subtitle was made from; "" for any other file."""
+    folder, inside = os.path.split(os.path.dirname(os.path.abspath(source)))
+    video = str((load_record(folder) or {}).get("video") or "") if inside == SOURCE_FOLDER else ""
+    return video if video and os.path.isfile(video) else ""
+
+
+def video_folder(work: str) -> str:
+    """The video's folder when ``work`` is the workspace of one of its languages, else ""."""
+    folder, tag = os.path.split(os.path.abspath(work))
+    record = load_record(folder)
+    return folder if record and language_entry(record, tag) else ""
+
+
+def raw_of(folder: str) -> str:
+    """What a workspace translates: the video of a video's folder, the source subtitle of a language's; else ""."""
+    record, above = load_record(folder), video_folder(folder)
+    path = str(record.get("video") or "") if record else source_path(above, load_record(above) or {}) if above else ""
+    return path if path and os.path.isfile(path) else ""
+
+
 def _batches_between(folder: str, tag: str, start: float, end: float) -> List[int]:
     """The batches of a language whose lines are shown between two times (seconds) of the transcript."""
     try:
         with open(os.path.join(work_folder(folder, tag), "subtitle_manifest.json"), "r", encoding="utf-8") as source:
             manifest = json.load(source)
-        with open(manifest["source_file"], "r", encoding="utf-8", newline="") as source:
+        with open(source_path(folder, load_record(folder) or {}), "r", encoding="utf-8", newline="") as source:
             text = source.read()
     except (OSError, ValueError, KeyError):
         return []

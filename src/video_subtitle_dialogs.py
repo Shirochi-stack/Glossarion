@@ -320,12 +320,7 @@ class VideoPage(QWidget):
             text="Writing the video with its translated subtitles...", thread_name="VideoOutput"))
 
     def file_of(self, row: dict) -> str:
-        record = job.load_record(self.folder) or {}
-        if row["kind"] == "source":
-            return job.source_path(self.folder, record)
-        name = {"language": (job.language_entry(record, row["key"]) or {}).get("file"),
-                "output": (record.get("output") or {}).get("file")}.get(row["kind"])
-        return os.path.join(self.folder, name) if name else ""
+        return job.row_file(self.folder, job.load_record(self.folder), row)
 
     def open_file(self, row: dict) -> None:
         path = self.file_of(row)

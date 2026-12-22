@@ -29,6 +29,8 @@ class KoboldConfirm:
 
     #: the answer when nobody can be asked
     refused: Any = False
+    #: what is asked, for the log
+    about = "The KoboldCpp download question"
 
     def __init__(self, *, page: Callable[[], Any], loop: Callable[[], Any], timeout: float = ANSWER_TIMEOUT) -> None:
         self.page = page
@@ -43,12 +45,12 @@ class KoboldConfirm:
         except RuntimeError:
             running = None
         if loop is None or not loop.is_running() or running is loop or self.page() is None:
-            log.warning("KoboldCpp asked %r with no UI loop to ask on: the download is declined", title)
+            log.warning("%s could not be shown (no UI loop to ask on): the answer is No", self.about)
             return self.refused
         try:
             return asyncio.run_coroutine_threadsafe(self.ask(title, *text), loop).result(self.timeout)
         except Exception as exc:
-            log.warning("KoboldCpp question %r got no answer (%s): the download is declined", title, exc)
+            log.warning("%s got no answer (%s): the answer is No", self.about, exc)
             return self.refused
 
     async def ask(self, title: str, text: str) -> bool:
