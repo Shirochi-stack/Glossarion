@@ -1,0 +1,36 @@
+# Glossarion overlay of recipes/flet-libffmpeg/meta.yaml from flet-dev/mobile-forge
+# (https://github.com/flet-dev/mobile-forge at 0fadbfab0d63d11164030dfddc955ed980e32e2c, BSD-3-Clause, see
+# ../LICENSE.mobile-forge). build_wheels.sh runs forge on this directory in place.
+#
+# FFmpeg's seven libav* libraries (shared) for ../av, which src/video_media.py uses on phones: a phone app cannot start
+# the ffmpeg program. LGPL only: no --enable-gpl, --enable-nonfree or --enable-version3 and no external codec library
+# (wheels.py verify-native reads the licence and the configure line out of every built library). What differs:
+#   - version 8.1.3 (upstream 8.1.2; the pair ../av 19.0.2 is released with) and build number 1000;
+#   - build.sh: no video or audio encoders except plain PCM and the subtitle formats, no network protocols, only the
+#     filters used here ("Glossarion" there);
+#   - IPHONEOS_DEPLOYMENT_TARGET in the iOS branch (wheels.py checks it in every iOS recipe; build.sh itself takes the
+#     version from forge's SDK_VERSION).
+# The source url and its sha256 are wheelhouse.toml's sdist_url / sdist_sha256 (wheels.py fetch).
+package:
+  name: flet-libffmpeg
+  version: "8.1.3"
+
+build:
+  number: 1000
+# {% if sdk != 'android' %}
+  script_env:
+    IPHONEOS_DEPLOYMENT_TARGET: '13.0'
+# {% endif %}
+
+source:
+  url: https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz
+
+about:
+  # libavcodec also compiles in Independent JPEG Group code (jrevdct.c, jfdctfst.c, jfdctint_template.c); build.sh
+  # writes that notice to COPYING.IJG. The GPL and version 3 texts of the source are left out: nothing under them is
+  # built.
+  license: LGPL-2.1-or-later AND IJG
+  license_file:
+    - COPYING.LGPLv2.1
+    - LICENSE.md
+    - COPYING.IJG

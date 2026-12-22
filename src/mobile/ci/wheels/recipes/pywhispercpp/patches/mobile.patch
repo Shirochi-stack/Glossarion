@@ -1,0 +1,70 @@
+mobile.patch: pywhispercpp for phones (Glossarion, ../meta.yaml)
+
+* setup.py: only CMAKE_ARGS and the lines above it configure CMake, not every environment variable (forge's build
+  environment holds compiler flags and paths under names CMake uses itself); with PYWHISPERCPP_FAST_ARCH set, a second
+  module _pywhispercpp_fast is built with ggml's CPU code for that -march (dotprod + fp16), which
+  whisper_on_device.py loads on a CPU that has them.
+* CMakeLists.txt, src/main.cpp: the module's name is a variable; Android links libpython and keeps the static
+  libraries' symbols to itself; iOS links Python.framework and leaves room for flet's longer install names.
+
+--- a/setup.py
++++ b/setup.py
+@@ -156,8 +156,9 @@
+         if not build_temp.exists():
+             build_temp.mkdir(parents=True)
+ 
+-        for key, value in os.environ.items():
+-            cmake_args.append(f'-D{key}={value}')
++        cmake_args.append(f"-DPWC_MODULE={ext.name}")
++        if ext.name.endswith("_fast"):
++            cmake_args.append("-DGGML_CPU_ARM_ARCH=" + os.environ["PYWHISPERCPP_FAST_ARCH"])
+ 
+         subprocess.run(
+             ["cmake", ext.sourcedir, *cmake_args], cwd=build_temp, check=True
+@@ -245,7 +246,8 @@
+     author="absadiki",
+     description="Python bindings for whisper.cpp",
+     long_description=long_description,
+-    ext_modules=[CMakeExtension("_pywhispercpp")],
++    ext_modules=[CMakeExtension("_pywhispercpp")] + (
++        [CMakeExtension("_pywhispercpp_fast")] if os.environ.get("PYWHISPERCPP_FAST_ARCH") else []),
+     cmdclass={"build_ext": CMakeBuild,
+               'bdist_wheel': RepairWheel, },
+     zip_safe=False,
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -4,9 +4,18 @@
+ add_subdirectory(pybind11)
+ add_subdirectory(whisper.cpp)
+ 
+-pybind11_add_module(_pywhispercpp
++set(PWC_MODULE _pywhispercpp CACHE STRING "name of the extension module")
++pybind11_add_module(${PWC_MODULE}
+ 	src/main.cpp
+ )
++target_compile_definitions(${PWC_MODULE} PRIVATE PWC_MODULE=${PWC_MODULE})
+ 
+-target_link_libraries (_pywhispercpp PRIVATE whisper)
++target_link_libraries (${PWC_MODULE} PRIVATE whisper)
++if(ANDROID)
++	target_link_libraries(${PWC_MODULE} PRIVATE ${Python_LIBRARY})
++	target_link_options(${PWC_MODULE} PRIVATE -Wl,--exclude-libs,ALL)
++elseif(IOS)
++	target_link_options(${PWC_MODULE} PRIVATE "-F$ENV{HOST_PYTHON_HOME}" "SHELL:-framework Python"
++		-Wl,-headerpad_max_install_names)
++endif()
+ 
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -850,7 +850,10 @@
+ 
+ ////////////
+ 
+-PYBIND11_MODULE(_pywhispercpp, m) {
++#ifndef PWC_MODULE
++#define PWC_MODULE _pywhispercpp
++#endif
++PYBIND11_MODULE(PWC_MODULE, m) {
+     m.doc() = R"pbdoc(
+         Pywhispercpp: Python binding to whisper.cpp
+         -----------------------
