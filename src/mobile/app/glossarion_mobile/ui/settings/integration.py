@@ -151,7 +151,8 @@ class SettingsFeature:
         try:  # koboldpull/ asks here (Yes / No, each file and its size) before downloading KoboldCpp or a model
             from glossarion_mobile.services import kobold_confirm
 
-            kobold_confirm.install(lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None))
+            kobold_confirm.install(lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None),
+                                   store=feature.store)
         except Exception:
             log.exception("registering the KoboldCpp download question failed")
         feature.attach(app)

@@ -1334,6 +1334,7 @@
     "use_thread_pool_extraction": false,
     "use_title": false,
     "use_toc_ncx": true,
+    "use_transcription_keys": false,
     "use_truncation_retry_keys": false,
     "use_tts_keys": false,
     "vertex_ai_location": "global",

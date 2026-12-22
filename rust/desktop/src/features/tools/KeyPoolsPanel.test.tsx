@@ -122,6 +122,63 @@ describe("KeyPoolsPanel", () => {
     expect(useSettings.getState().config.force_key_rotation).toBe(true);
   });
 
+  it("opening the Transcription pool adds the local entry and shows what it runs on", async () => {
+    const pool = {
+      id: "transcription",
+      title: "Transcription Pool",
+      description: "",
+      config_key: "transcription_keys",
+      toggle_key: "use_transcription_keys",
+      enabled: false,
+      entries: [] as KeyPoolsView["pools"][number]["entries"],
+    };
+    const view = makePoolsView();
+    view.pools.push(pool);
+    const added: KeyPoolsView = {
+      ...view,
+      pools: [
+        ...view.pools.slice(0, -1),
+        {
+          ...pool,
+          enabled: true,
+          entries: [
+            {
+              index: 0,
+              name: "Whisper on this computer",
+              provider: "koboldpull",
+              model: "koboldpull/whisper-large-v3-turbo",
+              api_key_masked: "",
+              has_key: false,
+              enabled: true,
+              custom_endpoint: "",
+              use_individual_endpoint: false,
+            },
+          ],
+        },
+      ],
+    };
+    const ensureLocalTranscription = vi.fn(async () => added);
+    const api = {
+      keyPools: vi.fn(async () => view),
+      providers: vi.fn(async () => ({ providers: [] })),
+      ensureLocalTranscription,
+      patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
+    } as unknown as Api;
+    useWorkspace.setState({ api, modelItems: [] });
+    useSettings.setState({ api });
+
+    render(<KeyPoolsPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: /Transcription Pool/ }));
+    expect(await screen.findByText("Whisper on this computer")).toBeTruthy();
+    expect(ensureLocalTranscription).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Test" })).toBeNull(); // a chat test cannot check these keys
+    const device = screen.getByLabelText("koboldpull/ transcribes on");
+    expect(device.textContent).toContain("Ask me");
+    fireEvent.click(device);
+    fireEvent.click(screen.getByText("CPU"));
+    expect(useSettings.getState().config.transcription_local_device).toBe("cpu");
+  });
+
   it("allows moving a disabled key down cleanly without race glitches", async () => {
     const initial = makePoolsView();
     initial.pools[0].entries[0].enabled = false;

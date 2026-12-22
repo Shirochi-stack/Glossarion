@@ -1136,6 +1136,7 @@ _IN_MEMORY_POOL_KEYS = {
     'truncation_retry': '_in_memory_truncation_retry_keys',
     'inpainter': '_in_memory_inpainter_keys',
     'tts': '_in_memory_tts_keys',
+    'transcription': '_in_memory_transcription_keys',
 }
 
 
@@ -4881,7 +4882,7 @@ class UnifiedClient:
         """Validate/decrypt a key list and load it into one dedicated APIKeyPool.
 
         Shared by dedicated pools whose keys use the standard key shape
-        (Image gen/edit, Audio / TTS).
+        (Image gen/edit, Audio / TTS, Transcription).
         """
         keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with getattr(cls, lock_attr):
@@ -5000,33 +5001,106 @@ class UnifiedClient:
             logged_attr='_tts_pool_logged',
         )
 
-    def _resolve_tts_key_pool(self):
-        """Return (pool, key_data_list) when the Audio / TTS pool applies, else (None, None)."""
-        if _key_pool_env('USE_TTS_KEYS', '0') != '1':
+    def _resolve_audio_key_pool(self, name, label, empty_message):
+        """Return (pool, key_data_list) when the ``name`` ('tts' / 'transcription') pool applies, else (None, None)."""
+        env = name.upper()
+        if _key_pool_env(f'USE_{env}_KEYS', '0') != '1':
             return None, None
         cls = self.__class__
-        pool = cls._tts_key_pool
+        pool = getattr(cls, f'_{name}_key_pool')
         if not pool or not getattr(pool, 'keys', []):
-            keys_json = _key_pool_env('TTS_API_KEYS', '[]')
+            keys_json = _key_pool_env(f'{env}_API_KEYS', '[]')
             if keys_json and keys_json != '[]':
                 try:
                     keys_list = json.loads(keys_json)
                     if keys_list:
-                        cls.set_in_memory_tts_keys(keys_list)
-                        pool = cls._tts_key_pool
+                        getattr(cls, f'set_in_memory_{name}_keys')(keys_list)
+                        pool = getattr(cls, f'_{name}_key_pool')
                 except Exception:
                     pass
         if not (pool and any(getattr(k, 'enabled', True) for k in getattr(pool, 'keys', []) or [])):
-            raise UnifiedClientError(
-                "Audio / TTS key pool is enabled for this context but has no enabled keys; refusing fallback to another pool",
-                error_type="no_keys",
-            )
-        with cls._in_memory_tts_keys_lock:
-            key_data_list = cls._in_memory_tts_keys or []
-        if not getattr(cls, '_tts_pool_logged', False):
-            print(f"[TTS KEYS] Using Audio / TTS key pool ({len(pool.keys)} keys)")
-            cls._tts_pool_logged = True
+            raise UnifiedClientError(empty_message, error_type="no_keys")
+        with getattr(cls, f'_in_memory_{name}_keys_lock'):
+            key_data_list = getattr(cls, f'_in_memory_{name}_keys') or []
+        if not getattr(cls, f'_{name}_pool_logged', False):
+            print(f"[{env} KEYS] Using {label} key pool ({len(pool.keys)} keys)")
+            setattr(cls, f'_{name}_pool_logged', True)
         return pool, key_data_list
+
+    def _resolve_tts_key_pool(self):
+        """Return (pool, key_data_list) when the Audio / TTS pool applies, else (None, None)."""
+        return self._resolve_audio_key_pool(
+            'tts', 'Audio / TTS',
+            "Audio / TTS key pool is enabled for this context but has no enabled keys; refusing fallback to another pool")
+
+    # Transcription dedicated key pool (requests with context "transcription"). A run uses one side of it:
+    # "local" (koboldpull/ entries), "api" (the others) or None (all): set_transcription_backend.
+    _transcription_key_pool: Optional[APIKeyPool] = None
+    _transcription_pool_lock = threading.Lock()
+    _in_memory_transcription_keys = None
+    _in_memory_transcription_keys_lock = RLock()
+    _transcription_backend = None
+    _all_transcription_keys = None
+
+    @classmethod
+    def set_in_memory_transcription_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Configure Transcription key mode without storing the full key list in environment variables."""
+        import transcription_core
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
+        with cls._in_memory_transcription_keys_lock:
+            cls._all_transcription_keys = keys_list
+            keys_list = transcription_core.entries_for(keys_list, cls._transcription_backend)
+            cls._in_memory_transcription_keys = keys_list
+            with cls._transcription_pool_lock:
+                cls._transcription_key_pool = None
+            if not keys_list:
+                return False
+            try:
+                return bool(cls.setup_transcription_key_pool(
+                    keys_list, force_rotation=force_rotation, rotation_frequency=rotation_frequency))
+            except Exception as e:
+                cls._last_transcription_pool_setup_status = f"error: {e}"
+                print(f"🔑 Transcription key pool setup failed: {e}")
+                return False
+
+    @classmethod
+    def clear_in_memory_transcription_keys(cls):
+        """Clear in-memory Transcription key configuration."""
+        with cls._in_memory_transcription_keys_lock:
+            cls._in_memory_transcription_keys = cls._all_transcription_keys = None
+        with cls._transcription_pool_lock:
+            cls._transcription_key_pool = None
+
+    @classmethod
+    def set_transcription_backend(cls, backend=None):
+        """Use only the pool's local entries (``"local"``), only its API entries (``"api"``), or all (None)."""
+        with cls._in_memory_transcription_keys_lock:
+            if backend == cls._transcription_backend:
+                return
+            cls._transcription_backend = backend
+            if cls._all_transcription_keys:
+                cls.set_in_memory_transcription_keys(cls._all_transcription_keys)
+
+    @classmethod
+    def setup_transcription_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Setup the shared Transcription API key pool."""
+        return cls._setup_named_dedicated_key_pool(
+            keys_list,
+            pool_attr='_transcription_key_pool',
+            lock_attr='_transcription_pool_lock',
+            label='Transcription key pool',
+            status_attr='_last_transcription_pool_setup_status',
+            logged_attr='_transcription_pool_logged',
+        )
+
+    def _resolve_transcription_key_pool(self):
+        """Return (pool, key_data_list) when the Transcription pool applies, else (None, None)."""
+        import transcription_core
+        backend = self.__class__._transcription_backend
+        return self._resolve_audio_key_pool(
+            'transcription', 'Transcription',
+            {'api': transcription_core.NO_API_KEYS, 'local': transcription_core.NO_LOCAL}.get(
+                backend, "Transcription Keys is on but has no enabled keys."))
 
     # In-memory truncation-retry key configuration.
     _in_memory_truncation_retry_keys = None
@@ -8521,7 +8595,7 @@ class UnifiedClient:
         """Send one request through a dedicated pool without mutating this shared client.
 
         ``send_fn(temp_client)`` replaces the chat send for non-chat calls
-        (Audio / TTS) that still need the pool's key selection and rotation.
+        (Audio / TTS, Transcription) that still need the pool's key selection and rotation.
 
         Vision/OCR workers often share a UnifiedClient instance. The older
         dedicated-pool override swapped self.api_key/self.model for the duration
@@ -8664,9 +8738,9 @@ class UnifiedClient:
                 if getattr(temp, 'current_key_use_individual_endpoint', False) and getattr(temp, 'current_key_azure_endpoint', None):
                     temp.client_type = 'openai'
                     temp._apply_individual_key_endpoint_if_needed()
-                elif context == 'tts':
-                    # Text-to-speech speaks plain HTTP (_dispatch_tts_request): any voice model id works
-                    # (inworld-tts-2, kokoro, ...), also ones no chat SDK route knows.
+                elif context in ('tts', 'transcription'):
+                    # Speech and transcription speak plain HTTP (_dispatch_tts_request, _dispatch_transcription):
+                    # any model id works (inworld-tts-2, whisper-1, ...), also ones no chat SDK route knows.
                     try:
                         temp._setup_client()
                     except ValueError:
@@ -11020,6 +11094,16 @@ class UnifiedClient:
         if not text.strip():
             raise UnifiedClientError("TTS input text is empty", error_type="validation")
 
+        def synthesize(client, request_id, pool_key_active):
+            return client._dispatch_tts_request(text, output_path, voice, audio_format, request_id,
+                                                pool_key_active=pool_key_active, instructions=instructions)
+
+        return self._run_audio_request("tts", "TTS", os.path.basename(output_path) or "audio", synthesize)
+
+    def _run_audio_request(self, context, name, item, call):
+        """One speech or transcription request (``context``: ``tts`` / ``transcription``) with the life of a normal
+        send: delays, Stop, watchdog, statistics, and a key of its dedicated pool when that is on.
+        ``call(client, request_id, pool_key_active)`` sends it with the client's current key."""
         batch_mode = os.getenv("BATCH_TRANSLATION", "0") == "1"
         watchdog_started = False
         request_id = None
@@ -11036,65 +11120,228 @@ class UnifiedClient:
                 self._cancelled = True
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
             if os.environ.get("GRACEFUL_STOP") == "1":
-                raise UnifiedClientError("Graceful stop active - not starting new TTS call", error_type="cancelled")
+                raise UnifiedClientError(f"Graceful stop active - not starting new {name} call", error_type="cancelled")
 
             request_id = str(uuid.uuid4())[:8]
-            label = f"TTS {os.path.basename(output_path) or 'audio'}"
+            label = f"{name} {item}"
             try:
                 tls = self._get_thread_local_client()
                 tls.current_request_id = request_id
                 tls.current_request_label = label
-                tls.current_request_context = "tts"
+                tls.current_request_context = context
             except Exception:
                 pass
 
-            _api_watchdog_started("tts", model=getattr(self, "model", None), request_id=request_id, label=label, queued=True)
+            _api_watchdog_started(context, model=getattr(self, "model", None), request_id=request_id, label=label, queued=True)
             watchdog_started = True
 
-            # TTS must participate in multi-key/per-key-delay setup just like
+            # Audio must participate in multi-key/per-key-delay setup just like
             # translation calls. Without this, it can skip key rotation and the
             # individual key's API call delay.
-            if getattr(self, "_multi_key_mode", False) and _key_pool_env("USE_TTS_KEYS", "0") != "1":
+            if getattr(self, "_multi_key_mode", False) and _key_pool_env(f"USE_{context.upper()}_KEYS", "0") != "1":
                 self._ensure_thread_client()
                 _api_watchdog_update_model(getattr(self, "model", None), request_id)
 
-            tts_pool, tts_key_list = self._resolve_tts_key_pool()
-            if tts_pool is None:
-                # ⏳ Request Queue (main key / main pool): wait before synthesizing
+            pool, key_list = getattr(self, f"_resolve_{context}_key_pool")()
+            if pool is None:
+                # ⏳ Request Queue (main key / main pool): wait before sending
                 self._wait_for_request_queue(request_id=request_id)
-            if tts_pool is not None:
-                # Isolated one-shot client per call: batch TTS workers keep
+                result = call(self, request_id, False)
+            else:
+                # Isolated one-shot client per call: batch workers keep
                 # running in parallel instead of serializing on a shared
                 # key override.
                 result = self._send_with_isolated_dedicated_key(
-                    tts_pool,
-                    tts_key_list,
-                    'TTS',
-                    'TTSKey',
+                    pool,
+                    key_list,
+                    name,
+                    f'{name}Key',
                     None,
-                    context='tts',
+                    context=context,
                     request_id=request_id,
-                    send_fn=lambda temp: temp._dispatch_tts_request(
-                        text, output_path, voice, audio_format, request_id,
-                        pool_key_active=True, instructions=instructions,
-                    ),
+                    send_fn=lambda temp: call(temp, request_id, True),
                 )
-            else:
-                result = self._dispatch_tts_request(text, output_path, voice, audio_format, request_id,
-                                                    instructions=instructions)
 
-            self._track_stats("tts", True, None, time.time() - start_time)
+            self._track_stats(context, True, None, time.time() - start_time)
             self._mark_key_success()
             self._update_stagger_timestamp()
             return result
         except Exception as exc:
-            self._track_stats("tts", False, exc, time.time() - start_time)
+            self._track_stats(context, False, exc, time.time() - start_time)
             raise
         finally:
             if watchdog_started:
-                _api_watchdog_finished("tts", model=getattr(self, "model", None), request_id=request_id)
+                _api_watchdog_finished(context, model=getattr(self, "model", None), request_id=request_id)
             if not batch_mode:
                 self._sequential_send_lock.release()
+
+    @route_key_context
+    def transcribe_audio(self, path: str, language: Optional[str] = None, prompt: Optional[str] = None,
+                         glossary_terms=()):
+        """The speech in the audio file ``path`` as timed cues (``transcription_core.Cue``, counted from the file's
+        start; ``transcription_core.merge_parts`` joins the parts of a longer recording).
+
+        ``language``: the spoken language as a code or name, empty to detect it. ``prompt``: the text of the
+        "Transcription" prompt profile (None: the built-in one); ``glossary_terms`` fills its placeholder. A service
+        without times raises instead of returning untimed text.
+        """
+        import transcription_core
+        template = transcription_core.DEFAULT_PROMPT if prompt is None else prompt
+
+        def transcribe(client, request_id, pool_key_active):
+            return client._dispatch_transcription(path, language or "", template, glossary_terms, request_id,
+                                                  pool_key_active)
+
+        item = os.path.basename(path)
+        try:
+            return self._run_audio_request("transcription", "Transcription", item, transcribe)
+        except UnifiedClientError as exc:
+            if exc.error_type != "use_api":
+                raise
+        # The GPU question was answered with "Use an API key instead": the rest of this run too.
+        print("🎙️ Transcription: using the API entries of Transcription Keys")
+        self.__class__.set_transcription_backend("api")
+        return self._run_audio_request("transcription", "Transcription", item, transcribe)
+
+    def _dispatch_transcription(self, path, language, template, glossary_terms, request_id, pool_key_active):
+        """Transcribe one file with this client's current key."""
+        import transcription_core
+        endpoint = ""
+        if pool_key_active and getattr(self, "current_key_use_individual_endpoint", False):
+            endpoint = str(getattr(self, "current_key_azure_endpoint", None) or "")
+        try:
+            route = transcription_core.pick_route(self.model, endpoint, os.getenv("GROQ_API_URL", ""))
+        except transcription_core.TranscriptionError as exc:
+            raise UnifiedClientError(str(exc), error_type="validation") from exc
+        api_key = "" if self.api_key == "dummy-key-for-dedicated-endpoint" else str(self.api_key or "")
+        # Multi-instance: never another instance's key (every transcription request passes here)
+        self._refuse_foreign_key(api_key)
+
+        self._apply_api_call_stagger()
+        if os.environ.get("GRACEFUL_STOP") == "1":
+            raise UnifiedClientError("Graceful stop active - not starting new Transcription call", error_type="cancelled")
+        if self._should_abort_retry():
+            self._cancelled = True
+            raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+        _api_watchdog_mark_in_flight(request_id, getattr(self, "model", None))
+
+        with open(path, "rb") as source:
+            audio = source.read()
+        print(f"🎙️ [{threading.current_thread().name}] Transcription route={route.kind} model={self.model} "
+              f"audio={len(audio) / 1e6:.1f} MB")
+        try:
+            if route.kind == "gemini":
+                instructions = transcription_core.render_prompt(template, language, glossary_terms)
+                return self._transcribe_gemini(route, api_key, audio, instructions)
+            fields = transcription_core.request_fields(
+                route, language, transcription_core.whisper_hint(template, glossary_terms))
+            if route.kind == "koboldpull":
+                return self._transcribe_koboldpull(route, path, audio, fields)
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            data = self._transcription_post(route.url, headers, data=fields,
+                                            files={"file": (os.path.basename(path), audio, "audio/wav")})
+            return transcription_core.parse_response(data, route.model)
+        except transcription_core.TranscriptionError as exc:
+            raise UnifiedClientError(str(exc), error_type="api_error") from exc
+
+    def _transcribe_koboldpull(self, route, path, audio, fields):
+        """Whisper in the managed KoboldCpp (koboldpull/): installed on first use, after asking."""
+        import koboldpull
+        import transcription_core
+        try:
+            with koboldpull.transcription_turn(self._should_abort_retry):
+                url = koboldpull.ensure_ready(route.model, "stt", should_stop=self._should_abort_retry)
+                try:
+                    data = self._transcription_post(
+                        f"{url}/v1/audio/transcriptions", {}, timeout=(10, self._koboldpull_read_timeout()),
+                        data=fields, files={"file": (os.path.basename(path), audio, "audio/wav")})
+                except UnifiedClientError as exc:
+                    if exc.error_type == "cancelled" and not koboldpull.remote_url():
+                        koboldpull.stop_server()   # it would go on with a part nobody waits for
+                    raise
+        except koboldpull.KoboldPullUseApi as exc:
+            raise UnifiedClientError(str(exc), error_type="use_api") from exc
+        except koboldpull.KoboldPullCancelled as exc:
+            raise UnifiedClientError(str(exc), error_type="cancelled") from exc
+        except koboldpull.KoboldPullError as exc:
+            raise UnifiedClientError(str(exc), error_type="api_error") from exc
+        try:
+            return transcription_core.parse_response(data, route.model)
+        except transcription_core.TranscriptionError as exc:
+            raise transcription_core.TranscriptionError(
+                f"{exc} KoboldCpp gives times from version 1.127 with a Whisper .bin model (--transcribemodel).") from exc
+
+    def _transcribe_gemini(self, route, api_key, audio, instructions):
+        """Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing)."""
+        import transcription_core
+        if not api_key:
+            raise UnifiedClientError("Gemini transcription needs a Gemini API key", error_type="validation")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{route.model}:generateContent"
+        parts = [{"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(audio).decode("ascii")}}]
+        if instructions:
+            parts.append({"text": instructions})
+        data = self._transcription_post(url, {"x-goog-api-key": api_key}, json={"contents": [{"parts": parts}]})
+        candidates = data.get("candidates") or []
+        candidate = candidates[0] if candidates else {}
+        reason = str(candidate.get("finishReason") or (data.get("promptFeedback") or {}).get("blockReason") or "")
+        if reason not in ("", "STOP"):   # a cut-off or refused answer would leave part of the audio without subtitles
+            raise UnifiedClientError(f"{route.model} did not finish the transcription ({reason})", error_type="api_error")
+        text = "".join(str(part.get("text") or "") for part in (candidate.get("content") or {}).get("parts") or ()
+                       if not part.get("thought"))
+        return transcription_core.parse_lines(text, route.model)
+
+    def _transcription_post(self, url, headers, timeout=None, **body):
+        """POST one transcription request and return its JSON; retried after a 429, a server error or a lost
+        connection. ``body``: ``requests`` arguments (``json`` or ``data`` with ``files``)."""
+        timeout = timeout or self._get_tts_timeout()
+        max_retries = max(1, self._get_max_retries())
+        for attempt in range(max_retries):
+            last = attempt >= max_retries - 1
+            response = None
+            try:
+                response = self._audio_post(url, headers, timeout, "Transcription", **body)
+                if response.status_code in (200, 201):
+                    data = response.json()
+                    if isinstance(data, dict):
+                        return data
+                    raise UnifiedClientError("Transcription: the server sent no JSON object", error_type="api_error")
+                problem = f"HTTP {response.status_code}: {self._audio_error_text(response)}"
+            except UnifiedClientError:
+                raise
+            except Exception as exc:
+                problem = str(exc)
+            status = response.status_code if response is not None else None
+            retry = status in (None, 200, 201, 408, 429) or status >= 500
+            if status == 429 and self._multi_key_mode and any(
+                    index != self.current_key_index and key.is_available()
+                    for index, key in enumerate(getattr(self._api_key_pool, "keys", None) or ())):
+                last = True   # the pool rests this key and takes a free one
+            if last or not retry:
+                raise UnifiedClientError(
+                    f"Transcription failed: {problem}", http_status=status,
+                    error_type="rate_limit" if status == 429 else "api_error",
+                    details={"retry_after_seconds": self._server_retry_after(response=response)} if status == 429 else None)
+            wait = min(2 ** attempt + random.uniform(0, 1), 30)
+            if status == 429:
+                wait = self._respect_retry_after_wait(wait, response=response, label="Transcription")
+            print(f"⏳ Transcription failed ({problem[:200]}), retrying in {wait:.1f}s")
+            if not self._sleep_with_cancel(wait, 0.1):
+                raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+
+    @staticmethod
+    def _audio_error_text(response) -> str:
+        """The message of a speech or transcription server's error answer."""
+        text = response.text[:500]
+        try:
+            data = response.json()
+        except Exception:
+            return text
+        if not isinstance(data, dict):
+            return text
+        error = data.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message", text))
+        return str(error or data.get("detail") or data.get("message") or text)
 
     def _dispatch_tts_request(self, text, output_path, voice, audio_format, request_id,
                               pool_key_active=False, instructions=None):
@@ -11260,17 +11507,7 @@ class UnifiedClient:
                         raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                     continue
                 if resp.status_code not in (200, 201):
-                    err = resp.text[:500]
-                    try:
-                        data = resp.json()
-                        if isinstance(data, dict):
-                            if isinstance(data.get("error"), dict):
-                                err = data.get("error", {}).get("message", err)
-                            else:
-                                err = data.get("error") or data.get("detail") or data.get("message") or err
-                    except Exception:
-                        pass
-                    err_text = str(err)
+                    err = err_text = self._audio_error_text(resp)
                     if "voice" in err_text.lower() and not os.getenv("TTS_VOICE", "").strip():
                         err = f"{err_text} Set TTS_VOICE / TTS Voice File to a voice file or speaker name your local server recognizes."
                     raise UnifiedClientError(f"TTS API error ({resp.status_code}): {err}", error_type="api_error", http_status=resp.status_code)
@@ -11481,10 +11718,15 @@ class UnifiedClient:
         return self._is_stop_requested()
 
     def _tts_post_json(self, url: str, payload: dict, headers: dict, timeout):
-        """POST JSON for TTS with immediate client-side force-stop.
+        """POST JSON for TTS with immediate client-side force-stop."""
+        return self._audio_post(url, headers, timeout, "TTS", json=payload)
+
+    def _audio_post(self, url, headers, timeout, name, **body):
+        """POST a speech / transcription request (``body``: json, or data and files) with immediate client-side
+        force-stop.
 
         requests.post() can block inside socket I/O even after another thread
-        closes a shared Session. For TTS we run the blocking call in a daemon
+        closes a shared Session. For audio we run the blocking call in a daemon
         helper and poll the force-stop flag here; on force stop we close the
         request session and return cancellation immediately.
         """
@@ -11516,7 +11758,7 @@ class UnifiedClient:
 
         def _send():
             try:
-                result["response"] = session.post(url, json=payload, headers=headers, timeout=timeout)
+                result["response"] = session.post(url, headers=headers, timeout=timeout, **body)
             except Exception as exc:
                 result["exception"] = exc
             finally:
@@ -11531,7 +11773,7 @@ class UnifiedClient:
                 except Exception:
                     pass
 
-        sender = threading.Thread(target=_send, name=f"{threading.current_thread().name}-TTSHTTP", daemon=True)
+        sender = threading.Thread(target=_send, name=f"{threading.current_thread().name}-{name}HTTP", daemon=True)
         sender.start()
 
         wait_started = time.time()
@@ -11546,7 +11788,7 @@ class UnifiedClient:
             now = time.time()
             if now >= next_wait_log:
                 print(
-                    f"🔊 [{threading.current_thread().name}] Waiting for TTS HTTP response "
+                    f"🔊 [{threading.current_thread().name}] Waiting for {name} HTTP response "
                     f"({now - wait_started:.0f}s elapsed)"
                 )
                 next_wait_log = now + 10.0

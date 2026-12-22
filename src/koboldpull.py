@@ -1,8 +1,8 @@
-"""``koboldpull/``: local voice (text-to-speech) and image generation through a managed KoboldCpp.
+"""``koboldpull/``: local voice (text-to-speech), image generation and transcription through a managed KoboldCpp.
 
 KoboldCpp (github.com/LostRuins/koboldcpp) is one self-contained program for Windows, Linux and macOS that runs GGUF
-voice models (Kokoro, Qwen3-TTS, OuteTTS, Parler, Dia) and image models (Stable Diffusion / SDXL GGUF) with an
-OpenAI-compatible server. This module does for it what ``ollamapull`` does for Ollama:
+voice models (Kokoro, Qwen3-TTS, OuteTTS, Parler, Dia), image models (Stable Diffusion / SDXL GGUF) and Whisper with
+an OpenAI-compatible server. This module does for it what ``ollamapull`` does for Ollama:
 
 * downloads the right KoboldCpp build for this computer into ``<models>/koboldcpp/bin/<version>/`` (the CUDA build
   with an NVIDIA card, otherwise the small no-CUDA one; Apple Silicon on macOS);
@@ -13,7 +13,8 @@ OpenAI-compatible server. This module does for it what ``ollamapull`` does for O
   model is needed.
 
 Model names: ``koboldpull/hf.co/<user>/<repo>/<file.gguf>`` (one file) or ``koboldpull/hf.co/<user>/<repo>:<QUANT>``
-(the repository's one GGUF with that quant in its name). ``hf.co/`` may be left out.
+(the repository's one GGUF with that quant in its name). ``hf.co/`` may be left out. Transcription (kind ``stt``) also
+takes the names in :data:`STT_MODELS` (``koboldpull/whisper-large-v3-turbo``).
 """
 from __future__ import annotations
 
@@ -26,10 +27,11 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-import mobile_runtime
+import runtime_packages
 
 PREFIX = "koboldpull/"
 DEFAULT_PORT = 5011            # KoboldCpp's own default 5001 is left to a KoboldCpp the user runs themself
@@ -44,13 +46,35 @@ COMPANIONS = (
      "--ttswavtokenizer"),
     (re.compile(r"outetts", re.I), "koboldcpp/tts", "WavTokenizer-Large-75-Q4_0.gguf", "--ttswavtokenizer"),
 )
+#: transcription: Whisper files of whisper.cpp, pinned (name: file, size, SHA-256)
+STT_REPO = "ggerganov/whisper.cpp"
+STT_MODELS = {
+    "whisper-large-v3-turbo": ("ggml-large-v3-turbo-q5_0.bin", 574041195,
+                               "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
+    "whisper-large-v3": ("ggml-large-v3-q5_0.bin", 1081140203,
+                         "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1"),
+    "whisper-medium": ("ggml-medium-q5_0.bin", 539212467,
+                       "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f"),
+    "whisper-small": ("ggml-small-q5_1.bin", 190085487,
+                      "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"),
+    "whisper-base": ("ggml-base-q5_1.bin", 59707625,
+                     "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"),
+    "whisper-tiny": ("ggml-tiny-q5_1.bin", 32152673,
+                     "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"),
+}
+#: the first KoboldCpp that gives Whisper's segment times (1.126.2 answers with the text alone)
+STT_VERSION = (1, 127)
+_KIND_NAMES = {"tts": "Voice", "image": "Image", "stt": "Transcription"}
 _NOT_MODELS = re.compile(r"(mmproj|tokenizer|wavtokenizer|vae|clip|t5xxl)", re.I)
 _SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
 
 _lock = threading.RLock()
-_server: dict[str, Any] = {"proc": None, "config": None, "port": 0, "log": None}
+_server: dict[str, Any] = {"proc": None, "config": None, "port": 0, "log": None, "binary": None}
 _declined: set = set()
 _confirm: list = [None]
+#: transcription: the saved "runs on" setting, this run's answer to the GPU question, and who asks it
+_stt: dict[str, Any] = {"device": "ask", "answer": "", "ask": None}
+_stt_turn = threading.Lock()   # KoboldCpp transcribes one part at a time
 
 
 class KoboldPullError(RuntimeError):
@@ -61,12 +85,16 @@ class KoboldPullCancelled(KoboldPullError):
     """The request was stopped, or a download was declined."""
 
 
+class KoboldPullUseApi(KoboldPullError):
+    """The GPU question was answered with "Use an API key instead"."""
+
+
 # ---------------------------------------------------------------------------------------------
 # Names
 # ---------------------------------------------------------------------------------------------
 
 _PART = r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}"
-_NAME_RE = re.compile(rf"^(?:hf\.co/|huggingface\.co/)?({_PART})/({_PART})(?:/(.+\.(?:gguf|safetensors))|:([A-Za-z0-9][A-Za-z0-9._-]{{0,63}}))$",
+_NAME_RE = re.compile(rf"^(?:hf\.co/|huggingface\.co/)?({_PART})/({_PART})(?:/(.+\.(?:gguf|safetensors|bin))|:([A-Za-z0-9][A-Za-z0-9._-]{{0,63}}))$",
                       re.I)
 
 
@@ -79,6 +107,8 @@ def parse_model(model: Any) -> tuple[str, str, str]:
     text = str(model or "").strip()
     if text.lower().startswith(PREFIX):
         text = text[len(PREFIX):]
+    if text.lower() in STT_MODELS:
+        return STT_REPO, STT_MODELS[text.lower()][0], ""
     match = _NAME_RE.match(text)
     if not match or ".." in (match.group(3) or ""):
         raise KoboldPullError(
@@ -207,11 +237,28 @@ def _nvidia() -> bool:
     return sys.platform.startswith("linux") and os.path.exists("/proc/driver/nvidia/version")
 
 
-def asset_name() -> str:
-    """The KoboldCpp release file for this computer."""
+def gpu_name() -> str:
+    """The NVIDIA card's name, or '' without one."""
+    if not _nvidia():
+        return ""
+    if sys.platform.startswith("win"):
+        import tts_voice_setup
+        return tts_voice_setup.nvidia_gpu()
+    for info in Path("/proc/driver/nvidia/gpus").glob("*/information"):
+        try:
+            found = re.search(r"^Model:\s*(.+)$", info.read_text("utf-8", "replace"), re.M)
+        except OSError:
+            continue
+        if found:
+            return found.group(1).strip()
+    return "NVIDIA GPU"
+
+
+def asset_name(cuda: Optional[bool] = None) -> str:
+    """The KoboldCpp release file for this computer; ``cuda``: the GPU build or not (None: with an NVIDIA card)."""
     import platform
     machine = (platform.machine() or "").lower()
-    cuda = _nvidia()
+    cuda = _nvidia() if cuda is None else cuda
     if sys.platform.startswith("win") and machine in ("amd64", "x86_64"):
         return "koboldcpp.exe" if cuda else "koboldcpp-nocuda.exe"
     if sys.platform.startswith("linux") and machine in ("x86_64", "amd64"):
@@ -222,21 +269,29 @@ def asset_name() -> str:
                           "x64, Linux x64 and Apple Silicon macOS).")
 
 
-def installed_binary() -> Optional[Path]:
-    """The newest KoboldCpp already downloaded for this computer, or None."""
+def _version(binary: Path) -> tuple:
+    """``(1, 127)`` of ``.../bin/v1.127/koboldcpp.exe``; () for a folder that names no version."""
+    return tuple(int(n) for n in re.findall(r"\d+", binary.parent.name))
+
+
+def installed_binary(name: str = "", oldest: tuple = ()) -> Optional[Path]:
+    """The newest KoboldCpp already downloaded for this computer (the build ``name``, at least version ``oldest``),
+    or None."""
     try:
-        name = asset_name()
+        name = name or asset_name()
     except KoboldPullError:
         return None
-    found = sorted((root_dir() / "bin").glob(f"*/{name}"), key=lambda p: p.stat().st_mtime, reverse=True)
+    found = sorted((p for p in (root_dir() / "bin").glob(f"*/{name}") if _version(p) >= tuple(oldest)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
     return found[0] if found else None
 
 
-def _binary_item() -> Optional[dict[str, Any]]:
-    """The download for KoboldCpp itself, or None when it is already here (it updates only when missing)."""
-    if installed_binary() is not None:
+def _binary_item(name: str = "", oldest: tuple = ()) -> Optional[dict[str, Any]]:
+    """The download for KoboldCpp itself, or None when it is already here (it updates only when missing, or older than
+    ``oldest``)."""
+    if installed_binary(name, oldest) is not None:
         return None
-    name = asset_name()
+    name = name or asset_name()
     release = _http(_RELEASE_URL, timeout=30).json()
     tag = str(release.get("tag_name") or "latest")
     for asset in release.get("assets") or ():
@@ -247,6 +302,37 @@ def _binary_item() -> Optional[dict[str, Any]]:
                     "target": str(root_dir() / "bin" / re.sub(r"[^A-Za-z0-9._-]", "_", tag) / name),
                     "sha256": digest.split(":", 1)[1] if digest.startswith("sha256:") else "", "binary": True}
     raise KoboldPullError(f"KoboldCpp {tag} has no {name} download.")
+
+
+# ---- transcription: the GPU build or the CPU one ------------------------------------------------------------------
+
+def set_stt_device(device: str) -> None:
+    """What transcription runs on (``ask`` / ``gpu`` / ``cpu``), set when a run starts: "ask" asks again."""
+    _stt.update(device=device if device in ("gpu", "cpu") else "ask", answer="")
+
+
+def set_gpu_question(callback: Optional[Callable[[str, int], str]]) -> None:
+    """``callback(gpu_name, download_size) -> 'gpu' | 'cpu' | 'api' | ''`` asks "Speed up transcription?" ('' when the
+    dialog was closed). Without one (command line) the GPU build is used, as for voices and images."""
+    _stt["ask"] = callback
+
+
+def stt_build() -> str:
+    """The KoboldCpp build transcription uses. Asks when an NVIDIA card is there, its build is not installed yet, and
+    neither the setting nor this run has an answer."""
+    if not _nvidia():
+        return asset_name(False)
+    choice = _stt["device"] if _stt["device"] != "ask" else _stt["answer"]
+    if not choice and (installed_binary(asset_name(True), STT_VERSION) is not None or _stt["ask"] is None):
+        choice = "gpu"
+    if not choice:
+        item = _binary_item(asset_name(True), STT_VERSION)
+        choice = _stt["answer"] = _stt["ask"](gpu_name(), item["size"] if item else 0) or ""
+        if not choice:
+            raise KoboldPullCancelled("Transcription stopped: no answer to the GPU question.")
+    if choice == "api":
+        raise KoboldPullUseApi("Transcribe with an API key instead.")
+    return asset_name(choice == "gpu")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -311,7 +397,8 @@ def plan(model: str, kind: str) -> dict[str, Any]:
             companion is None or _model_path(companion[0], companion[1]).is_file()):
         return {"model": str(local), "downloads": [],
                 "companion": (companion[2], str(_model_path(companion[0], companion[1]))) if companion else None}
-    entries = _pick(repo, file, quant)
+    pinned = next((m for m in STT_MODELS.values() if repo == STT_REPO and m[0] == file), None)
+    entries = [{"path": file, "size": pinned[1], "lfs": {"oid": pinned[2]}}] if pinned else _pick(repo, file, quant)
     items = [_file_item(repo, e) for e in entries]
     companion = companion_for(entries[0]["path"]) if kind == "tts" else None
     companion_out = None
@@ -352,8 +439,8 @@ def base_url() -> str:
 
 
 #: phones cannot run KoboldCpp: there koboldpull/ uses one on the user's PC (``KOBOLDPULL_BASE_URL``)
-MOBILE_HINT = ("koboldpull/ on a phone uses KoboldCpp on your PC: start it there with the voice or image model "
-               "(koboldcpp --host 0.0.0.0 --ttsmodel ... / --sdmodel ...) and set its address in Settings › Local AI")
+MOBILE_HINT = ("koboldpull/ on a phone uses KoboldCpp on your PC: start it there with the voice, image or Whisper model "
+               "(koboldcpp --host 0.0.0.0 --ttsmodel ... / --sdmodel ... / --transcribemodel ...) and set its address in Settings › Local AI")
 
 
 def remote_url() -> str:
@@ -362,9 +449,9 @@ def remote_url() -> str:
 
 
 def _phone() -> bool:
-    """No programs can be started here (a phone; the Flet app on a desktop runs KoboldCpp like the Qt app does)."""
-    return (not mobile_runtime.subprocesses_available()
-            or os.environ.get("FLET_PLATFORM", "").strip().lower() in ("android", "ios"))
+    """No programs can be started here: a phone. Not ``mobile_runtime.subprocesses_available()``: that is False in every
+    Flet run, and the Flet app on a computer runs KoboldCpp like the Qt app does."""
+    return runtime_packages.on_phone()
 
 
 def _voice_dir() -> str:
@@ -394,6 +481,8 @@ def _command(binary: Path, config: dict[str, Any], port: int) -> list[str]:
             command += ["--ttsdir", voices]
     if config.get("image"):
         command += ["--sdmodel", config["image"]["model"]]
+    if config.get("stt"):
+        command += ["--transcribemodel", config["stt"]["model"]]
     return command
 
 
@@ -413,7 +502,7 @@ def _log_tail(lines: int = 12) -> str:
 def _start(binary: Path, config: dict[str, Any], progress: Callable[[str], None],
            should_stop: Optional[Callable[[], bool]]) -> None:
     import requests
-    if not mobile_runtime.subprocesses_available():   # phones: KoboldCpp runs on the PC (KOBOLDPULL_BASE_URL)
+    if _phone():   # phones: KoboldCpp runs on the PC (KOBOLDPULL_BASE_URL)
         raise KoboldPullError(MOBILE_HINT)
     stop_server()
     port = _free_port(int(os.environ.get("KOBOLDPULL_PORT") or DEFAULT_PORT))
@@ -427,7 +516,7 @@ def _start(binary: Path, config: dict[str, Any], progress: Callable[[str], None]
                                 stdin=subprocess.DEVNULL, cwd=str(binary.parent), **_hidden())
     finally:
         log.close()
-    _server.update(proc=proc, config=config, port=port, log=str(log_path))
+    _server.update(proc=proc, config=config, port=port, log=str(log_path), binary=str(binary))
     started = reported = time.time()
     while True:
         if should_stop and should_stop():
@@ -457,7 +546,7 @@ def stop_server() -> bool:
     """Stop the managed KoboldCpp (the app's exit does this too)."""
     proc = _server.get("proc")
     _server.update(proc=None, config=None)
-    if proc is None or not mobile_runtime.subprocesses_available():
+    if proc is None or _phone():
         return False
     # KoboldCpp is a one-file bundle: its launcher starts the real server as a child, which outlives a plain
     # terminate() of the launcher (found live: each leftover held ~2 GB). End the whole tree.
@@ -482,9 +571,9 @@ atexit.register(stop_server)
 
 def ensure_ready(model: str, kind: str, *, progress: Optional[Callable[[str], None]] = None,
                  should_stop: Optional[Callable[[], bool]] = None) -> str:
-    """Install KoboldCpp and ``model`` when missing (asking first), and serve it as the ``kind`` ('tts' / 'image')
-    model; the other kind stays loaded. Returns the server's base URL."""
-    if kind not in ("tts", "image"):
+    """Install KoboldCpp and ``model`` when missing (asking first), and serve it as the ``kind`` ('tts' / 'image' /
+    'stt') model; the other kinds stay loaded unless this one needs another build. Returns the server's base URL."""
+    if kind not in _KIND_NAMES:
         raise KoboldPullError(f"KoboldCpp: unknown model kind {kind!r}.")
     parse_model(model)
     remote = remote_url()
@@ -494,24 +583,32 @@ def ensure_ready(model: str, kind: str, *, progress: Optional[Callable[[str], No
         raise KoboldPullError(MOBILE_HINT)
     report = progress or (lambda message: print(f"🐉 KoboldCpp: {message}"))
     with _lock:
+        build = (stt_build(), STT_VERSION) if kind == "stt" else ()   # it asks before anything is downloaded
         need = plan(model, kind)
+        if kind == "stt" and not need["model"].lower().endswith(".bin"):
+            raise KoboldPullError(f"KoboldCpp gives subtitle times only for Whisper .bin models, not {model}. "
+                                  f"Use {PREFIX}whisper-large-v3-turbo.")
         downloads = list(need["downloads"])
-        binary_item = _binary_item()
+        binary_item = _binary_item(*build)
         if binary_item:
             downloads.insert(0, binary_item)
         if downloads:
-            _ask(downloads, f"{'Voice' if kind == 'tts' else 'Image'} model {model[len(PREFIX):] if is_koboldpull(model) else model}")
+            _ask(downloads, f"{_KIND_NAMES[kind]} model {model[len(PREFIX):] if is_koboldpull(model) else model}")
             for item in downloads:
                 _download(item, report, should_stop)
                 if item.get("binary") and not sys.platform.startswith("win"):
                     os.chmod(item["target"], 0o755)
-        binary = installed_binary()
+        binary = installed_binary(*build)
         if binary is None:
             raise KoboldPullError("KoboldCpp is not installed.")
         wanted = {"model": need["model"], "companion": need["companion"]}
+        if build:
+            wanted["build"] = str(binary)
         config = dict(_server.get("config") or {})
         if _alive() and config.get(kind) == wanted:
             return base_url()
+        if _server.get("binary") not in (None, str(binary)):
+            config = {}   # another build: it serves only this model, the others load again when they are needed
         config[kind] = wanted
         _start(binary, config, report, should_stop)
         return base_url()
@@ -555,6 +652,18 @@ def speech(model: str, text: str, output_path: str, *, voice: str = "", instruct
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_bytes(response.content)
     return path
+
+
+@contextmanager
+def transcription_turn(should_stop: Optional[Callable[[], bool]] = None):
+    """Wait until KoboldCpp is free: it takes one transcription at a time and refuses a long queue."""
+    while not _stt_turn.acquire(timeout=0.2):
+        if should_stop and should_stop():
+            raise KoboldPullCancelled("KoboldCpp: transcription stopped.")
+    try:
+        yield
+    finally:
+        _stt_turn.release()
 
 
 def status() -> dict[str, Any]:

@@ -101,15 +101,16 @@ app_env = _TB.app_env
 BUILTINS = ["Universal", "Refinement", "Korean_BeautifulSoup", "Japanese_BeautifulSoup", "Chinese_BeautifulSoup",
             "Korean_html2text", "Japanese_html2text", "Chinese_html2text", "Manga_JP", "Manga_KR", "Manga_CN",
             "Glossary_Editor", "RPGMaker_GTool", "RPGMaker_GTool_Image", "NanoBanana_Image", "Original",
-            "SDLXLIFF Editing v2", "Subtitle Translation", "On-device_BeautifulSoup",
+            "SDLXLIFF Editing v2", "Subtitle Translation", "Transcription", "On-device_BeautifulSoup",
             "On-device_html2text"]
 #: Owner decision: the chat picker's "Specialised" group (task-specific built-ins), after the translation ones.
 SPECIALISED = ["Refinement", "Manga_JP", "Manga_KR", "Manga_CN", "Glossary_Editor", "RPGMaker_GTool",
-               "RPGMaker_GTool_Image", "NanoBanana_Image", "Original", "SDLXLIFF Editing v2", "Subtitle Translation"]
+               "RPGMaker_GTool_Image", "NanoBanana_Image", "Original", "SDLXLIFF Editing v2", "Subtitle Translation",
+               "Transcription"]
 TRANSLATION = [name for name in BUILTINS if name not in SPECIALISED]
 #: Built-ins an older desktop config does not have yet (the desktop start-up adds them).
-NEWER_BUILTINS = ("NanoBanana_Image", "SDLXLIFF Editing v2", "Subtitle Translation", "On-device_BeautifulSoup",
-                  "On-device_html2text")
+NEWER_BUILTINS = ("NanoBanana_Image", "SDLXLIFF Editing v2", "Subtitle Translation", "Transcription",
+                  "On-device_BeautifulSoup", "On-device_html2text")
 
 WUXIA, CASUAL, RENAME_ME, RENAMED = "Wuxia House Style", "Casual KR", "Rename Me", "Renamed KR"
 #: Unique lines in the custom profiles' prompts: a run's request shows which profile it really used.

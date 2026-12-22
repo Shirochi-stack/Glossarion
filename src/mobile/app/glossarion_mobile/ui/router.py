@@ -77,6 +77,7 @@ KEY_POOLS = (
     "truncation_retry",
     "inpainter",
     "tts",
+    "transcription",
 )
 
 # Value patterns. Everything is anchored; nothing allows '/', '\\', '.', '%' or spaces

@@ -21,6 +21,7 @@ pub const POOL_ARRAY_KEYS: &[&str] = &[
     "ai_truncation_detection_keys",
     "inpainter_keys",
     "tts_keys",
+    "transcription_keys",
 ];
 
 fn is_secret_key(key: &str) -> bool {

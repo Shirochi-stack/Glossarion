@@ -3998,6 +3998,15 @@ class MultiAPIKeyDialog(QDialog):
             self.translator_gui.config['use_tts_keys'] = use_tts
             self.translator_gui.use_tts_keys_var = use_tts
 
+            # Save Transcription keys toggle
+            use_transcription = (
+                self.use_transcription_keys_checkbox.isChecked()
+                if hasattr(self, 'use_transcription_keys_checkbox')
+                else bool(self.translator_gui.config.get('use_transcription_keys', False))
+            )
+            self.translator_gui.config['use_transcription_keys'] = use_transcription
+            self.translator_gui.use_transcription_keys_var = use_transcription
+
             # Save config
             self.translator_gui.save_config(show_message=False)
 
@@ -4245,6 +4254,7 @@ class MultiAPIKeyDialog(QDialog):
             ('qa_scan', self._create_qa_scan_section),
             ('inpainter', self._create_inpainter_section),
             ('tts', self._create_tts_section),
+            ('transcription', self._create_transcription_section),
         )
 
     def _prepare_deferred_key_pool_sections(self, parent_layout):
@@ -9082,6 +9092,8 @@ class MultiAPIKeyDialog(QDialog):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(region_entry)
+        if pool == 'transcription':   # the search lists GGUF models; Whisper files are not among them
+            return container
         button = QPushButton("🤗 Search Hugging Face")
         button.setToolTip("Find a GGUF model on Hugging Face and put it in this pool's model field "
                           "(Ollama runs it through ollamapull/)")
@@ -11817,6 +11829,10 @@ class MultiAPIKeyDialog(QDialog):
 
     def _create_dedicated_key_pool_section(self, parent_layout, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)
+        if pool_name == 'transcription':
+            import transcription_core
+            if transcription_core.ensure_local_transcription_entry(self.translator_gui.config):
+                self._schedule_key_pool_config_flush(pool_name, refresh_parent=False)
         container = QWidget()
         setattr(self, self._dedicated_attr(pool_name, 'container'), container)
         container_layout = QVBoxLayout(container)
@@ -11972,11 +11988,44 @@ class MultiAPIKeyDialog(QDialog):
             setattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), voice_entry)
             add_grid.addWidget(voice_entry, 4, 4)
 
+        if pool_name == 'transcription':
+            endpoint_entry.setPlaceholderText("http://localhost:8000/v1/audio/transcriptions (your own server; key optional)")
+            frame_layout.addWidget(self._transcription_device_row())
+
         self._create_dedicated_key_pool_list(frame_layout, pool_name)
         container_layout.addWidget(frame)
         parent_layout.addWidget(container)
         self._dedicated_load_keys(pool_name)
         self._dedicated_toggle_section(pool_name)
+
+    def _transcription_device_row(self):
+        """What the koboldpull/ entry transcribes on; also where "Don't ask again" of the GPU question is undone."""
+        import transcription_core
+        config = self.translator_gui.config
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 10)
+        layout.setSpacing(8)
+        layout.addWidget(QLabel("koboldpull/ transcribes on:"))
+        combo = QComboBox()
+        for device, label in transcription_core.DEVICES:
+            combo.addItem(label, device)
+        combo.setCurrentIndex(combo.findData(transcription_core.saved_device(config)))
+        combo.setToolTip("The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\n"
+                         "Ask me: asked once per run, before the GPU build is downloaded.")
+        combo.setMinimumWidth(150)
+        self._apply_combobox_icon(combo)
+        self._disable_combobox_mousewheel(combo)
+
+        def save(_index):
+            config[transcription_core.DEVICE_KEY] = combo.currentData()
+            self._schedule_key_pool_config_flush('transcription', refresh_parent=False)
+
+        combo.currentIndexChanged.connect(save)
+        self.transcription_device_combo = combo
+        layout.addWidget(combo)
+        layout.addStretch()
+        return row
 
     def _create_dedicated_key_pool_list(self, parent_layout, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)
@@ -12713,6 +12762,9 @@ class MultiAPIKeyDialog(QDialog):
 
     def _create_tts_section(self, parent_layout):
         self._create_dedicated_key_pool_section(parent_layout, 'tts')
+
+    def _create_transcription_section(self, parent_layout):
+        self._create_dedicated_key_pool_section(parent_layout, 'transcription')
 
     def _save_and_close(self):
         """Save configuration"""

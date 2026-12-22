@@ -138,11 +138,12 @@ ENABLED_KEY_POOL_TOGGLES = {
     'truncation_retry_keys': 'use_truncation_retry_keys',
     'inpainter_keys': 'use_inpainter_keys',
     'tts_keys': 'use_tts_keys',
+    'transcription_keys': 'use_transcription_keys',
 }
 
 #: The six pools the login-route scans read (TranslatorGUI._has_authgpt_in_key_pools,
 #: _has_authgem_in_key_pools, _has_authgem_vertex_in_key_pools, _has_authcd_in_key_pools,
-#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS.
+#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS/transcription.
 LOGIN_KEY_POOL_TOGGLES = {
     'multi_api_keys': 'use_multi_api_keys',
     'fallback_keys': 'use_fallback_keys',

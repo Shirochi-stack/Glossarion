@@ -143,6 +143,7 @@ class ConfigStateMixin:
             "NanoBanana_Image",
             "SDLXLIFF Editing v2",
             "Subtitle Translation",
+            "Transcription",
             "On-device_BeautifulSoup",
             "On-device_html2text",
         }
@@ -398,6 +399,7 @@ class ConfigStateMixin:
         self.use_truncation_retry_keys_var = self.config.get('use_truncation_retry_keys', False)
         self.use_inpainter_keys_var = self.config.get('use_inpainter_keys', False)
         self.use_tts_keys_var = self.config.get('use_tts_keys', False)
+        self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)
         self.multipass_mode_var = self.config.get('multipass_mode', False)
         self.multipass_refinement_mode_var = str(self.config.get('multipass_refinement_mode', 'full') or 'full').strip().lower()
         if self.multipass_refinement_mode_var not in MULTIPASS_REFINEMENT_MODES:
@@ -1015,6 +1017,7 @@ Text to analyze:
         self.default_vision_ocr_combined_context_prompt = DEFAULT_VISION_OCR_COMBINED_CONTEXT_PROMPT
         self.default_vision_ocr_translation_user_prompt = DEFAULT_VISION_OCR_TRANSLATION_USER_PROMPT
         from subtitle_processor import DEFAULT_SUBTITLE_TRANSLATION_PROMPT
+        from transcription_core import DEFAULT_PROMPT as DEFAULT_TRANSCRIPTION_PROMPT
 
         self.default_prompts = {
             "Universal": (
@@ -1280,6 +1283,7 @@ Text to analyze:
                 "- Preserve variables, formatting markers, accelerator keys, punctuation that functions as markup, and line breaks where meaningful.\n"
             ),
             "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,
+            "Transcription": DEFAULT_TRANSCRIPTION_PROMPT,
             "On-device_BeautifulSoup": "You must only output {target_lang} translations while retaining the html tags of the following text.",
             "On-device_html2text": "You must only output {target_lang} translations with markdown.",
         }
@@ -1634,6 +1638,7 @@ Text to analyze:
             "NanoBanana_Image",
             "SDLXLIFF Editing v2",
             "Subtitle Translation",
+            "Transcription",
             "On-device_BeautifulSoup",
             "On-device_html2text",
         ]

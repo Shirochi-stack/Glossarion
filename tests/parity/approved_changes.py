@@ -7328,6 +7328,43 @@ _NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace(
     "- Preserve the chapter number format exactly as shown.\n",
     "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
 
+# 2026-12-22 Transcription key pool (transcription_keys / use_transcription_keys, USE_TRANSCRIPTION_KEYS /
+# TRANSCRIPTION_API_KEYS) and the built-in "Transcription" prompt profile (video and audio files to subtitles).
+_TRANSCRIPTION_PROMPT = (
+    "Transcribe all speech in this audio in its original language ({source_lang}). Do not translate.\n"
+    "Write one line per sentence or short phrase, in this format:\n"
+    "[MM:SS.mmm --> MM:SS.mmm] text\n"
+    "Times count from the start of this audio. Skip music and sounds that are not speech.\n"
+    "Names and terms that may be spoken: {glossary_terms}\n")
+_TRANSCRIPTION_VAR_ROW = _after("        self.use_tts_keys_var = self.config.get('use_tts_keys', False)",
+                                "        self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)")
+_TRANSCRIPTION_PROFILE_LIST_ROW = _after('            "Subtitle Translation",', '            "Transcription",')
+_TRANSCRIPTION_DEFAULT_PROMPT_ROW = _after(
+    '            "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,',
+    f'            "Transcription": {_TRANSCRIPTION_PROMPT!r},')
+
+
+def _transcription_pool(indent, config):
+    """key_pools.export_key_pool_env / apply_key_pools_to_runtime (translator_gui before U1): the pool after Audio/TTS."""
+    pad = " " * indent
+    return [
+        _after(pad + f"os.environ['TTS_API_KEYS'] = json.dumps({config}.get('tts_keys', []))",
+               pad + f"os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if {config}.get('use_transcription_keys', False) else '0'",
+               pad + f"os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps({config}.get('transcription_keys', []))"),
+        (pad + "    UnifiedClient.clear_in_memory_tts_keys()\n" + pad[4:] + "except Exception:\n",
+         pad + "    UnifiedClient.clear_in_memory_tts_keys()\n"
+         + pad + f"if {config}.get('use_transcription_keys', False) and {config}.get('transcription_keys', []):\n"
+         + pad + "    UnifiedClient.set_in_memory_transcription_keys(\n"
+         + pad + f"        {config}.get('transcription_keys', []),\n"
+         + pad + f"        force_rotation={config}.get('force_key_rotation', True),\n"
+         + pad + f"        rotation_frequency={config}.get('rotation_frequency', 1),\n"
+         + pad + "    )\n"
+         + pad + "else:\n"
+         + pad + "    UnifiedClient.clear_in_memory_transcription_keys()\n"
+         + pad[4:] + "except Exception:\n"),
+    ]
+
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9300,6 +9337,24 @@ APPROVED = (
                 "chapter numbers untranslated)",
         "source": _HEADER_NUMBER_LINE_ROWS,
         "values": {"batch_header_prompt": (_OLD_BATCH_HEADER_PROMPT, _NEW_BATCH_HEADER_PROMPT)},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New Transcription key pool (transcription_keys / use_transcription_keys, off): exported and set up like "
+                "the other dedicated pools; new built-in 'Transcription' prompt profile after 'Subtitle Translation' "
+                "(always included, cannot be deleted)",
+        "source": {
+            "src/owner_state.py": [_TRANSCRIPTION_VAR_ROW, _TRANSCRIPTION_PROFILE_LIST_ROW,
+                                   _TRANSCRIPTION_DEFAULT_PROMPT_ROW],
+            "src/translator_gui.py": [_TRANSCRIPTION_VAR_ROW, _TRANSCRIPTION_PROFILE_LIST_ROW,
+                                      _TRANSCRIPTION_DEFAULT_PROMPT_ROW, *_transcription_pool(12, "self.config")],
+            "src/key_pools.py": _transcription_pool(8, "config"),
+        },
+        "values": {},
+        "inserts": [
+            {"parents": ("default_prompts", "prompt_profiles"), "after": "Subtitle Translation",
+             "key": "Transcription", "value": _TRANSCRIPTION_PROMPT},
+        ],
     },
 )
 

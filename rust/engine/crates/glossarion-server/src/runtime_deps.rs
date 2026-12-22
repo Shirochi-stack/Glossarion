@@ -15,7 +15,7 @@
 //! - `POST /api/runtime-deps/pdfium/download` download the PDF page renderer (PDFium)
 //! - `POST /api/runtime-deps/pdfium/cancel`   stop the PDFium download (it resumes later)
 //! - `GET  /api/download-confirm`        the one-time download questions waiting for an answer
-//! - `POST /api/download-confirm/answer` `{"id": n, "accept": bool}`
+//! - `POST /api/download-confirm/answer` `{"id": n, "accept": bool}`, or `{"id", "choice", "remember"}`
 //! - `GET  /api/packages`                Settings > About & Updates > Packages (`glossarion_translator::packages`)
 //! - `POST /api/packages/install`        `{"id": "manga"}`: start that package's download
 //! - `POST /api/packages/cancel`         `{"id": "manga"}`: stop it (it resumes later)
@@ -119,7 +119,8 @@ async fn confirm_pending_route(State(st): State<AppState>, headers: HeaderMap) -
     Json(json!({ "questions": glossarion_providers::download_confirm::pending() })).into_response()
 }
 
-/// `{"id": n, "accept": bool}`.
+/// `{"id": n, "accept": bool}`, or for a question with its own buttons `{"id": n, "choice": id,
+/// "remember": bool}` ("Don't ask again": the answer's setting is saved and returned in `saved`).
 async fn confirm_answer_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -128,10 +129,24 @@ async fn confirm_answer_route(State(st): State<AppState>, headers: HeaderMap, Js
         return err_resp(StatusCode::BAD_REQUEST, "id is required");
     };
     let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
-    if !glossarion_providers::download_confirm::answer(id, accept) {
+    let choice = body.get("choice").and_then(Value::as_str);
+    let found = match choice {
+        Some(c) => glossarion_providers::download_confirm::answer_choice(id, c),
+        None => glossarion_providers::download_confirm::answer(id, accept),
+    };
+    if !found {
         return err_resp(StatusCode::NOT_FOUND, "That question was already answered");
     }
-    Json(json!({ "ok": true })).into_response()
+    let mut saved = serde_json::Map::new();
+    if body.get("remember").and_then(Value::as_bool).unwrap_or(false) {
+        if let Some((key, value)) = glossarion_providers::local_models::remember_gpu_answer(choice.unwrap_or("")) {
+            saved.insert(key.into(), json!(value));
+            if let Err(e) = st.config.patch(&saved) {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+    }
+    Json(json!({ "ok": true, "saved": saved })).into_response()
 }
 
 fn welcome_path(data_dir: &Path) -> PathBuf {

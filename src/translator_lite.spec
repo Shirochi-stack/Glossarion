@@ -150,6 +150,7 @@ app_files = [
     ('verified_download.py', '.'),
     ('ffmpeg_deps.py', '.'),
     ('video_media.py', '.'),
+    ('transcription_core.py', '.'),
     ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
     
@@ -495,6 +496,7 @@ app_modules = [
     'verified_download',
     'ffmpeg_deps',
     'video_media',
+    'transcription_core',
     'gguf_shards',
     'google_free_translate',
     'chapter_splitter',

@@ -1,7 +1,7 @@
 """Multi-Key Manager (``/settings/keys``, ``/settings/keys/<pool>``; UI_SPEC §4.12).
 
-All eleven pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
-fallback, glossary and the eight dedicated pools): rotation card (force rotation, every N
+All twelve pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
+fallback, glossary and the nine dedicated pools): rotation card (force rotation, every N
 requests), pool chips with the pool switch / description / count, key cards in rotation order
 (``ReorderableListView`` + drag handles), tap → ``KeyEditor``, long-press → selection with bulk
 enable / disable / test / remove / set contexts / "⏰ Schedule…" (``sheets.schedule_sheet.ScheduleSheet``
@@ -73,6 +73,7 @@ SLUG_TO_POOL = {
     "truncation_retry": "truncation_retry",
     "inpainter": "inpainter",
     "tts": "tts",
+    "transcription": "transcription",
 }
 POOL_TO_SLUG = {pool: slug for slug, pool in SLUG_TO_POOL.items()}
 IMPORT_EXTENSIONS = ("json",)
@@ -101,6 +102,7 @@ _CONFIG_KEYS = (
     ("truncation_retry", "Truncation Retry Keys", "Truncation retry", "truncation_retry_keys", "use_truncation_retry_keys"),
     ("inpainter", "Image Gen / Edit Keys", "Image gen/edit", "inpainter_keys", "use_inpainter_keys"),
     ("tts", "Audio / TTS Keys", "Audio/TTS", "tts_keys", "use_tts_keys"),
+    ("transcription", "Transcription Keys", "Transcription", "transcription_keys", "use_transcription_keys"),
 )
 
 
@@ -672,6 +674,18 @@ class KeysController:
 
     def set_setting(self, key: str, value: Any) -> None:
         self.store.set(key, value)
+
+    def open_pool(self, pool: str) -> None:
+        """A pool is shown: the Transcription pool gets its keyless local entry and is turned on when it has none
+        (``transcription_core.ensure_local_transcription_entry``, as on desktop)."""
+        spec = self.spec(pool)
+        if spec.id != "transcription":
+            return
+        import transcription_core
+
+        config = {spec.config_key: self.keys(pool)}
+        if transcription_core.ensure_local_transcription_entry(config):
+            self.store.set_many(config)
 
     def new_entry(self, pool: str = "main", api_key: str = "", model: str = "") -> dict:
         return self.backend.new_entry(api_key or "", model or "")
@@ -1259,6 +1273,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             header=ft.Column([rotation, self.chip_row, self.pool_header, self.selection_bar], spacing=8, tight=True),
             footer=self._footer(),
         )
+        self.controller.open_pool(self.pool)
         self.render()
         return self.list_view
 
@@ -1373,6 +1388,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
     def select_pool(self, pool_id: str) -> None:
         self.pool = pool_id
         self.selected.clear()
+        self.controller.open_pool(pool_id)
         self.render()
         _push(self.list_view)
         self.scroll_chip_into_view()
@@ -1451,11 +1467,31 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
                                                 on_change=lambda e: self.controller.set_setting(
                                                     "fallback_key_shuffle", bool(e.control.value))),
                                       "Fallback Key Shuffle (skip keys on API delay cooldown)"))
+        if spec.id == "transcription":
+            children.extend(self._transcription_device())
         if not self.controller.backend.available:
             children.append(ReasonChip(reason="Key service missing", detail=SERVICE_MISSING))
         heading = str(spec.extra.get("section_title") or spec.title)  # desktop group title
         return SectionCard(title=f"{heading} · {count}", icon="KEY", subtitle=None,
                            trailing=ft.Row([self.pool_switch, pool_menu], spacing=0, tight=True), children=children)
+
+    def _transcription_device(self) -> list:
+        """What koboldpull/ transcribes on (desktop: the combo of the same pool); nothing on a phone, which uses the
+        KoboldCpp of the user's PC."""
+        import transcription_core
+        from glossarion_mobile.ui.screens.local_ai import _real_phone
+
+        if _real_phone():
+            return []
+        key = transcription_core.DEVICE_KEY
+        self.device_picker = ft.Dropdown(
+            value=transcription_core.saved_device({key: self.controller.setting(key)}), dense=True, width=220,
+            label="koboldpull/ transcribes on", key="transcription-device",
+            tooltip="The NVIDIA GPU build of KoboldCpp is several times faster and a larger download. Ask me: asked "
+                    "once per run, before the GPU build is downloaded.",
+            options=[ft.DropdownOption(key=device, text=label) for device, label in transcription_core.DEVICES],
+            on_select=lambda e: self.controller.set_setting(key, e.control.value))
+        return [ft.Container(self.device_picker, padding=ft.Padding.only(top=8))]
 
     def _footer(self) -> "ft.Control":
         self.add_button = ft.FilledButton(content="Add key", icon=ft.Icons.ADD, on_click=lambda e: self.open_editor(None))

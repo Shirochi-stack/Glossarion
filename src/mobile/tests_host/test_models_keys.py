@@ -539,20 +539,21 @@ def _keys(tmp_path, data=None, module=None, runner=None):
 
 
 SLUG_TO_POOL_IDS = ("main", "fallback", "glossary", "glossary_refinement", "qa_scan", "metadata",
-                    "ai_truncation_detection", "rolling_summary", "truncation_retry", "inpainter", "tts")
+                    "ai_truncation_detection", "rolling_summary", "truncation_retry", "inpainter", "tts",
+                    "transcription")
 
 
-def test_pool_specs_cover_all_eleven_router_pools():
+def test_pool_specs_cover_all_twelve_router_pools():
     from glossarion_mobile.ui.screens.keys import POOL_TO_SLUG, SLUG_TO_POOL, KeyBackend
 
-    assert set(SLUG_TO_POOL) == set(KEY_POOLS) and len(SLUG_TO_POOL) == 11
+    assert set(SLUG_TO_POOL) == set(KEY_POOLS) and len(SLUG_TO_POOL) == 12
     specs = KeyBackend(_fake_key_service()).pool_specs()
     assert [s.slug for s in specs] == list(KEY_POOLS)
     main = specs[0]
     assert main.id == "main" and main.description == "Main rotation" and main.config_key == "multi_api_keys"
-    assert "translation" in main.contexts and specs[-1].contexts == ("tts",)
+    assert "translation" in main.contexts and specs[-1].contexts == ("transcription",)
     missing = KeyBackend(module=None, module_name="key_pool_service_not_here")
-    assert not missing.available and len(missing.pool_specs()) == 11 and missing.error
+    assert not missing.available and len(missing.pool_specs()) == 12 and missing.error
     for slug in KEY_POOLS:
         match = parse_route(f"/settings/keys/{slug}")
         assert match is not None and SLUG_TO_POOL[match.params["pool"]] in POOL_TO_SLUG
@@ -814,7 +815,7 @@ def test_refusal_defaults_single_source():
 
 
 def test_real_key_pool_service_binding(tmp_path):
-    """The adapter on the real shared service: eleven specs, v1 export (Glossary included),
+    """The adapter on the real shared service: twelve specs, v1 export (Glossary included),
     pool-aware import replace + apply, untestable pools, validation messages."""
     import key_pool_service
 
@@ -829,7 +830,7 @@ def test_real_key_pool_service_binding(tmp_path):
                                    "multi_api_keys": [{"api_key": "a", "model": "m"}]}, module=key_pool_service)
     payload = keys.export_payload()
     assert payload["format"] == "glossarion-key-pools" and payload["version"] == 1
-    assert len(payload["pools"]) == 11 and payload["pools"]["glossary"]["enabled"] is True
+    assert len(payload["pools"]) == 12 and payload["pools"]["glossary"]["enabled"] is True
     plan = keys.import_plan({"format": "glossarion-key-pools", "version": 1,
                              "pools": {"glossary": {"enabled": False, "keys": [{"api_key": "n", "model": "x"}, {"bad": 1}]},
                                        "mystery": []}})
@@ -1317,7 +1318,17 @@ def test_keys_screen_pools_cards_bulk_actions_and_import_export(tmp_path):
         screen.actions()
         screen.did_show()
         page.update()
-        assert len(screen.pool_chips) == 11
+        assert len(screen.pool_chips) == 12
+        # the Transcription pool: the local entry is added once and the pool turned on
+        screen.select_pool("transcription")
+        assert len(screen.cards) == 1 and store.get("use_transcription_keys") is True
+        assert store.get("transcription_keys")[0]["model"] == "koboldpull/whisper-large-v3-turbo"
+        assert screen.device_picker.value == "ask"
+        screen.device_picker.on_select(types.SimpleNamespace(control=types.SimpleNamespace(value="cpu")))
+        assert store.get("transcription_local_device") == "cpu"
+        store.set("transcription_keys", [])
+        screen.render()
+        assert store.get("transcription_keys") == []  # removed while shown: not added back at once
         screen.select_pool("main")
         assert len(screen.cards) == 2
         # pool switch / rotation settings

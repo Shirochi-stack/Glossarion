@@ -4452,7 +4452,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pools["pools"].as_array().unwrap().len(), 12);
+        assert_eq!(pools["pools"].as_array().unwrap().len(), 13);
 
         let qa: serde_json::Value = client
             .get(format!("{base}/api/qa/chapters"))
@@ -4465,6 +4465,47 @@ mod tests {
             .unwrap();
         assert_eq!(qa["flagged_count"], 0);
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_transcription_pool_gets_its_local_entry_and_a_remembered_gpu_answer() {
+        use glossarion_providers::download_confirm as confirm;
+        let tmp = tempfile::tempdir().unwrap();
+        let token = "tok".to_string();
+        let (addr, server_task) =
+            start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone()).await.expect("start_server");
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: Value| {
+            let request = client.post(format!("{base}{path}")).bearer_auth(&token).json(&body);
+            async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        for _ in 0..2 {
+            let view = post("/api/keys/pools/transcription/local-entry", json!({})).await;
+            let pool = view["pools"].as_array().unwrap().iter().find(|p| p["id"] == "transcription").unwrap();
+            assert_eq!((pool["enabled"].clone(), pool["entries"].as_array().unwrap().len()), (json!(true), 1));
+            assert_eq!(pool["entries"][0]["model"], glossarion_translator::transcription::LOCAL_MODEL);
+        }
+        // the key test is a chat request: these keys are not sent one
+        let tested = post("/api/keys/test", json!({"pool_id": "transcription", "index": 0})).await;
+        assert!(tested["ok"] == false && tested["message"].as_str().unwrap().contains("audio request"));
+
+        let choice = |id: &str| confirm::Choice { id: id.into(), label: id.into() };
+        let choices = vec![choice("gpu"), choice("cpu"), choice("api")];
+        let asked = tokio::spawn(async move { confirm::ask_choice("GPU?", "text", choices, "remember").await });
+        let id = loop {
+            if let Some(q) = confirm::pending().into_iter().find(|q| q.title == "GPU?") {
+                break q.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let answered = post("/api/download-confirm/answer", json!({"id": id, "choice": "cpu", "remember": true})).await;
+        assert_eq!(answered, json!({"ok": true, "saved": {"transcription_local_device": "cpu"}}));
+        assert_eq!(asked.await.unwrap(), "cpu");
+        let config: Value =
+            client.get(format!("{base}/api/config")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(config["config"]["transcription_local_device"], "cpu");
         server_task.abort();
     }
 

@@ -1533,6 +1533,9 @@ export class Api {
     this.request<ModelsView>("/api/models/restore", { method: "POST", body: JSON.stringify({}) });
 
   keyPools = () => this.request<KeyPoolsView>("/api/keys/pools");
+  /** Opening the Transcription pool: adds the free local Whisper entry when it has none. */
+  ensureLocalTranscription = () =>
+    this.request<KeyPoolsView>("/api/keys/pools/transcription/local-entry", { method: "POST", body: JSON.stringify({}) });
   toggleKeyPool = (poolId: string, enabled: boolean) =>
     this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/toggle`, { method: "PATCH", body: JSON.stringify({ enabled }) });
   addPoolKey = (poolId: string, payload: Record<string, unknown>) =>
@@ -2244,6 +2247,12 @@ export class Api {
   downloadQuestions = () => this.request<{ questions: DownloadQuestion[] }>("/api/download-confirm");
   answerDownload = (id: number, accept: boolean) =>
     this.request<{ ok: boolean }>("/api/download-confirm/answer", { method: "POST", body: JSON.stringify({ id, accept }) });
+  /** One of a question's own buttons ("" = closed); `saved`: the setting "Don't ask again" kept. */
+  answerQuestion = (id: number, choice: string, remember: boolean) =>
+    this.request<{ ok: boolean; saved: Record<string, unknown> }>("/api/download-confirm/answer", {
+      method: "POST",
+      body: JSON.stringify({ id, choice, remember }),
+    });
   /** Put the local Halgakos voice first in the Audio / TTS pool (its model downloads when it first speaks). */
   setupLocalVoice = (model = "") =>
     this.request<TtsState>("/api/extras/tts/local-voice", { method: "POST", body: JSON.stringify({ model }) });
@@ -2257,6 +2266,10 @@ export interface DownloadQuestion {
   items: Array<{ label: string; size: number; source: string }>;
   total: number;
   folder: string;
+  /** The question's own buttons, instead of Download / Cancel. */
+  choices?: Array<{ id: string; label: string }>;
+  /** The text of its "Don't ask again" checkbox. */
+  remember?: string;
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */

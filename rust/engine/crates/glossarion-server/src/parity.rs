@@ -68,6 +68,7 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/keys/pools", get(get_key_pools))
         .route("/api/keys/pools/export", get(export_key_pools))
         .route("/api/keys/pools/import", post(import_key_pools))
+        .route("/api/keys/pools/transcription/local-entry", post(ensure_local_transcription))
         .route("/api/keys/pools/{id}/toggle", patch(toggle_key_pool))
         .route("/api/keys/pools/{id}/reorder", post(reorder_pool_key))
         .route("/api/keys/pools/{id}/entry", post(add_pool_key))
@@ -807,6 +808,21 @@ async fn get_key_pools(State(st): State<AppState>, headers: HeaderMap) -> Respon
     }
 }
 
+/// Opening the Transcription pool: the free local Whisper entry is added when it has none.
+async fn ensure_local_transcription(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let _guard = st.pool_lock.lock().unwrap();
+    if let Err(e) = glossarion_translator::transcription::ensure_local_entry(&st.config) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    match profiles::list_key_pools(&st.config) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn toggle_key_pool(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -925,6 +941,17 @@ async fn import_key_pools(
     }
 }
 
+/// `key_pool_service.UNTESTABLE_POOLS`: the key test is a chat request.
+fn untestable_pool(pool_id: &str) -> Option<&'static str> {
+    match pool_id {
+        "tts" => Some("Audio / TTS keys need a speech request; the key test sends a chat request, which speech models reject."),
+        "transcription" => Some(
+            "Transcription keys need an audio request; the key test sends a chat request, which transcription models reject.",
+        ),
+        _ => None,
+    }
+}
+
 async fn test_api_key(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -938,6 +965,9 @@ async fn test_api_key(
         .get("pool_id")
         .and_then(|v| v.as_str())
         .unwrap_or("main");
+    if let Some(reason) = untestable_pool(pool_id) {
+        return Json(json!({ "ok": false, "message": reason, "latency_ms": 0 })).into_response();
+    }
     let index = body
         .get("index")
         .and_then(|v| v.as_u64())

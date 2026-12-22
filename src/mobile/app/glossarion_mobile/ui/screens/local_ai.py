@@ -56,8 +56,8 @@ OLLAMAPULL_STEPS = ("ollamapull/ models run on the Ollama of your PC and are pul
                     "network, then enter http://<PC address>:11434 here.")
 OLLAMAPULL_REASON = ("Managed Ollama (ollamapull/) installs Ollama and pulls models with the desktop binary, "
                      "which a phone cannot run. Point Ollama on your network here instead.")
-KOBOLDPULL_STEPS = ("koboldpull/ voices and image models run on KoboldCpp on your PC. On the PC: start KoboldCpp with "
-                    "--host 0.0.0.0 and the voice (--ttsmodel) or image (--sdmodel) model, allow port 5001 in its "
+KOBOLDPULL_STEPS = ("koboldpull/ voices, image models and Whisper run on KoboldCpp on your PC. On the PC: start KoboldCpp with "
+                    "--host 0.0.0.0 and the voice (--ttsmodel), image (--sdmodel) or Whisper (--transcribemodel) model, allow port 5001 in its "
                     "firewall on your private network, then enter http://<PC address>:5001 here.")
 KOBOLDPULL_DESKTOP_NOTE = ("On this computer Glossarion downloads and starts KoboldCpp itself (it asks first, naming each "
                            "file and its size): leave the address empty unless you run KoboldCpp yourself.")

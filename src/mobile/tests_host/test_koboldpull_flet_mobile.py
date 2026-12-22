@@ -259,6 +259,47 @@ def test_a_worker_thread_waits_for_the_yes_no_answer_on_the_ui_loop():
     asyncio.run(scenario())
 
 
+def test_the_gpu_question_and_dont_ask_again():
+    from glossarion_mobile.services.kobold_confirm import GpuQuestion
+
+    class Store:
+        def __init__(self):
+            self.values = {}
+
+        def set_many(self, values):
+            self.values.update(values)
+
+    async def scenario():
+        page, store = _Page(), Store()
+        loop = asyncio.get_running_loop()
+        question = GpuQuestion(page=lambda: page, loop=lambda: loop, timeout=5, store=store)
+        answers = []
+
+        async def ask(press):
+            shown = len(page.shown)
+            worker = threading.Thread(target=lambda: answers.append(question("GeForce RTX 5090", 692_000_000)))
+            worker.start()
+            while len(page.shown) == shown:
+                await asyncio.sleep(0.01)
+            press()
+            await asyncio.to_thread(worker.join, 5)
+
+        await ask(lambda: question.choices["gpu"].on_click())
+        assert question.choices["gpu"].content == "Use GPU (download about 692 MB)" and store.values == {}
+
+        def remember_api():
+            question.remember.value = True
+            question.choices["api"].on_click()
+
+        await ask(remember_api)
+        assert store.values == {"video_transcribe_backend": "api"}
+        await ask(lambda: question.last_dialog.actions[0].on_click())
+        assert answers == ["gpu", "api", ""]
+        assert question("GeForce", 1) == ""  # on the loop itself nobody can be asked
+
+    asyncio.run(scenario())
+
+
 def test_koboldpull_asks_through_the_registered_question(monkeypatch, tmp_path):
     import koboldpull
     from glossarion_mobile.services import kobold_confirm
@@ -275,6 +316,7 @@ def test_koboldpull_asks_through_the_registered_question(monkeypatch, tmp_path):
         assert "350 MB" in seen[0][1] and "tester/Kokoro-GGUF/k.gguf" in seen[0][1]
     finally:
         koboldpull.set_confirm(None)
+        koboldpull.set_gpu_question(None)
 
 
 # ---- read-aloud -------------------------------------------------------------------------------------------------

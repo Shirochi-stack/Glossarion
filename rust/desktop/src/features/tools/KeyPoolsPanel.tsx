@@ -55,6 +55,16 @@ const KEYLESS_PROVIDERS = new Set([
   "google-translate-free",
 ]);
 
+/** What a koboldpull/ entry of the Transcription pool runs on (`transcription_core.DEVICES`). */
+const TRANSCRIPTION_DEVICES = [
+  { value: "ask", label: "Ask me" },
+  { value: "gpu", label: "NVIDIA GPU" },
+  { value: "cpu", label: "CPU" },
+];
+
+/** Pools whose keys the chat test cannot check (`key_pool_service.UNTESTABLE_POOLS`). */
+const UNTESTABLE_POOLS = new Set(["tts", "transcription"]);
+
 /** `authgpt2`, `authcd3` ...: numbered sign-ins never use a key string. */
 export function isKeylessProviderId(provider: string): boolean {
   const id = provider.trim().toLowerCase();
@@ -451,7 +461,7 @@ export function KeyPoolsPanel() {
             <span>Multi-API Key Pools &amp; Connection Testing</span>
           </div>
           <div className="mt-0.5 text-[12px] text-muted">
-            Route keys across 9 specialized pools with cross-provider fallback, per-key cooldowns, and live completion probes.
+            Route keys across {data.pools.length} specialized pools with cross-provider fallback, per-key cooldowns, and live completion probes.
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -549,6 +559,8 @@ export function KeyPoolsPanel() {
             onClick={() => {
               setActivePoolId(p.id);
               resetForm();
+              // the free local Whisper entry is added when the pool has none
+              if (p.id === "transcription" && api) void runPoolMutation(() => api.ensureLocalTranscription());
             }}
             className={`inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
               p.id === pool.id ? "bg-accent text-white" : "bg-field text-muted hover:text-fg"
@@ -592,6 +604,28 @@ export function KeyPoolsPanel() {
             </button>
           </div>
         </div>
+
+        {pool.id === "transcription" && (
+          <div
+            className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px] text-muted"
+            title={
+              "The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\n" +
+              "Ask me: asked once per run, before the GPU build is downloaded."
+            }
+          >
+            <span>koboldpull/ transcribes on:</span>
+            <SelectDropdown
+              label="koboldpull/ transcribes on"
+              value={
+                TRANSCRIPTION_DEVICES.find((d) => d.value === String(config.transcription_local_device ?? "").trim().toLowerCase())
+                  ?.value ?? "ask"
+              }
+              onChange={(v) => setValue("transcription_local_device", v)}
+              options={TRANSCRIPTION_DEVICES}
+              className="w-40"
+            />
+          </div>
+        )}
 
         {formOpen && (
           <form onSubmit={(e) => void handleSave(e)} className="mb-3 space-y-2.5 rounded-[8px] border border-hairline bg-card p-3.5">
@@ -936,14 +970,16 @@ export function KeyPoolsPanel() {
                     >
                       <Pencil size={13} />
                     </button>
-                    <button
-                      type="button"
-                      disabled={testing !== null || mutating}
-                      onClick={() => void runTest(pool.id, idx)}
-                      className="rounded-[6px] border border-hairline bg-field px-2 py-1 text-[11.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
-                    >
-                      {testing === `${pool.id}:${idx}` ? "…" : "Test"}
-                    </button>
+                    {!UNTESTABLE_POOLS.has(pool.id) && (
+                      <button
+                        type="button"
+                        disabled={testing !== null || mutating}
+                        onClick={() => void runTest(pool.id, idx)}
+                        className="rounded-[6px] border border-hairline bg-field px-2 py-1 text-[11.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+                      >
+                        {testing === `${pool.id}:${idx}` ? "…" : "Test"}
+                      </button>
+                    )}
                     <Toggle
                       checked={entry.enabled}
                       disabled={mutating}

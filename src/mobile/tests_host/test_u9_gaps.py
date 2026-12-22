@@ -372,7 +372,7 @@ def test_config_exports_leave_no_credential_in_plain_text():
                 assert tuple(spec.path) in paths, spec.key
         expected = {("api_key",), ("replicate_api_key",), ("qa_scanner_settings", "ai_truncation_api_key"),
                     ("azure_vision_key",), ("azure_document_intelligence_key",), ("azure_key",)}
-        assert expected <= set(paths) and {"multi_api_keys", "fallback_keys", "tts_keys"} <= set(lists)
+        assert expected <= set(paths) and {"multi_api_keys", "fallback_keys", "tts_keys", "transcription_keys"} <= set(lists)
         config: dict = {"model": "gpt-4o", "qa_scanner_settings": {"ai_truncation_model": "m"}}
         secrets = []
         for n, path in enumerate(paths):
