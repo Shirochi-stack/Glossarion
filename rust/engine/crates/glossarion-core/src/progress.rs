@@ -49,6 +49,15 @@ pub struct ChapterProgress {
 /// What a copied chapter shows in the model column (PySide6 `model_name="COPIED"`).
 pub const COPIED_MODEL: &str = "COPIED";
 
+/// What a newly planned chunk has from the requests of an earlier plan.
+#[derive(Debug, Clone, Default)]
+pub struct CarriedChunk {
+    /// Nothing is missing.
+    pub complete: bool,
+    pub result: String,
+    pub model: String,
+}
+
 /// PySide6's completed statuses: `completed`, and the copies it records without a request —
 /// `completed_empty` (an empty page) and the older `completed_image_only`. All three count as
 /// completed, show as Completed and are skipped on resume (`check_chapter_status`).
@@ -891,8 +900,15 @@ impl ProgressStore {
     }
 
     /// The chunk records of a chapter that is about to be translated in `fingerprints.len()` requests:
-    /// a record of the same text stays, every other one becomes a pending one.
-    pub fn plan_chunks(&self, book_id: &str, chapter_key: &str, fingerprints: &[String]) -> Result<()> {
+    /// a record of the same text stays, every other one becomes a new one with what `carry` has for it
+    /// (completed when that is all of it, else pending).
+    pub fn plan_chunks(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        fingerprints: &[String],
+        carry: impl Fn(usize) -> CarriedChunk,
+    ) -> Result<()> {
         let total = fingerprints.len();
         let old = self.list_chapter_chunks(book_id, chapter_key)?;
         for (idx, print) in fingerprints.iter().enumerate() {
@@ -900,7 +916,9 @@ impl ProgressStore {
                 .iter()
                 .any(|c| c.chunk_index == idx && c.total_chunks == total && c.budget_fingerprint == *print);
             if !same {
-                self.set_chunk(book_id, chapter_key, idx, total, "pending", "", print, "")?;
+                let kept = carry(idx);
+                let status = if kept.complete { "completed" } else { "pending" };
+                self.set_chunk(book_id, chapter_key, idx, total, status, &kept.result, print, &kept.model)?;
             }
         }
         self.db.with_conn(|c| {
@@ -1105,13 +1123,14 @@ mod tests {
             rows.into_iter().map(|c| (c.status, c.result_html)).collect()
         };
         let state = |s: &str, r: &str| (s.to_string(), r.to_string());
-        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"])).unwrap();
+        let nothing = |_: usize| CarriedChunk::default();
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"]), nothing).unwrap();
         assert_eq!(states(), vec![state("pending", ""); 3]);
         store.set_chunk("b1", "Map001.json", 0, 3, "completed", "one", "a", "m").unwrap();
         store.set_chunk("b1", "Map001.json", 1, 3, "failed", "part", "b", "m").unwrap();
         store.set_chunk("b1", "Map001.json", 2, 3, "in_progress", "", "c", "m").unwrap();
         // the same plan keeps every record
-        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"])).unwrap();
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"]), nothing).unwrap();
         assert_eq!(states(), [state("completed", "one"), state("failed", "part"), state("in_progress", "")]);
         // a stopped run leaves nothing in progress
         store.restore_in_progress_to_previous("b1").unwrap();
@@ -1121,8 +1140,11 @@ mod tests {
         assert!(!store.reset_chunk("b1", "Map001.json", 9).unwrap());
         assert_eq!(states(), [state("pending", ""), state("failed", "part"), state("pending", "")]);
         // the text of the second one changed, and the file has one chunk less
-        store.plan_chunks("b1", "Map001.json", &prints(&["a", "x"])).unwrap();
-        assert_eq!(states(), vec![state("pending", ""); 2]);
+        let carry = |idx: usize| CarriedChunk { complete: idx == 0, result: format!("kept {idx}"), model: "m".into() };
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "x"]), carry).unwrap();
+        assert_eq!(states(), [state("completed", "kept 0"), state("pending", "kept 1")]);
+        store.plan_chunks("b1", "Map001.json", &prints(&["y"]), nothing).unwrap();
+        assert_eq!(states(), [state("pending", "")]);
     }
 
     #[test]

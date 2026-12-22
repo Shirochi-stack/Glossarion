@@ -1909,13 +1909,24 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     assert!(rows[..chunks - 1].iter().all(|s| s == "completed"), "{rows:?}");
     assert_eq!(rows[chunks - 1], "failed");
 
-    // the second run sends the failed chunk only
+    // the second run sends the failed chunk only; the other rows keep the model that translated them
+    let set_config = |body: Value| {
+        let req = client.patch(format!("{base}/api/config")).bearer_auth(&token).json(&body);
+        async move { assert!(req.send().await.unwrap().status().is_success()) }
+    };
+    let models = |rows: &Value| -> Vec<String> {
+        rows.as_array().unwrap().iter().map(|r| r["model"].as_str().unwrap().to_string()).collect()
+    };
+    set_config(json!({ "model": "mockllm/test-2" })).await;
     broken.store(false, std::sync::atomic::Ordering::SeqCst);
     calls.lock().unwrap().clear();
     translate().await;
     assert_eq!(calls.lock().unwrap().len(), 1);
     let view = progress().await;
     assert_eq!(statuses(&view["chapters"]), ["completed", "completed", "completed"]);
+    let mut expected = vec!["mockllm/test-1"; chunks - 1];
+    expected.push("mockllm/test-2");
+    assert_eq!(models(&view["chapters"][1]["chunk_rows"]), expected);
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("translated_data/Map001.json")).unwrap()).unwrap();
     let texts: Vec<&str> = saved["events"][1]["pages"][0]["list"]
@@ -1951,6 +1962,25 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     assert_eq!(statuses(&reset["chapters"][1]["chunk_rows"]), vec!["pending"; chunks]);
     translate().await;
     assert_eq!(calls.lock().unwrap().len(), chunks);
+    assert_eq!(statuses(&progress().await["chapters"]), ["completed", "completed", "completed"]);
+
+    // a chunk reset after the Output Token Limit changed: the file is split anew, still only that
+    // chunk's strings go out
+    calls.lock().unwrap().clear();
+    let lines_of = |prompt: &str| -> Vec<usize> { (0..12).filter(|i| prompt.contains(&format!("第{i}話、"))).collect() };
+    set_config(json!({ "max_output_tokens": 3200 })).await;
+    let reset = post("/api/progress/reset", json!({ "folder": exe, "keys": ["Map001.json::chunk_1"], "delete_files": true })).await;
+    let new_rows = statuses(&reset["chapters"][1]["chunk_rows"]);
+    assert!(new_rows.len() > 1 && new_rows.len() < chunks, "{reset}");
+    assert_eq!((new_rows[0].as_str(), new_rows.last().unwrap().as_str()), ("pending", "completed"));
+    translate().await;
+    {
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let lines = lines_of(&sent[0].user_prompt);
+        assert!(!lines.is_empty() && lines.len() < 12 / new_rows.len(), "{lines:?}");
+        assert_eq!(lines, (0..lines.len()).collect::<Vec<_>>());
+    }
     assert_eq!(statuses(&progress().await["chapters"]), ["completed", "completed", "completed"]);
 
     // the card counts the files

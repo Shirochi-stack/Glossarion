@@ -4,7 +4,8 @@
 //! `ProgressStore` tables the book translator writes).
 //!
 //! A chunk record keeps the translations it brought as `{string id: translation}`, so the next run
-//! sends only what is missing, and resetting a file or a chunk sends exactly its strings again.
+//! sends only what is missing, and resetting a file or a chunk sends exactly its strings again. A new
+//! split (another Output Token Limit or compression factor) takes the saved translations over.
 
 use crate::chunker::count_tokens;
 use crate::events::EventBus;
@@ -13,7 +14,7 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db};
-use glossarion_core::progress::{ChapterProgress, ProgressStore};
+use glossarion_core::progress::{CarriedChunk, ChapterProgress, ChunkRecord, ProgressStore};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -84,6 +85,45 @@ pub fn parse_chunk_row_key(key: &str) -> Option<(&str, usize)> {
     number.parse::<usize>().ok().filter(|n| *n > 0).map(|n| (chapter, n - 1))
 }
 
+/// `{string id: (translation, model)}` the chunk records of a file hold for its present strings.
+/// `same_text`: no string of the file changed since; otherwise a record counts only when its own
+/// strings are the ones it was made for.
+fn saved_strings(
+    records: &[ChunkRecord],
+    slots: &[RpgStringSlot],
+    prints: &[String],
+    same_text: bool,
+) -> HashMap<String, (String, String)> {
+    let mut out = HashMap::new();
+    for record in records {
+        let Ok(texts) = serde_json::from_str::<HashMap<String, String>>(&record.result_html) else {
+            continue; // nothing brought yet, or reset
+        };
+        let print = &record.budget_fingerprint;
+        if same_text
+            || prints.contains(print)
+            || strings_fingerprint(slots.iter().filter(|s| texts.contains_key(&s.id))) == *print
+        {
+            out.extend(texts.into_iter().map(|(id, text)| (id, (text, record.model_name.clone()))));
+        }
+    }
+    out
+}
+
+/// What `saved` has for one request of a file.
+fn carried_chunk(group: &[usize], slots: &[RpgStringSlot], saved: &HashMap<String, (String, String)>) -> CarriedChunk {
+    let kept: Vec<_> = group.iter().filter_map(|&i| saved.get_key_value(&slots[i].id)).collect();
+    if kept.is_empty() {
+        return CarriedChunk::default();
+    }
+    let texts: HashMap<&String, &String> = kept.iter().map(|(id, (text, _))| (*id, text)).collect();
+    CarriedChunk {
+        complete: kept.len() == group.len(),
+        result: serde_json::to_string(&texts).unwrap_or_default(),
+        model: kept.iter().map(|(_, (_, model))| model.clone()).find(|m| !m.is_empty()).unwrap_or_default(),
+    }
+}
+
 fn game_book(db: &Db, path: &Path, root: &Path) -> Result<BookRecord> {
     let out = output_dir(root).to_string_lossy().into_owned();
     if let Some(book) = db.get_book(&out)? {
@@ -142,7 +182,8 @@ pub fn open_game(db: &Db, progress: &ProgressStore, config: &ConfigStore, path: 
         }
         let hash = strings_fingerprint(slots.iter());
         let old = known.remove(&name);
-        let done = old.as_ref().is_some_and(|r| r.is_done() && r.content_hash == hash);
+        let same_text = old.as_ref().is_some_and(|r| r.content_hash == hash);
+        let done = same_text && old.as_ref().is_some_and(|r| r.is_done());
         let mut row = old.unwrap_or_else(|| new_row(&book.id, &name));
         if !done && row.is_done() {
             // the file's text changed since it was translated
@@ -161,7 +202,8 @@ pub fn open_game(db: &Db, progress: &ProgressStore, config: &ConfigStore, path: 
             row.chunks = groups.len() as i64;
             let prints: Vec<String> =
                 groups.iter().map(|g| strings_fingerprint(g.iter().map(|&i| &slots[i]))).collect();
-            progress.plan_chunks(&book.id, &name, &prints)?;
+            let saved = saved_strings(&progress.list_chapter_chunks(&book.id, &name)?, &slots, &prints, same_text);
+            progress.plan_chunks(&book.id, &name, &prints, |idx| carried_chunk(&groups[idx], &slots, &saved))?;
         }
         progress.upsert_chapter(&row)?;
     }
@@ -228,14 +270,14 @@ impl GameRows<'_> {
         self.bus.emit_chapter_updated(self.job_id, self.book_id, name, status, "", false, model, chunks);
     }
 
-    /// The translations already saved for a request of these strings.
-    pub fn saved(&self, chunk: &GameChunk) -> HashMap<String, String> {
+    /// The translations already saved for a request of these strings, and the model that made them.
+    pub fn saved(&self, chunk: &GameChunk) -> (HashMap<String, String>, String) {
         self.progress
             .list_chapter_chunks(self.book_id, chunk.file)
             .unwrap_or_default()
             .into_iter()
             .find(|c| c.chunk_index == chunk.index && c.budget_fingerprint == chunk.fingerprint)
-            .and_then(|c| serde_json::from_str(&c.result_html).ok())
+            .map(|c| (serde_json::from_str(&c.result_html).unwrap_or_default(), c.model_name))
             .unwrap_or_default()
     }
 
@@ -259,11 +301,14 @@ impl GameRows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpgmaker::extract_rpg_strings;
     use serde_json::json;
 
+    /// One dialogue box a line (consecutive 401 lines are one box, one string).
     fn message_map(lines: usize) -> serde_json::Value {
         let mut list = Vec::new();
         for i in 0..lines {
+            list.push(json!({ "code": 101, "indent": 0, "parameters": ["", 0, 0, 2] }));
             list.push(json!({ "code": 401, "indent": 0, "parameters": [format!("こんにちは、勇者様！ {i} {}", "長い台詞です。".repeat(20))] }));
         }
         json!({ "displayName": "王都", "events": [null, { "id": 1, "pages": [{ "list": list }] }] })
@@ -345,6 +390,94 @@ mod tests {
         std::fs::remove_file(tmp.path().join("data/Map001.json")).unwrap();
         open_game(&db, &progress, &config, &exe).unwrap();
         assert_eq!(status(), [pair("Actors.json", "pending")]);
+    }
+
+    /// `(status, model, {string id: translation})` of the chunk records of Map001.json.
+    fn map_chunks(progress: &ProgressStore, book: &BookRecord) -> Vec<(String, String, HashMap<String, String>)> {
+        let rows = progress.list_chapter_chunks(&book.id, "Map001.json").unwrap();
+        rows.into_iter()
+            .map(|c| (c.status, c.model_name, serde_json::from_str(&c.result_html).unwrap_or_default()))
+            .collect()
+    }
+
+    /// Every request of Map001.json answered by model `m`, except that the last one brought only one string.
+    fn translate_map(progress: &ProgressStore, config: &ConfigStore, book: &BookRecord, root: &Path) -> Vec<Vec<String>> {
+        let raw = std::fs::read_to_string(root.join("data/Map001.json")).unwrap();
+        let slots = extract_rpg_strings(&serde_json::from_str(&raw).unwrap());
+        let groups = chunk_groups(&slots, chunk_budget(config));
+        let total = groups.len();
+        let mut ids = Vec::new();
+        for (idx, group) in groups.iter().enumerate() {
+            let print = strings_fingerprint(group.iter().map(|&i| &slots[i]));
+            let keys: Vec<String> = group.iter().map(|&i| slots[i].id.clone()).collect();
+            let brought = if idx + 1 == total { 1 } else { keys.len() };
+            let texts: HashMap<&String, String> = keys.iter().take(brought).map(|id| (id, format!("EN {id}"))).collect();
+            let status = if brought == keys.len() { "completed" } else { "failed" };
+            let json = serde_json::to_string(&texts).unwrap();
+            progress.set_chunk(&book.id, "Map001.json", idx, total, status, &json, &print, "m").unwrap();
+            ids.push(keys);
+        }
+        progress.mark_status(&book.id, "Map001.json", "failed", "m").unwrap();
+        ids
+    }
+
+    #[test]
+    fn a_new_split_keeps_what_is_translated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = game(tmp.path(), 60);
+        let (db, progress, config) = stores();
+        let limit = |tokens: u64| config.patch(json!({ "max_output_tokens": tokens }).as_object().unwrap()).unwrap();
+        limit(1700);
+        let book = open_game(&db, &progress, &config, &exe).unwrap();
+        let ids = translate_map(&progress, &config, &book, tmp.path());
+        let all: usize = ids.iter().map(Vec::len).sum();
+        let kept = |rows: &[(String, String, HashMap<String, String>)]| -> HashMap<String, String> {
+            rows.iter().flat_map(|r| r.2.clone()).collect()
+        };
+        assert!(ids.len() > 3 && ids.last().unwrap().len() > 1);
+
+        // a higher Output Token Limit: fewer requests, only the last one is not complete
+        limit(5000);
+        open_game(&db, &progress, &config, &exe).unwrap();
+        let rows = map_chunks(&progress, &book);
+        assert!(rows.len() > 1 && rows.len() < ids.len());
+        let (last, before) = rows.split_last().unwrap();
+        assert!(before.iter().all(|r| r.0 == "completed" && r.1 == "m"));
+        assert_eq!((last.0.as_str(), last.1.as_str()), ("pending", "m"));
+        let saved = kept(&rows);
+        assert_eq!(saved.len(), all - ids.last().unwrap().len() + 1);
+        assert!(saved.iter().all(|(id, text)| *text == format!("EN {id}")));
+
+        // back to the small requests, after one of the big ones was reset: only its strings are gone
+        assert!(progress.reset_chunk(&book.id, "Map001.json", 0).unwrap());
+        limit(1700);
+        open_game(&db, &progress, &config, &exe).unwrap();
+        let again = map_chunks(&progress, &book);
+        assert_eq!(again.len(), ids.len());
+        let left = kept(&again);
+        assert_eq!(left.len(), saved.len() - before[0].2.len());
+        assert!(before[0].2.keys().all(|id| !left.contains_key(id)));
+        assert_eq!((again[0].0.as_str(), again[0].1.as_str()), ("pending", ""));
+    }
+
+    #[test]
+    fn a_changed_file_keeps_only_the_requests_of_unchanged_strings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = game(tmp.path(), 60);
+        let (db, progress, config) = stores();
+        config.patch(json!({ "max_output_tokens": 1700 }).as_object().unwrap()).unwrap();
+        let book = open_game(&db, &progress, &config, &exe).unwrap();
+        let ids = translate_map(&progress, &config, &book, tmp.path());
+        // the first message is another one now, and the requests are cut elsewhere
+        let mut map = message_map(60);
+        map["events"][1]["pages"][0]["list"][1]["parameters"][0] = json!("別の台詞。");
+        std::fs::write(tmp.path().join("data/Map001.json"), map.to_string()).unwrap();
+        config.patch(json!({ "max_output_tokens": 5000 }).as_object().unwrap()).unwrap();
+        open_game(&db, &progress, &config, &exe).unwrap();
+        let left: HashSet<String> = map_chunks(&progress, &book).into_iter().flat_map(|r| r.2.into_keys()).collect();
+        // the first request held the old message, the last one was not complete: neither can be told apart
+        let expected: HashSet<String> = ids[1..ids.len() - 1].iter().flatten().cloned().collect();
+        assert_eq!(left, expected);
     }
 
     #[test]

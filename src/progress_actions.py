@@ -2647,10 +2647,13 @@ def apply_retranslation(book, plan, linked_choice=None, sidecar_workers=None, *,
                         else:
                             chunk_segment_deleted_count += len(removed)
                         response_segment_removed = True
+                    elif rpgmaker_file_of(parent_entry):
+                        # a game's page has no block for a chunk without any translation
+                        response_segment_removed = True
                     else:
                         chunk_segment_removal_failures.append(
                             (
-                                actual_num,
+                                _row_label(ch_info, "Section "),
                                 ",".join(str(index) for index in chunk_indices),
                                 output_path,
                                 "chunk boundary/result was not found",
@@ -2659,7 +2662,7 @@ def apply_retranslation(book, plan, linked_choice=None, sidecar_workers=None, *,
                 except Exception as exc:
                     chunk_segment_removal_failures.append(
                         (
-                            actual_num,
+                            _row_label(ch_info, "Section "),
                             ",".join(str(index) for index in chunk_indices),
                             output_path,
                             str(exc),
@@ -2915,9 +2918,12 @@ def apply_retranslation(book, plan, linked_choice=None, sidecar_workers=None, *,
                 ).get(parent_chunk_key)
                 if isinstance(parent_chunk_entry, dict):
                     ensure_chunk_entry_schema(parent_chunk_entry)
+                    # A game's failed chunk keeps the strings its reply did bring
+                    # outside "chunks": every record is reset, not only the results.
                     reset = reset_chunks_for_retranslation(
                         parent_chunk_entry,
-                        list(parent_chunk_entry.get("chunks", {})),
+                        list(parent_chunk_entry.get(
+                            "entries" if rpgmaker_file_of(ch_entry) else "chunks", {})),
                     )
                     if reset:
                         full_chapter_chunk_reset_count += 1
@@ -3150,9 +3156,9 @@ def retranslation_result_message(result):
 
     if chunk_segment_removal_failures:
         failure_lines = [
-            f"Section {chapter_num} chunk {chunk_index}: "
+            f"{label} chunk {chunk_index}: "
             f"{os.path.basename(path)} ({reason})"
-            for chapter_num, chunk_index, path, reason
+            for label, chunk_index, path, reason
             in chunk_segment_removal_failures[:10]
         ]
         if len(chunk_segment_removal_failures) > 10:

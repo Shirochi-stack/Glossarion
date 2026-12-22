@@ -317,6 +317,79 @@ def test_retranslating_a_chunk_still_finds_its_strings_after_a_new_split(owner, 
     assert set(_files(book).values()) == {"completed"} and _chunks(book, "Map001.json") == []
 
 
+def _second_long_request(answer):
+    """A ``reply`` that lets ``answer(text)`` handle the second request of Map001.json; the rest is echoed."""
+    sent = []
+
+    def reply(text):
+        if "むかしむかし" in text:
+            sent.append(text)
+            if len(sent) == 2:
+                return answer(text)
+
+    return staticmethod(reply)
+
+
+def test_retranslating_a_file_drops_a_partly_answered_chunk_too(owner, tmp_path):
+    game = _game(tmp_path)
+    _Client.reply = _second_long_request(lambda text: "[1] Only the first one.")
+    _run(owner, game)
+    book = _book(owner, game)
+    statuses = [c["status"] for c in _chunks(book, "Map001.json")]
+    assert statuses[1] == "failed" and set(statuses) == {"completed", "failed"}
+    assert "Only the first one." in _strings(game).values()
+    row = next(i for i in book.data["chapter_display_info"]
+               if i.get("original_filename") == "Map001.json" and not i.get("is_chunk_progress"))
+    _retranslate(book, [row])
+    book = _book(owner, game)
+    assert _files(book)["Map001.json"] == "pending"
+    assert {c["status"] for c in _chunks(book, "Map001.json")} == {"pending"}
+    _Client.reply, _Client.sent = None, []
+    assert _run(owner, game) is True
+    assert set(re.findall(r"第(\d+)の話", "\n".join(_Client.sent))) == {str(i) for i in range(1, len(LONG_LINES) + 1)}
+    assert "Only the first one." not in _strings(game).values()
+    assert set(_files(_book(owner, game)).values()) == {"completed"}
+
+
+def test_retranslating_a_chunk_whose_request_failed(owner, tmp_path):
+    import progress_actions
+
+    def fail(text):
+        raise RuntimeError("rate limited")
+
+    game = _game(tmp_path)
+    _Client.reply = _second_long_request(fail)
+    _run(owner, game)
+    for _again in range(2):  # a chunk that is Pending already can be selected as well
+        book = _book(owner, game)
+        plan = progress_actions.plan_retranslation(book, [_chunks(book, "Map001.json")[1]])
+        result = progress_actions.apply_retranslation(book, plan)
+        kind, title, message = progress_actions.retranslation_result_message(result)
+        assert (kind, title) == ("info", "Success"), message
+        statuses = [c["status"] for c in _chunks(_book(owner, game), "Map001.json")]
+        assert statuses[1] == "pending" and statuses.count("completed") == len(statuses) - 1
+    _Client.reply, _Client.sent = None, []
+    assert _run(owner, game) is True
+    assert len(_Client.sent) == 1 and set(_files(_book(owner, game)).values()) == {"completed"}
+
+
+def test_a_chunk_that_cannot_be_removed_is_named_by_its_file(owner, tmp_path, monkeypatch):
+    import progress_actions
+
+    game = _game(tmp_path)
+    _run(owner, game)
+
+    def locked(*_args):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(progress_actions, "remove_chunk_segments_from_file", locked)
+    book = _book(owner, game)
+    plan = progress_actions.plan_retranslation(book, [_chunks(book, "Map001.json")[1]])
+    _kind, _title, message = progress_actions.retranslation_result_message(
+        progress_actions.apply_retranslation(book, plan))
+    assert "Map001.json chunk 2: response_Map001.html (in use)" in message and "Section" not in message
+
+
 def test_a_game_translated_before_is_listed_from_its_strings(owner, tmp_path):
     game = _game(tmp_path)
     _run(owner, game)
