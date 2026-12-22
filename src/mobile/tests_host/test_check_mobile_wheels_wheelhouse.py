@@ -31,6 +31,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import types
 import tarfile
 import zipfile
 from pathlib import Path
