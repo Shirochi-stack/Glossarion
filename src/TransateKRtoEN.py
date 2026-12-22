@@ -6745,8 +6745,6 @@ class ProgressManager:
                 if (
                     status_l
                     in ("completed", "completed_empty", "completed_image_only")
-                    and final_subtitle
-                    and os.path.isfile(final_subtitle)
                     and not hash_matches
                 ):
                     return True, None, None

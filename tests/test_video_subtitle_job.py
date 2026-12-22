@@ -1,0 +1,407 @@
+"""Video and audio inputs: the questions and names (cases shared with Rust), the job's record and output, and whole runs
+through ``_translation_worker`` with a fake media backend and a fake server for transcription and translation."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+import subtitle_settings as ss  # noqa: E402
+import transcription_core as tc  # noqa: E402
+import video_media as vm  # noqa: E402
+import video_subtitle_job as vj  # noqa: E402
+
+CASES = json.loads((ROOT / "tests/fixtures/video_job_cases.json").read_text("utf-8"))
+
+
+def info_of(case):
+    counts, streams = {}, []
+    for row in case["streams"]:
+        position = counts[row["kind"]] = counts.get(row["kind"], -1) + 1
+        streams.append(vm.Stream(index=row["index"], position=position, kind=row["kind"], codec=row["codec"],
+                                 language=row["language"], title=row["title"], flags=tuple(row["flags"])))
+    return vm.MediaInfo(path=case["path"], streams=streams)
+
+
+def videos_of(case):
+    return [(info_of(video), [vm.SubtitleSource(codec=row["codec"], language=row["language"], path=row["path"],
+                                                default=row.get("default", False)) for row in video["sidecars"]])
+            for video in case["videos"]]
+
+
+# ---- the shared cases ---------------------------------------------------------------------------------------------
+
+def test_tags_and_lyrics():
+    assert [vj.language_tag(case["name"]) for case in CASES["tags"]] == [case["tag"] for case in CASES["tags"]]
+    for case in CASES["lyrics"]:
+        assert vj.lyrics_to_srt(case["text"], case["extension"]) == case["srt"]
+
+
+def test_settings():
+    for case in CASES["settings"]:
+        assert ss.load(case["config"]).__dict__ == case["settings"]
+
+
+@pytest.mark.parametrize("case", CASES["sources"], ids=range(len(CASES["sources"])))
+def test_the_source_question(case):
+    settings, videos = ss.load(case["config"]), videos_of(case)
+    assert [ss.automatic_choice(info, files, settings).record() for info, files in videos] == case["automatic"]
+    at, question = ss.source_question(videos, settings)
+    assert at == case["at"] and (question is None) == ("question" not in case)
+    if question is not None:
+        wanted = case["question"]
+        assert [{"label": row.label, "choice": row.choice and row.choice.record()} for row in question.rows] == wanted["rows"]
+        assert question.selected.record() == wanted["selected"] and question.name == wanted["name"]
+        assert (question.others, question.other_language) == (wanted["others"], wanted["other_language"])
+        assert [list(row) for row in question.other_languages] == wanted["other_languages"]
+
+
+def test_the_options_question_and_the_saved_answers():
+    for case in CASES["options"]:
+        question = ss.options_question(case["config"], ss.load(case["config"]), case["transcribe"])
+        assert {"api_entry": question.api_entry, "backend": question.backend, "output_mode": question.output_mode,
+                "audio_language": question.audio_language, "backends": [list(row) for row in question.backends],
+                "ticked": [name for name, on in question.languages if on], "count": len(question.languages),
+                "first": [name for name, _on in question.languages][:4]} == {
+                    key: value for key, value in case.items() if key not in ("config", "transcribe")}
+    for case in CASES["answers"]:
+        source = case["source"] and ss.SourceAnswer(ss.SourceChoice.from_record(case["source"]["choice"]),
+                                                    case["source"]["other_language"], case["source"]["dont_ask"])
+        settings, changed = ss.answered(ss.load({}), source, ss.OptionsAnswer(**case["options"]), case["transcribe"])
+        assert changed == case["changed"]
+        assert ss.load(changed) == ss.VideoSettings(**{**settings.__dict__, "backend": ss.load(changed).backend})
+
+
+def test_asking():
+    videos = videos_of(CASES["sources"][4])   # three videos; the second and third have subtitles
+    asked = []
+
+    def answer(question):
+        asked.append(question)
+        if isinstance(question, ss.SourceQuestion):
+            return ss.SourceAnswer(ss.TRANSCRIBE, "en")
+        return ss.OptionsAnswer("local", "ja", "files", ["Korean"], dont_ask=True)
+
+    try:
+        vj.set_question(answer)
+        settings, choices, changed = vj.ask({}, videos)
+        assert [type(q).__name__ for q in asked] == ["SourceQuestion", "OptionsQuestion"] and asked[1].transcribe
+        assert [choice.kind for choice in choices] == ["transcribe", "transcribe", "track"]   # each by its own subtitles
+        assert settings.languages == ["Korean"] and changed["video_subtitle_ask_again"] is False
+        vj.set_question(lambda question: None)
+        assert vj.ask({}, videos) is None
+        assert vj.ask({"video_subtitle_ask_again": False}, videos)[1][1].kind == "file"   # not asked: the saved rule
+    finally:
+        vj.set_question(None)
+    assert vj.ask({"video_subtitle_source": "transcribe"}, videos)[2] == {}
+
+
+# ---- the record, transcription and output without a run -----------------------------------------------------------
+
+class FakeMedia(vm.MediaBackend):
+    """Reads the "video" as JSON (streams, seconds, silences) and writes the output as JSON (its tracks)."""
+
+    def available(self):
+        return True
+
+    def probe(self, path, cancel=None):
+        return info_of({"path": path, **json.loads(Path(path).read_text("utf-8"))})
+
+    def extract_subtitle(self, path, stream, extension, out, cancel=None):
+        Path(out).write_text("1\n00:00:01,000 --> 00:00:03,000\n안녕 친구\n", "utf-8")
+
+    def extract_audio(self, path, stream, out, cancel=None):
+        with wave.open(out, "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(100)   # small files: only the length counts here
+            target.writeframes(b"\0\0" * 100 * json.loads(Path(path).read_text("utf-8")).get("seconds", 20))
+
+    def detect_silences(self, path, noise_db, min_seconds, cancel=None):
+        return [(8.0, 9.0)]
+
+    def mux(self, info, tracks, out, container="same", fonts=(), cancel=None):
+        rows = [[track.language, Path(track.path).read_text("utf-8")] for track in tracks]
+        Path(out).write_text(json.dumps(rows, ensure_ascii=False), "utf-8")
+        return []
+
+
+VIDEO = {"streams": [{"index": 0, "kind": "video", "codec": "h264", "language": "", "title": "", "flags": []},
+                     {"index": 1, "kind": "audio", "codec": "aac", "language": "ko", "title": "", "flags": []}]}
+WITH_TRACK = {"streams": VIDEO["streams"] + [
+    {"index": 2, "kind": "subtitle", "codec": "subrip", "language": "ko", "title": "", "flags": []}]}
+
+
+@pytest.fixture
+def media(monkeypatch):
+    monkeypatch.setattr(vm, "BACKENDS", [FakeMedia()])
+    monkeypatch.setattr(vm, "seconds_that_fit", lambda max_bytes: float(max_bytes))
+
+
+def video(folder, name="ep01.mkv", content=VIDEO):
+    path = folder / name
+    path.write_text(json.dumps(content), "utf-8")
+    return str(path)
+
+
+def test_parts_are_kept_and_only_the_missing_ones_sent(media, tmp_path):
+    path, folder = video(tmp_path), str(tmp_path / "out")
+    settings = ss.VideoSettings(source_language="ko", languages=["English", "Korean"])
+    info, sent, broken = vm.probe(path), [], [2]
+
+    def send(wav):
+        number = int(re.search(r"part_(\d+)", wav).group(1))
+        sent.append(number)
+        if number in broken:
+            raise vm.MediaError("HTTP 500")
+        return [tc.Cue(0, 1000, f"line {number}")]
+
+    def prepare(max_seconds):
+        vj.begin(folder, path, ss.TRANSCRIBE, settings)
+        return vj.prepare_source(folder, info, [], None,
+                                 lambda: vj.transcribe_video(folder, info, "ko", send, max_seconds, log=lambda line: None))
+
+    with pytest.raises(vm.MediaError, match="1 of 2 audio parts could not be transcribed. Run again.*HTTP 500"):
+        prepare(12)
+    record = vj.load_record(folder)
+    assert [part["status"] for part in record["parts"]] == ["done", "failed"] and record["source"]["state"] == "failed"
+    assert [row["text"] for row in vj.stage_rows(folder, record)] == ["Failed", "Done", "Failed", "Pending", "Pending", "Pending"]
+    assert [row["label"] for row in vj.stage_rows(folder, record)][1] == "Audio part 1 · 0:00 to 0:08"
+    broken.clear()
+    sent.clear()
+    source = prepare(8)   # now with a service that takes shorter parts: the missing one is cut again
+    assert sent == [2, 3] and Path(source).name == "ep01.srt"
+    assert Path(source).read_text("utf-8").count("line") == 3
+    assert (tmp_path / "out/ep01.original.srt").exists()   # ep01.ko.srt is the Korean translation
+    assert not list((tmp_path / "out/source").glob("*.wav"))
+    record = vj.load_record(folder)
+    assert record["source"]["state"] == "transcribed" and record["source"]["language"] == "ko"
+    sent.clear()
+    assert prepare(8) == source and sent == []
+    # another language of the audio is another transcript; the languages start again
+    vj.change_record(folder, lambda r: r["languages"][0].update(status="done"))
+    settings.source_language = "ja"
+    vj.begin(folder, path, ss.TRANSCRIBE, settings)
+    record = vj.load_record(folder)
+    assert record["parts"] == [] and record["source"]["state"] == "pending"
+    assert record["languages"][0]["status"] == "done"   # until the new transcript is there and differs
+    settings.languages = ["Korean", "French"]
+    assert [entry["tag"] for entry in vj.begin(folder, path, ss.TRANSCRIBE, settings)["languages"]] == ["ko", "fr"]
+
+
+def test_no_speech_and_stopping(media, tmp_path):
+    path, folder = video(tmp_path), str(tmp_path / "out")
+    info = vm.probe(path)
+    vj.begin(folder, path, ss.TRANSCRIBE, ss.VideoSettings())
+    with pytest.raises(vm.MediaError, match="No speech was found in ep01.mkv"):
+        vj.transcribe_video(folder, info, "auto", lambda wav: [], 100, log=lambda line: None)
+    vj.change_record(folder, lambda record: record.update(parts=[]))
+    stop = threading.Event()
+
+    class Stopped(Exception):
+        error_type = "cancelled"
+
+    def send(wav):
+        stop.set()
+        raise Stopped("stopped")
+
+    with pytest.raises(vm.MediaCancelled):
+        vj.transcribe_video(folder, info, "auto", send, 12, cancel=stop, log=lambda line: None)
+    assert {part["status"] for part in vj.load_record(folder)["parts"]} == {"pending"}
+
+
+def test_the_output_step(media, tmp_path):
+    path, folder = video(tmp_path, content=WITH_TRACK), tmp_path / "out"
+    settings = ss.VideoSettings(languages=["English", "Chinese (Simplified)"])
+    vj.begin(str(folder), path, ss.SourceChoice("track", 2), settings)
+    assert Path(vj.prepare_source(str(folder), vm.probe(path), [])).read_text("utf-8").endswith("안녕 친구\n")
+    with pytest.raises(vm.MediaError, match="No language is finished"):
+        vj.write_output(str(folder), log=lambda line: None)
+    (folder / "ep01.en.lrc").write_text("[00:01.00]Hello", "utf-8")   # not a format a video holds
+    vj.change_record(str(folder), lambda r: r["languages"][0].update(status="done", file="ep01.en.lrc"))
+    written = vj.write_output(str(folder), log=lambda line: None)
+    assert Path(written).name == "ep01.translated.mkv"
+    assert json.loads(Path(written).read_text("utf-8")) == [["English", "1\n00:00:01,000 --> 00:00:08,000\nHello\n"]]
+    assert vj.load_record(str(folder))["output"]["status"] == "muxed"
+    assert sorted(p.name for p in (folder / "source").iterdir()) == ["ep01.srt"]
+    settings.output_mode = "files"
+    vj.begin(str(folder), path, ss.SourceChoice("track", 2), settings)
+    assert vj.load_record(str(folder))["output"]["status"] == "pending"
+    vj.write_output(str(folder), log=lambda line: None)
+    assert vj.stage_rows(str(folder), vj.load_record(str(folder)))[-1]["text"] == "Files written"
+
+
+# ---- whole runs ---------------------------------------------------------------------------------------------------
+
+class Server:
+    """Transcribes every part to two lines and "translates" by putting the target language in front."""
+
+    def __init__(self):
+        self.audio, self.chats, self.refuse = 0, [], 0
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                status = 200
+                if self.path.endswith("/audio/transcriptions"):
+                    test.audio += 1
+                    if test.refuse:
+                        test.refuse -= 1
+                        status, data = 400, {"error": {"message": "bad audio"}}
+                    else:
+                        data = {"segments": [{"start": 1, "end": 2, "text": f"안녕 {test.audio}"},
+                                             {"start": 3, "end": 4, "text": "친구"}]}
+                else:
+                    messages = json.loads(body)["messages"]
+                    texts = [m["content"] if isinstance(m["content"], str)
+                             else "".join(p.get("text", "") for p in m["content"]) for m in messages]
+                    language = "KO" if "Korean" in "".join(texts[:-1]) else "EN"
+                    test.chats.append(texts)
+                    found = re.search(r"\[\s*\{.*\}\s*\]", texts[-1], re.S)
+                    rows = json.loads(found.group(0)) if found else []
+                    text = json.dumps([{"id": row["id"], "target": f"{language} {row['source']}"} for row in rows],
+                                      ensure_ascii=False)
+                    data = {"id": "x", "object": "chat.completion", "model": "m", "created": 1,
+                            "choices": [{"index": 0, "finish_reason": "stop",
+                                         "message": {"role": "assistant", "content": text}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+                raw = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{server.server_port}/v1"
+
+
+def _drive(work):
+    """Child process: several runs of one selection, written to results.json."""
+    work.mkdir(parents=True, exist_ok=True)
+    os.chdir(work)
+    vm.BACKENDS = [FakeMedia()]
+    vm.seconds_that_fit = lambda max_bytes: 12.0
+    server = Server()
+    os.environ.update({"GLOSSARION_HTTP_LOG": "0", "OUTPUT_DIRECTORY": str(work / "outputs"), "OPENAI_API_KEY": "sk-test",
+                       "OPENAI_CUSTOM_BASE_URL": server.url, "USE_CUSTOM_OPENAI_ENDPOINT": "1"})
+    from headless_owner import HeadlessOwner
+
+    logs, results = [], []
+
+    class Host:
+        def log(self, message): logs.append(str(message))
+        def emit(self, *args, **kwargs): pass
+        def ask(self, *args, **kwargs): return None
+        def stop_requested(self): return False
+
+    glossary = work / "names_glossary.csv"
+    glossary.write_text("type,raw_name,translated_name,gender\ncharacter,친구,Chingu,Male\n", "utf-8")
+    config = {"batch_translation": True, "batch_size": 3, "delay": 0.0, "max_output_tokens": 65536, "output_mode": "vision",
+              "output_directory": str(work / "outputs"), "use_custom_openai_endpoint": True, "openai_base_url": server.url,
+              "auto_glossary_mode": "off", "enable_auto_glossary": False, "contextual": False, "retry_truncated": False,
+              "enable_streaming": False, "output_language": "English",
+              "video_subtitle_ask_again": False, "video_subtitle_source": "existing", "video_transcribe_backend": "api",
+              "video_output_languages": ["English", "Korean"], "use_transcription_keys": True,
+              "transcription_keys": [{"api_key": "sk-t", "model": "whisper", "use_individual_endpoint": True,
+                                      "azure_endpoint": server.url, "enabled": True}]}
+    owner = HeadlessOwner(config, host=Host(), api_key="sk-test", model="gpt-4o-mini")
+    speech, track = video(work), video(work, "ep02.mp4", WITH_TRACK)
+    (work / "ep03.txt").write_text("not a video", "utf-8")
+    files = [speech, track]
+
+    def run(name, stop_at=""):
+        logs.clear()
+        before = server.audio, len(server.chats)
+        request = owner._prepare_translation_run(list(files))
+        owner.batch_translation_var, owner.batch_size_var = True, 3
+        owner.manual_glossary_path, owner.manual_glossary_manually_loaded = str(glossary), True
+        process = owner._process_text_file
+
+        def process_file(path):
+            if owner._video_language["name"] == stop_at:
+                owner.stop_requested = True
+            return process(path)
+
+        owner._process_text_file = process_file
+        result = owner._translation_worker(request)
+        del owner._process_text_file
+        found = {}
+        for path in sorted((work / "outputs").glob("*/*.*")):
+            if path.suffix != ".json":
+                found[path.relative_to(work / "outputs").as_posix()] = path.read_text("utf-8")
+        results.append({"name": name, "result": result, "audio": server.audio - before[0],
+                        "chats": server.chats[before[1]:], "files": found, "selected": list(owner.selected_files),
+                        "records": {n: vj.load_record(str(work / "outputs" / n)) for n in ("ep01", "ep02")},
+                        "mode": owner._active_translation_output_mode(), "logs": list(logs)})
+
+    server.refuse = 1
+    run("a part fails")
+    run("stopped before the second language", "Korean")
+    run("finished")
+    run("nothing left")
+    vj.retranslate_language(str(work / "outputs/ep02"), "ko", owner.config)
+    vj.retranscribe_parts(str(work / "outputs/ep01"), [1], owner.config)
+    run("again")
+    (work / "results.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+    os._exit(0)
+
+
+def test_whole_runs(tmp_path):
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "GLOSSARION_LIBRARY_DIR", "GLOSSARION_DATA_DIR"):
+        env[name] = str(tmp_path)
+    work = tmp_path / "work"
+    done = subprocess.run([sys.executable, __file__, str(work)], env=env, capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=600)
+    assert (work / "results.json").exists(), (done.stdout + done.stderr)[-3000:]
+    failed, stopped, finished, idle, again = json.loads((work / "results.json").read_text("utf-8"))
+    for run in (failed, stopped, finished, idle, again):   # the selection and the output mode are the user's again
+        assert [Path(path).name for path in run["selected"]] == ["ep01.mkv", "ep02.mp4"] and run["mode"] == "vision"
+
+    # one of two parts failed: that video waits, the other one is translated and written
+    assert failed["result"] is True and failed["audio"] == 2
+    assert [part["status"] for part in failed["records"]["ep01"]["parts"]].count("done") == 1
+    assert json.loads(failed["files"]["ep02/ep02.translated.mp4"]) == [
+        ["English", "1\n00:00:01,000 --> 00:00:03,000\nEN 안녕 친구\n"],
+        ["Korean", "1\n00:00:01,000 --> 00:00:03,000\nKO 안녕 친구\n"]]
+    assert all("Chingu" in "".join(chat) for chat in failed["chats"])   # both languages use the loaded glossary
+
+    # only the missing part is sent; Stop at the second language keeps the first
+    assert stopped["result"] is False and stopped["audio"] == 1
+    assert [entry["status"] for entry in stopped["records"]["ep01"]["languages"]] == ["done", "pending"]
+    assert "ep01/ep01.en.srt" in stopped["files"] and "ep01/ep01.translated.mkv" not in stopped["files"]
+
+    assert finished["result"] is True and finished["audio"] == 0
+    assert len(finished["chats"]) == 1 and "Korean" in finished["chats"][0][0]
+    tracks = json.loads(finished["files"]["ep01/ep01.translated.mkv"])
+    assert [language for language, _text in tracks] == ["English", "Korean"]
+    assert tracks[0][1].count("EN 안녕") == 2 and "00:00:09,500 --> 00:00:10,500" in tracks[0][1]
+    assert finished["files"]["ep01/ep01.original.srt"].count("친구") == 2
+
+    assert idle["result"] is True and idle["audio"] == 0 and idle["chats"] == []
+
+    assert again["result"] is True and again["audio"] == 1
+    assert len(again["chats"]) == 3   # both languages of the changed transcript, one of the other video
+    assert [entry["status"] for entry in again["records"]["ep01"]["languages"]] == ["done", "done"]
+
+
+if __name__ == "__main__":
+    _drive(Path(sys.argv[1]))

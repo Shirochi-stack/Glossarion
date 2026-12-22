@@ -65,6 +65,7 @@ from PySide6.QtWidgets import (
 
 import instance_plan
 import instance_worker
+from video_subtitle_job import selected_inputs
 
 __all__ = [
     "ALL_INSTANCES",
@@ -323,7 +324,7 @@ def user_selection(gui):
     files (its run reads and renames that list); every file of the run is the user's selection
     then, instance 1's inputs under the names its run gave them. Otherwise, and for the QA scan
     instance 1's run asks for, ``gui.selected_files`` itself."""
-    current = list(getattr(gui, "selected_files", None) or [])
+    current = selected_inputs(gui)
     run = getattr(gui, "_instance_run", None)
     if run is None or run.narrowed is None or run.own_scan:
         return current

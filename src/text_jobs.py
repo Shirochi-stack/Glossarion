@@ -426,6 +426,7 @@ class TextJobsMixin(JobHooksMixin):
                     self._apply_forced_streaming_environment()
                 if getattr(self, '_input_output_run_active', False):
                     self._apply_direct_text_runtime_environment()
+                self._apply_video_run_environment()
                 
                 # Re-export the exact live scope after the bulk environment
                 # update so every extraction/translation/multipass phase agrees.
