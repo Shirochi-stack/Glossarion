@@ -166,16 +166,19 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
   const [mode, setMode] = useState(question.output_mode);
   const [languages, setLanguages] = useState(question.languages);
   const [keysOpen, setKeysOpen] = useState(false);
-  const dragged = useRef<number | null>(null);
+  const dragged = useRef("");
   const picked = languages.filter(([, on]) => on).map(([name]) => name);
 
-  const move = (from: number, to: number) => {
-    if (from === to || to < 0 || to >= languages.length) return;
-    const next = [...languages];
-    next.splice(to, 0, ...next.splice(from, 1));
-    dragged.current = to;
-    setLanguages(next);
-  };
+  // `name` takes the place of `other` (drag events can come faster than the list is drawn again)
+  const move = (name: string, other: string | undefined) =>
+    setLanguages((rows) => {
+      const from = rows.findIndex((r) => r[0] === name);
+      const to = rows.findIndex((r) => r[0] === other);
+      if (from < 0 || to < 0 || from === to) return rows;
+      const next = [...rows];
+      next.splice(to, 0, ...next.splice(from, 1));
+      return next;
+    });
   const closeKeys = async () => {
     setKeysOpen(false);
     await useSettings.getState().flushNow();
@@ -236,18 +239,18 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
                 draggable
                 title={question.languages_tip}
                 onDragStart={(e) => {
-                  dragged.current = i;
+                  dragged.current = name;
                   if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
                 }}
                 onDragOver={(e) => {
                   e.preventDefault();
-                  if (dragged.current !== null) move(dragged.current, i);
+                  move(dragged.current, name);
                 }}
-                onDragEnd={() => (dragged.current = null)}
+                onDragEnd={() => (dragged.current = "")}
                 onKeyDown={(e) => {
                   if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
                   e.preventDefault();
-                  move(i, i + (e.key === "ArrowUp" ? -1 : 1));
+                  move(name, languages[i + (e.key === "ArrowUp" ? -1 : 1)]?.[0]);
                 }}
                 className="flex items-center gap-2 px-2.5 py-1 hover:bg-card-hover"
               >

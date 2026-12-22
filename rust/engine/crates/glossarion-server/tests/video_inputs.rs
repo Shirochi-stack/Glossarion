@@ -284,6 +284,15 @@ async fn videos_are_translated_into_every_language() {
     assert!(folder.join("ep01.translated.mkv").is_file() && folder.join("ep01.en.srt").is_file());
     assert!(calls(&mock).is_empty());
 
+    // a batch set back to pending on the language's page shows on the video's page too
+    let korean = page["stages"][4]["book_id"].as_str().unwrap();
+    c.post("/api/progress/reset", json!({"folder": korean, "keys": ["1"], "delete_files": true})).await;
+    let stages = c.stages(&id).await;
+    assert!(stages[3].starts_with("English = Done") && stages[4].starts_with("Korean = Pending"), "{stages:?}");
+    assert_eq!(c.wait(&c.job(again.clone()).await, "").await["state"], "done");
+    assert_eq!(calls(&mock), ["Korean true"]);
+    assert_eq!(c.get("/api/video/backends").await["backends"][1][1], "With an API key (Transcription Keys): my-whisper");
+
     // nothing is left to do
     assert_eq!(c.wait(&c.job(again).await, "").await["state"], "done");
     assert!(calls(&mock).is_empty());

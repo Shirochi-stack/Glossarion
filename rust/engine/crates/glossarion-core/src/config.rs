@@ -851,6 +851,22 @@ mod tests {
     }
 
     #[test]
+    fn a_videos_languages_stay_out_of_the_library_and_go_with_it() {
+        let db = Db::open_in_memory().unwrap();
+        for id in ["v", "v::en", "v::ko", "w::en"] {
+            let row = json!({"id": id, "title": id, "translated_title": null, "author": "", "source_path": "", "output_folder": "",
+                "cover_href": null, "accent": "", "total_chapters": 0, "completed_chapters": 0, "status": "pending",
+                "created_at": 0, "updated_at": 0});
+            db.upsert_book(&serde_json::from_value(row).unwrap()).unwrap();
+        }
+        let listed: Vec<String> = db.list_books().unwrap().into_iter().map(|b| b.id).collect();
+        assert_eq!(listed, ["v"]);
+        assert_eq!(db.language_books("v").unwrap(), ["v::en", "v::ko"]);
+        assert!(db.delete_book("v").unwrap());
+        assert!(db.get_book("v::en").unwrap().is_none() && db.get_book("w::en").unwrap().is_some());
+    }
+
+    #[test]
     fn balanced_glossary_prompt_is_saved_under_both_pyside6_keys() {
         let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
         let mut m = Map::new();
