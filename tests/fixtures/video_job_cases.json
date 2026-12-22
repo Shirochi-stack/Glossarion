@@ -44,6 +44,12 @@
     {"source": {"choice": {"kind": "track", "index": 3, "path": ""}, "other_language": "en", "dont_ask": true}, "options": {"backend": "local", "audio_language": "auto", "output_mode": "files", "languages": ["Korean", "English"], "dont_ask": false}, "transcribe": false, "changed": {"video_output_mode": "files", "video_output_languages": ["Korean", "English"], "video_subtitle_source": "existing", "video_subtitle_source_language": "en", "video_subtitle_ask_again": false}},
     {"source": {"choice": {"kind": "transcribe", "index": -1, "path": ""}, "other_language": "auto", "dont_ask": false}, "options": {"backend": "api", "audio_language": "ko", "output_mode": "mux", "languages": ["English"], "dont_ask": false}, "transcribe": true, "changed": {"video_output_mode": "mux", "video_output_languages": ["English"], "video_subtitle_source": "transcribe", "video_transcribe_backend": "api", "video_subtitle_source_language": "ko"}}
   ],
+  "output_again": [
+    {"before": ["English", "Korean"], "after": ["English", "Korean"], "status": "muxed"},
+    {"before": ["English", "Korean"], "after": ["Korean", "English"], "status": "pending"},
+    {"before": ["English", "Korean"], "after": ["Korean"], "status": "pending"},
+    {"before": ["English"], "after": ["English", "Korean"], "status": "pending"}
+  ],
   "lyrics": [
     {"extension": ".lrc", "text": "[ti:Song]\n[offset:+500]\n[00:01.00]Hello\n[00:03.5][00:20.25]Again\n[00:05.00]\n", "srt": "1\n00:00:00,500 --> 00:00:03,000\nHello\n\n2\n00:00:03,000 --> 00:00:04,500\nAgain\n\n3\n00:00:19,750 --> 00:00:26,750\nAgain\n"},
     {"extension": ".sbv", "text": "0:00:01.000,0:00:03.000\nHello\nyou\n\n0:01:01.500,0:01:03.000\nBye\n", "srt": "1\n00:00:01,000 --> 00:00:03,000\nHello\nyou\n\n2\n00:01:01,500 --> 00:01:03,000\nBye\n"}

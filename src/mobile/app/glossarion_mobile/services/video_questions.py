@@ -162,8 +162,9 @@ class VideoQuestions(KoboldConfirm):
                                run_spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER))
         dont_ask = self._dont_ask()
         body.append(dont_ask)
-        return body, lambda: ss.SourceAnswer(rows[int(group.value)][0], (others.value if others else None) or "auto",
-                                             bool(dont_ask.value)), lambda: ""
+        return body, lambda: ss.SourceAnswer(
+            rows[int(group.value)][0], (others.value if others else question.other_language) or "auto",
+            bool(dont_ask.value)), lambda: ""
 
     def _options(self, question: Any) -> tuple:
         import flet as ft

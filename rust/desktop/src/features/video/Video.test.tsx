@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Api, JobInfo, VideoOptionsQuestion, VideoProgress, VideoSourceQuestion } from "../../lib/api";
 import { isVideoOrAudio } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { ProgressWorkspace } from "../progress/ProgressWorkspace";
+import { TranslateWorkspace } from "../translate/TranslateWorkspace";
 import { VideoQuestions } from "./VideoQuestions";
 
 const source: VideoSourceQuestion = {
@@ -33,6 +34,8 @@ const options: VideoOptionsQuestion = {
   backend_text: "How should the audio be transcribed?",
   backends: [["local", "On this computer"], ["api", "With an API key (Transcription Keys): no API entry yet"]],
   backend: "local",
+  api_entry: "",
+  no_api_entry: "Transcription Keys has no enabled API entry.",
   keys: "🔑 Transcription Keys",
   audio_language_text: "Audio language:",
   audio_languages: [["auto", "Auto-detect"], ["ja", "Japanese"]],
@@ -51,7 +54,7 @@ const waiting = (question: object) => ({ id: "j1", kind: "translate", state: "wa
 
 function ask(question: object) {
   const answerJob = vi.fn(async (_id: string, _answer: unknown) => ({ ok: true }));
-  const videoBackends = vi.fn(async () => ({ backends: [["local", "On this computer"], ["api", "With an API key: groq/whisper"]] }));
+  const videoBackends = vi.fn(async () => ({ backends: [["local", "On this computer"], ["api", "With an API key: groq/whisper"]], api_entry: "groq/whisper" }));
   const keyPools = vi.fn(async () => ({ pools: [] }));
   const providers = vi.fn(async () => ({ providers: [] }));
   useWorkspace.setState({ api: { answerJob, videoBackends, keyPools, providers } as unknown as Api, currentJob: waiting(question) });
@@ -88,7 +91,7 @@ describe("Video questions", () => {
   it("asks for the service, the output and the languages in order", async () => {
     const answerJob = ask(options);
     const list = screen.getByRole("list", { name: "Translate into:" });
-    const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+    const start = screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement;
     fireEvent.click(within(list).getByRole("checkbox", { name: "English" }));
     expect(screen.getByText("Tick at least one language.")).toBeTruthy();
     expect(start.disabled).toBe(true);
@@ -100,7 +103,14 @@ describe("Video questions", () => {
     fireEvent.dragEnd(rows()[0]);
     expect(rows().map((r) => r.textContent)).toEqual(["French", "English", "Korean"]);
     fireEvent.click(screen.getByRole("radio", { name: "Subtitle files only" }));
+    // no API entry yet: said here, not after the start
     fireEvent.click(screen.getByRole("radio", { name: /With an API key/ }));
+    expect(screen.getByText("Transcription Keys has no enabled API entry.")).toBeTruthy();
+    expect(start.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "🔑 Transcription Keys" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Back" }));
+    await waitFor(() => expect(start.disabled).toBe(false));
+    expect(screen.queryByText("Transcription Keys has no enabled API entry.")).toBeNull();
     fireEvent.click(start);
     expect(answerJob).toHaveBeenCalledWith("j1", {
       backend: "api", audio_language: "auto", output_mode: "files", languages: ["French", "English"], dont_ask: false,
@@ -115,9 +125,63 @@ describe("Video questions", () => {
     expect(screen.getByRole("dialog", { name: "Video translation" })).toBeTruthy();
   });
 
-  it("leaves the glossary review to its own banner", () => {
-    ask({ type: "glossary_review", path: "/g.csv" });
+});
+
+describe("A waiting run's question from the engine", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** The store on a fake socket with a running job; delivers the frames the engine sends for a question. */
+  async function connected() {
+    let socket: { onmessage?: (event: { data: string }) => void } = {};
+    const told: string[] = [];
+    class FakeSocket {
+      constructor() {
+        socket = this as typeof socket;
+      }
+      close() {}
+    }
+    class FakeNotification {
+      static permission = "granted";
+      constructor(title: string) {
+        told.push(title);
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("Notification", FakeNotification);
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new Error("offline"))));
+    await useWorkspace.getState().initWorkspace();
+    const answerJob = vi.fn(async (_id: string, _answer: unknown) => ({ ok: true }));
+    useWorkspace.setState({ api: { answerJob } as unknown as Api, currentJob: { ...waiting({}), state: "running", question: null } });
+    const send = (question: object) => {
+      const job = { ...waiting(question), inputs: [], outputs: [], progress: {} };
+      for (const [kind, data] of [["state", { state: "waiting", job }], ["question", { ...question, book_id: "b" }]]) {
+        act(() => socket.onmessage?.({ data: JSON.stringify({ kind, data }) }));
+      }
+    };
+    return { answerJob, send, told };
+  }
+
+  it("shows the glossary review's buttons on the Translate page", async () => {
+    const { answerJob, send, told } = await connected();
+    render(<TranslateWorkspace />);
+    render(<VideoQuestions />);
+    // runner.rs, the glossary review gate
+    send({ kind: "glossary_review", book_id: "b", terms: 2, path: "/out/glossary.csv", message: "Extracted 2 glossary terms." });
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("/out/glossary.csv")).toBeTruthy();
+    expect(told).toEqual(["Glossarion — Review Required"]);
+    fireEvent.click(screen.getByRole("button", { name: "Approve & Continue" }));
+    expect(answerJob).toHaveBeenCalledWith("j1", true);
+  });
+
+  it("shows a video question as a dialog, without the glossary review's buttons", async () => {
+    const { send, told } = await connected();
+    render(<TranslateWorkspace />);
+    render(<VideoQuestions />);
+    send(options);
+    expect(screen.getByRole("dialog", { name: "Video translation" })).toBeTruthy();
+    expect(screen.queryByText("Glossary extraction ready for review")).toBeNull();
+    expect(told).toEqual(["Glossarion — Video translation"]);
   });
 });
 

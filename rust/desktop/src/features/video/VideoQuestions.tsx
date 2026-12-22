@@ -45,8 +45,8 @@ export function VideoQuestions() {
   return null;
 }
 
-function Dialog({ title, text, dontAsk, ok, onOk, onClose, error, children }: {
-  title: string; text?: string; dontAsk: string; ok: string; error?: string;
+function Dialog({ title, text, dontAsk, onOk, onClose, error, children }: {
+  title: string; text?: string; dontAsk: string; error?: string;
   onOk: (dontAsk: boolean) => void; onClose: () => void; children: React.ReactNode;
 }) {
   const [remember, setRemember] = useState(false);
@@ -87,7 +87,7 @@ function Dialog({ title, text, dontAsk, ok, onOk, onClose, error, children }: {
           onClick={() => onOk(remember)}
           className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
         >
-          {ok}
+          Continue
         </button>
       </div>
     </Modal>
@@ -126,7 +126,6 @@ function SourceDialog({ question, onAnswer }: { question: VideoSourceQuestion; o
       title={question.title}
       text={question.text}
       dontAsk={question.dont_ask}
-      ok="Continue"
       onClose={() => onAnswer(null)}
       onOk={(dont_ask) => onAnswer({ choice, other_language: language, dont_ask })}
     >
@@ -161,6 +160,7 @@ function SourceDialog({ question, onAnswer }: { question: VideoSourceQuestion; o
 function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion; onAnswer: (value: unknown) => void }) {
   const api = useWorkspace((s) => s.api);
   const [backends, setBackends] = useState(question.backends);
+  const [apiEntry, setApiEntry] = useState(question.api_entry);
   const [backend, setBackend] = useState(question.backend);
   const [audio, setAudio] = useState(question.audio_language);
   const [mode, setMode] = useState(question.output_mode);
@@ -168,6 +168,7 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
   const [keysOpen, setKeysOpen] = useState(false);
   const dragged = useRef("");
   const picked = languages.filter(([, on]) => on).map(([name]) => name);
+  const noEntry = question.transcribe && backend === "api" && !apiEntry;
 
   // `name` takes the place of `other` (drag events can come faster than the list is drawn again)
   const move = (name: string, other: string | undefined) =>
@@ -182,7 +183,13 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
   const closeKeys = async () => {
     setKeysOpen(false);
     await useSettings.getState().flushNow();
-    void api?.videoBackends().then((r) => setBackends(r.backends)).catch(() => {});
+    void api
+      ?.videoBackends()
+      .then((r) => {
+        setBackends(r.backends);
+        setApiEntry(r.api_entry);
+      })
+      .catch(() => {});
   };
 
   return (
@@ -190,8 +197,7 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
       <Dialog
         title={question.title}
         dontAsk={question.dont_ask}
-        ok="Start"
-        error={picked.length ? "" : question.no_language}
+        error={!picked.length ? question.no_language : noEntry ? question.no_api_entry : ""}
         onClose={() => (keysOpen ? void closeKeys() : onAnswer(null))}
         onOk={(dont_ask) => onAnswer({ backend, audio_language: audio, output_mode: mode, languages: picked, dont_ask })}
       >

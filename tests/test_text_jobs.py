@@ -251,6 +251,9 @@ def test_extract_glossary_is_moved_verbatim(legacy_tg):
         ],
         insert_before=[
             ("os.environ.update(env_updates)",
+             # 2026-12-22: a video's glossary is in the first of its languages (video_subtitle_job)
+             "env_updates['GLOSSARY_TARGET_LANGUAGE'] = (self._video_glossary_language(file_path) "
+             "or env_updates['GLOSSARY_TARGET_LANGUAGE'])\n"
              "config_file = CONFIG_FILE\n"
              "if key_scope() is not None:\n"
              "    config_file = os.environ.get('CONFIG_FILE') or config_file\n"

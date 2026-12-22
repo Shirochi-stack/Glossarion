@@ -110,6 +110,7 @@ class SourceDialog(_Question):
         self.heading(question.text)
         self.choices = self.radios([(row.choice, row.label) for row in question.rows]
                                    + [(ss.TRANSCRIBE, ss.SOURCE_TRANSCRIBE)], question.selected)
+        self.question = question
         self.others: Optional[QComboBox] = None
         if question.others:
             self.box.addSpacing(8)
@@ -123,7 +124,8 @@ class SourceDialog(_Question):
         self.finish()
 
     def answer(self) -> ss.SourceAnswer:
-        return ss.SourceAnswer(self.choices.checkedButton().choice, self.others.currentData() if self.others else "auto",
+        return ss.SourceAnswer(self.choices.checkedButton().choice,
+                               self.others.currentData() if self.others else self.question.other_language,
                                self.dont_ask.isChecked())
 
 

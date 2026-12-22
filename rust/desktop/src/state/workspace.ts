@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import {
   Api,
+  isVideoQuestion,
   type BookCard,
   type GlossarySummary,
   type JobInfo,
@@ -608,7 +609,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
                     currentJob: {
                       ...s.currentJob,
                       state: "waiting",
-                      question: data.kind
+                      question: isVideoQuestion(data)
                         ? s.currentJob.question ?? data
                         : {
                             type: typeof data.type === "string" ? data.type : "glossary_review",
@@ -619,7 +620,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
                 : {},
             );
             if (!frame.replayed) {
-              if (data.kind) void notifyOS(`Glossarion — ${String(data.title)}`, "The translation waits for your answer.");
+              if (isVideoQuestion(data)) void notifyOS(`Glossarion — ${String(data.title)}`, "The translation waits for your answer.");
               else void notifyOS("Glossarion — Review Required", "Glossary extraction finished and is waiting for your approval.");
             }
           } else if (frame.kind === "result") {

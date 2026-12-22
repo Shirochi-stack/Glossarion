@@ -194,7 +194,7 @@ export interface JobInfo {
   created: number;
   started: number | null;
   finished: number | null;
-  /** What a "waiting" job asks: the glossary review (`path`), or about its videos (`kind`). */
+  /** What a "waiting" job asks: about its videos (`isVideoQuestion`), or the glossary review (`path`). */
   question: ({ type?: string; path?: string; kind?: string } & Record<string, unknown>) | null;
 }
 
@@ -2017,7 +2017,7 @@ export class Api {
 
   /** A video's page of the Progress manager (engine video_routes.rs). */
   videoProgress = (book: string) => this.request<VideoProgress>(`/api/video/progress?book=${encodeURIComponent(book)}`);
-  videoBackends = () => this.request<{ backends: Array<[string, string]> }>("/api/video/backends");
+  videoBackends = () => this.request<{ backends: Array<[string, string]>; api_entry: string }>("/api/video/backends");
   retranslateVideo = (book: string, tag: string) =>
     this.request<{ ok: boolean }>("/api/video/retranslate", { method: "POST", body: JSON.stringify({ book, tag }) });
   retranscribeVideo = (book: string, parts: number[]) =>
@@ -2315,6 +2315,9 @@ export interface VideoOptionsQuestion {
   backend_text: string;
   backends: Array<[string, string]>;
   backend: string;
+  /** The API entry a transcription uses, "" for none; `no_api_entry`: what to say then. */
+  api_entry: string;
+  no_api_entry: string;
   keys: string;
   audio_language_text: string;
   audio_languages: Array<[string, string]>;
@@ -2327,6 +2330,11 @@ export interface VideoOptionsQuestion {
   no_language: string;
   languages: Array<[string, boolean]>;
   dont_ask: string;
+}
+
+/** A waiting job's question that VideoQuestions shows; any other one is the glossary review (kind "glossary_review"). */
+export function isVideoQuestion(question: { kind?: unknown } | null | undefined): boolean {
+  return question?.kind === "video_source" || question?.kind === "video_options";
 }
 
 /** A one-time download the engine asks about before it starts (engine download_confirm.rs). */

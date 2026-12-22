@@ -147,6 +147,18 @@ def test_a_run_asks_both_questions_from_its_thread():
             (await next_dialog(4)).actions[0].on_click()
             await asyncio.to_thread(worker.join, 5)
             assert answers[1] is None
+            # one video: no row for the others, so the saved language stays
+            worker = threading.Thread(target=lambda: answers.append(
+                vj.ask({"video_subtitle_source_language": "ja"}, [(info, [])])))
+            worker.start()
+            await next_dialog(5)
+            controls["video-source"].value = "2"
+            controls["proceed"]()
+            await next_dialog(6)
+            assert controls["video-audio-language"].value == "ja"
+            controls["proceed"]()
+            await asyncio.to_thread(worker.join, 5)
+            assert answers[2][2]["video_subtitle_source_language"] == "ja"
         finally:
             vj.set_question(None)
 

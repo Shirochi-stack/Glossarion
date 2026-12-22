@@ -690,6 +690,8 @@ class TextJobsMixin(JobHooksMixin):
                     # Keep going even if we can't set env for some reason
                     pass
 
+                env_updates['GLOSSARY_TARGET_LANGUAGE'] = (
+                    self._video_glossary_language(file_path) or env_updates['GLOSSARY_TARGET_LANGUAGE'])
                 config_file = CONFIG_FILE
                 if key_scope() is not None:
                     config_file = os.environ.get('CONFIG_FILE') or config_file

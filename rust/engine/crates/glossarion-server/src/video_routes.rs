@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use glossarion_core::db::BookRecord;
 use glossarion_translator::runner::{JobInfo, PipelineOptions};
-use glossarion_translator::video_job::{backend_choices, is_video_book};
+use glossarion_translator::video_job::{backend_choices, first_api_entry, is_video_book};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -49,7 +49,7 @@ async fn progress(State(st): State<AppState>, headers: HeaderMap, Query(q): Quer
 }
 
 async fn backends(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    answer(&st, &headers, || Ok(json!({"backends": backend_choices(&st.config)})))
+    answer(&st, &headers, || Ok(json!({"backends": backend_choices(&st.config), "api_entry": first_api_entry(&st.config)})))
 }
 
 async fn retranslate(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<BookRef>) -> Response {

@@ -66,8 +66,11 @@ def test_the_source_dialog():
     dialog.others.setCurrentIndex(dialog.others.findData("ja"))
     dialog.dont_ask.click()
     assert dialog.answer() == ss.SourceAnswer(ss.TRANSCRIBE, "ja", True)
-    single = ss.source_question(videos_of(CASES["sources"][0]), ss.load({}))[1]
-    assert vd.SourceDialog(single, window()).others is None
+    # one video: the row is not there, so the saved language stays
+    saved = {"video_subtitle_source_language": "ja"}
+    single = ss.source_question(videos_of(CASES["sources"][0]), ss.load(saved))[1]
+    dialog = vd.SourceDialog(single, window())
+    assert dialog.others is None and dialog.answer().other_language == "ja"
 
 
 def test_the_options_dialog():

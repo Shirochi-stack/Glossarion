@@ -347,7 +347,7 @@ fn source_question(videos: &[Video], settings: &VideoSettings) -> Option<(usize,
 const DONT_ASK: &str = "Don't ask again (change it in Transcription Keys)";
 
 /// The first enabled API entry of the Transcription keys.
-fn first_api_entry(cfg: &ConfigStore) -> String {
+pub fn first_api_entry(cfg: &ConfigStore) -> String {
     let Ok(Some(Value::Array(keys))) = cfg.get(transcription::KEYS) else { return String::new() };
     keys.iter()
         .filter(|k| k.is_object() && !transcription::is_local_entry(k))
@@ -385,6 +385,8 @@ fn options_question(cfg: &ConfigStore, settings: &VideoSettings, transcribe: boo
         "transcribe": transcribe,
         "backend_text": "How should the audio be transcribed?",
         "backends": backend_choices(cfg),
+        "api_entry": first_api_entry(cfg),
+        "no_api_entry": transcription::NO_API_KEYS,
         "backend": if settings.backend == "api" { "api" } else { "local" },
         "keys": "🔑 Transcription Keys",
         "audio_language_text": "Audio language:",
@@ -570,7 +572,8 @@ fn file_identity(path: &Path) -> Result<Value> {
 }
 
 /// The record a run starts with. The one of an earlier run is continued: its transcription and source are kept when
-/// the file and what to translate of it are the same, a language's status when the language is still wanted.
+/// the file and what to translate of it are the same, a language's status when the language is still wanted, the output
+/// when it would have the same tracks in the same order.
 fn begin(folder: &Path, video: &Path, choice: &SourceChoice, settings: &VideoSettings) -> Result<Value> {
     let identity = file_identity(video)?;
     let choice_record = json!(choice);
@@ -578,7 +581,9 @@ fn begin(folder: &Path, video: &Path, choice: &SourceChoice, settings: &VideoSet
         let source = record["source"].clone();
         let same = record["file"] == identity
             && source["choice"] == choice_record
-            && (!choice.transcribes() || text(&source, "asked_language") == settings.source_language);
+            && (!choice.transcribes() || text(&source, "asked_language") == settings.source_language)
+            // it was copied as it is
+            && (choice.kind != "file" || file_hash(Path::new(&choice.path)).is_ok_and(|h| h == text(&source, "hash")));
         if !same {
             record["source"] = json!({
                 "state": "pending", "choice": choice_record, "language": "", "asked_language": settings.source_language,
@@ -596,12 +601,14 @@ fn begin(folder: &Path, video: &Path, choice: &SourceChoice, settings: &VideoSet
                 languages.push(entry);
             }
         }
+        let tags = |languages: &[Value]| languages.iter().map(|e| text(e, "tag").to_string()).collect::<Vec<_>>();
+        let same_tracks = tags(rows(record, "languages")) == tags(&languages);
         record["version"] = json!(1);
         record["video"] = json!(video.to_string_lossy());
         record["file"] = identity;
         record["languages"] = json!(languages);
         let output = record["output"].clone();
-        if text(&output, "mode") != settings.output_mode || text(&output, "container") != settings.container {
+        if !same_tracks || text(&output, "mode") != settings.output_mode || text(&output, "container") != settings.container {
             record["output"] = json!({"status": "pending", "file": text(&output, "file")});
         }
         record["output"]["mode"] = json!(settings.output_mode);
@@ -1039,11 +1046,12 @@ fn as_new_terms(terms: Vec<glossarion_core::glossary::GlossaryTerm>) -> Vec<NewG
 }
 
 /// The settings one language of a video is translated with: this language, plain text output, and from the second
-/// language on no names of its own (all languages share the glossary the first one made).
-fn language_values(cfg: &ConfigStore, name: &str, first: bool) -> Map<String, Value> {
+/// language on no names of its own (all languages share the glossary the first one, `first`, made).
+fn language_values(cfg: &ConfigStore, name: &str, first: &str) -> Map<String, Value> {
     let mut values = Map::new();
     let mut set = |key: &str, value: Value| values.insert(key.to_string(), value);
     set("output_language", json!(name));
+    set("glossary_target_language", json!(first));
     set("qa_scanner_settings.target_language", json!(name.to_lowercase()));
     if let Ok(Some(Value::Object(mut qa))) = cfg.get("qa_scanner_settings") {
         qa.insert("target_language".into(), json!(name.to_lowercase()));
@@ -1056,7 +1064,7 @@ fn language_values(cfg: &ConfigStore, name: &str, first: bool) -> Map<String, Va
     for key in ["interactive_images_auto_after_translation", "translate_book_title", "auto_inject_book_title"] {
         set(key, json!(false));
     }
-    if !first {
+    if name != first {
         set("enable_unified_glossary", json!(false)); // it is kept per output language
         if glossarion_core::glossary_rules::auto_glossary_mode(cfg).is_some_and(|m| m.trim().eq_ignore_ascii_case("single_pass")) {
             set("auto_glossary_mode", json!("balanced")); // it would extract the names once more
@@ -1072,13 +1080,15 @@ impl JobEngine {
         let record = self.db.get_book(video_id).ok().flatten().and_then(|v| load_record(Path::new(&v.output_folder)));
         let languages = record.as_ref().map(|r| rows(r, "languages")).unwrap_or(&[]);
         match languages.iter().position(|e| text(e, "tag") == tag) {
-            Some(at) => self.for_language(text(&languages[at], "name"), at == 0),
+            Some(at) => self.for_language(languages, at),
             None => self.clone(),
         }
     }
 
-    fn for_language(&self, name: &str, first: bool) -> JobEngine {
+    /// This engine with the settings of language `at` of a record's `languages`.
+    fn for_language(&self, languages: &[Value], at: usize) -> JobEngine {
         let mut engine = self.clone();
+        let (name, first) = (text(&languages[at], "name"), text(&languages[0], "name"));
         engine.config = self.config.with_values(language_values(&self.config, name, first));
         engine
     }
@@ -1104,7 +1114,13 @@ impl JobEngine {
         }
         let (stop, _guard) = stop_token(cancel, soft_stop);
         self.update_job_phase(job_id, "Reading videos");
-        let tools = FfmpegTools::find(&self.data_dir).inspect_err(|e| logger(&self.bus, job_id, &videos[0].id)("error", format!("❌ {e}")))?;
+        let tools = match FfmpegTools::find(&self.data_dir) {
+            Ok(tools) => tools,
+            Err(e) => {
+                logger(&self.bus, job_id, &videos[0].id)("error", format!("❌ {e}"));
+                return Ok(Some((HashMap::new(), vec![e.to_string(); videos.len()]))); // the books go on
+            }
+        };
         let mut failed = Vec::new();
         let mut folders: HashMap<String, String> = HashMap::new();
         let mut found: Vec<(&BookRecord, VideoInput)> = Vec::new();
@@ -1471,7 +1487,8 @@ impl JobEngine {
             && self.progress.list_chapters(book_id).is_ok_and(|(_, rows)| !rows.is_empty() && rows.iter().all(|c| c.is_done()))
     }
 
-    /// Translate one prepared video into every wanted language, then write the output. False: something is missing.
+    /// Translate one prepared video into every wanted language, then write the output. A language that fails does not
+    /// stop the others; its error is returned at the end. False: something is missing.
     pub(crate) async fn run_video_book(
         &self,
         job_id: &str,
@@ -1490,7 +1507,7 @@ impl JobEngine {
         self.note_video(video, "in_progress", "");
         let record = load_record(folder).ok_or_else(|| anyhow!(NO_RECORD))?;
         let languages = rows(&record, "languages");
-        let (mut complete, mut translated) = (true, false);
+        let (mut complete, mut translated, mut error) = (true, false, None);
         for (number, entry) in languages.iter().enumerate() {
             if stopped() {
                 break;
@@ -1506,7 +1523,13 @@ impl JobEngine {
                 continue;
             }
             translated = true;
-            complete &= self.run_language(job_id, video, &book, number == 0, options, cancel, soft_stop, answers).await?;
+            match self.run_language(job_id, video, &book, options, cancel, soft_stop, answers).await {
+                Ok(done) => complete &= done,
+                Err(e) => {
+                    log("error", format!("❌ {name}: {e}"));
+                    error = error.or(Some(e));
+                }
+            }
         }
         if stopped() {
             self.note_video(video, "pending", "");
@@ -1524,18 +1547,21 @@ impl JobEngine {
             self.note_output(job_id, video, &record);
             return Ok(true);
         }
-        let written = self.finish_video(job_id, video, folder, Some(input.info.clone()), cancel, soft_stop).await?;
-        Ok(complete && written)
+        let written = self.finish_video(job_id, video, folder, Some(input.info.clone()), cancel, soft_stop).await;
+        match error {
+            Some(e) => Err(e),
+            None => Ok(written? && complete),
+        }
     }
 
-    /// One language: the normal subtitle run with the video's glossary, then its file beside the video's others.
+    /// One language: the normal subtitle run with the video's glossary, then its file beside the video's others. An
+    /// error is in the record too.
     #[allow(clippy::too_many_arguments)]
     async fn run_language(
         &self,
         job_id: &str,
         video: &BookRecord,
         book: &BookRecord,
-        first: bool,
         options: &PipelineOptions,
         cancel: &CancellationToken,
         soft_stop: &Arc<AtomicBool>,
@@ -1544,9 +1570,11 @@ impl JobEngine {
         let folder = PathBuf::from(&video.output_folder);
         let (_, tag) = language_book_parts(&book.id).ok_or_else(|| anyhow!(NO_RECORD))?;
         let record = change_language(&folder, tag, json!({"status": "in progress", "error": ""}))?;
-        let entry = language_entry(&record, tag).ok_or_else(|| anyhow!(NO_RECORD))?;
+        let languages = rows(&record, "languages");
+        let at = languages.iter().position(|e| text(e, "tag") == tag).ok_or_else(|| anyhow!(NO_RECORD))?;
+        let first = at == 0;
         let final_name = format!("{}.{tag}{}", stem_of(Path::new(&video.source_path)), extension_of(Path::new(&book.source_path)));
-        let engine = self.for_language(text(entry, "name"), first);
+        let engine = self.for_language(languages, at);
         let terms = as_new_terms(self.glossary.list(&video.id)?);
         if !terms.is_empty() {
             self.glossary.replace_all(&book.id, &terms)?;
@@ -1554,7 +1582,7 @@ impl JobEngine {
         }
         let mut options = PipelineOptions { auto_compile: Some(false), ..options.clone() };
         options.skip_glossary_extract |= !first;
-        let result = engine.run_pipeline_for_book(job_id, &book.id, &options, cancel, soft_stop, answers).await;
+        let mut result = engine.run_pipeline_for_book(job_id, &book.id, &options, cancel, soft_stop, answers).await;
         if cancel.is_cancelled() {
             let _ = self.progress.restore_in_progress_to_previous(&book.id);
         }
@@ -1570,13 +1598,19 @@ impl JobEngine {
             return Ok(false);
         }
         let missing = self.missing_batches(book)?;
+        if result.is_ok() && missing == 0 {
+            result = engine.make_language_file(job_id, book, &folder.join(&final_name), cancel).await;
+            if result.is_err() && cancel.is_cancelled() {
+                change_language(&folder, tag, json!({"status": "pending"}))?;
+                return Ok(false);
+            }
+        }
         let error = match &result {
             Err(e) => e.to_string(),
             Ok(()) if missing > 0 => format!("{missing} batch(es) could not be translated. Run again to send only those."),
             Ok(()) => String::new(),
         };
         if error.is_empty() {
-            engine.make_language_file(job_id, book, &folder.join(&final_name), cancel).await?;
             change_language(&folder, tag, json!({"status": "done", "file": final_name}))?;
         } else {
             change_language(&folder, tag, json!({"status": "failed", "error": error}))?;
@@ -1596,7 +1630,7 @@ impl JobEngine {
     /// Build the language's subtitle file from its batches (`self` has the language's settings).
     async fn make_language_file(&self, job_id: &str, book: &BookRecord, target: &Path, cancel: &CancellationToken) -> Result<()> {
         let made = self.compile_book_output_inline(job_id, book, cancel, false).await?;
-        std::fs::rename(&made, target).with_context(|| target.display().to_string())?;
+        std::fs::rename(&made, target).map_err(|e| anyhow!("{}: {e}", target.display()))?;
         self.push_job_output(job_id, target.to_string_lossy().into_owned());
         Ok(())
     }
@@ -1658,9 +1692,7 @@ impl JobEngine {
         answers: &AnswerSlot,
     ) -> Result<bool> {
         let (video, folder, _) = self.video_of(&book.id)?;
-        let record = load_record(&folder).ok_or_else(|| anyhow!(NO_RECORD))?;
-        let first = rows(&record, "languages").first().is_some_and(|e| book.id.ends_with(&format!("{LANGUAGE_BOOK_MARK}{}", text(e, "tag"))));
-        let done = self.run_language(job_id, &video, book, first, options, cancel, soft_stop, answers).await?;
+        let done = self.run_language(job_id, &video, book, options, cancel, soft_stop, answers).await?;
         if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
             return Ok(false);
         }
@@ -1814,7 +1846,7 @@ impl JobEngine {
                         continue;
                     };
                     if engine.missing_batches(&book)? == 0 {
-                        let language = engine.for_language(text(entry, "name"), number == 0);
+                        let language = engine.for_language(rows(&record, "languages"), number);
                         language.make_language_file(&job_id, &book, &folder.join(file), &cancel).await?;
                     }
                 }
@@ -1931,7 +1963,7 @@ mod tests {
             let cfg = config(&case["config"]);
             let transcribe = case["transcribe"].as_bool().unwrap();
             let question = options_question(&cfg, &VideoSettings::load(&cfg), transcribe);
-            for key in ["transcribe", "backend", "backends", "audio_language", "output_mode"] {
+            for key in ["transcribe", "backend", "backends", "api_entry", "audio_language", "output_mode"] {
                 assert_eq!(question[key], case[key], "{key}");
             }
             let languages = rows(&question, "languages");
@@ -1948,6 +1980,63 @@ mod tests {
             assert_eq!(loaded, VideoSettings { backend: loaded.backend.clone(), ..result });
         }
         assert!(source_answer(&Value::Null).is_none() && options_answer(&json!(false)).is_none());
+    }
+
+    #[test]
+    fn other_tracks_or_another_order_is_another_output() {
+        for case in rows(&cases(), "output_again") {
+            let tmp = tempfile::tempdir().unwrap();
+            let (video, folder) = (tmp.path().join("ep01.mkv"), tmp.path().join("out"));
+            std::fs::write(&video, "video").unwrap();
+            let start = |key: &str| {
+                let settings = VideoSettings::load(&config(&json!({"video_output_languages": case[key]})));
+                begin(&folder, &video, &SourceChoice::transcribe(), &settings).unwrap()
+            };
+            start("before");
+            change_record(&folder, |r| {
+                r["output"]["status"] = json!("muxed");
+                r["output"]["file"] = json!("ep01.translated.mkv");
+            })
+            .unwrap();
+            let output = &start("after")["output"];
+            assert_eq!((text(output, "status"), text(output, "file")), (text(case, "status"), "ep01.translated.mkv"), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_edited_file_beside_the_video_is_a_new_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (video, folder, beside) = (tmp.path().join("ep01.mkv"), tmp.path().join("out"), tmp.path().join("ep01.ja.srt"));
+        std::fs::write(&video, "video").unwrap();
+        let info = MediaInfo { path: video.clone(), duration: 20.0, streams: vec![] };
+        let settings = VideoSettings::load(&config(&json!({})));
+        let choice = SourceChoice { kind: "file".into(), index: -1, path: beside.to_string_lossy().into_owned() };
+        let tools = FfmpegTools { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into() }; // not used for a file
+        let prepare = |words: &str| {
+            std::fs::write(&beside, format!("1\n00:00:01,000 --> 00:00:03,000\n{words}\n")).unwrap();
+            let record = begin(&folder, &video, &choice, &settings).unwrap();
+            let ready = ready_source(&folder, &record);
+            let made = ready.is_none();
+            let path = ready.unwrap_or_else(|| {
+                existing_source(&folder, &info, &video_media::find_sidecars(&video), &choice, &tools, &CancellationToken::new()).unwrap()
+            });
+            assert!(std::fs::read_to_string(path).unwrap().contains(words));
+            (made, text(&load_record(&folder).unwrap()["languages"][0], "status").to_string())
+        };
+        assert_eq!(prepare("old"), (true, "pending".into()));
+        change_language(&folder, "en", json!({"status": "done"})).unwrap();
+        assert_eq!(prepare("old"), (false, "done".into()));
+        assert_eq!(prepare("new"), (true, "pending".into()));
+    }
+
+    #[test]
+    fn the_glossary_is_in_the_first_language() {
+        let cfg = config(&json!({"output_language": "English", "glossary_target_language": "English"}));
+        for name in ["French", "Korean"] {
+            let values = language_values(&cfg, name, "French");
+            assert_eq!((&values["output_language"], &values["glossary_target_language"]), (&json!(name), &json!("French")));
+            assert_eq!(values.contains_key("enable_unified_glossary"), name == "Korean");
+        }
     }
 
     #[test]

@@ -170,13 +170,16 @@ def _file_identity(path: str) -> dict:
 
 def begin(folder: str, video: str, choice: SourceChoice, settings: VideoSettings, source_language: str = "") -> dict:
     """The record a run starts with. The one of an earlier run is continued: its transcription and source are kept
-    when the file and what to translate of it are the same, a language's status when the language is still wanted."""
+    when the file and what to translate of it are the same, a language's status when the language is still wanted, the
+    output when it would have the same tracks in the same order."""
     identity = _file_identity(video)
 
     def change(record: dict) -> None:
         source = record.get("source") or {}
         same = (record.get("file") == identity and source.get("choice") == choice.record()
-                and (choice.kind != "transcribe" or source.get("asked_language") == settings.source_language))
+                and (choice.kind != "transcribe" or source.get("asked_language") == settings.source_language)
+                and (choice.kind != "file" or os.path.isfile(choice.path)
+                     and source.get("hash") == _text_hash(choice.path)))   # it was copied as it is
         if not same:
             record["source"] = {"state": "pending", "choice": choice.record(), "language": source_language,
                                 "asked_language": settings.source_language, "file": source.get("file") or "",
@@ -190,7 +193,8 @@ def begin(folder: str, video: str, choice: SourceChoice, settings: VideoSettings
                 languages.append({**known.get(tag, {"tag": tag, "status": "pending", "file": ""}), "name": name})
         record.update(version=1, video=os.path.abspath(video), file=identity, languages=languages)
         output = record.get("output") or {}
-        if (output.get("mode"), output.get("container")) != (settings.output_mode, settings.container):
+        if (output.get("mode"), output.get("container"), list(known)) \
+                != (settings.output_mode, settings.container, [entry["tag"] for entry in languages]):
             output = {"status": "pending", "file": output.get("file") or ""}
         record["output"] = {**output, "mode": settings.output_mode, "container": settings.container}
 
@@ -680,7 +684,7 @@ class VideoSubtitleMixin:
     _video_sources: Optional[dict] = None
     #: the inputs the run works on; ``_video_selection`` holds them as the user selected them
     _video_run_files: Optional[frozenset] = None
-    #: the language being translated: ``{name, first, first_work, source}``
+    #: the language being translated: ``{name, first, first_work, source}``, ``first`` the name of the first one
     _video_language: Optional[dict] = None
 
     def _video_cancelled(self) -> bool:
@@ -861,7 +865,8 @@ class VideoSubtitleMixin:
             change_record(folder, lambda r: language_entry(r, tag).update(status="in progress", error=""))
             self._subtitle_zip_output_groups[key] = {
                 "output_dir": folder, "output_path": os.path.join(folder, final), "work_dir": work}
-            self._video_language = {"name": name, "first": number == 0, "first_work": first_work, "source": source}
+            self._video_language = {"name": name, "first": languages[0]["name"], "first_work": first_work,
+                                    "source": source}
             result = False
             try:
                 result = self._process_text_file(source)
@@ -897,7 +902,8 @@ class VideoSubtitleMixin:
             return
         name = language["name"]
         values = {
-            "OUTPUT_LANGUAGE": name, "OUTPUT_MODE": "text", "VISION_OCR_FIRST": "0", "ENABLE_IMAGE_TRANSLATION": "0",
+            "OUTPUT_LANGUAGE": name, "GLOSSARY_TARGET_LANGUAGE": language["first"],
+            "OUTPUT_MODE": "text", "VISION_OCR_FIRST": "0", "ENABLE_IMAGE_TRANSLATION": "0",
             "ENABLE_IMAGE_OUTPUT_MODE": "0", "ENABLE_VIDEO_OUTPUT_MODE": "0", "ENABLE_AUDIO_OUTPUT_MODE": "0",
             "ENABLE_REFINEMENT_OUTPUT_MODE": "0",
             "SUBTITLE_PROGRESS_MIRROR_FILE": "",   # its rows are per source file: the languages would share them
@@ -909,7 +915,7 @@ class VideoSubtitleMixin:
         except (ValueError, AttributeError, TypeError):
             pass
         import large_env
-        if not language["first"]:
+        if name != language["first"]:
             glossary = os.environ.get("MANUAL_GLOSSARY") or ""
             if not glossary and os.environ.get("AUTO_GLOSSARY_MODE") != "no_glossary":
                 from TransateKRtoEN import find_glossary_file
@@ -919,4 +925,13 @@ class VideoSubtitleMixin:
                 values["MANUAL_GLOSSARY"] = glossary
                 if os.environ.get("SINGLE_PASS_GLOSSARY_MODE"):   # it would extract the names once more
                     values.update(AUTO_GLOSSARY_MODE="balanced", SINGLE_PASS_GLOSSARY_MODE="")
+            else:
+                values["GLOSSARY_TARGET_LANGUAGE"] = name   # the first one made none: this one's own
         large_env.update_env(values)
+
+    def _video_glossary_language(self, path) -> str:
+        """The language of the names in the glossary extracted from ``path`` before the translation: a video's first
+        one; "" for any other file (the setting is used)."""
+        video = self._video_source_info(path)
+        languages = (load_record(video["folder"]) or {}).get("languages") if video else None
+        return languages[0]["name"] if languages else ""

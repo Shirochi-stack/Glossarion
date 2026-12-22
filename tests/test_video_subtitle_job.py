@@ -242,6 +242,65 @@ def test_the_output_step(media, tmp_path):
     assert vj.stage_rows(str(folder), vj.load_record(str(folder)))[-1]["text"] == "Files written"
 
 
+@pytest.mark.parametrize("case", CASES["output_again"], ids=range(len(CASES["output_again"])))
+def test_other_tracks_or_another_order_is_another_output(media, tmp_path, case):
+    path, folder = video(tmp_path), str(tmp_path / "out")
+
+    def begin(names):
+        return vj.begin(folder, path, ss.TRANSCRIBE, ss.VideoSettings(languages=names))
+
+    begin(case["before"])
+    vj.change_record(folder, lambda r: (r["output"].update(status="muxed", file="ep01.translated.mkv"),
+                                        [entry.update(status="done") for entry in r["languages"]]))
+    record = begin(case["after"])
+    assert (record["output"]["status"], record["output"]["file"]) == (case["status"], "ep01.translated.mkv")
+    kept = [entry["status"] for entry in record["languages"] if entry["name"] in case["before"]]
+    assert kept and set(kept) == {"done"}
+
+
+def test_an_edited_file_beside_the_video_is_a_new_source(media, tmp_path):
+    path, folder = video(tmp_path), str(tmp_path / "out")
+    beside = tmp_path / "ep01.ja.srt"
+    choice = ss.SourceChoice("file", path=str(beside))
+    settings = ss.VideoSettings(languages=["English"])
+
+    def prepare(text):
+        beside.write_text(f"1\n00:00:01,000 --> 00:00:03,000\n{text}\n", "utf-8")
+        vj.begin(folder, path, choice, settings)
+        source = vj.prepare_source(folder, vm.probe(path), vm.find_sidecars(path))
+        return Path(source).read_text("utf-8").split("\n")[2], vj.load_record(folder)["languages"][0]["status"]
+
+    assert prepare("old") == ("old", "pending")
+    vj.change_record(folder, lambda r: r["languages"][0].update(status="done"))
+    assert prepare("old") == ("old", "done")     # saved again without a change: nothing starts over
+    assert prepare("new") == ("new", "pending")
+    beside.unlink()
+    vj.begin(folder, path, choice, settings)
+    with pytest.raises(vm.MediaError, match="ep01.ja.srt is not beside the video any more"):
+        vj.prepare_source(folder, vm.probe(path), [])
+
+
+def test_the_glossary_is_in_the_first_language(tmp_path, monkeypatch):
+    import large_env
+
+    folder, source = tmp_path / "out", tmp_path / "out/source/ep01.srt"
+    vj.begin(str(folder), video(tmp_path), ss.TRANSCRIBE, ss.VideoSettings(languages=["French", "Korean"]))
+    owner = vj.VideoSubtitleMixin()
+    owner._video_sources = {os.path.normcase(str(source)): {"folder": str(folder)}}
+    # Balanced and Full make it before the translation (_extract_glossary_from_text_file)
+    assert owner._video_glossary_language(str(source)) == "French" and owner._video_glossary_language("book.epub") == ""
+    # the other modes with the first language's run
+    values = {}
+    monkeypatch.setattr(large_env, "update_env", values.update)
+    glossary = tmp_path / "glossary.csv"
+    for name, loaded, wanted in (("French", "", "French"), ("Korean", str(glossary), "French"), ("Korean", "", "Korean")):
+        monkeypatch.setenv("MANUAL_GLOSSARY", loaded)
+        monkeypatch.setenv("AUTO_GLOSSARY_MODE", "balanced" if loaded else "no_glossary")
+        owner._video_language = {"name": name, "first": "French", "first_work": str(folder / "fr"), "source": str(source)}
+        owner._apply_video_run_environment()
+        assert (values["OUTPUT_LANGUAGE"], values["GLOSSARY_TARGET_LANGUAGE"]) == (name, wanted)
+
+
 # ---- whole runs ---------------------------------------------------------------------------------------------------
 
 class Server:
@@ -272,7 +331,8 @@ class Server:
                     found = re.search(r"\[\s*\{.*\}\s*\]", texts[-1], re.S)
                     rows = json.loads(found.group(0)) if found else []
                     text = json.dumps([{"id": row["id"], "target": f"{language} {row['source']}"} for row in rows],
-                                      ensure_ascii=False)
+                                      ensure_ascii=False) if found else (
+                        "type,raw_name,translated_name,gender\ncharacter,친구,Chingu,Male")
                     data = {"id": "x", "object": "chat.completion", "model": "m", "created": 1,
                             "choices": [{"index": 0, "finish_reason": "stop",
                                          "message": {"role": "assistant", "content": text}}],
@@ -327,12 +387,12 @@ def _drive(work):
     (work / "ep03.txt").write_text("not a video", "utf-8")
     files = [speech, track]
 
-    def run(name, stop_at=""):
+    def run(name, stop_at="", names=str(glossary)):
         logs.clear()
         before = server.audio, len(server.chats)
         request = owner._prepare_translation_run(list(files))
         owner.batch_translation_var, owner.batch_size_var = True, 3
-        owner.manual_glossary_path, owner.manual_glossary_manually_loaded = str(glossary), True
+        owner.manual_glossary_path, owner.manual_glossary_manually_loaded = names, bool(names)
         process = owner._process_text_file
 
         def process_file(path):
@@ -360,6 +420,12 @@ def _drive(work):
     vj.retranslate_language(str(work / "outputs/ep02"), "ko", owner.config)
     vj.retranscribe_parts(str(work / "outputs/ep01"), [1], owner.config)
     run("again")
+    # only another language than the main one, and the glossary is made by the run
+    files[:] = [video(work, "ep04.mkv", WITH_TRACK)]
+    owner.config.update(video_output_languages=["French"], auto_glossary_mode="balanced", enable_auto_glossary=True,
+                        glossary_target_language="English")
+    owner.auto_glossary_mode_var = "balanced"
+    run("a glossary for French", names=None)
     (work / "results.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
     os._exit(0)
 
@@ -372,7 +438,7 @@ def test_whole_runs(tmp_path):
     done = subprocess.run([sys.executable, __file__, str(work)], env=env, capture_output=True, encoding="utf-8",
                           errors="replace", timeout=600)
     assert (work / "results.json").exists(), (done.stdout + done.stderr)[-3000:]
-    failed, stopped, finished, idle, again = json.loads((work / "results.json").read_text("utf-8"))
+    failed, stopped, finished, idle, again, french = json.loads((work / "results.json").read_text("utf-8"))
     for run in (failed, stopped, finished, idle, again):   # the selection and the output mode are the user's again
         assert [Path(path).name for path in run["selected"]] == ["ep01.mkv", "ep02.mp4"] and run["mode"] == "vision"
 
@@ -401,6 +467,10 @@ def test_whole_runs(tmp_path):
     assert again["result"] is True and again["audio"] == 1
     assert len(again["chats"]) == 3   # both languages of the changed transcript, one of the other video
     assert [entry["status"] for entry in again["records"]["ep01"]["languages"]] == ["done", "done"]
+
+    assert french["result"] is True and "ep04/ep04.fr.srt" in french["files"]
+    glossary, *_rest = french["chats"]
+    assert "raw_name" in glossary[0] and "French" in glossary[0] and "English" not in glossary[0]
 
 
 if __name__ == "__main__":
