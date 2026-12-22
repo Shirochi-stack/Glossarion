@@ -136,7 +136,7 @@ import sys
 import os
 from reasoning_compatibility import (
     ReasoningEffortRejected, normalize_none_effort, supported_reasoning_efforts,
-    repair_reasoning_effort, call_with_reasoning_retry,
+    repair_reasoning_effort, call_with_reasoning_retry, effort_change_note,
 )
 import json
 from request_parameters import normalize_request_parameters
@@ -183,13 +183,15 @@ try:
                                gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
                                new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
-                               supports_native_system_instruction, split_system_messages, all_thinking_levels)
+                               supports_native_system_instruction, split_system_messages, all_thinking_levels,
+                               configured_gemini_thinking_level)
 except ImportError:
     from .gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                 gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                 gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
                                 new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
-                                supports_native_system_instruction, split_system_messages, all_thinking_levels)
+                                supports_native_system_instruction, split_system_messages, all_thinking_levels,
+                                configured_gemini_thinking_level)
 try:
     from multi_api_key_manager import APIKeyPool, APIKeyEntry, RateLimitCache
 except ImportError:
@@ -18606,6 +18608,14 @@ class UnifiedClient:
         
         return converted
 
+    @staticmethod
+    def _effort_with_note(sent: str, default: str = 'medium') -> str:
+        """The GPT effort a request sends, with the one that is set when the model does not take that one:
+        ``high, lowered from xhigh``."""
+        configured = ((os.getenv('GPT_EFFORT', default) or default) if os.getenv('ENABLE_GPT_THINKING', '0') == '1'
+                      else 'off')
+        return f"{sent}{effort_change_note(configured, sent)}"
+
     def _get_thinking_status_label(self) -> str:
         """Return a ' (…)' suffix describing the current model's thinking
         configuration, for use in the 'API call in progress' logs.
@@ -18618,6 +18628,8 @@ class UnifiedClient:
           - Anthropic                   → extended thinking (budget or adaptive effort)
           - Other wrapper prefixes      → '' (authgpt*, authza*, antigravity, za/)
           - Anything else               → ''
+        A level or effort that is not the one that is set, because the model does not take that one, names
+        both: ' (thinking level: high, lowered from xhigh)'.
         Returns an empty string when nothing should be displayed.
         """
         try:
@@ -18651,12 +18663,12 @@ class UnifiedClient:
         if model_lower.startswith('authgrok'):
             reasoning = self._get_authgrok_reasoning_param()
             effort = str(reasoning.get('effort', 'high') or 'high')
-            return f" (reasoning_effort: {effort})"
+            return f" (reasoning_effort: {self._effort_with_note(effort, 'high')})"
 
         if model_lower.startswith('authgpt'):
             reasoning = self._get_authgpt_reasoning_param()
             effort = str(reasoning.get('effort', 'none') or 'none')
-            return f" (reasoning_effort: {effort})"
+            return f" (reasoning_effort: {self._effort_with_note(effort)})"
 
         # Non-Gemini wrapper-auth prefixes: suppress thinking info entirely.
         _suppress_prefixes = ('authgpt', 'authgrok', 'authza', 'authcd', 'ocagy', 'antigravity', 'za/')
@@ -18680,7 +18692,9 @@ class UnifiedClient:
                     is_gemini_3 = uses_gemini_thinking_level(model_lower)
             if is_gemini_3:
                 level = gemini_thinking_level(_model_for_detect, os.getenv('GEMINI_THINKING_LEVEL', 'high'))
-                return f" (thinking level: {level})"
+                # an image model gets no thinking settings at all: nothing was lowered
+                note = effort_change_note(configured_gemini_thinking_level(), level) if self._supports_thinking() else ''
+                return f" (thinking level: {level}{note})"
             # Gemini 2.x / Gemma: budget-based
             try:
                 budget = int(os.getenv("THINKING_BUDGET", "-1"))
@@ -18706,7 +18720,8 @@ class UnifiedClient:
                 effort = (os.getenv('ANTHROPIC_EFFORT', 'high') or 'high').strip().lower()
                 if effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
                     effort = 'high'
-                return f" (extended thinking: adaptive, effort={effort})"
+                note = effort_change_note(os.getenv('ANTHROPIC_EFFORT', 'high'), effort)
+                return f" (extended thinking: adaptive, effort={effort}{note})"
             try:
                 budget = int(os.getenv('ANTHROPIC_THINKING_BUDGET', '10000'))
             except Exception:
@@ -18721,23 +18736,30 @@ class UnifiedClient:
             if self._opencode_thinking_disabled(model_for_detect):
                 return " (thinking disabled)"
             effort = self._get_openai_compatible_reasoning_effort('opencode', model_lower)
-            return f" (reasoning_effort: {effort})" if effort else ""
+            return f" (reasoning_effort: {self._effort_with_note(effort)})" if effort else ""
 
         _openai_prefixes = ('gpt', 'o1', 'o3', 'o4', 'codex', 'chatgpt')
         if model_lower.startswith(('or/', 'openrouter/')) or any(model_lower.startswith(p) for p in _openai_prefixes):
-            if os.getenv('ENABLE_GPT_THINKING', '0') != '1':
-                return ""
-            if model_lower.startswith(('or/', 'openrouter/')):
-                reasoning = self._openrouter_reasoning_fields(exclude=False)
-                if 'max_tokens' in reasoning:
-                    return f" (reasoning tokens: {reasoning['max_tokens']:,})"
-                if 'effort' in reasoning:
-                    return f" (effort: {reasoning['effort']})"
-                return " (thinking enabled)"
-            effort = (os.getenv('GPT_EFFORT', 'medium') or 'medium').strip().lower()
-            if effort not in ('none', 'low', 'medium', 'high', 'xhigh', 'max'):
-                effort = 'medium'
-            return f" (effort: {effort})"
+            request = {'model': model_lower, 'reasoning_effort': 'none'}
+            if os.getenv('ENABLE_GPT_THINKING', '0') == '1':
+                if model_lower.startswith(('or/', 'openrouter/')):
+                    reasoning = self._openrouter_reasoning_fields(exclude=False)
+                    if 'max_tokens' in reasoning:
+                        return f" (reasoning tokens: {reasoning['max_tokens']:,})"
+                    if 'effort' not in reasoning:
+                        return " (thinking enabled)"
+                    effort = reasoning['effort']
+                else:
+                    effort = (os.getenv('GPT_EFFORT', 'medium') or 'medium').strip().lower()
+                    if effort not in ('none', 'low', 'medium', 'high', 'xhigh', 'max'):
+                        effort = 'medium'
+                request['reasoning_effort'] = effort
+                normalize_none_effort(request)
+            else:
+                normalize_none_effort(request)     # GPT-6 cannot turn reasoning off: it is sent low
+                if request['reasoning_effort'] == 'none':
+                    return ""
+            return f" (effort: {self._effort_with_note(request['reasoning_effort'])})"
 
         return ""
 
@@ -23660,6 +23682,15 @@ class UnifiedClient:
         supports_thinking = self._supports_thinking()
         is_gemini_3 = self._is_gemini_3_model()
 
+        # The level as this request's log lines show it: with the one that is set when the model does not take that
+        # one. A key's own thinking_config is what was set; an image model gets no thinking settings, and neither
+        # does the OpenAI endpoint while thinking is off.
+        _set_level = configured_gemini_thinking_level()
+        _level_note = "" if (key_thinking_config or (use_openai_endpoint and _set_level == "off")
+                             or not (supports_thinking or use_openai_endpoint)
+                             ) else effort_change_note(_set_level, thinking_level)
+        _level_status = f" (thinking level: {thinking_level}{_level_note})"
+
         # Normalize assistant/model messages to Gemini 3 model-role format (native endpoint only)
         if is_gemini_3:
             messages = self._normalize_gemini3_messages(messages)
@@ -23727,7 +23758,7 @@ class UnifiedClient:
             thinking_status = ""
             if supports_thinking or use_openai_endpoint:
                 if is_gemini_3:
-                    thinking_status = f" (thinking level: {thinking_level})"
+                    thinking_status = _level_status
                 elif thinking_budget == 0:
                     thinking_status = " (thinking disabled)"
                 elif thinking_budget == -1:
@@ -23827,7 +23858,7 @@ class UnifiedClient:
                     # Call OpenAI-compatible endpoint
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                        _think = (_level_status if is_gemini_3
                                   else self._get_thinking_status_label())
                         print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
@@ -23998,7 +24029,7 @@ class UnifiedClient:
                             print("⚠️ [gemini-grpc] Long Decode not applied: the gRPC transport has no "
                                   "continuation token; the answer stops after 65,536 output tokens")
                         import threading as _thr
-                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                        _think = (_level_status if is_gemini_3
                                   else self._get_thinking_status_label())
                         print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
@@ -24072,7 +24103,7 @@ class UnifiedClient:
                     # Native Gemini API call
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                        _think = (_level_status if is_gemini_3
                                   else self._get_thinking_status_label())
                         print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
@@ -26693,7 +26724,9 @@ class UnifiedClient:
                                     label = "Chutes" if is_chutes_thinking_endpoint else "DeepSeek"
                                     if _is_ds_v4 and enable_ds:
                                         self._debug_log(
-                                            f"🧠 [{label}:{tname}] thinking=ENABLED + reasoning_effort={_ds_effort} (model={effective_model})"
+                                            f"🧠 [{label}:{tname}] thinking=ENABLED + reasoning_effort={_ds_effort}"
+                                            f"{effort_change_note(os.getenv('DEEPSEEK_EFFORT', 'high'), _ds_effort)}"
+                                            f" (model={effective_model})"
                                         )
                                     else:
                                         self._debug_log(

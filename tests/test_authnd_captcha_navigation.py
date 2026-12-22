@@ -824,13 +824,14 @@ def test_authnd_retries_nearest_effort(reasoning_transport, monkeypatch, request
     assert any(line.startswith('📝') and f'retrying with {expected}' in line for line in logs)
     progress = [line for line in logs if 'API call in progress' in line]
     if calls[1]['stream']:
-        assert progress == [f'Chapter 1 API call in progress (reasoning_effort: {expected})']
+        word = 'raised' if requested == 'none' else 'lowered'
+        assert progress == [f'Chapter 1 API call in progress (reasoning_effort: {expected}, {word} from {requested})']
 
 
 @pytest.mark.parametrize('model,expected', [
     ('moonshotai/kimi-k3', ' (reasoning_effort: max)'),
     ('moonshotai/kimi-k2.5', ' (thinking enabled)'),
-    ('openai/gpt-oss-120b', ' (reasoning_effort: high)'),
+    ('openai/gpt-oss-120b', ' (reasoning_effort: high, lowered from max)'),
     ('deepseek-ai/deepseek-v4-flash', ' (reasoning_effort: max)'),
     ('nvidia/nemotron-3-nano', ' (parallel reasoning: heavy)'),
 ])
@@ -861,7 +862,8 @@ def test_kimi_k3_uses_documented_effort_with_note(monkeypatch, selected, expecte
     payload = {}
     authnd._apply_reasoning_payload(payload, 'moonshotai/kimi-k3', log_fn=logs.append)
     assert payload == {'reasoning_effort': expected}
-    assert authnd.reasoning_status_label('moonshotai/kimi-k3') == f' (reasoning_effort: {expected})'
+    note = '' if selected == expected else f", {'raised' if selected == 'none' else 'lowered'} from {selected}"
+    assert authnd.reasoning_status_label('moonshotai/kimi-k3') == f' (reasoning_effort: {expected}{note})'
     assert logs == ([f'📝 Kimi K3 does not support {selected}, using {expected} instead'] if selected != expected else [])
 
 

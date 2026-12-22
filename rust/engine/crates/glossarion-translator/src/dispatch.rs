@@ -1754,20 +1754,13 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             .max_tokens
             .map(|m| format!(", max_tok={m}"))
             .unwrap_or_default();
-        // Gemini: the level or budget the request body carries for this key's model.
-        let gemini_thinking = matches!(
-            manifest.adapter,
-            AdapterKind::Gemini | AdapterKind::AuthGemVertex | AdapterKind::Vertex
-        ) && model_id.to_ascii_lowercase().contains("gemini");
-        let (sent_effort, sent_budget) = if gemini_thinking {
-            let cfg = glossarion_providers::adapter::gemini_thinking_config(&req).unwrap_or_default();
-            (
-                cfg["thinkingLevel"].as_str().map(str::to_ascii_lowercase),
-                cfg["thinkingBudget"].as_i64(),
-            )
-        } else {
-            (req.reasoning_effort.clone(), req.thinking_budget.map(i64::from))
-        };
+        // The level or budget the request carries for this key's model, and the level that is set when
+        // the model does not take that one.
+        let glossarion_providers::adapter::SentThinking {
+            effort: sent_effort,
+            budget: sent_budget,
+            note: level_note,
+        } = glossarion_providers::adapter::sent_thinking(&manifest, &req);
         let effort_hint = sent_effort
             .as_deref()
             .map(|e| format!(", effort={e}"))
@@ -1791,7 +1784,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             if matches!(e.trim().to_ascii_lowercase().as_str(), "off" | "none" | "") {
                 "thinking disabled".into()
             } else {
-                format!("reasoning={e}")
+                format!("reasoning={e}{level_note}")
             }
         } else {
             "thinking disabled".into()
@@ -2839,7 +2832,17 @@ mod tests {
         let (got, lines) = rotate(vec![json!({"model": "gemini-helium"}), json!({"model": "gemini-4-argon"})]).await;
         assert_eq!(levels(&got).iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["XHIGH", "HIGH"]);
         let argon = lines.iter().find(|l| l.contains("model=gemini-4-argon")).unwrap();
-        assert!(argon.contains("reasoning=high"), "{argon}");
+        assert!(argon.contains("(reasoning=high, lowered from xhigh ·"), "{argon}");
+        // the model that takes the level names it alone
+        let helium = lines.iter().find(|l| l.contains("model=gemini-helium")).unwrap();
+        assert!(helium.contains("(reasoning=xhigh ·"), "{helium}");
+    }
+
+    /// Every request of a model that lowers the level says so, not only the first one.
+    #[tokio::test]
+    async fn every_request_line_names_the_level_it_was_lowered_from() {
+        let (_, lines) = rotate((0..3).map(|_| json!({"model": "gemini-4-argon"})).collect()).await;
+        assert_eq!(lines.iter().filter(|l| l.contains("reasoning=high, lowered from xhigh")).count(), 3);
     }
 
     /// The next gemini-helium: a new id is not in the table yet, and its levels are not guessed.
@@ -2854,7 +2857,7 @@ mod tests {
     /// is sent for that key only.
     #[tokio::test]
     async fn a_level_set_on_one_key_wins_for_that_key_only() {
-        let (got, _) = rotate(vec![
+        let (got, lines) = rotate(vec![
             json!({"model": "gemini-helium"}),
             json!({"model": "gemini-helium", "reasoning_effort": "low"}),
             json!({"model": "gemini-helium", "request_parameters": {"thinking_config": {"thinking_level": "medium"}}}),
@@ -2863,6 +2866,7 @@ mod tests {
         let sent = levels(&got);
         assert_eq!((sent[0].2.as_str(), sent[1].2.as_str()), ("XHIGH", "LOW"));
         assert_eq!(sent[2].2.to_ascii_lowercase(), "medium");
+        assert!(lines.iter().all(|l| !l.contains(" from ")), "{lines:?}");
     }
 
     #[test]
