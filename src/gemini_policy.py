@@ -102,9 +102,10 @@ def uses_gemini_thinking_level(model) -> bool:
 GEMINI_THINKING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh')
 
 #: The thinking levels each model accepts ("Controlling thinking" table of Google's thinking docs,
-#: https://aistudio.google.com/docs/thinking, checked 2026-12-01). A model not listed here falls back to the family
+#: https://aistudio.google.com/docs/thinking, checked 2026-12-22). A model not listed here falls back to the family
 #: rules in :func:`gemini_supported_thinking_levels`.
 GEMINI_THINKING_LEVEL_SUPPORT = {
+    "gemini-helium": ("minimal", "low", "medium", "high", "xhigh"),
     "gemini-4-carbon": ("low", "medium", "high"),
     "gemini-4-argon": ("low", "medium", "high"),
     "gemini-4-neon": ("low", "medium", "high", "xhigh"),
@@ -323,7 +324,7 @@ def gemini_supported_thinking_levels(model) -> tuple:
     # not in the table: the family rules the table follows
     if name.startswith("gemini-robotics-er-"):
         return ("minimal", "low", "medium", "high")
-    version = _gemini_version(name) or (4, 0)   # an unnumbered id (gemini-helium) follows the newest family
+    version = _gemini_version(name) or (4, 0)   # an unlisted unnumbered id follows the newest family
     if version[0] >= 4:
         return ("low", "medium", "high", "xhigh") if ("neon" in name or "hydrogen" in name) else ("low", "medium", "high")
     if "image" in name and "flash-lite" in name:
@@ -415,9 +416,21 @@ def new_gemini_api_client(api_key, genai_module=None):
     types = getattr(genai_module, 'types', None)
     http_options_cls = getattr(types, 'HttpOptions', None) if types is not None else None
     if http_options_cls is None:
-        return genai_module.Client(api_key=api_key)
-    return genai_module.Client(api_key=api_key,
-                               http_options=http_options_cls(api_version=GEMINI_DEVELOPER_API_VERSION))
+        client = genai_module.Client(api_key=api_key)
+    else:
+        client = genai_module.Client(api_key=api_key,
+                                     http_options=http_options_cls(api_version=GEMINI_DEVELOPER_API_VERSION))
+    try:
+        client._glossarion_api_key = api_key      # gemini_client_has_key
+    except Exception:
+        pass
+    return client
+
+
+def gemini_client_has_key(client, api_key) -> bool:
+    """Whether ``client`` sends with ``api_key``. A client :func:`new_gemini_api_client` did not make has no key
+    noted on it and counts as the right one."""
+    return getattr(client, '_glossarion_api_key', api_key) == api_key
 
 
 #: Other Settings "Long Decode" values (config ``gemini_long_decode``, env GEMINI_LONG_DECODE).

@@ -18,7 +18,7 @@ also for the models that cannot send a "none" effort.
   missing none there? Add it too"). GPT-6 cannot send ``none``: the backend sends ``low``
   (``reasoning_compatibility.normalize_none_effort``).
 * Gemini 3 and later (``gemini_policy.uses_gemini_thinking_level``): Off · Minimal · Low · Medium · High
-  (``thinking_level``; Pro has no Minimal). Gemini 2.x / Gemma: Off · Dynamic · token budgets
+  · Extra high, as far as the model takes them (``thinking_level``, ``gemini_supported_thinking_levels``). Gemini 2.x / Gemma: Off · Dynamic · token budgets
   (``thinking_budget``).
 * Claude: adaptive models (``temperature_compatibility.claude_uses_adaptive_thinking``, or Force adaptive
   on) Off · Low ... Max (``anthropic_effort``); older ones Off · token budgets

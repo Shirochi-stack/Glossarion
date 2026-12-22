@@ -182,13 +182,13 @@ try:
     from gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
-                               new_gemini_api_client as _new_gemini_api_client,
+                               new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
                                supports_native_system_instruction, split_system_messages, all_thinking_levels)
 except ImportError:
     from .gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                 gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                 gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
-                                new_gemini_api_client as _new_gemini_api_client,
+                                new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
                                 supports_native_system_instruction, split_system_messages, all_thinking_levels)
 try:
     from multi_api_key_manager import APIKeyPool, APIKeyEntry, RateLimitCache
@@ -18994,7 +18994,7 @@ class UnifiedClient:
         # (Skip for authgem, AuthZA, native gemini, Antigravity, vertex/ providers,
         # and all SDK-routed providers — they emit this after their own setup
         # so the "API call in progress" line appears right before the POST.)
-        _model_lower = getattr(self, 'model', '').lower()
+        _model_lower = self._get_active_request_model().lower()
         _is_authgem = _model_lower.startswith('authgem')
         _is_authnd = _model_lower.startswith('authnd')
         _is_autharena = _model_lower.startswith('autharena')
@@ -22719,11 +22719,10 @@ class UnifiedClient:
         return enabled
 
     def _supports_thinking(self) -> bool:
-        """Check if the current Gemini model supports thinking parameter"""
-        if not self.model:
+        """Check if this thread's Gemini model supports thinking parameter"""
+        model_lower = self._get_active_request_model().lower()
+        if not model_lower:
             return False
-        
-        model_lower = self.model.lower()
         
         # Image generation models don't support thinking parameters
         if 'image' in model_lower:
@@ -23214,9 +23213,7 @@ class UnifiedClient:
             tls = self._get_thread_local_client()
         except Exception:
             tls = None
-        client = getattr(tls, "gemini_client", None) if tls is not None else None
-        if client is None:
-            client = getattr(self, "gemini_client", None)
+        client = self._thread_gemini_client(tls, api_key)
         if client is None:
             if genai is None:
                 raise UnifiedClientError(
@@ -23241,15 +23238,27 @@ class UnifiedClient:
             error_type="validation",
         )
 
+    def _thread_gemini_client(self, tls, api_key: str):
+        """The Gemini SDK client to send this thread's request with (None when there is none yet). With rotating
+        keys ``_setup_client`` can store the client of the key another thread took in the meantime: then this
+        thread gets a client of its own key."""
+        client = getattr(tls, "gemini_client", None) if tls is not None else None
+        if client is None:
+            client = getattr(self, "gemini_client", None)
+        if (client is not None and getattr(self, '_multi_key_mode', False)
+                and not gemini_client_has_key(client, api_key)):
+            client = new_gemini_api_client(api_key)
+            if tls is not None:
+                tls.gemini_client = client
+        return client
+
     def _get_gemini_native_client(self, api_key: str):
         """Reuse the request-local Gemini SDK client for native media calls."""
         try:
             tls = self._get_thread_local_client()
         except Exception:
             tls = None
-        client = getattr(tls, "gemini_client", None) if tls is not None else None
-        if client is None:
-            client = getattr(self, "gemini_client", None)
+        client = self._thread_gemini_client(tls, api_key)
         if client is None:
             if genai is None:
                 raise UnifiedClientError(
@@ -23516,9 +23525,7 @@ class UnifiedClient:
             request_tls = None
         if self._is_local_cancel_requested():
             raise UnifiedClientError("Operation cancelled by caller", error_type="cancelled")
-        request_gemini_client = getattr(request_tls, 'gemini_client', None) if request_tls is not None else None
-        if request_gemini_client is None:
-            request_gemini_client = getattr(self, 'gemini_client', None)
+        request_gemini_client = self._thread_gemini_client(request_tls, request_api_key)
 
         model_for_route = request_model.lower()
         if model_for_route.startswith('vertex/') or '@' in model_for_route:
@@ -23598,12 +23605,12 @@ class UnifiedClient:
             if "flash" in model_lower:
                 thinking_level = "minimal"
                 if not getattr(self.__class__, '_gemini3_flash_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {self.model} does not support disabled thinking; using minimal instead of 0")
+                    print(f"   ⚠️ {request_model} does not support disabled thinking; using minimal instead of 0")
                     self.__class__._gemini3_flash_thinking_alert_shown = True
             else:
                 thinking_level = "low"
                 if not getattr(self.__class__, '_gemini3_pro_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {self.model} does not support disabled thinking; using low instead of 0")
+                    print(f"   ⚠️ {request_model} does not support disabled thinking; using low instead of 0")
                     self.__class__._gemini3_pro_thinking_alert_shown = True
             thinking_budget = -1  # avoid sending 0 budget for Gemini 3
         elif self._is_gemini_3_model() and thinking_budget == 0 and thinking_level == "minimal":
@@ -23625,7 +23632,13 @@ class UnifiedClient:
                 print(f"   ⚠️ {request_model} does not support thinking_level={thinking_level}; using {_supported_level}")
                 setattr(self.__class__, _alert_key, True)
             thinking_level = _supported_level
-        
+
+        # A thinking_config in this key's custom request parameters is sent instead of the setting (native API)
+        key_thinking_config = self._active_request_parameters().get("thinking_config")
+        if not isinstance(key_thinking_config, dict) or use_openai_endpoint or use_grpc_transport:
+            key_thinking_config = {}
+        thinking_level = str(key_thinking_config.get("thinking_level") or thinking_level).lower()
+
         # Check if image output mode is enabled
         enable_image_output = self._image_output_mode_enabled()
         # Force enable for any model whose name indicates image generation
@@ -23811,8 +23824,9 @@ class UnifiedClient:
                     # Call OpenAI-compatible endpoint
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     response = self._send_openai_compatible(
                         messages=messages,
@@ -23963,12 +23977,13 @@ class UnifiedClient:
                             except Exception:
                                 pass
                         try:
-                            self.grpc_gemini_client = GrpcGeminiClient(
+                            _own_grpc_client = GrpcGeminiClient(
                                 api_key=request_api_key,
                                 endpoint=grpc_ep
                             )
+                            self.grpc_gemini_client = _own_grpc_client
                             if request_tls is not None:
-                                request_tls.grpc_gemini_client = self.grpc_gemini_client
+                                request_tls.grpc_gemini_client = _own_grpc_client
                         except Exception as grpc_init_err:
                             print(f"⚠️ gRPC init failed: {grpc_init_err} — falling back to native SDK")
                             use_grpc_transport = False
@@ -23980,14 +23995,15 @@ class UnifiedClient:
                             print("⚠️ [gemini-grpc] Long Decode not applied: the gRPC transport has no "
                                   "continuation token; the answer stops after 65,536 output tokens")
                         import threading as _thr
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     
                     try:
                         if use_streaming:
                             if not self._is_stop_requested():
-                                print(f"🛰️ [gemini-grpc] Stream start (model={self.model})")
+                                print(f"🛰️ [gemini-grpc] Stream start (model={request_model})")
                             grpc_response = grpc_gemini_client.generate_content_stream(
                                 model=request_model,
                                 messages=messages,
@@ -24053,8 +24069,9 @@ class UnifiedClient:
                     # Native Gemini API call
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     # The system prompt goes as a native system_instruction where the model takes one; the turns
                     # below are then built from the other messages only (Gemma < 4 and image output keep the
@@ -24272,9 +24289,10 @@ class UnifiedClient:
                             )
                         
                         # Create generation config with thinking_config as a parameter
+                        if key_thinking_config:
+                            thinking_config = {"include_thoughts": include_thoughts, **key_thinking_config}
                         generation_config = types.GenerateContentConfig(
-                            thinking_config=thinking_config,
-                            **generation_config_params
+                            **{**generation_config_params, "thinking_config": thinking_config}
                         )
                     else:
                         # Create generation config without thinking_config
@@ -24326,7 +24344,7 @@ class UnifiedClient:
                         provider_finish_reason = None
                         if use_streaming:
                             if not self._is_stop_requested():
-                                print(f"🛰️ [gemini-native] Stream start (model={self.model})")
+                                print(f"🛰️ [gemini-native] Stream start (model={request_model})")
                             stream = request_gemini_client.models.generate_content_stream(
                                 model=request_model,
                                 contents=contents,
