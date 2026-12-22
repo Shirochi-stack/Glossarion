@@ -181,6 +181,16 @@ def test_the_settings_section(monkeypatch):
         dialog.languages.topLevelItem(1).setCheckState(0, _checked()), vd.QDialog.Accepted)[1])
     owner.video_output_languages_btn.click()
     assert len(config["video_output_languages"]) == 2
+    beeps = []
+    monkeypatch.setattr(vd, "saved_beep", lambda: beeps.append(1))
+    languages = vd.LanguagesDialog(config, owner)
+    for row in range(2):
+        languages.languages.topLevelItem(row).setCheckState(0, vd.Qt.Unchecked)
+    languages.ok.click()   # nothing ticked: it says so and stays open
+    assert languages.result() != vd.QDialog.Accepted and languages.warning.text() == ss.NO_LANGUAGE and not beeps
+    languages.languages.topLevelItem(0).setCheckState(0, vd.Qt.Checked)
+    languages.ok.click()
+    assert languages.result() == vd.QDialog.Accepted and beeps == [1]
     assert owner.video_output_languages_label.text() == ", ".join(config["video_output_languages"])
     asked = []
     monkeypatch.setattr(sd, "edit_style", lambda parent, values, output_format: (

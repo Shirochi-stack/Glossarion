@@ -919,8 +919,8 @@ fn publish_language(folder: &Path, tag: &str) -> Result<PathBuf> {
         "" => "same",
         other => other,
     };
-    let style = subtitle_style::active_style(text(output, "style_mode"), text(output, "style"));
-    let override_styles = output["override_styles"] == true;
+    let override_styles = output["override_styles"] == true && matches!(extension_of(&base).as_str(), ".ass" | ".ssa");
+    let style = subtitle_style::active_style(text(output, "style_mode"), text(output, "style"), override_styles);
     let made = serde_json::to_string(&json!([file_hash(&base)?, format, style, override_styles]))?;
     let made: String = Sha256::digest(made).iter().map(|b| format!("{b:02x}")).collect();
     let (own, old) = (!text(entry, "base").is_empty(), text(entry, "file"));
@@ -1020,13 +1020,20 @@ fn make_output(
             &probed
         }
     };
+    let style = subtitle_style::active_style(text(output, "style_mode"), text(output, "style"), false);
     let mut tracks = Vec::new();
     for (entry, mut path) in done.into_iter().zip(files) {
         let extension = extension_of(&path);
-        if matches!(extension.as_str(), ".lrc" | ".sbv") {
+        let styled_vtt = extension == ".vtt" && !style.is_empty();
+        if styled_vtt || matches!(extension.as_str(), ".lrc" | ".sbv") {
             let (content, _) = glossarion_core::subtitle_formats::decode_subtitle(&std::fs::read(&path)?);
-            path = folder.join(SOURCE_FOLDER).join(format!("{}.track.srt.tmp.srt", text(entry, "tag")));
-            std::fs::write(&path, lyrics_to_srt(&content, &extension))?;
+            let (content, kind) = match styled_vtt {
+                true => (subtitle_style::video_track(&content, &style), "ass"),
+                false => (lyrics_to_srt(&content, &extension), "srt"),
+            };
+            path = folder.join(SOURCE_FOLDER).join(format!("{}.track.{kind}.tmp.{kind}", text(entry, "tag")));
+            std::fs::create_dir_all(folder.join(SOURCE_FOLDER))?;
+            std::fs::write(&path, content)?;
             converted.push(path.clone());
         }
         tracks.push(MuxTrack { path, language: text(entry, "name").into(), title: String::new() });
@@ -2191,6 +2198,17 @@ mod tests {
         assert!(file() == "ep01.en.ass" && !folder.join("ep01.en.srt").exists());
         let vtt = settings(json!({"video_output_mode": "files", "video_subtitle_output_format": "vtt"}));
         assert!(write(Some(&vtt)).starts_with("WEBVTT") && folder.join("en/ep01.en.srt").is_file());
+        // "Override styles" puts the plain style on an ASS file too, and leaves the others alone
+        let flat = settings(json!({
+            "video_output_mode": "files", "video_subtitle_style_mode": "custom", "video_subtitle_override_styles": true,
+        }));
+        assert!(write(Some(&flat)).starts_with("1\n") && file() == "ep01.en.srt");
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../../../tests/fixtures/subtitle_style_cases.json")).unwrap();
+        std::fs::write(folder.join("en/ep01.en.ass"), text(&cases["texts"], "ass")).unwrap();
+        change_language(&folder, "en", json!({"base": "en/ep01.en.ass"})).unwrap();
+        let made = write(Some(&flat));
+        assert!(made.contains("Style: Sign,Arial,40") && !made.contains("Impact"), "{made}");
     }
 
     #[test]

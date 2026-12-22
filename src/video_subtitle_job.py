@@ -452,8 +452,10 @@ def publish_language(folder: str, tag: str) -> str:
     if not base:
         raise video_media.MediaError(ERR_NO_LANGUAGE_DONE)
     fmt = output.get("format") or "same"
-    style = subtitle_style.active_style(output.get("style_mode"), output.get("style"))
-    override = bool(output.get("override_styles"))
+    stem, extension = os.path.splitext(os.path.basename(base))
+    extension = extension.lower()
+    override = bool(output.get("override_styles")) and extension in (".ass", ".ssa")
+    style = subtitle_style.active_style(output.get("style_mode"), output.get("style"), override)
     made = hashlib.sha256(json.dumps([_text_hash(base), fmt, style, override], ensure_ascii=False,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
     path = os.path.join(folder, entry.get("file") or "?")
@@ -461,8 +463,6 @@ def publish_language(folder: str, tag: str) -> str:
         return path
     from subtitle_processor import _decode_subtitle
     text = before = _decode_subtitle(base)[0]
-    stem, extension = os.path.splitext(os.path.basename(base))
-    extension = extension.lower()
     if extension in (".lrc", ".sbv") and (style or fmt != "same"):
         text, extension = lyrics_to_srt(text, extension), ".srt"
     text, extension = subtitle_style.convert(text, extension, fmt, style, override)
@@ -503,13 +503,18 @@ def write_output(folder: str, cancel: Any = None, log: Callable[[str], Any] = pr
             log(f"✅ {len(done)} subtitle file(s) in {folder}")
             return folder
         info = info or video_media.probe(record["video"], cancel)
+        style = subtitle_style.active_style(output.get("style_mode"), output.get("style"))
         tracks = []
         for entry, path in zip(done, files):
             extension = os.path.splitext(path)[1].lower()
-            if extension in (".lrc", ".sbv"):
+            styled_vtt = extension == ".vtt" and style
+            if styled_vtt or extension in (".lrc", ".sbv"):
                 from subtitle_processor import _decode_subtitle
-                text = lyrics_to_srt(_decode_subtitle(path)[0], extension)
-                path = os.path.join(folder, SOURCE_FOLDER, f"{entry['tag']}.track.srt.tmp.srt")
+                text = _decode_subtitle(path)[0]
+                text = subtitle_style.video_track(text, style) if styled_vtt else lyrics_to_srt(text, extension)
+                extension = ".ass" if styled_vtt else ".srt"
+                path = os.path.join(folder, SOURCE_FOLDER, f"{entry['tag']}.track{extension}.tmp{extension}")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "w", encoding="utf-8", newline="\n") as target:
                     target.write(text)
                 converted.append(path)

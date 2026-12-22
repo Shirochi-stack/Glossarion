@@ -46,9 +46,9 @@ ERR_NOT_TEXT = "Track {track} of {name} has no text to extract ({codec})."
 ERR_SAME_FILE = "The output would replace {name}."
 ERR_STOPPED = "Stopped."
 
-#: Shown beside the "Same as input" container choice and in the run log when the output is an MP4 / MOV / M4V.
-MP4_STYLE_WARNING = ("MP4 keeps plain text only: fonts, colours, outlines and positions from the style are ignored. "
-                     "Choose MKV to keep them.")
+#: Shown beside the "Same as input" container choice and in the run log when the output is an MP4 / MOV / M4V or WebM.
+STYLE_WARNING = ("MP4 and WebM keep plain text only: fonts, colours, outlines and positions from the style are ignored. "
+                 "Choose MKV to keep them.")
 
 
 class MediaError(Exception):
@@ -508,8 +508,8 @@ def output_name(info: MediaInfo, container: str = "same") -> str:
 
 
 def style_warning(info: MediaInfo, container: str = "same") -> str:
-    """:data:`MP4_STYLE_WARNING` when the output drops the subtitles' styling that way, else ``""``."""
-    return MP4_STYLE_WARNING if output_extension(info, container) in _MP4_FAMILY else ""
+    """:data:`STYLE_WARNING` when the output drops the subtitles' styling, else ``""``."""
+    return "" if _format_of(output_extension(info, container)) == "matroska" else STYLE_WARNING
 
 
 def _format_of(extension: str) -> str:

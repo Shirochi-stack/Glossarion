@@ -58,7 +58,12 @@ class VideoLanguagesEditor(FullScreenEditor):
         return ft.Container(self.languages.control, expand=True)
 
     def collect(self) -> Any:
-        return self.languages.ticked()
+        import subtitle_settings as ss
+
+        ticked = self.languages.ticked()
+        if not ticked:
+            raise ValueError(ss.NO_LANGUAGE)
+        return ticked
 
 
 class StyleRow:
@@ -106,6 +111,12 @@ class SubtitleStyleEditor(FullScreenEditor):
         super().__init__(ctx, title=st.EDITOR_TITLE, on_save=on_save)
         self.show_line(self.line)
         self._mode_changed()
+
+    def show(self) -> "SubtitleStyleEditor":
+        super().show()
+        if self.font_file:
+            self.ctx.spawn(self._load_saved_font(self.font_file))
+        return self
 
     # ---- the fields ----------------------------------------------------------------------------------------------
 
@@ -323,6 +334,15 @@ class SubtitleStyleEditor(FullScreenEditor):
 
         os.makedirs(folder, exist_ok=True)
         return shutil.copy2(path, os.path.join(folder, name))
+
+    async def _load_saved_font(self, path: str) -> None:
+        import subtitle_style as st
+
+        try:
+            family = await self.ctx.run_io(st.font_family, path)
+        except ValueError:   # not there any more: the run's log says so
+            return
+        self._load_font(family, path)
 
     def _load_font(self, family: str, path: str) -> None:
         """The preview can draw a font that is not installed."""

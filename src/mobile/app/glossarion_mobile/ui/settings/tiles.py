@@ -1046,7 +1046,7 @@ class VideoLanguageTile(DropdownTile):
 
 
 class VideoContainerTile(DropdownTile):
-    """Subtitles › Output container: "Same as input" says what an MP4 does to the style."""
+    """Subtitles › Output container: "Same as input" says what an MP4 or WebM does to the style."""
 
     def _badge_controls(self) -> list[ft.Control]:
         import video_media
@@ -1054,8 +1054,8 @@ class VideoContainerTile(DropdownTile):
         out = super()._badge_controls()
         if self.value() == "same" and self.store.effective(("video_output_mode",)) != "files":
             color = semantic("warning", False)
-            out.append(ft.Text("⚠️ " + video_media.MP4_STYLE_WARNING, theme_style=ft.TextThemeStyle.BODY_SMALL, color=color,
-                               key="mp4-style-warning"))
+            out.append(ft.Text("⚠️ " + video_media.STYLE_WARNING, theme_style=ft.TextThemeStyle.BODY_SMALL, color=color,
+                               key="container-style-warning"))
         return out
 
 

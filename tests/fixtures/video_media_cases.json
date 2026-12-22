@@ -1236,7 +1236,7 @@
    "tracks": [["en.ass", "Chinese (Simplified)", ""]],
    "fonts": ["Font.ttf"],
    "output": "ep01.translated.webm",
-   "warns": false,
+   "warns": true,
    "args": [
     "-i", "@/ep01.webm", "-i", "@/en.ass", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-map", "0:2", "-c", "copy", "-c:s:0", "webvtt",
     "-metadata:s:s:0", "language=zho", "-metadata:s:s:0", "title=Chinese (Simplified) (Glossarion)", "-disposition:s:0", "default", "-disposition:s:1",
@@ -1253,7 +1253,7 @@
    "tracks": [["en.srt", "English", ""]],
    "fonts": [],
    "output": "ep01.translated.webm",
-   "warns": false,
+   "warns": true,
    "args": [
     "-i", "@/ep01.webm", "-i", "@/en.srt", "-map", "0:0", "-map", "0:1", "-map", "1:0", "-c", "copy", "-c:s:0", "webvtt", "-metadata:s:s:0",
     "language=eng", "-metadata:s:s:0", "title=English (Glossarion)", "-disposition:s:0", "default", "-strict", "experimental", "-f", "webm",

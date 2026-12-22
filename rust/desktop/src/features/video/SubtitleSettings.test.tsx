@@ -53,9 +53,9 @@ describe("Settings > Subtitles", () => {
     vi.mocked(pickPaths).mockReset();
   });
 
-  it("warns that MP4 files drop the style while the container is the input's", async () => {
+  it("warns that MP4 and WebM files drop the style while the container is the input's", async () => {
     const { row } = await mount();
-    const warning = () => screen.queryByText(/MP4 keeps plain text only/);
+    const warning = () => screen.queryByText(/MP4 and WebM keep plain text only/);
     expect(warning()).toBeTruthy();
     expect(document.querySelector('[data-setting="video_subtitle_style_mode"]')).toBeNull();
     fireEvent.click(row("video_output_container").getByRole("button", { name: "Output container" }));

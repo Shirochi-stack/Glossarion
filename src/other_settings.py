@@ -14564,7 +14564,7 @@ def _create_subtitles_section(self, parent_frame):
     self.video_output_container_combo.setCurrentIndex(
         max(0, self.video_output_container_combo.findData(self.config.get('video_output_container', 'same'))))
     grid.addWidget(self.video_output_container_combo, 1, 3)
-    self.video_container_warning_label = QLabel("⚠️ " + video_media.MP4_STYLE_WARNING)
+    self.video_container_warning_label = QLabel("⚠️ " + video_media.STYLE_WARNING)
     self.video_container_warning_label.setWordWrap(True)
     self.video_container_warning_label.setStyleSheet("color: #e0a040; font-size: 9pt;")
     grid.addWidget(self.video_container_warning_label, 2, 1, 1, 4)

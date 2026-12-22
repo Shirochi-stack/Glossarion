@@ -6,7 +6,8 @@ editor's half in ``rust/desktop/src/lib/subtitleStyle.ts``; all three pass ``tes
 
 * **ASS** keeps every part of the style. Sizes are meant for a picture 1080 lines high (:data:`PLAY_Y`); a style taken
   from a file made for another height is scaled.
-* **SRT** has only ``<b> <i> <u>`` and ``<font color>``, **VTT** a ``STYLE ::cue`` block (font, colours, box).
+* **SRT** has only ``<b> <i> <u>`` and ``<font color>``, **VTT** a ``STYLE ::cue`` block (font, colours, box), which
+  ffmpeg leaves out of a video: there the styled track is ASS (:func:`video_track`).
 * The format "Same as the subtitles" gives ASS when SRT or VTT text gets a style of its own, the only format that holds
   it. ASS subtitles keep their own styles unless "Override styles" is on.
 """
@@ -47,7 +48,7 @@ NOTES = {
     "ass": "ASS keeps every part of the style.",
     "srt": "SRT keeps bold, italic, underline and the text colour, if the player supports them. The rest is ignored.",
     "vtt": "VTT keeps the font, bold, italic, underline, the text colour and the box, if the player supports them. "
-           "The rest is ignored.",
+           "The rest is ignored. An MKV video gets them as an ASS track, because a VTT track loses them.",
 }
 KEEP_SUMMARY = "the subtitles' own look"
 PLAIN_SUMMARY = "plain"
@@ -71,6 +72,7 @@ ALIGNMENTS = ((1, "Bottom left"), (2, "Bottom centre"), (3, "Bottom right"), (4,
               (6, "Middle right"), (7, "Top left"), (8, "Top centre"), (9, "Top right"))
 _SRT_FIELDS = {"bold", "italic", "underline", "color"}
 _VTT_FIELDS = _SRT_FIELDS | {"font", "color_opacity", "box", "outline_color", "outline_opacity"}
+_VTT_LOOK = ("Fontname", "PrimaryColour", "OutlineColour", "Bold", "Italic", "Underline", "BorderStyle")   # the same in ASS
 
 
 def applies(field: str, output_format: str) -> bool:
@@ -198,9 +200,10 @@ def summary(mode: Any, line: Any) -> str:
     return ", ".join(parts)
 
 
-def active_style(mode: Any, line: Any) -> str:
-    """The style line to use; "" when the subtitles keep their own look."""
-    return "" if mode != "custom" or is_plain(line) else style_line(parse_style(line))
+def active_style(mode: Any, line: Any, override: bool = False) -> str:
+    """The style line to use; "" when the subtitles keep their own look. The plain style counts only with ``override``
+    ("Override styles"), where it replaces the styles of an ASS file."""
+    return "" if mode != "custom" or (is_plain(line) and not override) else style_line(parse_style(line))
 
 
 # ---- styles of .ass / .ssa files ----------------------------------------------------------------------------------
@@ -305,6 +308,7 @@ _TIMING = re.compile(rf"^\s*{_STAMP}\s*-->\s*{_STAMP}")
 _ASS_TAG = re.compile(r"\\(?:(an)(\d)|(1?c)(&?H?[0-9A-Fa-f]*&?)(?![A-Za-z(])|([bius])(\d*)(?![A-Za-z(])|(p)(\d+)|(r))")
 _SRT_TAG = re.compile(r"\{(\\[^{}]*)\}|<(/?)(b|i|u|s|font)((?:\s[^<>]*)?)>", re.IGNORECASE)
 _VTT_TAG = re.compile(r"<(/?)([^<>\s.]*)([^<>]*)>")
+_VTT_HEIGHT = re.compile(r"\sline:(\d+(?:\.\d+)?)%")   # the cue setting: 0% is the top of the picture
 
 
 def _milliseconds(hours: Any, minutes: Any, seconds: Any, fraction: Any) -> int:
@@ -392,8 +396,10 @@ def _text_lines(text: str, vtt: bool) -> List[Line]:
             block.pop()   # the next line's number
         words = "\n".join(block).strip("\n")
         if words.strip():
+            height = _VTT_HEIGHT.search(rows[at], match.end()) if vtt else None
             lines.append((_milliseconds(*match.groups()[:4]), _milliseconds(*match.groups()[4:]),
-                          (_vtt_line if vtt else _srt_line)(words)))
+                          ([("an", "8")] if height and float(height.group(1)) < 50 else [])
+                          + (_vtt_line if vtt else _srt_line)(words)))
     return lines
 
 
@@ -544,6 +550,12 @@ def _to_ass(lines: Sequence[Line], style: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def video_track(text: str, style: str) -> str:
+    """The text of a VTT file with a style as the ASS track of a video, with the parts of the style VTT keeps."""
+    look = parse_style(style)
+    return _to_ass(_text_lines(text, True), style_line({**parse_style(""), **{field: look[field] for field in _VTT_LOOK}}))
+
+
 def restyle_ass(text: str, style: str) -> str:
     """"Override styles": every style of an ASS or SSA file gets the look of ``style``; the names, the lines and the
     tags inside them stay. An SSA file becomes ASS."""
@@ -577,6 +589,7 @@ def convert(text: str, extension: str, output_format: str, style: str, override:
     target = extension if output_format == "same" else "." + output_format
     if ass and target in (".ass", ".ssa"):
         return (restyle_ass(text, style), ".ass") if style and override else (text, extension)
+    style = "" if is_plain(style) else style
     if output_format == "same" and style:
         target = ".ass"
     if target == extension and not style:

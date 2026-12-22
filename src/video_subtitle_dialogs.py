@@ -14,7 +14,7 @@ import subtitle_settings as ss
 import video_subtitle_job as job
 from hf_search_dialog import DIALOG_STYLE
 from ollama_settings_dialog import _styled_checkbox
-from qt_widget_helpers import CONTEXT_MENU_STYLE, CheckmarkDelegate, dialog_button, style_combo
+from qt_widget_helpers import CONTEXT_MENU_STYLE, CheckmarkDelegate, dialog_button, saved_beep, style_combo
 from subtitle_style_dialog import StyleRow
 
 _RADIO_STYLE = """
@@ -96,6 +96,19 @@ class _Question(QDialog):
         style_combo(combo)
         return combo
 
+    def add_warning(self) -> None:
+        self.warning = QLabel("")
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("color: #f07070;")
+        self.warning.hide()
+        self.box.addWidget(self.warning)
+
+    def refused(self, problem: str) -> bool:
+        """Show why the dialog can't be accepted yet; an empty ``problem`` hides the line."""
+        self.warning.setText(problem)
+        self.warning.setVisible(bool(problem))
+        return bool(problem)
+
     def finish(self) -> None:
         """The "Don't ask again" box and the buttons."""
         self.box.addSpacing(8)
@@ -151,6 +164,7 @@ class LanguagesDialog(_Question):
         self.languages.setMinimumHeight(320)
         self.box.addWidget(self.languages, 1)
         self.box.addWidget(self.hint(ss.LANGUAGES_TIP))
+        self.add_warning()
         row = QHBoxLayout()
         row.addStretch()
         self.ok, cancel = dialog_button("💾 Save", "save"), dialog_button("Cancel", "close")
@@ -160,6 +174,11 @@ class LanguagesDialog(_Question):
         row.addWidget(self.ok)
         row.addWidget(cancel)
         self.box.addLayout(row)
+
+    def accept(self) -> None:
+        if not self.refused("" if self.languages.ticked() else ss.NO_LANGUAGE):
+            saved_beep()
+            super().accept()
 
     def answer(self) -> List[str]:
         return ss.kept_languages(self.config, self.languages.ticked())
@@ -228,11 +247,7 @@ class OptionsDialog(_Question):
         self.box.addSpacing(6)
         self.style_row = StyleRow(question.style, question.output_format, owner=self)
         self.box.addWidget(self.style_row)
-        self.warning = QLabel("")
-        self.warning.setWordWrap(True)
-        self.warning.setStyleSheet("color: #f07070;")
-        self.warning.hide()
-        self.box.addWidget(self.warning)
+        self.add_warning()
         self.finish()
 
     def changeEvent(self, event: Any) -> None:
@@ -252,9 +267,7 @@ class OptionsDialog(_Question):
         problem = "" if self.ticked() else ss.NO_LANGUAGE
         if not problem and self.backends and self.backends.checkedButton().choice == "api" and not self.question.api_entry:
             problem = transcription_core.NO_API_KEYS
-        self.warning.setText(problem)
-        self.warning.setVisible(bool(problem))
-        if not problem:
+        if not self.refused(problem):
             super().accept()
 
     def answer(self) -> ss.OptionsAnswer:

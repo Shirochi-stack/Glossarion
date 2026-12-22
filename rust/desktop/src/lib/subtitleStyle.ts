@@ -32,7 +32,7 @@ export const NOTES: Record<string, string> = {
   same: "SRT and VTT subtitles become ASS files when they get a style: ASS is the only format that keeps all of it.",
   ass: "ASS keeps every part of the style.",
   srt: "SRT keeps bold, italic, underline and the text colour, if the player supports them. The rest is ignored.",
-  vtt: "VTT keeps the font, bold, italic, underline, the text colour and the box, if the player supports them. The rest is ignored.",
+  vtt: "VTT keeps the font, bold, italic, underline, the text colour and the box, if the player supports them. The rest is ignored. An MKV video gets them as an ASS track, because a VTT track loses them.",
 };
 export const ALIGNMENTS: Array<[string, string]> = [
   ["1", "Bottom left"], ["2", "Bottom centre"], ["3", "Bottom right"], ["4", "Middle left"], ["5", "Middle centre"],

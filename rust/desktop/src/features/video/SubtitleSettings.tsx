@@ -88,13 +88,13 @@ export const SUBTITLE_CONTROLS: Record<string, ComponentType<ControlProps>> = {
   video_subtitle_style: SubtitleStyleControl,
 };
 
-/** MP4 files drop the style (engine `video_media::style_warning`). */
+/** MP4 and WebM files drop the style (engine `video_media::style_warning`). */
 function ContainerWarning() {
   const shown = useSettings((s) => (s.config.video_output_container ?? "same") === "same" && s.config.video_output_mode !== "files");
   if (!shown) return null;
   return (
     <div className="mt-1 text-[12.5px] leading-relaxed text-warn">
-      ⚠️ MP4 keeps plain text only: fonts, colours, outlines and positions from the style are ignored. Choose MKV to keep them.
+      ⚠️ MP4 and WebM keep plain text only: fonts, colours, outlines and positions from the style are ignored. Choose MKV to keep them.
     </div>
   );
 }

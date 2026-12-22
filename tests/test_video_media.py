@@ -104,7 +104,7 @@ def test_mux_command(case, tmp_path):
     assert [[stream.index, name] for stream, name in command.covers] == case["covers"]
     assert [stream.index for stream in command.dropped] == case["dropped"]
     assert vm.output_name(info, case["container"]) == case["output"]
-    assert vm.style_warning(info, case["container"]) == (vm.MP4_STYLE_WARNING if case["warns"] else "")
+    assert vm.style_warning(info, case["container"]) == (vm.STYLE_WARNING if case["warns"] else "")
 
 
 # ---- the interface ------------------------------------------------------------------------------------------------
@@ -481,6 +481,23 @@ def test_real_mp4_same_container_and_mkv(media, tmp_path):
     made = vm.probe(mkv)
     assert [(s.codec, s.language) for s in made.subtitles] == [("ass", "ko"), ("subrip", "en")]
     assert [s.codec for s in made.streams if s.is_cover] == ["mjpeg"]
+
+
+def test_real_styled_vtt(media, tmp_path):
+    """ffmpeg leaves the STYLE block of a VTT file out of the video; the ASS track made from it keeps the look."""
+    import subtitle_style as st
+
+    style = "Style: Mine,Comic Test,70,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1"
+    vtt = st.convert(SRT, ".srt", "vtt", style, False)[0]
+    assert "Comic Test" in vtt
+    (tmp_path / "a.vtt").write_text(vtt, encoding="utf-8")
+    (tmp_path / "a.ass").write_text(st.video_track(vtt, style), encoding="utf-8")
+    info = vm.probe(str(media / "in.mkv"))
+    for name, codec, kept in (("a.vtt", "webvtt", False), ("a.ass", "ass", True)):
+        made = vm.probe(vm.mux(info, [vm.MuxTrack(str(tmp_path / name), "English")], str(tmp_path / f"{codec}.mkv")))
+        assert made.subtitles[0].codec == codec
+        back = Path(vm.extract_subtitle(made, made.subtitles[0], str(tmp_path / f"{codec}_back"))).read_text("utf-8")
+        assert "there" in back and ("Comic Test" in back) is kept
 
 
 def test_real_avi_and_audio_files(media, tmp_path):

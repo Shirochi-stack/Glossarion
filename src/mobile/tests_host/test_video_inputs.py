@@ -186,7 +186,7 @@ def _settings_tests():
 
 
 @needs_flet
-def test_the_subtitles_section_and_its_style_editor(tmp_path):
+def test_the_subtitles_section_and_its_style_editor(tmp_path, monkeypatch):
     import subtitle_style as st
     from glossarion_mobile.ui.settings import tiles
     from glossarion_mobile.ui.settings.model import FOLDED_KEYS
@@ -213,12 +213,12 @@ def test_the_subtitles_section_and_its_style_editor(tmp_path):
         assert not set(screen.keys) & set(FOLDED_KEYS)
         shown = screen.tiles
         assert isinstance(shown["video_subtitle_ask_again"], tiles.SwitchTile)
-        # the container: "Same as input" warns about MP4 while a video is made
+        # the container: "Same as input" warns about MP4 and WebM while a video is made
         container = shown["video_output_container"]
 
         def warned():
             container.refresh()
-            return any(getattr(badge, "key", "") == "mp4-style-warning" for badge in container.badges.controls)
+            return any(getattr(badge, "key", "") == "container-style-warning" for badge in container.badges.controls)
 
         assert warned()
         container.apply("mkv")
@@ -233,6 +233,10 @@ def test_the_subtitles_section_and_its_style_editor(tmp_path):
         editor = languages.activate()
         editor.languages.boxes[1].value = False
         assert editor.save() and store.get("video_output_languages") == []
+        editor = languages.activate()
+        editor.languages.boxes[0].value = False      # none: it says so and stays open
+        assert not editor.save() and not editor.closed and editor.error_text.value == ss.NO_LANGUAGE
+        editor.close()
         # the style
         style = shown["video_subtitle_style"]
         assert style.value_text.value.startswith(st.KEEP_SUMMARY)
@@ -257,7 +261,19 @@ def test_the_subtitles_section_and_its_style_editor(tmp_path):
         picker.on_pick("#ff8800")
         await editor.use_font_file(str(path), "mine.ass")
         assert editor.error_text.value == st.ERR_FONT.format(name="mine.ass")
+        monkeypatch.setattr(st, "font_family", lambda path, name="": "My Font")
+        await editor.use_font_file(str(path), "mine.ttf")
+        assert editor.fields["font"].value == "My Font"
         assert editor.save()
+        # opened again: the preview draws with the saved font file
+        session.page.fonts = None
+        again = style.activate()
+        for _ in range(200):
+            if session.page.fonts:
+                break
+            await asyncio.sleep(0.01)
+        assert session.page.fonts == {"My Font": str(path)} and again.font_file == str(path)
+        again.close()
         saved = store.get("video_subtitle_style")
         assert st.editor_values(saved)["color"] == "#FF8800" and store.get("video_subtitle_style_mode") == "custom"
         assert style.value_text.value == ss.style_summary(ss.style_values(ss.load(store.snapshot())))

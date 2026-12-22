@@ -269,11 +269,21 @@ def test_the_style_and_the_format_of_the_output(media, tmp_path):
     font.unlink()
     write({})
     assert vm.BACKENDS[0].fonts == [] and any("font file of the subtitle style is not there" in line for line in lines)
-    names, tracks = write({"video_subtitle_output_format": "vtt"})
+    # VTT: the file has the style; ffmpeg would lose it, so the video gets an ASS track made from the file
+    names, tracks = write({"video_subtitle_output_format": "vtt", "video_subtitle_style": "Style: Mine,Impact,70"})
+    assert names == ["ep01.en.vtt"] and 'font-family: "Impact"' in (folder / "ep01.en.vtt").read_text("utf-8")
+    assert "Style: Default,Impact,60," in tracks[0][1]   # VTT has no size
+    assert not (folder / "source").exists() or not list((folder / "source").glob("*.track.*"))
+    names, tracks = write({"video_subtitle_output_format": "vtt", "video_subtitle_style_mode": "keep"})
     assert names == ["ep01.en.vtt"] and tracks[0][1].startswith("WEBVTT")
     # an edited file is kept until its text or the settings change
-    (folder / "ep01.en.vtt").write_text("edited", "utf-8")
-    assert write({"video_subtitle_output_format": "vtt"})[1][0][1] == "edited"
+    write({"video_subtitle_output_format": "vtt"})
+    edited = (folder / "ep01.en.vtt").read_text("utf-8").replace("Hello", "edited")
+    (folder / "ep01.en.vtt").write_text(edited, "utf-8")
+    assert write({"video_subtitle_output_format": "vtt"})[1][0][1].endswith(",,edited\n")
+    # "Override styles" is for ASS files: turned on, another subtitle's file stays as it is
+    write({"video_subtitle_output_format": "vtt", "video_subtitle_override_styles": True})
+    assert (folder / "ep01.en.vtt").read_text("utf-8") == edited
     base.write_text("1\n00:00:01,000 --> 00:00:03,000\nBye\n", "utf-8")
     assert "Bye" in write({"video_subtitle_output_format": "vtt"})[1][0][1]
     names, _tracks = write({"video_output_mode": "files"})
@@ -282,6 +292,22 @@ def test_the_style_and_the_format_of_the_output(media, tmp_path):
     (folder / "en/translation_progress.json").write_text('{"chapters": {"1": {"status": "completed"}}}', "utf-8")
     (folder / "ep01.en.ass").unlink()
     assert vj._language_finished(str(folder), vj.load_record(str(folder))["languages"][0])
+
+
+def test_the_plain_style_over_the_styles_of_an_ass_file(media, tmp_path):
+    path, folder = video(tmp_path), tmp_path / "out"
+    vj.begin(str(folder), path, ss.TRANSCRIBE, ss.load({}))
+    base = folder / "en/ep01.en.ass"
+    base.parent.mkdir()
+    base.write_text(json.loads((ROOT / "tests/fixtures/subtitle_style_cases.json").read_text("utf-8"))["texts"]["ass"], "utf-8")
+    vj.change_record(str(folder), lambda r: r["languages"][0].update(status="done", base="en/ep01.en.ass"))
+
+    def track(override):
+        config = {"video_subtitle_style_mode": "custom", "video_subtitle_override_styles": override}
+        return json.loads(Path(vj.write_output(str(folder), log=lambda line: None, config=config)).read_text("utf-8"))[0][1]
+
+    assert track(False) == base.read_text("utf-8")
+    assert "Impact" not in track(True) and "Style: Sign,Arial,40," in track(True)
 
 
 @pytest.mark.parametrize("case", CASES["output_settings"], ids=range(len(CASES["output_settings"])))

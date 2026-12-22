@@ -24,9 +24,9 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[".mp3", ".wav", ".m4a", ".flac", ".ogg",
 pub const SUBTITLE_EXTENSIONS: &[&str] = &[".srt", ".ass", ".ssa", ".vtt", ".sbv", ".lrc"];
 
 pub const NOT_INSTALLED: &str = "ffmpeg is not installed. Install \"Video subtitles (ffmpeg)\" under Packages in Settings.";
-/// Shown beside the "Same as input" container choice and in the run log when the output is an MP4 / MOV / M4V.
-pub const MP4_STYLE_WARNING: &str =
-    "MP4 keeps plain text only: fonts, colours, outlines and positions from the style are ignored. Choose MKV to keep them.";
+/// Shown beside the "Same as input" container choice and in the run log when the output is an MP4 / MOV / M4V or WebM.
+pub const STYLE_WARNING: &str =
+    "MP4 and WebM keep plain text only: fonts, colours, outlines and positions from the style are ignored. Choose MKV to keep them.";
 
 // ---------------------------------------------------------------------------------------------
 // Languages
@@ -643,9 +643,9 @@ pub fn output_name(info: &MediaInfo, container: &str) -> String {
     format!("{}.translated{}", split_name(&info.name()).0, output_extension(info, container))
 }
 
-/// [`MP4_STYLE_WARNING`] when the output drops the subtitles' styling that way.
+/// [`STYLE_WARNING`] when the output drops the subtitles' styling.
 pub fn style_warning(info: &MediaInfo, container: &str) -> Option<&'static str> {
-    matches!(Format::of(&output_extension(info, container)), Format::Mp4 | Format::Mov).then_some(MP4_STYLE_WARNING)
+    (Format::of(&output_extension(info, container)) != Format::Matroska).then_some(STYLE_WARNING)
 }
 
 fn text(path: &Path) -> String {
@@ -973,6 +973,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subtitle_style;
     use serde_json::json;
 
     fn cases() -> Value {
@@ -1221,6 +1222,23 @@ mod tests {
             assert_eq!(left_out.iter().map(|x| x.codec.as_str()).collect::<Vec<_>>(), dropped);
             let made = tools.probe(&out, None).unwrap();
             assert_eq!(made.streams.iter().map(|x| x.codec.as_str()).collect::<Vec<_>>(), codecs);
+        }
+
+        // a VTT file with a style: ffmpeg leaves the STYLE block out of the video, the ASS track made from it keeps the look
+        let style = "Style: Mine,Comic Test,70,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1";
+        let (vtt, _) = subtitle_style::convert(&std::fs::read_to_string(at("a.srt")).unwrap(), ".srt", "vtt", style, false);
+        assert!(vtt.contains("Comic Test"));
+        std::fs::write(at("a.vtt"), &vtt).unwrap();
+        std::fs::write(at("a.ass"), subtitle_style::video_track(&vtt, style)).unwrap();
+        for (name, codec, kept) in [("a.vtt", "webvtt", false), ("a.ass", "ass", true)] {
+            let track = [MuxTrack { path: at(name), language: "English".into(), ..Default::default() }];
+            let out = at("styled").join(format!("{codec}.mkv"));
+            tools.mux(&info, &track, &out, "same", &[], None).unwrap();
+            let made = tools.probe(&out, None).unwrap();
+            assert_eq!(made.subtitles()[0].codec, codec);
+            let back = tools.extract_subtitle(&made, made.subtitles()[0], &at("styled").join(codec), None).unwrap();
+            let back = std::fs::read_to_string(&back).unwrap();
+            assert!(back.contains("there") && back.contains("Comic Test") == kept, "{back}");
         }
 
         let text_track = tools.extract_subtitle(&mp4, mp4.subtitles()[0], &at("back"), None).unwrap();

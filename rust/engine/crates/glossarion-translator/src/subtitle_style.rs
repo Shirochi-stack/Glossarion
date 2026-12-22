@@ -146,9 +146,10 @@ fn is_plain(line: &str) -> bool {
         && ["StrikeOut", "ScaleX", "ScaleY", "Spacing", "Angle"].iter().all(|f| style[f] == plain[f])
 }
 
-/// The style line to use; "" when the subtitles keep their own look.
-pub fn active_style(mode: &str, line: &str) -> String {
-    if mode != "custom" || is_plain(line) { String::new() } else { style_line(&parse_style(line)) }
+/// The style line to use; "" when the subtitles keep their own look. The plain style counts only with
+/// `override_styles` ("Override styles"), where it replaces the styles of an ASS file.
+pub fn active_style(mode: &str, line: &str, override_styles: bool) -> String {
+    if mode != "custom" || (is_plain(line) && !override_styles) { String::new() } else { style_line(&parse_style(line)) }
 }
 
 // ---- styles of .ass / .ssa files --------------------------------------------------------------------------------
@@ -446,7 +447,13 @@ fn text_lines(text: &str, vtt: bool) -> Vec<Line> {
         let words = block.join("\n");
         let words = words.trim_matches('\n');
         if !words.trim().is_empty() {
-            let tokens = if vtt { vtt_line(words) } else { srt_line(words) };
+            let mut tokens = if vtt { vtt_line(words) } else { srt_line(words) };
+            // the cue setting: 0% is the top of the picture
+            let settings = found.get(0).map_or("", |m| &rows[*at][m.end()..]);
+            let height = matched(pattern!(r"\sline:(\d+(?:\.\d+)?)%"), settings).filter(|_| vtt);
+            if height.is_some_and(|m| self::number(group(&m, 1), 100.0) < 50.0) {
+                tokens.insert(0, Token::Place("8".into()));
+            }
             lines.push(Line { start: milliseconds(found, 1), end: milliseconds(found, 5), tokens });
         }
     }
@@ -667,6 +674,16 @@ fn to_ass(lines: &[Line], style: &str) -> String {
     out
 }
 
+/// The text of a VTT file with a style as the ASS track of a video, with the parts of the style VTT keeps (ffmpeg leaves
+/// the file's STYLE block out).
+pub fn video_track(text: &str, style: &str) -> String {
+    let (look, mut kept) = (parse_style(style), parse_style(""));
+    for field in ["Fontname", "PrimaryColour", "OutlineColour", "Bold", "Italic", "Underline", "BorderStyle"] {
+        kept.insert(field, look[field].clone());
+    }
+    to_ass(&text_lines(text, true), &style_line(&kept))
+}
+
 /// "Override styles": every style of an ASS or SSA file gets the look of `style`; the names, the lines and the tags
 /// inside them stay. An SSA file becomes ASS.
 fn restyle_ass(text: &str, style: &str) -> String {
@@ -711,6 +728,7 @@ pub fn convert(text: &str, extension: &str, output_format: &str, style: &str, ov
     if ass && matches!(target.as_str(), ".ass" | ".ssa") {
         return if style.is_empty() || !override_styles { unchanged() } else { (restyle_ass(text, style), ".ass".into()) };
     }
+    let style = if is_plain(style) { "" } else { style };
     if output_format == "same" && !style.is_empty() {
         target = ".ass".into();
     }
@@ -750,8 +768,9 @@ mod tests {
     fn styles_match_python() {
         let c = cases();
         for case in c["editor"].as_array().unwrap() {
-            assert_eq!(active_style("custom", s(case, "result")), s(case, "active"));
-            assert_eq!(active_style("keep", s(case, "result")), "");
+            assert_eq!(active_style("custom", s(case, "result"), false), s(case, "active"));
+            assert_eq!(active_style("custom", s(case, "result"), true), s(case, "result"));
+            assert_eq!(active_style("keep", s(case, "result"), true), "");
         }
         for case in c["styles"].as_array().unwrap() {
             assert_eq!(json!(styles_of(s(case, "text"))), case["styles"]);
@@ -763,11 +782,14 @@ mod tests {
         let c = cases();
         for case in c["conversions"].as_array().unwrap() {
             let text = s(&c["texts"], s(case, "source"));
-            let style = active_style("custom", s(case, "style"));
             let override_styles = case["override"].as_bool().unwrap();
+            let style = active_style("custom", s(case, "style"), override_styles);
             let (made, extension) = convert(text, s(case, "extension"), s(case, "format"), &style, override_styles);
             let want = if case["unchanged"] == true { text } else { s(case, "text") };
             assert_eq!((made.as_str(), extension.as_str()), (want, s(case, "to")), "{} to {}", case["source"], case["format"]);
+        }
+        for case in c["video_tracks"].as_array().unwrap() {
+            assert_eq!(video_track(s(case, "source"), s(case, "style")), s(case, "text"));
         }
     }
 
