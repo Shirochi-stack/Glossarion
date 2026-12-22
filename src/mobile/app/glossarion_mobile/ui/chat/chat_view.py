@@ -195,8 +195,8 @@ _SHEET_OVERRIDE_KEYS = {"model": "model", "profile": "profile", "language": "tar
 CONTEXT_CONFIG_KEYS = ("model", "active_profile", "prompt_profiles", "output_language", "glossary_target_language")
 _ATTACH_EXTENSIONS = [
     "txt", "epub", "pdf", "md", "markdown", "html", "htm", "xhtml", "xml", "json", "csv", "tsv", "srt", "ass", "ssa",
-    "lrc", "vtt", "sbv", "log", "sdlxliff", "zip", "cbz", "mp4", "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif",
-    "tiff", "svg", "ico", "heic", "heif", "avif", "jxl",
+    "lrc", "vtt", "sbv", "log", "sdlxliff", "zip", "cbz", "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif",
+    "tiff", "svg", "ico", "heic", "heif", "avif", "jxl", *(extension.lstrip(".") for extension in MEDIA_EXTENSIONS),
 ]
 _IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif", "avif", "jxl"]
 COPIED_SECONDS = 1.6

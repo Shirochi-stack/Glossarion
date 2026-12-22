@@ -36,7 +36,7 @@ class KoboldConfirm:
         self.timeout = timeout
         self.last_dialog: Any = None
 
-    def __call__(self, title: Any, text: Any) -> Any:
+    def __call__(self, title: Any, *text: Any) -> Any:
         loop = self.loop()
         try:
             running = asyncio.get_running_loop()
@@ -46,7 +46,7 @@ class KoboldConfirm:
             log.warning("KoboldCpp asked %r with no UI loop to ask on: the download is declined", title)
             return self.refused
         try:
-            return asyncio.run_coroutine_threadsafe(self.ask(title, text), loop).result(self.timeout)
+            return asyncio.run_coroutine_threadsafe(self.ask(title, *text), loop).result(self.timeout)
         except Exception as exc:
             log.warning("KoboldCpp question %r got no answer (%s): the download is declined", title, exc)
             return self.refused

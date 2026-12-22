@@ -30,6 +30,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
+from glossarion_mobile.services.media_types import AUDIO_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS
 from glossarion_mobile.ui.chat.output_modes import (
     IMAGE_ATTACHMENT_EXTENSIONS,
     VISION_ARCHIVE_ATTACHMENT_EXTENSIONS,
@@ -101,10 +102,10 @@ def _stream() -> Any:
 # ---------------------------------------------------------------------------
 
 #: UI_SPEC §2.3: the chat also accepts the main-window inputs Direct Text lacks. The
-#: regular pipeline handles them (ZIP -> EPUB, SDLXLIFF, video), so the run hands them to
+#: regular pipeline handles them (ZIP -> EPUB, SDLXLIFF, video and audio), so the run hands them to
 #: it as-is (``prepare_direct_text_input(extra_pass_through_extensions=...)``; recorded
 #: mobile divergence).
-MOBILE_EXTRA_ATTACHMENT_EXTENSIONS = frozenset({".sdlxliff", ".zip", ".mp4"})
+MOBILE_EXTRA_ATTACHMENT_EXTENSIONS = frozenset({".sdlxliff", ".zip", *MEDIA_EXTENSIONS})
 
 #: UI_SPEC §2.12.1: attachments that get a Plan card first (unless "Skip plan").
 PLAN_EXTENSIONS = frozenset({".epub", ".pdf", ".cbz", ".zip", ".sdlxliff", ".srt", ".ass", ".ssa", ".lrc", ".vtt", ".sbv"})
@@ -148,8 +149,10 @@ def attachment_icon(extension: str) -> str:
         return "SUBTITLES"
     if ext == ".zip":
         return "FOLDER_ZIP"
-    if ext == ".mp4":
+    if ext in VIDEO_EXTENSIONS:
         return "MOVIE"
+    if ext in AUDIO_EXTENSIONS:
+        return "AUDIOTRACK"
     return "DESCRIPTION"
 
 

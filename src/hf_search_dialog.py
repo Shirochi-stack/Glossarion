@@ -110,7 +110,7 @@ def ask_transcription_gpu(window: Any, gpu: str, size: int) -> str:
 
 
 def install_kobold_confirm(window: Any) -> None:
-    """KoboldCpp asks here before any download (``koboldpull.set_confirm``) and before transcribing with an NVIDIA GPU
+    """What a worker may ask the user. KoboldCpp asks here before any download (``koboldpull.set_confirm``) and before transcribing with an NVIDIA GPU
     whose build is missing (``koboldpull.set_gpu_question``): a box over ``window``, shown on the Qt thread even when a
     translation or read-aloud worker needs the file (the worker waits for the answer)."""
     from PySide6.QtCore import QThread, Signal
@@ -149,6 +149,8 @@ def install_kobold_confirm(window: Any) -> None:
     koboldpull.set_confirm(window._kobold_confirm)
     window._kobold_gpu_question = _Ask(lambda gpu, size: ask_transcription_gpu(window, gpu, size), "")
     koboldpull.set_gpu_question(window._kobold_gpu_question)
+    import video_subtitle_dialogs
+    video_subtitle_dialogs.install(window, _Ask)   # the questions of a run with videos
     try:  # the same question before Glossarion's own browser download (no Chromium-based browser installed)
         import chrome_for_testing
         chrome_for_testing.set_confirm(window._kobold_confirm)

@@ -117,6 +117,8 @@ OWNER_MODULES = (
     "rpgmaker_job.py",
     # speech to subtitles: the Transcription pool and its run settings
     "transcription_core.py",
+    # video and audio inputs: what the questions of a run remember
+    "subtitle_settings.py",
     "translator_gui.py",
 )
 OWNER_CLASSES = ("TranslatorGUI",)          # plus every *Mixin class in OWNER_MODULES

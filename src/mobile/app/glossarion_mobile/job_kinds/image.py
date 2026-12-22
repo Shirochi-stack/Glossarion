@@ -24,12 +24,13 @@ import os
 from typing import Any
 
 from glossarion_mobile.job_kinds.translate import check_inputs, run_translation
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
 
 __all__ = ["KINDS", "VIDEO_INPUT_EXTENSIONS", "apply_output_mode", "generated_media", "media_input_extensions", "run"]
 
-#: The worker's ``image_extensions | video_extensions`` (translation_pipeline: images go to
-#: ``_process_image_file``): ``IMAGE_ATTACHMENT_EXTENSIONS`` plus its video literal.
-VIDEO_INPUT_EXTENSIONS = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm"})
+#: Video and audio inputs: the worker translates their subtitles or speech (``video_subtitle_job``) whatever the
+#: output mode says; images (``IMAGE_ATTACHMENT_EXTENSIONS``) go to ``_process_image_file``.
+VIDEO_INPUT_EXTENSIONS = frozenset(MEDIA_EXTENSIONS)
 
 
 def _image_extensions() -> frozenset:

@@ -35,6 +35,8 @@ from verified_download import cancelled
 RECORD_NAME = "video_job.json"
 SOURCE_FOLDER = "source"
 MEDIA_EXTENSIONS = video_media.VIDEO_EXTENSIONS + video_media.AUDIO_EXTENSIONS
+VIDEO_FILE_PATTERNS = " ".join(f"*{extension}" for extension in video_media.VIDEO_EXTENSIONS)
+AUDIO_FILE_PATTERNS = " ".join(f"*{extension}" for extension in video_media.AUDIO_EXTENSIONS)
 
 #: ``source.state``: what was done to get the subtitles; ``pending`` and ``failed`` before that.
 SOURCE_STATES = {"copied": "Copied", "extracted": "Taken from the file", "transcribed": "Transcribed",

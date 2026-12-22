@@ -155,6 +155,15 @@ class SettingsFeature:
                                    store=feature.store)
         except Exception:
             log.exception("registering the KoboldCpp download question failed")
+        try:  # a run with videos asks here what to translate and into which languages
+            from glossarion_mobile.services import video_questions
+
+            navigate = feature.navigate_name
+            video_questions.install(
+                lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None), store=feature.store,
+                open_keys=(lambda: navigate("settings.keys.pool", {"pool": "transcription"})) if navigate else None)
+        except Exception:
+            log.exception("registering the video questions failed")
         feature.attach(app)
         return feature
 

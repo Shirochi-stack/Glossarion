@@ -1478,6 +1478,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
     def _transcription_run(self) -> "ft.Control":
         """Which entries transcribe and what koboldpull/ runs on (desktop: the combos of the same pool). A phone has no
         second choice: it uses the KoboldCpp of the user's PC."""
+        import subtitle_settings
         import transcription_core as tc
         from glossarion_mobile.ui.screens.local_ai import _real_phone
 
@@ -1492,8 +1493,13 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
                                      tc.saved_backend(saved), tc.BACKENDS)
         self.device_picker = picker(tc.DEVICE_KEY, "transcription-device", "koboldpull/ transcribes on", tc.DEVICE_TIP,
                                     tc.saved_device(saved), tc.DEVICES)
+        self.ask_again = ft.Checkbox(
+            label=subtitle_settings.ASK_AGAIN_LABEL, tooltip=subtitle_settings.ASK_AGAIN_TIP, key="video-ask-again",
+            value=bool(self.controller.setting("video_subtitle_ask_again", True)),
+            on_change=lambda e: self.controller.set_setting("video_subtitle_ask_again", bool(e.control.value)))
         shown = [self.backend_picker] if _real_phone() else [self.backend_picker, self.device_picker]
-        return ft.Container(ft.Row(shown, wrap=True, spacing=12, run_spacing=8), padding=ft.Padding.only(top=8))
+        return ft.Container(ft.Row([*shown, self.ask_again], wrap=True, spacing=12, run_spacing=8,
+                                   vertical_alignment=ft.CrossAxisAlignment.CENTER), padding=ft.Padding.only(top=8))
 
     def _footer(self) -> "ft.Control":
         self.add_button = ft.FilledButton(content="Add key", icon=ft.Icons.ADD, on_click=lambda e: self.open_editor(None))

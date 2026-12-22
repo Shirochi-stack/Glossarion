@@ -1452,7 +1452,7 @@ class ModelsKeysFeature:
                     "translation")
         if key in ("use_main_key_fallback", "fallback_key_shuffle"):
             pool = "fallback"
-        elif key in ("transcription_local_device", "video_transcribe_backend"):
+        elif key in ("transcription_local_device", "video_transcribe_backend", "video_subtitle_ask_again"):
             pool = "transcription"
         return self.make_screen(parse_route(build_route("settings.keys.pool", {"pool": pool})))
 

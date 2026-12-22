@@ -42,8 +42,8 @@ _ICONS = {
     ".epub": "MENU_BOOK", ".pdf": "PICTURE_AS_PDF", ".txt": "DESCRIPTION", ".md": "DESCRIPTION",
     ".html": "HTML", ".xhtml": "HTML", ".htm": "HTML", ".json": "DATA_OBJECT", ".csv": "TABLE_CHART",
     ".png": "IMAGE", ".jpg": "IMAGE", ".jpeg": "IMAGE", ".webp": "IMAGE", ".gif": "IMAGE",
-    ".zip": "FOLDER_ZIP", ".cbz": "FOLDER_ZIP", ".mp3": "AUDIOTRACK", ".wav": "AUDIOTRACK", ".mp4": "MOVIE",
-    ".log": "TERMINAL",
+    ".zip": "FOLDER_ZIP", ".cbz": "FOLDER_ZIP", ".log": "TERMINAL",
+    **dict.fromkeys(VIDEO_EXTENSIONS, "MOVIE"), **dict.fromkeys(AUDIO_EXTENSIONS, "AUDIOTRACK"),
 }
 #: Images the MediaViewer's ``Image`` renders on every platform.
 IMAGE_VIEW_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})

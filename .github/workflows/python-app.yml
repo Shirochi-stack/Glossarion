@@ -119,6 +119,8 @@ jobs:
           tests/test_subtitle_formats.py \
           tests/test_video_media.py \
           tests/test_transcription.py \
+          tests/test_video_subtitle_job.py \
+          tests/test_video_subtitle_dialogs.py \
           tests/test_block_other_scripts.py \
           tests/test_ollamapull_batch_readiness.py \
           tests/test_hf_search_core.py \
@@ -317,7 +319,7 @@ jobs:
             # a 404 on a custom prefix searches the real endpoint (desktop and mobile share it)
             "custom_endpoint_discovery",
             # video and audio files for the subtitle feature (tracks, sidecar files, mux) and the ffmpeg pins
-            "video_media", "ffmpeg_deps", "transcription_core",
+            "video_media", "ffmpeg_deps", "transcription_core", "subtitle_settings", "video_subtitle_job",
         )
         failed = []
         for name in SHARED:
