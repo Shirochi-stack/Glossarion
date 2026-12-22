@@ -846,7 +846,7 @@ def _glossary_name_toggle_row(self, var_name, config_key, default, text, tooltip
     """One of the glossary name check's toggles, shared by Other Settings and the QA Scanner settings:
     each dialog builds a row; a change in one moves every other open row of the same setting (saved
     by either dialog's save_config). ``on_change(checked)`` runs for this row's own value (the QA
-    scanner's label follows "Use NER"); ``enabled=False`` shows it unchecked and greyed out."""
+    scanner's plural / tense rows); ``enabled=False`` shows it unchecked and greyed out."""
     from PySide6.QtWidgets import QHBoxLayout, QWidget
 
     if not hasattr(self, var_name):
@@ -991,27 +991,90 @@ def glossary_name_inflection_types_row(self, dialog_parent):
     return row
 
 
-def glossary_name_ner_row(self, on_change=None):
-    """"Use Named Entity Recognition model (NER)" (``glossary_name_check_use_ner_var``, default on);
-    greyed out with the reason in builds without ONNX Runtime."""
+def glossary_name_ner_status_label(self):
+    """The NER status beside a glossary name check toggle (Other Settings and the QA Scanner settings):
+    "NER installed" / "NER model not installed" / "NER not installed: ONNX Runtime missing" / "NER not
+    available in this build" (``glossary_name_check.NER_STATUS_TEXTS``, the same in Flet and the Rust app).
+    Every open label follows an install (``refresh_glossary_name_ner_status``)."""
+    from PySide6.QtWidgets import QLabel
+
+    label = QLabel()
+    label.setObjectName("glossary_name_ner_status")
+    labels = getattr(self, '_glossary_name_ner_status_labels', None)
+    if labels is None:
+        labels = self._glossary_name_ner_status_labels = []
+    labels.append(label)
+    refresh_glossary_name_ner_status(self)
+    return label
+
+
+def refresh_glossary_name_ner_status(self, state=None):
+    """Show ``state`` (None: ``ner_status()`` now) in every open NER status label."""
+    import glossary_name_check as name_check
+
+    state = state or name_check.ner_status()
+    ready = state == name_check.NER_READY
+    color = "#4caf50" if ready else ("#9e9e9e" if state == name_check.NER_UNSUPPORTED else "#e0a030")
+    text = ("✓ " if ready else "⚠ ") + name_check.NER_STATUS_TEXTS[state]
+    tooltip = ("The named-entity model (NER) finds the names in the translation." if ready else
+               "Without NER no names are checked." + (
+                   " Turning the check on offers the install (PyTorch is not needed)."
+                   if name_check.ner_needs_install(state) else ""))
+    for label in list(getattr(self, '_glossary_name_ner_status_labels', None) or ()):
+        try:
+            label.setText(text)
+            label.setStyleSheet(f"color: {color}; font-size: 9pt;")
+            label.setToolTip(tooltip)
+        except RuntimeError:  # its dialog was closed and deleted
+            self._glossary_name_ner_status_labels.remove(label)
+    return state
+
+
+def _ask_glossary_name_ner_install(parent, title, text):
+    """Install / Not now (a function of its own so tests answer it)."""
+    from PySide6.QtWidgets import QMessageBox
+    import glossary_name_check as name_check
+
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setIcon(QMessageBox.Question)
+    box.setText(text)
+    install = box.addButton(name_check.NER_INSTALL_BUTTON, QMessageBox.AcceptRole)
+    box.addButton(name_check.NER_INSTALL_LATER, QMessageBox.RejectRole)
+    box.exec()
+    return box.clickedButton() is install
+
+
+def offer_glossary_name_ner_install(self, parent):
+    """A glossary name check toggle was turned on: when NER is missing, ask (what it downloads; PyTorch is not
+    needed) and install it with progress and Cancel (``glossary_name_check.install_ner``: ONNX Runtime through
+    the Packages system when this build lacks it, then the model). The toggle stays on either way. Returns
+    True when NER is ready afterwards (or a restart finishes it), False when not, None when nothing was asked."""
+    from PySide6.QtWidgets import QMessageBox
+    import glossary_name_check as name_check
+
+    state = name_check.ner_status()
+    if not name_check.ner_needs_install(state):
+        return None
+    title, text = name_check.ner_install_question(state)
+    if not _ask_glossary_name_ner_install(parent, title, text):
+        return False
+
+    def work(progress_state, cancelled):
+        return name_check.install_ner(
+            progress=lambda line, percent: progress_state.update(text=line, value=percent, maximum=100),
+            cancel=cancelled)
+
+    from qt_widget_helpers import run_with_progress
     try:
-        import ner_names
-        ner_supported = ner_names.runtime_available()
-        ner_unsupported_reason = ner_names.UNSUPPORTED_REASON
-    except ImportError:
-        ner_supported, ner_unsupported_reason = False, "Not supported in this build"
-    if ner_supported:
-        return _glossary_name_toggle_row(
-            self, 'glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True,
-            "Use Named Entity Recognition model (NER)",
-            "Finds the names in each translated chapter with an English named-entity model\n"
-            "(person / place / organization; 104 MB, downloaded on first use).\n"
-            "Off: a capitalization heuristic finds them instead.", on_change=on_change)
-    return _glossary_name_toggle_row(
-        self, 'glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True,
-        f"Use Named Entity Recognition model (NER) — {ner_unsupported_reason}",
-        "This build has no ONNX Runtime (the NoCuda / Heavy builds and Glossarion Mobile have it).\n"
-        "The glossary name check uses its capitalization heuristic here.", enabled=False, on_change=on_change)
+        result = run_with_progress(parent, title, work, text="Installing NER…", thread_name="NerInstall")
+    except Exception as e:
+        result = None
+        QMessageBox.warning(parent, title, f"NER could not be installed:\n{e}")
+    refresh_glossary_name_ner_status(self)
+    if result and result.get("restart"):
+        QMessageBox.information(parent, title, name_check.NER_RESTART_NOTE)
+    return bool(result)
 
 
 def _glossary_name_workers_text(value):
@@ -1055,8 +1118,8 @@ def glossary_name_workers_row(self):
         "checks them all; the cores are shared out between the checks (at most 4 each).<br>"
         "<b>Auto</b> (default): the QA Scanner's <i>Maximum parallel workers</i> ÷ 4 (2 with 8 "
         "workers, 4 with 16 or All cores).<br>"
-        "More is faster until the CPU is busy. The capitalization heuristic checks one chapter at a "
-        "time, and the check after each translated chapter is not affected.")
+        "More is faster until the CPU is busy. The check after each translated chapter is not "
+        "affected.")
     try:
         current_name_check_workers = max(0, min(name_check.max_chapter_workers(), int(
             getattr(self, 'glossary_name_check_workers_var', self.config.get('glossary_name_check_workers', 0)))))
@@ -9484,14 +9547,15 @@ def _create_processing_options_section(self, parent):
     if not hasattr(self, 'glossary_name_check_var'):
         self.glossary_name_check_var = bool(self.config.get('glossary_name_check', False))
     if not hasattr(self, 'glossary_name_check_mode_var'):
-        self.glossary_name_check_mode_var = str(self.config.get('glossary_name_check_mode', 'auto'))
-    name_check_cb = self._create_styled_checkbox("Glossary Name Check After Translation (Experimental)")
+        self.glossary_name_check_mode_var = str(self.config.get('glossary_name_check_mode', 'review'))
+    import glossary_name_check as name_check
+    name_check_cb = self._create_styled_checkbox(name_check.TRANSLATION_TOGGLE_LABEL)
     try:
         name_check_cb.setChecked(bool(self.glossary_name_check_var))
     except Exception:
         pass
     name_check_cb.setToolTip(
-        "<b>Glossary Name Check After Translation (Experimental)</b><br><br>"
+        "<b>Glossary Name Check with NER After Translation (Experimental)</b><br><br>"
         "After each chapter is saved, every glossary name found in the source chapter is "
         "looked up in the translation. When it is missing, the translation is searched for "
         "a close spelling the model used instead (e.g. <i>Walter Argent</i> for glossary "
@@ -9503,17 +9567,28 @@ def _create_processing_options_section(self, parent):
         "Every finding is also listed in <i>glossary_name_check/report.html</i> in the book's output "
         "folder (fixed / to review, with context); the end of the run logs its path.<br><br>"
         "Uses the entry types set here for Emergency Glossary Compliance (it works without turning "
-        "that on) and its own minimum raw entry length (default 2; 0 = every length)."
+        "that on) and its own minimum raw entry length (default 2; 0 = every length).<br><br>"
+        + name_check.NER_TOGGLE_NOTE
     )
+    name_check_toggle_row = QWidget()
+    name_check_toggle_layout = QHBoxLayout(name_check_toggle_row)
+    name_check_toggle_layout.setContentsMargins(0, 0, 0, 0)
+    name_check_toggle_layout.setSpacing(10)
+    name_check_toggle_layout.addWidget(name_check_cb)
+    name_check_toggle_layout.addWidget(glossary_name_ner_status_label(self))
+    name_check_toggle_layout.addStretch()
     name_check_row = QWidget()
     name_check_row_layout = QHBoxLayout(name_check_row)
     name_check_row_layout.setContentsMargins(20, 0, 0, 0)
     name_check_row_layout.setSpacing(8)
     name_check_mode_combo = QComboBox()
-    name_check_mode_combo.addItems(["Auto-fix", "Review first"])
-    name_check_mode_combo.setFixedWidth(140)
+    # Review first (the default) lists findings; Auto-fix replaces close spellings (owner 2026-12-21)
+    name_check_modes = [name_check.MODE_REVIEW, name_check.MODE_AUTO]
+    name_check_mode_combo.addItems([name_check.MODE_LABELS[m] for m in name_check_modes])
+    name_check_mode_combo.setMinimumWidth(320)
+    name_check_mode_combo.setToolTip(name_check.MODE_TOOLTIP)
     name_check_mode_combo.setCurrentIndex(
-        1 if str(self.glossary_name_check_mode_var).lower() == 'review' else 0)
+        name_check_modes.index(name_check.mode_of(self.glossary_name_check_mode_var)))
     self._disable_combobox_mousewheel(name_check_mode_combo)
     name_check_row_layout.addWidget(name_check_mode_combo)
     name_check_row_layout.addStretch()
@@ -9557,10 +9632,8 @@ def _create_processing_options_section(self, parent):
     # "Names keep their numbers" (shared with the QA Scanner settings' name check)
     name_check_numbers_row = glossary_name_numbers_row(self)
 
-    # NER: an English named-entity model finds the names in the translation (ONNX Runtime builds:
-    # Heavy / NoCuda / mobile); without it the capitalization heuristic does. Plural / tense exclusion:
-    # a name in another plural / verb form is the same name. All shared with the QA Scanner settings.
-    name_check_ner_row = glossary_name_ner_row(self)
+    # NER (an English named-entity model) finds the names; its status sits beside the toggle. Plural / tense
+    # exclusion: a name in another plural / verb form is the same name. All shared with the QA Scanner settings.
     name_check_plural_row = glossary_name_plural_row(self)
     name_check_tense_row = glossary_name_tense_row(self)
     name_check_inflection_types_row = glossary_name_inflection_types_row(
@@ -9588,15 +9661,20 @@ def _create_processing_options_section(self, parent):
             name_check_plural_row.setVisible(checked)
             name_check_tense_row.setVisible(checked)
             name_check_inflection_types_row.setVisible(checked)
-            name_check_ner_row.setVisible(checked)
             name_check_desc.setVisible(checked)
             _refresh_glossary_scope_rows()
         except Exception:
             pass
     name_check_cb.toggled.connect(_on_name_check_toggle)
 
+    def _offer_ner_install(checked):
+        # turned on without NER: offer the install (ONNX Runtime + the model; never PyTorch)
+        if checked:
+            offer_glossary_name_ner_install(self, name_check_cb.window())
+    name_check_cb.clicked.connect(_offer_ner_install)
+
     def _on_name_check_mode_change(index):
-        self.glossary_name_check_mode_var = 'review' if index == 1 else 'auto'
+        self.glossary_name_check_mode_var = name_check_modes[index]
     name_check_mode_combo.currentIndexChanged.connect(_on_name_check_mode_change)
 
     # Separators around the glossary section (Emergency Glossary Compliance + Glossary Name Check)
@@ -9617,7 +9695,7 @@ def _create_processing_options_section(self, parent):
     left_v.addWidget(glossary_compliance_desc)
     left_v.addWidget(glossary_min_chars_row)
     left_v.addWidget(glossary_min_chars_desc)
-    left_v.addWidget(name_check_cb)
+    left_v.addWidget(name_check_toggle_row)
     left_v.addWidget(name_check_row)
     left_v.addWidget(name_check_min_chars_row)
     left_v.addWidget(name_check_autofix_level_row)
@@ -9626,7 +9704,6 @@ def _create_processing_options_section(self, parent):
     left_v.addWidget(name_check_plural_row)
     left_v.addWidget(name_check_tense_row)
     left_v.addWidget(name_check_inflection_types_row)
-    left_v.addWidget(name_check_ner_row)
     left_v.addWidget(name_check_desc)
     left_v.addWidget(glossary_compliance_row)
     left_v.addWidget(sep_glossary_bottom)
@@ -9644,7 +9721,6 @@ def _create_processing_options_section(self, parent):
     name_check_plural_row.setVisible(name_check_cb.isChecked())
     name_check_tense_row.setVisible(name_check_cb.isChecked())
     name_check_inflection_types_row.setVisible(name_check_cb.isChecked())
-    name_check_ner_row.setVisible(name_check_cb.isChecked())
     name_check_desc.setVisible(name_check_cb.isChecked())
     
     # Enable Decimal Chapter Detection

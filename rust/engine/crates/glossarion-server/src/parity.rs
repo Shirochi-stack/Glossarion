@@ -109,6 +109,14 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/manga/deps", get(manga_deps_status))
         .route("/api/manga/deps/download", post(manga_deps_download))
         .route("/api/manga/deps/cancel", post(manga_deps_cancel))
+        // Glossary Name Check: what NER needs (status line + Install) and the existing-output review
+        .route("/api/glossary-names/ner", get(ner_status))
+        .route("/api/glossary-names/ner/install", post(ner_install))
+        .route("/api/glossary-names/ner/cancel", post(ner_cancel))
+        .route("/api/glossary-names/review", get(glossary_name_review))
+        .route("/api/glossary-names/apply", post(glossary_name_apply))
+        .route("/api/glossary-names/preview", post(glossary_name_preview))
+        .route("/api/glossary-names/report", get(glossary_name_report))
         // Interactive job answer hook
         .route("/api/jobs/{id}/answer", post(answer_job))
 }
@@ -2395,6 +2403,108 @@ async fn manga_models_download(
             .into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn ner_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+async fn ner_install(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::name_check::start_ner_install(&st.paths.data_dir);
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+async fn ner_cancel(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::name_check::cancel_ner_install(&st.paths.data_dir);
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+#[derive(Deserialize)]
+struct NameCheckBookQuery {
+    book_id: String,
+}
+
+/// The last "Check glossary names in existing output…" result of a book (`null`: never checked).
+async fn glossary_name_review(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NameCheckBookQuery>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_review(&q.book_id) {
+        Ok(review) => Json(json!({ "review": review })).into_response(),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GlossaryNameApplyBody {
+    book_id: String,
+    #[serde(default)]
+    items: Vec<Value>,
+}
+
+/// "Apply checked": the checked rows' variants become the glossary names (each file backed up once).
+async fn glossary_name_apply(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GlossaryNameApplyBody>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.apply_glossary_name_fixes(&body.book_id, &body.items) {
+        Ok(done) => Json(done).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GlossaryNamePreviewBody {
+    book_id: String,
+    item: Value,
+}
+
+/// A finding's Preview: `{file, translation: [[before, hit, after]], source: [[...]] | null}`.
+async fn glossary_name_preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GlossaryNamePreviewBody>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_preview(&body.book_id, &body.item) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// The book's glossary_name_check/report.html ("Open report").
+async fn glossary_name_report(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NameCheckBookQuery>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_report(&q.book_id) {
+        Ok(Some(html)) => Json(json!({ "html": html })).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "No glossary name check report for this book yet."),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, &e.to_string()),
     }
 }
 

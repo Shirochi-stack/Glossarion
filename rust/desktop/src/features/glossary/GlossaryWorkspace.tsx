@@ -3,7 +3,7 @@ import type { PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
-import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
+import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, SpellCheck, Trash2, Upload, Wand2, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, SettingControl, Toggle } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { GenderStatus, GlossaryData, GlossaryRow } from "../../lib/api";
@@ -19,6 +19,7 @@ import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
 import { PlaceholderTextModal } from "./PlaceholderTextModal";
 import { GenderDecisionPanel } from "./GenderDecisionPanel";
+import { CHECK_EXISTING_LABEL, useGlossaryNamesDialog } from "../glossary-names/GlossaryNameCheck";
 import { gridTemplate, resized } from "./columnWidths";
 
 const CATEGORY_PALETTE = [
@@ -138,6 +139,7 @@ export function GlossaryWorkspace() {
     };
   }, [api, genderBookRef, relationsOpen, resolveFor]);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const showGlossaryNames = useGlossaryNamesDialog((s) => s.show);
   const toolsBtnRef = useRef<HTMLButtonElement>(null);
   const toolsMenuRef = useRef<HTMLDivElement>(null);
   const [toolsMenuPos, setToolsMenuPos] = useState<{ left: number; top: number } | null>(null);
@@ -778,6 +780,17 @@ export function GlossaryWorkspace() {
               >
                 <Archive size={13} className="text-accent" />
                 <span>Glossary Files…</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  showGlossaryNames();
+                }}
+                className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+              >
+                <SpellCheck size={13} className="text-accent" />
+                <span>{CHECK_EXISTING_LABEL}</span>
               </button>
             </div>,
             document.body,

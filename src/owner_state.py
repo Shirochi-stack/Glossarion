@@ -1541,6 +1541,13 @@ Text to analyze:
         if 'max_images_per_chapter_v2' not in self.config:
             self.config['max_images_per_chapter_v2'] = '-1'
         self.config.pop('max_images_per_chapter', None)
+        # Glossary name check (owner 2026-12-21): the "Use NER" setting is gone (NER only) and Review first
+        # is the default mode; a saved Auto-fix becomes Review first once (recorded, so a later pick stays)
+        try:
+            import glossary_name_check
+            glossary_name_check.migrate_config(self.config)
+        except Exception:
+            pass
         # Legacy header-derived output filenames are intentionally disabled.
         self.config['use_header_as_output'] = False
         
