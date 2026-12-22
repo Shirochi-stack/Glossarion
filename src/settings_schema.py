@@ -969,8 +969,9 @@ TOOLTIP_OVERRIDES = {
         "forms can be different names, so real "
         "drift could be hidden."),
     "glossary_name_check_workers": (
-        "How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary "
-        "name review, up to this device's cores (they are shared out between the checks, at most 4 each). "
+        "How many chapters the named-entity model (NER) checks at the same time in the QA scan and in Check "
+        "glossary names in existing output…, up to this device's cores (they are shared out between the "
+        "checks, at most 4 each). "
         "0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4."),
     "glossary_name_check_autofix_level": (
         "Which findings Auto-fix replaces (and the review pre-checks). 1 Conservative: one close spelling of "

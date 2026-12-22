@@ -7531,6 +7531,72 @@ _NAME_CHECK_STOPPED_QA_SCANNER_GUI = [
 ]
 
 
+# 2026-12-22 Check glossary names in existing output: the same names in all 3 GUIs (the review closes with Close, the
+# preview headings carry no counts, the title is glossary_name_check.DIALOG_TITLE). The real diff.
+_NAME_CHECK_NAMING_QA_SCANNER_GUI = [
+    (
+        '        except OSError as e:\n'
+        '            self._glossary_name_message(parent, "Preview", str(e), QMessageBox.Warning)\n'
+        '            return\n',
+        '        except OSError as e:\n'
+        '            self._glossary_name_message(parent, "Preview", f"Could not open the preview: {e}", QMessageBox.Warning)\n'
+        '            return\n',
+    ),
+    (
+        '                f"<b style=\'color:#5a9fd4\'>{_html.escape(finding.expected)}</b> "\n'
+        '                f"<span style=\'color:#888\'>({_html.escape(finding.raw)}, {_html.escape(finding.entry_type)}, "\n'
+        '                f"{_html.escape(origin)})</span></p>"\n'
+        '                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, \'#f0ad4e\')}")\n'
+        '        if output_file not in name_check.TITLE_FILES:\n',
+        '                f"<b style=\'color:#5a9fd4\'>{_html.escape(finding.expected)}</b> "\n'
+        '                f"<span style=\'color:#888\'>{_html.escape(finding.raw)} · {_html.escape(finding.entry_type)} · "\n'
+        '                f"{_html.escape(origin)}</span></p>"\n'
+        '                f"<h4>In the translation</h4>{lines(translated, \'#f0ad4e\')}")\n'
+        '        if output_file not in name_check.TITLE_FILES:\n',
+    ),
+    (
+        '        if output_file not in name_check.TITLE_FILES:\n'
+        '            body += f"<h4>In the raw source chapter ({len(source)})</h4>{lines(source, \'#5a9fd4\')}"\n'
+        '        dialog = QDialog(parent)\n',
+        '        if output_file not in name_check.TITLE_FILES:\n'
+        '            body += f"<h4>In the raw source chapter</h4>{lines(source, \'#5a9fd4\')}"\n'
+        '        dialog = QDialog(parent)\n',
+    ),
+    (
+        '        parent = parent or self\n'
+        '        title = "Check Glossary Names"\n'
+        '        folders = self._glossary_name_fix_folders(parent)\n',
+        '        parent = parent or self\n'
+        '        title = name_check.DIALOG_TITLE\n'
+        '        folders = self._glossary_name_fix_folders(parent)\n',
+    ),
+    (
+        '        apply_btn.setStyleSheet("background-color: #28a745; color: white; padding: 4px 12px;")\n'
+        '        cancel_btn = QPushButton("Cancel")\n'
+        '        for button in (check_all, uncheck_all):\n',
+        '        apply_btn.setStyleSheet("background-color: #28a745; color: white; padding: 4px 12px;")\n'
+        '        close_btn = QPushButton("Close")\n'
+        '        for button in (check_all, uncheck_all):\n',
+    ),
+    (
+        '        buttons.addWidget(apply_btn)\n'
+        '        buttons.addWidget(cancel_btn)\n'
+        '        layout.addLayout(buttons)\n',
+        '        buttons.addWidget(apply_btn)\n'
+        '        buttons.addWidget(close_btn)\n'
+        '        layout.addLayout(buttons)\n',
+    ),
+    (
+        '        uncheck_all.clicked.connect(lambda: _set_shown(Qt.Unchecked))\n'
+        '        cancel_btn.clicked.connect(review.reject)\n'
+        '\n',
+        '        uncheck_all.clicked.connect(lambda: _set_shown(Qt.Unchecked))\n'
+        '        close_btn.clicked.connect(review.reject)\n'
+        '\n',
+    ),
+]
+
+
 # 2026-12-22 the Enhanced (html2text) refinement texts are two editable prompts (refinement_enhanced_system_prompt /
 # REFINEMENT_ENHANCED_SYSTEM_PROMPT and refinement_enhanced_user_prefix / REFINEMENT_ENHANCED_USER_PREFIX): their rows
 # go right after the raw footer prompt's in every table; (footer row + next row's start) -> (footer row + new rows +
@@ -9608,6 +9674,13 @@ APPROVED = (
         "what": "New GTool setting 'translate menu text in plugin code' (gtool_translate_plugin_code, on): the menu "
                 "and UI words in js/plugins/*.js of an RPG Maker MV / MZ game are extracted and patched too",
         "source": _GTOOL_PLUGIN_CODE_ROWS,
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "Check glossary names in existing output: the same names in PySide6, Flet and the Rust app (the review's "
+                "Cancel is Close, the preview headings have no counts)",
+        "source": {"src/QA_Scanner_GUI.py": _NAME_CHECK_NAMING_QA_SCANNER_GUI},
         "values": {},
     },
 )

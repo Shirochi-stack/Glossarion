@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 
 ICON = "FIND_IN_PAGE"
+DOWNLOADING = "Downloading the named-entity model (NER)"
 
 
 def run(ctx):
@@ -18,9 +19,9 @@ def run(ctx):
     def on_download(report):
         nonlocal downloading
         if not downloading:
-            ctx.phase("Downloading NER model")
+            ctx.phase(DOWNLOADING)
             downloading = True
-        ctx.host.emit("progress", label="Downloading NER model",
+        ctx.host.emit("progress", label=DOWNLOADING,
                       completed=int(100 * report.fraction) if report.fraction is not None else 0,
                       total=100 if report.fraction is not None else 0)
 
@@ -31,7 +32,7 @@ def run(ctx):
         if ctx.stop_requested():
             reviews.append(asdict(checker.FolderReview(folder=folder, stopped=True)))
             continue
-        label = f"Checking folder {index} of {len(folders)}" if len(folders) > 1 else "Checking glossary names"
+        label = "Checking glossary names" + (f" ({index} of {len(folders)})" if len(folders) > 1 else "")
         ctx.phase(label)
         ctx.host.emit("progress", label=label, completed=0, total=0)
 

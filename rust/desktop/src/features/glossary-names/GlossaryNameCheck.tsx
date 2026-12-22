@@ -1,12 +1,12 @@
 // The Glossary Name Check's NER pieces (engine name_check.rs) and "Check glossary names in existing output…"
 // (PySide6 QA_Scanner_GUI.open_glossary_name_fix_dialog, Flet GlossaryNamesScreen + GlossaryNameFixSheet):
-// - the status line under the two toggles (Install / Installing NER… N% + Stop), and the "Install NER?" prompt
+// - the status line under the two toggles (Install / Installing NER… N% + Cancel), and the "Install NER?" prompt
 //   when a toggle is turned on while NER is missing (the toggle stays on either way);
 // - one review dialog, opened from the Glossary Tools menu, the book menu and the QA Scanner settings.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
-import { Download, FileText, Square } from "lucide-react";
+import { Download, FileText, Square, X } from "lucide-react";
 import { ConfirmModal } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { GlossaryNameFinding, GlossaryNamePreview, GlossaryNameReview, JobInfo, NerStatus } from "../../lib/api";
@@ -17,6 +17,10 @@ import { formatMb } from "../manga/format";
 export const NER_TOGGLE_KEYS = new Set(["glossary_name_check", "qa_scanner_settings.check_glossary_names"]);
 export const QA_NAME_CHECK_KEY = "qa_scanner_settings.check_glossary_names";
 export const CHECK_EXISTING_LABEL = "Check glossary names in existing output…";
+/** The dialog's words are PySide6's (tests/test_glossary_name_check.py keeps them equal): DIALOG_TITLE / DIALOG_HINT. */
+export const DIALOG_TITLE = "Check Glossary Names";
+export const DIALOG_HINT = "Review every name that differs from the glossary and replace the ones you keep checked. Changed files are backed up first.";
+export const REVIEW_INTRO = "Checked rows are replaced with the glossary name. Rows are pre-checked when one close spelling of a character name was found; review the others before checking them. Each changed file is backed up to glossary_name_check_backup first.";
 /** After a Stop (glossary_name_check.STOPPED_EARLY / STOPPED_NO_MATCH: PySide6 and Flet say the same). */
 export const STOPPED_EARLY = "The check was stopped early, so not everything in this folder was checked. Run it again for the full list.";
 export const STOPPED_NO_MATCH = "No names that differ from the glossary were found before the stop.";
@@ -68,7 +72,7 @@ export function nerInstallMessage(st: NerStatus): string {
   return `The glossary name check finds names with a named-entity model (NER). It needs: ${items.join(", ")}. PyTorch is not needed.`;
 }
 
-/** The status line under a NER toggle's label: what is installed, Install, or the install's progress and Stop. */
+/** The status line under a NER toggle's label: what is installed, Install, or the install's progress and Cancel. */
 export function NerStatusLine({ ner }: { ner: ReturnType<typeof useNerStatus> }) {
   const { status: st, error } = ner;
   if (!st) return error ? <div className="mt-1 text-[12px] text-danger">{error}</div> : null;
@@ -84,7 +88,7 @@ export function NerStatusLine({ ner }: { ner: ReturnType<typeof useNerStatus> })
             onClick={() => void ner.cancel()}
             className="flex items-center gap-1 rounded-[6px] border border-hairline bg-card px-2 py-0.5 text-[11.5px] font-medium text-fg hover:bg-card-hover"
           >
-            <Square size={10} /> Stop
+            <X size={11} /> Cancel
           </button>
         </>
       ) : (
@@ -201,6 +205,7 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [report, setReport] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const running = !!job && !DONE_STATES.has(job.state);
 
   const load = useCallback(async () => {
@@ -249,16 +254,18 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
     if (!api || !job) return;
     try { await api.stopJob(job.id); } catch (e) { setError(errText(e)); }
   };
+  const items = (review?.files ?? []).flatMap((file) =>
+    file.findings.filter((f) => checked.has(rowKey(file.file, f)) && toReview(f)).map((f) => ({ ...f, file: file.file })),
+  );
+  const setAll = (on: boolean) =>
+    setChecked(new Set(on ? (review?.files ?? []).flatMap((file) => file.findings.filter(toReview).map((f) => rowKey(file.file, f))) : []));
   const apply = async () => {
-    if (!api || !review) return;
-    const items = review.files.flatMap((file) =>
-      file.findings.filter((f) => checked.has(rowKey(file.file, f)) && toReview(f)).map((f) => ({ ...f, file: file.file })),
-    );
-    if (!items.length) return;
+    setConfirming(false);
+    if (!api || !items.length) return;
     try {
       const done = await api.applyGlossaryNames(bookId, items);
       const names = done.changed.reduce((n, c) => n + c.replaced, 0);
-      setNotice(`Fixed ${names} name(s) in ${done.changed.length} file(s); the originals are in glossary_name_check_backup.`);
+      setNotice(`Replaced ${names} name(s) in ${done.changed.length} file(s).\nRun a QA scan again to clear these chapters' QA issues.`);
       await load();
     } catch (e) {
       setError(errText(e));
@@ -281,17 +288,17 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
   };
 
   const rows = review?.files ?? [];
-  const nChecked = useMemo(
-    () => rows.reduce((n, file) => n + file.findings.filter((f) => toReview(f) && checked.has(rowKey(file.file, f))).length, 0),
-    [rows, checked],
-  );
+  const toFix = useMemo(() => rows.map((file) => file.findings.filter(toReview).length).filter((n) => n > 0), [rows]);
+  const nToFix = toFix.reduce((n, count) => n + count, 0);
+  const total = job?.progress?.total ?? 0;
   const pct = job?.progress?.total ? Math.round(((job.progress.completed ?? 0) / job.progress.total) * 100) : 0;
   const btn = "rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
 
   return (
-    <Modal onClose={onClose} label={CHECK_EXISTING_LABEL} maxWidth={760} className="flex max-h-[82vh] flex-col rounded-[12px] border border-[var(--hairline-strong)] bg-popover shadow-[var(--shadow)]">
+    <>
+    <Modal onClose={onClose} label={DIALOG_TITLE} maxWidth={760} className="flex max-h-[82vh] flex-col rounded-[12px] border border-[var(--hairline-strong)] bg-popover shadow-[var(--shadow)]">
       <div className="border-b border-hairline px-5 py-4">
-        <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Check glossary names in existing output</h3>
+        <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{DIALOG_TITLE}</h3>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <select
             aria-label="Book"
@@ -311,22 +318,23 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
             </button>
           ) : (
             <button type="button" disabled={!bookId} onClick={() => void start()} className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40">
-              {review ? "Check again" : "Check"}
+              Check glossary names
             </button>
           )}
         </div>
-        {review && !running && (
-          <div className="mt-1.5 text-[12px] text-muted">
-            Nothing is changed until you click Apply checked.
-          </div>
-        )}
         {review?.stopped && !running && report === null && (
           <div role="status" className="mt-1.5 text-[12px] font-medium text-warn">{STOPPED_EARLY}</div>
+        )}
+        {nToFix > 0 && !running && report === null && (
+          <div className="mt-1.5 text-[12px] text-muted">
+            <div className="text-fg">{`${nToFix} name(s) in ${toFix.length} file(s) differ from glossary.csv.`}</div>
+            {REVIEW_INTRO}
+          </div>
         )}
         {running && (
           <div className="mt-2.5" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
             <div className="mb-1 text-[12px] text-muted">
-              Checking chapters… {job?.progress?.completed ?? 0} / {job?.progress?.total ?? 0}
+              {total ? `Checking chapter ${Math.min((job?.progress?.completed ?? 0) + 1, total)} of ${total}...` : "Checking glossary names..."}
             </div>
             <div className="h-1.5 overflow-hidden rounded-full bg-[var(--hairline-strong)]">
               <div className="h-full bg-accent transition-[width]" style={{ width: `${pct}%` }} />
@@ -334,14 +342,14 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
           </div>
         )}
         {error && <div className="mt-2 text-[12px] text-danger">{error}</div>}
-        {notice && <div className="mt-2 text-[12px] text-ok">{notice}</div>}
+        {notice && <div className="mt-2 whitespace-pre-line text-[12px] text-ok">{notice}</div>}
       </div>
 
       <div className="min-h-[200px] flex-1 overflow-auto px-5 py-3">
         {report !== null ? (
           <iframe title="Glossary name check report" srcDoc={report} sandbox="" className="h-[52vh] w-full rounded-[8px] border border-hairline bg-[#1e1e1e]" />
         ) : !review ? (
-          <div className="py-8 text-center text-[12.5px] text-muted">{running ? "" : "Not checked yet. Check finds the names NER reads in this book's translation that differ from the glossary."}</div>
+          <div className="py-8 text-center text-[12.5px] text-muted">{running ? "" : DIALOG_HINT}</div>
         ) : review.problem ? (
           <div className="py-8 text-center text-[12.5px] text-muted">{review.problem}</div>
         ) : rows.length === 0 ? (
@@ -378,7 +386,7 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
                           <b>{f.variants.join(" / ")}</b> → <b>{f.expected}</b>
                         </div>
                         <div className="text-[11.5px] text-muted">
-                          {f.raw} · {f.entry_type} · {f.occurrences}×{f.fixable ? "" : " · check before fixing"}
+                          {f.raw} · {f.entry_type} · ×{f.occurrences}{f.fixable ? "" : " · check before fixing"}
                         </div>
                       </div>
                       <button
@@ -409,8 +417,10 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
           <button type="button" onClick={() => setReport(null)} className={btn}>Back to the names</button>
         ) : (
           <>
-            <button type="button" disabled={!nChecked || running} onClick={() => void apply()} className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40">
-              Apply checked{nChecked ? ` (${nChecked})` : ""}
+            <button type="button" disabled={!nToFix || running} onClick={() => setAll(true)} className={btn}>Check all</button>
+            <button type="button" disabled={!nToFix || running} onClick={() => setAll(false)} className={`${btn} mr-auto`}>Uncheck all</button>
+            <button type="button" disabled={!items.length || running} onClick={() => setConfirming(true)} className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40">
+              Apply checked
             </button>
             <button type="button" disabled={!review?.report || running} onClick={() => void openReport()} className={`${btn} flex items-center gap-1`}>
               <FileText size={12} /> Open report
@@ -420,6 +430,16 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
         <button type="button" onClick={onClose} className={btn}>Close</button>
       </div>
     </Modal>
+    <ConfirmModal
+      open={confirming}
+      title={DIALOG_TITLE}
+      message={`Replace the checked names in ${new Set(items.map((i) => i.file)).size} file(s)?\nThe original files are backed up to glossary_name_check_backup.`}
+      confirmLabel="Yes"
+      cancelLabel="No"
+      onConfirm={() => void apply()}
+      onCancel={() => setConfirming(false)}
+    />
+    </>
   );
 }
 
@@ -454,8 +474,8 @@ function PreviewPanel({ preview, onClose }: {
           <div className="text-[12.5px] text-fg">{f.variants.join(" / ")} → {f.expected}</div>
           <div className="text-[11.5px] text-muted">{f.raw} · {f.entry_type} · {f.origin || "Book glossary"}</div>
         </div>
-        <button type="button" onClick={onClose} className="rounded-[6px] border border-hairline bg-card px-2 py-0.5 text-[11.5px] text-fg hover:bg-card-hover">
-          Close preview
+        <button type="button" aria-label="Close preview" onClick={onClose} className="rounded-[6px] border border-hairline bg-card px-2 py-0.5 text-[11.5px] text-fg hover:bg-card-hover">
+          Close
         </button>
       </div>
       {error ? (

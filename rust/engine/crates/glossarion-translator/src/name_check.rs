@@ -335,8 +335,11 @@ pub const REVIEW_FILE: &str = "review.json";
 pub const NO_GLOSSARY: &str = "No glossary was found for this output folder.";
 pub const NO_ENTRIES: &str =
     "No glossary entries match the Emergency Glossary Compliance entry types and the name check's minimum raw entry length.";
-pub const NO_NER_UNSUPPORTED: &str = "NER is not available in this build, so no names were checked.";
-pub const NO_NER_FAILED: &str = "The NER model could not be loaded, so no names were checked (see the log).";
+
+/// Why nothing was checked without NER (`glossary_name_check.NO_NER`), with the status line's text.
+pub fn no_ner_text(status: &str) -> String {
+    format!("No names were checked: the named-entity model (NER) cannot run here ({status}).")
+}
 
 pub fn review_path(folder: &Path) -> PathBuf {
     folder.join(gnc::REPORT_DIR).join(REVIEW_FILE)
@@ -1107,6 +1110,10 @@ mod tests {
         assert_eq!(ner_status_text(NER_NO_MODEL), "NER model not installed");
         assert_eq!(ner_status_text(NER_NO_RUNTIME), "NER not installed: ONNX Runtime missing");
         assert_eq!(ner_status_text(NER_UNSUPPORTED), "NER not available in this build");
+        assert_eq!(
+            no_ner_text(ner_status_text(NER_UNSUPPORTED)),
+            "No names were checked: the named-entity model (NER) cannot run here (NER not available in this build)."
+        );
     }
 
     #[test]

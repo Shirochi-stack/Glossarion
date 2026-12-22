@@ -978,7 +978,8 @@ timer.start(20)
 
 def fake_exec(dlg):
     combo = dlg.findChild(QComboBox)
-    shown.append({"labels": [l.text() for l in dlg.findChildren(QLabel)],
+    shown.append({"title": dlg.windowTitle(), "actions": [b.text() for b in dlg.findChildren(QPushButton) if b.text()],
+                  "labels": [l.text() for l in dlg.findChildren(QLabel)],
                   "folders": [combo.itemText(i) for i in range(combo.count())],
                   "rows": sum(t.topLevelItemCount() for t in dlg.findChildren(QTreeWidget))})
     return 0
@@ -1019,11 +1020,72 @@ def test_the_pyside6_review_says_when_the_check_was_stopped_early(tmp_path):
     assert out["second"]["buttons"] == ["Stop"] and out["second"]["messages"] == []
     assert sum(g.STOPPED_EARLY in text for text in shown["labels"]) == 2 and shown["rows"] == 1
     assert shown["folders"] == ["Book A — 1 name(s), stopped early", "Book B — nothing found, stopped early"]
+    assert shown["title"] == g.DIALOG_TITLE
+    assert [t for t in shown["actions"] if len(t) > 1] == ["Check all", "Uncheck all", "Apply checked", "Close"]
     # stopped before anything was found: no dialog, as before
     assert out["first"]["shown"] == [] and out["first"]["messages"] == []
     # not stopped: no note
     [whole] = out["never"]["shown"]
     assert not any(g.STOPPED_EARLY in text for text in whole["labels"]) and whole["rows"] > 2
+
+
+def test_all_three_guis_use_the_same_names():
+    """Owner 2026-12-22: "make the naming consistent across all 3" (PySide6, Flet, Rust)."""
+    import re
+
+    import settings_schema
+
+    root = os.path.dirname(SRC)
+
+    def read(*parts):
+        with open(os.path.join(root, *parts), encoding="utf-8-sig") as handle:
+            return handle.read().replace("\r\n", "\n")
+
+    def joined(source):  # "a " + newline + "b" -> one string
+        return re.sub(r'"\s*\n\s*f?"', "", source)
+
+    qt = joined(read("src", "QA_Scanner_GUI.py"))
+    flet_dir = ("src", "mobile", "app", "glossarion_mobile")
+    flet = joined(read(*flet_dir, "ui", "tools", "qa_glossary_names.py"))
+    rust = read("rust", "desktop", "src", "features", "glossary-names", "GlossaryNameCheck.tsx")
+    engine = joined(read("rust", "engine", "crates", "glossarion-translator", "src", "name_check.rs"))
+    assert g.DIALOG_TITLE == "Check Glossary Names"
+    for text in (g.DIALOG_TITLE, g.DIALOG_HINT, g.FIX_BUTTON_LABEL, g.STOPPED_EARLY, g.STOPPED_NO_MATCH, g.ALL_MATCH,
+                 g.NER_INSTALL_TITLE, g.NER_INSTALL_BUTTON, g.NER_INSTALL_LATER):
+        assert text in rust, text
+    assert f'TITLE = "{g.DIALOG_TITLE}"' in flet
+    assert f'"{g.DIALOG_TITLE}"' in read(*flet_dir, "ui", "tools", "hub.py")
+    assert f'"{g.DIALOG_TITLE}"' in read(*flet_dir, "ui", "router.py")
+    # the review: its buttons, its explanation, the question before the fix, the result, the Preview headings
+    for text in ("Check all", "Uncheck all", "Apply checked", "name(s) in", "file(s) differ from", "Preview — ",
+                 "In the translation", "In the raw source chapter", "No matching text found.",
+                 "Checked rows are replaced with the glossary name. Rows are pre-checked when one close spelling of a "
+                 "character name was found; review the others before checking them.",
+                 "Replace the checked names in ", "The original files are backed up to glossary_name_check_backup.",
+                 "Run a QA scan again to clear these chapters' QA issues.", "Could not open the preview: "):
+        for name, source in (("PySide6", qt), ("Flet", flet), ("Rust", rust)):
+            assert text in source, (name, text)
+    assert [text for text in g.NER_STATUS_TEXTS.values() if text not in engine] == []
+    assert g.NO_NER in engine
+    # the settings: labels, help and choices of the Rust app's taxonomy are the schema's (Flet) words
+    rows, stack = {}, [json.loads(read("rust", "engine", "crates", "glossarion-core", "src", "taxonomy.json"))]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict) and "label" in item:
+            rows[item.get("key")] = item
+        stack.extend(item.values() if isinstance(item, dict) else item if isinstance(item, list) else ())
+    keys = [key for key in rows if key and ("glossary_name_check" in key or key.endswith("check_glossary_names"))]
+    assert len(keys) == 10
+    for key in keys:
+        spec = settings_schema.spec(key)
+        assert (rows[key]["label"], rows[key]["tooltip"]) == (spec.label, spec.tooltip), key
+        assert [list(c) for c in spec.choices or ()] == (rows[key]["choices"] or []), key
+    # and the schema's labels are the desktop's
+    dialogs = read("src", "other_settings.py")
+    for key in keys:
+        label = settings_schema.spec(key).label
+        assert label in dialogs or key == "glossary_name_check_mode" or label in (
+            g.QA_TOGGLE_LABEL, g.TRANSLATION_TOGGLE_LABEL), label
 
 
 def test_resolve_ner_passes_download_progress_and_cancel(monkeypatch, real_ner_path):

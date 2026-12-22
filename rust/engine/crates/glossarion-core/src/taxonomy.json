@@ -3047,7 +3047,7 @@
           "settings": [
             {
               "key": "glossary_name_check_autofix_level",
-              "label": "Auto-fix Strength",
+              "label": "Auto-fix strength",
               "tooltip": "Which findings Auto-fix replaces (and the review pre-checks). 1 Conservative: one close spelling of a character name. 2 Balanced: also the other entry types in scope. 3 Aggressive: every close spelling found, several per name and short names included.",
               "type": "int",
               "widget": "int",
@@ -3148,8 +3148,8 @@
             },
             {
               "key": "glossary_name_check_workers",
-              "label": "Chapters Checked at Once",
-              "tooltip": "How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary name review, up to this device's cores (they are shared out between the checks, at most 4 each). 0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4.",
+              "label": "Chapters checked at once",
+              "tooltip": "How many chapters the named-entity model (NER) checks at the same time in the QA scan and in Check glossary names in existing output…, up to this device's cores (they are shared out between the checks, at most 4 each). 0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -3762,7 +3762,7 @@
             },
             {
               "key": "glossary_name_check_mode",
-              "label": "Glossary Name Check Mode",
+              "label": "Glossary name check mode",
               "tooltip": "Review first (default): nothing is changed. Findings are listed in the log and in glossary_name_check/report.html; fix them with Check glossary names in existing output… (Apply checked).\nAuto-fix: after each chapter, the close spellings Auto-fix strength allows are replaced automatically; anything less certain is only listed.",
               "type": "choice",
               "widget": "choice",
@@ -3815,7 +3815,7 @@
             },
             {
               "key": "glossary_name_check_min_chars",
-              "label": "Name Check Minimum Raw Entry Length",
+              "label": "Name check minimum raw entry length",
               "tooltip": "Glossary names shorter than this are not checked (default 2: a 1-character raw name such as 강 also occurs inside ordinary words; 0 = every length). Names under 3 characters are only reported, never fixed automatically, unless they differ just in spacing or hyphens.",
               "type": "int",
               "widget": "int",
@@ -3837,7 +3837,7 @@
             },
             {
               "key": "glossary_name_check_match_numbers",
-              "label": "Names Keep Their Numbers",
+              "label": "Names keep their numbers",
               "tooltip": "A spelling with another number, or none, is never taken for a glossary name ('Demon Kings' is not '72 Demon Kings'), and a name whose number is glued to the word before it ('the72 Demon Kings', a missing space) counts as found. Off: numbers are ignored when names are compared.",
               "type": "bool",
               "widget": "bool",
@@ -3859,7 +3859,7 @@
             },
             {
               "key": "glossary_name_check_plural_exclusion",
-              "label": "NER Plural Exclusion",
+              "label": "NER plural exclusion",
               "tooltip": "A glossary name in its plural (or singular) is the same name, word by word: 'Heroes of the Sword' for 'Hero of the Sword', 'Beastmen' for 'Beastman', 'Wolves' for 'Wolf'. Irregular and classical plurals come from a fixed list; the plural counts wherever it is in the chapter, tagged by NER or not. Not for the types 'Skip plural / tense exclusion for' lists (Character and Nicknames by default; 'Luca' is not 'Lucas'). English output only. Off: only an -s / -es / -ies at the end of the whole name counts.",
               "type": "bool",
               "widget": "bool",
@@ -3881,7 +3881,7 @@
             },
             {
               "key": "glossary_name_check_tense_exclusion",
-              "label": "NER Tense Exclusion (Not Recommended)",
+              "label": "NER tense exclusion (not recommended)",
               "tooltip": "Not recommended: a glossary name in another verb form is the same name ('Fallen Angel' / 'Falling Angel', and 'will' + verb inside a title). One word may differ, never into another glossary name, and not for the types 'Skip plural / tense exclusion for' lists. English output only. Two verb forms can be different names, so real drift could be hidden.",
               "type": "bool",
               "widget": "bool",
@@ -4229,7 +4229,7 @@
             },
             {
               "key": "glossary_name_check_inflection_skip_types",
-              "label": "Skip Plural / Tense Exclusion for",
+              "label": "Skip plural / tense exclusion for",
               "tooltip": "Entry types whose names never count in another plural or verb form: personal names, where 'Luca' is not 'Lucas'. Default Character and Nicknames (the gender types but titles); a custom entry type you add is not skipped until you tick it here.",
               "type": "list",
               "widget": "tags",

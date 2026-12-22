@@ -4,8 +4,8 @@
   or why NER is not used: not installed / not supported / off) - the schema's label override sat under the
   bare key while the setting is nested (qa_scanner_settings.check_glossary_names), and the tile had no
   runtime text;
-* switching it on did not offer the NER model download - now the manga tools' model question
-  (``ensure_models``: Download / Download in the run / Cancel) asks for the registry's NER model.
+* switching it on did not offer the NER model download - now "Install NER?" (Install / Not now, as PySide6
+  and the Rust app ask) downloads the registry's NER model in the manga tools' Models sheet.
 
 Real data is never touched: HOME / USERPROFILE / APPDATA / LOCALAPPDATA / GLOSSARION_LIBRARY_DIR /
 OUTPUT_DIRECTORY / GLOSSARION_DATA_DIR point at pytest's tmp dir (autouse fixture), GLOSSARION_HTTP_LOG=0.
@@ -180,7 +180,7 @@ def test_switching_on_offers_the_ner_download(tmp_path, monkeypatch):
     async def scenario():
         ctx = _ctx(tmp_path)
         tile = make_tile(ctx.schema.spec(KEY), ctx)
-        ctx.extras["answers"] = ["download"]
+        ctx.extras["answers"] = ["install"]
         tile.activate()  # the switch turned on
         for _ in range(50):
             await asyncio.sleep(0.01)
@@ -189,8 +189,10 @@ def test_switching_on_offers_the_ner_download(tmp_path, monkeypatch):
         await asyncio.sleep(0.05)
         assert ctx.store.get(("qa_scanner_settings", "check_glossary_names")) is True
         title, body = ctx.extras["asked"][-1]
-        assert title == "Download models"
-        assert body.startswith("Check glossary names needs English named-entity model (NER)")
+        import glossary_name_check as name_check
+
+        assert (title, body) == name_check.ner_install_question(name_check.NER_NO_MODEL)
+        assert title == "Install NER?" and "It needs: English named-entity model (NER) (" in body
         assert models.calls == [("download", NER_KEY)]
         assert _status(tile) == "NER installed"
 
@@ -201,11 +203,11 @@ def test_switching_on_offers_the_ner_download(tmp_path, monkeypatch):
         await asyncio.sleep(0.05)
         assert len(ctx.extras["asked"]) == asked
 
-        # Cancel keeps the toggle on (the scan downloads the model on first use, like desktop)
+        # Not now keeps the toggle on (the scan downloads the model on first use, like desktop)
         models.installed.clear()
         tile.activate()
         tile.refresh(push=False)
-        ctx.extras["answers"] = ["cancel"]
+        ctx.extras["answers"] = ["later"]
         tile.activate()
         await asyncio.sleep(0.05)
         assert len(ctx.extras["asked"]) == asked + 1 and models.calls == [("download", NER_KEY)]

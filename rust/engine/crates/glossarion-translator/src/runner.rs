@@ -5871,9 +5871,7 @@ impl JobEngine {
                 save(&mut empty);
                 return Ok(());
             }
-            let unsupported = crate::name_check::ner_status(&self.data_dir).state == crate::name_check::NER_UNSUPPORTED;
-            empty["problem"] =
-                if unsupported { crate::name_check::NO_NER_UNSUPPORTED } else { crate::name_check::NO_NER_FAILED }.into();
+            empty["problem"] = crate::name_check::no_ner_text(&crate::name_check::ner_status(&self.data_dir).text).into();
             save(&mut empty);
             return Ok(());
         };

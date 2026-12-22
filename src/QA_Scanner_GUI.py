@@ -342,7 +342,7 @@ class QAScannerMixin:
             with open(os.path.join(folder, output_file), "r", encoding="utf-8", errors="ignore") as f:
                 markup = f.read()
         except OSError as e:
-            self._glossary_name_message(parent, "Preview", str(e), QMessageBox.Warning)
+            self._glossary_name_message(parent, "Preview", f"Could not open the preview: {e}", QMessageBox.Warning)
             return
         if output_file in name_check.TITLE_FILES:
             translated, source = name_check.finding_snippets(_html.escape(markup), finding), []
@@ -362,11 +362,11 @@ class QAScannerMixin:
         origin = finding.origin or "Book glossary"
         body = (f"<p><b>{_html.escape(' / '.join(finding.variants))}</b> → "
                 f"<b style='color:#5a9fd4'>{_html.escape(finding.expected)}</b> "
-                f"<span style='color:#888'>({_html.escape(finding.raw)}, {_html.escape(finding.entry_type)}, "
-                f"{_html.escape(origin)})</span></p>"
-                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, '#f0ad4e')}")
+                f"<span style='color:#888'>{_html.escape(finding.raw)} · {_html.escape(finding.entry_type)} · "
+                f"{_html.escape(origin)}</span></p>"
+                f"<h4>In the translation</h4>{lines(translated, '#f0ad4e')}")
         if output_file not in name_check.TITLE_FILES:
-            body += f"<h4>In the raw source chapter ({len(source)})</h4>{lines(source, '#5a9fd4')}"
+            body += f"<h4>In the raw source chapter</h4>{lines(source, '#5a9fd4')}"
         dialog = QDialog(parent)
         dialog.setWindowTitle(f"Preview — {output_file}")
         dialog.resize(760, 520)
@@ -477,7 +477,7 @@ class QAScannerMixin:
         the output folder of every selected input file and fix the checked ones."""
         import glossary_name_check as name_check
         parent = parent or self
-        title = "Check Glossary Names"
+        title = name_check.DIALOG_TITLE
         folders = self._glossary_name_fix_folders(parent)
         if not folders:
             return
@@ -581,12 +581,12 @@ class QAScannerMixin:
         uncheck_all = QPushButton("Uncheck all")
         apply_btn = QPushButton("Apply checked")
         apply_btn.setStyleSheet("background-color: #28a745; color: white; padding: 4px 12px;")
-        cancel_btn = QPushButton("Cancel")
+        close_btn = QPushButton("Close")
         for button in (check_all, uncheck_all):
             buttons.addWidget(button)
         buttons.addStretch()
         buttons.addWidget(apply_btn)
-        buttons.addWidget(cancel_btn)
+        buttons.addWidget(close_btn)
         layout.addLayout(buttons)
 
         def _set_shown(state):
@@ -598,7 +598,7 @@ class QAScannerMixin:
 
         check_all.clicked.connect(lambda: _set_shown(Qt.Checked))
         uncheck_all.clicked.connect(lambda: _set_shown(Qt.Unchecked))
-        cancel_btn.clicked.connect(review.reject)
+        close_btn.clicked.connect(review.reject)
 
         def _apply():
             plans = {}

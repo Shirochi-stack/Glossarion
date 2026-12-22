@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { Api, GlossaryNameReview, NerStatus } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
 import {
+  DIALOG_HINT,
   GlossaryNamesDialog,
   NerInstallPrompt,
   NerStatusLine,
+  REVIEW_INTRO,
   STOPPED_EARLY,
   STOPPED_NO_MATCH,
   nerInstallMessage,
@@ -88,7 +90,7 @@ describe("Glossary Name Check NER", () => {
     );
   });
 
-  it("shows Install while NER is missing and the progress with Stop while it installs", async () => {
+  it("shows Install while NER is missing and the progress with Cancel while it installs", async () => {
     let st = nerStatusFixture("no_runtime");
     const installNer = vi.fn(async () => (st = nerStatusFixture("no_runtime", true, 46 * MB)));
     const cancelNer = vi.fn(async () => (st = nerStatusFixture("no_runtime")));
@@ -98,7 +100,7 @@ describe("Glossary Name Check NER", () => {
     await waitFor(() => expect(screen.getByText("NER not installed: ONNX Runtime missing")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: /Install/ }));
     await waitFor(() => expect(screen.getByText("Installing NER… 39%")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: /Stop/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(cancelNer).toHaveBeenCalled());
   });
 
@@ -167,8 +169,9 @@ describe("Check glossary names in existing output", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       render(<GlossaryNamesDialog initialBookId={null} onClose={() => undefined} />);
-      await waitFor(() => expect(screen.getByText(/Not checked yet/)).toBeTruthy());
-      fireEvent.click(screen.getByRole("button", { name: "Check" }));
+      await waitFor(() => expect(screen.getByText(DIALOG_HINT)).toBeTruthy());
+      expect(screen.getByRole("dialog", { name: "Check Glossary Names" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Check glossary names" }));
       await waitFor(() => expect(submitJob).toHaveBeenCalledWith("glossary_names", ["b1"]));
       expect(screen.getByRole("button", { name: /Stop/ })).toBeTruthy();
       review = reviewFixture;
@@ -181,6 +184,15 @@ describe("Check glossary names in existing output", () => {
       const sant = screen.getByLabelText("Fix Sword Sant in response_001.html") as HTMLInputElement;
       const lin = screen.getByLabelText("Fix Lin in translated_headers.txt") as HTMLInputElement;
       expect([walter.checked, sant.checked, lin.disabled]).toEqual([true, false, true]);
+      // PySide6's words: the summary (names still to review) and Check all / Uncheck all
+      expect(screen.getByText("2 name(s) in 1 file(s) differ from glossary.csv.")).toBeTruthy();
+      expect(screen.getByText(REVIEW_INTRO)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Check all" }));
+      expect([walter.checked, sant.checked, lin.checked]).toEqual([true, true, false]);
+      fireEvent.click(screen.getByRole("button", { name: "Uncheck all" }));
+      expect([walter.checked, sant.checked]).toEqual([false, false]);
+      expect((screen.getByRole("button", { name: "Apply checked" }) as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(walter);
       // Preview: the translation and the raw source chapter, the name highlighted
       fireEvent.click(screen.getByRole("button", { name: "Preview Sword Sant in response_001.html" }));
       await waitFor(() => expect(screen.getByLabelText("In the raw source chapter")).toBeTruthy());
@@ -188,12 +200,16 @@ describe("Check glossary names in existing output", () => {
       expect(screen.getByLabelText("In the translation").textContent).toBe("In the translationThey called him the Sword Sant.");
       expect(screen.getByLabelText("In the raw source chapter").textContent).toBe("In the raw source chapterNo matching text found.");
       expect(screen.getByText("Sword Sant", { selector: "mark" })).toBeTruthy();
-      fireEvent.click(screen.getByRole("button", { name: "Apply checked (1)" }));
+      fireEvent.click(screen.getByRole("button", { name: "Apply checked" }));
+      // asks first, like PySide6 and Flet
+      expect(screen.getByText(/^Replace the checked names in 1 file\(s\)\?/)).toBeTruthy();
+      expect(applyGlossaryNames).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Yes" }));
       await waitFor(() => expect(applyGlossaryNames).toHaveBeenCalled());
       const [book, items] = applyGlossaryNames.mock.calls[0] as unknown as [string, Array<{ file: string; variants: string[] }>];
       expect(book).toBe("b1");
       expect(items.map((i) => [i.file, i.variants[0]])).toEqual([["response_001.html", "Walter Argent"]]);
-      await waitFor(() => expect(screen.getByText(/Fixed 3 name\(s\) in 1 file\(s\)/)).toBeTruthy());
+      await waitFor(() => expect(screen.getByText(/Replaced 3 name\(s\) in 1 file\(s\)\./)).toBeTruthy());
     } finally {
       vi.useRealTimers();
     }
@@ -208,7 +224,7 @@ describe("Check glossary names in existing output", () => {
     const { unmount } = render(<GlossaryNamesDialog initialBookId="b1" onClose={() => undefined} />);
     await waitFor(() => expect(screen.getByText(STOPPED_EARLY)).toBeTruthy());
     expect(screen.getByText("Walter Argent")).toBeTruthy(); // what was found can still be applied
-    expect(screen.getByRole("button", { name: "Apply checked (1)" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Apply checked" }) as HTMLButtonElement).disabled).toBe(false);
     unmount();
     review = { ...reviewFixture, stopped: true, files: [] };
     render(<GlossaryNamesDialog initialBookId="b1" onClose={() => undefined} />);
@@ -218,11 +234,12 @@ describe("Check glossary names in existing output", () => {
   });
 
   it("says why nothing was checked", async () => {
+    const NO_NER = "No names were checked: the named-entity model (NER) cannot run here (NER not available in this build).";
     const api = {
-      glossaryNameReview: vi.fn(async () => ({ review: { ...reviewFixture, files: [], problem: "NER is not available in this build, so no names were checked." } })),
+      glossaryNameReview: vi.fn(async () => ({ review: { ...reviewFixture, files: [], problem: NO_NER } })),
     } as unknown as Api;
     useWorkspace.setState({ api, books: [], activeBookPath: "" });
     render(<GlossaryNamesDialog initialBookId="b1" onClose={() => undefined} />);
-    await waitFor(() => expect(screen.getByText("NER is not available in this build, so no names were checked.")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(NO_NER)).toBeTruthy());
   });
 });

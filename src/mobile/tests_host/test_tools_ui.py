@@ -1476,6 +1476,7 @@ def test_a_stopped_name_check_keeps_its_findings_and_the_sheet_says_so(tmp_path,
         ctx = _ctx(session.page, store={})
         sheet = GlossaryNameFixSheet(ctx, glossary_names.load_reviews(reviews)).show(session.page)
         assert [row[2] for row in sheet.rows] == ["response_chapter0001.html"] * 2
+        assert sheet.status.visible and sheet.status.value == "2 name(s) in 1 file(s) differ from glossary.csv."
         notes = [c.value for c in sheet.results.controls if str(getattr(c, "key", "")).startswith("gn-stopped")]
         assert notes == [name_check.STOPPED_EARLY]
         # a check that was not stopped has no note

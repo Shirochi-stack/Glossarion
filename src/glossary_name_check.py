@@ -913,6 +913,10 @@ QA_TOGGLE_TOOLTIP = ("Flags chapters where a glossary name from the source chapt
                      "The settings below are the same as the name check's in Other Settings (a change in either "
                      "shows in both). Flagged chapters count as QA failures like other issues.")
 FIX_BUTTON_LABEL = "Check glossary names in existing output…"
+#: that check's window (its progress, review and messages) and what it does (Flet and the Rust app alike)
+DIALOG_TITLE = "Check Glossary Names"
+DIALOG_HINT = ("Review every name that differs from the glossary and replace the ones you keep checked. "
+               "Changed files are backed up first.")
 
 # ---- Glossary Name Check Mode (glossary_name_check_mode): Review first by default (owner 2026-12-21) ----
 MODE_REVIEW = "review"
