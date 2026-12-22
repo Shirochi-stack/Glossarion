@@ -13,7 +13,7 @@ from glossarion_mobile.ui.components.color_picker import ColorPickerDialog
 from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body, dialog_column
 from glossarion_mobile.ui.responsive import current_density
 from glossarion_mobile.ui.settings.editors import FullScreenEditor, SaveHandler
-from glossarion_mobile.ui.theme import number_keyboard
+from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard
 
 __all__ = ["LanguageList", "StyleRow", "SubtitleStyleEditor", "VideoLanguagesEditor"]
 
@@ -151,7 +151,7 @@ class SubtitleStyleEditor(FullScreenEditor):
                                        visible=picking, on_click=self._on_font)
         self.font_name = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL)
         self.drop_font = ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Remove", icon_size=16, key="style-font-drop",
-                                       on_click=lambda e: self._set_font_file(""))
+                                       size_constraints=HIT_TARGET, on_click=lambda e: self._set_font_file(""))
         self.fields["alignment"] = position = ft.Dropdown(
             label=names["alignment"], dense=True, width=180, key="style-alignment",
             options=[ft.DropdownOption(key=str(value), text=text) for value, text in st.ALIGNMENTS],
