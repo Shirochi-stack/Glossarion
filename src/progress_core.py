@@ -3186,14 +3186,13 @@ class ProgressViewMixin:
                 return False
         return True
 
-    @staticmethod
-    def _read_rpgmaker_progress_files(file_path):
+    def _read_rpgmaker_progress_files(self, file_path):
         """The rows of an RPG Maker game: its data files with text, in translation order ([] for other sources)."""
         if not rpgmaker_progress_dir(file_path):
             return []
-        from rpgmaker_job import game_progress_files
+        from rpgmaker_job import game_progress_files, plugin_code_enabled
         rows = []
-        for name, label in game_progress_files(file_path).items():
+        for name, label in game_progress_files(file_path, plugin_code_enabled(self)).items():
             position = len(rows)
             rows.append({
                 'id': name,

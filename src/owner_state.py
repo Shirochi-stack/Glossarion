@@ -512,6 +512,7 @@ class ConfigStateMixin:
         self.image_chunk_min_overlap_pixels_var = str(_min_overlap_px)
         self.vision_ocr_fuzzy_chunk_dedupe_var = self.config.get('vision_ocr_fuzzy_chunk_dedupe', False)
         self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)
+        self.gtool_translate_plugin_code_var = self.config.get('gtool_translate_plugin_code', True)
 
         # Glossary-related variables (existing)
         self.append_glossary_var = self.config.get('append_glossary', False)

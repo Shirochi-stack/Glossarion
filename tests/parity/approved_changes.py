@@ -7328,6 +7328,28 @@ _NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace(
     "- Preserve the chapter number format exactly as shown.\n",
     "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
 
+# 2026-12-22 GTool plugin code (gtool_translate_plugin_code, on): its settings_map row goes between the fuzzy OCR
+# dedupe and the batching rows, its init row after the smart chunking one (a no-op where the rows exist; the first
+# pair ends in the start of the blank line, which carries spaces at some pins).
+def _gtool_plugin_code_pairs(indent):
+    pad = " " * indent
+    dedupe = f"{pad}('vision_ocr_fuzzy_chunk_dedupe', ['vision_ocr_fuzzy_chunk_dedupe_var'], False, bool),\n"
+    new = f"{pad}('gtool_translate_plugin_code', ['gtool_translate_plugin_code_var'], True, bool),\n"
+    return [(f"{dedupe}{blank}\n{pad}# Batching", f"{dedupe}{new}{blank}\n{pad}# Batching") for blank in ("", pad)]
+
+
+_GTOOL_PLUGIN_CODE_INIT = [
+    (f"        self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)\n{blank}\n",
+     "        self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)\n"
+     f"        self.gtool_translate_plugin_code_var = self.config.get('gtool_translate_plugin_code', True)\n{blank}\n")
+    for blank in ("", " " * 8)
+]
+_GTOOL_PLUGIN_CODE_ROWS = {
+    "src/settings_persistence.py": _gtool_plugin_code_pairs(12),
+    "src/owner_state.py": _GTOOL_PLUGIN_CODE_INIT,
+    "src/translator_gui.py": _gtool_plugin_code_pairs(16) + _gtool_plugin_code_pairs(12) + _GTOOL_PLUGIN_CODE_INIT,
+}
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9300,6 +9322,13 @@ APPROVED = (
                 "chapter numbers untranslated)",
         "source": _HEADER_NUMBER_LINE_ROWS,
         "values": {"batch_header_prompt": (_OLD_BATCH_HEADER_PROMPT, _NEW_BATCH_HEADER_PROMPT)},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New GTool setting 'translate menu text in plugin code' (gtool_translate_plugin_code, on): the menu "
+                "and UI words in js/plugins/*.js of an RPG Maker MV / MZ game are extracted and patched too",
+        "source": _GTOOL_PLUGIN_CODE_ROWS,
+        "values": {},
     },
 )
 

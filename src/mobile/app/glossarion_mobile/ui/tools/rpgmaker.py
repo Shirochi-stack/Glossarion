@@ -7,8 +7,9 @@
 * **Scan**: ``rpgmaker_job.prepare_rpgmaker_game`` (the shared mobile entry: extract / copy
   into a writable work folder, find the game root) + ``rpgmaker_handler.detect_version`` and
   ``extract_all`` on the io pool: "RPG Maker MV · 1,234 strings".
-* **GTool prompts**: the Settings tiles of ``gtool_filter_user_prompt`` /
-  ``gtool_scan_user_prompt`` (the desktop "Configure GTool Scan Prompt" sub-dialog).
+* **GTool options**: the Settings tiles of ``gtool_translate_plugin_code`` (menu and UI words in
+  the code of the game's plugins) and of ``gtool_filter_user_prompt`` / ``gtool_scan_user_prompt``
+  (the desktop "Configure GTool Scan Prompt" sub-dialog).
 * **Translate**: an ``rpgmaker`` job (``job_kinds.rpgmaker``: the shared runner applies the
   translation into the game's data folder; Image output mode translates its images). While it
   runs: phase, Stop, the job log. Afterwards "Share game as ZIP" exports the translated game.
@@ -38,7 +39,7 @@ log = logging.getLogger("glossarion.tools.rpgmaker")
 
 KIND = "rpgmaker"
 WORK_FOLDER = "RPG Maker"
-PROMPT_KEYS = ("gtool_filter_user_prompt", "gtool_scan_user_prompt")
+OPTION_KEYS = ("gtool_translate_plugin_code", "gtool_filter_user_prompt", "gtool_scan_user_prompt")
 FOLDER_PICK_REASON = "Android does not let apps read a picked folder directly: pick a ZIP of the game instead."
 VERSION_LABELS = {"mv": "RPG Maker MV", "mz": "RPG Maker MZ", "vxace": "RPG Maker VX Ace", "vx": "RPG Maker VX",
                   "xp": "RPG Maker XP"}
@@ -68,7 +69,7 @@ def work_dir_for(ctx: Any) -> str:
     return os.path.join(root, WORK_FOLDER) if root else ""
 
 
-def scan_game(source: str, work_dir: str) -> GameScan:
+def scan_game(source: str, work_dir: str, plugin_code: bool = True) -> GameScan:
     """Blocking: the shared game-folder entry + version detection + the translatable string count."""
     try:
         import rpgmaker_handler
@@ -82,7 +83,8 @@ def scan_game(source: str, work_dir: str) -> GameScan:
         return GameScan(source, error=str(exc))
     strings = None
     try:
-        _version, _data, all_strings = rpgmaker_handler.extract_all(game_dir, lambda *_a, **_k: None)
+        _version, _data, all_strings = rpgmaker_handler.extract_all(game_dir, lambda *_a, **_k: None,
+                                                                    plugin_code=plugin_code)
         strings = len(all_strings or ())
     except Exception:
         log.debug("counting the game strings failed", exc_info=True)
@@ -142,8 +144,8 @@ class RpgMakerScreen(Screen):
                           hint_text("Replaces the desktop .exe picker: the game folder (www/data or data/) "
                                     "or a ZIP of it.")]
         game = card("Game", game_controls, icon="VIDEOGAME_ASSET", key="rpg-game")
-        tiles, self.prompt_tiles = schema_tiles(self.ctx, PROMPT_KEYS)
-        prompts = card("GTool prompts", tiles or [hint_text("Settings › Image & vision › GTool scan prompt")],
+        tiles, self.prompt_tiles = schema_tiles(self.ctx, OPTION_KEYS)
+        prompts = card("GTool options", tiles or [hint_text("Settings › Image & vision › GTool")],
                        icon="EDIT_NOTE", key="rpg-prompts")
         self.translate_button = ft.FilledButton(content="Translate game", icon=ft.Icons.PLAY_ARROW,
                                                 on_click=lambda e: self.ctx.spawn(self.start()), key="rpg-start")
@@ -259,7 +261,8 @@ class RpgMakerScreen(Screen):
         self.scan_text.value = "Scanning…"
         self._push(self.body)
         try:
-            scan = await self.ctx.io(scan_game, self.source, work_dir_for(self.ctx))
+            scan = await self.ctx.io(scan_game, self.source, work_dir_for(self.ctx),
+                                     bool(self.ctx.cfg(OPTION_KEYS[0], True)))
         finally:
             self.scanning = False
         self.scan = scan

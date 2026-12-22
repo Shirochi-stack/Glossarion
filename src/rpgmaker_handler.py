@@ -27,6 +27,7 @@ _NICKNAME_CODE = 324         # Change Nickname
 _PROFILE_CODE = 325          # Change Profile
 _PLUGIN_MV_CODE = 356        # Plugin Command (MV): one "Command arg arg" line
 _PLUGIN_MZ_CODE = 357        # Plugin Command (MZ): [plugin, command, label, args]
+_SCRIPT_CODES = {111, 122, 355, 655}  # Conditional Branch, Control Variables, Script: may hold script code
 
 # Data files that contain translatable fields
 _DB_FILES = [
@@ -181,6 +182,11 @@ _FILE_NAME = re.compile(
 _PARAM_TYPE = re.compile(r':(?:array)?(?:str|json|num|struct)$', re.IGNORECASE)
 
 
+def _name_words(name: str) -> List[str]:
+    """The words of ``messageText``, ``Help_Text``, ``MEVolume``, lower case."""
+    return [w.lower() for w in re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+', name)]
+
+
 def _param_kind(name: str) -> str:
     """'display', 'technical' or 'neutral': what a plugin parameter's name says about its value."""
     name = _PARAM_TYPE.sub('', str(name or "").strip())
@@ -190,7 +196,7 @@ def _param_kind(name: str) -> str:
             if bare.endswith(words):
                 return kind
         return "technical" if any(w in bare for w in _TECHNICAL_WORDS_CJK) else "neutral"
-    words = [w.lower() for w in re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+', name)]
+    words = _name_words(name)
 
     def known(word, group):
         return word in group or (word.endswith("s") and word[:-1] in group)
@@ -586,6 +592,7 @@ class GameReferences:
         self._libraries = libraries or {}
         self._names = None
         self._tags = None
+        self._words = None
         self._scenarios = {part for data in self._libraries.values()
                            for pointer, _commands in _iter_event_lists(data)
                            for part in _split_pointer(pointer) if not part.isdigit()}
@@ -638,6 +645,26 @@ class GameReferences:
                         tags += re.findall(r'<.*>', entry["note"], re.DOTALL)  # first tag to last
             self._tags = "\n".join(tags)
         return text in self._tags
+
+    def in_command(self, text: str) -> bool:
+        """Is *text* a word of a plugin command, a whole argument of one, or a string of a script call?"""
+        if self._words is None:
+            words = set()
+            maps = [f for f in os.listdir(self._data_dir) if re.match(r'^Map\d+\.json$', f)]
+            for data in [*self._libraries.values(), *map(self._data, ["CommonEvents.json", *sorted(maps)])]:
+                for _pointer, commands in _iter_event_lists(data):
+                    for command in commands:
+                        code, params = command["code"], command["parameters"]
+                        if code == _PLUGIN_MV_CODE and params and isinstance(params[0], str):
+                            words.update(params[0].split(" "))
+                        elif code == _PLUGIN_MZ_CODE and len(params) >= 4:
+                            words.update(value.strip() for _n, _p, value in _iter_param_texts(params[3], "", ""))
+                        elif code in _SCRIPT_CODES:
+                            for script in params:
+                                if isinstance(script, str):
+                                    words.update(a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", script))
+            self._words = words
+        return text in self._words
 
 
 def extract_library_strings(libraries: Dict[str, object], refs: "GameReferences" = None,
@@ -714,6 +741,643 @@ def extract_plugin_param_strings(game_dir: str, data_dir: str, refs: "GameRefere
         return {}
     log(f"   🧩 {rel}: {len(strings)} strings (plugin parameters)")
     return {rel: strings}
+
+
+# -- js/plugins/*.js: menu and UI words written in the plugins' own code -------
+#
+# Some plugins keep their words in code: ``TextManager.save = 'セーブ'``, ``title: '回想'``,
+# ``this.drawText('体験版', ...)``. The files are split into tokens (never run, never searched with a
+# regular expression), and a string literal is only taken when the code around it says it is text for
+# the player. Strings the code compares, looks up, logs or names files with stay as they are.
+# rust/engine/crates/glossarion-translator/src/rpg_plugin_code.rs is the same code in Rust.
+
+class _JsError(ValueError):
+    """The code could not be split into tokens: the file is left alone."""
+
+
+@dataclass
+class _JsToken:
+    kind: str  # id, num, str, tpl, regex, or op
+    text: str
+    start: int
+    end: int
+    value: Optional[str] = None  # of a string; of a template with %1, %2 ... for its ${...}
+    holes: List[str] = field(default_factory=list)  # the ${...} of a template, as written
+    outer: int = -1  # index of the bracket this token is in
+    pair: int = -1  # of a bracket: the other one
+
+
+_JS_TOKEN = re.compile(
+    r'(?P<skip>[\s\ufeff]+|//[^\n\r\u2028\u2029]*|/\*.*?\*/)'
+    r'|(?P<num>\.?[0-9](?:[eE][+-]|[\w.])*)'
+    r'|(?P<id>(?:[\w$#]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]+\})+)'
+    r'''|(?P<str>'(?:[^'\\\r\n]|\\\r\n|\\.)*'|"(?:[^"\\\r\n]|\\\r\n|\\.)*")'''
+    r'|(?P<op>\.\.\.|=>|===|!==|==|!=|\?\?=|\|\|=|&&=|\?\?|\|\||&&|\?\.(?![0-9])|>>>=|<<=|>>=|\*\*=|<=|>='
+    r'|\+\+|--|[-+*/%&|^]=|[-+*/%&|^~!<>=?:;,.@()\[\]{}])', re.DOTALL)
+_JS_REGEX = re.compile(r'/(?![*/])(?:[^\\/\[\r\n]|\\[^\r\n]|\[(?:[^\]\\\r\n]|\\[^\r\n])*\])+/\w*')
+_JS_ESCAPE = re.compile(r'\\(u\{[0-9A-Fa-f]+\}|u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|\r\n|.)', re.DOTALL)
+_JS_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', 'v': '\v', '0': '\0',
+               '\n': '', '\r': '', '\r\n': '', '\u2028': '', '\u2029': ''}
+_JS_KEYWORDS = frozenset(
+    "return case throw typeof in of else do new delete void instanceof await yield if while for with switch "
+    "function var let const default extends".split())
+_JS_COMPARE = frozenset(("==", "===", "!=", "!=="))
+_JS_ASSIGN = frozenset(("=", "+=", "||=", "??=", "&&="))
+_JS_LOGIC = frozenset(("?", "&&", "||", "??"))
+
+# Calls that hand a string on: String('x'), '%1個'.format(n), 'x'.concat(y)
+_JS_PASS_CALLS = frozenset("String format concat replace replaceAll trim toString padStart padEnd repeat".split())
+# Calls that look something up by the string
+_JS_LOOKUP_CALLS = frozenset(
+    "indexOf lastIndexOf includes contains startsWith endsWith match matchAll test search split RegExp "
+    "localeCompare getItem setItem removeItem require parameters registerCommand has get equals".split())
+_JS_LIST_LOOKUPS = frozenset("indexOf lastIndexOf includes contains".split())
+# Calls that write to the developer console
+_JS_LOG_CALLS = frozenset("log warn error info debug trace assert".split())
+# drawText, setHelpText, showMessage, addTextLine: something is done with a text word
+_JS_DRAW_VERBS = frozenset(
+    "draw show set add push display write render put print open say measure".split())
+_JS_DRAW_WORDS = frozenset(
+    "text message msg title caption label help hint tooltip notice toast popup dialog dialogue".split())
+_JS_DRAW_CALLS = frozenset("alert confirm textWidth textSizeEx".split())
+# playBgm({name: 'x'}), new Sprite_Picture({title: 'x'}): what such a call gets names a sound or a picture
+_JS_MEDIA_WORDS = frozenset(
+    "bgm bgs me se sound audio bitmap picture image img movie video sprite animation file".split())
+# The objects that hold a game's vocabulary
+_JS_VOCAB = frozenset("textmanager vocab vocabs vocabulary terms i18n l10n locale locales translations".split())
+_JS_LABEL_WORDS = frozenset("label labels".split())
+_JS_NAME_WORDS = frozenset("name names".split())
+# A table of files, sounds or keys: nothing in its rows is text
+_JS_FILE_WORDS = frozenset(
+    "file files filename image images img picture pictures pic pics icon icons sprite sprites sound sounds se bgm "
+    "bgs me audio music movie movies video path paths folder folders dir key keys tag tags switch switches variable "
+    "variables command commands regex pattern patterns font fonts color colors motion motions animation "
+    "animations".split())
+# Values under these names are data, also in a vocabulary: a font family, the parameters of an event command
+_JS_DATA_WORDS = frozenset("face family parameters".split())
+# The source of a regular expression, JSON, or a ``key:value`` setting inside a string
+_JS_DATA_TEXT = re.compile(r'\(\?[:=!<]|\\[wdsb][+*?)\]]|\[\^|\.[*+]|^[\[{]\s*[\\"{\[]|^[a-z]\w*:[^\s/]')
+_JS_CLOSING = frozenset(")]}）］｝〕〉》」』】")  # five of them in one string: a list of characters
+
+# The enabled plugins in a js/plugins.js that somebody edited, so that it is no valid JSON any more
+_JS_ENABLED = re.compile(r'\bname"?\s*:\s*"([^"\\]+)"\s*,\s*"?status"?\s*:\s*true\b')
+
+
+def _js_unescape(raw: str) -> str:
+    def one(m):
+        code = m.group(1)
+        if len(code) > 2 and code[0] in "ux":
+            number = int(code[1:].strip("{}"), 16)
+            return chr(number) if number <= 0x10FFFF else m.group()
+        return _JS_ESCAPES.get(code, code)
+    text = _JS_ESCAPE.sub(one, raw)
+    if any('\ud800' <= c <= '\udfff' for c in text):  # two \uXXXX of one character
+        text = text.encode('utf-16', 'surrogatepass').decode('utf-16', 'replace')
+    return text
+
+
+def _js_escape(text: str, quote: str) -> str:
+    """*text* as the inside of a string literal with these quotes."""
+    out = []
+    for c in text:
+        if c in ('\\', quote) or (quote == '`' and c == '$'):
+            out.append('\\' + c)
+        elif c in '\n\r\t':
+            out.append({'\n': '\\n', '\r': '\\r', '\t': '\\t'}[c])
+        elif c < ' ' or c in '\u2028\u2029' or '\ud800' <= c <= '\udfff':
+            out.append(f'\\u{ord(c):04x}')
+        else:
+            out.append(c)
+    return ''.join(out)
+
+
+def _js_template(code: str, start: int) -> _JsToken:
+    """The template literal at *start*. Its ``${...}`` become %1, %2 ... in the value."""
+    pos, value, holes = start + 1, [], []
+    piece = pos
+    while pos < len(code):
+        c = code[pos]
+        if c == '\\':
+            pos += 2
+        elif c == '`':
+            value.append(_js_unescape(code[piece:pos].replace('\r\n', '\n')))
+            text = ''.join(v if isinstance(v, str) else f"%{v}" for v in value)
+            if holes and any('%' in v for v in value if isinstance(v, str)):
+                text = None  # its own % would be taken for a place holder
+            return _JsToken('tpl', code[start:pos + 1], start, pos + 1, text, holes)
+        elif code.startswith('${', pos):
+            value.append(_js_unescape(code[piece:pos].replace('\r\n', '\n')))
+            _tokens, end = _js_tokens(code, pos + 2, nested=True)
+            holes.append(code[pos:end])
+            value.append(len(holes))
+            pos = piece = end
+        else:
+            pos += 1
+    raise _JsError("a template literal does not end")
+
+
+def _js_tokens(code: str, pos: int = 0, nested: bool = False) -> Tuple[List[_JsToken], int]:
+    """(tokens, end) of JavaScript code; *nested*: up to the ``}`` that ends a template's ``${``."""
+    tokens, stack = [], []
+    while pos < len(code):
+        last = tokens[-1] if tokens else None
+        if code[pos] == '`':
+            token = _js_template(code, pos)
+        else:
+            m = None
+            if code[pos] == '/' and _js_regex_may_start(tokens, last):
+                m = _JS_REGEX.match(code, pos)
+            if m:
+                token = _JsToken('regex', m.group(), pos, m.end())
+            else:
+                m = _JS_TOKEN.match(code, pos)
+                if not m:
+                    raise _JsError(f"unexpected {code[pos]!r} at {pos}")
+                if m.lastgroup == 'skip':
+                    pos = m.end()
+                    continue
+                token = _JsToken(m.lastgroup, m.group(), pos, m.end())
+                if token.kind == 'str':
+                    token.value = _js_unescape(token.text[1:-1])
+        token.outer = stack[-1] if stack else -1
+        if token.kind == 'op' and token.text in ')]}':
+            if not stack:
+                if nested and token.text == '}':
+                    return tokens, token.end
+                raise _JsError(f"unexpected {token.text} at {pos}")
+            opened = tokens[stack[-1]]
+            if opened.text + token.text not in ('()', '[]', '{}'):
+                raise _JsError(f"unexpected {token.text} at {pos}")
+            opened.pair, token.pair, token.outer = len(tokens), stack.pop(), opened.outer
+        elif token.kind == 'op' and token.text in '([{':
+            stack.append(len(tokens))
+        tokens.append(token)
+        pos = token.end
+    if stack or nested:
+        raise _JsError("a bracket is not closed")
+    return tokens, pos
+
+
+def _js_regex_may_start(tokens: List[_JsToken], last: Optional[_JsToken]) -> bool:
+    if last is None:
+        return True
+    if last.kind == 'op':
+        if last.text == ')':  # if (x) /re/.test(y)
+            before = tokens[last.pair - 1] if last.pair > 0 else None
+            return before is not None and before.text in ("if", "while", "for", "with")
+        return last.text not in (']', '++', '--')
+    return last.kind == 'id' and last.text in _JS_KEYWORDS
+
+
+class _JsUse:
+    """How the code uses one string literal.
+
+    ``kind``: 'lookup' (compared, a key, searched for), 'log', 'call' (an argument nothing is known
+    about), 'media' (of a call for a sound or a picture), 'draw' (an argument of drawText and the like), 'named' (it is the value of a variable, a
+    property or a function: ``names``, innermost first, ``owners`` the objects they belong to), or ''.
+    ``row``: it stands in a list next to numbers (a data table), ``twice``: more than once there.
+    """
+
+    def __init__(self, tokens: List[_JsToken], index: int):
+        self.names, self.owners, self.row, self.twice = [], [], False, False
+        self.in_list = False
+        self._t = tokens
+        self.kind = self._read(index)
+
+    # -- helpers ------------------------------------------------------------
+
+    def _text(self, i: int) -> str:
+        """The operator or word at *i*; '' for a literal or past the ends."""
+        return self._t[i].text if 0 <= i < len(self._t) and self._t[i].kind in ('op', 'id') else ''
+
+    def _is_name(self, i: int) -> bool:
+        return 0 <= i < len(self._t) and self._t[i].kind == 'id' and self._t[i].text not in _JS_KEYWORDS
+
+    def _path(self, end: int) -> Tuple[List[str], int]:
+        """(parts, index of the first token) of the member path that ends at *end*: a.b('c')['d']."""
+        parts, i = [], end
+        while i >= 0:
+            t = self._t[i]
+            if t.kind == 'op' and t.text == ']':
+                inside = self._t[t.pair + 1:i]
+                parts.append(inside[0].value if len(inside) == 1 and inside[0].kind == 'str' else '')
+                i = t.pair - 1
+                if self._text(i) not in (')', ']') and not self._is_name(i):
+                    return parts[::-1], i + 1
+                continue
+            if t.kind == 'op' and t.text == ')':
+                i = t.pair - 1
+                if self._text(i) != ']' and not self._is_name(i):
+                    return parts[::-1], i + 1  # (function () { ... })
+                continue
+            if t.kind == 'id':
+                parts.append(t.text)
+            elif t.kind not in ('str', 'tpl', 'regex'):
+                return parts[::-1], i + 1
+            if self._text(i - 1) not in ('.', '?.'):
+                return parts[::-1], i
+            i -= 2
+        return parts[::-1], 0
+
+    def _name(self, parts: List[str]):
+        while parts and not parts[-1]:  # labels[0] = 'x'
+            parts = parts[:-1]
+        if parts:
+            self.names.append(parts[-1])
+            self.owners += parts[:-1]
+
+    def _function_name(self, before: int):
+        """Name of the function whose ``(`` or arrow parameter list follows the token *before*."""
+        i = before
+        if self._text(i) == 'function' or self._text(i) == '*':
+            i -= 1
+            if self._text(i) == 'function':
+                i -= 1
+        elif self._is_name(i) and self._text(i - 1) in ('function', '*'):
+            self.names.append(self._t[i].text)  # function name(
+            return
+        elif self._is_name(i) and self._text(i) != 'async':
+            self.names.append(self._t[i].text)  # name( of a class or an object
+            return
+        if self._text(i) == 'async':
+            i -= 1
+        if self._text(i) in _JS_ASSIGN:
+            self._name(self._path(i - 1)[0])
+        elif self._text(i) == ':' and i > 0:
+            self._name([self._t[i - 1].value or self._t[i - 1].text])
+
+    def _enclosing_function(self, i: int):
+        """Name the function a ``return`` at *i* belongs to."""
+        o = self._t[i].outer
+        while o >= 0:
+            if self._t[o].text == '{':
+                if self._text(o - 1) == '=>':
+                    return self._arrow(o - 1)
+                if self._text(o - 1) == ')':
+                    before = self._t[o - 1].pair - 1
+                    if self._text(before) not in ("if", "while", "for", "with", "switch", "catch"):
+                        return self._function_name(before)
+            o = self._t[o].outer
+
+    def _arrow(self, i: int):
+        first = self._t[i - 1].pair if self._text(i - 1) == ')' else i - 1
+        self._function_name(first - 1)
+
+    # -- the walk -------------------------------------------------------------
+
+    def _left(self, i: int, compare: bool):
+        """(index of the token that says what the value is for, compared?) left of *i* in its bracket."""
+        i -= 1
+        while i >= 0 and self._t[i].pair <= i:  # up to the bracket the value is in
+            t = self._t[i]
+            if self._new_statement(i + 1):
+                return i, False
+            if t.kind == 'op':
+                if t.text in ')]}':
+                    if t.text == '}' and self._text(i + 1) not in ('.', '?.', '['):
+                        return i, False
+                    i = t.pair - 1
+                    continue
+                if t.text in _JS_COMPARE and compare:
+                    return i, True
+                if t.text in _JS_LOGIC:
+                    compare = False  # c === 'x' ? 'yes' : 'no': only the first is compared
+                elif t.text in _JS_ASSIGN or t.text in (',', ';', '=>', '(', '[', '{'):
+                    return i, False
+                elif t.text == ':':
+                    question = self._question(i)
+                    if question < 0:
+                        return i, False
+                    i, compare = question, False
+            elif t.kind == 'id' and t.text in ('return', 'case', 'throw', 'else', 'do', 'default', 'yield'):
+                return i, False
+            i -= 1
+        return i, False
+
+    def _new_statement(self, i: int) -> bool:
+        """Does the token at *i* start a statement without a ``;`` before it? (two values in a row)"""
+        if not 0 < i < len(self._t) or self._t[i].kind == 'op' or self._t[i].text in ('in', 'of', 'instanceof'):
+            return False
+        before = self._t[i - 1]
+        return before.text in (')', ']', '}') if before.kind == 'op' else before.text not in _JS_KEYWORDS
+
+    def _question(self, i: int) -> int:
+        """The ``?`` of the ``:`` at *i*, or -1 when it belongs to a key or a case."""
+        j, depth, inner = i - 1, 0, self._t[i].outer
+        while j > inner:
+            t = self._t[j]
+            if t.kind == 'op' and t.text in ')]}':
+                j = t.pair
+            elif t.text == ':' and t.kind == 'op':
+                depth += 1
+            elif t.text == '?' and t.kind == 'op':
+                if not depth:
+                    return j
+                depth -= 1
+            elif t.kind == 'op' and t.text in (',', ';') or t.kind == 'id' and t.text in ('case', 'default'):
+                return -1
+            j -= 1
+        return -1
+
+    def _right(self, i: int) -> str:
+        """'lookup' when the value that ends at *i* is compared or searched to the right."""
+        i += 1
+        while i < len(self._t):
+            t = self._t[i]
+            if self._new_statement(i):
+                return ''
+            if t.kind == 'op':
+                if t.text in _JS_COMPARE:
+                    return 'lookup'
+                if t.text in ('.', '?.'):
+                    if self._text(i + 1) in _JS_LOOKUP_CALLS:
+                        return 'lookup'
+                elif t.text in '([{':
+                    i = t.pair
+                elif t.text in ')]},;:' or t.text in _JS_LOGIC or t.text == '=>':
+                    return ''
+            elif t.kind == 'id' and t.text in ('in', 'instanceof'):
+                return 'lookup'
+            i += 1
+        return ''
+
+    def _read(self, index: int) -> str:
+        t, lo, hi = self._t, index, index
+        if t[index].kind == 'tpl' and (self._is_name(index - 1) or self._text(index - 1) in (')', ']')):
+            return 'call'  # a tagged template
+        while True:
+            o = t[lo].outer
+            if not self.names and self._right(hi):
+                return 'lookup'
+            at, compared = self._left(lo, not self.names)
+            if compared:
+                return 'lookup'
+            sign = self._text(at)
+            if at != o and at >= 0:
+                if sign == 'case':
+                    return 'lookup'
+                if sign == 'throw':
+                    return 'log'
+                if sign == 'return':
+                    self._enclosing_function(at)
+                    return 'named' if self.names else ''
+                if sign == '=>':
+                    self._arrow(at)
+                    return 'named' if self.names else ''
+                if sign in _JS_ASSIGN:
+                    self._name(self._path(at - 1)[0])
+                    return 'named' if self.names else ''
+                if sign == ':' and o >= 0 and t[o].text == '{' and self._text(at - 2) in ('{', ','):
+                    if any(x.outer == o and x.text in ("volume", "pitch") for x in t[o + 1:t[o].pair]):
+                        return 'call'  # {name: 'x', volume: 90}: a sound
+                    key = t[at - 1]
+                    if key.kind == 'id' or key.kind == 'str':
+                        self.names.append(key.value or key.text)
+                    lo, hi = o, t[o].pair
+                    continue
+                if sign != ',' or o < 0 or t[o].text == '{':
+                    if t[index + 1:index + 2] and self._text(index + 1) == ':' and o >= 0 and t[o].text == '{':
+                        return 'lookup'  # a key: {'x': ...}
+                    return 'named' if self.names else ''
+            elif o < 0:
+                return 'named' if self.names else ''
+            # an item of a list, an argument, or in brackets of its own
+            if t[o].text == '{':
+                if self._text(hi + 1) == ':':
+                    return 'lookup'
+                return 'named' if self.names else ''
+            callee = self._is_name(o - 1) or self._text(o - 1) in (')', ']') or (
+                o > 0 and t[o - 1].kind in ('str', 'tpl'))
+            if t[o].text == '[':
+                if callee:
+                    return 'lookup'
+                self._list(o, index)
+                lo, hi = o, t[o].pair
+                continue
+            if callee or self._text(o - 1) == '?.':
+                kind, first = self._call(o, lo)
+                if kind != 'pass':
+                    if kind in ('log', 'media') or not self.names:
+                        return kind
+                    return 'named'
+                lo, hi = first, t[o].pair
+                continue
+            if self._text(o - 1) in _JS_KEYWORDS - {"return", "case", "throw", "typeof", "in", "of", "else", "do",
+                                                    "await", "yield", "default"}:
+                return 'named' if self.names else ''  # switch ('x'), function ('x')
+            lo, hi = o, t[o].pair
+
+    def _list(self, o: int, index: int):
+        """The literal stands in the list that opens at *o*: a row of a data table, or a plain list?"""
+        items = [x for x in self._t[o + 1:self._t[o].pair] if x.outer == o]
+        self.in_list = True
+        if not self.names and any(x.kind == 'num' for x in items):
+            self.row = True
+        if sum(x.value is not None and x.value == self._t[index].value for x in items) > 1:
+            self.twice = True
+
+    def _call(self, o: int, lo: int) -> Tuple[str, int]:
+        """(kind, first token of the call) for an argument of the call whose ``(`` is at *o*."""
+        parts, first = self._path(o - 1 if self._text(o - 1) != '?.' else o - 2)
+        name = parts[-1] if parts else ''
+        position = sum(1 for x in self._t[o + 1:lo] if x.outer == o and x.kind == 'op' and x.text == ',')
+        owners = [p.lower() for p in parts[:-1]]
+        if name in _JS_LOG_CALLS or name.endswith("Error") or "console" in owners:
+            return 'log', first
+        if name in _JS_LOOKUP_CALLS or name in ("replace", "replaceAll") and position == 0:
+            return 'lookup', first
+        if name in _JS_PASS_CALLS:
+            return 'pass', first
+        if name in ("push", "unshift") and len(parts) > 1:
+            if not self.names:
+                self._name(parts[:-1])
+            return 'named', first
+        if name == "addCommand":
+            return ('draw' if position == 0 else 'lookup'), first
+        words = _name_words(name)
+        if name in _JS_DRAW_CALLS or (name == "add" and "$gamemessage" in owners) or (
+                words and words[0] in _JS_DRAW_VERBS and _JS_DRAW_WORDS.intersection(words)):
+            return 'draw', first
+        return ('media' if _JS_MEDIA_WORDS.intersection(words) else 'call'), first
+
+
+class PluginCode:
+    """One plugin file: its string literals with CJK letters and how the code uses them."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.tokens, _end = _js_tokens(text[1:] if text.startswith('\ufeff') else text)
+        self.offset = int(text.startswith('\ufeff'))
+        self.lookups, self.arguments = set(), set()  # values compared or looked up / passed to unknown calls
+        self._searched = {self.tokens[i - 2].text for i in range(2, len(self.tokens))
+                          if self.tokens[i].text in _JS_LIST_LOOKUPS and self.tokens[i - 1].text in ('.', '?.')
+                          and self.tokens[i - 2].kind == 'id'}
+        self.literals = []  # (key, token, use)
+        line, per_line, at = 1, {}, 0
+        for i, token in enumerate(self.tokens):
+            if token.kind == 'id' and _HAS_CJK.search(token.text):
+                self.lookups.add(token.text)
+            for hole in token.holes:
+                self._inner_uses(hole)
+            if token.kind not in ('str', 'tpl'):
+                continue
+            line += text.count('\n', at, token.start + self.offset)
+            at = token.start + self.offset
+            per_line[line] = per_line.get(line, 0) + 1
+            if token.value and _HAS_CJK.search(token.value):
+                use = self._use(self.tokens, i)
+                self.literals.append((f"L{line}_{per_line[line]}", token, use))
+
+    def _use(self, tokens, i) -> _JsUse:
+        use = _JsUse(tokens, i)
+        if use.in_list and use.kind == 'named' and self._searched.intersection(use.names):
+            use.kind = 'lookup'
+        value = tokens[i].value.strip()
+        if use.kind == 'lookup':
+            self.lookups.add(value)
+        elif use.kind in ('call', 'media'):
+            self.arguments.add(value)
+        return use
+
+    def _inner_uses(self, hole: str):
+        """Strings inside a template's ``${...}``: never translated, but they may be lookups."""
+        tokens, _end = _js_tokens(hole[2:-1])
+        for i, token in enumerate(tokens):
+            for inner in token.holes:
+                self._inner_uses(inner)
+            if token.value and _HAS_CJK.search(token.value):
+                self._use(tokens, i)
+
+    def strings(self, lookups: set, arguments: set, refs: "GameReferences" = None) -> Dict[str, str]:
+        """{key: text} of the literals shown to the player. *lookups* / *arguments*: of all plugins."""
+        return {key: token.value for key, token, use in self.literals
+                if _is_ui_literal(token.value, use, lookups, arguments, refs)}
+
+    def patched(self, translations: Dict[str, str]) -> Tuple[str, List[str]]:
+        """(the code with these literals replaced, keys that could not be). Checks its own result."""
+        by_key = {key: token for key, token, _use in self.literals}
+        out, at, done, failed = [], 0, [], []
+        code = self.text[self.offset:]
+        for key in sorted(translations, key=lambda k: by_key[k].start if k in by_key else -1):
+            token = by_key.get(key)
+            literal = _js_literal(token, translations[key]) if token else None
+            if literal is None:
+                failed.append(key)
+                continue
+            out += [code[at:token.start], literal]
+            at = token.end
+            done.append(token)
+        result = ''.join(out) + code[at:]
+        changed = {id(token) for token in done}
+        tokens, _end = _js_tokens(result)
+        if len(tokens) != len(self.tokens) or any(
+                new.kind != old.kind or (new.text != old.text and id(old) not in changed)
+                or new.holes != old.holes and sorted(new.holes) != sorted(old.holes)
+                for new, old in zip(tokens, self.tokens)):
+            raise _JsError("the patched code would not be the same program")
+        return self.text[:self.offset] + result, failed
+
+
+def _js_literal(token: _JsToken, translated: str) -> Optional[str]:
+    """The literal with *translated* in it: same quotes, same spaces around the text, same ``${...}``."""
+    original = token.value
+    core = original.strip()
+    lead = original[:len(original) - len(original.lstrip())]
+    trail = original[len(lead) + len(core):]
+    text, quote = lead + translated.strip() + trail, token.text[0]
+    if not token.holes:
+        return quote + _js_escape(text, quote) + quote
+    pieces = re.split(r'%(\d+)', text)
+    if sorted(int(n) for n in pieces[1::2]) != list(range(1, len(token.holes) + 1)):
+        return None  # a place holder was lost or doubled
+    return quote + ''.join(token.holes[int(p) - 1] if i % 2 else _js_escape(p, quote)
+                           for i, p in enumerate(pieces)) + quote
+
+
+def _is_ui_literal(text: str, use: _JsUse, lookups: set, arguments: set, refs: "GameReferences" = None) -> bool:
+    """Is a string literal of a plugin's code shown to the player?
+
+    * never: a string that is compared, a key, or searched for anywhere in the plugins; a console
+      message; a file name, script code, a pattern or JSON; an argument of a call nothing is known about;
+    * yes: what is drawn (drawText, addCommand, ...), or set in the game's vocabulary (TextManager);
+    * by the name of its variable, property or function: yes under a display name (title, helpText,
+      label); never under a technical one (file, se, switch);
+    * a name, a row of a data table, or a sentence under any other name: only when it is not the name
+      of something in the game and no plugin passes it on.
+    """
+    stripped = text.strip()
+    if (not _HAS_CJK.search(stripped) or not _is_translatable(text) or stripped in lookups
+            or _FILE_NAME.search(stripped) or _SCRIPT_CODE.search(stripped)
+            or _JS_DATA_TEXT.search(stripped) or len(_JS_CLOSING.intersection(stripped)) >= 5):
+        return False
+    if use.kind == 'draw':
+        return True
+    if use.kind != 'named':
+        return False
+    name = use.names[0]
+    words, kind = _name_words(name), _param_kind(name)
+    if words and words[-1] in _JS_DATA_WORDS:
+        return False
+    if any(p.lower() in _JS_VOCAB for p in use.names + use.owners):
+        return True
+    if kind == "technical":
+        if not use.row or _JS_FILE_WORDS.intersection(words):
+            return False
+    elif kind == "display" or (words and words[-1] in _JS_LABEL_WORDS) or any(
+            _param_kind(p) == "display" for p in use.names[1:] + use.owners):
+        return not (refs and refs.is_scenario(stripped))
+    if (len(stripped) < 2 or '_' in stripped or words[:1] == ["log"] or use.twice or stripped in arguments
+            or refs and (refs.is_reference(stripped) or refs.in_note_tag(stripped) or refs.in_command(stripped))):
+        return False
+    return use.row or bool(words and words[-1] in _JS_NAME_WORDS) or bool(_SENTENCE.search(stripped))
+
+
+def _is_plugin_code(filename: str) -> bool:
+    return "js/plugins/" in filename.replace("\\", "/") and filename.lower().endswith(".js")
+
+
+def _enabled_plugins(path: str) -> List[str]:
+    """Names of the enabled plugins of js/plugins.js, in load order."""
+    try:
+        plugins = _read_plugins_js(path)[1]
+        names = [p.get("name") for p in plugins if isinstance(p, dict) and p.get("status") is True]
+    except (OSError, ValueError, RecursionError):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                names = _JS_ENABLED.findall(f.read())
+        except (OSError, ValueError):
+            return []
+    return list(dict.fromkeys(n for n in names if isinstance(n, str) and n))
+
+
+def _read_plugin_code(path: str) -> PluginCode:
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        return PluginCode(f.read())
+
+
+def extract_plugin_code_strings(game_dir: str, data_dir: str, refs: "GameReferences" = None,
+                                log: Callable = print) -> Dict[str, Dict[str, str]]:
+    """Text for the player written in the code of the enabled plugins (js/plugins/*.js)."""
+    js_dir = os.path.join(os.path.dirname(os.path.abspath(data_dir)), "js")
+    files = {}
+    for name in _enabled_plugins(os.path.join(js_dir, "plugins.js")):
+        path = os.path.join(js_dir, "plugins", f"{name}.js")
+        if name == _FONT_PATCH_PLUGIN or not os.path.isfile(path):
+            continue
+        rel = os.path.relpath(path, game_dir).replace(os.sep, '/')
+        try:
+            files.setdefault(rel, _read_plugin_code(path))
+        except (OSError, ValueError, RecursionError) as e:
+            log(f"   ⚠️ Could not read {rel}: {e}")
+    lookups = set().union(*(code.lookups for code in files.values()))
+    arguments = set().union(*(code.arguments for code in files.values()))
+    all_strings = {}
+    for rel, code in files.items():
+        strings = code.strings(lookups, arguments, refs)
+        if strings:
+            all_strings[rel] = strings
+            log(f"   🧩 {rel}: {len(strings)} strings (plugin code)")
+    return all_strings
 
 
 # ============================================================
@@ -1251,9 +1915,13 @@ def _restore_destination(rel: str, data_dir: str, game_dir: str) -> str:
     return os.path.join(game_dir if folder else data_dir, rel)
 
 
-def extract_all(game_dir: str, log: Callable = print
+def extract_all(game_dir: str, log: Callable = print, plugin_code: bool = True
                 ) -> Tuple[str, str, Dict[str, Dict[str, str]]]:
-    """Full extraction pipeline. Returns (version, data_dir, all_strings)."""
+    """Full extraction pipeline. Returns (version, data_dir, all_strings).
+
+    *plugin_code*: also the menu and UI words in the code of the plugins (js/plugins/*.js, MV / MZ;
+    the ``gtool_translate_plugin_code`` setting).
+    """
     version, data_dir = detect_version(game_dir)
     if version == RPGMakerVersion.UNKNOWN:
         log("❌ Could not detect RPG Maker version")
@@ -1294,6 +1962,8 @@ def extract_all(game_dir: str, log: Callable = print
         all_strings = {**db_strings, **map_strings}
         extra_strings = extract_library_strings(libraries, refs, log)
         extra_strings.update(extract_plugin_param_strings(game_dir, data_dir, refs, log))
+        if plugin_code:
+            extra_strings.update(extract_plugin_code_strings(game_dir, data_dir, refs, log))
     elif version == RPGMakerVersion.VX_ACE:
         log("📦 Parsing Ruby Marshal (.rvdata2) files...")
         all_strings = extract_marshal_data(data_dir, '.rvdata2', log)
@@ -1796,7 +2466,8 @@ def apply_translations(data_dir: str, trans_map_path: str,
         if not os.path.exists(file_path):
             continue
         is_plugins_js = _is_plugins_js(filename)
-        if is_plugins_js and not any(e.get("translated") for e in entries.values()):
+        is_plugin_code = _is_plugin_code(filename)
+        if (is_plugins_js or is_plugin_code) and not any(e.get("translated") for e in entries.values()):
             continue  # not a data file: leave it (and its backup) alone unless it changes
 
         # Backup original — preserve subfolder structure
@@ -1808,6 +2479,9 @@ def apply_translations(data_dir: str, trans_map_path: str,
         try:
             if is_plugins_js:
                 raw, data, span = _read_plugins_js(file_path)
+            elif is_plugin_code:
+                patched_code, failed_code_keys = _read_plugin_code(file_path).patched(
+                    {k: e["translated"] for k, e in entries.items() if e.get("translated")})
             else:
                 data, raw = _read_game_json(file_path)
         except Exception as e:
@@ -1827,6 +2501,8 @@ def apply_translations(data_dir: str, trans_map_path: str,
             base = os.path.basename(filename)
             if is_plugins_js:
                 result = _patch_plugin_param(data, key, translated)
+            elif is_plugin_code:
+                result = int(key not in failed_code_keys)
             elif _LIBRARY_KEY.match(key):
                 result = _patch_library_entry(data, key, translated)
             elif base.startswith("Map"):
@@ -1847,6 +2523,9 @@ def apply_translations(data_dir: str, trans_map_path: str,
         if file_patched > 0:
             if is_plugins_js:
                 _write_plugins_js(file_path, raw, data, span)
+            elif is_plugin_code:
+                with open(file_path, 'w', encoding='utf-8', newline='') as f:
+                    f.write(patched_code)
             else:
                 _write_game_json(file_path, data, raw)
             patched += file_patched

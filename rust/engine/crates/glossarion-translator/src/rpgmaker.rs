@@ -2,9 +2,11 @@
 //! Preserves all event codes, indentation, and non-text fields while translating
 //! dialogue (`101` speaker, `401`, `102`, `405`), database metadata (`name`, `description`, `nickname`,
 //! `message1..4`), and, like PySide6 `rpgmaker_handler`, the text kept elsewhere: event command
-//! lists of any other JSON file of the game (`scenario/*.json`), plugin command arguments (`356`, `357`)
-//! and plugin parameters (`js/plugins.js`).
+//! lists of any other JSON file of the game (`scenario/*.json`), plugin command arguments (`356`, `357`),
+//! plugin parameters (`js/plugins.js`) and the menu and UI words in the plugins' own code
+//! (`js/plugins/*.js`, `rpg_plugin_code`).
 
+use crate::rpg_plugin_code::{enabled_plugins, PluginCode, PluginStrings};
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use serde_json::Value;
@@ -39,6 +41,9 @@ const ENGINE_FILES: &[&str] = &[
     "Actors.json", "Armors.json", "Classes.json", "CommonEvents.json", "Enemies.json", "Items.json", "Skills.json",
     "States.json", "System.json", "Weapons.json",
 ];
+
+/// The plugin PySide6 GTool adds to a game.
+const FONT_PATCH_PLUGIN: &str = "GTool_FontPatch";
 
 /// Folder of the output for files of the game folder itself.
 const ROOT_OUTPUT: &str = "_game_root";
@@ -112,20 +117,20 @@ const TECHNICAL_WORDS_CJK: &[&str] = &[
     "变量", "脚本",
 ];
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3040}'..='\u{30FF}' | '\u{3130}'..='\u{318F}'
         | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{FF66}'..='\u{FF9F}')
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-enum ParamKind {
+pub(crate) enum ParamKind {
     Display,
     Technical,
     Neutral,
 }
 
 /// The words of `messageText`, `Help_Text`, `MEVolume`, lower case.
-fn name_words(name: &str) -> Vec<String> {
+pub(crate) fn name_words(name: &str) -> Vec<String> {
     let chars: Vec<char> = name.chars().collect();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -149,7 +154,7 @@ fn name_words(name: &str) -> Vec<String> {
 
 /// What a plugin parameter's name says about its value; the last word decides
 /// (`eventText` is text, `textFile` a file).
-fn param_kind(name: &str) -> ParamKind {
+pub(crate) fn param_kind(name: &str) -> ParamKind {
     // The type some plugins (VisuStella MZ) add to a name: `Text:str`, `Help:json`, `List:arraystruct`.
     // `:func` and `:eval` stay on it: they mean script code.
     static TYPE: OnceLock<Regex> = OnceLock::new();
@@ -186,17 +191,55 @@ fn param_kind(name: &str) -> ParamKind {
 pub struct RpgReferences {
     /// Names event libraries keep their command lists under.
     scenarios: HashSet<String>,
-    /// Switches, variables, common events, maps, troops, files.
+    /// Switches, variables, common events, maps, troops, files, folders.
     names: HashSet<String>,
     /// The note tags of the database, with the lines between them.
     note_tags: String,
+    /// The words of MV plugin commands, the arguments of MZ ones, the strings in script calls.
+    command_words: HashSet<String>,
+    /// What the plugins' code looks up or passes on.
+    plugin_strings: PluginStrings,
 }
 
 impl RpgReferences {
-    fn is_reference(&self, text: &str) -> bool {
+    /// The name an event library keeps a command list under?
+    pub(crate) fn is_scenario(&self, text: &str) -> bool {
+        self.scenarios.contains(text)
+    }
+
+    pub(crate) fn in_note_tag(&self, text: &str) -> bool {
+        self.note_tags.contains(text)
+    }
+
+    pub(crate) fn in_command(&self, text: &str) -> bool {
+        self.command_words.contains(text)
+    }
+
+    pub(crate) fn is_reference(&self, text: &str) -> bool {
         let last = text.rsplit(['/', '\\']).next().unwrap_or(text);
         [text, last].iter().any(|t| self.scenarios.contains(*t) || self.names.contains(*t))
     }
+}
+
+/// A sentence, or text with an escape code: nobody names a switch or a file like that.
+pub(crate) fn is_sentence(text: &str) -> bool {
+    static SENTENCE: OnceLock<Regex> = OnceLock::new();
+    re(&SENTENCE, r"[。！？!?…「」『』\n]|\\[A-Za-z]+\[\d+\]").is_match(text)
+}
+
+/// A file name, a path, or script code.
+pub(crate) fn is_file_or_script(text: &str) -> bool {
+    static SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static FILE: OnceLock<Regex> = OnceLock::new();
+    let file = re(
+        &FILE,
+        r"(?i)^\S*\.(?:png|jpe?g|webp|gif|bmp|svg|ogg|mp3|wav|m4a|mp4|webm|avi|json|js|txt|csv|css|html?|ttf|otf|woff2?|rpgmvp|rpgmvo|rpgmvm|png_|ogg_|m4a_|efkefc)$|^(?:www/)?(?:img|audio|movies|fonts|data|js)/",
+    );
+    let script = re(
+        &SCRIPT,
+        r"\$(?:game|data|plugin)|\bfunction\s*\(|=>|\bthis\.|\breturn\b[^\n]*;|\b(?:var|let|const)\s+\w+\s*=|[=!]==?|&&|\|\||\b\w+\.\w+\(|^\s*//",
+    );
+    file.is_match(text) || script.is_match(text)
 }
 
 /// Is `text`, the value of the plugin parameter `name`, shown to the player? Never file names, paths,
@@ -204,33 +247,19 @@ impl RpgReferences {
 /// display name (text, message, title, help, ...) CJK text is. Under any other name only a CJK
 /// sentence (or text with an escape code) that is not the name of something in the game.
 fn is_display_text(name: &str, text: &str, refs: &RpgReferences) -> bool {
-    static SENTENCE: OnceLock<Regex> = OnceLock::new();
-    static SCRIPT: OnceLock<Regex> = OnceLock::new();
-    static FILE: OnceLock<Regex> = OnceLock::new();
     static TAGS: OnceLock<Regex> = OnceLock::new();
     let text = text.trim();
     if !text.chars().any(is_cjk)
         || re(&TAGS, r"<[^>]+>").replace_all(text, "").trim().is_empty()
-        || re(
-            &FILE,
-            r"(?i)^\S*\.(?:png|jpe?g|webp|gif|bmp|svg|ogg|mp3|wav|m4a|mp4|webm|avi|json|js|txt|csv|css|html?|ttf|otf|woff2?|rpgmvp|rpgmvo|rpgmvm|png_|ogg_|m4a_|efkefc)$|^(?:www/)?(?:img|audio|movies|fonts|data|js)/",
-        )
-        .is_match(text)
-        || re(
-            &SCRIPT,
-            r"\$(?:game|data|plugin)|\bfunction\s*\(|=>|\bthis\.|\breturn\b[^\n]*;|\b(?:var|let|const)\s+\w+\s*=|[=!]==?|&&|\|\||\b\w+\.\w+\(|^\s*//",
-        )
-        .is_match(text)
+        || is_file_or_script(text)
     {
         return false;
     }
     match param_kind(name) {
         ParamKind::Technical => false,
-        ParamKind::Display => !refs.scenarios.contains(text),
+        ParamKind::Display => !refs.is_scenario(text),
         ParamKind::Neutral => {
-            (re(&SENTENCE, r"[。！？!?…「」『』\n]|\\[A-Za-z]+\[\d+\]").is_match(text)
-                || text.split_whitespace().count() >= 3)
-                && !refs.is_reference(text)
+            (is_sentence(text) || text.split_whitespace().count() >= 3) && !refs.is_reference(text)
         }
     }
 }
@@ -360,6 +389,48 @@ pub fn extract_rpg_strings(doc: &Value) -> Vec<RpgStringSlot> {
     out
 }
 
+/// Every string in a plugin command's arguments, also in the JSON a string holds.
+fn argument_texts(val: &Value, out: &mut HashSet<String>) {
+    match val {
+        Value::String(s) => match embedded_json(s) {
+            Some(inner) => argument_texts(&inner, out),
+            None => {
+                out.insert(s.trim().to_string());
+            }
+        },
+        Value::Array(arr) => arr.iter().for_each(|v| argument_texts(v, out)),
+        Value::Object(map) => map.values().for_each(|v| argument_texts(v, out)),
+        _ => {}
+    }
+}
+
+/// The words event commands hand to plugins and scripts, of every command list in a document.
+fn collect_command_words(val: &Value, out: &mut HashSet<String>) {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    match val {
+        Value::Array(arr) if is_event_list(arr, true) => {
+            for (code, params) in arr.iter().filter_map(command) {
+                match code {
+                    356 => out.extend(first_line(params).split(' ').map(str::to_string)),
+                    357 => params.get(3).into_iter().for_each(|args| argument_texts(args, out)),
+                    // Conditional Branch, Control Variables, Script: may hold script code
+                    111 | 122 | 355 | 655 => {
+                        for script in params.iter().filter_map(Value::as_str) {
+                            for m in re(&QUOTED, r#"'([^'\n]*)'|"([^"\n]*)""#).captures_iter(script) {
+                                out.extend(m.get(1).or(m.get(2)).map(|s| s.as_str().to_string()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(arr) => arr.iter().for_each(|v| collect_command_words(v, out)),
+        Value::Object(map) => map.values().for_each(|v| collect_command_words(v, out)),
+        _ => {}
+    }
+}
+
 /// The translatable strings of one file of [`discover_rpg_files`].
 pub fn extract_rpg_file_strings(file: &RpgFile, doc: &Value, refs: &RpgReferences) -> Vec<RpgStringSlot> {
     let mut out = Vec::new();
@@ -373,6 +444,13 @@ pub fn extract_rpg_file_strings(file: &RpgFile, doc: &Value, refs: &RpgReference
                         collect_params(params, "", &format!("/{i}/parameters"), refs, &mut out);
                     }
                 }
+            }
+        }
+        // parsed before: a file whose code cannot be read is not in the list
+        RpgFileKind::PluginCode => {
+            let code = doc.as_str().unwrap_or("");
+            if let Ok(plugin) = PluginCode::read(code, &mut PluginStrings::default()) {
+                out = plugin.slots(&refs.plugin_strings, refs);
             }
         }
     }
@@ -540,8 +618,14 @@ fn apply_one(doc: &mut Value, id: &str, tr: &str) -> bool {
     }
 }
 
-/// Apply `slot id -> translated_string` back into the RPG Maker JSON document in-place.
+/// Apply `slot id -> translated_string` back into the RPG Maker JSON document (or the code of a plugin) in-place.
 pub fn apply_rpg_translations(doc: &mut Value, translations: &HashMap<String, String>) -> usize {
+    if let Value::String(code) = doc {
+        let patched = PluginCode::read(code, &mut PluginStrings::default()).and_then(|plugin| plugin.patched(translations));
+        let Ok((patched, count)) = patched else { return 0 };
+        *code = patched;
+        return count;
+    }
     translations
         .iter()
         .filter(|(id, tr)| !tr.trim().is_empty() && apply_one(doc, id, tr))
@@ -560,6 +644,8 @@ pub enum RpgFileKind {
     EventLibrary,
     /// `js/plugins.js`.
     PluginParameters,
+    /// `js/plugins/*.js`: the document is the code itself.
+    PluginCode,
 }
 
 #[derive(Debug, Clone)]
@@ -576,7 +662,10 @@ impl RpgFile {
     /// The document and the text around it (`js/plugins.js` is a script with one array).
     pub fn read(&self) -> Result<(Value, String, String)> {
         let raw = std::fs::read_to_string(&self.path)?;
-        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let (mark, raw) = raw.split_at(if raw.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 });
+        if self.kind == RpgFileKind::PluginCode {
+            return Ok((Value::String(raw.to_string()), mark.to_string(), String::new()));
+        }
         if self.kind != RpgFileKind::PluginParameters {
             return Ok((serde_json::from_str(raw)?, String::new(), String::new()));
         }
@@ -590,6 +679,9 @@ impl RpgFile {
 
     /// The file's text again after translating its document.
     pub fn render(&self, doc: &Value, before: &str, after: &str) -> Result<String> {
+        if self.kind == RpgFileKind::PluginCode {
+            return Ok(format!("{before}{}{after}", doc.as_str().unwrap_or("")));
+        }
         if self.kind != RpgFileKind::PluginParameters {
             return Ok(serde_json::to_string_pretty(doc)?);
         }
@@ -665,8 +757,9 @@ fn library_names(val: &Value, path: &mut Vec<String>, names: &mut HashSet<String
 
 /// Every file of the game that can hold text the player sees, and the names in it that must stay:
 /// the database and maps, every other JSON file whose content is event command lists (found by
-/// structure, not by name), and the plugin parameters.
-pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> {
+/// structure, not by name), the plugin parameters and, with `plugin_code` (the setting
+/// `gtool_translate_plugin_code`), the plugins whose code holds menu or UI words.
+pub fn discover_rpg_files(root: &Path, plugin_code: bool) -> Result<(Vec<RpgFile>, RpgReferences)> {
     let (game_dir, data_dir) = game_layout(root);
     let mut refs = RpgReferences::default();
     let mut files: Vec<RpgFile> = discover_rpg_json_files(root)?
@@ -684,6 +777,8 @@ pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> 
     for path in &all {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         refs.names.insert(name.split('.').next().unwrap_or("").to_string());
+        let folders = path.strip_prefix(&game_dir).ok().and_then(Path::parent);
+        refs.names.extend(folders.into_iter().flatten().map(|f| f.to_string_lossy().into_owned()));
         // the text of the data folder's files is in `files` already; a scenario file kept there
         // still names its event lists
         let in_data = path.parent() == Some(data_dir.as_path());
@@ -694,7 +789,10 @@ pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> 
         if !["\"code\"", "\"indent\"", "\"parameters\""].iter().all(|k| raw.contains(k)) {
             continue;
         }
-        let has_lists = read_json(path).map(|doc| library_names(&doc, &mut Vec::new(), &mut refs.scenarios));
+        let has_lists = read_json(path).map(|doc| {
+            collect_command_words(&doc, &mut refs.command_words);
+            library_names(&doc, &mut Vec::new(), &mut refs.scenarios)
+        });
         if has_lists == Some(true) && !in_data {
             let mut output = path.strip_prefix(&game_dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
             if !output.contains('/') {
@@ -703,10 +801,11 @@ pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> 
             files.push(RpgFile { path: path.clone(), output, kind: RpgFileKind::EventLibrary });
         }
     }
-    let plugins = data_dir.parent().unwrap_or(&game_dir).join("js").join("plugins.js");
+    let js_dir = data_dir.parent().unwrap_or(&game_dir).join("js");
+    let plugins = js_dir.join("plugins.js");
+    let output_of = |path: &Path| path.strip_prefix(&game_dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
     if plugins.is_file() {
-        let output = plugins.strip_prefix(&game_dir).unwrap_or(&plugins).to_string_lossy().replace('\\', "/");
-        files.push(RpgFile { path: plugins, output, kind: RpgFileKind::PluginParameters });
+        files.push(RpgFile { path: plugins.clone(), output: output_of(&plugins), kind: RpgFileKind::PluginParameters });
     }
 
     if let Some(system) = read_json(&data_dir.join("System.json")) {
@@ -719,6 +818,10 @@ pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> 
     for path in all.iter().filter(|p| p.parent() == Some(data_dir.as_path())) {
         let named = ["CommonEvents.json", "MapInfos.json", "Troops.json"].iter().any(|n| path.ends_with(n));
         let doc = if path.extension().map(|e| e == "json").unwrap_or(false) { read_json(path) } else { None };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if let Some(doc) = doc.as_ref().filter(|_| plugin_code && name != "Troops.json" && is_engine_file(&name)) {
+            collect_command_words(doc, &mut refs.command_words);
+        }
         for entry in doc.as_ref().and_then(Value::as_array).into_iter().flatten() {
             if let Some(name) = entry.get("name").and_then(Value::as_str).filter(|_| named) {
                 refs.names.insert(name.trim().to_string());
@@ -730,6 +833,37 @@ pub fn discover_rpg_files(root: &Path) -> Result<(Vec<RpgFile>, RpgReferences)> 
                 refs.note_tags.push('\n');
             }
         }
+    }
+    if plugin_code {
+        let list = files.iter().find(|f| f.kind == RpgFileKind::PluginParameters).and_then(|f| f.read().ok());
+        let enabled: Vec<String> = match &list {
+            Some((list, _, _)) => list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p.get("status").and_then(Value::as_bool) == Some(true))
+                .filter_map(|p| p.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string))
+                .collect(),
+            None => std::fs::read_to_string(&plugins).map(|js| enabled_plugins(&js)).unwrap_or_default(),
+        };
+        let mut seen = HashSet::new();
+        let mut sources = Vec::new();
+        for name in enabled.iter().filter(|name| *name != FONT_PATCH_PLUGIN && seen.insert(name.as_str())) {
+            let path = js_dir.join("plugins").join(format!("{name}.js"));
+            let file = RpgFile { output: output_of(&path), path, kind: RpgFileKind::PluginCode };
+            if !file.path.is_file() {
+                continue;
+            }
+            // the code of every plugin first: a string one of them looks up stays in all of them
+            match file.read().and_then(|(doc, _, _)| {
+                PluginCode::read(doc.as_str().unwrap_or(""), &mut refs.plugin_strings)?;
+                Ok(doc)
+            }) {
+                Ok(doc) => sources.push((file, doc)),
+                Err(e) => tracing::warn!("{}: the plugin code could not be read: {e}", file.output),
+            }
+        }
+        files.extend(sources.into_iter().filter(|(f, doc)| !extract_rpg_file_strings(f, doc, &refs).is_empty()).map(|(f, _)| f));
     }
     Ok((files, refs))
 }
@@ -934,12 +1068,12 @@ mod tests {
     fn finds_text_outside_the_data_folder_and_leaves_lookup_names_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let original = full_game(tmp.path());
-        let (files, refs) = discover_rpg_files(tmp.path()).unwrap();
+        let (files, refs) = discover_rpg_files(tmp.path(), true).unwrap();
         let outputs: Vec<&str> = files.iter().map(|f| f.output.as_str()).collect();
         assert_eq!(outputs, vec!["Classes.json", "Enemies.json", "System.json", "Troops.json", "Weapons.json",
             "scenario/Scenario.json", "js/plugins.js"]);
         // the data folder itself may be the picked folder
-        assert_eq!(discover_rpg_files(&tmp.path().join("data")).unwrap().0.len(), files.len());
+        assert_eq!(discover_rpg_files(&tmp.path().join("data"), true).unwrap().0.len(), files.len());
 
         let found = |output: &str| {
             let file = files.iter().find(|f| f.output == output).unwrap();
@@ -991,6 +1125,58 @@ mod tests {
         assert_eq!(again[1]["parameters"]["Help Text"], "使わない");
     }
 
+    /// `tests/test_rpgmaker_plugin_code.py` checks the same game rules in Python.
+    #[test]
+    fn menu_words_in_plugin_code_are_text_and_the_setting_turns_them_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        full_game(root);
+        write_json(root.join("data/CommonEvents.json"),
+            &json!([null, { "name": "", "list": [cmd(356, json!(["ShowPicture 見張り台"])), cmd(0, json!([]))] }]));
+        let status = |name: &str, on: bool| json!({ "name": name, "status": on, "description": "", "parameters": {} });
+        let plugins = json!([status("Vocab", true), status("sub/Other", true), status("Broken", true),
+            status("Missing", true), status("Off", false)]);
+        std::fs::write(root.join("js/plugins.js"), format!("var $plugins =\n{plugins};\n")).unwrap();
+        let vocab = concat!(
+            "\u{feff}// メニューの言葉。\r\nTextManager.save = 'セーブ';\r\n",
+            "TextManager.count = function(n) { return `残り${n}個`; };\r\nconst FACES = { '笑': 1 };\r\n",
+            "var pages = [{ title: '扉を開けた？', symbol: 'door' }, { title: \"序章_01\" }];\r\n",
+            "if (mode === '戦闘') { this.drawText('戦闘', 0, 0); }\r\n",
+            "Window_Bar.prototype.name = function() { return '見張り台'; };\r\n",
+            "Window_Baz.prototype.name = function() { return '見張り'; };\r\n",
+        );
+        std::fs::create_dir_all(root.join("js/plugins/sub")).unwrap();
+        for (name, code) in [
+            ("Vocab", vocab),
+            ("sub/Other", "Scene.prototype.helpText = function() { return '説明です'; };\nif (x == '見張り') {}\n"),
+            ("Broken", "TextManager.a = 'あ;\n"),
+            ("Off", vocab),
+            ("Unlisted", vocab),
+        ] {
+            std::fs::write(root.join(format!("js/plugins/{name}.js")), code).unwrap();
+        }
+
+        let (off, _) = discover_rpg_files(root, false).unwrap();
+        let (files, refs) = discover_rpg_files(root, true).unwrap();
+        let outputs = |files: &[RpgFile]| files.iter().map(|f| f.output.clone()).collect::<Vec<_>>();
+        let (first, code) = files.split_at(off.len());
+        assert_eq!(outputs(first), outputs(&off));
+        assert_eq!(outputs(code), ["js/plugins/Vocab.js", "js/plugins/sub/Other.js"]);
+
+        let (mut doc, before, after) = code[0].read().unwrap();
+        assert_eq!(code[0].render(&doc, &before, &after).unwrap(), vocab);
+        let slots = extract_rpg_file_strings(&code[0], &doc, &refs);
+        let found: Vec<(&str, &str)> = slots.iter().map(|s| (s.id.as_str(), s.original.as_str())).collect();
+        assert_eq!(found, [("L2_1", "セーブ"), ("L3_1", "残り%1個"), ("L5_1", "扉を開けた？")]);
+        let translated = slots.iter().map(|s| (s.id.clone(), format!("It's {}", s.original))).collect();
+        assert_eq!(apply_rpg_translations(&mut doc, &translated), 3);
+        let expected = vocab
+            .replace("'セーブ'", "'It\\'s セーブ'")
+            .replace("`残り", "`It's 残り")
+            .replace("'扉を開けた？'", "'It\\'s 扉を開けた？'");
+        assert_eq!(code[0].render(&doc, &before, &after).unwrap(), expected);
+    }
+
     #[test]
     fn a_scenario_file_in_the_data_folder_protects_its_names_and_root_files_keep_their_own_output() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1005,7 +1191,7 @@ mod tests {
         std::fs::create_dir_all(root.join("js")).unwrap();
         std::fs::write(root.join("js/plugins.js"), format!("var $plugins =\n{plugins};\n")).unwrap();
 
-        let (files, refs) = discover_rpg_files(root).unwrap();
+        let (files, refs) = discover_rpg_files(root, true).unwrap();
         let found: Vec<(&str, Vec<String>)> = files
             .iter()
             .map(|f| {

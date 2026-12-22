@@ -5222,6 +5222,28 @@
               "visible_rule": null
             },
             {
+              "key": "gtool_translate_plugin_code",
+              "label": "GTool: Translate Menu Text in Plugin Code",
+              "tooltip": "RPG Maker MV / MZ: also translate the menu and UI words written in the code of the game's plugins (js/plugins/*.js), such as Vocab.js.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "extraction",
+              "subtab": "Images & Vision",
+              "section": "other.image",
+              "group": "Image Translation & Vision API",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "hide_image_translation_label",
               "label": "Hide Labels and Remove OCR Images",
               "tooltip": "",

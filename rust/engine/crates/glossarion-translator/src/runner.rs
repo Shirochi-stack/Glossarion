@@ -7035,7 +7035,7 @@ impl JobEngine {
     pub fn submit_rpgmaker_job(&self, folder: String) -> Result<JobInfo> {
         use crate::rpg_progress as rpg_rows;
         let root = rpg_rows::game_folder(Path::new(&folder));
-        let (files, references) = crate::rpgmaker::discover_rpg_files(&root)?;
+        let (files, references) = crate::rpgmaker::discover_rpg_files(&root, rpg_rows::translate_plugin_code(&self.config))?;
         if files.is_empty() {
             return Err(anyhow!("No RPG Maker JSON files found in {folder}"));
         }

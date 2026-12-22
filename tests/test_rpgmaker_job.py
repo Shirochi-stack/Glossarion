@@ -52,6 +52,9 @@ from parity.runner_parity import PNG_BYTES, RunnerScenario, rpg_echo  # noqa: E4
 
 EDITS = [("            game_dir = os.path.dirname(os.path.abspath(exe_path))\n",
           "            game_dir = rpgmaker_game_dir(exe_path)\n", 1),
+         # 2026-12-22 the setting gtool_translate_plugin_code
+         ("                game_dir, self.append_log)\n\n            if version == ",
+          "                game_dir, self.append_log, plugin_code=plugin_code_enabled(self))\n\n            if version == ", 1),
          # 2026-12-22 the Progress Manager lists every data file with its chunks (GameProgress)
          ("        try:\n            import rpgmaker_handler\n",
           "        game_progress = None\n        try:\n            import rpgmaker_handler\n", 1),

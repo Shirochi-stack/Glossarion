@@ -13502,6 +13502,25 @@ def _create_image_translation_section(self, parent):
     btn_gtool_scan_desc.setStyleSheet("color: gray; font-size: 9pt;")
     btn_gtool_scan_desc.setContentsMargins(0, 0, 0, 5)
     right_v.addWidget(btn_gtool_scan_desc)
+
+    gtool_plugin_code_cb = self._create_styled_checkbox("GTool: translate menu text in plugin code")
+    try:
+        gtool_plugin_code_cb.setChecked(bool(self.gtool_translate_plugin_code_var))
+    except Exception:
+        pass
+    def _on_gtool_plugin_code_toggle(checked):
+        try:
+            self.gtool_translate_plugin_code_var = bool(checked)
+        except Exception:
+            pass
+    gtool_plugin_code_cb.toggled.connect(_on_gtool_plugin_code_toggle)
+    right_v.addWidget(gtool_plugin_code_cb)
+
+    gtool_plugin_code_desc = QLabel("RPG Maker MV / MZ: also translate the menu and UI words written in the code of the game's plugins (js/plugins/*.js), such as Vocab.js.")
+    gtool_plugin_code_desc.setStyleSheet("color: gray; font-size: 9pt;")
+    gtool_plugin_code_desc.setContentsMargins(20, 0, 0, 5)
+    gtool_plugin_code_desc.setWordWrap(True)
+    right_v.addWidget(gtool_plugin_code_desc)
     
     # Image compression button
     btn_compression = QPushButton("🗜️ Configure Image Compression")

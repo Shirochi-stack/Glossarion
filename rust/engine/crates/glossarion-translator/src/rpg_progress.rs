@@ -156,12 +156,17 @@ fn game_book(db: &Db, path: &Path, root: &Path) -> Result<BookRecord> {
     Ok(book)
 }
 
+/// The setting `gtool_translate_plugin_code`: also the menu and UI words in the plugins' code.
+pub fn translate_plugin_code(config: &ConfigStore) -> bool {
+    config.get_bool_any(&["gtool_translate_plugin_code"], true)
+}
+
 /// The library book of a game, its rows brought up to date with the game folder: one row per file
 /// with text (files without any are only copied, so they are not listed), and the chunk rows of a
 /// file that takes several requests. What is already translated stays.
 pub fn open_game(db: &Db, progress: &ProgressStore, config: &ConfigStore, path: &Path) -> Result<BookRecord> {
     let root = game_folder(path);
-    let (files, references) = discover_rpg_files(&root)?;
+    let (files, references) = discover_rpg_files(&root, translate_plugin_code(config))?;
     if files.is_empty() {
         return Err(anyhow!("No RPG Maker JSON files found in {}", root.display()));
     }

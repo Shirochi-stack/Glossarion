@@ -66,6 +66,7 @@ __all__ = [
     "find_rpgmaker_game_root",
     "game_progress_dir",
     "game_progress_files",
+    "plugin_code_enabled",
     "prepare_rpgmaker_game",
     "rpgmaker_game_dir",
 ]
@@ -330,13 +331,20 @@ def _file_labels(names):
             for name, label in base.items()}
 
 
-def game_progress_files(path):
+def plugin_code_enabled(owner):
+    """The ``gtool_translate_plugin_code`` setting of a run's owner (on unless it was turned off)."""
+    saved = (getattr(owner, "config", None) or {}).get("gtool_translate_plugin_code", True)
+    return bool(getattr(owner, "gtool_translate_plugin_code_var", saved))
+
+
+def game_progress_files(path, plugin_code=True):
     """``{key: label}`` (``data/Map001.json``: ``Map001.json``) of the game's files that have text, in run
     order. Never writes.
 
     From the last run's ``translation_map.json``; before the first run from the game itself
     (``extract_all`` first restores ``originals_backup`` into the game, so it is not used once a
-    backup exists). Files without text are not translated, so they are not listed.
+    backup exists; *plugin_code* as in ``extract_all``). Files without text are not translated, so
+    they are not listed.
     """
     gtool_dir = game_progress_dir(path)
     if not gtool_dir:
@@ -346,7 +354,8 @@ def game_progress_files(path):
         import rpgmaker_handler
 
         try:
-            strings = rpgmaker_handler.extract_all(os.path.dirname(gtool_dir), lambda *_a, **_k: None)[2]
+            strings = rpgmaker_handler.extract_all(os.path.dirname(gtool_dir), lambda *_a, **_k: None,
+                                                   plugin_code=plugin_code)[2]
         except Exception:
             strings = {}
     return _file_labels([name for name, entries in strings.items() if entries])
@@ -682,7 +691,7 @@ class RpgMakerJobMixin:
 
             # Detect version & data dir (needed by both modes)
             version, data_dir, all_strings = rpgmaker_handler.extract_all(
-                game_dir, self.append_log)
+                game_dir, self.append_log, plugin_code=plugin_code_enabled(self))
 
             if version == rpgmaker_handler.RPGMakerVersion.UNKNOWN:
                 self.append_log("❌ Could not detect RPG Maker version")

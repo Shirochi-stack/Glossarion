@@ -257,6 +257,7 @@ class FrozenDesktopTables:
             ('image_chunk_min_overlap_pixels', ['image_chunk_min_overlap_pixels_var'], 80, lambda v: max(80, safe_int(v, 80))),
             ('image_smart_chunking', ['image_smart_chunking_var'], True, bool),
             ('vision_ocr_fuzzy_chunk_dedupe', ['vision_ocr_fuzzy_chunk_dedupe_var'], False, bool),
+            ('gtool_translate_plugin_code', ['gtool_translate_plugin_code_var'], True, bool),
 
             # Batching
             ('batch_translation', ['batch_checkbox', 'batch_translation_var'], True, bool),

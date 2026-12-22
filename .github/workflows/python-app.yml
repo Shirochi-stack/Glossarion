@@ -166,6 +166,7 @@ jobs:
           tests/test_image_job.py \
           tests/test_rpgmaker_job.py \
           tests/test_rpgmaker_all_text.py \
+          tests/test_rpgmaker_plugin_code.py \
           tests/test_rpgmaker_progress.py \
           tests/test_async_batch_core.py \
           tests/test_review_run_core.py \
