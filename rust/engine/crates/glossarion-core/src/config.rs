@@ -347,6 +347,13 @@ pub fn has_encrypted_values(settings: &Map<String, Value>) -> bool {
     settings.values().any(any)
 }
 
+/// The `YYYYMMDD_HHMMSS_mmm` stamp of a backup file `<prefix>_<stamp>.json.bak`.
+fn backup_stamp(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let parts: Vec<&str> = name.split('.').next().unwrap_or("").rsplitn(4, '_').take(3).collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("_")
+}
+
 /// SQLite-backed key-value settings store with recursive secret masking,
 /// alias synchronization, automatic versioned backups, and legacy JSON import.
 #[derive(Clone)]
@@ -556,7 +563,7 @@ impl ConfigStore {
 
     fn latest_backup_path(&self) -> Option<PathBuf> {
         let dir = self.backups_dir.as_ref()?;
-        let mut items: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        let items: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
             .ok()?
             .flatten()
             .filter_map(|e| {
@@ -572,8 +579,8 @@ impl ConfigStore {
                 Some((mtime, p))
             })
             .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
-        items.into_iter().next().map(|(_, p)| p)
+        // two saves a few ms apart can share a modification time: then the stamp in the name decides
+        items.into_iter().max_by_key(|(mtime, p)| (*mtime, backup_stamp(p))).map(|(_, p)| p)
     }
 
     fn prune_backups(&self) {
@@ -986,6 +993,20 @@ mod tests {
         let (_, skipped) = cfg.import_legacy_json_detailed(&path).unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(cfg.get_str("api_key").as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn the_latest_backup_of_two_with_one_modification_time_is_the_newer_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("backups");
+        let cfg = ConfigStore::with_backups_dir(Db::open_in_memory().unwrap(), dir.clone());
+        let when = std::time::SystemTime::now();
+        // neither the order by whole name nor the order written gives the answer
+        for name in ["pre_restore_20261222_042830_100.json.bak", "config_20261222_042830_104.json.bak", "config_20261222_042830_102.json.bak"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(when).unwrap();
+        }
+        assert_eq!(cfg.latest_backup_path().unwrap(), dir.join("config_20261222_042830_104.json.bak"));
     }
 
     #[test]
