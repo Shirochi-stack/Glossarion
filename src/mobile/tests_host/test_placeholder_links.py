@@ -151,6 +151,8 @@ def test_links_for_setting_marks_only_what_each_request_replaces():
     assert links_for_setting("refinement_system_prompt", store).names_now() == {
         "target_lang", "QA_Issues", "QA_ISSUES", "qa_issues"}
     assert {"html", "content"} <= links_for_setting("refinement_user_prompt", store).names_now()
+    for key in ("refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix"):  # no {html}: a prefix
+        assert links_for_setting(key, store).names_now() == {"target_lang", "QA_Issues", "QA_ISSUES", "qa_issues"}
     assert links_for_setting("rolling_summary_user_prompt", store).names_now() == {"translations"}
     assert links_for_setting("book_title_system_prompt", store).names_now() == {"target_lang"}
     assert links_for_setting("vision_ocr_translation_user_prompt", store).names_now() == {"context", "ocr_text"}
@@ -290,6 +292,47 @@ def test_prompt_tile_editor_gets_the_links_of_its_setting():
         await marked.linker.sheet._task
         assert marked.linker.sheet.text == ""
         assert marked.linker.sheet.notes[0].startswith("Filled in for each request: the translated text")
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_enhanced_refinement_prompts_are_prompt_tiles_that_save_blank_and_reset(tmp_path):
+    """Multipass settings: the two Enhanced (html2text) texts sit with the other refinement prompts, an emptied one
+    is stored empty (nothing is sent), and Reset to default fills the default back in, line breaks included."""
+    import refinement_prompts
+    from glossarion_mobile.ui.settings import model
+    from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+    from glossarion_mobile.ui.settings.tiles import PromptTile, make_tile
+
+    spec = importlib.util.spec_from_file_location("_glossarion_ms_helpers_ph", Path(__file__).with_name("test_mobile_settings.py"))
+    ms = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ms  # its dataclasses look their module up
+    spec.loader.exec_module(ms)
+    defaults = {
+        "refinement_enhanced_system_prompt": refinement_prompts.DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,
+        "refinement_enhanced_user_prefix": refinement_prompts.DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,
+    }
+    multipass = next(keys for _id, _title, _group, groups in model.CURATED_SECTIONS
+                     for title, keys in groups if title == "Multipass")
+    assert set(defaults) < set(multipass)
+
+    async def scenario():
+        schema = SchemaAccess()
+        store = ms._memory_store(tmp_path, {}, schema)
+        _conn, session = ms._fake_session("android")
+        ctx = ms._ctx(store, schema, session.page)
+        for key, default in defaults.items():
+            tile = make_tile(schema.spec(key), ctx)
+            assert isinstance(tile, PromptTile)
+            editor = tile.activate()
+            assert editor.field.value == default
+            assert tile.save_from_editor("") is not False
+            assert store.has((key,)) and store.get((key,)) == ""
+            editor = tile.activate()
+            assert editor.field.value == ""
+            editor.reset_button.on_click(None)
+            assert editor.collect() == default
 
     asyncio.run(scenario())
 

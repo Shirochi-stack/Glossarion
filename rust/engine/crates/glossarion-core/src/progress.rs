@@ -120,6 +120,9 @@ pub struct ChunkRecord {
     pub qa_failed: bool,
     pub qa_issues: Vec<String>,
     pub refinement_status: String,
+    /// The source the chunk was translated from ('' for chunks saved before it was stored).
+    #[serde(default)]
+    pub source_html: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -916,7 +919,8 @@ impl ProgressStore {
             let mut stmt = c.prepare(
                 r#"
                 SELECT chunk_index, total_chunks, result_html, status, budget_fingerprint,
-                       model_name, key_identifier, qa_failed, qa_issues_json, refinement_status
+                       model_name, key_identifier, qa_failed, qa_issues_json, refinement_status,
+                       source_html
                 FROM chapter_chunks
                 WHERE book_id = ?1 AND chapter_key = ?2
                 ORDER BY chunk_index ASC
@@ -936,6 +940,7 @@ impl ProgressStore {
                     qa_failed: qa_flag != 0,
                     qa_issues: serde_json::from_str(&issues_raw).unwrap_or_default(),
                     refinement_status: r.get(9)?,
+                    source_html: r.get(10)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -943,6 +948,60 @@ impl ProgressStore {
                 out.push(r?);
             }
             Ok(out)
+        })
+    }
+
+    /// Put a chapter row back exactly as `snapshot` had it (status, QA state and refinement state):
+    /// PySide6's `_restore_interrupted_refinement_snapshot` after a stopped refinement.
+    pub fn restore_refinement_snapshot(&self, snapshot: &ChapterProgress) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let issues_json = serde_json::to_string(&snapshot.qa_issues)?;
+        let previews_json = serde_json::to_string(&snapshot.qa_issue_previews)?;
+        self.db.with_conn(|c| {
+            c.execute(
+                r#"
+                UPDATE chapters
+                SET status = ?1, qa_failed = ?2, qa_issues_json = ?3, qa_issue_previews_json = ?4,
+                    qa_ignored = ?5, refinement_status = ?6, refined_at = ?7, refinement_error = ?8,
+                    unrefined_backup_file = ?9, refinement_model = ?10, updated_at = ?11
+                WHERE book_id = ?12 AND chapter_key = ?13
+                "#,
+                params![
+                    snapshot.status,
+                    if snapshot.qa_failed { 1i64 } else { 0i64 },
+                    issues_json,
+                    previews_json,
+                    if snapshot.qa_ignored { 1i64 } else { 0i64 },
+                    snapshot.refinement_status,
+                    snapshot.refined_at,
+                    snapshot.refinement_error,
+                    snapshot.unrefined_backup_file,
+                    snapshot.refinement_model,
+                    now,
+                    snapshot.book_id,
+                    snapshot.key
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.sync_book_counts(&snapshot.book_id)
+    }
+
+    /// Store the source a chunk was translated from (PySide6 keeps it in the chunk ledger as
+    /// `source`): Full + raw refinement sends it and the glossary is compressed against it.
+    pub fn save_chunk_source(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        chunk_index: usize,
+        source: &str,
+    ) -> Result<()> {
+        self.db.with_conn(|c| {
+            c.execute(
+                "UPDATE chapter_chunks SET source_html = ?1 WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4",
+                params![source, book_id, chapter_key, chunk_index as i64],
+            )?;
+            Ok(())
         })
     }
 

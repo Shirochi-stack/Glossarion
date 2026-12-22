@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
-import { ConfirmModal, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
+import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, RotateCcw, Search, Sun, Upload, X } from "lucide-react";
+import { ConfirmModal, isMultilineDefault, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
 import { CategoryIcon } from "../../components/icons";
 import type { ConfigImportRequest, SettingMeta } from "../../lib/api";
 import { isMacTauri, isTauri, openFile, pickPaths, revealPath } from "../../lib/platform";
@@ -22,7 +22,7 @@ const WIDE_TYPES = new Set(["list", "dict", "json"]);
 function isWide(meta: SettingMeta, value: unknown): boolean {
   if (meta.widget === "tags" || meta.widget === "kv" || WIDE_TYPES.has(meta.type)) return true;
   if (meta.type === "bool" || meta.type === "int" || meta.type === "float" || meta.type === "choice") return false;
-  return /prompt|template|pattern/i.test(meta.key) || (typeof value === "string" && (value.length > 72 || value.includes("\n")));
+  return /prompt|template|pattern/i.test(meta.key) || isMultilineDefault(meta) || (typeof value === "string" && (value.length > 72 || value.includes("\n")));
 }
 
 /**
@@ -38,6 +38,9 @@ const TOGGLED_TYPE_ROWS: { toggle: string; mode: string; custom: string; default
     custom: "glossary_description_tracker_custom_types", defaultOn: false,
     extra: ["glossary_description_tracker_max"] },
 ];
+
+/** Prompt rows with a "Reset to default" button (PySide6's Refinement Prompt dialog, Enhanced tab). */
+const RESET_ROWS = new Set(["refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix"]);
 
 /** False for the Custom types row of a [`TOGGLED_TYPE_ROWS`] entry whose dropdown is not Custom. */
 function typeRowShown(key: string, config: Record<string, unknown>): boolean {
@@ -87,6 +90,16 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
         <div className="flex items-start gap-1.5 text-[13.5px] font-medium leading-snug tracking-[-0.01em] text-fg">
           <span className="break-words">{meta.label}</span>
           {locked && <Lock size={12} className="mt-1 shrink-0 text-warn" aria-label="Locked" />}
+          {RESET_ROWS.has(meta.key) && (
+            <button
+              type="button"
+              disabled={locked || dimmed}
+              onClick={() => setValue(meta.key, meta.default)}
+              className="ml-auto flex shrink-0 items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+            >
+              <RotateCcw size={12} /> Reset to default
+            </button>
+          )}
         </div>
         {crumb && <div className="mt-0.5 text-[11.5px] font-medium text-accent">{crumb}</div>}
         {(locked || meta.readonly || meta.tooltip) && (
