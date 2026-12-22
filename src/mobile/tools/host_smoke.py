@@ -143,7 +143,7 @@ BLOCKED_PACKAGES: Dict[str, str] = {
 BLOCKED_IOS_ONLY: Dict[str, str] = {"psutil": "no iOS wheel (Android-only dependency)"}
 # Smoke checks of device-only pins ([tool.flet.android/ios].dependencies, never in the host uv env):
 # skipped here when their module is missing; the emulator / simulator smoke runs them strictly.
-DEVICE_ONLY_CHECKS: Dict[str, str] = {"llama_engine": "llama_cpp"}
+DEVICE_ONLY_CHECKS: Dict[str, str] = {"llama_engine": "llama_cpp", "video_engines": "av"}
 
 # Stdlib modules that implement a spawn API; frames inside them are skipped when
 # deciding who asked for the process.

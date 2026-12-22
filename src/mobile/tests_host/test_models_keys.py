@@ -1324,6 +1324,62 @@ class FakeFiles:
 
 
 @needs_flet
+def test_transcription_keys_on_a_phone_choose_the_whisper_model(tmp_path, monkeypatch):
+    """Whisper runs in the app: the page says so and offers the models of the local entry and its file."""
+    import koboldpull
+    import whisper_on_device
+    from glossarion_mobile.ui.screens.keys import KeysScreen
+
+    monkeypatch.setenv("GLOSSARION_PLATFORM", "android")
+    monkeypatch.delenv("KOBOLDPULL_BASE_URL", raising=False)
+    monkeypatch.setattr(whisper_on_device, "available", lambda: True)
+    monkeypatch.setattr(koboldpull, "root_dir", lambda: tmp_path / "koboldcpp")
+
+    def texts(control):
+        found, stack = [], [control]
+        while stack:
+            node = stack.pop()
+            found += [str(getattr(node, name)) for name in ("value", "tooltip", "label") if getattr(node, name, None)]
+            for name in ("controls", "content"):
+                child = getattr(node, name, None)
+                stack += child if isinstance(child, list) else [child] if hasattr(child, "__dict__") else []
+        return "\n".join(found)
+
+    async def scenario():
+        conn, session = _fake_session("android")
+        page = session.page
+        store, keys = _keys(tmp_path, {})
+        notes = []
+        screen = KeysScreen(parse_route("/settings/keys/transcription"), controller=keys, ctx=_settings_ctx(store, page),
+                            page=page, notify=lambda m, a=None, cb=None: notes.append(m),
+                            run_io=lambda fn, *a: asyncio.to_thread(fn, *a), spawn=lambda c: asyncio.ensure_future(c))
+        page.views[0].controls.append(screen.get_body())
+        page.update()
+        assert store.get("transcription_keys")[0]["model"] == "koboldpull/whisper-small"
+        shown = texts(screen.pool_header)
+        assert "ones on this device" in shown and "computer" not in shown
+        assert dict((o.key, o.text) for o in screen.backend_picker.options)["local"] == "On this device"
+        assert [o.text for o in screen.whisper_picker.options][:2] == ["whisper-tiny · 32 MB", "whisper-base · 60 MB"]
+        assert screen.whisper_picker.value == "koboldpull/whisper-small" and not screen.whisper_delete.visible
+        # another model: the entry changes; its downloaded file is ticked and can be deleted
+        path = koboldpull._model_path(koboldpull.STT_REPO, "ggml-base-q5_1.bin")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x")
+        screen.whisper_picker.on_select(types.SimpleNamespace(
+            control=types.SimpleNamespace(value="koboldpull/whisper-base")))
+        assert store.get("transcription_keys")[0]["model"] == "koboldpull/whisper-base"
+        assert screen.whisper_picker.options[1].text == "whisper-base · 60 MB ✓" and screen.whisper_delete.visible
+        screen.whisper_delete.on_click(None)
+        assert not path.exists() and not screen.whisper_delete.visible and "whisper-base is deleted" in notes[-1]
+        # with the address of the PC's KoboldCpp it is that one's entry again
+        monkeypatch.setenv("KOBOLDPULL_BASE_URL", "http://192.168.1.10:5001")
+        screen.render()
+        assert "computer" in texts(screen.pool_header) and "Whisper model on this device" not in texts(screen.pool_header)
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_keys_screen_pools_cards_bulk_actions_and_import_export(tmp_path):
     from glossarion_mobile.ui.screens.keys import ContextSheet, KeysScreen
 

@@ -133,6 +133,8 @@ extra_modules = []
 # The local Halgakos voice engine (halgakos_local_voice: torch / Qwen3-TTS) is desktop-only: tts_voice_setup offers it
 # only off phones, so nothing is bundled for it.
 "tts_voice_setup:local_voice_module" = []
+# whisper.cpp's two builds in the pywhispercpp wheel (the plain one and the dotprod + fp16 one): never a src/ module.
+"whisper_on_device:binding" = []
 # Runtime packages (Flet Mini's Settings > App updates > Packages, the manga download screen): the self-test imports
 # the downloaded packages' own modules (onnxruntime, torch...), never a src/ module, so nothing is bundled for it.
 "runtime_packages:_smoke_modules" = []

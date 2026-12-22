@@ -119,6 +119,7 @@ jobs:
           tests/test_subtitle_formats.py \
           tests/test_video_media.py \
           tests/test_transcription.py \
+          tests/test_whisper_on_device.py \
           tests/test_subtitle_style.py \
           tests/test_subtitle_ocr.py \
           tests/test_video_subtitle_job.py \
