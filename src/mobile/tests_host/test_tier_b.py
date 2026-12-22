@@ -704,6 +704,23 @@ def test_vertex_runs_over_rest_without_aiplatform(isolated, uac, monkeypatch, mo
     assert server.calls[-1][1] == "Bearer loopback-token"
 
 
+def test_vertex_request_follows_the_threads_own_key_model(isolated, uac, monkeypatch):
+    """With rotating keys another thread's key changes the client's shared model: a Vertex request still goes to
+    its own key's model with that model's thinking level."""
+    pytest.importorskip("google.genai")
+    monkeypatch.setenv("ENABLE_GEMINI_THINKING", "1")
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "xhigh")
+    with _LoopbackHttp(_vertex_answers()) as server:
+        sa = _vertex_env(monkeypatch, isolated, server, uac, mobile=False)
+        client = uac.UnifiedClient(api_key=str(sa), model="vertex/gemini-helium")
+        client._ensure_thread_client()
+        client.model = "vertex/gemini-2.5-flash"      # what another thread's key assignment does
+        client._send_vertex_model_garden([{"role": "user", "content": "Hi"}], temperature=0.2, max_tokens=64)
+    path, _auth, body = server.calls[-1]
+    assert path.endswith("/models/gemini-helium:generateContent")
+    assert "xhigh" in json.dumps(body, default=str).lower()
+
+
 # ============================================================================ device runtime note
 
 

@@ -17000,8 +17000,9 @@ class UnifiedClient:
             if not project_id:
                 raise ValueError("Project ID not found in credentials file")
             
-            # Parse model name
-            model_name = self.model
+            # Parse model name (this thread's own key's: self.model can be another rotating key's)
+            request_model = self._get_active_request_model()
+            model_name = request_model
             if model_name.startswith('vertex_ai/'):
                 model_name = model_name[10:]  # Remove "vertex_ai/" prefix
             elif model_name.startswith('vertex/'):
@@ -17369,10 +17370,10 @@ class UnifiedClient:
                 _force_vision = getattr(threading.current_thread(), '_force_vision_mode', False)
                 if _force_vision or self._is_vision_input_only_context():
                     enable_image_output = False
-                elif self._is_image_gen_model(self.model):
+                elif self._is_image_gen_model(request_model):
                     enable_image_output = True
                     if not self._is_stop_requested():
-                        print(f"[ImageGen] Image output mode auto-enabled for {self.model}")
+                        print(f"[ImageGen] Image output mode auto-enabled for {request_model}")
                 elif enable_image_output and not self._is_stop_requested():
                     print(f"[ImageGen] Image output mode enabled for {model_name}")
                 
@@ -20699,9 +20700,11 @@ class UnifiedClient:
         elif provider == "openrouter":
             headers['X-Safe-Mode'] = 'false'
 
-    def _build_anthropic_payload(self, formatted_messages: list, temperature: Optional[float], max_tokens: int, anti_dupe_params: dict, system_message: Optional[str] = None) -> dict:
+    def _build_anthropic_payload(self, formatted_messages: list, temperature: Optional[float], max_tokens: int, anti_dupe_params: dict, system_message: Optional[str] = None, model: Optional[str] = None) -> dict:
+        # The thinking settings follow the model of this request; self.model can be another rotating key's
+        request_model = model or self._get_active_request_model()
         data = {
-            "model": self._get_active_request_model(),
+            "model": request_model,
             "messages": formatted_messages,
             "max_tokens": max_tokens,
             **(anti_dupe_params or {})
@@ -20718,15 +20721,15 @@ class UnifiedClient:
                 thinking_blocked = False
                 try:
                     with self.__class__._thinking_unsupported_lock:
-                        if self.model in self.__class__._thinking_unsupported_models:
+                        if request_model in self.__class__._thinking_unsupported_models:
                             thinking_blocked = True
                 except Exception:
                     pass
                 if thinking_blocked:
-                    print(f"🧠 Thinking not supported on {self.model}, skipping")
+                    print(f"🧠 Thinking not supported on {request_model}, skipping")
                     return data
                 
-                model_lower = (self.model or '').lower()
+                model_lower = request_model.lower()
                 force_adaptive = os.getenv('ANTHROPIC_FORCE_ADAPTIVE', '0') == '1'
                 # Models that use adaptive thinking with output_config effort:
                 # every Claude model after 4.6 (adaptive only) plus opus/sonnet 4.6
@@ -20738,7 +20741,7 @@ class UnifiedClient:
                 if not claude_requires_adaptive_thinking(model_lower):
                     try:
                         with self.__class__._adaptive_unsupported_lock:
-                            if self.model in self.__class__._adaptive_unsupported_models:
+                            if request_model in self.__class__._adaptive_unsupported_models:
                                 adaptive_blocked = True
                     except Exception:
                         pass
@@ -20750,7 +20753,7 @@ class UnifiedClient:
                 # - adaptive_blocked: model doesn't support adaptive, fall through to standard
                 use_adaptive = (is_adaptive_model or force_adaptive) and not adaptive_blocked
                 if adaptive_blocked and (is_adaptive_model or force_adaptive):
-                    print(f"🧠 Adaptive thinking not supported on {self.model}, using standard extended thinking")
+                    print(f"🧠 Adaptive thinking not supported on {request_model}, using standard extended thinking")
                 
                 if use_adaptive:
                     data["thinking"] = {"type": "adaptive"}
@@ -21229,17 +21232,17 @@ class UnifiedClient:
         handler = handlers.get(actual_provider)
         
         # Force Native Anthropic Format: route Claude models to native handler
+        native_anthropic_model = self._get_active_request_model()
         if (os.getenv('FORCE_NATIVE_ANTHROPIC', '0') == '1'
-                and hasattr(self, 'model') and self.model
-                and 'claude' in self.model.lower()
+                and 'claude' in native_anthropic_model.lower()
                 and actual_provider != 'anthropic'):
             # Strip provider prefix (e.g. 'eh/') — Anthropic-native endpoint expects bare model name
-            if '/' in self.model and not self.model.startswith('claude'):
-                orig_model = self.model
-                self.model = self.model.split('/', 1)[1]
-                logger.info(f"Force Native Anthropic: routing {orig_model} → {self.model} to Anthropic handler")
+            if '/' in native_anthropic_model and not native_anthropic_model.startswith('claude'):
+                orig_model = native_anthropic_model
+                native_anthropic_model = native_anthropic_model.split('/', 1)[1]
+                logger.info(f"Force Native Anthropic: routing {orig_model} → {native_anthropic_model} to Anthropic handler")
             else:
-                logger.info(f"Force Native Anthropic: routing {self.model} to Anthropic handler")
+                logger.info(f"Force Native Anthropic: routing {native_anthropic_model} to Anthropic handler")
             handler = self._send_anthropic
         
         if not handler:
@@ -21266,8 +21269,8 @@ class UnifiedClient:
         elif actual_provider in ('ollamapull', 'koboldpull'):
             return handler(messages, temperature, max_tokens, response_name)
         elif handler == self._send_anthropic and os.getenv('FORCE_NATIVE_ANTHROPIC', '0') == '1':
-            # Force Native Anthropic: dispatch with Anthropic signature (4 args, no max_completion_tokens)
-            return handler(messages, temperature, max_tokens, response_name)
+            # Force Native Anthropic: dispatch with Anthropic signature (no max_completion_tokens)
+            return handler(messages, temperature, max_tokens, response_name, model_override=native_anthropic_model)
         elif actual_provider == 'nvidia' and os.getenv('USE_NVIDIA_HTTP', '0') == '1':
             # Optional direct HTTP path for NVIDIA NIM if SDK path stalls
             return self._send_nvidia_http(messages, temperature, max_tokens, response_name)
@@ -21926,11 +21929,11 @@ class UnifiedClient:
         base_url = os.getenv("ELECTRONHUB_API_URL", "https://api.electronhub.ai/v1")
         
         # Store original model name for error messages and restoration
-        original_model = self.model
+        original_model = self._get_active_request_model()
         
         # Strip the ElectronHub prefix from the model name
         # This is critical - ElectronHub expects the model name WITHOUT the prefix
-        actual_model = self.model
+        actual_model = original_model
         
         # Define prefixes to strip (in order of likelihood)
         electronhub_prefixes = ['eh/', 'electronhub/', 'electron/']
@@ -24990,10 +24993,10 @@ class UnifiedClient:
                         base_url_override=None, model_override=None) -> UnifiedResponse:
         """Send request to Anthropic API"""
         max_retries = self._get_max_retries()
-        request_model = model_override or self.model
+        request_model = model_override or self._get_active_request_model()
         
         headers = {
-            "X-API-Key": self.api_key,
+            "X-API-Key": self._get_active_request_api_key(),
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01",
             # Disable response compression so SSE events stream in real-time.
@@ -25030,14 +25033,8 @@ class UnifiedClient:
         if anti_dupe_min_p_params:
             anti_dupe_params = {**anti_dupe_params, **anti_dupe_min_p_params}
         self._log_anti_duplicate_applied(anti_dupe_params, response_name)
-        original_model = self.model
-        if model_override:
-            self.model = request_model
-        try:
-            data = self._build_anthropic_payload(formatted_messages, temperature, max_tokens, anti_dupe_params, system_message)
-        finally:
-            if model_override:
-                self.model = original_model
+        data = self._build_anthropic_payload(formatted_messages, temperature, max_tokens, anti_dupe_params,
+                                             system_message, model=request_model)
         
         # Determine Anthropic API URL in priority order:
         # 1. User-configured ANTHROPIC_BASE_URL (from custom endpoint field)
@@ -29011,14 +29008,14 @@ class UnifiedClient:
                 if endpoint_type != '/chat/completions' and not is_azure_base:
                     return self._send_by_custom_endpoint_type(
                         messages, temperature, max_tokens if not max_completion_tokens else max_completion_tokens,
-                        response_name, endpoint_type, str(base_url).rstrip('/'), str(self.model or ''),
-                        full_model=str(self.model or ''),
+                        response_name, endpoint_type, str(base_url).rstrip('/'), self._get_active_request_model(),
+                        full_model=self._get_active_request_model(),
                     )
             else:
                 base_url = 'https://api.openai.com/v1'
 
         # Detect image-generation model by name OR by ENABLE_IMAGE_OUTPUT_MODE flag
-        _image_in_name = self._is_image_gen_model(self.model or '')
+        _image_in_name = self._is_image_gen_model(self._get_active_request_model())
         _image_flag    = self._image_output_mode_enabled()
         # Don't auto-detect from name if this thread is in vision-only scan mode
         _force_vision = getattr(threading.current_thread(), '_force_vision_mode', False)
@@ -33939,7 +33936,7 @@ class UnifiedClient:
         
         # xAI multi-agent models need the Responses API (/v1/responses)
         # instead of chat completions (/v1/chat/completions)
-        effective_model = self.model
+        effective_model = self._get_active_request_model()
         if provider == 'xai' and 'multi-agent' in effective_model.lower():
             return self._send_xai_responses_api(
                 messages=messages,
@@ -34533,7 +34530,7 @@ class UnifiedClient:
     def _send_anthropic_image(self, messages, image_base64, temperature, max_tokens, response_name,
                               base_url_override=None, model_override=None) -> UnifiedResponse:
         """Send image request to Anthropic API"""
-        request_model = model_override or self.model
+        request_model = model_override or self._get_active_request_model()
         mime_type = "image/jpeg"
         try:
             image_bytes = base64.b64decode(str(image_base64 or "").split(',', 1)[-1], validate=False)
@@ -34543,7 +34540,7 @@ class UnifiedClient:
             pass
 
         headers = {
-            "X-API-Key": self.api_key,
+            "X-API-Key": self._get_active_request_api_key(),
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01"
         }

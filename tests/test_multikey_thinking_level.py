@@ -33,6 +33,8 @@ IN_PROGRESS = re.compile(r"\[(?P<thread>[^\]]+)\] API call in progress \(model=(
 class MockGemini(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if self.path.endswith("/v1/messages"):
+            return self.answer_claude(body)
         model = re.search(r"/models/([^:/?]+):", self.path).group(1)
         with self.server.lock:
             self.server.seen.append({
@@ -46,6 +48,21 @@ class MockGemini(BaseHTTPRequestHandler):
         data = (b"data: " + json.dumps(answer).encode() + b"\r\n\r\n") if stream else json.dumps(answer).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def answer_claude(self, body):
+        with self.server.lock:
+            self.server.seen.append({
+                "model": body["model"], "key": self.headers.get("x-api-key"),
+                "thinking": (body.get("thinking") or {}).get("type"),
+                "effort": (body.get("output_config") or {}).get("effort")})
+        data = json.dumps({"type": "message", "role": "assistant", "stop_reason": "end_turn",
+                           "content": [{"type": "text", "text": "Translated text."}],
+                           "usage": {"input_tokens": 5, "output_tokens": 3}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -172,3 +189,21 @@ def test_a_level_set_on_one_key_wins_for_that_key_only(gemini_server, monkeypatc
         key(1, "gemini-helium")], tmp_path)
     assert sent_levels(gemini_server) == [("gemini-helium", FAKE_KEYS[0], "low"), ("gemini-helium", FAKE_KEYS[1], "xhigh")]
     assert logged(gemini_server) == [("gemini-helium", "low"), ("gemini-helium", "xhigh")]
+
+
+@pytest.mark.parametrize("prefix, force_native", [("", "0"), ("eh/", "1")], ids=["anthropic", "forced-native"])
+def test_rotating_claude_keys_send_the_effort_of_the_threads_own_model(
+        gemini_server, monkeypatch, tmp_path, prefix, force_native):
+    """Claude requests chose adaptive or budget thinking, and the key, from the shared client: the ones of the
+    key another thread took last."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{gemini_server.server_address[1]}")
+    monkeypatch.setenv("FORCE_NATIVE_ANTHROPIC", force_native)
+    monkeypatch.setenv("ENABLE_ANTHROPIC_THINKING", "1")
+    monkeypatch.setenv("ANTHROPIC_FORCE_ADAPTIVE", "0")
+    monkeypatch.setenv("ANTHROPIC_EFFORT", "xhigh")
+    monkeypatch.setenv("ANTHROPIC_THINKING_BUDGET", "2000")
+    models = ["claude-opus-4-7", "claude-sonnet-4-5", "claude-opus-4-7", "claude-haiku-4-5"]
+    translate_batch(monkeypatch, [key(n, prefix + model) for n, model in enumerate(models)], tmp_path)
+    expected = [(FAKE_KEYS[n], model) + (("adaptive", "xhigh") if "opus" in model else ("enabled", None))
+                for n, model in enumerate(models)]
+    assert sorted((r["key"], r["model"], r["thinking"], r["effort"]) for r in gemini_server.seen) == expected
