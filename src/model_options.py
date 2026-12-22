@@ -45,6 +45,10 @@ LOCAL_CHAT_MODEL_TAGS: Tuple[str, ...] = (
     "translategemma:4b", "translategemma:12b",
     "cogito:3b", "cogito:8b", "olmo-3:7b", "dolphin3:8b",
 )
+#: Ollama's vision models (2026-12-22): what Vision OCR Keys can use without an API key.
+LOCAL_VISION_MODEL_TAGS: Tuple[str, ...] = (
+    "qwen2.5vl", "llama3.2-vision", "minicpm-v", "llava", "granite3.2-vision",
+)
 
 
 def _get_static_model_options() -> List[str]:
@@ -603,6 +607,7 @@ def _get_static_model_options() -> List[str]:
             for prefix in ("ollamapull/", "ollama/", "lmstudio/")
             for tag in LOCAL_CHAT_MODEL_TAGS
         ),
+        *(f"ollamapull/{tag}" for tag in LOCAL_VISION_MODEL_TAGS),
         
         # Last Resort
         "deepl",  # Will use DeepL API

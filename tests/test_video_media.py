@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import wave
+from pathlib import Path
 
 import pytest
 
@@ -81,6 +82,11 @@ def test_sidecar_files(case, tmp_path):
         assert os.path.basename(vm.pick_subtitle(found, language).path) == name
 
 
+@pytest.mark.parametrize("case", named(CASES["picture_times"]))
+def test_when_a_picture_is_shown(case):
+    assert [list(row) for row in vm.picture_times(case["frames"], case["start"], case["duration"])] == case["pictures"]
+
+
 def test_silences_and_parts():
     for case in CASES["silences"]:
         assert [list(s) for s in vm.parse_silences(case["text"], case["duration"])] == case["expected"]
@@ -142,6 +148,10 @@ class FakeBackend(vm.MediaBackend):
     def extract_subtitle(self, path, stream, extension, out, cancel=None):
         self._write(("subtitle", stream.index, extension), out)
 
+    def extract_pictures(self, info, stream, folder, cancel=None):
+        self._write(("pictures", stream.index), os.path.join(folder, "track.mks"))
+        return []
+
     def extract_audio(self, path, stream, out, cancel=None):
         self._write(("audio", stream.index), out)
 
@@ -181,7 +191,9 @@ def test_nothing_half_written_stays(fake, tmp_path, error):
     (tmp_path / "ep01.mkv").write_bytes(b"video")
     (tmp_path / "keep.wav").write_bytes(b"old")
     info = vm.probe(str(tmp_path / "ep01.mkv"))
+    track = vm.Stream(index=9, position=9, kind="subtitle", codec="dvd_subtitle")
     for call in (lambda: vm.extract_audio(info, str(tmp_path / "keep.wav")),
+                 lambda: vm.extract_pictures(info, track, str(tmp_path / "pictures")),
                  lambda: vm.extract_subtitle(info, info.subtitles[1], str(tmp_path / "x")),
                  lambda: vm.mux(info, [], str(tmp_path / "y.mkv"))):
         with pytest.raises(type(error)):
@@ -484,7 +496,7 @@ def test_real_mp4_same_container_and_mkv(media, tmp_path):
 
 
 def test_real_styled_vtt(media, tmp_path):
-    """ffmpeg leaves the STYLE block of a VTT file out of the video; the ASS track made from it keeps the look."""
+    """ffmpeg 6.1 finds no line in a VTT file with a STYLE block; the ASS track made from it keeps lines and look."""
     import subtitle_style as st
 
     style = "Style: Mine,Comic Test,70,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1"
@@ -497,7 +509,7 @@ def test_real_styled_vtt(media, tmp_path):
         made = vm.probe(vm.mux(info, [vm.MuxTrack(str(tmp_path / name), "English")], str(tmp_path / f"{codec}.mkv")))
         assert made.subtitles[0].codec == codec
         back = Path(vm.extract_subtitle(made, made.subtitles[0], str(tmp_path / f"{codec}_back"))).read_text("utf-8")
-        assert "there" in back and ("Comic Test" in back) is kept
+        assert ("there" in back) is ("Comic Test" in back) is kept
 
 
 def test_real_avi_and_audio_files(media, tmp_path):
@@ -550,6 +562,38 @@ def test_real_tracks_the_output_cannot_hold(ff, media, tmp_path):
     made = vm.probe(vm.mux(clip, new, at(vm.output_name(clip)), log=lines.append))
     assert [s.codec for s in made.streams] == ["vp8", "opus", "webvtt"]
     assert lines == ["Track 2 (mjpeg) cannot be kept in WEBM, so it is left out."]
+
+
+@pytest.mark.parametrize("name, codec", [("disc.mkv", "copy"), ("dvd.mkv", "dvdsub"), ("tv.ts", "dvbsub")])
+def test_real_pictures(ff, media, tmp_path, name, codec):
+    """The same four pictures as PGS, VobSub and DVB; a TV recording's clock starts late."""
+    import pgs_subtitles as pgs
+    from PIL import Image
+    sup, disc, path = tmp_path / "a.sup", tmp_path / "disc.mkv", tmp_path / name
+    small, wide = pgs.box(200, 40, 1), pgs.box(700, 60, 1, border=2)
+    pgs.write_sup(str(sup), [(1.0, 2.5, 860, 900, small), (3.25, 4.75, 600, 880, wide), (4.75, 6.0, 600, 880, wide),
+                             (7.0, 8.5, 860, 100, small)])
+
+    def run(*args):
+        subprocess.run([ff.tool("ffmpeg"), "-v", "error", "-y", *args], check=True)
+
+    # the video is cropped (1920x800); the pictures are placed on the full 1080 lines
+    run("-f", "lavfi", "-i", "color=s=1920x800:d=10:r=5", "-copyts", "-i", str(sup), "-map", "0:v", "-map", "1:s",
+        "-c:v", "mpeg2video", "-c:s", "copy", "-metadata:s:s:0", "language=jpn", str(disc))
+    if codec != "copy":
+        run("-fix_sub_duration", "-i", str(disc), "-map", "0", "-c", "copy", "-c:s", codec, str(path))
+    info = vm.probe(str(path))
+    stream = info.subtitles[0]
+    assert stream.can_ocr and stream.language == "ja" and [s.stream for s in vm.picture_sources(info)] == [stream]
+    folder = tmp_path / "pictures"
+    pictures = vm.extract_pictures(info, stream, str(folder))
+    shown = [(1000, 2500, (200, 40)), (3250, 6000, (700, 60)), (7000, 8500, (200, 40))]   # two of the four are one
+    assert len(pictures) == len(shown) == len(os.listdir(folder))
+    for picture, (start, end, size) in zip(pictures, shown):
+        with Image.open(picture.path) as image:
+            assert image.mode == "RGBA" and abs(image.width - size[0]) <= 2 and abs(image.height - size[1]) <= 2
+        assert abs(picture.start - start) <= 60 and abs(picture.end - end) <= 60, (picture, start, end)
+    assert not os.path.exists(str(folder) + ".partial")
 
 
 def test_real_audio_and_silences(media, tmp_path):

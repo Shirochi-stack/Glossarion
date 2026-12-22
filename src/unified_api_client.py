@@ -1137,6 +1137,7 @@ _IN_MEMORY_POOL_KEYS = {
     'inpainter': '_in_memory_inpainter_keys',
     'tts': '_in_memory_tts_keys',
     'transcription': '_in_memory_transcription_keys',
+    'vision_ocr': '_in_memory_vision_ocr_keys',
 }
 
 
@@ -4882,7 +4883,7 @@ class UnifiedClient:
         """Validate/decrypt a key list and load it into one dedicated APIKeyPool.
 
         Shared by dedicated pools whose keys use the standard key shape
-        (Image gen/edit, Audio / TTS, Transcription).
+        (Image gen/edit, Audio / TTS, Transcription, Vision OCR).
         """
         keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with getattr(cls, lock_attr):
@@ -5002,7 +5003,8 @@ class UnifiedClient:
         )
 
     def _resolve_audio_key_pool(self, name, label, empty_message):
-        """Return (pool, key_data_list) when the ``name`` ('tts' / 'transcription') pool applies, else (None, None)."""
+        """Return (pool, key_data_list) when the ``name`` ('tts' / 'transcription' / 'vision_ocr') pool applies, else
+        (None, None)."""
         env = name.upper()
         if _key_pool_env(f'USE_{env}_KEYS', '0') != '1':
             return None, None
@@ -5101,6 +5103,58 @@ class UnifiedClient:
             'transcription', 'Transcription',
             {'api': transcription_core.NO_API_KEYS, 'local': transcription_core.NO_LOCAL}.get(
                 backend, "Transcription Keys is on but has no enabled keys."))
+
+    # Vision OCR dedicated key pool: the pictures of a video's subtitles (context "subtitle_ocr"; "vision_ocr" is the
+    # text in a book's pictures, which the Vision Keys pool reads).
+    _vision_ocr_key_pool: Optional[APIKeyPool] = None
+    _vision_ocr_pool_lock = threading.Lock()
+    _in_memory_vision_ocr_keys = None
+    _in_memory_vision_ocr_keys_lock = RLock()
+
+    @classmethod
+    def set_in_memory_vision_ocr_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Configure Vision OCR key mode without storing the full key list in environment variables. Entries whose
+        model can't read pictures are left out."""
+        import subtitle_ocr
+        keys_list = subtitle_ocr.vision_entries(_scope_keys(keys_list))  # multi-instance: only this instance's keys
+        with cls._in_memory_vision_ocr_keys_lock:
+            cls._in_memory_vision_ocr_keys = keys_list
+            with cls._vision_ocr_pool_lock:
+                cls._vision_ocr_key_pool = None
+            if not keys_list:
+                return False
+            try:
+                return bool(cls.setup_vision_ocr_key_pool(
+                    keys_list, force_rotation=force_rotation, rotation_frequency=rotation_frequency))
+            except Exception as e:
+                cls._last_vision_ocr_pool_setup_status = f"error: {e}"
+                print(f"🔑 Vision OCR key pool setup failed: {e}")
+                return False
+
+    @classmethod
+    def clear_in_memory_vision_ocr_keys(cls):
+        """Clear in-memory Vision OCR key configuration."""
+        with cls._in_memory_vision_ocr_keys_lock:
+            cls._in_memory_vision_ocr_keys = None
+        with cls._vision_ocr_pool_lock:
+            cls._vision_ocr_key_pool = None
+
+    @classmethod
+    def setup_vision_ocr_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Setup the shared Vision OCR API key pool."""
+        return cls._setup_named_dedicated_key_pool(
+            keys_list,
+            pool_attr='_vision_ocr_key_pool',
+            lock_attr='_vision_ocr_pool_lock',
+            label='Vision OCR key pool',
+            status_attr='_last_vision_ocr_pool_setup_status',
+            logged_attr='_vision_ocr_pool_logged',
+        )
+
+    def _resolve_vision_ocr_key_pool(self):
+        """Return (pool, key_data_list) when the Vision OCR pool applies, else (None, None)."""
+        import subtitle_ocr
+        return self._resolve_audio_key_pool('vision_ocr', 'Vision OCR', subtitle_ocr.ERR_NO_KEYS)
 
     # In-memory truncation-retry key configuration.
     _in_memory_truncation_retry_keys = None
@@ -7838,6 +7892,7 @@ class UnifiedClient:
             'manga_ocr',
             'image_ocr',
             'vision_ocr',
+            'subtitle_ocr',
             'image_scan',
             'qa_truncation',
             'truncation',
@@ -8611,9 +8666,10 @@ class UnifiedClient:
         self._refresh_rotation_settings_from_environment()
 
         max_attempts = max(1, len(getattr(pool, 'keys', []) or []))
-        # Transcription goes on to the next entry after any failure (the entries are different services), as the Rust
-        # app does: ``failed`` entries are out for this request; a rate-limited one rests once and comes back.
-        failover = context == 'transcription'
+        # Transcription and subtitle pictures go on to the next entry after any failure (the entries are different
+        # services), as the Rust app does: ``failed`` entries are out for this request; a rate-limited one rests once
+        # and comes back.
+        failover = context in ('transcription', 'subtitle_ocr')
         failed, rested = set(), set()
         if failover:
             max_attempts *= 2
@@ -8623,7 +8679,7 @@ class UnifiedClient:
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
             # ⏳ Request Queue: every usable key of this pool in its window -> wait before sending
             self._wait_for_request_queue(pool=pool, request_id=request_id)
-            if failover and not self._wait_for_a_resting_key(pool, failed):
+            if failover and not self._wait_for_a_resting_key(pool, failed, label):
                 break
 
             try:
@@ -8777,6 +8833,8 @@ class UnifiedClient:
                         request_id=request_id,
                         image_data=image_data,
                     )
+                    if context == 'subtitle_ocr':
+                        self._picture_text(result)
                 try:
                     pool.mark_key_success(key_idx)
                 except Exception:
@@ -8810,7 +8868,9 @@ class UnifiedClient:
                     if error_type == 'cancelled' or (
                             error_type == 'use_api' and self.__class__._transcription_backend != 'api'):
                         raise
-                    if isinstance(details, dict) and details.get('other_key_free') and key_idx not in rested:
+                    may_rest = self._is_rate_limit_error(exc) if context == 'subtitle_ocr' else (
+                        isinstance(details, dict) and details.get('other_key_free'))
+                    if may_rest and key_idx not in rested:
                         rested.add(key_idx)
                     else:
                         failed.add(key_idx)
@@ -8827,13 +8887,13 @@ class UnifiedClient:
             raise last_error
         raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
 
-    def _wait_for_a_resting_key(self, pool, failed) -> bool:
+    def _wait_for_a_resting_key(self, pool, failed, label) -> bool:
         """Wait until a key of ``pool`` outside ``failed`` (indexes) can be used; False when none is left."""
         while True:
             wait = pool.seconds_until_ready(failed)
             if not wait:
                 return wait is not None
-            print(f"⏳ Transcription: every key is resting, waiting {wait:.0f}s")
+            print(f"⏳ {label}: every key is resting, waiting {wait:.0f}s")
             if not self._sleep_with_cancel(wait, 0.1):
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
 
@@ -9096,7 +9156,7 @@ class UnifiedClient:
         _vision_parallel_request = (
             context_norm in _vision_parallel_contexts
             and (_key_pool_env('USE_VISION_KEYS', '0') == '1' or _key_pool_env('USE_QA_SCAN_KEYS', '0') == '1')
-        )
+        ) or context_norm == 'subtitle_ocr'   # "Pictures at once" says how many
         _qa_truncation_parallel_request = context_norm == 'qa_truncation'
         _serialize_send = (not batch_mode) and (not _vision_parallel_request) and (not _qa_truncation_parallel_request)
         watchdog_started = False
@@ -9384,6 +9444,24 @@ class UnifiedClient:
                     if isinstance(e, UnifiedClientError):
                         raise
                     print(f"[ROLLING SUMMARY KEYS] Failed to apply rolling summary key override: {e}")
+
+            # VISION OCR KEY OVERRIDE: the pictures of a video's subtitles.
+            if context_norm == 'subtitle_ocr':
+                ocr_pool, ocr_keys = self._resolve_vision_ocr_key_pool()
+                if ocr_pool is not None:
+                    return self._send_with_isolated_dedicated_key(
+                        ocr_pool,
+                        ocr_keys,
+                        'Vision OCR',
+                        'VisionOCRKey',
+                        messages,
+                        temperature,
+                        max_tokens,
+                        max_completion_tokens,
+                        context,
+                        image_data=image_data,
+                        request_id=request_id,
+                    )
 
             # VISION KEY OVERRIDE: shared pool for vision OCR/image scans.
             _vision_key_contexts = {'truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'image_translation'}
@@ -10643,7 +10721,7 @@ class UnifiedClient:
             except Exception:
                 _ctx = ''
                 _scope = ''
-            if _ctx not in ('manga_ocr', 'vision_ocr', 'image_ocr', 'image_scan') and _scope not in ('VisionKey', 'ImageGenEditKey'):
+            if _ctx not in ('manga_ocr', 'vision_ocr', 'subtitle_ocr', 'image_ocr', 'image_scan') and _scope not in ('VisionKey', 'ImageGenEditKey'):
                 logger.info("Vertex AI Model Garden will initialize on demand")
         
         elif self.client_type == 'authgpt':
@@ -11238,6 +11316,27 @@ class UnifiedClient:
         print("🎙️ Transcription: using the API entries of Transcription Keys")
         self.__class__.set_transcription_backend("api")
         return self._run_audio_request("transcription", "Transcription", item, transcribe)
+
+    @route_key_context
+    def read_subtitle_picture(self, picture: bytes, system_prompt: str, user_prompt: str) -> str:
+        """The text in one subtitle picture (PNG bytes), read by the Vision OCR pool's next entry, or by the main model
+        while the pool is off. The two prompts are sent as they are."""
+        import subtitle_ocr
+        if _key_pool_env('USE_VISION_OCR_KEYS', '0') != '1':
+            refusal = subtitle_ocr.vision_refusal(self.model)
+            if refusal:
+                raise UnifiedClientError(refusal, error_type="validation")
+        return self._picture_text(self.send_image(
+            subtitle_ocr.messages(system_prompt, user_prompt), picture, context='subtitle_ocr'))
+
+    @staticmethod
+    def _picture_text(result) -> str:
+        """The text of a subtitle picture's answer; an unfinished, refused or empty one is a failure."""
+        import subtitle_ocr
+        try:
+            return subtitle_ocr.answer(result)
+        except subtitle_ocr.OcrError as exc:
+            raise UnifiedClientError(f"The picture was not read: {exc}", error_type="api_error") from exc
 
     def _dispatch_transcription(self, path, language, template, glossary_terms, request_id, pool_key_active):
         """Transcribe one file with this client's current key."""
@@ -15450,8 +15549,8 @@ class UnifiedClient:
             else:
                 return "[IMAGE TRANSLATION FAILED]"
                 
-        elif context in ('manga', 'manga_ocr'):
-            # Manga regions should stay empty when an API request fails.
+        elif context in ('manga', 'manga_ocr', 'subtitle_ocr'):
+            # Manga regions and subtitle pictures should stay empty when an API request fails.
             return ""
             
         elif context == 'metadata':
@@ -19038,6 +19137,7 @@ class UnifiedClient:
             'glossary_refinement',
             'manga_ocr',
             'vision_ocr',
+            'subtitle_ocr',
             'image_ocr',
             'image_scan',
             'image_translation',

@@ -26,6 +26,7 @@ CONTEXT_LABELS = {
     'image_ocr': '🔤 Image OCR',
     'vision_ocr': '👁️ Vision OCR',
     'manga_ocr': '💬 Manga OCR',
+    'subtitle_ocr': '🎞️ Subtitle OCR',
     'image_translation': '🖼️ Image translation',
     'image': '🎨 Image',
     'image_generation': '🖌️ Image generation / rendering',
@@ -55,6 +56,7 @@ POOL_CONTEXTS = {
                   'image_edit', 'custom_image_edit', 'manga_image_edit'),
     'tts': ('tts',),
     'transcription': ('transcription',),
+    'vision_ocr': ('subtitle_ocr',),
 }
 
 _REQUEST_CONTEXT = ContextVar('api_key_request_context', default=None)
@@ -126,7 +128,7 @@ def key_request_context(context):
 
 
 #: UnifiedClient methods with one fixed context.
-_METHOD_CONTEXTS = {'text_to_speech': 'tts', 'transcribe_audio': 'transcription'}
+_METHOD_CONTEXTS = {'text_to_speech': 'tts', 'transcribe_audio': 'transcription', 'read_subtitle_picture': 'subtitle_ocr'}
 
 
 def route_key_context(method):

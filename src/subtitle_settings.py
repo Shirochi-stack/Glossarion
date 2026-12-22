@@ -11,6 +11,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import subtitle_ocr
 import subtitle_style
 import video_media
 from language_options import TARGET_LANGUAGES
@@ -27,8 +28,8 @@ ASK_AGAIN_TIP = ("Off: a video uses the choices below without asking, and what \
 # ---- Settings > Subtitles -------------------------------------------------------------------------------------------
 
 SECTION_TITLE = "Subtitles"
-SECTION_ABOUT = ("Video and audio files: what is translated, who transcribes, what is made and how the subtitles look. "
-                 "The questions of a run change these too.")
+SECTION_ABOUT = ("Video and audio files: what is translated, who transcribes, what is made, how the subtitles look and "
+                 "what reads picture subtitles. The questions of a run change these too.")
 SOURCE_LABEL = "Translate:"
 SOURCE_TIP = "What a video's translation starts from: the subtitles it already has, or its speech."
 LANGUAGE_LABEL = "Video language:"
@@ -53,6 +54,7 @@ DONT_ASK = "Don't ask again (change it in Settings > Subtitles)"
 SOURCE_TITLE = "Subtitles found"
 SOURCE_TEXT = "{name} already has subtitles. What should Glossarion translate?"
 SOURCE_TRANSCRIBE = "Transcribe the audio instead"
+READ_WITH_OCR = "Read with OCR"
 OTHERS_BEFORE = "For the other videos: use the subtitle track in"
 OTHERS_AFTER = "when there is one, otherwise transcribe."
 ANY_LANGUAGE = "any language"
@@ -87,6 +89,7 @@ class VideoSettings:
     style: str = ""
     override_styles: bool = False
     font_file: str = ""
+    ocr: subtitle_ocr.OcrSettings = subtitle_ocr.OcrSettings()
 
     def output(self) -> dict:
         """What decides how the output is made, as ``video_job.json`` keeps it."""
@@ -124,7 +127,8 @@ def load(config: dict) -> VideoSettings:
         style_mode=_choice(config.get('video_subtitle_style_mode', 'keep'), subtitle_style.STYLE_MODES, "keep"),
         style=str(config.get('video_subtitle_style', '') or "").strip(),
         override_styles=bool(config.get('video_subtitle_override_styles', False)),
-        font_file=str(config.get('video_subtitle_font_file', '') or "").strip())
+        font_file=str(config.get('video_subtitle_font_file', '') or "").strip(),
+        ocr=subtitle_ocr.load(config))
 
 
 def style_values(settings: VideoSettings) -> Dict[str, Any]:
@@ -152,8 +156,8 @@ def kept_languages(config: dict, ticked: Sequence[str]) -> List[str]:
 
 @dataclass(frozen=True)
 class SourceChoice:
-    """What is translated. ``kind``: ``track`` (``index``: the stream's number in the file) | ``file`` (``path``) |
-    ``transcribe``."""
+    """What is translated. ``kind``: ``track`` (``index``: the stream's number in the file) | ``ocr`` (a picture track,
+    ``index`` too) | ``file`` (``path``) | ``transcribe``."""
 
     kind: str
     index: int = -1
@@ -174,13 +178,14 @@ TRANSCRIBE = SourceChoice("transcribe")
 def choice_of(source: Optional[SubtitleSource]) -> SourceChoice:
     if source is None:
         return TRANSCRIBE
-    return SourceChoice("track", source.stream.index) if source.stream is not None \
-        else SourceChoice("file", path=source.path)
+    if source.stream is None:
+        return SourceChoice("file", path=source.path)
+    return SourceChoice("ocr" if source.stream.can_ocr else "track", source.stream.index)
 
 
 @dataclass(frozen=True)
 class SourceRow:
-    """One line of the question; ``choice`` is None for a picture track, which can't be chosen."""
+    """One line of the question; ``choice`` is None for a track nothing here can read."""
 
     label: str
     choice: Optional[SourceChoice] = None
@@ -201,11 +206,13 @@ def source_rows(info: MediaInfo, sidecars: Iterable[SubtitleSource]) -> List[Sou
     for stream in info.subtitles:
         parts = [f"Track {stream.index}", language_name(stream.language) or "unknown language",
                  _CODEC_NAMES.get(stream.codec, stream.codec.upper() or "unknown format")]
-        if stream.is_text:
-            label = " · ".join(parts + ([f'"{stream.title}"'] if stream.title else []))
-            notes = [flag for flag in ("default", "forced") if flag in stream.flags]
+        if stream.is_text or stream.can_ocr:
+            label = " · ".join(parts + ([f'"{stream.title}"'] if stream.title else [])
+                               + ([READ_WITH_OCR] if stream.can_ocr else []))
+            notes = (["picture subtitles"] if stream.can_ocr else []) \
+                + [flag for flag in ("default", "forced") if flag in stream.flags]
             rows.append(SourceRow(label + (f" ({', '.join(notes)})" if notes else ""),
-                                  SourceChoice("track", stream.index)))
+                                  SourceChoice("ocr" if stream.can_ocr else "track", stream.index)))
         else:
             rows.append(SourceRow(" · ".join(parts) + " (picture subtitles, can't be read as text)"))
     rows += [SourceRow(f"{os.path.basename(source.path)} (file next to the video)", choice_of(source))
@@ -215,16 +222,17 @@ def source_rows(info: MediaInfo, sidecars: Iterable[SubtitleSource]) -> List[Sou
 
 def automatic_choice(info: MediaInfo, sidecars: Iterable[SubtitleSource], settings: VideoSettings) -> SourceChoice:
     """The choice when nobody is asked: the subtitles in the wanted language when there are any (a track without a
-    language counts as that language only when no other does), otherwise the audio."""
+    language counts as that language only when no other does), text before pictures, otherwise the audio."""
     if settings.source == "transcribe":
         return TRANSCRIBE
-    sources = video_media.subtitle_sources(info, sidecars)
     want = video_media.language_code(settings.source_language)
+    kinds = [video_media.subtitle_sources(info, sidecars), video_media.picture_sources(info)]
     if want:
-        sources = [s for s in sources if s.language == want] or [s for s in sources if not s.language]
-    picked = video_media.pick_subtitle(sources, want)
+        kinds = [[s for s in sources if s.language == want] or [s for s in sources if not s.language]
+                 for sources in kinds]
+    picked = next(filter(None, (video_media.pick_subtitle(sources, want) for sources in kinds)), None)
     if picked is None and not info.audio:   # nothing to transcribe: forced or signs subtitles are all there is
-        picked = next(iter(sources), None)
+        picked = next((source for sources in kinds for source in sources), None)
     return choice_of(picked)
 
 
@@ -255,11 +263,13 @@ class SourceAnswer:
 def source_question(videos: Sequence[Tuple[MediaInfo, Sequence[SubtitleSource]]],
                     settings: VideoSettings) -> Tuple[int, Optional[SourceQuestion]]:
     """``(which video, the question)`` about the first video that has usable subtitles; None when none has."""
-    at = next((n for n, (info, sidecars) in enumerate(videos) if video_media.subtitle_sources(info, sidecars)), None)
+    usable = [video_media.subtitle_sources(info, sidecars) + video_media.picture_sources(info)
+              for info, sidecars in videos]
+    at = next((n for n, sources in enumerate(usable) if sources), None)
     if at is None:
         return -1, None
     info, sidecars = videos[at]
-    codes = {s.language for i, c in videos for s in video_media.subtitle_sources(i, c) if s.language}
+    codes = {s.language for sources in usable for s in sources if s.language}
     if settings.source_language != "auto":
         codes.add(settings.source_language)
     languages = sorted(((code, language_name(code)) for code in codes), key=lambda row: row[1])

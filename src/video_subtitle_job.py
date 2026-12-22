@@ -11,7 +11,10 @@ GUI-free; shared by PySide6 and Flet. Rust has the same job in ``glossarion-tran
 * **Folders.** ``<out>/<name>/source/<name>.srt`` (what is translated), ``<out>/<name>/<lang>/`` (that language's own
   subtitle workspace, with its result before the style and the output format are applied),
   ``<out>/<name>/<name>.<lang>.srt`` (or ``.ass`` / ``.vtt``) and ``<out>/<name>/<name>.translated.mkv``.
-* **video_job.json** beside them records the source, each transcription part, each language and the output. A run
+* **Picture subtitles** (PGS, VobSub, DVB) are taken out as pictures into ``<out>/<name>/source/pictures/`` and read
+  one by one (:mod:`subtitle_ocr`) into that same source subtitle.
+* **video_job.json** beside them records the source, each transcription part, each picture, each language and the
+  output. A run
   continues from it, and the Progress Manager shows it.
 """
 from __future__ import annotations
@@ -22,9 +25,11 @@ import os
 import re
 import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import subtitle_ocr
 import subtitle_settings
 import subtitle_style
 import transcription_core
@@ -36,18 +41,21 @@ from verified_download import cancelled
 
 RECORD_NAME = "video_job.json"
 SOURCE_FOLDER = "source"
+PICTURES_FOLDER = "pictures"
 MEDIA_EXTENSIONS = video_media.VIDEO_EXTENSIONS + video_media.AUDIO_EXTENSIONS
 VIDEO_FILE_PATTERNS = " ".join(f"*{extension}" for extension in video_media.VIDEO_EXTENSIONS)
 AUDIO_FILE_PATTERNS = " ".join(f"*{extension}" for extension in video_media.AUDIO_EXTENSIONS)
 
 #: ``source.state``: what was done to get the subtitles; ``pending`` and ``failed`` before that.
 SOURCE_STATES = {"copied": "Copied", "extracted": "Taken from the file", "transcribed": "Transcribed",
-                 "pending": "Pending", "failed": "Failed"}
+                 "read": "Read with OCR", "pending": "Pending", "failed": "Failed"}
 STATUS_LABELS = {"pending": "Pending", "in progress": "In progress", "done": "Done", "failed": "Failed",
                  "muxed": "Video written", "files written": "Files written"}
 
 ERR_NO_SPEECH = "No speech was found in {name}."
 ERR_PARTS = "{failed} of {total} audio parts could not be transcribed. Run again to send only those."
+ERR_NO_TEXT = "No text was found in the subtitle pictures of {name}."
+ERR_PICTURES = "{failed} of {total} subtitle pictures could not be read. Run again to read only those."
 ERR_NOTHING_TO_USE = "{name} has no audio track and no subtitles that can be read as text."
 ERR_NO_RECORD = "This video has not been translated yet."
 ERR_NO_LANGUAGE_DONE = "No language is finished yet."
@@ -176,6 +184,7 @@ def begin(folder: str, video: str, choice: SourceChoice, settings: VideoSettings
     when the file and what to translate of it are the same, a language's status when the language is still wanted, the
     output when it would have the same tracks in the same order."""
     identity = _file_identity(video)
+    reading = settings.ocr.fingerprint(settings.source_language) if choice.kind == "ocr" else ""
 
     def change(record: dict) -> None:
         source = record.get("source") or {}
@@ -186,8 +195,11 @@ def begin(folder: str, video: str, choice: SourceChoice, settings: VideoSettings
         if not same:
             record["source"] = {"state": "pending", "choice": choice.record(), "language": source_language,
                                 "asked_language": settings.source_language, "file": source.get("file") or "",
-                                "hash": source.get("hash") or ""}
-            record["parts"] = []
+                                "hash": source.get("hash") or "", "ocr": reading}
+            record["parts"], record["pictures"] = [], []
+        elif choice.kind == "ocr" and source.get("ocr") != reading:
+            _pictures_pending(record)
+            source["ocr"] = reading
         known = {entry.get("tag"): entry for entry in record.get("languages") or ()}
         languages = []
         for name in settings.languages:
@@ -245,12 +257,13 @@ def _languages_pending(record: dict, tags: Optional[Iterable[str]] = None) -> No
 
 
 def prepare_source(folder: str, info: Any, sidecars: Sequence[Any], cancel: Any = None,
-                   transcribe: Optional[Callable[[], str]] = None) -> str:
+                   transcribe: Optional[Callable[[], str]] = None, read: Optional[Callable[[Any], str]] = None) -> str:
     """The subtitle file to translate for the record in ``folder``, made when it is not there yet. ``transcribe`` does
-    the speech (:func:`transcribe_video`). Raises ``MediaError`` with the text to show."""
+    the speech (:func:`transcribe_video`), ``read(stream)`` a picture track (:func:`read_pictures`). Raises
+    ``MediaError`` with the text to show."""
     record = load_record(folder) or {}
     source, ready = record.get("source") or {}, source_path(folder, record)
-    if source.get("state") in ("copied", "extracted", "transcribed") and os.path.isfile(ready) \
+    if source.get("state") in ("copied", "extracted", "transcribed", "read") and os.path.isfile(ready) \
             and _text_hash(ready) == source.get("hash"):
         return ready
     stem = os.path.splitext(os.path.basename(info.path))[0]
@@ -258,10 +271,12 @@ def prepare_source(folder: str, info: Any, sidecars: Sequence[Any], cancel: Any 
     os.makedirs(os.path.dirname(target), exist_ok=True)
     choice = SourceChoice.from_record(source.get("choice"))
     try:
-        if choice.kind == "track":
+        if choice.kind in ("track", "ocr"):
             stream = next((s for s in info.subtitles if s.index == choice.index), None)
             if stream is None:
                 raise video_media.MediaError(f"{os.path.basename(info.path)} has no track {choice.index} any more.")
+            if choice.kind == "ocr" and read is not None:
+                return read(stream)
             path = video_media.extract_subtitle(info, stream, target, cancel)
             return _keep_source(folder, path, "extracted", stream.language)
         if choice.kind == "file":
@@ -391,6 +406,116 @@ def _send_parts(folder: str, wav: str, parts: List[dict], send: Callable[[str], 
                             thread_name_prefix="Transcribe") as pool:
         for future in as_completed([pool.submit(work, number) for number in waiting]):
             future.result()
+
+
+# ---- picture subtitles ----------------------------------------------------------------------------------------------
+
+def _pictures_pending(record: dict) -> None:
+    for picture in record.get("pictures") or ():
+        picture.update(status="pending", text="", error="")
+    record["source"]["state"] = "pending"
+
+
+def read_pictures(folder: str, info: Any, stream: Any,
+                  open_reader: Callable[[List[str]], Tuple[Callable[[str], str], int, str]], cancel: Any = None,
+                  log: Callable[[str], Any] = print) -> str:
+    """Read the pictures of a subtitle track and write the source subtitle. ``open_reader(files) -> (read, workers,
+    language)``: ``read(file) -> text`` reads one picture, ``workers`` of them at once. Every picture's text is saved, so
+    a later run reads only those that are missing."""
+    name = os.path.basename(info.path)
+    source_folder = os.path.join(folder, SOURCE_FOLDER)
+    place = os.path.join(source_folder, PICTURES_FOLDER)
+    pictures = [dict(picture) for picture in (load_record(folder) or {}).get("pictures") or ()]
+    language = (load_record(folder) or {})["source"].get("language") or stream.language
+    if not pictures or any(p.get("status") != "done" and not os.path.isfile(os.path.join(place, p["file"]))
+                           for p in pictures):
+        log(f"🖼️ Taking the subtitle pictures out of {name}...")
+        done = {(p["start"], p["end"]): p for p in pictures if p.get("status") == "done"}
+        pictures = [done.get((p.start, p.end)) or {"start": p.start, "end": p.end, "file": os.path.basename(p.path),
+                                                   "status": "pending", "text": "", "error": ""}
+                    for p in video_media.extract_pictures(info, stream, place, cancel)]
+        change_record(folder, lambda r: r.update(pictures=pictures))
+    if any(picture["status"] != "done" for picture in pictures):
+        read, workers, language = open_reader([os.path.join(place, picture["file"]) for picture in pictures])
+        _read_all(folder, place, pictures, read, workers, cancel, log)
+        if cancelled(cancel):
+            raise video_media.MediaCancelled(video_media.ERR_STOPPED)
+        failed = [picture for picture in pictures if picture["status"] != "done"]
+        if failed:
+            error = next((picture["error"] for picture in failed if picture["error"]), "")
+            raise video_media.MediaError(
+                " ".join(filter(None, (ERR_PICTURES.format(failed=len(failed), total=len(pictures)), error))))
+    cues: List[transcription_core.Cue] = []
+    for picture in pictures:
+        if not picture["text"]:
+            continue
+        if cues and cues[-1].text == picture["text"] and picture["start"] - cues[-1].end <= 100:
+            cues[-1] = transcription_core.Cue(cues[-1].start, picture["end"], picture["text"])   # a fade
+        else:
+            cues.append(transcription_core.Cue(picture["start"], picture["end"], picture["text"]))
+    if not cues:
+        raise video_media.MediaError(ERR_NO_TEXT.format(name=name))
+    path = os.path.join(source_folder, os.path.splitext(name)[0] + ".srt")
+    with open(path, "w", encoding="utf-8", newline="\n") as target:
+        target.write(transcription_core.to_srt(cues))
+    log(f"📝 {len(cues)} subtitles read from {len(pictures)} pictures")
+    return _keep_source(folder, path, "read", language)
+
+
+def _read_all(folder: str, place: str, pictures: List[dict], read: Callable[[str], str], workers: int, cancel: Any,
+              log: Callable[[str], Any]) -> None:
+    stop = threading.Event()   # an answer that every other picture would get too (no key, a model without vision)
+    lock = threading.Lock()
+    waiting = [n for n, picture in enumerate(pictures) if picture["status"] != "done"]
+    saved, done = [time.monotonic()], [0]
+    log(f"🔤 Reading {len(waiting)} of {len(pictures)} subtitle pictures")
+
+    def note(number: int, **values: Any) -> None:
+        """Hundreds of pictures a minute: the record is written once a second."""
+        with lock:
+            pictures[number].update(values)
+            if values["status"] == "done":
+                done[0] += 1
+                if done[0] % 50 == 0:
+                    log(f"🔤 {done[0]}/{len(waiting)} pictures read")
+            if time.monotonic() - saved[0] >= 1:
+                change_record(folder, lambda record: record.update(pictures=pictures))
+                saved[0] = time.monotonic()
+
+    def work(number: int) -> None:
+        if stop.is_set() or cancelled(cancel):
+            return
+        try:
+            note(number, status="in progress", error="")
+            note(number, status="done", text=read(os.path.join(place, pictures[number]["file"])))
+        except Exception as exc:
+            kind = getattr(exc, "error_type", "")
+            if cancelled(cancel):
+                note(number, status="pending")
+                return
+            if kind in ("cancelled", "validation", "no_keys"):
+                stop.set()
+            note(number, status="failed", error=str(exc))
+            log(f"❌ Subtitle picture {number + 1}/{len(pictures)} could not be read: {exc}")
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(waiting))), thread_name_prefix="SubtitleOCR") as pool:
+            for future in as_completed([pool.submit(work, number) for number in waiting]):
+                future.result()
+    finally:
+        change_record(folder, lambda record: record.update(pictures=pictures))
+
+
+def reread_pictures(folder: str) -> None:
+    """"Read the pictures again": the next run reads every picture and translates the lines that changed."""
+    if not (load_record(folder) or {}).get("pictures"):
+        raise video_media.MediaError(ERR_NO_RECORD)
+
+    def change(record: dict) -> None:
+        _pictures_pending(record)
+        _languages_pending(record)
+
+    change_record(folder, change)
 
 
 def _remove(path: str) -> None:
@@ -559,7 +684,7 @@ def _time_text(seconds: Any) -> str:
 
 def stage_rows(folder: str, record: Optional[dict]) -> List[dict]:
     """The video's page of the Progress Manager: ``{kind, key, label, status, text, detail}`` with ``kind`` source |
-    part | language | output, ``status`` a key of :data:`STATUS_LABELS` or :data:`SOURCE_STATES`."""
+    pictures | part | language | output, ``status`` a key of :data:`STATUS_LABELS` or :data:`SOURCE_STATES`."""
     if record is None:
         return []
     source = record.get("source") or {}
@@ -569,6 +694,15 @@ def stage_rows(folder: str, record: Optional[dict]) -> List[dict]:
              "status": state, "text": SOURCE_STATES.get(state, state),
              "detail": source.get("error") or source.get("file") or ""}]
     choice = source.get("choice") or {}
+    pictures = record.get("pictures") or () if choice.get("kind") == "ocr" else ()
+    if pictures:
+        count = {status: sum(picture.get("status") == status for picture in pictures) for status in STATUS_LABELS}
+        status = next((status for status in ("in progress", "failed") if count[status]),
+                      "done" if count["done"] == len(pictures) else "pending")
+        error = next((picture["error"] for picture in pictures if picture.get("error")), "")
+        rows.append({"kind": "pictures", "key": "pictures", "label": "Subtitle pictures", "status": status,
+                     "text": STATUS_LABELS[status], "detail": f"{count['done']} of {len(pictures)} read"
+                     + (f", {count['failed']} failed: {error}" if count["failed"] else "")})
     for number, part in enumerate(record.get("parts") or () if choice.get("kind") == "transcribe" else ()):
         status = str(part.get("status") or "pending")
         rows.append({"kind": "part", "key": number, "status": status, "text": STATUS_LABELS.get(status, status),
@@ -780,7 +914,8 @@ class VideoSubtitleMixin:
                 self.append_log(f"🎬 Reading {os.path.basename(path)}...")
                 info = video_media.probe(path, self._video_cancelled)
                 sidecars = video_media.find_sidecars(path)
-                if not info.audio and not video_media.subtitle_sources(info, sidecars):
+                if not info.audio and not video_media.subtitle_sources(info, sidecars) \
+                        and not video_media.picture_sources(info):
                     raise video_media.MediaError(ERR_NOTHING_TO_USE.format(name=os.path.basename(path)))
                 found.append((path, folder, info, sidecars))
             except video_media.MediaCancelled:
@@ -829,10 +964,12 @@ class VideoSubtitleMixin:
         try:
             begin(folder, path, choice, settings)
             source = prepare_source(folder, info, sidecars, self._video_cancelled,
-                                    lambda: self._transcribe_video(folder, info, settings))
+                                    lambda: self._transcribe_video(folder, info, settings),
+                                    lambda stream: self._read_video_pictures(folder, info, stream, settings))
             record = load_record(folder) or {}
             wanted = ", ".join(entry["name"] for entry in record.get("languages") or ())
-            self.append_log(f"📝 {name}: {SOURCE_STATES[record['source']['state']].lower()}; translating into {wanted}")
+            state = SOURCE_STATES[record["source"]["state"]]
+            self.append_log(f"📝 {name}: {state[0].lower()}{state[1:]}; translating into {wanted}")
             return source
         except video_media.MediaCancelled:
             self.append_log("⏹️ Stopped. The next run continues from here.")
@@ -865,6 +1002,41 @@ class VideoSubtitleMixin:
                 lambda wav: client.transcribe_audio(wav, settings.source_language, prompt, terms),
                 transcription_core.max_part_bytes(entries), int(self.batch_size_var) if batch else 1,
                 self._video_cancelled, self.append_log)
+        finally:
+            state.restore()
+
+    def _read_video_pictures(self, folder, info, stream, settings) -> str:
+        """:func:`read_pictures` with the model chosen under Settings > Subtitles."""
+        ocr = settings.ocr
+        spoken = stream.language or video_media.language_code(settings.source_language)
+
+        def text_of(answer: str) -> str:
+            return subtitle_ocr.clean_text(answer, ocr.skip_pinyin, ocr.skip_romanization)
+
+        def open_local(files):
+            reader, language = subtitle_ocr.open_local(ocr, spoken, files, self.append_log, self._video_cancelled)
+            return lambda path: text_of(reader.read(path)), 1, language
+
+        if not ocr.uses_keys:
+            return read_pictures(folder, info, stream, open_local, self._video_cancelled, self.append_log)
+        import large_env
+        from job_runner import scoped_process_state
+        from unified_api_client import UnifiedClient
+        state = scoped_process_state().snapshot()
+        try:
+            api_key = self.api_key_entry.text()
+            large_env.update_env(self._get_environment_variables(info.path, api_key))
+            large_env.update_env({"SEND_INTERVAL_SECONDS": str(ocr.api_delay), "SEND_INTERVAL_MAX_SECONDS": ""})
+            subtitle_ocr.configure_key_pool(self.config, ocr, self.append_log)
+            client = UnifiedClient(model=self.model_var, api_key=api_key or "dummy-key-for-dedicated-endpoint",
+                                   output_dir=folder)
+
+            def read(path):
+                return text_of(client.read_subtitle_picture(
+                    subtitle_ocr.picture_bytes(path, ocr.flatten), ocr.system_prompt, ocr.user_prompt))
+
+            return read_pictures(folder, info, stream, lambda _files: (read, ocr.workers, spoken),
+                                 self._video_cancelled, self.append_log)
         finally:
             state.restore()
 

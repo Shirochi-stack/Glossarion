@@ -50,7 +50,7 @@ def test_tags_and_lyrics():
 
 def test_settings():
     for case in CASES["settings"]:
-        assert ss.load(case["config"]).__dict__ == case["settings"]
+        assert {**ss.load(case["config"]).__dict__, "ocr": None} == {**case["settings"], "ocr": None}
 
 
 @pytest.mark.parametrize("case", CASES["sources"], ids=range(len(CASES["sources"])))
@@ -121,6 +121,16 @@ class FakeMedia(vm.MediaBackend):
     def extract_subtitle(self, path, stream, extension, out, cancel=None):
         Path(out).write_text("1\n00:00:01,000 --> 00:00:03,000\n안녕 친구\n", "utf-8")
 
+    def extract_pictures(self, info, stream, folder, cancel=None):
+        """One picture per ``pictures`` row of the "video": [start, end, width], 0 for an empty one."""
+        from PIL import Image
+        times = json.loads(Path(info.path).read_text("utf-8"))["pictures"]
+        for start, _end, width in times:
+            image = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+            image.paste((255, 255, 255, 255), (20, 40, 20 + width, 60))
+            image.save(os.path.join(folder, f"{start}.png"))
+        return [(start, end, start) for start, end, _width in times]
+
     def extract_audio(self, path, stream, out, cancel=None):
         with wave.open(out, "wb") as target:
             target.setnchannels(1)
@@ -142,6 +152,11 @@ VIDEO = {"streams": [{"index": 0, "kind": "video", "codec": "h264", "language": 
                      {"index": 1, "kind": "audio", "codec": "aac", "language": "ko", "title": "", "flags": []}]}
 WITH_TRACK = {"streams": VIDEO["streams"] + [
     {"index": 2, "kind": "subtitle", "codec": "subrip", "language": "ko", "title": "", "flags": []}]}
+
+
+WITH_PICTURES = {"pictures": [[1000, 2000, 30], [2050, 3000, 30], [4000, 5000, 60], [6000, 7000, 0], [8000, 9000, 90]],
+                 "streams": VIDEO["streams"] + [{"index": 2, "kind": "subtitle", "codec": "hdmv_pgs_subtitle",
+                                                 "language": "ko", "title": "", "flags": []}]}
 
 
 @pytest.fixture
@@ -220,6 +235,89 @@ def test_no_speech_and_stopping(media, tmp_path):
     with pytest.raises(vm.MediaCancelled):
         vj.transcribe_video(folder, info, "auto", send, 12, cancel=stop, log=lambda line: None)
     assert {part["status"] for part in vj.load_record(folder)["parts"]} == {"pending"}
+
+
+def test_pictures_are_kept_and_only_the_missing_ones_read(media, tmp_path):
+    from PIL import Image
+    path, folder = video(tmp_path, content=WITH_PICTURES), str(tmp_path / "out")
+    info, read, broken, lines, opened = vm.probe(path), [], [60], [], []
+    settings = ss.VideoSettings()
+
+    def text_of(file):
+        with Image.open(file) as picture:
+            width = picture.width   # cut to what is drawn
+            assert picture.height == 20 and picture.mode == "RGBA"
+        read.append(width)
+        if width in broken:
+            raise vm.MediaError("the answer was cut off")
+        return {30: "안녕", 60: "친구", 90: "안녕"}[width]
+
+    def prepare(changes=()):
+        settings.ocr = ss.load(dict(changes)).ocr
+        vj.begin(folder, path, ss.SourceChoice("ocr", 2), settings)
+        return vj.prepare_source(folder, info, [], None, None, lambda stream: vj.read_pictures(
+            folder, info, stream, lambda files: opened.append(len(files)) or (text_of, 2, stream.language), log=lines.append))
+
+    with pytest.raises(vm.MediaError, match="1 of 3 subtitle pictures could not be read. Run again.*was cut off"):
+        prepare()   # the first two are one picture shown twice, the empty one is left out
+    record = vj.load_record(folder)
+    assert [(p["start"], p["end"], p["status"]) for p in record["pictures"]] == [
+        (1000, 3000, "done"), (4000, 5000, "failed"), (8000, 9000, "done")]
+    assert [(row["kind"], row["text"], row["detail"]) for row in vj.stage_rows(folder, record)][1] == (
+        "pictures", "Failed", "2 of 3 read, 1 failed: the answer was cut off")
+    broken.clear()
+    read.clear()
+    source = prepare()
+    assert read == [60] and Path(source).read_text("utf-8") == (
+        "1\n00:00:01,000 --> 00:00:03,000\n안녕\n\n2\n00:00:04,000 --> 00:00:05,000\n친구\n\n"
+        "3\n00:00:08,000 --> 00:00:09,000\n안녕\n")
+    record = vj.load_record(folder)
+    assert (record["source"]["state"], record["source"]["language"]) == ("read", "ko")
+    assert [row["text"] for row in vj.stage_rows(folder, record)][:2] == ["Read with OCR", "Done"]
+    read.clear()
+    assert prepare() == source and read == []
+    # another OCR setting reads every picture again, from the files that are there
+    vj.change_record(folder, lambda r: r["languages"][0].update(status="done"))
+    files = {p.name: p.stat().st_mtime_ns for p in Path(folder, "source/pictures").iterdir()}
+    prepare({"video_ocr_flatten_to_white": False})
+    assert sorted(read) == [30, 60, 90] and len(files) == 3
+    assert files == {p.name: p.stat().st_mtime_ns for p in Path(folder, "source/pictures").iterdir()}
+    assert vj.load_record(folder)["languages"][0]["status"] == "done"   # the same text came out
+    vj.reread_pictures(folder)
+    record = vj.load_record(folder)
+    assert {p["status"] for p in record["pictures"]} == {"pending"} and record["languages"][0]["status"] == "pending"
+    assert record["source"]["state"] == "pending"
+
+
+def test_pictures_without_text_and_stopping(media, tmp_path):
+    path, folder = video(tmp_path, content=WITH_PICTURES), str(tmp_path / "out")
+    info, stream = vm.probe(path), vm.probe(path).subtitles[0]
+    vj.begin(folder, path, ss.SourceChoice("ocr", 2), ss.VideoSettings())
+    with pytest.raises(vm.MediaError, match="No text was found in the subtitle pictures of ep01.mkv"):
+        vj.read_pictures(folder, info, stream, lambda files: (lambda file: "", 1, "ko"), log=lambda line: None)
+    vj.reread_pictures(folder)
+    stop = threading.Event()
+
+    def read(file):
+        stop.set()
+        raise RuntimeError("stopped")
+
+    with pytest.raises(vm.MediaCancelled):
+        vj.read_pictures(folder, info, stream, lambda files: (read, 1, "ko"), cancel=stop, log=lambda line: None)
+    assert {picture["status"] for picture in vj.load_record(folder)["pictures"]} == {"pending"}
+
+    class NoKeys(Exception):
+        error_type = "no_keys"
+
+    calls = []
+
+    def refuse(file):
+        calls.append(file)
+        raise NoKeys("no entry")
+
+    with pytest.raises(vm.MediaError, match="3 of 3 subtitle pictures.*no entry"):
+        vj.read_pictures(folder, info, stream, lambda files: (refuse, 1, "ko"), log=lambda line: None)
+    assert len(calls) == 1   # every other picture would get the same answer
 
 
 def test_the_output_step(media, tmp_path):
@@ -392,7 +490,7 @@ class Server:
     """Transcribes every part to two lines and "translates" by putting the target language in front."""
 
     def __init__(self):
-        self.audio, self.chats, self.refuse = 0, [], 0
+        self.audio, self.chats, self.refuse, self.pictures = 0, [], 0, []
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -407,6 +505,13 @@ class Server:
                     else:
                         data = {"segments": [{"start": 1, "end": 2, "text": f"안녕 {test.audio}"},
                                              {"start": 3, "end": 4, "text": "친구"}]}
+                elif b"image_url" in body:
+                    test.pictures.append(json.loads(body))
+                    reason = "length" if test.pictures[-1]["model"] == "first-vl" else "stop"
+                    data = {"id": "x", "object": "chat.completion", "model": "m", "created": 1,
+                            "choices": [{"index": 0, "finish_reason": reason,
+                                         "message": {"role": "assistant", "content": "안녕\nannyeong haseyo"}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
                 else:
                     messages = json.loads(body)["messages"]
                     texts = [m["content"] if isinstance(m["content"], str)
@@ -516,6 +621,17 @@ def _drive(work):
     (work / "outputs/ep04/ep04.de.srt").mkdir()
     run("a file that cannot be written", names=None)
     results[-1]["records"] = vj.load_record(str(work / "outputs/ep04"))
+    # picture subtitles, read by the second entry of Vision OCR Keys (the first one's answers are cut off)
+    files[:] = [video(work, "ep05.mkv", WITH_PICTURES)]
+    owner.config.update(video_output_languages=["English"], auto_glossary_mode="off", enable_auto_glossary=False,
+                        video_ocr_model="pool", video_ocr_workers=2, video_ocr_system_prompt="Read the picture.",
+                        video_ocr_user_prompt="Only the text.", use_vision_ocr_keys=True, vision_ocr_keys=[
+                            {"api_key": "sk-v", "model": model, "use_individual_endpoint": True,
+                             "azure_endpoint": server.url, "enabled": True} for model in ("first-vl", "deepseek-chat", "second-vl")])
+    owner.auto_glossary_mode_var = "off"
+    run("pictures", names=None)
+    results[-1]["records"] = vj.load_record(str(work / "outputs/ep05"))
+    results[-1]["pictures"] = server.pictures
     (work / "results.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
     os._exit(0)
 
@@ -528,7 +644,8 @@ def test_whole_runs(tmp_path):
     done = subprocess.run([sys.executable, __file__, str(work)], env=env, capture_output=True, encoding="utf-8",
                           errors="replace", timeout=600)
     assert (work / "results.json").exists(), (done.stdout + done.stderr)[-3000:]
-    failed, stopped, finished, idle, again, french, blocked = json.loads((work / "results.json").read_text("utf-8"))
+    failed, stopped, finished, idle, again, french, blocked, pictures = json.loads(
+        (work / "results.json").read_text("utf-8"))
     for run in (failed, stopped, finished, idle, again):   # the selection and the output mode are the user's again
         assert [Path(path).name for path in run["selected"]] == ["ep01.mkv", "ep02.mp4"] and run["mode"] == "vision"
 
@@ -565,6 +682,15 @@ def test_whole_runs(tmp_path):
     german, french = blocked["records"]["languages"]
     assert blocked["result"] is False and (german["status"], french["status"]) == ("failed", "done")
     assert "ep04.de.srt" in german["error"] and any(line.startswith("❌ German: ") for line in blocked["logs"])
+
+    assert pictures["result"] is True and pictures["records"]["source"]["state"] == "read", pictures["logs"]
+    assert pictures["files"]["ep05/ep05.en.srt"].count("EN 안녕\n") == 3   # without the reading below it
+    assert {request["model"] for request in pictures["pictures"]} == {"first-vl", "second-vl"}   # deepseek has no eyes
+    for request in pictures["pictures"]:   # the two prompts of the settings and the picture, nothing else
+        system, user = request["messages"]
+        assert system == {"role": "system", "content": "Read the picture."}
+        assert [part.get("text") for part in user["content"] if part["type"] == "text"] == ["Only the text."]
+        assert [part["type"] for part in user["content"]].count("image_url") == 1
 
 
 if __name__ == "__main__":

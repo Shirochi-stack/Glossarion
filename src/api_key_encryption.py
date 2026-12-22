@@ -259,6 +259,7 @@ class APIKeyEncryption:
             'inpainter_keys',
             'tts_keys',
             'transcription_keys',
+            'vision_ocr_keys',
         ]
     
     def encrypt_config(self, config):

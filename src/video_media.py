@@ -5,19 +5,21 @@ GUI-free; shared by PySide6 and Flet. Rust port: ``glossarion-translator/src/vid
 against ``tests/fixtures/video_media_cases.json``.
 
 One interface, :class:`MediaBackend`, with one entry per operation. The module functions (:func:`probe`,
-:func:`extract_subtitle`, :func:`extract_audio`, :func:`detect_silences`, :func:`mux`) pick the first backend of
+:func:`extract_subtitle`, :func:`extract_pictures`, :func:`extract_audio`, :func:`detect_silences`, :func:`mux`) pick
+the first backend of
 :data:`BACKENDS` that works here and own what every backend needs: whole files only (written beside the target and
 renamed, removed on failure or Stop) and the same errors. Computers use :class:`FfmpegBackend` (the ``ffmpeg``
 runtime package, else ffmpeg and ffprobe on PATH), every run a process killed on Stop: PySide6 and Flet Mini
 alike. Phones cannot start programs; an in-process backend joins :data:`BACKENDS` there.
 
 What needs no media library is plain functions: :func:`parse_probe`, :func:`find_sidecars`, :func:`pick_subtitle`,
-:func:`pick_audio`, :func:`plan_parts`, :func:`cut_wav`, :func:`mux_command`.
+:func:`picture_times`, :func:`pick_audio`, :func:`plan_parts`, :func:`cut_wav`, :func:`mux_command`.
 
 ``cancel`` everywhere is a ``threading.Event`` or a callable that returns True to stop (:class:`MediaCancelled`).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -28,6 +30,7 @@ import sys
 import threading
 import wave
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -43,6 +46,7 @@ AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".
 NOT_INSTALLED = "ffmpeg is not installed. Install \"Video subtitles (ffmpeg)\" under Packages in Settings."
 ERR_NO_AUDIO = "{name} has no audio track."
 ERR_NOT_TEXT = "Track {track} of {name} has no text to extract ({codec})."
+ERR_NOT_PICTURES = "Track {track} of {name} has no pictures to read ({codec})."
 ERR_SAME_FILE = "The output would replace {name}."
 ERR_STOPPED = "Stopped."
 
@@ -189,6 +193,8 @@ def iso639_2(value: Any) -> str:
 #: Subtitle codecs ffmpeg can turn into text files / codecs that are pictures.
 TEXT_CODECS = ("subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text")
 PICTURE_CODECS = ("hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub")
+#: Pictures that can be taken out and read with OCR (Matroska, which holds the track on the way, has no xsub).
+OCR_CODECS = PICTURE_CODECS[:3]
 _ASS_CODECS = ("ass", "ssa")
 
 
@@ -197,7 +203,7 @@ class Stream:
     """One track. ``index``: its number in the file; ``position``: its number among the tracks of its ``kind``
     ("video", "audio", "subtitle", "attachment", "data"). ``language``: :func:`language_code` of its tag.
     ``flags``: its dispositions that are set ("default", "forced", "attached_pic"...). ``sample_format``: what an
-    audio track decodes to ("s16", "s32", "fltp"...)."""
+    audio track decodes to ("s16", "s32", "fltp"...). ``width`` / ``height``: of a picture (0: the file doesn't say)."""
 
     index: int
     kind: str
@@ -209,6 +215,8 @@ class Stream:
     filename: str = ""
     mimetype: str = ""
     sample_format: str = ""
+    width: int = 0
+    height: int = 0
 
     @property
     def is_text(self) -> bool:
@@ -219,17 +227,23 @@ class Stream:
         return self.kind == "subtitle" and self.codec in PICTURE_CODECS
 
     @property
+    def can_ocr(self) -> bool:
+        return self.kind == "subtitle" and self.codec in OCR_CODECS
+
+    @property
     def is_cover(self) -> bool:
         return self.kind == "video" and "attached_pic" in self.flags
 
 
 @dataclass(frozen=True)
 class MediaInfo:
-    """``duration`` in seconds (0 when the file does not say)."""
+    """``duration`` in seconds (0 when the file does not say); ``start``: the timestamp the file begins with (a TV
+    recording's isn't 0; players and ffmpeg count from it)."""
 
     path: str
     duration: float = 0.0
     streams: Tuple[Stream, ...] = ()
+    start: float = 0.0
 
     def of(self, kind: str) -> List[Stream]:
         return [s for s in self.streams if s.kind == kind and not s.is_cover]
@@ -245,6 +259,13 @@ class MediaInfo:
     @property
     def has_video(self) -> bool:
         return bool(self.of("video"))
+
+
+def _number(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def parse_probe(data: Any, path: str = "") -> MediaInfo:
@@ -265,12 +286,11 @@ def parse_probe(data: Any, path: str = "") -> MediaInfo:
             position=position, language=language_code(tags.get("language")), title=title,
             flags=tuple(k for k, v in (raw.get("disposition") or {}).items() if v),
             filename=tags.get("filename", ""), mimetype=tags.get("mimetype", ""),
-            sample_format=str(raw.get("sample_fmt") or "")))
-    try:
-        duration = max(0.0, float((data.get("format") or {}).get("duration") or 0.0))
-    except (TypeError, ValueError):
-        duration = 0.0
-    return MediaInfo(path=path, duration=duration, streams=tuple(streams))
+            sample_format=str(raw.get("sample_fmt") or ""), width=int(_number(raw.get("width"))),
+            height=int(_number(raw.get("height")))))
+    container = data.get("format") or {}
+    return MediaInfo(path=path, duration=max(0.0, _number(container.get("duration"))), streams=tuple(streams),
+                     start=_number(container.get("start_time")))
 
 
 def pick_audio(info: MediaInfo, language: Any = "") -> Optional[Stream]:
@@ -353,6 +373,12 @@ def subtitle_sources(info: MediaInfo, sidecars: Iterable[SubtitleSource] = ()) -
     return tracks + list(sidecars)
 
 
+def picture_sources(info: MediaInfo) -> List[SubtitleSource]:
+    """The tracks that are pictures and can be read with OCR."""
+    return [SubtitleSource(codec=s.codec, language=s.language, title=s.title, default="default" in s.flags,
+                           forced="forced" in s.flags, stream=s) for s in info.subtitles if s.can_ocr]
+
+
 def pick_subtitle(sources: Sequence[SubtitleSource], language: Any = "") -> Optional[SubtitleSource]:
     """The pre-selected choice: the source language first, then the default one, then the first; never forced or
     signs-and-songs subtitles. Of the same language, ASS before the others (it keeps the styling). None when
@@ -365,6 +391,60 @@ def pick_subtitle(sources: Sequence[SubtitleSource], language: Any = "") -> Opti
     if best.codec in _ASS_CODECS:
         return best
     return next((s for s in whole if s.codec in _ASS_CODECS and s.language == best.language), best)
+
+
+# ---- picture subtitles ----------------------------------------------------------------------------------------------
+
+#: A picture nothing takes away again is shown this long at most.
+PICTURE_SECONDS = 7.0
+_FOREVER = 0xFFFFFFFF
+
+
+@dataclass(frozen=True)
+class Picture:
+    """One picture of a subtitle track, shown from ``start`` to ``end`` (milliseconds from the start of the file)."""
+
+    start: int
+    end: int
+    path: str = ""
+
+
+def picture_times(frames: Iterable[Any], start: float = 0.0, duration: float = 0.0) -> List[Tuple[int, int, int]]:
+    """``(start, end, timestamp)`` in milliseconds of every picture, from ffprobe's ``-show_frames`` of the track.
+    ``start``: :attr:`MediaInfo.start`; ``timestamp`` still counts it, as the names of the picture files do. A picture
+    stays until its own end or the next event, whichever is first."""
+    events = {}
+    for frame in frames or ():
+        try:
+            at = float(frame["pts_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        events[int(at * 1000 + 0.5) if at >= 0 else 0] = frame   # of two at the same time the later one counts
+    times, pictures = sorted(events), []
+    offset = int(start * 1000 + 0.5) if start > 0 else 0
+    for number, at in enumerate(times):
+        frame = events[at]
+        if not int(_number(frame.get("num_rects"))):
+            continue
+        shown, hidden = int(_number(frame.get("start_display_time"))), int(_number(frame.get("end_display_time")))
+        end = at + hidden if shown < hidden < _FOREVER else None
+        if number + 1 < len(times):
+            end = min(end, times[number + 1]) if end is not None else times[number + 1]
+        elif end is None:
+            end = at + int(PICTURE_SECONDS * 1000)
+            if duration > 0:
+                end = min(end, max(at + 1, offset + int(duration * 1000)))
+        begin = max(0, at + (shown if shown < _FOREVER else 0) - offset)
+        if end - offset > begin:
+            pictures.append((begin, end - offset, at))
+    return pictures
+
+
+def picture_canvas(info: MediaInfo, stream: Stream) -> Tuple[int, int]:
+    """The size pictures are drawn on: a cropped video can carry the disc's full-height pictures, which would be cut
+    off at the video's size."""
+    sizes = [(s.width, s.height) for s in (stream, *info.of("video"))]
+    return max(1920, *(w for w, _h in sizes)), max(1080, *(h for _w, h in sizes))
 
 
 # ---- cutting audio ------------------------------------------------------------------------------------------------
@@ -633,6 +713,12 @@ class MediaBackend(ABC):
         """Write a text track as ``extension`` (:func:`subtitle_extension`), times from the start of the file."""
 
     @abstractmethod
+    def extract_pictures(self, info: MediaInfo, stream: Stream, folder: str,
+                         cancel: Any = None) -> List[Tuple[int, int, int]]:
+        """Write a picture track's pictures into ``folder`` as ``<timestamp>.png`` (transparent, any size) and return
+        :func:`picture_times`. Files without an entry there are ignored."""
+
+    @abstractmethod
     def extract_audio(self, path: str, stream: Stream, out: str, cancel: Any = None) -> None:
         """Write an audio track as 16 kHz mono 16-bit WAV. A track that starts later than the file, or has gaps, is
         filled with silence, so a time in the WAV is the time in the file."""
@@ -740,6 +826,24 @@ class FfmpegBackend(MediaBackend):
     def extract_subtitle(self, path: str, stream: Stream, extension: str, out: str, cancel: Any = None) -> None:
         self._ffmpeg(subtitle_args(path, stream, extension, out), path, cancel)
 
+    def extract_pictures(self, info: MediaInfo, stream: Stream, folder: str,
+                         cancel: Any = None) -> List[Tuple[int, int, int]]:
+        track = os.path.join(folder, "track.mks")   # read the big file once, for the track alone
+        self._ffmpeg(["-copyts", "-i", info.path, "-map", f"0:{stream.index}", "-c", "copy", "-f", "matroska", track],
+                     info.path, cancel)
+        code, out, err = _run([self.tool("ffprobe"), "-v", "error", "-show_frames", "-of", "json", track], cancel)
+        try:
+            frames = json.loads(out.decode("utf-8", errors="replace")).get("frames")
+        except ValueError:
+            frames = None
+        if code or frames is None:
+            raise MediaError(f"{os.path.basename(info.path)}: {_last_line(err)}")
+        times = picture_times(frames, info.start, info.duration)
+        if times:
+            self._ffmpeg(picture_args(track, picture_canvas(info, stream), os.path.join(folder, "%d.png")), info.path,
+                         cancel)
+        return times
+
     def extract_audio(self, path: str, stream: Stream, out: str, cancel: Any = None) -> None:
         self._ffmpeg(audio_args(path, stream, out), path, cancel)
 
@@ -772,6 +876,13 @@ def subtitle_args(path: str, stream: Stream, extension: str, out: str) -> List[s
     encoder = "copy" if stream.codec in ("subrip", "srt", "webvtt", *_ASS_CODECS) else "srt"
     fmt = {".ass": "ass", ".vtt": "webvtt"}.get(extension, "srt")
     return ["-i", path, "-map", f"0:{stream.index}", "-c:s", encoder, "-f", fmt, out]
+
+
+def picture_args(track: str, canvas: Tuple[int, int], out: str) -> List[str]:
+    """Every picture of a track as ``<timestamp in milliseconds>.png``."""
+    return ["-copyts", "-canvas_size", f"{canvas[0]}x{canvas[1]}", "-i", track,
+            "-filter_complex", "[0:s:0]format=rgba,settb=1/1000", "-fps_mode", "passthrough",
+            "-enc_time_base", "1:1000", "-c:v", "png", "-compression_level", "1", "-f", "image2", "-frame_pts", "1", out]
 
 
 def audio_args(path: str, stream: Stream, out: str) -> List[str]:
@@ -830,6 +941,54 @@ def extract_subtitle(info: MediaInfo, stream: Stream, out_stem: str, cancel: Any
     with _whole_file(out_stem + extension) as partial:
         backend().extract_subtitle(info.path, stream, extension, partial, cancel)
     return out_stem + extension
+
+
+def extract_pictures(info: MediaInfo, stream: Stream, folder: str, cancel: Any = None) -> List[Picture]:
+    """Write a picture track's pictures into ``folder`` (emptied first), each cut to what is drawn. Empty ones are left
+    out, and one shown twice in a row is one."""
+    if not stream.can_ocr:
+        raise MediaError(ERR_NOT_PICTURES.format(track=stream.index, name=os.path.basename(info.path),
+                                                 codec=stream.codec or "unknown"))
+    from PIL import Image
+    work = os.path.abspath(folder) + ".partial"
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    try:
+        times = backend().extract_pictures(info, stream, work, cancel)
+
+        def cut(at: int) -> str:
+            """Its fingerprint; "" when nothing is drawn."""
+            path = os.path.join(work, f"{at}.png")
+            if cancelled(cancel) or not os.path.isfile(path):
+                return ""
+            with Image.open(path) as source:
+                image = source.convert("RGBA")
+            box = image.getchannel("A").getbbox()
+            if box is None:
+                return ""
+            image = image.crop(box)
+            image.save(os.path.join(work, f"cut{at}.png"), compress_level=4)
+            return hashlib.sha256(repr(box).encode() + image.tobytes()).hexdigest()
+
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            marks = list(pool.map(cut, [at for _start, _end, at in times]))
+        if cancelled(cancel):
+            raise MediaCancelled(ERR_STOPPED)
+        pictures, last = [], ""
+        for (start, end, at), mark in zip(times, marks):
+            if mark and mark == last and start - pictures[-1].end <= 100:
+                pictures[-1] = Picture(pictures[-1].start, end, pictures[-1].path)
+            elif mark:
+                pictures.append(Picture(start, end, os.path.join(folder, f"{at}.png")))
+            last = mark
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder, exist_ok=True)
+        for picture in pictures:
+            name = os.path.basename(picture.path)
+            os.replace(os.path.join(work, "cut" + name), picture.path)
+        return pictures
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def extract_audio(info: MediaInfo, out: str, stream: Optional[Stream] = None, cancel: Any = None) -> str:

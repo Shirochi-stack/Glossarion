@@ -400,6 +400,7 @@ class ConfigStateMixin:
         self.use_inpainter_keys_var = self.config.get('use_inpainter_keys', False)
         self.use_tts_keys_var = self.config.get('use_tts_keys', False)
         self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)
+        self.use_vision_ocr_keys_var = self.config.get('use_vision_ocr_keys', False)
         self.multipass_mode_var = self.config.get('multipass_mode', False)
         self.multipass_refinement_mode_var = str(self.config.get('multipass_refinement_mode', 'full') or 'full').strip().lower()
         if self.multipass_refinement_mode_var not in MULTIPASS_REFINEMENT_MODES:
