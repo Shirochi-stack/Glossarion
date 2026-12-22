@@ -236,6 +236,8 @@ impl AppState {
         .with_data_dir(paths.data_dir.clone());
         let ttl_secs = config.get_u64_any(&["model_poll_cache_ttl_secs"], DEFAULT_POLL_CACHE_TTL_SECS);
         let initial_poll_cache = PollCache::load(&paths.data_dir, ttl_secs);
+        // The Gemini thinking levels an earlier poll read from Google's docs.
+        glossarion_providers::gemini_levels::load(&paths.data_dir);
         Ok(Self {
             paths,
             token,
@@ -932,13 +934,10 @@ async fn poll_models(
         let _ = st.config.patch(&updates);
     }
 
+    let only_provider = body.provider.as_deref().filter(|s| !s.is_empty() && *s != "all");
     let targets: Vec<ProviderManifest> = {
         let reg = st.providers.lock().unwrap();
-        if let Some(pid) = body
-            .provider
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != "all")
-        {
+        if let Some(pid) = only_provider {
             reg.get(pid).cloned().into_iter().collect()
         } else {
             reg.list()
@@ -1013,6 +1012,22 @@ async fn poll_models(
             results.push(item);
         }
     }
+    // A Gemini catalog came back: refresh the thinking levels per model too (Google's models list does
+    // not carry them; its thinking docs do). A poll of one provider reads the page once a day.
+    let gemini_answered = results.iter().any(|(manifest, res)| {
+        matches!(res, Ok(items) if !items.is_empty())
+            && matches!(
+                manifest.adapter,
+                AdapterKind::Gemini | AdapterKind::AuthGem | AdapterKind::AuthGemVertex | AdapterKind::Vertex
+            )
+    });
+    if gemini_answered {
+        let new_levels = glossarion_providers::gemini_levels::poll(&st.paths.data_dir, only_provider.is_none()).await;
+        if let Some(message) = glossarion_providers::gemini_levels::new_levels_message(&new_levels) {
+            st.bus.log_stage("system", "", "models", "info", "gemini_thinking_levels", message, None);
+        }
+    }
+
     let mut refreshed = Vec::new();
     let mut errors = Vec::new();
     let mut total_live = 0usize;

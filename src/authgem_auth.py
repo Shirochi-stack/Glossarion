@@ -1334,10 +1334,6 @@ def _build_gemini_request_body(
                     thinking_level = "low"
             thinking_level = gemini_thinking_level(model_lower, thinking_level)
             thinking_config["thinkingLevel"] = thinking_level.upper()
-            # Gemini 3 Pro doesn't support minimal
-            if "pro" in model_lower and "flash" not in model_lower:
-                if thinking_level == "minimal":
-                    thinking_config["thinkingLevel"] = "LOW"
         else:
             # Gemini 2.5 and earlier: budget-based thinking
             if thinking_budget == 0:

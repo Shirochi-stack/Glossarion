@@ -102,20 +102,26 @@ def uses_gemini_thinking_level(model) -> bool:
 GEMINI_THINKING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh')
 
 #: The thinking levels each model accepts ("Controlling thinking" table of Google's thinking docs,
-#: https://aistudio.google.com/docs/thinking, checked 2026-12-22). A model not listed here falls back to the family
-#: rules in :func:`gemini_supported_thinking_levels`.
+#: https://aistudio.google.com/docs/thinking, checked 2026-12-22; the other rows name their page). A model that is
+#: neither here nor in the polled copy of that table is sent the user's level unchanged: a new model's levels are
+#: never guessed from its name or number.
 GEMINI_THINKING_LEVEL_SUPPORT = {
     "gemini-helium": ("minimal", "low", "medium", "high", "xhigh"),
     "gemini-4-carbon": ("low", "medium", "high"),
-    "gemini-4-argon": ("low", "medium", "high"),
+    "gemini-4-argon": ("low", "medium", "high"),        # docs/whats-new-gemini-4-argon (requests go to carbon)
     "gemini-4-neon": ("low", "medium", "high", "xhigh"),
     "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
     "gemini-3.8-flash": ("low", "medium", "high"),
+    "gemini-3.7-flash": ("low", "medium", "high"),      # docs/models/gemini-3.7-flash: minimal returns an error
     "gemini-3.6-flash": ("minimal", "low", "medium", "high"),
+    "gemini-3.5-flash": ("minimal", "low", "medium", "high"),   # docs/whats-new-gemini-3.5
     "gemini-3.5-flash-lite": ("minimal", "low", "medium", "high"),
     "gemini-3.1-pro-preview": ("low", "medium", "high"),
     "gemini-3.1-flash-lite": ("minimal", "low", "medium", "high"),
     "gemini-3.1-flash-lite-image": ("minimal", "high"),
+    "gemini-3.1-flash-image": ("minimal", "high"),      # docs/image-generation
+    # no row of its own anywhere: high is the deepest level of every Gemini 3 model (docs/thinking), else as 3 Pro
+    "gemini-3-pro-image": ("low", "high"),
     "gemini-3-flash-preview": ("minimal", "low", "medium", "high"),
     "gemini-3-pro-preview": ("low", "high"),
     "gemini-robotics-er-2-preview": ("minimal", "low", "medium", "high"),
@@ -151,10 +157,12 @@ def _ordered_levels(names) -> tuple:
 
 
 def _level_names(cell) -> tuple:
-    """The level names of a "Levels Supported" cell (``low, medium, high``): every comma-separated word that looks
-    like a level, known or new."""
+    """The level names of a "Levels Supported" cell (``low, medium, high``): every listed word that looks like a
+    level, known or new. A note in brackets (``high (default)``) and an "and" before the last one do not hide a
+    level: a level read as missing would be lowered."""
     import re
-    return _ordered_levels(word for word in (part.strip() for part in str(cell or "").lower().split(","))
+    text = re.sub(r"\([^)]*\)", " ", str(cell or "").lower())
+    return _ordered_levels(word for word in (part.strip() for part in re.split(r"[,;/]|\band\b|\bor\b", text))
                            if re.fullmatch(_LEVEL_NAME_PATTERN, word))
 
 
@@ -305,10 +313,19 @@ def new_thinking_levels_message(new_levels) -> str:
     return f"🧠 New Gemini thinking {noun} found and added: " + "; ".join(parts)
 
 
+#: What an id may add to a listed one and still be that model: a release tag or date, or the thinking / effort suffix
+#: some routes put on the name. Any other word (``-lite``, ``-image``, ``-ultra`` ...) is another model.
+_SAME_MODEL_SUFFIX = (r"(?:-(?:latest|preview|exp|experimental|customtools|agent|thinking|disabled|minimal|extra|low|"
+                      r"medium|high|\d{2}-\d{2,4}|\d{3,8}))+")
+
+
 def gemini_supported_thinking_levels(model) -> tuple:
     """The thinking levels *model* accepts: the table the model catalog poll read from Google's docs, over the
-    built-in copy of it (exact id, then without ``-latest`` / with ``-preview``, then the longest listed id it
-    extends, e.g. ``gemini-3-pro-preview-11-2025``), else family rules. ``()`` for models that do not use levels."""
+    built-in copy of it (exact id, then without ``-latest`` / with ``-preview``, then the longest listed id it is a
+    release of, e.g. ``gemini-3-pro-preview-11-2025``). For a model in neither nothing is known, so every level
+    (:func:`all_thinking_levels`): the user's choice is offered and sent as it is. ``()`` for models that do not use
+    levels."""
+    import re
     name = _gemini_model_id(model)
     if not uses_gemini_thinking_level(name):
         return ()
@@ -317,31 +334,19 @@ def gemini_supported_thinking_levels(model) -> tuple:
     for key in (name, stripped, stripped + "-preview"):
         if key in table:
             return table[key]
-    prefixes = [key for key in table if stripped.startswith(key + "-")
-                or (key.endswith("-preview") and stripped.startswith(key[:-len("-preview")] + "-"))]
-    if prefixes:
-        return table[max(prefixes, key=len)]
-    # not in the table: the family rules the table follows
-    if name.startswith("gemini-robotics-er-"):
-        return ("minimal", "low", "medium", "high")
-    version = _gemini_version(name) or (4, 0)   # an unlisted unnumbered id follows the newest family
-    if version[0] >= 4:
-        return ("low", "medium", "high", "xhigh") if ("neon" in name or "hydrogen" in name) else ("low", "medium", "high")
-    if "image" in name and "flash-lite" in name:
-        return ("minimal", "high")
-    if "pro" in name and "flash" not in name:
-        return ("low", "high") if version == (3, 0) else ("low", "medium", "high")
-    if version >= (3, 8):
-        return ("low", "medium", "high")
-    return ("minimal", "low", "medium", "high")
+    releases = [key for key in table for base in {key, key[:-len("-preview")] if key.endswith("-preview") else key}
+                if stripped.startswith(base) and re.fullmatch(_SAME_MODEL_SUFFIX, stripped[len(base):])]
+    if releases:
+        return table[max(releases, key=len)]
+    return all_thinking_levels()
 
 
 def gemini_thinking_level(model, level) -> str:
-    """The level to send for *model*: unknown values become ``high``; a level the model does not accept
-    (:func:`gemini_supported_thinking_levels`) becomes the nearest one it does: ``xhigh`` and ``medium`` go up to
-    ``high``, ``minimal`` to ``low`` and ``low`` to ``minimal`` where those exist, else the closest end. Models that
-    do not use levels get the value unchanged. A level the catalog poll found in Google's table (beyond the built-in
-    five) is valid too; a model that does not list it gets its highest level."""
+    """The level to send for *model*: unknown values become ``high``; a level Google's table says the model does not
+    accept (:func:`gemini_supported_thinking_levels`) becomes the nearest one it does: ``xhigh`` and ``medium`` become
+    ``high``, ``minimal`` ``low`` and ``low`` ``minimal`` where those exist, else the closest end. A model the table
+    does not have, and one that does not use levels, gets the value unchanged. A level the catalog poll found in
+    Google's table (beyond the built-in five) is valid too; a model that does not list it gets its highest level."""
     level = str(level or '').strip().lower()
     if level not in all_thinking_levels():
         level = 'high'
