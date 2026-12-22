@@ -6,6 +6,8 @@ import {
   GlossaryNamesDialog,
   NerInstallPrompt,
   NerStatusLine,
+  STOPPED_EARLY,
+  STOPPED_NO_MATCH,
   nerInstallMessage,
   useNerStatus,
 } from "./GlossaryNameCheck";
@@ -173,6 +175,7 @@ describe("Check glossary names in existing output", () => {
       jobState = "done";
       await act(async () => { vi.advanceTimersByTime(800); });
       await waitFor(() => expect(screen.getByText("Walter Argent")).toBeTruthy());
+      expect(screen.queryByText(STOPPED_EARLY)).toBeNull(); // the whole folder was checked
       // fixable rows to review start checked; the reviewed-fixed title row cannot be checked
       const walter = screen.getByLabelText("Fix Walter Argent in response_001.html") as HTMLInputElement;
       const sant = screen.getByLabelText("Fix Sword Sant in response_001.html") as HTMLInputElement;
@@ -194,6 +197,24 @@ describe("Check glossary names in existing output", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("says when the check was stopped early, with or without names found", async () => {
+    // the words of PySide6 and Flet (glossary_name_check.py)
+    expect(STOPPED_EARLY).toBe("The check was stopped early, so not everything in this folder was checked. Run it again for the full list.");
+    expect(STOPPED_NO_MATCH).toBe("No names that differ from the glossary were found before the stop.");
+    let review: GlossaryNameReview = { ...reviewFixture, stopped: true };
+    useWorkspace.setState({ api: { glossaryNameReview: vi.fn(async () => ({ review })) } as unknown as Api, books: [], activeBookPath: "" });
+    const { unmount } = render(<GlossaryNamesDialog initialBookId="b1" onClose={() => undefined} />);
+    await waitFor(() => expect(screen.getByText(STOPPED_EARLY)).toBeTruthy());
+    expect(screen.getByText("Walter Argent")).toBeTruthy(); // what was found can still be applied
+    expect(screen.getByRole("button", { name: "Apply checked (1)" })).toBeTruthy();
+    unmount();
+    review = { ...reviewFixture, stopped: true, files: [] };
+    render(<GlossaryNamesDialog initialBookId="b1" onClose={() => undefined} />);
+    await waitFor(() => expect(screen.getByText(STOPPED_NO_MATCH)).toBeTruthy());
+    expect(screen.getByText(STOPPED_EARLY)).toBeTruthy();
+    expect(screen.queryByText(/Every glossary name in this folder matches/)).toBeNull();
   });
 
   it("says why nothing was checked", async () => {

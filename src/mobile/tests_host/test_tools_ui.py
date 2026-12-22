@@ -1423,6 +1423,71 @@ def test_qa_fix_glossary_names_sheet_reviews_and_fixes_checked_rows(tmp_path, mo
 
 
 @needs_flet
+def test_a_stopped_name_check_keeps_its_findings_and_the_sheet_says_so(tmp_path, monkeypatch):
+    """Stop during chapter 2: the job keeps chapter 1's names, "Review mismatches" opens them and the sheet
+    says the check was stopped early (glossary_name_check.STOPPED_EARLY, as PySide6 and the Rust app)."""
+    import threading
+
+    import glossary_name_check as name_check
+    from glossarion_mobile.job_kinds import glossary_names
+    from glossarion_mobile.services.jobs import JobSnapshot, JobSpec
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.screens.job_detail import JobDetailScreen
+    from glossarion_mobile.ui.tools.qa_glossary_names import GlossaryNameFixSheet
+
+    second, release = threading.Event(), threading.Event()
+
+    class Tagger(_TitleCaseTagger):
+        chapters = 0
+
+        def entities(self, text):
+            Tagger.chapters += 1
+            if Tagger.chapters == 2:
+                second.set()
+                release.wait(60)
+            return super().entities(text)
+
+    _ner_ready(monkeypatch)
+    tagger = Tagger()
+    monkeypatch.setattr(name_check, "resolve_ner", lambda *a, **k: tagger)
+    tb = _tb()
+    out = Path(tool_target(tmp_path, "Names").folder)
+    _name_check_book(out)
+    tj = _load("_glossarion_names_jobs_helpers", "test_jobs.py")
+    service, _backend = tj.make_service(tmp_path / "name-check-jobs")
+    try:
+        ident = service.submit(JobSpec(kind="glossary_names", title="Names", inputs=(str(out),), params={
+            "scope": name_check.settings_from_config({"emergency_glossary_compliance_mode": "all"}), "workers": 1}))
+        assert second.wait(30.0)
+        service.request_stop(ident)
+        assert service.wait_idle(30.0)
+        snap = service.snapshot(ident)
+        assert snap.state is JobState.CANCELLED
+        reviews = JobSnapshot.from_dict(json.loads(json.dumps(snap.to_dict()))).result["glossary_name_reviews"]
+        detail = JobDetailScreen(parse_route(f"/jobs/{ident}"), service=service, review_names=lambda s: None)
+        detail.get_body()
+        assert detail.names_button.visible is True
+    finally:
+        release.set()
+        service.close()
+
+    async def scenario():
+        _conn, session = tb._fake_session("android")
+        ctx = _ctx(session.page, store={})
+        sheet = GlossaryNameFixSheet(ctx, glossary_names.load_reviews(reviews)).show(session.page)
+        assert [row[2] for row in sheet.rows] == ["response_chapter0001.html"] * 2
+        notes = [c.value for c in sheet.results.controls if str(getattr(c, "key", "")).startswith("gn-stopped")]
+        assert notes == [name_check.STOPPED_EARLY]
+        # a check that was not stopped has no note
+        whole = [{**row, "stopped": False} for row in reviews]
+        done = GlossaryNameFixSheet(ctx, glossary_names.load_reviews(whole))
+        done.render()
+        assert not any(str(getattr(c, "key", "")).startswith("gn-stopped") for c in done.results.controls)
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_qa_report_viewer_native_fallback_and_open_in_chapters(tmp_path):
     from glossarion_mobile.ui.router import parse_route
     from glossarion_mobile.ui.tools.qa_report import QaReportScreen

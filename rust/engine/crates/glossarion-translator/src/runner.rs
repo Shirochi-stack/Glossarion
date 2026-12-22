@@ -5820,6 +5820,12 @@ impl JobEngine {
         let workers = gnc::chapter_workers(true, settings.workers, budget, crate::name_check::cores());
         // the dialog asked for this check: a load that failed before is tried again
         let Some(ner) = crate::name_check::resolve_ner(&self.data_dir, workers, &log, cancel, true).await else {
+            if cancel.is_cancelled() {
+                // stopped while the model was downloading: nothing failed
+                empty["stopped"] = true.into();
+                save(&mut empty);
+                return Ok(());
+            }
             let unsupported = crate::name_check::ner_status(&self.data_dir).state == crate::name_check::NER_UNSUPPORTED;
             empty["problem"] =
                 if unsupported { crate::name_check::NO_NER_UNSUPPORTED } else { crate::name_check::NO_NER_FAILED }.into();

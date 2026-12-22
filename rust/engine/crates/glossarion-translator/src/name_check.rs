@@ -1125,6 +1125,7 @@ mod tests {
         assert!(std::fs::read_to_string(&chapters[0].1).unwrap().contains("Walter"));
         assert!(Path::new(review["report"].as_str().unwrap()).is_file());
         assert_eq!(ticks.lock().unwrap().last(), Some(&(2, 2)));
+        assert_eq!(review["stopped"], false);
 
         // "Apply checked" on the saved review: backup, fix, marked fixed
         save_review(dir.path(), &review);
@@ -1156,6 +1157,38 @@ mod tests {
         assert_eq!(review["files"][0]["findings"][0]["status"], gnc::STATUS_REVIEW);
         assert_eq!(std::fs::read_to_string(&chapters[0].1).unwrap(), "<p>Walter Argent drew the blade.</p>");
         assert!(!dir.path().join(gnc::BACKUP_DIR).exists());
+    }
+
+    #[test]
+    fn a_stopped_folder_review_keeps_what_it_found_and_says_so() {
+        let (dir, mut chapters, entries) = walter_book();
+        let third = dir.path().join("response_003.html");
+        std::fs::write(&third, "<p>Walter Argent left.</p>").unwrap();
+        chapters.push(("발터 아르겐트".to_string(), third));
+        std::fs::write(
+            dir.path().join(gnc::HEADERS_FILE),
+            "Chapter 1:\n  Original: 발터 아르겐트\n  Translated: Walter Argent\n",
+        )
+        .unwrap();
+        let tagger = FakeTagger(vec!["Walter Argent", "Valter Argent"]);
+        // Stop is clicked while the first chapter is checked
+        let clicked = std::sync::atomic::AtomicBool::new(false);
+        let review = review_folder(
+            dir.path(),
+            &chapters,
+            &entries,
+            Some(&tagger),
+            "review",
+            1,
+            &|| clicked.load(Ordering::SeqCst),
+            &|_, _| clicked.store(true, Ordering::SeqCst),
+        );
+        assert_eq!(review["stopped"], true);
+        let files: Vec<&str> = review["files"].as_array().unwrap().iter().filter_map(|f| f["file"].as_str()).collect();
+        assert_eq!(files, vec!["response_001.html"]);
+        // the dialog reads the saved review
+        save_review(dir.path(), &review);
+        assert_eq!(load_review(dir.path()).unwrap()["stopped"], true);
     }
 
     #[test]

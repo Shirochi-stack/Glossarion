@@ -17,6 +17,9 @@ import { formatMb } from "../manga/format";
 export const NER_TOGGLE_KEYS = new Set(["glossary_name_check", "qa_scanner_settings.check_glossary_names"]);
 export const QA_NAME_CHECK_KEY = "qa_scanner_settings.check_glossary_names";
 export const CHECK_EXISTING_LABEL = "Check glossary names in existing output…";
+/** After a Stop (glossary_name_check.STOPPED_EARLY / STOPPED_NO_MATCH: PySide6 and Flet say the same). */
+export const STOPPED_EARLY = "The check was stopped early, so not everything in this folder was checked. Run it again for the full list.";
+export const STOPPED_NO_MATCH = "No names that differ from the glossary were found before the stop.";
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -317,6 +320,9 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
             Nothing is changed until you click Apply checked.
           </div>
         )}
+        {review?.stopped && !running && report === null && (
+          <div role="status" className="mt-1.5 text-[12px] font-medium text-warn">{STOPPED_EARLY}</div>
+        )}
         {running && (
           <div className="mt-2.5" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
             <div className="mb-1 text-[12px] text-muted">
@@ -339,7 +345,9 @@ export function GlossaryNamesDialog({ initialBookId, onClose }: { initialBookId:
         ) : review.problem ? (
           <div className="py-8 text-center text-[12.5px] text-muted">{review.problem}</div>
         ) : rows.length === 0 ? (
-          <div className="py-8 text-center text-[12.5px] text-muted">Every glossary name in this folder matches the glossary.</div>
+          <div className="py-8 text-center text-[12.5px] text-muted">
+            {review.stopped ? STOPPED_NO_MATCH : "Every glossary name in this folder matches the glossary."}
+          </div>
         ) : (
           <div className="flex flex-col gap-3">
             {rows.map((file) => (

@@ -1292,6 +1292,10 @@ NO_SOURCES = ("This folder has no translation_progress.json / chapters_full.json
               "chapters cannot be matched to their source chapters, and no translated_headers.txt, "
               "TOC.txt or metadata.json.")
 ALL_MATCH = "Every glossary name in this folder matches the glossary."
+#: the review after a stop (Stop, or a closed progress window), in PySide6, Flet and the Rust app alike
+STOPPED_EARLY = ("The check was stopped early, so not everything in this folder was checked. "
+                 "Run it again for the full list.")
+STOPPED_NO_MATCH = "No names that differ from the glossary were found before the stop."
 NO_NER = "No names were checked: the named-entity model (NER) cannot run here ({status})."
 
 
@@ -1302,6 +1306,12 @@ class FolderReview:
     glossary_path: str = ""
     chapters: list = field(default_factory=list)  # [ChapterResult] with reportable findings
     problem: str = ""  # why nothing could be checked (NO_GLOSSARY / NO_ENTRIES / NO_SOURCES / NO_NER)
+    stopped: bool = False  # the user stopped the check before all of it was done (STOPPED_EARLY)
+
+    @property
+    def nothing_text(self):
+        """What the dialogs say for a folder without a name to review."""
+        return self.problem or (STOPPED_NO_MATCH if self.stopped else ALL_MATCH)
 
 
 def review_folder(folder_path, scope, *, stop=None, ner=None, progress=None, workers=None, settings=None,
@@ -1325,11 +1335,15 @@ def review_folder(folder_path, scope, *, stop=None, ner=None, progress=None, wor
         review.problem = NO_SOURCES
         return review
     if ner is None:
-        review.problem = NO_NER.format(status=ner_status_text())
+        if stop is not None and stop():  # stopped while the model was downloading or loading
+            review.stopped = True
+        else:
+            review.problem = NO_NER.format(status=ner_status_text())
         return review
     review.chapters = scan_folder(folder_path, entries, stop=stop, ner=ner, progress=progress, workers=workers,
                                   selected_files=selected_files, progress_path=progress_path)
-    if has_titles and not (stop is not None and stop()):
+    review.stopped = stop is not None and bool(stop())
+    if has_titles and not review.stopped:
         review.chapters += check_titles(folder_path, entries, ner=ner)
     return review
 

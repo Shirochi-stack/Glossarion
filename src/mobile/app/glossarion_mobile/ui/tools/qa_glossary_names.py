@@ -314,11 +314,15 @@ class GlossaryNameFixSheet:
         for review in self.reviews:
             if len(self.reviews) > 1 or review.problem:
                 controls.append(section_header(os.path.basename(review.folder.rstrip("/\\")) or review.folder))
+            if review.stopped:
+                controls.append(ft.Text(name_check.STOPPED_EARLY, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                        weight=ft.FontWeight.W_600, color=ft.Colors.TERTIARY,
+                                        key=f"gn-stopped-{len(controls)}"))
             if review.problem:
                 controls.append(hint_text(review.problem, key=f"gn-problem-{len(controls)}"))
                 continue
             if not review.chapters:
-                controls.append(hint_text(name_check.ALL_MATCH))
+                controls.append(hint_text(review.nothing_text))
                 continue
             for chapter in review.chapters:
                 chapters += 1
