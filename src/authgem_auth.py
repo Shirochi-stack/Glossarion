@@ -1306,68 +1306,47 @@ def _build_gemini_request_body(
     # ── Thinking / reasoning configuration ──
     # Image models do not take thinking settings (the native route logs them as
     # "thinking not supported"), so an image request skips the thinking block.
-    enable_thinking = os.getenv("ENABLE_GEMINI_THINKING", "1") == "1" and not image_output
-    thinking_budget = int(os.getenv("THINKING_BUDGET", "-1"))
-    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "high").lower()
     stream_thinking = os.getenv("STREAM_THINKING_LOGS", "1") not in ("0", "false")
 
     model_lower = model.lower() if model else ""
     from gemini_policy import (uses_gemini_thinking_level, omit_gemini_legacy_parameters,
-                               gemini_thinking_level, all_thinking_levels)
+                               gemini_request_thinking, gemini_thinking_is_off)
     is_gemini_3 = uses_gemini_thinking_level(model_lower)
 
     if is_gemini_3:
         omit_gemini_legacy_parameters(gen_config, model_lower)
 
-    if thinking_level not in all_thinking_levels():   # incl. a level the catalog poll found in Google's table
-        thinking_level = "high"
-
-    if enable_thinking:
+    if not image_output:
         thinking_config: Dict = {}
 
+        # The settings as the native route sends them, thinking off included
+        thinking_level, thinking_budget = gemini_request_thinking(model_lower)
         if is_gemini_3:
             # Gemini 3: level-based thinking
-            if thinking_budget == 0:
-                if "flash" in model_lower:
-                    thinking_level = "minimal"
-                else:
-                    thinking_level = "low"
-            thinking_level = gemini_thinking_level(model_lower, thinking_level)
             thinking_config["thinkingLevel"] = thinking_level.upper()
-        else:
+        elif thinking_budget >= 0:
             # Gemini 2.5 and earlier: budget-based thinking
-            if thinking_budget == 0:
-                thinking_config["thinkingBudget"] = 0
-            elif thinking_budget > 0:
-                thinking_config["thinkingBudget"] = thinking_budget
             # -1 = dynamic (don't set budget, let model decide)
+            thinking_config["thinkingBudget"] = thinking_budget
 
         # Include thoughts in stream so we can log them in real-time.
-        # SKIP for minimal thinking (or budget=0) — at that level the API
+        # SKIP for minimal thinking (or thinking off) — at that level the API
         # tags the actual output text as thought=True parts, which causes
         # translated content to display under "🧠 Thinking..." instead of
         # as normal text output.
-        _is_minimal = (thinking_level == "minimal") or (thinking_budget == 0)
+        _is_minimal = thinking_level == "minimal" or gemini_thinking_is_off()
         if stream_thinking and not _is_minimal:
             thinking_config["includeThoughts"] = True
 
         if thinking_config:
             gen_config["thinkingConfig"] = thinking_config
-    elif image_output:
+    else:
         gen_config["responseModalities"] = ["TEXT", "IMAGE"]
         image_config = {"imageSize": str(image_output.get("size") or "1K")}
         aspect_ratio = str(image_output.get("aspect_ratio") or "auto")
         if aspect_ratio != "auto":
             image_config["aspectRatio"] = aspect_ratio
         gen_config["imageConfig"] = image_config
-    else:
-        # Thinking explicitly disabled
-        if is_gemini_3:
-            # Gemini 3 can't fully disable thinking; use lowest level
-            lowest = "MINIMAL" if "flash" in model_lower else "LOW"
-            gen_config["thinkingConfig"] = {"thinkingLevel": lowest}
-        else:
-            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
 
     if gen_config:
         body["generationConfig"] = gen_config

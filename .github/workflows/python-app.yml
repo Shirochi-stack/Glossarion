@@ -224,6 +224,7 @@ jobs:
           tests/test_gemini_system_instruction_and_levels.py \
           tests/test_gemini_thinking_levels_poll.py \
           tests/test_multikey_thinking_level.py \
+          tests/test_gemini_thinking_off_routes.py \
           tests/test_gemini_long_decode.py \
           tests/test_webtoon_run_fixes.py \
           tests/test_console_window.py \

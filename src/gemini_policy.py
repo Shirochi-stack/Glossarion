@@ -362,13 +362,39 @@ def gemini_thinking_level(model, level) -> str:
     return supported[-1]
 
 
+def gemini_thinking_is_off() -> bool:
+    """Whether the Gemini thinking settings turn thinking off: the toggle, or a thinking budget of 0."""
+    import os
+    return os.getenv("ENABLE_GEMINI_THINKING", "1") == "0" or os.getenv("THINKING_BUDGET", "-1").strip() == "0"
+
+
 def configured_gemini_thinking_level() -> str:
     """The Gemini thinking level as set (GEMINI_THINKING_LEVEL), before a model's own levels are applied; ``off`` when
     thinking is turned off (a caller that turns it off by asking for ``minimal`` set ``minimal``)."""
     import os
     level = (os.getenv("GEMINI_THINKING_LEVEL", "") or "high").strip().lower()
-    off = os.getenv("ENABLE_GEMINI_THINKING", "1") == "0" or os.getenv("THINKING_BUDGET", "-1").strip() == "0"
-    return "off" if off and level != "minimal" else level
+    return "off" if gemini_thinking_is_off() and level != "minimal" else level
+
+
+def gemini_request_thinking(model) -> tuple:
+    """``(level, budget)`` a request to *model* sends for the Gemini thinking settings, on every route with native
+    requests (Gemini API, Vertex AI, AuthGem). A model that uses levels gets the level, the others the budget (-1 =
+    dynamic). A model that cannot turn thinking off gets the least instead: ``minimal`` for Flash and ``low`` for the
+    others, as far as the model takes them (:func:`gemini_thinking_level`), and a budget of 128 for Gemini 2.5 Pro."""
+    import os
+    name = str(model or "").lower()
+    level = configured_gemini_thinking_level()
+    try:
+        budget = 0 if gemini_thinking_is_off() else int(os.getenv("THINKING_BUDGET", "-1"))
+    except ValueError:
+        budget = -1
+    if uses_gemini_thinking_level(name):
+        if level == "off":
+            level = "minimal" if "flash" in name else "low"
+        return gemini_thinking_level(name, level), -1
+    if budget == 0 and "gemini-2.5-pro" in name:
+        budget = 128
+    return level, budget
 
 
 def supports_native_system_instruction(model, *, image_output=False) -> bool:
