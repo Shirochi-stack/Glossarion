@@ -89,12 +89,12 @@ def test_imports_without_qt_and_parses_as_python_310():
     assert data.count(b"\r\n") in (0, data.count(b"\n")), "mixed line endings"
 
 
-def test_pool_specs_cover_all_twelve_pools():
+def test_pool_specs_cover_every_pool():
     from key_contexts import POOL_CONTEXTS
 
     assert kps.POOL_IDS == ('main', 'fallback', 'glossary', 'glossary_refinement', 'qa_scan', 'metadata',
                             'ai_truncation_detection', 'rolling_summary', 'truncation_retry', 'inpainter', 'tts',
-                            'transcription')
+                            'transcription', 'vision_ocr')
     assert set(kps.POOL_IDS) == set(POOL_CONTEXTS)
     for pool, spec in kps.POOL_SPECS.items():
         for field in ('title', 'label', 'config_key', 'toggle_key', 'description', 'use_envs', 'keys_envs'):
@@ -415,10 +415,10 @@ def load_modules():
         else:
             os.environ["GLOSSARION_HEADLESS_KEY_MANAGER"] = saved
     assert legacy.HAS_GUI == live.HAS_GUI
-    # approved addition 2026-12-22: the Transcription pool, last of the dedicated pools
+    # approved additions 2026-12-22: the Transcription and Vision OCR pools, last of the dedicated pools
     legacy_specs = legacy.MultiAPIKeyDialog._dedicated_pool_specs
     legacy.MultiAPIKeyDialog._dedicated_pool_specs = lambda self: {
-        **legacy_specs(self), 'transcription': kps.dedicated_pool_specs()['transcription']}
+        **legacy_specs(self), **{pool: kps.dedicated_pool_specs()[pool] for pool in ('transcription', 'vision_ocr')}}
     return legacy, live
 
 

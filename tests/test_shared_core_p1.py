@@ -268,13 +268,15 @@ def test_app_paths_is_the_verbatim_translator_gui_block():
 
 
 def _legacy_key_pool_source():
-    """The legacy source with the Transcription pool's in-memory setup (2026-12-22, approved_changes)."""
-    from parity.approved_changes import _transcription_pool
+    """The legacy source with the in-memory setup of the two newer pools (2026-12-22, approved_changes)."""
+    from parity.approved_changes import _transcription_pool, _vision_ocr_pool
 
-    _env, (old, new) = _transcription_pool(12, "self.config")
     text = legacy_source("src/translator_gui.py")
-    assert text.count(old) == 1
-    return text.replace(old, new)
+    for pool in (_transcription_pool, _vision_ocr_pool):
+        _env, (old, new) = pool(12, "self.config")
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    return text
 
 
 def _legacy_key_pool_tries():
@@ -286,7 +288,7 @@ def _legacy_key_pool_tries():
 
 
 #: Statements export_key_pool_env added after the move (2026-11-06): the Image gen/edit and Audio/TTS
-#: pool env, like the other dedicated pools (the in-memory setup already had both pools); 2026-12-22: Transcription.
+#: pool env, like the other dedicated pools (the in-memory setup already had both pools); 2026-12-22: Transcription, Vision OCR.
 KEY_POOL_ENV_ADDED = (
     "os.environ['USE_INPAINTER_KEYS'] = '1' if config.get('use_inpainter_keys', False) else '0'",
     "os.environ['INPAINTER_API_KEYS'] = json.dumps(config.get('inpainter_keys', []))",
@@ -294,6 +296,8 @@ KEY_POOL_ENV_ADDED = (
     "os.environ['TTS_API_KEYS'] = json.dumps(config.get('tts_keys', []))",
     "os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if config.get('use_transcription_keys', False) else '0'",
     "os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps(config.get('transcription_keys', []))",
+    "os.environ['USE_VISION_OCR_KEYS'] = '1' if config.get('use_vision_ocr_keys', False) else '0'",
+    "os.environ['VISION_OCR_API_KEYS'] = json.dumps(config.get('vision_ocr_keys', []))",
 )
 
 
@@ -427,12 +431,13 @@ _POOL_FLAGS = (
     "use_multi_api_keys", "use_fallback_keys", "fallback_key_shuffle", "use_glossary_keys",
     "use_glossary_refinement_keys", "use_metadata_keys", "use_qa_scan_keys",
     "use_ai_truncation_detection_keys", "use_rolling_summary_keys", "use_truncation_retry_keys",
-    "use_inpainter_keys", "use_tts_keys", "use_transcription_keys", "force_key_rotation",
+    "use_inpainter_keys", "use_tts_keys", "use_transcription_keys", "use_vision_ocr_keys",
+    "force_key_rotation",
 )
 _POOL_LISTS = (
     "multi_api_keys", "glossary_keys", "glossary_refinement_keys", "metadata_keys", "qa_scan_keys",
     "ai_truncation_detection_keys", "rolling_summary_keys", "truncation_retry_keys", "inpainter_keys",
-    "tts_keys", "transcription_keys",
+    "tts_keys", "transcription_keys", "vision_ocr_keys",
 )
 _POOL_ENV = (
     "USE_MULTI_KEYS", "USE_FALLBACK_KEYS", "FALLBACK_KEY_SHUFFLE", "USE_GLOSSARY_KEYS",
@@ -477,7 +482,7 @@ def _recording_client_module(calls: list) -> types.ModuleType:
         return classmethod(method)
 
     for pool in ("multi", "glossary", "glossary_refinement", "vision", "rolling_summary",
-                 "truncation_retry", "inpainter", "tts", "transcription"):
+                 "truncation_retry", "inpainter", "tts", "transcription", "vision_ocr"):
         setattr(UnifiedClient, f"set_in_memory_{pool}_keys", _make(f"set_in_memory_{pool}_keys"))
         setattr(UnifiedClient, f"clear_in_memory_{pool}_keys", _make(f"clear_in_memory_{pool}_keys"))
     module.UnifiedClient = UnifiedClient
