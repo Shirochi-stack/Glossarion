@@ -1000,6 +1000,17 @@ pub fn resolve_thinking_params(
     }
 }
 
+/// The provider whose thinking settings a request follows: Gemini on Vertex AI uses the Gemini ones.
+fn thinking_provider<'a>(manifest: &'a glossarion_providers::ProviderManifest, model: &str) -> &'a str {
+    let model = model.to_ascii_lowercase();
+    match manifest.adapter {
+        AdapterKind::Vertex | AdapterKind::AuthGemVertex if model.contains("gemini") && !model.contains("image") => {
+            "gemini"
+        }
+        _ => &manifest.id,
+    }
+}
+
 pub struct DispatchContext<'a> {
     pub config: &'a ConfigStore,
     pub providers: &'a Arc<Mutex<ProviderRegistry>>,
@@ -1476,11 +1487,12 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         if !stage_thinking_disabled {
             // Book title, metadata and TOC requests think a little (Lightweight thinking level)
             // when their "skip thinking" switch is on.
+            let thinking_provider = thinking_provider(&manifest, &model_id);
             let (resolved_eff, resolved_bud) =
                 if crate::request_settings::lightweight_context(ctx.config, ctx.stage, ctx.tag).is_some() {
-                    crate::request_settings::lightweight_thinking(ctx.config, &manifest.id, &model_id)
+                    crate::request_settings::lightweight_thinking(ctx.config, thinking_provider, &model_id)
                 } else {
-                    resolve_thinking_params(ctx.config, &manifest.id)
+                    resolve_thinking_params(ctx.config, thinking_provider)
                 };
             req.reasoning_effort = resolved_eff;
             req.thinking_budget = resolved_bud;
@@ -1742,13 +1754,25 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             .max_tokens
             .map(|m| format!(", max_tok={m}"))
             .unwrap_or_default();
-        let effort_hint = req
-            .reasoning_effort
+        // Gemini: the level or budget the request body carries for this key's model.
+        let gemini_thinking = matches!(
+            manifest.adapter,
+            AdapterKind::Gemini | AdapterKind::AuthGemVertex | AdapterKind::Vertex
+        ) && model_id.to_ascii_lowercase().contains("gemini");
+        let (sent_effort, sent_budget) = if gemini_thinking {
+            let cfg = glossarion_providers::adapter::gemini_thinking_config(&req).unwrap_or_default();
+            (
+                cfg["thinkingLevel"].as_str().map(str::to_ascii_lowercase),
+                cfg["thinkingBudget"].as_i64(),
+            )
+        } else {
+            (req.reasoning_effort.clone(), req.thinking_budget.map(i64::from))
+        };
+        let effort_hint = sent_effort
             .as_deref()
             .map(|e| format!(", effort={e}"))
             .unwrap_or_default();
-        let budget_hint = req
-            .thinking_budget
+        let budget_hint = sent_budget
             .map(|b| format!(", think_budget={b}"))
             .unwrap_or_default();
         let stream_hint = if req.stream {
@@ -1757,13 +1781,13 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             ", stream=off"
         };
 
-        let thinking_label = if let Some(b) = req.thinking_budget {
-            if b > 0 {
-                format!("thinking budget={b}")
-            } else {
-                "thinking disabled".into()
+        let thinking_label = if let Some(b) = sent_budget {
+            match b {
+                0 => "thinking disabled".into(),
+                b if b < 0 => "thinking budget=dynamic".into(),
+                b => format!("thinking budget={b}"),
             }
-        } else if let Some(ref e) = req.reasoning_effort {
+        } else if let Some(ref e) = sent_effort {
             if matches!(e.trim().to_ascii_lowercase().as_str(), "off" | "none" | "") {
                 "thinking disabled".into()
             } else {
@@ -1798,8 +1822,8 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     "user_chars": req.messages.last().map(|m| m.content.chars().count()).unwrap_or(0),
                     "temperature": req.temperature,
                     "max_tokens": req.max_tokens,
-                    "reasoning_effort": req.reasoning_effort,
-                    "thinking_budget": req.thinking_budget,
+                    "reasoning_effort": sent_effort,
+                    "thinking_budget": sent_budget,
                     "endpoint": req.base_url_override.as_deref().unwrap_or(&manifest.base_url),
                 })),
             );
@@ -2647,6 +2671,192 @@ mod tests {
         cfg
     }
 
+    /// A mock Gemini API: `(model, API key, thinkingConfig)` of every request, in arrival order.
+    type GeminiSeen = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    async fn gemini_server() -> (String, GeminiSeen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = GeminiSeen::default();
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = recorded.clone();
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+                    let (head, body) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let header = |name: &str| {
+                            head.lines()
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                                .map(|(_, v)| v.trim().to_string())
+                                .unwrap_or_default()
+                        };
+                        let len: usize = header("content-length").parse().unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            let model = head.split("/models/").nth(1).and_then(|r| r.split(':').next()).unwrap_or("");
+                            break (
+                                (model.to_string(), header("x-goog-api-key")),
+                                serde_json::from_slice::<Value>(&buf[end + 4..end + 4 + len]).unwrap_or_default(),
+                            );
+                        }
+                    };
+                    let thinking = body.pointer("/generationConfig/thinkingConfig").cloned().unwrap_or_default();
+                    seen.lock().unwrap().push((head.0, head.1, thinking));
+                    let text = json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]},
+                        "finishReason": "STOP"}]})
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// Sends one parallel request per entry of `keys` through the real key rotation with the thinking
+    /// level set to `xhigh`: what the server got, sorted, and the "API call in progress" lines.
+    async fn rotate(keys: Vec<Value>) -> (Vec<(String, String, Value)>, Vec<String>) {
+        let (base, seen) = gemini_server().await;
+        let sends = keys.len();
+        let keys: Vec<Value> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut key)| {
+                key["name"] = json!(format!("K{}", i + 1));
+                key["api_key"] = json!(format!("fake-{}", i + 1));
+                key["provider"] = json!("gemini");
+                key
+            })
+            .collect();
+        let cfg = checks_cfg(&[
+            ("model", json!("gemini-helium")),
+            ("thinking_level", json!("xhigh")),
+            ("enable_gemini_thinking", json!(true)),
+            ("use_multi_api_keys", json!(true)),
+            ("multi_api_keys", json!(keys)),
+            ("force_key_rotation", json!(true)),
+            ("rotation_frequency", json!(1)),
+            ("use_main_key_fallback", json!(false)),
+            ("use_fallback_keys", json!(false)),
+            ("enable_streaming", json!(false)),
+            ("delay", json!(0)),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        // Gemini keys ignore custom endpoints: the provider itself points at the mock server.
+        let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+        let mut gemini = registry.get("gemini").unwrap().clone();
+        gemini.base_url = base.clone();
+        registry.save_manifest(gemini).unwrap();
+        for key in &keys {
+            let (manifest, _) = registry.resolve_for_key("gemini", key["model"].as_str().unwrap(), "gemini-helium");
+            assert_eq!(manifest.effective_base_url(), base);
+        }
+        let providers = Arc::new(Mutex::new(registry));
+        let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "gemini-helium");
+        let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
+        let base_req = CompletionRequest {
+            messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: "text".into() }],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let calls = (0..sends).map(|_| {
+            dispatch_completion(DispatchContext {
+                config: &cfg,
+                providers: &providers,
+                rotators: &rotators,
+                default_model_spec: "gemini-helium",
+                base_req: &base_req,
+                max_retries: 1,
+                cancel: &cancel,
+                soft_stop: None,
+                bus: Some(&bus),
+                job_id: "job",
+                book_id: "book",
+                stage: "translate",
+                tag: "ch",
+                chapter_key: "ch",
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+        });
+        for result in futures::future::join_all(calls).await {
+            result.unwrap();
+        }
+        let mut lines = Vec::new();
+        while let Ok(frame) = events.try_recv() {
+            let text = frame.data.to_string();
+            if text.contains("API call in progress") {
+                lines.push(text);
+            }
+        }
+        let mut got = seen.lock().unwrap().clone();
+        got.sort_by(|a, b| a.1.cmp(&b.1));
+        (got, lines)
+    }
+
+    fn levels(got: &[(String, String, Value)]) -> Vec<(String, String, String)> {
+        got.iter()
+            .map(|(m, k, t)| (m.clone(), k.clone(), t["thinkingLevel"].as_str().unwrap_or("").to_string()))
+            .collect()
+    }
+
+    /// Reported: rotating keys, gemini-helium, thinking level xhigh, and requests went out with high.
+    #[tokio::test]
+    async fn every_rotating_gemini_key_sends_the_thinking_level_set_in_settings() {
+        let models = ["gemini-helium", "gemini-4-hydrogen", "gemini-helium", "gemini-4-neon"];
+        let (got, lines) = rotate(models.iter().map(|m| json!({"model": m})).collect()).await;
+        let expected: Vec<(String, String, String)> = models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.to_string(), format!("fake-{}", i + 1), "XHIGH".to_string()))
+            .collect();
+        assert_eq!(levels(&got), expected);
+        assert_eq!(lines.len(), 4);
+        for (i, model) in models.iter().enumerate() {
+            let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
+            assert!(line.contains("reasoning=xhigh") && line.contains(&format!("model={model}")), "{line}");
+        }
+    }
+
+    /// A model that has no xhigh gets the nearest level it has, and the log shows that level.
+    #[tokio::test]
+    async fn the_log_shows_the_level_a_model_without_xhigh_really_gets() {
+        let (got, lines) = rotate(vec![json!({"model": "gemini-helium"}), json!({"model": "gemini-4-argon"})]).await;
+        assert_eq!(levels(&got).iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["XHIGH", "HIGH"]);
+        let argon = lines.iter().find(|l| l.contains("model=gemini-4-argon")).unwrap();
+        assert!(argon.contains("reasoning=high"), "{argon}");
+    }
+
+    /// A key's own level (its effort, or a `thinking_config` custom parameter as PySide6 saves it)
+    /// is sent for that key only.
+    #[tokio::test]
+    async fn a_level_set_on_one_key_wins_for_that_key_only() {
+        let (got, _) = rotate(vec![
+            json!({"model": "gemini-helium"}),
+            json!({"model": "gemini-helium", "reasoning_effort": "low"}),
+            json!({"model": "gemini-helium", "request_parameters": {"thinking_config": {"thinking_level": "medium"}}}),
+        ])
+        .await;
+        let sent = levels(&got);
+        assert_eq!((sent[0].2.as_str(), sent[1].2.as_str()), ("XHIGH", "LOW"));
+        assert_eq!(sent[2].2.to_ascii_lowercase(), "medium");
+    }
+
     #[test]
     fn response_checks_follow_the_settings_like_unified_api_client() {
         // defaults: empty-response heuristic off, missing finish reason allowed, 1000-char refusal limit
@@ -2844,6 +3054,22 @@ mod tests {
             resolve_thinking_params(&cfg, "anthropic"),
             (Some("medium".into()), Some(10_000))
         );
+    }
+
+    #[test]
+    fn gemini_on_vertex_follows_the_gemini_thinking_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::load(dir.path()).unwrap();
+        for (spec, provider) in [
+            ("vertex/gemini-helium", "gemini"),
+            ("authgem-vertex/gemini-helium", "gemini"),
+            ("vertex_ai/claude-sonnet-4@20250514", "vertex"),
+            ("vertex/gemini-3-pro-image-preview", "vertex"),
+            ("gemini-helium", "gemini"),
+        ] {
+            let (manifest, model) = registry.resolve_model(spec);
+            assert_eq!(thinking_provider(manifest, &model), provider, "{spec}");
+        }
     }
 
     #[test]

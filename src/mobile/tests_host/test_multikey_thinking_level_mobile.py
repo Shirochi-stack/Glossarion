@@ -1,0 +1,62 @@
+"""Host tests: a mobile run with rotating API keys sends the thinking level set in Settings on every key.
+
+The desktop report (rotating keys, gemini-helium, thinking level xhigh; the log mixed xhigh and high) on mobile's own
+path: the app's config store -> the job's ``HeadlessOwner`` -> the run's environment and key pool -> the shared API
+client, against the desktop test's mock Gemini server (``tests/test_multikey_thinking_level.py``)."""
+
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+MOBILE_DIR = Path(__file__).resolve().parents[1]
+REPO_DIR = MOBILE_DIR.parents[1]
+for entry in (str(MOBILE_DIR / "app"), str(MOBILE_DIR.parent), str(REPO_DIR / "tests")):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+pytest.importorskip("google.genai")
+
+from test_multikey_thinking_level import (  # noqa: E402,F401  (the fixture runs here too)
+    gemini_server,
+    key,
+    logged,
+    sent_levels,
+    translate_batch,
+)
+
+
+def _run_config(keys):
+    return {"model": keys[0]["model"], "api_key": keys[0]["api_key"], "enable_gemini_thinking": True,
+            "thinking_level": "xhigh", "use_multi_api_keys": True, "multi_api_keys": keys,
+            "force_key_rotation": True, "rotation_frequency": 1}
+
+
+def test_a_mobile_run_sends_the_configured_level_on_every_rotating_key(gemini_server, monkeypatch, tmp_path):
+    import app_paths
+    from headless_owner import HeadlessOwner
+
+    models = ["gemini-helium", "gemini-4-hydrogen", "gemini-helium"]
+    keys = [key(number, model) for number, model in enumerate(models)]
+    monkeypatch.setattr(app_paths, "CONFIG_FILE", str(tmp_path / "config.json"))
+    owner = HeadlessOwner(_run_config(keys), host=types.SimpleNamespace(log=lambda _message: None))
+    env = owner._get_environment_variables(str(tmp_path / "book.epub"), owner.api_key_entry.text())
+    assert (env["GEMINI_THINKING_LEVEL"], env["USE_MULTI_API_KEYS"]) == ("xhigh", "1")
+    for name in ("GEMINI_THINKING_LEVEL", "ENABLE_GEMINI_THINKING", "THINKING_BUDGET", "USE_MULTI_API_KEYS"):
+        monkeypatch.setenv(name, str(env[name]))
+    translate_batch(monkeypatch, owner.config["multi_api_keys"], tmp_path)
+    assert sent_levels(gemini_server) == sorted((model, keys[n]["api_key"], "xhigh") for n, model in enumerate(models))
+    assert logged(gemini_server) == sorted((model, "xhigh") for model in models)
+
+
+def test_the_effort_list_offers_and_shows_xhigh_for_gemini_helium():
+    """The composer's Effort list read the same table: it showed High for a stored xhigh and offered no Extra high."""
+    from glossarion_mobile.services.thinking_effort import effort_control
+
+    stored = {"enable_gemini_thinking": True, "thinking_level": "xhigh", "thinking_budget": -1}
+    control = effort_control("gemini-helium", stored.get)
+    assert control.value == "xhigh"
+    assert [choice.value for choice in control.choices] == ["off", "minimal", "low", "medium", "high", "xhigh"]

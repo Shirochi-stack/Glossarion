@@ -87,6 +87,99 @@ pub fn uses_thinking_level(model: &str) -> bool {
         || gemini_model_id(model).starts_with("gemini-robotics-er-")
 }
 
+/// Older text models that think by a token budget (`_supports_thinking`: Gemini 2.5 and 2.0 Flash Thinking).
+pub fn thinks_by_budget(model: &str) -> bool {
+    let id = gemini_model_id(model);
+    (id.contains("gemini-2.5") || id.contains("gemini-2.0-flash-thinking")) && !id.contains("image")
+}
+
+const THINKING_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+
+/// The thinking levels each model accepts, as `gemini_policy.GEMINI_THINKING_LEVEL_SUPPORT` (Google's
+/// "Controlling thinking" table, checked 2026-12-22). Other models follow the family rules in
+/// [`supported_thinking_levels`].
+const THINKING_LEVEL_SUPPORT: [(&str, &[&str]); 14] = [
+    ("gemini-helium", &["minimal", "low", "medium", "high", "xhigh"]),
+    ("gemini-4-carbon", &["low", "medium", "high"]),
+    ("gemini-4-argon", &["low", "medium", "high"]),
+    ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+    ("gemini-3.8-flash", &["low", "medium", "high"]),
+    ("gemini-3.6-flash", &["minimal", "low", "medium", "high"]),
+    ("gemini-3.5-flash-lite", &["minimal", "low", "medium", "high"]),
+    ("gemini-3.1-pro-preview", &["low", "medium", "high"]),
+    ("gemini-3.1-flash-lite", &["minimal", "low", "medium", "high"]),
+    ("gemini-3.1-flash-lite-image", &["minimal", "high"]),
+    ("gemini-3-flash-preview", &["minimal", "low", "medium", "high"]),
+    ("gemini-3-pro-preview", &["low", "high"]),
+    ("gemini-robotics-er-2-preview", &["minimal", "low", "medium", "high"]),
+];
+
+/// `gemini_supported_thinking_levels`: the levels `model` accepts (exact id, then without `-latest`
+/// / with `-preview`, then the longest listed id it extends), else family rules. Empty for models
+/// that do not use levels.
+pub fn supported_thinking_levels(model: &str) -> &'static [&'static str] {
+    let name = gemini_model_id(model);
+    if !uses_thinking_level(&name) {
+        return &[];
+    }
+    let stripped = name.strip_suffix("-latest").unwrap_or(&name);
+    let listed = |id: &str| THINKING_LEVEL_SUPPORT.iter().find(|(key, _)| *key == id).map(|(_, levels)| *levels);
+    if let Some(levels) =
+        listed(&name).or_else(|| listed(stripped)).or_else(|| listed(&format!("{stripped}-preview")))
+    {
+        return levels;
+    }
+    let extends = |key: &str| stripped.strip_prefix(key).is_some_and(|rest| rest.starts_with('-'));
+    if let Some((_, levels)) = THINKING_LEVEL_SUPPORT
+        .iter()
+        .filter(|(key, _)| extends(key) || key.strip_suffix("-preview").is_some_and(extends))
+        .max_by_key(|(key, _)| key.len())
+    {
+        return levels;
+    }
+    if name.starts_with("gemini-robotics-er-") {
+        return &["minimal", "low", "medium", "high"];
+    }
+    // an unlisted unnumbered id follows the newest family
+    let version = gemini_version(&name).unwrap_or((4, 0));
+    if version.0 >= 4 {
+        return if name.contains("neon") || name.contains("hydrogen") {
+            &["low", "medium", "high", "xhigh"]
+        } else {
+            &["low", "medium", "high"]
+        };
+    }
+    if name.contains("image") && name.contains("flash-lite") {
+        return &["minimal", "high"];
+    }
+    if name.contains("pro") && !name.contains("flash") {
+        return if version == (3, 0) { &["low", "high"] } else { &["low", "medium", "high"] };
+    }
+    if version >= (3, 8) {
+        return &["low", "medium", "high"];
+    }
+    &["minimal", "low", "medium", "high"]
+}
+
+/// `gemini_thinking_level`: the level to send for `model`. An unknown value becomes `high`; a level
+/// the model does not accept becomes the nearest one it does (`xhigh` and `medium` `high`,
+/// `minimal` `low`, `low` `minimal`).
+pub fn thinking_level(model: &str, level: &str) -> &'static str {
+    let level = level.trim().to_ascii_lowercase();
+    let level = THINKING_LEVELS.iter().copied().find(|known| *known == level).unwrap_or("high");
+    let supported = supported_thinking_levels(model);
+    if supported.is_empty() || supported.contains(&level) {
+        return level;
+    }
+    let (nearest, end) = match level {
+        "minimal" => ("low", supported[0]),
+        "low" => ("minimal", supported[0]),
+        _ => ("high", supported[supported.len() - 1]),
+    };
+    if supported.contains(&nearest) { nearest } else { end }
+}
+
 /// `gemini_ignores_sampling`: Gemini 3.5 and later and unnumbered ids ignore temperature, top_p
 /// and top_k; Gemini 3 and 3.1 still use them.
 pub fn ignores_sampling(model: &str) -> bool {
@@ -230,6 +323,27 @@ mod tests {
         assert!(uses_thinking_level("gemini-4-argon") && ignores_sampling("gemini-4-argon"));
         assert!(uses_thinking_level("gemini-3.1-pro-preview") && !ignores_sampling("gemini-3.1-pro-preview"));
         assert!(uses_thinking_level("gemini-robotics-er-2-preview"));
+    }
+
+    #[test]
+    fn thinking_levels_follow_gemini_policy() {
+        for (model, level, sent) in [
+            ("gemini-helium", "xhigh", "xhigh"),
+            ("models/gemini-helium", "minimal", "minimal"),
+            ("gemini-4-hydrogen", "XHIGH", "xhigh"),
+            ("gemini-4-neon-latest", "xhigh", "xhigh"),
+            ("gemini-4-neon", "minimal", "low"),
+            ("gemini-4-argon", "xhigh", "high"),
+            ("gemini-krypton", "xhigh", "high"),
+            ("gemini-3-pro-preview-11-2025", "medium", "high"),
+            ("gemini-3-flash", "xhigh", "high"),
+            ("gemini-3-flash", "minimal", "minimal"),
+            ("gemini-3.1-flash-lite-image", "low", "minimal"),
+            ("gemini-4-argon", "nonsense", "high"),
+        ] {
+            assert_eq!(thinking_level(model, level), sent, "{model} {level}");
+        }
+        assert!(supported_thinking_levels("gemini-2.5-pro").is_empty());
     }
 
     #[test]

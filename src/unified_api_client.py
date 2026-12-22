@@ -182,13 +182,13 @@ try:
     from gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
-                               new_gemini_api_client as _new_gemini_api_client,
+                               new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
                                supports_native_system_instruction, split_system_messages, all_thinking_levels)
 except ImportError:
     from .gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                 gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                 gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
-                                new_gemini_api_client as _new_gemini_api_client,
+                                new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
                                 supports_native_system_instruction, split_system_messages, all_thinking_levels)
 try:
     from multi_api_key_manager import APIKeyPool, APIKeyEntry, RateLimitCache
@@ -17000,8 +17000,9 @@ class UnifiedClient:
             if not project_id:
                 raise ValueError("Project ID not found in credentials file")
             
-            # Parse model name
-            model_name = self.model
+            # Parse model name (this thread's own key's: self.model can be another rotating key's)
+            request_model = self._get_active_request_model()
+            model_name = request_model
             if model_name.startswith('vertex_ai/'):
                 model_name = model_name[10:]  # Remove "vertex_ai/" prefix
             elif model_name.startswith('vertex/'):
@@ -17369,10 +17370,10 @@ class UnifiedClient:
                 _force_vision = getattr(threading.current_thread(), '_force_vision_mode', False)
                 if _force_vision or self._is_vision_input_only_context():
                     enable_image_output = False
-                elif self._is_image_gen_model(self.model):
+                elif self._is_image_gen_model(request_model):
                     enable_image_output = True
                     if not self._is_stop_requested():
-                        print(f"[ImageGen] Image output mode auto-enabled for {self.model}")
+                        print(f"[ImageGen] Image output mode auto-enabled for {request_model}")
                 elif enable_image_output and not self._is_stop_requested():
                     print(f"[ImageGen] Image output mode enabled for {model_name}")
                 
@@ -18994,7 +18995,7 @@ class UnifiedClient:
         # (Skip for authgem, AuthZA, native gemini, Antigravity, vertex/ providers,
         # and all SDK-routed providers — they emit this after their own setup
         # so the "API call in progress" line appears right before the POST.)
-        _model_lower = getattr(self, 'model', '').lower()
+        _model_lower = self._get_active_request_model().lower()
         _is_authgem = _model_lower.startswith('authgem')
         _is_authnd = _model_lower.startswith('authnd')
         _is_autharena = _model_lower.startswith('autharena')
@@ -20699,9 +20700,11 @@ class UnifiedClient:
         elif provider == "openrouter":
             headers['X-Safe-Mode'] = 'false'
 
-    def _build_anthropic_payload(self, formatted_messages: list, temperature: Optional[float], max_tokens: int, anti_dupe_params: dict, system_message: Optional[str] = None) -> dict:
+    def _build_anthropic_payload(self, formatted_messages: list, temperature: Optional[float], max_tokens: int, anti_dupe_params: dict, system_message: Optional[str] = None, model: Optional[str] = None) -> dict:
+        # The thinking settings follow the model of this request; self.model can be another rotating key's
+        request_model = model or self._get_active_request_model()
         data = {
-            "model": self._get_active_request_model(),
+            "model": request_model,
             "messages": formatted_messages,
             "max_tokens": max_tokens,
             **(anti_dupe_params or {})
@@ -20718,15 +20721,15 @@ class UnifiedClient:
                 thinking_blocked = False
                 try:
                     with self.__class__._thinking_unsupported_lock:
-                        if self.model in self.__class__._thinking_unsupported_models:
+                        if request_model in self.__class__._thinking_unsupported_models:
                             thinking_blocked = True
                 except Exception:
                     pass
                 if thinking_blocked:
-                    print(f"🧠 Thinking not supported on {self.model}, skipping")
+                    print(f"🧠 Thinking not supported on {request_model}, skipping")
                     return data
                 
-                model_lower = (self.model or '').lower()
+                model_lower = request_model.lower()
                 force_adaptive = os.getenv('ANTHROPIC_FORCE_ADAPTIVE', '0') == '1'
                 # Models that use adaptive thinking with output_config effort:
                 # every Claude model after 4.6 (adaptive only) plus opus/sonnet 4.6
@@ -20738,7 +20741,7 @@ class UnifiedClient:
                 if not claude_requires_adaptive_thinking(model_lower):
                     try:
                         with self.__class__._adaptive_unsupported_lock:
-                            if self.model in self.__class__._adaptive_unsupported_models:
+                            if request_model in self.__class__._adaptive_unsupported_models:
                                 adaptive_blocked = True
                     except Exception:
                         pass
@@ -20750,7 +20753,7 @@ class UnifiedClient:
                 # - adaptive_blocked: model doesn't support adaptive, fall through to standard
                 use_adaptive = (is_adaptive_model or force_adaptive) and not adaptive_blocked
                 if adaptive_blocked and (is_adaptive_model or force_adaptive):
-                    print(f"🧠 Adaptive thinking not supported on {self.model}, using standard extended thinking")
+                    print(f"🧠 Adaptive thinking not supported on {request_model}, using standard extended thinking")
                 
                 if use_adaptive:
                     data["thinking"] = {"type": "adaptive"}
@@ -21229,17 +21232,17 @@ class UnifiedClient:
         handler = handlers.get(actual_provider)
         
         # Force Native Anthropic Format: route Claude models to native handler
+        native_anthropic_model = self._get_active_request_model()
         if (os.getenv('FORCE_NATIVE_ANTHROPIC', '0') == '1'
-                and hasattr(self, 'model') and self.model
-                and 'claude' in self.model.lower()
+                and 'claude' in native_anthropic_model.lower()
                 and actual_provider != 'anthropic'):
             # Strip provider prefix (e.g. 'eh/') — Anthropic-native endpoint expects bare model name
-            if '/' in self.model and not self.model.startswith('claude'):
-                orig_model = self.model
-                self.model = self.model.split('/', 1)[1]
-                logger.info(f"Force Native Anthropic: routing {orig_model} → {self.model} to Anthropic handler")
+            if '/' in native_anthropic_model and not native_anthropic_model.startswith('claude'):
+                orig_model = native_anthropic_model
+                native_anthropic_model = native_anthropic_model.split('/', 1)[1]
+                logger.info(f"Force Native Anthropic: routing {orig_model} → {native_anthropic_model} to Anthropic handler")
             else:
-                logger.info(f"Force Native Anthropic: routing {self.model} to Anthropic handler")
+                logger.info(f"Force Native Anthropic: routing {native_anthropic_model} to Anthropic handler")
             handler = self._send_anthropic
         
         if not handler:
@@ -21266,8 +21269,8 @@ class UnifiedClient:
         elif actual_provider in ('ollamapull', 'koboldpull'):
             return handler(messages, temperature, max_tokens, response_name)
         elif handler == self._send_anthropic and os.getenv('FORCE_NATIVE_ANTHROPIC', '0') == '1':
-            # Force Native Anthropic: dispatch with Anthropic signature (4 args, no max_completion_tokens)
-            return handler(messages, temperature, max_tokens, response_name)
+            # Force Native Anthropic: dispatch with Anthropic signature (no max_completion_tokens)
+            return handler(messages, temperature, max_tokens, response_name, model_override=native_anthropic_model)
         elif actual_provider == 'nvidia' and os.getenv('USE_NVIDIA_HTTP', '0') == '1':
             # Optional direct HTTP path for NVIDIA NIM if SDK path stalls
             return self._send_nvidia_http(messages, temperature, max_tokens, response_name)
@@ -21926,11 +21929,11 @@ class UnifiedClient:
         base_url = os.getenv("ELECTRONHUB_API_URL", "https://api.electronhub.ai/v1")
         
         # Store original model name for error messages and restoration
-        original_model = self.model
+        original_model = self._get_active_request_model()
         
         # Strip the ElectronHub prefix from the model name
         # This is critical - ElectronHub expects the model name WITHOUT the prefix
-        actual_model = self.model
+        actual_model = original_model
         
         # Define prefixes to strip (in order of likelihood)
         electronhub_prefixes = ['eh/', 'electronhub/', 'electron/']
@@ -22719,11 +22722,10 @@ class UnifiedClient:
         return enabled
 
     def _supports_thinking(self) -> bool:
-        """Check if the current Gemini model supports thinking parameter"""
-        if not self.model:
+        """Check if this thread's Gemini model supports thinking parameter"""
+        model_lower = self._get_active_request_model().lower()
+        if not model_lower:
             return False
-        
-        model_lower = self.model.lower()
         
         # Image generation models don't support thinking parameters
         if 'image' in model_lower:
@@ -23214,9 +23216,7 @@ class UnifiedClient:
             tls = self._get_thread_local_client()
         except Exception:
             tls = None
-        client = getattr(tls, "gemini_client", None) if tls is not None else None
-        if client is None:
-            client = getattr(self, "gemini_client", None)
+        client = self._thread_gemini_client(tls, api_key)
         if client is None:
             if genai is None:
                 raise UnifiedClientError(
@@ -23241,15 +23241,27 @@ class UnifiedClient:
             error_type="validation",
         )
 
+    def _thread_gemini_client(self, tls, api_key: str):
+        """The Gemini SDK client to send this thread's request with (None when there is none yet). With rotating
+        keys ``_setup_client`` can store the client of the key another thread took in the meantime: then this
+        thread gets a client of its own key."""
+        client = getattr(tls, "gemini_client", None) if tls is not None else None
+        if client is None:
+            client = getattr(self, "gemini_client", None)
+        if (client is not None and getattr(self, '_multi_key_mode', False)
+                and not gemini_client_has_key(client, api_key)):
+            client = new_gemini_api_client(api_key)
+            if tls is not None:
+                tls.gemini_client = client
+        return client
+
     def _get_gemini_native_client(self, api_key: str):
         """Reuse the request-local Gemini SDK client for native media calls."""
         try:
             tls = self._get_thread_local_client()
         except Exception:
             tls = None
-        client = getattr(tls, "gemini_client", None) if tls is not None else None
-        if client is None:
-            client = getattr(self, "gemini_client", None)
+        client = self._thread_gemini_client(tls, api_key)
         if client is None:
             if genai is None:
                 raise UnifiedClientError(
@@ -23516,9 +23528,7 @@ class UnifiedClient:
             request_tls = None
         if self._is_local_cancel_requested():
             raise UnifiedClientError("Operation cancelled by caller", error_type="cancelled")
-        request_gemini_client = getattr(request_tls, 'gemini_client', None) if request_tls is not None else None
-        if request_gemini_client is None:
-            request_gemini_client = getattr(self, 'gemini_client', None)
+        request_gemini_client = self._thread_gemini_client(request_tls, request_api_key)
 
         model_for_route = request_model.lower()
         if model_for_route.startswith('vertex/') or '@' in model_for_route:
@@ -23598,12 +23608,12 @@ class UnifiedClient:
             if "flash" in model_lower:
                 thinking_level = "minimal"
                 if not getattr(self.__class__, '_gemini3_flash_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {self.model} does not support disabled thinking; using minimal instead of 0")
+                    print(f"   ⚠️ {request_model} does not support disabled thinking; using minimal instead of 0")
                     self.__class__._gemini3_flash_thinking_alert_shown = True
             else:
                 thinking_level = "low"
                 if not getattr(self.__class__, '_gemini3_pro_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {self.model} does not support disabled thinking; using low instead of 0")
+                    print(f"   ⚠️ {request_model} does not support disabled thinking; using low instead of 0")
                     self.__class__._gemini3_pro_thinking_alert_shown = True
             thinking_budget = -1  # avoid sending 0 budget for Gemini 3
         elif self._is_gemini_3_model() and thinking_budget == 0 and thinking_level == "minimal":
@@ -23625,7 +23635,13 @@ class UnifiedClient:
                 print(f"   ⚠️ {request_model} does not support thinking_level={thinking_level}; using {_supported_level}")
                 setattr(self.__class__, _alert_key, True)
             thinking_level = _supported_level
-        
+
+        # A thinking_config in this key's custom request parameters is sent instead of the setting (native API)
+        key_thinking_config = self._active_request_parameters().get("thinking_config")
+        if not isinstance(key_thinking_config, dict) or use_openai_endpoint or use_grpc_transport:
+            key_thinking_config = {}
+        thinking_level = str(key_thinking_config.get("thinking_level") or thinking_level).lower()
+
         # Check if image output mode is enabled
         enable_image_output = self._image_output_mode_enabled()
         # Force enable for any model whose name indicates image generation
@@ -23811,8 +23827,9 @@ class UnifiedClient:
                     # Call OpenAI-compatible endpoint
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     response = self._send_openai_compatible(
                         messages=messages,
@@ -23963,12 +23980,13 @@ class UnifiedClient:
                             except Exception:
                                 pass
                         try:
-                            self.grpc_gemini_client = GrpcGeminiClient(
+                            _own_grpc_client = GrpcGeminiClient(
                                 api_key=request_api_key,
                                 endpoint=grpc_ep
                             )
+                            self.grpc_gemini_client = _own_grpc_client
                             if request_tls is not None:
-                                request_tls.grpc_gemini_client = self.grpc_gemini_client
+                                request_tls.grpc_gemini_client = _own_grpc_client
                         except Exception as grpc_init_err:
                             print(f"⚠️ gRPC init failed: {grpc_init_err} — falling back to native SDK")
                             use_grpc_transport = False
@@ -23980,14 +23998,15 @@ class UnifiedClient:
                             print("⚠️ [gemini-grpc] Long Decode not applied: the gRPC transport has no "
                                   "continuation token; the answer stops after 65,536 output tokens")
                         import threading as _thr
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     
                     try:
                         if use_streaming:
                             if not self._is_stop_requested():
-                                print(f"🛰️ [gemini-grpc] Stream start (model={self.model})")
+                                print(f"🛰️ [gemini-grpc] Stream start (model={request_model})")
                             grpc_response = grpc_gemini_client.generate_content_stream(
                                 model=request_model,
                                 messages=messages,
@@ -24053,8 +24072,9 @@ class UnifiedClient:
                     # Native Gemini API call
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (f" (thinking level: {thinking_level})" if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     # The system prompt goes as a native system_instruction where the model takes one; the turns
                     # below are then built from the other messages only (Gemma < 4 and image output keep the
@@ -24272,9 +24292,10 @@ class UnifiedClient:
                             )
                         
                         # Create generation config with thinking_config as a parameter
+                        if key_thinking_config:
+                            thinking_config = {"include_thoughts": include_thoughts, **key_thinking_config}
                         generation_config = types.GenerateContentConfig(
-                            thinking_config=thinking_config,
-                            **generation_config_params
+                            **{**generation_config_params, "thinking_config": thinking_config}
                         )
                     else:
                         # Create generation config without thinking_config
@@ -24326,7 +24347,7 @@ class UnifiedClient:
                         provider_finish_reason = None
                         if use_streaming:
                             if not self._is_stop_requested():
-                                print(f"🛰️ [gemini-native] Stream start (model={self.model})")
+                                print(f"🛰️ [gemini-native] Stream start (model={request_model})")
                             stream = request_gemini_client.models.generate_content_stream(
                                 model=request_model,
                                 contents=contents,
@@ -24972,10 +24993,10 @@ class UnifiedClient:
                         base_url_override=None, model_override=None) -> UnifiedResponse:
         """Send request to Anthropic API"""
         max_retries = self._get_max_retries()
-        request_model = model_override or self.model
+        request_model = model_override or self._get_active_request_model()
         
         headers = {
-            "X-API-Key": self.api_key,
+            "X-API-Key": self._get_active_request_api_key(),
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01",
             # Disable response compression so SSE events stream in real-time.
@@ -25012,14 +25033,8 @@ class UnifiedClient:
         if anti_dupe_min_p_params:
             anti_dupe_params = {**anti_dupe_params, **anti_dupe_min_p_params}
         self._log_anti_duplicate_applied(anti_dupe_params, response_name)
-        original_model = self.model
-        if model_override:
-            self.model = request_model
-        try:
-            data = self._build_anthropic_payload(formatted_messages, temperature, max_tokens, anti_dupe_params, system_message)
-        finally:
-            if model_override:
-                self.model = original_model
+        data = self._build_anthropic_payload(formatted_messages, temperature, max_tokens, anti_dupe_params,
+                                             system_message, model=request_model)
         
         # Determine Anthropic API URL in priority order:
         # 1. User-configured ANTHROPIC_BASE_URL (from custom endpoint field)
@@ -28993,14 +29008,14 @@ class UnifiedClient:
                 if endpoint_type != '/chat/completions' and not is_azure_base:
                     return self._send_by_custom_endpoint_type(
                         messages, temperature, max_tokens if not max_completion_tokens else max_completion_tokens,
-                        response_name, endpoint_type, str(base_url).rstrip('/'), str(self.model or ''),
-                        full_model=str(self.model or ''),
+                        response_name, endpoint_type, str(base_url).rstrip('/'), self._get_active_request_model(),
+                        full_model=self._get_active_request_model(),
                     )
             else:
                 base_url = 'https://api.openai.com/v1'
 
         # Detect image-generation model by name OR by ENABLE_IMAGE_OUTPUT_MODE flag
-        _image_in_name = self._is_image_gen_model(self.model or '')
+        _image_in_name = self._is_image_gen_model(self._get_active_request_model())
         _image_flag    = self._image_output_mode_enabled()
         # Don't auto-detect from name if this thread is in vision-only scan mode
         _force_vision = getattr(threading.current_thread(), '_force_vision_mode', False)
@@ -33921,7 +33936,7 @@ class UnifiedClient:
         
         # xAI multi-agent models need the Responses API (/v1/responses)
         # instead of chat completions (/v1/chat/completions)
-        effective_model = self.model
+        effective_model = self._get_active_request_model()
         if provider == 'xai' and 'multi-agent' in effective_model.lower():
             return self._send_xai_responses_api(
                 messages=messages,
@@ -34515,7 +34530,7 @@ class UnifiedClient:
     def _send_anthropic_image(self, messages, image_base64, temperature, max_tokens, response_name,
                               base_url_override=None, model_override=None) -> UnifiedResponse:
         """Send image request to Anthropic API"""
-        request_model = model_override or self.model
+        request_model = model_override or self._get_active_request_model()
         mime_type = "image/jpeg"
         try:
             image_bytes = base64.b64decode(str(image_base64 or "").split(',', 1)[-1], validate=False)
@@ -34525,7 +34540,7 @@ class UnifiedClient:
             pass
 
         headers = {
-            "X-API-Key": self.api_key,
+            "X-API-Key": self._get_active_request_api_key(),
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01"
         }

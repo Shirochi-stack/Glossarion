@@ -181,6 +181,54 @@ const RESERVED_REQUEST_PARAMS: &[&str] = &[
     "authorization",
 ];
 
+/// The names a key's custom request parameters may give the Gemini thinking config.
+const GEMINI_THINKING_PARAMS: [&str; 2] = ["thinking_config", "thinkingConfig"];
+
+/// `generationConfig.thinkingConfig` of a Gemini request: the key's own `thinking_config` custom
+/// parameter when it has one, else the request's thinking level (Gemini 3 and later, as the model
+/// accepts it) or thinking budget (older models). None sends no thinking settings.
+pub fn gemini_thinking_config(req: &CompletionRequest) -> Option<Value> {
+    let mut cfg = Map::new();
+    let own = GEMINI_THINKING_PARAMS
+        .iter()
+        .find_map(|name| req.extra_params.as_ref()?.get(*name)?.as_object())
+        .filter(|own| !own.is_empty());
+    let level = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none"));
+    if let Some(own) = own {
+        for (name, value) in own {
+            let name = match name.as_str() {
+                "thinking_level" => "thinkingLevel",
+                "thinking_budget" => "thinkingBudget",
+                "include_thoughts" => "includeThoughts",
+                other => other,
+            };
+            cfg.insert(name.into(), value.clone());
+        }
+    } else if let (true, Some(level)) = (crate::long_decode::uses_thinking_level(&req.model), level) {
+        // Sending both `thinkingLevel` and `thinkingBudget` is rejected.
+        let level = crate::long_decode::thinking_level(&req.model, level);
+        cfg.insert("thinkingLevel".into(), json!(level.to_ascii_uppercase()));
+    } else if let Some(budget) = req.thinking_budget {
+        cfg.insert("thinkingBudget".into(), json!(budget));
+    } else if level.is_some() && crate::long_decode::thinks_by_budget(&req.model) {
+        // Gemini 2.5 rejects a thinking level: -1 lets the model choose (`thinking_budget` -1).
+        cfg.insert("thinkingBudget".into(), json!(-1));
+    }
+    if cfg.is_empty() {
+        return None;
+    }
+    if !cfg.contains_key("includeThoughts") {
+        // Include Model Reasoning Metadata (`enable_thoughts`) or streamed thinking logs; the
+        // dispatcher passes the result as `gemini_include_thoughts`.
+        cfg.insert("includeThoughts".into(), json!(req.setting("gemini_include_thoughts", "", "1") != "0"));
+    }
+    Some(Value::Object(cfg))
+}
+
 fn merge_extra_params(body: &mut Value, extra: Option<&Map<String, Value>>) {
     let Some(extra_map) = extra else {
         return;
@@ -1827,44 +1875,8 @@ impl GeminiNativeAdapter {
                 gen_cfg["stopSequences"] = json!(stops);
             }
         }
-        let mut think_cfg = Map::new();
-        // Gemini 3 and later, unnumbered ids (gemini-helium) and robotics-er (uses_gemini_thinking_level)
-        let is_gemini_3 = crate::long_decode::uses_thinking_level(&req.model);
-        let level_opt = req
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none"))
-            .map(|s| {
-                if s.eq_ignore_ascii_case("xhigh") {
-                    "HIGH".to_string()
-                } else {
-                    s.to_ascii_uppercase()
-                }
-            });
-        if is_gemini_3 {
-            // Gemini 3 uses `thinkingLevel` (sending both `thinkingLevel` and `thinkingBudget` is rejected).
-            if let Some(level) = level_opt {
-                think_cfg.insert("thinkingLevel".into(), json!(level));
-            } else if let Some(budget) = req.thinking_budget {
-                think_cfg.insert("thinkingBudget".into(), json!(budget));
-            }
-        } else {
-            if let Some(budget) = req.thinking_budget {
-                think_cfg.insert("thinkingBudget".into(), json!(budget));
-            }
-            if let Some(level) = level_opt {
-                if !think_cfg.contains_key("thinkingBudget") {
-                    think_cfg.insert("thinkingLevel".into(), json!(level));
-                }
-            }
-        }
-        if !think_cfg.is_empty() {
-            // Include Model Reasoning Metadata (`enable_thoughts`) or streamed thinking logs; the
-            // dispatcher passes the result as `gemini_include_thoughts`.
-            let include = req.setting("gemini_include_thoughts", "", "1") != "0";
-            think_cfg.insert("includeThoughts".into(), json!(include));
-            gen_cfg["thinkingConfig"] = Value::Object(think_cfg);
+        if let Some(thinking) = gemini_thinking_config(req) {
+            gen_cfg["thinkingConfig"] = thinking;
         }
 
         body["generationConfig"] = gen_cfg;
@@ -1877,6 +1889,10 @@ impl GeminiNativeAdapter {
             body["safetySettings"] = safety;
         }
         merge_extra_params(&mut body, req.extra_params.as_ref());
+        if let Some(obj) = body.as_object_mut() {
+            // a key's own thinking config is in generationConfig (gemini_thinking_config)
+            obj.retain(|k, _| !GEMINI_THINKING_PARAMS.contains(&k.as_str()));
+        }
         body
     }
 }
@@ -2373,6 +2389,18 @@ mod tests {
             .insert("gemini_include_thoughts".into(), "0".into());
         let body = a.build_request_body(&req);
         assert_eq!(body["generationConfig"]["thinkingConfig"]["includeThoughts"], false);
+    }
+
+    #[test]
+    fn a_gemini_2_5_model_gets_a_budget_not_a_level() {
+        let a = GeminiNativeAdapter { manifest: builtin("gemini"), client: shared_http_client() };
+        let mut req = request("gemini-2.5-flash");
+        req.reasoning_effort = Some("xhigh".into());
+        let thinking = a.build_request_body(&req)["generationConfig"]["thinkingConfig"].clone();
+        assert_eq!(thinking, json!({"thinkingBudget": -1, "includeThoughts": true}));
+        req.thinking_budget = Some(2048);
+        let thinking = a.build_request_body(&req)["generationConfig"]["thinkingConfig"].clone();
+        assert_eq!(thinking, json!({"thinkingBudget": 2048, "includeThoughts": true}));
     }
 
     #[test]
