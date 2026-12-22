@@ -128,11 +128,42 @@ async fn get_taxonomy(State(st): State<AppState>, headers: HeaderMap) -> Respons
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    let new_levels = glossarion_providers::gemini_levels::all_levels().split_off(glossarion_providers::gemini_levels::LEVELS.len());
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        glossarion_core::taxonomy::json(),
+        taxonomy_with_levels(&new_levels),
     )
         .into_response()
+}
+
+/// The settings taxonomy, with the thinking levels the poll found in Google's table added to the
+/// Gemini Thinking Effort list (`_add_new_thinking_levels`).
+fn taxonomy_with_levels(new_levels: &[String]) -> std::borrow::Cow<'static, str> {
+    fn add(value: &mut Value, new_levels: &[String]) {
+        match value {
+            Value::Object(map) => {
+                if map.get("key").and_then(Value::as_str) == Some("thinking_level") {
+                    if let Some(choices) = map.get_mut("choices").and_then(Value::as_array_mut) {
+                        choices.extend(new_levels.iter().map(|level| {
+                            json!([level, format!("{}{}", level[..1].to_ascii_uppercase(), &level[1..])])
+                        }));
+                    }
+                }
+                map.values_mut().for_each(|child| add(child, new_levels));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|child| add(child, new_levels)),
+            _ => {}
+        }
+    }
+    let text = glossarion_core::taxonomy::json();
+    if new_levels.is_empty() {
+        return text.into();
+    }
+    let Ok(mut taxonomy) = serde_json::from_str::<Value>(text) else {
+        return text.into();
+    };
+    add(&mut taxonomy, new_levels);
+    taxonomy.to_string().into()
 }
 
 async fn reset_category(
@@ -2840,6 +2871,25 @@ mod review_list_tests {
         assert_eq!(review_sidebar_counts("", &out, &chapters)[1], (3, 2));
     }
 
+    #[test]
+    fn a_new_thinking_level_joins_the_effort_list() {
+        let choices = |text: &str| {
+            let tax: Value = serde_json::from_str(text).unwrap();
+            fn find(value: &Value) -> Option<Value> {
+                if value["key"] == "thinking_level" {
+                    return Some(value["choices"].clone());
+                }
+                match value {
+                    Value::Object(map) => map.values().find_map(find),
+                    Value::Array(items) => items.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            find(&tax).unwrap().as_array().unwrap().iter().map(|c| c[0].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(choices(&taxonomy_with_levels(&[])), glossarion_providers::gemini_levels::LEVELS);
+        assert_eq!(choices(&taxonomy_with_levels(&["ultra".into()])).last().unwrap(), "ultra");
+    }
     #[test]
     fn chapter_numbers_never_go_back_once_positive() {
         assert_eq!(nonreset_chapter_display_numbers(&[0, 0, 1, 2, 1, 2, 10]), vec![0, 0, 1, 2, 3, 4, 10]);

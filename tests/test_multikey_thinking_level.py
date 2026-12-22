@@ -171,6 +171,14 @@ def test_a_model_without_xhigh_is_logged_as_itself(gemini_server, monkeypatch, t
     assert logged(gemini_server) == expected
 
 
+def test_a_model_the_levels_table_does_not_have_is_sent_the_level_that_is_set(gemini_server, monkeypatch, tmp_path):
+    """The next gemini-helium: a new id is not in the table yet, and its levels are not guessed."""
+    models = ["gemini-5-krypton", "gemini-lithium", "gemini-4-carbon"]
+    translate_batch(monkeypatch, [key(n, model) for n, model in enumerate(models)], tmp_path)
+    expected = [("gemini-4-carbon", "high"), ("gemini-5-krypton", "xhigh"), ("gemini-lithium", "xhigh")]
+    assert [(model, level) for model, _key, level in sent_levels(gemini_server)] == expected
+
+
 def test_another_threads_image_model_does_not_drop_the_thinking_level(gemini_server, monkeypatch, tmp_path):
     """Whether a model takes thinking settings was read from the shared model too: with an image model taken last,
     the other keys' requests went out without any level."""

@@ -18,8 +18,9 @@ also for the models that cannot send a "none" effort.
   missing none there? Add it too"). GPT-6 cannot send ``none``: the backend sends ``low``
   (``reasoning_compatibility.normalize_none_effort``).
 * Gemini 3 and later (``gemini_policy.uses_gemini_thinking_level``): Off · Minimal · Low · Medium · High
-  · Extra high, as far as the model takes them (``thinking_level``, ``gemini_supported_thinking_levels``). Gemini 2.x / Gemma: Off · Dynamic · token budgets
-  (``thinking_budget``).
+  · Extra high, as far as Google's table says the model takes them (``thinking_level``,
+  ``gemini_supported_thinking_levels``); all of them for a model the table does not have. Gemini 2.x / Gemma: Off ·
+  Dynamic · token budgets (``thinking_budget``).
 * Claude: adaptive models (``temperature_compatibility.claude_uses_adaptive_thinking``, or Force adaptive
   on) Off · Low ... Max (``anthropic_effort``); older ones Off · token budgets
   (``anthropic_thinking_budget``); both behind ``enable_anthropic_thinking``.
@@ -53,7 +54,7 @@ NO_THINKING_PROVIDERS = frozenset({"deepl", "google-translate", "google-translat
 LEVEL_LABELS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high",
                 "max": "Max"}
 GPT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
-GEMINI_LEVELS = ("minimal", "low", "medium", "high")
+GEMINI_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
 ANTHROPIC_LEVELS = ("low", "medium", "high", "xhigh", "max")
 DEEPSEEK_LEVELS = ("low", "high", "max")
 #: token budgets offered for budget-based models (a stored budget that is none of them is listed too)
@@ -158,10 +159,9 @@ def _gemini(model: str, effective: Callable[[str], Any]) -> EffortControl:
             from gemini_policy import gemini_supported_thinking_levels, gemini_thinking_level
             levels = tuple(gemini_supported_thinking_levels(name)) or GEMINI_LEVELS
             mapped = gemini_thinking_level(name, level)
-        except Exception:
-            pro = "pro" in name and "flash" not in name
-            levels = GEMINI_LEVELS[1:] if pro else GEMINI_LEVELS
-            mapped = level if level in levels else ("low" if level == "minimal" else "high")
+        except Exception:      # no table to read: every level, as for a model it does not have
+            levels = GEMINI_LEVELS
+            mapped = level if level in levels else "high"
         if not enabled:
             value = "off"
         else:
