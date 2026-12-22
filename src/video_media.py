@@ -896,13 +896,39 @@ class FfmpegBackend(MediaBackend):
         return command.dropped
 
 
+class _AvDecoder:
+    """Decodes the packets of a track and skips damaged ones, as the ffmpeg program does: None for such a packet.
+    FFmpeg's decoders have many error codes for damaged data, not only "invalid data"."""
+
+    def __init__(self, decode: Callable[[Any], Any]):
+        self._decode, self._worked, self._error = decode, False, None
+
+    def __call__(self, packet: Any) -> Any:
+        import av
+        try:
+            made = self._decode(packet)
+        except av.FFmpegError as exc:
+            if isinstance(exc, (EOFError, BlockingIOError)):   # about the call, not about the data
+                raise
+            self._error = exc
+            return None
+        self._worked = self._worked or bool(made)
+        return made
+
+    def check(self) -> None:
+        """At the end of the track: its last error when nothing at all could be decoded."""
+        if self._error is not None and not self._worked:
+            raise self._error
+
+
 @dataclass
 class _AvRoute:
     """Where the packets of an input track go: ``out`` is the output track; ``encode`` turns a packet into the
-    packets to write (None: written as they are)."""
+    packets to write (None: written as they are), with ``decoder``."""
 
     out: Any
     encode: Optional[Callable[[Any], Iterable[Any]]] = None
+    decoder: Optional[_AvDecoder] = None
     last: Optional[int] = None
     started: bool = False
 
@@ -1034,6 +1060,7 @@ class AvBackend(MediaBackend):
     def _text(self, target: Any, stream: Any, encoder: str) -> _AvRoute:
         """A text track in another format."""
         decoder = stream.codec_context
+        decode = _AvDecoder(decoder.decode2)
         decoder.open(strict=False)
         out = target.add_stream(encoder)
         out.codec_context.subtitle_header = decoder.subtitle_header
@@ -1041,8 +1068,8 @@ class AvBackend(MediaBackend):
         out.disposition = stream.disposition
 
         def encode(packet: Any) -> Iterable[Any]:
-            lines = decoder.decode2(packet)
-            if lines is None or not len(lines):
+            lines = decode(packet)
+            if not lines:
                 return
             made = out.codec_context.encode_subtitle(lines)
             made.time_base = packet.time_base
@@ -1050,24 +1077,26 @@ class AvBackend(MediaBackend):
             made.duration = packet.duration or 0
             yield made
 
-        return _AvRoute(out, encode)
+        return _AvRoute(out, encode, decode)
 
     def _pcm(self, target: Any, stream: Any, encoder: str) -> _AvRoute:
-        import av
+        decode = _AvDecoder(stream.codec_context.decode)
         out = target.add_stream(encoder, rate=stream.codec_context.sample_rate)
         out.codec_context.layout = stream.codec_context.layout
         out.metadata.update({k: v for k, v in stream.metadata.items() if k.lower() != "encoder"})
         out.disposition = stream.disposition
 
         def encode(packet: Any) -> Iterable[Any]:
-            try:
-                frames = stream.codec_context.decode(packet)
-            except av.error.InvalidDataError:
-                return   # a damaged piece; the rest is read
-            for frame in frames:
+            for frame in decode(packet) or ():
                 yield from out.codec_context.encode(frame)
 
-        return _AvRoute(out, encode)
+        return _AvRoute(out, encode, decode)
+
+    @staticmethod
+    def _check(*routes: _AvRoute) -> None:
+        for route in routes:
+            if route.decoder is not None:
+                route.decoder.check()
 
     @staticmethod
     def _write(target: Any, route: _AvRoute, packet: Any) -> None:
@@ -1100,15 +1129,16 @@ class AvBackend(MediaBackend):
             target.start_encoding()
             for packet in self._packets(source, [track], cancel):
                 self._write(target, route, packet)
+            self._check(route)
 
     def extract_pictures(self, info: MediaInfo, stream: Stream, folder: str,
                          cancel: Any = None) -> List[Tuple[int, int, int]]:
         frames, images = [], {}
         with self._errors(info.path), self._open(info.path) as source:
             track = self._track(source, stream)
-            decoder, base = track.codec_context, track.time_base
+            decode, base = _AvDecoder(track.codec_context.decode2), track.time_base
             for packet in self._packets(source, [track], cancel, as_stored=True):
-                shown = decoder.decode2(packet)
+                shown = decode(packet)
                 if shown is None:
                     continue
                 # libavcodec gives microseconds; without a time in the packet there is none to use
@@ -1122,6 +1152,7 @@ class AvBackend(MediaBackend):
                     late = shown.start_display_time
                     number = (int(at * 1000 + 0.5) if at >= 0 else 0) + (late if late < _FOREVER else 0)
                     image.save(os.path.join(folder, f"{number}.png"), compress_level=1)
+            decode.check()
         return picture_times(frames, info.start, info.duration)
 
     def extract_audio(self, path: str, stream: Stream, out: str, cancel: Any = None) -> None:
@@ -1132,6 +1163,7 @@ class AvBackend(MediaBackend):
             target.setsampwidth(2)
             target.setframerate(SAMPLE_RATE)
             graph, shape, written, begun = None, None, 0, 0
+            decode = _AvDecoder(track.codec_context.decode)
 
             def drain() -> None:
                 nonlocal written
@@ -1145,11 +1177,9 @@ class AvBackend(MediaBackend):
 
             def frames() -> Iterable[Any]:
                 for packet in self._packets(source, [track], cancel):
-                    try:
-                        yield from track.codec_context.decode(packet)
-                    except av.error.InvalidDataError:
-                        continue   # a damaged piece; the rest is read
-                yield from track.codec_context.decode(None)
+                    yield from decode(packet) or ()
+                yield from decode(None) or ()
+                decode.check()
 
             for frame in frames():
                 now = (frame.format.name, frame.layout.name, frame.sample_rate, frame.time_base)
@@ -1248,8 +1278,10 @@ class AvBackend(MediaBackend):
                         with self._errors(path):
                             for packet in self._packets(opened, [read], cancel):
                                 self._write(target, route, packet)
+                            self._check(route)
                     for packet in self._packets(source, [source.streams[i] for i in routes], cancel):
                         self._write(target, routes[packet.stream_index], packet)
+                    self._check(*routes.values())
                 finally:
                     for file in files:
                         file[1].close()

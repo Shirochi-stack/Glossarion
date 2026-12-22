@@ -109,12 +109,18 @@ def _check_memory(path: str) -> None:
                            "Transcription Keys.")
 
 
-def unload() -> None:
-    """Free the model's memory; the next transcription loads it again."""
-    with _lock:
+def unload(wait: bool = True) -> bool:
+    """Free the model's memory; the next transcription loads it again. A part that is being transcribed is waited for
+    (minutes); without ``wait`` the answer is False then and nothing is freed."""
+    if not _lock.acquire(blocking=wait):
+        return False
+    try:
         context, _loaded["context"], _loaded["path"] = _loaded["context"], None, ""
         if context is not None:
             _loaded["binding"].whisper_free(context)
+        return True
+    finally:
+        _lock.release()
 
 
 def _load(path: str) -> Any:

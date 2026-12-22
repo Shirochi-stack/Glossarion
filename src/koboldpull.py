@@ -476,11 +476,13 @@ def stt_models() -> list[dict[str, Any]]:
 
 
 def delete_stt_model(model: str) -> bool:
-    """Remove a downloaded Whisper model; False when it was not there."""
+    """Remove a downloaded Whisper model; False when it was not there. Refused while Whisper is transcribing here: a
+    part takes minutes, and the next one would ask for the download again."""
     repo, file, _quant = parse_model(model)
     if on_device():
         import whisper_on_device
-        whisper_on_device.unload()
+        if not whisper_on_device.unload(wait=False):
+            raise KoboldPullError("Whisper is transcribing on this device. Stop the run first, then delete the file.")
     path = _model_path(repo, file)
     if not file or not path.is_file():
         return False

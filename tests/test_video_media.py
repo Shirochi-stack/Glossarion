@@ -643,6 +643,84 @@ def test_real_pictures_that_start_later_than_their_packets(engine, ff, tmp_path)
     assert all(os.path.isfile(p.path) for p in pictures)
 
 
+def damage(ff, path, kind, numbers, change):
+    """Rewrites the packets ``numbers`` of an MKV's first ``kind`` track with ``change(payload)``."""
+    _code, out, _err = vm._run([ff.tool("ffprobe"), "-v", "error", "-select_streams", f"{kind}:0", "-show_packets", "-of",
+                                "json", str(path)])
+    packets, data = json.loads(out)["packets"], bytearray(Path(path).read_bytes())
+    for number in numbers:
+        start, size = int(packets[number]["pos"]) + 4, int(packets[number]["size"])   # after the block's own header
+        made = change(bytes(data[start:start + size]))
+        assert len(made) == size
+        data[start:start + size] = made
+    Path(path).write_bytes(data)
+
+
+@pytest.mark.parametrize("codec, args, place", [
+    ("aac", ["aac"], None), ("ac3", ["ac3"], 4), ("eac3", ["eac3"], 3), ("dts", ["dca", "-strict", "-2"], 4)])
+def test_real_damaged_audio_is_skipped(engine, ff, tmp_path, codec, args, place):
+    """FFmpeg's decoders answer damaged packets with many codes (AAC: a bitstream error, AC3: a parser's, DTS: "not
+    implemented"). The rest of the track is read; only a track without any sound in it is an error."""
+    path = tmp_path / "in.mkv"
+    ff._ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-ar", "48000", "-ac", "2", "-c:a", *args, str(path)],
+               "test")
+
+    def spoil(payload):
+        return b"\xff" * len(payload) if place is None else payload[:place] + b"\x00" + payload[place + 1:]
+
+    damage(ff, path, "a", range(20, 24), spoil)
+    info = vm.probe(str(path))
+    assert [s.codec for s in info.audio] == [codec]
+    assert abs(vm.wav_seconds(vm.extract_audio(info, str(tmp_path / "a.wav"))) - 6) < 0.2
+
+
+def test_real_track_that_is_all_damaged_is_an_error(engine, ff, tmp_path):
+    path = tmp_path / "in.mkv"
+    ff._ffmpeg(["-f", "lavfi", "-i", "sine=duration=2", "-c:a", "flac", str(path)], "test")
+    count = len(json.loads(vm._run([ff.tool("ffprobe"), "-v", "error", "-show_packets", "-of", "json", str(path)])[1])[
+        "packets"])
+    damage(ff, path, "a", range(count), lambda payload: b"\x00" * len(payload))
+    with pytest.raises(vm.MediaError, match="in.mkv"):
+        vm.extract_audio(vm.probe(str(path)), str(tmp_path / "a.wav"))
+    assert os.listdir(tmp_path) == ["in.mkv"]
+
+
+def test_real_damaged_subtitles_are_skipped(engine, ff, tmp_path, monkeypatch):
+    """One damaged packet in a DVB track and in an MP4's text track: the other pictures and lines come out."""
+    import pgs_subtitles as pgs
+    from PIL import Image
+    if engine.name == "PyAV":
+        from av.subtitles.subtitle import BitmapSubtitle
+        if not hasattr(BitmapSubtitle, "palette"):   # PyAV as published: any picture will do here
+            monkeypatch.setattr(vm, "_drawn", lambda rects: Image.new("RGBA", (9, 9), "red") if rects else None)
+    at = lambda name: str(tmp_path / name)
+    pgs.write_sup(at("a.sup"), [(1.0 + 2 * n, 2.0 + 2 * n, 860, 900, pgs.box(200 + 20 * n, 40, 1)) for n in range(4)])
+    run = lambda *args: ff._ffmpeg(list(args), "test")
+    run("-f", "lavfi", "-i", "color=s=1920x1080:d=10:r=5", "-copyts", "-i", at("a.sup"), "-map", "0:v", "-map", "1:s",
+        "-c:v", "mpeg2video", "-c:s", "copy", at("disc.mkv"))
+    run("-fix_sub_duration", "-i", at("disc.mkv"), "-map", "0", "-c", "copy", "-c:s", "dvbsub", at("tv.mkv"))
+    damage(ff, at("tv.mkv"), "s", [2], lambda payload: b"\x00" * len(payload))   # shown, hidden, shown (this one), ...
+    info = vm.probe(at("tv.mkv"))
+    pictures = vm.extract_pictures(info, info.subtitles[0], at("pictures"))
+    assert [round(picture.start / 1000) for picture in pictures] == [1, 5, 7]
+
+    (tmp_path / "a.srt").write_text("".join(f"{n}\n00:00:0{n},000 --> 00:00:0{n},900\nLine {n}\n\n" for n in range(1, 5)))
+    run("-f", "lavfi", "-i", "color=s=64x64:d=6:r=5", "-i", at("a.srt"), "-c:v", "mpeg4", "-c:s", "mov_text", at("in.mp4"))
+    shown = json.loads(vm._run([ff.tool("ffprobe"), "-v", "error", "-select_streams", "s:0", "-show_packets", "-of", "json",
+                                at("in.mp4")])[1])["packets"]
+    sizes = b"".join(int(packet["size"]).to_bytes(4, "big") for packet in shown)
+    line = next(number for number, packet in enumerate(shown) if int(packet["size"]) > 2)   # the others are pauses
+    data = Path(at("in.mp4")).read_bytes()
+    assert data.count(sizes) == 1
+    cut = sizes[:4 * line] + (1).to_bytes(4, "big") + sizes[4 * line + 4:]   # one byte is no text sample
+    Path(at("in.mp4")).write_bytes(data.replace(sizes, cut))
+    info = vm.probe(at("in.mp4"))
+    read = lambda info: Path(vm.extract_subtitle(info, info.subtitles[0], at("back"))).read_text("utf-8")
+    assert re.findall(r"Line \d", read(info)) == ["Line 2", "Line 3", "Line 4"]
+    made = vm.probe(vm.mux(info, [], at("out.mkv"), "mkv"))
+    assert re.findall(r"Line \d", read(made)) == ["Line 2", "Line 3", "Line 4"]
+
+
 def test_real_audio_and_silences(engine, media, tmp_path):
     info = vm.probe(str(media / "in.mkv"))
     wav = vm.extract_audio(info, str(tmp_path / "a.wav"))

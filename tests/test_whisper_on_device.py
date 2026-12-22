@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import types
 import wave
 from pathlib import Path
@@ -184,6 +185,24 @@ def test_the_model_is_downloaded_after_asking_and_can_be_deleted(phone, speech, 
     rows = {row["name"]: row for row in kp.stt_models()}
     assert list(rows)[0] == "whisper-tiny" and rows["whisper-small"]["downloaded"]
     assert not rows["whisper-tiny"]["downloaded"]
+    # not while a part is being transcribed: refused at once, the model stays loaded and its file stays
+    refused, run = [], phone.engine.whisper_full
+
+    def delete():
+        try:
+            kp.delete_stt_model(tc.PHONE_MODEL)
+        except kp.KoboldPullError as exc:
+            refused.append(str(exc))
+
+    def whisper_full(*args):
+        press = threading.Thread(target=delete, daemon=True)
+        press.start()
+        press.join(10)
+        return run(*args)
+
+    phone.engine.whisper_full = whisper_full
+    assert kp.transcribe_here(tc.PHONE_MODEL, speech)["segments"] and len(refused) == 1 and "Stop the run" in refused[0]
+    assert not phone.engine.freed and len(phone.downloads) == 1
     assert kp.delete_stt_model(tc.PHONE_MODEL) and phone.engine.freed and not kp.delete_stt_model(tc.PHONE_MODEL)
     monkeypatch.setattr(kp, "plan", lambda model, kind: {"model": "model.gguf", "companion": None, "downloads": []})
     with pytest.raises(kp.KoboldPullError, match="Only Whisper .bin models.*whisper-small"):

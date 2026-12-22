@@ -1369,7 +1369,26 @@ def test_transcription_keys_on_a_phone_choose_the_whisper_model(tmp_path, monkey
             control=types.SimpleNamespace(value="koboldpull/whisper-base")))
         assert store.get("transcription_keys")[0]["model"] == "koboldpull/whisper-base"
         assert screen.whisper_picker.options[1].text == "whisper-base · 60 MB ✓" and screen.whisper_delete.visible
-        screen.whisper_delete.on_click(None)
+        # while Whisper transcribes a part (minutes) the press answers at once, the page stays usable and the file stays
+        working, done = threading.Event(), threading.Event()
+
+        def part():
+            with whisper_on_device._lock:
+                working.set()
+                done.wait(30)
+
+        thread = threading.Thread(target=part, daemon=True)
+        thread.start()
+        try:
+            assert working.wait(10)
+            pressed = screen.whisper_delete.on_click(None)   # returns without waiting for the part
+            await asyncio.wait_for(pressed, 10)
+            assert thread.is_alive() and path.exists() and screen.whisper_delete.visible
+            assert "Stop the run first" in notes[-1]
+        finally:
+            done.set()
+            thread.join(10)
+        await screen.whisper_delete.on_click(None)
         assert not path.exists() and not screen.whisper_delete.visible and "whisper-base is deleted" in notes[-1]
         # with the address of the PC's KoboldCpp it is that one's entry again
         monkeypatch.setenv("KOBOLDPULL_BASE_URL", "http://192.168.1.10:5001")

@@ -1547,14 +1547,18 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             options=[ft.DropdownOption(key=model, text=text) for model, text in options], on_select=choose)
         self.whisper_delete = ft.TextButton(
             content="Delete its file", icon=ft.Icons.DELETE_OUTLINE, key="transcription-whisper-delete",
-            visible=bool(models.get(current, {}).get("downloaded")), on_click=lambda e: self._delete_whisper(current))
+            visible=bool(models.get(current, {}).get("downloaded")),
+            on_click=lambda e: self.spawn(self._delete_whisper(current)))
         return [self.whisper_picker, self.whisper_delete]
 
-    def _delete_whisper(self, model: str) -> None:
+    async def _delete_whisper(self, model: str) -> None:
         import koboldpull
 
         try:
-            deleted = koboldpull.delete_stt_model(model)
+            deleted = await self.io(koboldpull.delete_stt_model, model)
+        except koboldpull.KoboldPullError as exc:   # Whisper is working with it
+            self.say(str(exc))
+            return
         except OSError as exc:
             self.say(f"The file could not be deleted: {exc}")
             return
