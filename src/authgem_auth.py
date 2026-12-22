@@ -2158,6 +2158,13 @@ def web_thinking_level() -> str:
     return level if level in _GEMINI_WEB_THINKING_CODES else "high"
 
 
+def _thinking_level_note(sent) -> str:
+    """``, lowered from xhigh`` when the level *sent* is not the one that is set, else ``''`` (for the log)."""
+    from gemini_policy import configured_gemini_thinking_level
+    from reasoning_compatibility import effort_change_note
+    return effort_change_note(configured_gemini_thinking_level(), sent)
+
+
 def _web_generate(page: _WebPage, prompt, images, model_id, timeout, _log, thinking: str = "high",
                   expect: str = "", on_served=None) -> _WebAnswer:
     """One StreamGenerate request. ``expect``, ``on_served``: see ``_WebAnswer``."""
@@ -2211,10 +2218,11 @@ def send_chat_completion_web(
         models = _web_models(page)
         name, model_id, label = _resolve_web_model(models, model)
         thinking = web_thinking_level()
+        level_text = f"{thinking.capitalize()}{_thinking_level_note(thinking)}"
         if name == DEFAULT_WEB_MODEL:
-            _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()} (when Auto picks a thinking model)")
+            _log(f"🧠 AuthGem: {label} · thinking level {level_text} (when Auto picks a thinking model)")
         else:
-            _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()}")
+            _log(f"🧠 AuthGem: {label} · thinking level {level_text}")
 
         def _served(served_id: str, served_label: str) -> None:
             served_model["model"] = served_web_model(models, served_id, served_label)
@@ -2632,7 +2640,7 @@ def _stream_gemini_common(
     _think_suffix = ""
     try:
         if "thinkingLevel" in _tc:
-            _think_suffix = f" (thinking level: {_tc['thinkingLevel']})"
+            _think_suffix = f" (thinking level: {_tc['thinkingLevel']}{_thinking_level_note(_tc['thinkingLevel'])})"
         elif "thinkingBudget" in _tc:
             _b = _tc["thinkingBudget"]
             if _b == 0:

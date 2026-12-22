@@ -24,6 +24,7 @@ from test_multikey_thinking_level import (  # noqa: E402,F401  (the fixture runs
     gemini_server,
     key,
     logged,
+    logged_notes,
     sent_levels,
     translate_batch,
 )
@@ -35,11 +36,10 @@ def _run_config(keys):
             "force_key_rotation": True, "rotation_frequency": 1}
 
 
-def test_a_mobile_run_sends_the_configured_level_on_every_rotating_key(gemini_server, monkeypatch, tmp_path):
+def _mobile_run(models, monkeypatch, tmp_path):
     import app_paths
     from headless_owner import HeadlessOwner
 
-    models = ["gemini-helium", "gemini-4-hydrogen", "gemini-helium"]
     keys = [key(number, model) for number, model in enumerate(models)]
     monkeypatch.setattr(app_paths, "CONFIG_FILE", str(tmp_path / "config.json"))
     owner = HeadlessOwner(_run_config(keys), host=types.SimpleNamespace(log=lambda _message: None))
@@ -48,8 +48,20 @@ def test_a_mobile_run_sends_the_configured_level_on_every_rotating_key(gemini_se
     for name in ("GEMINI_THINKING_LEVEL", "ENABLE_GEMINI_THINKING", "THINKING_BUDGET", "USE_MULTI_API_KEYS"):
         monkeypatch.setenv(name, str(env[name]))
     translate_batch(monkeypatch, owner.config["multi_api_keys"], tmp_path)
+    return keys
+
+
+def test_a_mobile_run_sends_the_configured_level_on_every_rotating_key(gemini_server, monkeypatch, tmp_path):
+    models = ["gemini-helium", "gemini-4-hydrogen", "gemini-helium"]
+    keys = _mobile_run(models, monkeypatch, tmp_path)
     assert sent_levels(gemini_server) == sorted((model, keys[n]["api_key"], "xhigh") for n, model in enumerate(models))
     assert logged(gemini_server) == sorted((model, "xhigh") for model in models)
+
+
+def test_a_mobile_runs_log_names_the_level_a_request_was_lowered_from(gemini_server, monkeypatch, tmp_path):
+    _mobile_run(["gemini-4-argon", "gemini-helium", "gemini-4-argon"], monkeypatch, tmp_path)
+    assert logged(gemini_server) == [("gemini-4-argon", "high")] * 2 + [("gemini-helium", "xhigh")]
+    assert logged_notes(gemini_server) == [("gemini-4-argon", ", lowered from xhigh")] * 2 + [("gemini-helium", "")]
 
 
 def test_the_effort_list_offers_and_shows_xhigh_for_gemini_helium():

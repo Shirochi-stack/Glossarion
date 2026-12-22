@@ -357,6 +357,15 @@ def gemini_thinking_level(model, level) -> str:
     return supported[-1]
 
 
+def configured_gemini_thinking_level() -> str:
+    """The Gemini thinking level as set (GEMINI_THINKING_LEVEL), before a model's own levels are applied; ``off`` when
+    thinking is turned off (a caller that turns it off by asking for ``minimal`` set ``minimal``)."""
+    import os
+    level = (os.getenv("GEMINI_THINKING_LEVEL", "") or "high").strip().lower()
+    off = os.getenv("ENABLE_GEMINI_THINKING", "1") == "0" or os.getenv("THINKING_BUDGET", "-1").strip() == "0"
+    return "off" if off and level != "minimal" else level
+
+
 def supports_native_system_instruction(model, *, image_output=False) -> bool:
     """True when a request to *model* can carry the system prompt as a native ``system_instruction``. Gemma before 4
     rejects it, and so do image-generation models and image-output requests (developer instructions are not enabled

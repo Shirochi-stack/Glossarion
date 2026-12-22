@@ -27,7 +27,7 @@ pytest.importorskip("google.genai")
 
 FAKE_KEYS = ["AIzaFAKE-rotation-key-%02d-000000000000000" % n for n in range(1, 5)]
 IN_PROGRESS = re.compile(r"\[(?P<thread>[^\]]+)\] API call in progress \(model=(?P<model>[^)]+)\) "
-                         r"\(thinking level: (?P<level>\w+)\)")
+                         r"\(thinking level: (?P<level>\w+)(?P<note>, [^)]*)?\)")
 
 
 class MockGemini(BaseHTTPRequestHandler):
@@ -144,6 +144,11 @@ def sent_levels(server):
                   for request in server.seen)
 
 
+def logged_notes(server):
+    """What every request's line says after the level it sends ("" when that is the level that is set)."""
+    return sorted((match["model"], match["note"] or "") for match in IN_PROGRESS.finditer("\n".join(server.log)))
+
+
 def logged(server):
     return sorted((match["model"], match["level"]) for match in IN_PROGRESS.finditer("\n".join(server.log)))
 
@@ -171,6 +176,34 @@ def test_a_model_without_xhigh_is_logged_as_itself(gemini_server, monkeypatch, t
     assert logged(gemini_server) == expected
 
 
+def test_every_request_line_names_the_level_it_was_lowered_from(gemini_server, monkeypatch, tmp_path):
+    """Owner request: the once-per-session warning is long gone when a user looks at the log, so each request says
+    it. A model that takes the level says nothing more."""
+    monkeypatch.setattr(uac.UnifiedClient, "_gemini_level_alert_xhigh_gemini-4-argon", False, raising=False)
+    translate_batch(monkeypatch, [key(0, "gemini-4-argon"), key(1, "gemini-helium"), key(2, "gemini-4-argon")], tmp_path)
+    assert logged_notes(gemini_server) == [
+        ("gemini-4-argon", ", lowered from xhigh"), ("gemini-4-argon", ", lowered from xhigh"), ("gemini-helium", "")]
+    assert sum("(thinking level: high, lowered from xhigh)" in line and "Thinking Status" in line
+               for line in gemini_server.log) == 2
+    # the warning that explains it stays
+    assert any("gemini-4-argon does not support thinking_level=xhigh; using high" in line for line in gemini_server.log)
+
+
+@pytest.mark.parametrize("model, level, on, sent, note", [
+    ("gemini-4-neon", "minimal", "1", "low", ", raised from minimal"),
+    ("gemini-4-neon", "xhigh", "1", "xhigh", ""),
+    ("gemini-4-neon", "high", "0", "low", ", raised from off"),
+    ("gemini-4-neon", "minimal", "0", "low", ", raised from minimal"),
+])
+def test_the_request_line_says_when_the_level_was_raised(
+        gemini_server, monkeypatch, tmp_path, model, level, on, sent, note):
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", level)
+    monkeypatch.setenv("ENABLE_GEMINI_THINKING", on)
+    translate_batch(monkeypatch, [key(0, model)], tmp_path)
+    assert [entry[2] for entry in sent_levels(gemini_server)] == [sent]
+    assert logged(gemini_server) == [(model, sent)] and logged_notes(gemini_server) == [(model, note)]
+
+
 def test_another_threads_image_model_does_not_drop_the_thinking_level(gemini_server, monkeypatch, tmp_path):
     """Whether a model takes thinking settings was read from the shared model too: with an image model taken last,
     the other keys' requests went out without any level."""
@@ -189,6 +222,7 @@ def test_a_level_set_on_one_key_wins_for_that_key_only(gemini_server, monkeypatc
         key(1, "gemini-helium")], tmp_path)
     assert sent_levels(gemini_server) == [("gemini-helium", FAKE_KEYS[0], "low"), ("gemini-helium", FAKE_KEYS[1], "xhigh")]
     assert logged(gemini_server) == [("gemini-helium", "low"), ("gemini-helium", "xhigh")]
+    assert logged_notes(gemini_server) == [("gemini-helium", "")] * 2     # the key's own level was not lowered
 
 
 @pytest.mark.parametrize("prefix, force_native", [("", "0"), ("eh/", "1")], ids=["anthropic", "forced-native"])
@@ -207,3 +241,56 @@ def test_rotating_claude_keys_send_the_effort_of_the_threads_own_model(
     expected = [(FAKE_KEYS[n], model) + (("adaptive", "xhigh") if "opus" in model else ("enabled", None))
                 for n, model in enumerate(models)]
     assert sorted((r["key"], r["model"], r["thinking"], r["effort"]) for r in gemini_server.seen) == expected
+
+
+# ---- the other routes that log a level or effort per request
+
+
+@pytest.mark.parametrize("configured, sent, note", [
+    ("xhigh", "high", ", lowered from xhigh"), ("max", "xhigh", ", lowered from max"),
+    ("minimal", "LOW", ", raised from minimal"), ("off", "low", ", raised from off"),
+    ("xhigh", "XHIGH", ""), ("off", "none", ""), ("heavy", "max", ""), ("", "high", ""),
+    ("deep", "high", ", instead of deep"),
+])
+def test_effort_change_note(configured, sent, note):
+    from reasoning_compatibility import effort_change_note
+    assert effort_change_note(configured, sent) == note
+
+
+@pytest.mark.parametrize("model, env, label", [
+    ("vertex/gemini-4-argon", {}, " (thinking level: high, lowered from xhigh)"),
+    ("vertex/gemini-4-neon", {}, " (thinking level: xhigh)"),
+    ("authgrok/grok-4.5", {"GPT_EFFORT": "xhigh"}, " (reasoning_effort: high, lowered from xhigh)"),
+    ("authgrok/grok-4.5", {"GPT_EFFORT": "high"}, " (reasoning_effort: high)"),
+    ("authgrok/grok-4.5", {"ENABLE_GPT_THINKING": "0"}, " (reasoning_effort: low, raised from off)"),
+    ("authgpt/gpt-6-luna", {"GPT_EFFORT": "none"}, " (reasoning_effort: low, raised from none)"),
+    ("authgpt/gpt-6-luna", {"GPT_EFFORT": "xhigh"}, " (reasoning_effort: xhigh)"),
+    ("gpt-6-luna", {"GPT_EFFORT": "none"}, " (effort: low, raised from none)"),
+    ("gpt-6-luna", {"ENABLE_GPT_THINKING": "0"}, " (effort: low, raised from off)"),
+    ("gpt-5.2", {"GPT_EFFORT": "none"}, " (effort: none)"),
+    ("gpt-5.2", {"ENABLE_GPT_THINKING": "0"}, ""),
+    ("or/openai/gpt-6-luna", {"GPT_EFFORT": "none"}, " (effort: low, raised from none)"),
+    ("or/google/gemini-4-neon", {"GPT_EFFORT": "xhigh"}, " (effort: xhigh)"),
+    ("claude-opus-4-7", {"ANTHROPIC_EFFORT": "xhigh"}, " (extended thinking: adaptive, effort=xhigh)"),
+])
+def test_the_other_routes_request_label(gemini_server, monkeypatch, tmp_path, model, env, label):
+    monkeypatch.setenv("USE_MULTI_API_KEYS", "0")
+    for name, value in {"ENABLE_GPT_THINKING": "1", "ENABLE_ANTHROPIC_THINKING": "1", "ANTHROPIC_FORCE_ADAPTIVE": "0",
+                        "OPENROUTER_USE_REASONING_TOKENS": "0", **env}.items():
+        monkeypatch.setenv(name, value)
+    client = object.__new__(uac.UnifiedClient)
+    monkeypatch.setattr(client, "_get_active_request_model", lambda: model, raising=False)
+    monkeypatch.setattr(client, "_log_once", lambda message: None, raising=False)
+    assert client._get_thinking_status_label() == label
+
+
+@pytest.mark.parametrize("model, line_end", [
+    ("gemini-4-argon", "(thinking level: HIGH, lowered from xhigh)"), ("gemini-4-neon", "(thinking level: XHIGH)")])
+def test_an_authgem_vertex_request_line_names_the_level_it_was_lowered_from(gemini_server, monkeypatch, model, line_end):
+    import authgem_auth
+    body = authgem_auth._build_gemini_request_body([{"role": "user", "content": "Hi"}], model=model)
+    monkeypatch.setattr(authgem_auth, "_is_externally_stopped", lambda: True)     # stops before anything is sent
+    log = []
+    with pytest.raises(RuntimeError, match="cancelled"):
+        authgem_auth._stream_gemini_common("http://127.0.0.1:1", body, {}, 5, log.append)
+    assert [line for line in log if "API call in progress" in line][0].endswith(line_end)

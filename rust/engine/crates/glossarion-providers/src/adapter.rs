@@ -229,6 +229,97 @@ pub fn gemini_thinking_config(req: &CompletionRequest) -> Option<Value> {
     Some(Value::Object(cfg))
 }
 
+/// `effort_change_note`: what a request's log line adds after the thinking level or effort it sends,
+/// when that is not the one that is set: `, lowered from xhigh` / `, raised from minimal`; empty when
+/// they are the same.
+pub fn effort_change_note(configured: &str, sent: &str) -> String {
+    const ORDER: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    let rank = |effort: &str| match effort {
+        "off" => Some(0),
+        "heavy" => rank_of(&ORDER, "max"),
+        other => rank_of(&ORDER, other),
+    };
+    let (configured, sent) = (configured.trim().to_ascii_lowercase(), sent.trim().to_ascii_lowercase());
+    if configured.is_empty() || configured == sent {
+        return String::new();
+    }
+    match (rank(&configured), rank(&sent)) {
+        (Some(before), Some(after)) if before == after => String::new(),
+        (Some(before), Some(after)) if after < before => format!(", lowered from {configured}"),
+        (Some(_), Some(_)) => format!(", raised from {configured}"),
+        _ => format!(", instead of {configured}"),
+    }
+}
+
+fn rank_of(order: &[&str], effort: &str) -> Option<usize> {
+    order.iter().position(|known| *known == effort)
+}
+
+/// DeepSeek "Use Responses API" (`deepseek_use_responses_api`).
+fn deepseek_uses_responses(manifest: &ProviderManifest, req: &CompletionRequest) -> bool {
+    manifest.id == "deepseek"
+        && req.setting("deepseek_use_responses_api", "DEEPSEEK_USE_RESPONSES_API", "0") == "1"
+}
+
+/// DeepSeek's Responses `reasoning.effort` (none / low / high / max) for the effort that is set.
+fn deepseek_responses_effort(requested: Option<&str>) -> &'static str {
+    match requested.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+        Some("none") => "none",
+        Some("low" | "medium") => "low",
+        Some("max" | "heavy") => "max",
+        _ => "high",
+    }
+}
+
+/// The thinking a request really sends, for its log line.
+#[derive(Debug, Default, PartialEq)]
+pub struct SentThinking {
+    pub effort: Option<String>,
+    pub budget: Option<i64>,
+    /// [`effort_change_note`] of the level that is set, when the model or route does not take that one.
+    pub note: String,
+}
+
+/// What `manifest`'s adapter sends for the thinking settings of `req`.
+pub fn sent_thinking(manifest: &ProviderManifest, req: &CompletionRequest) -> SentThinking {
+    let requested = req.reasoning_effort.as_deref().map(str::trim).filter(|e| !e.is_empty());
+    let configured = requested.unwrap_or("off");
+    let level = |configured: &str, sent: &str| SentThinking {
+        effort: Some(sent.to_string()),
+        budget: None,
+        note: effort_change_note(configured, sent),
+    };
+    match manifest.adapter {
+        AdapterKind::Gemini | AdapterKind::AuthGemVertex | AdapterKind::Vertex
+            if req.model.to_ascii_lowercase().contains("gemini") =>
+        {
+            let cfg = gemini_thinking_config(req).unwrap_or_default();
+            let effort = cfg["thinkingLevel"].as_str().map(str::to_ascii_lowercase);
+            // a key's own thinking config is what was set for it
+            let own = req
+                .extra_params
+                .as_ref()
+                .is_some_and(|extra| GEMINI_THINKING_PARAMS.iter().any(|name| extra.contains_key(*name)));
+            let note = match &effort {
+                Some(sent) if !own => effort_change_note(configured, sent),
+                _ => String::new(),
+            };
+            SentThinking { effort, budget: cfg["thinkingBudget"].as_i64(), note }
+        }
+        AdapterKind::AuthGem => {
+            let configured = if req.thinking_budget == Some(0) { "off" } else { configured };
+            level(configured, crate::adapter_authgem::web_thinking_level(req))
+        }
+        AdapterKind::AuthGrok => level(configured, crate::adapter_authgrok::grok_effort(requested, &req.model)),
+        _ if deepseek_uses_responses(manifest, req) => level(configured, deepseek_responses_effort(requested)),
+        _ => SentThinking {
+            effort: req.reasoning_effort.clone(),
+            budget: req.thinking_budget.map(i64::from),
+            note: String::new(),
+        },
+    }
+}
+
 fn merge_extra_params(body: &mut Value, extra: Option<&Map<String, Value>>) {
     let Some(extra_map) = extra else {
         return;
@@ -748,18 +839,7 @@ impl OpenAiCompatibleAdapter {
         if let Some(max) = req.max_tokens {
             body["max_output_tokens"] = json!(max);
         }
-        let effort = req
-            .reasoning_effort
-            .as_deref()
-            .map(|e| e.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "high".into());
-        let effort = match effort.as_str() {
-            "none" | "low" => effort.clone(),
-            "medium" => "low".into(),
-            "max" | "heavy" => "max".into(),
-            _ => "high".into(),
-        };
-        body["reasoning"] = json!({ "effort": effort });
+        body["reasoning"] = json!({ "effort": deepseek_responses_effort(req.reasoning_effort.as_deref()) });
         merge_extra_params(&mut body, req.extra_params.as_ref());
         body
     }
@@ -1227,10 +1307,8 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
         let mut req = req;
-        // DeepSeek "Use Responses API" (`deepseek_use_responses_api`): /responses, not chat.
-        if self.manifest.id == "deepseek"
-            && req.setting("deepseek_use_responses_api", "DEEPSEEK_USE_RESPONSES_API", "0") == "1"
-        {
+        // DeepSeek "Use Responses API": /responses, not chat.
+        if deepseek_uses_responses(&self.manifest, &req) {
             return self.send_responses(&req, on_delta.as_ref()).await;
         }
         // NanoGPT in the Image / Video output mode, or with an image / video model: its image and
@@ -2435,5 +2513,46 @@ mod tests {
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(body["max_output_tokens"], 4000);
         assert_eq!(body["reasoning"]["effort"], "low");
+    }
+}
+
+#[cfg(test)]
+mod sent_thinking_tests {
+    use super::*;
+
+    fn sent(provider: &str, model: &str, effort: Option<&str>, settings: &[(&str, &str)]) -> (String, String) {
+        let manifest = crate::manifest::builtin_manifests().into_iter().find(|m| m.id == provider).unwrap();
+        let req = CompletionRequest {
+            model: model.into(),
+            reasoning_effort: effort.map(str::to_string),
+            provider_settings: settings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        let sent = sent_thinking(&manifest, &req);
+        (sent.effort.unwrap_or_default(), sent.note)
+    }
+
+    #[test]
+    fn names_the_level_that_is_set_when_another_is_sent() {
+        let responses: &[(&str, &str)] = &[("deepseek_use_responses_api", "1")];
+        for (provider, model, effort, settings, level, note) in [
+            ("gemini", "gemini-4-argon", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),
+            ("gemini", "gemini-4-neon", Some("minimal"), &[][..], "low", ", raised from minimal"),
+            ("gemini", "gemini-4-neon", Some("xhigh"), &[][..], "xhigh", ""),
+            ("gemini", "gemini-4-neon", None, &[][..], "", ""),
+            ("authgem", "gemini-4-hydrogen", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),
+            ("authgem", "gemini-4-hydrogen", Some("medium"), &[][..], "medium", ""),
+            ("authgrok", "grok-4.5", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),
+            ("authgrok", "grok-4.5", None, &[][..], "low", ", raised from off"),
+            ("authgrok", "grok-4.20-multi-agent-0309", Some("xhigh"), &[][..], "xhigh", ""),
+            ("deepseek", "deepseek-v4-pro", Some("medium"), responses, "low", ", lowered from medium"),
+            ("deepseek", "deepseek-v4-pro", Some("max"), responses, "max", ""),
+            ("openai", "gpt-5.2", Some("xhigh"), &[][..], "xhigh", ""),
+        ] {
+            let got = sent(provider, model, effort, settings);
+            assert_eq!(got, (level.to_string(), note.to_string()), "{provider} {model} {effort:?}");
+        }
+        assert_eq!(effort_change_note("deep", "high"), ", instead of deep");
+        assert_eq!(effort_change_note("off", "none"), "");
     }
 }
