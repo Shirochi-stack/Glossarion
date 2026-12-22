@@ -177,6 +177,12 @@ describe("KeyPoolsPanel", () => {
     fireEvent.click(device);
     fireEvent.click(screen.getByText("CPU"));
     expect(useSettings.getState().config.transcription_local_device).toBe("cpu");
+    // where "Don't ask again" on "Use an API key instead" is undone
+    const backend = screen.getByLabelText("Transcribe with");
+    expect(backend.textContent).toContain("Ask me");
+    fireEvent.click(backend);
+    fireEvent.click(screen.getByText("API keys"));
+    expect(useSettings.getState().config.video_transcribe_backend).toBe("api");
   });
 
   it("allows moving a disabled key down cleanly without race glitches", async () => {

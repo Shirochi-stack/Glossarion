@@ -1287,6 +1287,8 @@
     "top_p": 1.0,
     "tor_proxy_enabled": false,
     "traits_trim_count": 1,
+    "transcription_keys": [],
+    "transcription_local_device": "ask",
     "translate_all_numbered_html": true,
     "translate_book_title": true,
     "translate_metadata_fields": {
@@ -1338,6 +1340,7 @@
     "use_truncation_retry_keys": false,
     "use_tts_keys": false,
     "vertex_ai_location": "global",
+    "video_transcribe_backend": "ask",
     "vision_ocr_batch_size": -1,
     "vision_ocr_batch_translation": true,
     "vision_ocr_combined_context_prompt": "The Markdown OCR text below was assembled from {chunk_count} tall-image chunk(s). Translate it as one continuous passage, preserving narrative flow and Markdown structure. {ocr_overlap_instruction}",

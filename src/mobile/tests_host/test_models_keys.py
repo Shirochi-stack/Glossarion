@@ -1326,6 +1326,9 @@ def test_keys_screen_pools_cards_bulk_actions_and_import_export(tmp_path):
         assert screen.device_picker.value == "ask"
         screen.device_picker.on_select(types.SimpleNamespace(control=types.SimpleNamespace(value="cpu")))
         assert store.get("transcription_local_device") == "cpu"
+        assert screen.backend_picker.value == "ask"
+        screen.backend_picker.on_select(types.SimpleNamespace(control=types.SimpleNamespace(value="api")))
+        assert store.get("video_transcribe_backend") == "api"
         store.set("transcription_keys", [])
         screen.render()
         assert store.get("transcription_keys") == []  # removed while shown: not added back at once
@@ -1718,6 +1721,9 @@ def test_feature_on_the_real_app_shell(app_env, monkeypatch):
                 for key in (spec.config_key, spec.toggle_key):
                     linked = feature.keys_section_screen(parse_route(f"/settings/s/keys.pools#{key}"))
                     assert linked.pool == spec.id
+            for key in ("transcription_local_device", "video_transcribe_backend"):
+                covered.add(key)
+                assert feature.keys_section_screen(parse_route(f"/settings/s/keys.pools#{key}")).pool == "transcription"
             assert set(feature.ctx.schema.section("keys.pools").keys) <= covered
             await app.navigate("/settings/s/keys.pools#use_glossary_keys")
             pool_screen = app.shell.top_screen

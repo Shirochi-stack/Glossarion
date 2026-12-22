@@ -20585,6 +20585,76 @@
               "visible_rule": null
             },
             {
+              "key": "video_transcribe_backend",
+              "label": "Transcribe With",
+              "tooltip": "Which entries of Transcription Keys transcribe: the free koboldpull/ ones on this computer, or the API ones.\nAsk me: asked when a video is transcribed.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "ask",
+              "choices": [
+                [
+                  "ask",
+                  "Ask me"
+                ],
+                [
+                  "local",
+                  "On this computer"
+                ],
+                [
+                  "api",
+                  "API keys"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "network",
+              "subtab": "Keys & Endpoints",
+              "section": "keys.pools",
+              "group": "Key Pool Toggles & Rotation",
+              "sort_rank": 70,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "transcription_local_device",
+              "label": "koboldpull/ Transcribes On",
+              "tooltip": "The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\nAsk me: asked once per run, before the GPU build is downloaded.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "ask",
+              "choices": [
+                [
+                  "ask",
+                  "Ask me"
+                ],
+                [
+                  "gpu",
+                  "NVIDIA GPU"
+                ],
+                [
+                  "cpu",
+                  "CPU"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "network",
+              "subtab": "Keys & Endpoints",
+              "section": "keys.pools",
+              "group": "Key Pool Toggles & Rotation",
+              "sort_rank": 70,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "fallback_keys",
               "label": "Fallback Keys",
               "tooltip": "",
@@ -22774,5 +22844,5 @@
       "visible_rule": null
     }
   ],
-  "total": 902
+  "total": 904
 }

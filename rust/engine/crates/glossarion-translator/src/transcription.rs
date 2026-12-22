@@ -460,6 +460,8 @@ pub struct Transcriber {
     local: KeyRotator,
     api: KeyRotator,
     entries: Vec<KeyPoolEntry>,
+    /// The Transcription pool is on: a run uses its `koboldpull/` entries or the others, not both.
+    sides: bool,
     use_api: AtomicBool,
     device: SttDevice,
     groq_url: String,
@@ -470,23 +472,27 @@ pub struct Transcriber {
 
 impl Transcriber {
     /// `backend`: `local` or `api`; None: the saved choice, else local. Adds the local entry when the pool has
-    /// none. With the pool turned off the main key and model are used.
+    /// none. With the pool turned off the main multi-key pool is used when it is on, else the main key and model.
     pub fn new(cfg: &ConfigStore, data_dir: &Path, backend: Option<&str>) -> Result<Self> {
         ensure_local_entry(cfg)?;
         let saved = cfg.get_str(STT_BACKEND_KEY).unwrap_or_default();
         let backend = backend.filter(|b| matches!(*b, "local" | "api")).unwrap_or(saved.trim());
-        let (enabled, raw) = profiles::list_raw_pool_entries(cfg, POOL_ID)?;
-        let mut entries: Vec<KeyPoolEntry> = if enabled {
-            raw.into_iter().zip(1..).map(|(item, id)| dispatch::pool_entry(item, id)).collect()
-        } else {
-            vec![main_entry(cfg)]
-        };
+        let (sides, mut raw) = profiles::list_raw_pool_entries(cfg, POOL_ID)?;
+        if !sides {
+            let (multi, main) = profiles::list_raw_pool_entries(cfg, "multi")?;
+            raw = if multi { main } else { vec![] };
+        }
+        let mut entries: Vec<KeyPoolEntry> =
+            raw.into_iter().zip(1..).map(|(item, id)| dispatch::pool_entry(item, id)).collect();
+        if !sides && entries.is_empty() {
+            entries.push(main_entry(cfg));
+        }
         for entry in &mut entries {
             entry.model = entry_model(&entry.provider, &entry.model);
             entry.keyless = true; // the user's own server may need no key; the services say so themselves
         }
         let rotator = |local: bool| {
-            let side: Vec<KeyPoolEntry> = entries.iter().filter(|e| !enabled || is_local_model(&e.model) == local).cloned().collect();
+            let side: Vec<KeyPoolEntry> = entries.iter().filter(|e| !sides || is_local_model(&e.model) == local).cloned().collect();
             let frequency = cfg.get_u64_any(&["rotation_frequency"], 1).max(1) as usize;
             KeyRotator::with_rotation(side, cfg.get_bool_any(&["force_key_rotation"], true), frequency)
         };
@@ -502,6 +508,7 @@ impl Transcriber {
             delay: dispatch::global_delay_range(cfg),
             retries: cfg.get_u64_any(&["max_retries"], 7).clamp(1, 10) as u32,
             entries,
+            sides,
         })
     }
 
@@ -515,7 +522,7 @@ impl Transcriber {
         let api = self.uses_api();
         self.entries
             .iter()
-            .filter(|e| e.enabled && is_local_model(&e.model) != api)
+            .filter(|e| e.enabled && (!self.sides || is_local_model(&e.model) != api))
             .filter_map(|e| pick_route(&e.model, &e.custom_endpoint, &self.groq_url).ok())
             .map(|r| r.max_bytes)
             .min()
@@ -530,7 +537,8 @@ impl Transcriber {
         cancel: &CancellationToken,
         log: &Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Vec<Cue>> {
-        let mut failed: HashSet<i64> = HashSet::new();
+        // entries out for this request, and the rate-limited ones that already had their one rest
+        let (mut failed, mut rested): (HashSet<i64>, HashSet<i64>) = Default::default();
         let mut last: Option<anyhow::Error> = None;
         loop {
             let api = self.uses_api();
@@ -542,13 +550,23 @@ impl Transcriber {
                     pause(Duration::from_secs(wait_secs), cancel).await?;
                     continue;
                 }
-                PoolPick::Empty => return Err(last.unwrap_or_else(|| anyhow!(if api { NO_API_KEYS } else { NO_LOCAL }))),
+                PoolPick::Empty => {
+                    return Err(last.unwrap_or_else(|| {
+                        anyhow!(match (self.sides, api) {
+                            (false, _) => "Transcription key pool has no available keys",
+                            (_, true) => NO_API_KEYS,
+                            _ => NO_LOCAL,
+                        })
+                    }))
+                }
             };
             if let Some(until) = rotator.queue_wait_until(Some(KeyContext::Transcription)) {
                 let wait = (until - chrono::Utc::now()).to_std().unwrap_or_default();
                 log(format!("⏳ Request Queue (transcription): waiting {}s", wait.as_secs()));
                 pause(wait, cancel).await?;
             }
+            let mut tried = failed.clone();
+            tried.insert(entry.id);
             let sent = tokio::select! {
                 _ = cancel.cancelled() => {
                     if !api {
@@ -556,7 +574,7 @@ impl Transcriber {
                     }
                     bail!("Cancelled");
                 }
-                sent = self.send(&entry, request, rotator, log) => sent,
+                sent = self.send(&entry, request, rotator, &tried, log) => sent,
             };
             let failure = match sent {
                 Ok(cues) => {
@@ -566,20 +584,23 @@ impl Transcriber {
                 Err(failure) => failure,
             };
             match failure.error.downcast_ref::<SttStop>() {
-                Some(SttStop::UseApi) => {
+                Some(SttStop::UseApi) if !api => {
                     log("🎙️ Transcription: using the API entries of Transcription Keys".into());
                     self.use_api.store(true, Ordering::SeqCst);
                     failed.clear();
+                    rested.clear();
                     last = None;
                     continue;
                 }
-                Some(SttStop::NoAnswer) => return Err(failure.error),
-                None => {}
+                Some(SttStop::NoAnswer | SttStop::Declined(_)) => return Err(failure.error),
+                _ => {}
             }
             rotator.record_error(entry.id, &failure.error.to_string());
             match failure.rate_limited {
-                Some(wait) => rotator.mark_cooldown(entry.id, wait.as_secs().max(entry.cooldown_secs) as i64),
-                None => {
+                Some(wait) if rested.insert(entry.id) => {
+                    rotator.mark_cooldown(entry.id, wait.as_secs().max(entry.cooldown_secs) as i64)
+                }
+                _ => {
                     failed.insert(entry.id);
                 }
             }
@@ -588,11 +609,13 @@ impl Transcriber {
         }
     }
 
+    /// `tried`: this entry and those that failed for this request.
     async fn send(
         &self,
         entry: &KeyPoolEntry,
         request: AudioRequest<'_>,
         rotator: &KeyRotator,
+        tried: &HashSet<i64>,
         log: &Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Vec<Cue>, Failed> {
         let route = pick_route(&entry.model, &entry.custom_endpoint, &self.groq_url)?;
@@ -610,7 +633,7 @@ impl Transcriber {
 
         if route.kind == RouteKind::Gemini {
             let prompt = render_prompt(request.prompt, request.language, request.glossary_terms);
-            return self.gemini(entry, &route, &audio, &prompt, rotator, log).await;
+            return self.gemini(entry, &route, &audio, &prompt, rotator, tried, log).await;
         }
         let fields = request_fields(&route, request.language, &whisper_hint(request.prompt, request.glossary_terms));
         let form = |url: &str| {
@@ -627,7 +650,7 @@ impl Transcriber {
                 let post = form(&route.url).timeout(timeout);
                 if entry.api_key.is_empty() { post } else { post.bearer_auth(&entry.api_key) }
             };
-            let data = self.post(build, entry.id, rotator, log).await?;
+            let data = self.post(build, tried, rotator, log).await?;
             return Ok(parse_response(&data, &route.model)?);
         }
         // KoboldCpp takes one transcription at a time and refuses a long queue
@@ -642,13 +665,14 @@ impl Transcriber {
             }
         }));
         let base = local_models::kobold_transcription_url(&self.http, &self.data_dir, &route.model, &self.device, &progress).await?;
-        let data = self.post(|| form(&format!("{base}/v1{PATH}")), entry.id, rotator, log).await?;
+        let data = self.post(|| form(&format!("{base}/v1{PATH}")), tried, rotator, log).await?;
         Ok(parse_response(&data, &route.model).map_err(|e| {
             anyhow!("{e} KoboldCpp gives times from version 1.127 with a Whisper .bin model (--transcribemodel).")
         })?)
     }
 
     /// Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing).
+    #[allow(clippy::too_many_arguments)]
     async fn gemini(
         &self,
         entry: &KeyPoolEntry,
@@ -656,6 +680,7 @@ impl Transcriber {
         audio: &[u8],
         prompt: &str,
         rotator: &KeyRotator,
+        tried: &HashSet<i64>,
         log: &Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Vec<Cue>, Failed> {
         if entry.api_key.is_empty() {
@@ -668,7 +693,7 @@ impl Transcriber {
         let url = format!("{}/models/{}:generateContent", self.gemini_url, route.model);
         let body = json!({"contents": [{"parts": parts}]});
         let build = || self.http.post(&url).header("x-goog-api-key", &entry.api_key).timeout(Duration::from_secs(600)).json(&body);
-        let data = self.post(build, entry.id, rotator, log).await?;
+        let data = self.post(build, tried, rotator, log).await?;
         let candidate = data.pointer("/candidates/0").cloned().unwrap_or(Value::Null);
         let blocked = data.pointer("/promptFeedback/blockReason").and_then(Value::as_str).unwrap_or("");
         let reason = Some(field(&candidate, "finishReason")).filter(|r| !r.is_empty()).unwrap_or(blocked);
@@ -688,11 +713,11 @@ impl Transcriber {
     }
 
     /// Send one request and return its JSON; retried after a 429, a server error or a lost connection. After a 429
-    /// the pool moves on at once when another key is free.
+    /// the pool moves on at once when a key outside `tried` is free.
     async fn post(
         &self,
         build: impl Fn() -> reqwest::RequestBuilder,
-        entry_id: i64,
+        tried: &HashSet<i64>,
         rotator: &KeyRotator,
         log: &Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Value, Failed> {
@@ -719,7 +744,7 @@ impl Transcriber {
             attempt += 1;
             let limited = status == Some(429);
             let retry = matches!(status, None | Some(200 | 201 | 408 | 429 | 500..));
-            let others = limited && rotator.has_ready(Some(KeyContext::Transcription), &HashSet::from([entry_id]));
+            let others = limited && rotator.has_ready(Some(KeyContext::Transcription), tried);
             if !retry || others || attempt >= self.retries {
                 return Err(Failed {
                     error: anyhow!("Transcription failed: {problem}"),
@@ -948,6 +973,63 @@ mod tests {
             assert!(seen[1].contains(part), "{part}: {}", seen[1]);
         }
         assert!(!seen[1].contains("Speech in")); // Whisper takes no instructions
+    }
+
+    fn keys_of(seen: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        let key = |r: &String| r.lines().find_map(|l| l.split_once("Bearer ").map(|(_, k)| k.to_string())).unwrap_or_default();
+        seen.lock().unwrap().iter().map(key).collect()
+    }
+
+    #[tokio::test]
+    async fn the_next_entry_takes_over_after_any_failure() {
+        let good = || (200, json!({"segments": [{"start": 0, "end": 1, "text": "Hi"}]}));
+        let refused = || (401, json!({"error": "bad key"}));
+        let limited = || (429, json!({"error": "limit"}));
+        let pool = |url: &str, keys: &[&str]| {
+            let entry = |key: &&str| {
+                let mut entry = own_server(url, key);
+                entry["cooldown"] = json!(1);
+                entry
+            };
+            let cfg = config(json!({"delay": 0, "max_retries": 2, TOGGLE: true, KEYS: keys.iter().map(entry).collect::<Vec<_>>()}));
+            Transcriber::new(&cfg, Path::new("."), Some("api")).unwrap()
+        };
+        let (url, seen) = server(vec![refused(), good()]).await;
+        assert_eq!(run(&pool(&url, &["sk-1", "sk-2"]), &[]).await.unwrap().len(), 1);
+        assert_eq!(keys_of(&seen), ["sk-1", "sk-2"]);
+        // every entry refused: each is tried once and the last error is given
+        let (url, seen) = server(vec![refused(), refused(), (403, json!({"error": "no access"}))]).await;
+        let error = run(&pool(&url, &["sk-1", "sk-2", "sk-3"]), &[]).await.unwrap_err().to_string();
+        assert_eq!(error, "Transcription failed: HTTP 403: no access");
+        assert_eq!(keys_of(&seen), ["sk-1", "sk-2", "sk-3"]);
+        // a rate-limited entry comes back after its rest when no other one works
+        let (url, seen) = server(vec![limited(), refused(), good()]).await;
+        assert_eq!(run(&pool(&url, &["sk-1", "sk-2"]), &[]).await.unwrap().len(), 1);
+        assert_eq!(keys_of(&seen), ["sk-1", "sk-2", "sk-1"]);
+        // a refused entry is not a free one: the other's own retries end the request
+        let (url, seen) = server(vec![refused(), limited(), limited()]).await;
+        assert!(run(&pool(&url, &["sk-1", "sk-2"]), &[]).await.unwrap_err().to_string().contains("HTTP 429"));
+        assert_eq!(keys_of(&seen), ["sk-1", "sk-2", "sk-2"]);
+    }
+
+    #[tokio::test]
+    async fn without_the_pool_the_main_multi_keys_transcribe() {
+        let good = json!({"segments": [{"start": 0, "end": 1, "text": "Hi"}]});
+        let (url, seen) = server(vec![(401, json!({"error": "bad key"})), (200, good)]).await;
+        let mut not_for_audio = own_server(&url, "sk-0");
+        not_for_audio["disabled_contexts"] = json!(["transcription"]);
+        let cfg = config(json!({"delay": 0, "api_key": "main", "model": "gpt-5.4", "use_multi_api_keys": true, "multi_api_keys": [
+            not_for_audio, {"provider": "openai", "model": "gpt-5.4", "api_key": "x"}, own_server(&url, "sk-1"), own_server(&url, "sk-2")]}));
+        ensure_local_entry(&cfg).unwrap();
+        cfg.patch(json!({ TOGGLE: false }).as_object().unwrap()).unwrap();
+        let t = Transcriber::new(&cfg, Path::new("."), None).unwrap();
+        assert_eq!(t.max_part_bytes(), API_BYTES);
+        assert_eq!(run(&t, &[]).await.unwrap().len(), 1);
+        assert_eq!(keys_of(&seen), ["sk-1", "sk-2"]);
+        // the main pool off too: the main key and model
+        cfg.patch(json!({"use_multi_api_keys": false}).as_object().unwrap()).unwrap();
+        let t = Transcriber::new(&cfg, Path::new("."), None).unwrap();
+        assert!(run(&t, &[]).await.unwrap_err().to_string().contains("gpt-5.4 can't transcribe"));
     }
 
     #[tokio::test]

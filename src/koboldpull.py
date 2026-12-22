@@ -72,7 +72,8 @@ _lock = threading.RLock()
 _server: dict[str, Any] = {"proc": None, "config": None, "port": 0, "log": None, "binary": None}
 _declined: set = set()
 _confirm: list = [None]
-#: transcription: the saved "runs on" setting, this run's answer to the GPU question, and who asks it
+#: transcription: the saved "runs on" setting, this run's answer to the GPU question ("closed" when its dialog was
+#: closed), and who asks it
 _stt: dict[str, Any] = {"device": "ask", "answer": "", "ask": None}
 _stt_turn = threading.Lock()   # KoboldCpp transcribes one part at a time
 
@@ -327,9 +328,9 @@ def stt_build() -> str:
         choice = "gpu"
     if not choice:
         item = _binary_item(asset_name(True), STT_VERSION)
-        choice = _stt["answer"] = _stt["ask"](gpu_name(), item["size"] if item else 0) or ""
-        if not choice:
-            raise KoboldPullCancelled("Transcription stopped: no answer to the GPU question.")
+        choice = _stt["answer"] = _stt["ask"](gpu_name(), item["size"] if item else 0) or "closed"
+    if choice == "closed":   # the parts that were waiting stop too, without another question
+        raise KoboldPullCancelled("Transcription stopped: no answer to the GPU question.")
     if choice == "api":
         raise KoboldPullUseApi("Transcribe with an API key instead.")
     return asset_name(choice == "gpu")
@@ -575,7 +576,9 @@ def ensure_ready(model: str, kind: str, *, progress: Optional[Callable[[str], No
     'stt') model; the other kinds stay loaded unless this one needs another build. Returns the server's base URL."""
     if kind not in _KIND_NAMES:
         raise KoboldPullError(f"KoboldCpp: unknown model kind {kind!r}.")
-    parse_model(model)
+    repo, file, _quant = parse_model(model)
+    if kind != "stt" and (repo == STT_REPO or file.lower().endswith(".bin")):
+        raise KoboldPullError(f"{model} is a Whisper model: it only transcribes audio (Transcription Keys).")
     remote = remote_url()
     if remote:  # a KoboldCpp the user runs themself (their PC, for the phone): it serves what it was started with
         return remote

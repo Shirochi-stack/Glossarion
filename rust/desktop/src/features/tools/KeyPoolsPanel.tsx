@@ -55,11 +55,33 @@ const KEYLESS_PROVIDERS = new Set([
   "google-translate-free",
 ]);
 
-/** What a koboldpull/ entry of the Transcription pool runs on (`transcription_core.DEVICES`). */
-const TRANSCRIPTION_DEVICES = [
-  { value: "ask", label: "Ask me" },
-  { value: "gpu", label: "NVIDIA GPU" },
-  { value: "cpu", label: "CPU" },
+/** The Transcription pool's run settings: which entries transcribe and what a koboldpull/ one runs on
+ * (`transcription_core.BACKENDS`, `DEVICES`). */
+const TRANSCRIPTION_RUN = [
+  {
+    key: "video_transcribe_backend",
+    label: "Transcribe with",
+    tip:
+      "Which entries of this list transcribe: the free koboldpull/ ones on this computer, or the API ones.\n" +
+      "Ask me: asked when a video is transcribed.",
+    options: [
+      { value: "ask", label: "Ask me" },
+      { value: "local", label: "On this computer" },
+      { value: "api", label: "API keys" },
+    ],
+  },
+  {
+    key: "transcription_local_device",
+    label: "koboldpull/ transcribes on",
+    tip:
+      "The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\n" +
+      "Ask me: asked once per run, before the GPU build is downloaded.",
+    options: [
+      { value: "ask", label: "Ask me" },
+      { value: "gpu", label: "NVIDIA GPU" },
+      { value: "cpu", label: "CPU" },
+    ],
+  },
 ];
 
 /** Pools whose keys the chat test cannot check (`key_pool_service.UNTESTABLE_POOLS`). */
@@ -606,24 +628,19 @@ export function KeyPoolsPanel() {
         </div>
 
         {pool.id === "transcription" && (
-          <div
-            className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px] text-muted"
-            title={
-              "The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\n" +
-              "Ask me: asked once per run, before the GPU build is downloaded."
-            }
-          >
-            <span>koboldpull/ transcribes on:</span>
-            <SelectDropdown
-              label="koboldpull/ transcribes on"
-              value={
-                TRANSCRIPTION_DEVICES.find((d) => d.value === String(config.transcription_local_device ?? "").trim().toLowerCase())
-                  ?.value ?? "ask"
-              }
-              onChange={(v) => setValue("transcription_local_device", v)}
-              options={TRANSCRIPTION_DEVICES}
-              className="w-40"
-            />
+          <div className="mb-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-[12.5px] text-muted">
+            {TRANSCRIPTION_RUN.map(({ key, label, tip, options }) => (
+              <div key={key} className="flex items-center gap-2" title={tip}>
+                <span>{label}:</span>
+                <SelectDropdown
+                  label={label}
+                  value={options.find((o) => o.value === String(config[key] ?? "").trim().toLowerCase())?.value ?? "ask"}
+                  onChange={(v) => setValue(key, v)}
+                  options={options}
+                  className="w-45"
+                />
+              </div>
+            ))}
           </div>
         )}
 

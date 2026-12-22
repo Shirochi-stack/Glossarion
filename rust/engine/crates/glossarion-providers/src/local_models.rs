@@ -2231,8 +2231,10 @@ async fn kobold_serve(
         match download_confirm::ask("KoboldCpp download", what, &items, &targets, root).await {
             Decision::Go => {}
             Decision::GoUnasked(line) => say(progress, line),
-            Decision::Declined => bail!("KoboldCpp: the download for {what} was declined."),
-            Decision::DeclinedEarlier => bail!("KoboldCpp: the download for {what} was declined (restart to be asked again)."),
+            Decision::Declined => bail!(SttStop::Declined(format!("KoboldCpp: the download for {what} was declined."))),
+            Decision::DeclinedEarlier => {
+                bail!(SttStop::Declined(format!("KoboldCpp: the download for {what} was declined (restart to be asked again).")))
+            }
         }
         for item in &downloads {
             download_file(client, item, progress).await.map_err(|e| anyhow!("KoboldCpp: {e}"))?;
@@ -2327,7 +2329,10 @@ pub async fn kobold_ensure_ready(
     kind: KoboldKind,
     progress: &Option<StreamCallback>,
 ) -> Result<String> {
-    parse_kobold_model(model)?;
+    let (repo, file, _) = parse_kobold_model(model)?;
+    if kind != KoboldKind::Stt && (repo == STT_REPO || file.to_ascii_lowercase().ends_with(".bin")) {
+        bail!("{model} is a Whisper model: it only transcribes audio (Transcription Keys).");
+    }
     if let Some(remote) = remote_kobold() {
         return Ok(remote);
     }
@@ -2383,14 +2388,20 @@ fn gpu_question(gpu: &str, size: u64) -> (String, Vec<download_confirm::Choice>)
 }
 
 /// Why a local transcription did not start, for the caller to act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SttStop {
     /// The GPU question was answered with "Use an API key instead".
     #[error("Transcribe with an API key instead.")]
     UseApi,
     #[error("Transcription stopped: no answer to the GPU question.")]
     NoAnswer,
+    /// A download was declined (the text names it).
+    #[error("{0}")]
+    Declined(String),
 }
+
+/// [`SttDevice`]'s answer when the GPU question was closed.
+const CLOSED: &str = "closed";
 
 /// What transcription runs on during one run: the saved setting, and this run's answer to the GPU question.
 #[derive(Debug, Default)]
@@ -2430,10 +2441,13 @@ impl SttDevice {
                 let (text, choices) = gpu_question(&self.gpu_name, size);
                 choice = download_confirm::ask_choice(GPU_TITLE, &text, choices, GPU_REMEMBER).await;
                 if choice.is_empty() {
-                    return Err(SttStop::NoAnswer.into());
+                    choice = CLOSED.into();
                 }
                 *self.answer.lock().unwrap_or_else(|p| p.into_inner()) = choice.clone();
             }
+        }
+        if choice == CLOSED {
+            return Err(SttStop::NoAnswer.into()); // the parts that were waiting stop too, without another question
         }
         if choice == "api" {
             return Err(SttStop::UseApi.into());
@@ -3121,6 +3135,29 @@ mod tests {
         *device.answer.lock().unwrap() = "api".into();
         let err = device.asset(&client, root, true).await.unwrap_err();
         assert_eq!(err.downcast_ref::<SttStop>(), Some(&SttStop::UseApi));
+    }
+
+    /// A window that closes the GPU question: the parts that wait behind the first one are not asked again.
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn a_closed_gpu_question_counts_for_the_rest_of_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SttDevice::new("ask", Some("GeForce".into()));
+        *device.answer.lock().unwrap() = CLOSED.into();
+        for _part in 0..3 {
+            let err = device.asset(&Client::new(), dir.path(), true).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<SttStop>(), Some(&SttStop::NoAnswer));
+        }
+    }
+
+    #[tokio::test]
+    async fn whisper_models_are_never_served_as_another_kind() {
+        for model in ["koboldpull/whisper-large-v3-turbo", "koboldpull/u/r/ggml-x.bin"] {
+            for kind in [KoboldKind::Tts, KoboldKind::Image] {
+                let err = kobold_ensure_ready(&Client::new(), Path::new("."), model, kind, &None).await.unwrap_err();
+                assert!(err.to_string().contains("only transcribes audio"), "{err}");
+            }
+        }
     }
 
     #[test]

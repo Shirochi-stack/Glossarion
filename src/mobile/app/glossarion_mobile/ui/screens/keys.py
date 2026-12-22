@@ -1468,30 +1468,32 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
                                                     "fallback_key_shuffle", bool(e.control.value))),
                                       "Fallback Key Shuffle (skip keys on API delay cooldown)"))
         if spec.id == "transcription":
-            children.extend(self._transcription_device())
+            children.append(self._transcription_run())
         if not self.controller.backend.available:
             children.append(ReasonChip(reason="Key service missing", detail=SERVICE_MISSING))
         heading = str(spec.extra.get("section_title") or spec.title)  # desktop group title
         return SectionCard(title=f"{heading} · {count}", icon="KEY", subtitle=None,
                            trailing=ft.Row([self.pool_switch, pool_menu], spacing=0, tight=True), children=children)
 
-    def _transcription_device(self) -> list:
-        """What koboldpull/ transcribes on (desktop: the combo of the same pool); nothing on a phone, which uses the
-        KoboldCpp of the user's PC."""
-        import transcription_core
+    def _transcription_run(self) -> "ft.Control":
+        """Which entries transcribe and what koboldpull/ runs on (desktop: the combos of the same pool). A phone has no
+        second choice: it uses the KoboldCpp of the user's PC."""
+        import transcription_core as tc
         from glossarion_mobile.ui.screens.local_ai import _real_phone
 
-        if _real_phone():
-            return []
-        key = transcription_core.DEVICE_KEY
-        self.device_picker = ft.Dropdown(
-            value=transcription_core.saved_device({key: self.controller.setting(key)}), dense=True, width=220,
-            label="koboldpull/ transcribes on", key="transcription-device",
-            tooltip="The NVIDIA GPU build of KoboldCpp is several times faster and a larger download. Ask me: asked "
-                    "once per run, before the GPU build is downloaded.",
-            options=[ft.DropdownOption(key=device, text=label) for device, label in transcription_core.DEVICES],
-            on_select=lambda e: self.controller.set_setting(key, e.control.value))
-        return [ft.Container(self.device_picker, padding=ft.Padding.only(top=8))]
+        def picker(key: str, control_key: str, label: str, tip: str, value: str, choices: Sequence) -> "ft.Dropdown":
+            return ft.Dropdown(
+                value=value, dense=True, width=220, label=label, key=control_key, tooltip=tip,
+                options=[ft.DropdownOption(key=choice, text=text) for choice, text in choices],
+                on_select=lambda e: self.controller.set_setting(key, e.control.value))
+
+        saved = {key: self.controller.setting(key) for key in (tc.BACKEND_KEY, tc.DEVICE_KEY)}
+        self.backend_picker = picker(tc.BACKEND_KEY, "transcription-backend", "Transcribe with", tc.BACKEND_TIP,
+                                     tc.saved_backend(saved), tc.BACKENDS)
+        self.device_picker = picker(tc.DEVICE_KEY, "transcription-device", "koboldpull/ transcribes on", tc.DEVICE_TIP,
+                                    tc.saved_device(saved), tc.DEVICES)
+        shown = [self.backend_picker] if _real_phone() else [self.backend_picker, self.device_picker]
+        return ft.Container(ft.Row(shown, wrap=True, spacing=12, run_spacing=8), padding=ft.Padding.only(top=8))
 
     def _footer(self) -> "ft.Control":
         self.add_button = ft.FilledButton(content="Add key", icon=ft.Icons.ADD, on_click=lambda e: self.open_editor(None))

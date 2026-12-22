@@ -115,6 +115,8 @@ OWNER_MODULES = (
     # U7: the image / generative and RPG Maker runners (TranslatorGUI mixins, moved verbatim)
     "image_job.py",
     "rpgmaker_job.py",
+    # speech to subtitles: the Transcription pool and its run settings
+    "transcription_core.py",
     "translator_gui.py",
 )
 OWNER_CLASSES = ("TranslatorGUI",)          # plus every *Mixin class in OWNER_MODULES
@@ -410,6 +412,7 @@ class Module:
     consts: dict = field(default_factory=dict)    # NAME -> literal value
     imports: dict = field(default_factory=dict)   # local NAME -> "module:NAME"
     class_consts: dict = field(default_factory=dict)  # class-body NAME -> str (config key constants)
+    others: dict = field(default_factory=dict)    # every scanned module by file name (``module.NAME`` constants)
 
 
 def _table_call(node):
@@ -1402,6 +1405,7 @@ class Collector:
             mod = load_module(src, name)
             if mod is not None:
                 self.mods[name] = mod
+                mod.others = self.mods
         if "translator_gui.py" not in self.mods:
             raise SystemExit(f"schema_extract: {src / 'translator_gui.py'} not found")
         _REF_SRC["dir"] = str(src)
@@ -2087,8 +2091,8 @@ def _local_literals(func_node):
 
 
 def _items_value(node, mod: Module, local_lits: dict):
-    """The literal list behind an addItems argument: a literal, a local / module constant,
-    or list(...) / tuple(...) of one."""
+    """The literal list behind an addItems argument: a literal, a local / module constant (also
+    ``module.NAME`` of a scanned module), or list(...) / tuple(...) of one."""
     if isinstance(node, ast.Call) and _call_name(node) in ("list", "tuple") and len(node.args) == 1:
         node = node.args[0]
     ok, value = literal(node)
@@ -2099,6 +2103,9 @@ def _items_value(node, mod: Module, local_lits: dict):
             return local_lits[node.id]
         if node.id in mod.consts:
             return mod.consts[node.id]
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        other = mod.others.get(f"{node.value.id}.py")
+        return other.consts.get(node.attr) if other else None
     return None
 
 

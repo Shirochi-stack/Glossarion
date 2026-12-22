@@ -120,6 +120,7 @@ def test_remembering_the_gpu_answer():
     assert config == {tc.DEVICE_KEY: "cpu", tc.BACKEND_KEY: "api"}
     assert [answer for answer, _text in tc.gpu_answers(692_000_000)] == ["gpu", "cpu", "api"]
     assert "692 MB" in tc.gpu_answers(692_000_000)[0][1]
+    assert tc.saved_backend(config) == "api" and tc.saved_backend({}) == tc.saved_backend({tc.BACKEND_KEY: "x"}) == "ask"
 
 
 def test_the_prompt_profile_is_built_in():
@@ -238,6 +239,61 @@ def test_errors_retry_rotate_or_stop(client, server, audio):
     tc.configure_key_pool({tc.KEYS: [own_server(server, "sk-1"), own_server(server, "sk-2")], tc.TOGGLE: True}, "api")
     assert rows(client.transcribe_audio(audio)) == [[0, 1000, "Hi"]]
     assert {headers["Authorization"] for _p, headers, _b in server.requests} == {"Bearer sk-1", "Bearer sk-2"}
+
+
+def keys_of(server):
+    return [headers["Authorization"].split()[-1] for _path, headers, _body in server.requests]
+
+
+def test_the_next_entry_takes_over_after_any_failure(client, server, audio, monkeypatch):
+    from unified_api_client import UnifiedClient, UnifiedClientError
+
+    def pool(*keys):
+        server.requests.clear()
+        tc.configure_key_pool({tc.KEYS: [{**own_server(server, key), "cooldown": 1} for key in keys], tc.TOGGLE: True}, "api")
+
+    good, refused, limited = server.answers[0], (401, {"error": "bad key"}), (429, {"error": "limit"})
+    pool("sk-1", "sk-2")
+    server.answers = [refused, good]
+    assert rows(client.transcribe_audio(audio)) == [[0, 1000, "Hi"]] and keys_of(server) == ["sk-1", "sk-2"]
+    # every entry refused: each is tried once and the last error is raised
+    pool("sk-1", "sk-2", "sk-3")
+    server.answers = [refused, refused, (403, {"error": "no access"})]
+    with pytest.raises(UnifiedClientError, match="HTTP 403: no access"):
+        client.transcribe_audio(audio)
+    assert sorted(keys_of(server)) == ["sk-1", "sk-2", "sk-3"]
+    # a rate-limited entry comes back after its rest when no other one works
+    monkeypatch.setattr(UnifiedClient, "_sleep_with_cancel", lambda self, wait, interval=0.1: time.sleep(min(wait, 0.2)) or True)
+    pool("sk-1", "sk-2")
+    server.answers = [limited, refused, good]
+    assert rows(client.transcribe_audio(audio)) == [[0, 1000, "Hi"]] and keys_of(server) == ["sk-1", "sk-2", "sk-1"]
+    # a refused entry is not a free one: the other's own retries end the request
+    monkeypatch.setattr(UnifiedClient, "_get_max_retries", lambda self: 3)
+    pool("sk-1", "sk-2")
+    server.answers = [refused, limited]
+    with pytest.raises(UnifiedClientError, match="HTTP 429"):
+        client.transcribe_audio(audio)
+    assert keys_of(server) == ["sk-1", "sk-2", "sk-2", "sk-2"]
+
+
+def test_without_the_pool_the_main_multi_keys_transcribe(client, server, audio, monkeypatch):
+    from multi_api_key_manager import APIKeyPool
+
+    pool = APIKeyPool()
+    not_for_audio = {**own_server(server, "sk-0"), "disabled_contexts": ["transcription"]}
+    pool.load_from_list([{"api_key": "", "model": tc.LOCAL_MODEL}, not_for_audio, {"api_key": "x", "model": "gpt-5.4"},
+                         own_server(server, "sk-1"), own_server(server, "sk-2")])
+    monkeypatch.setattr(client, "_multi_key_mode", True)
+    monkeypatch.setattr(client, "_api_key_pool", pool, raising=False)
+
+    def ask_for_an_api_key(*args, **kwargs):
+        raise kp.KoboldPullUseApi("api")
+
+    monkeypatch.setattr(kp, "ensure_ready", ask_for_an_api_key)
+    tc.configure_key_pool({tc.KEYS: [{"model": tc.LOCAL_MODEL}], tc.TOGGLE: False}, "local")
+    server.answers = [(401, {"error": "bad key"}), server.answers[0]]
+    assert rows(client.transcribe_audio(audio)) == [[0, 1000, "Hi"]]
+    assert keys_of(server) == ["sk-1", "sk-2"]
 
 
 def test_force_stop_ends_a_running_request(client, server, audio, monkeypatch):
@@ -372,6 +428,10 @@ def test_whisper_names_are_pinned_files():
     assert kp.parse_model("koboldpull/Whisper-Tiny")[1] == "ggml-tiny-q5_1.bin"
     assert kp.parse_model("koboldpull/someone/whisper-ja/ggml-ja.bin") == ("someone/whisper-ja", "ggml-ja.bin", "")
     assert all(len(digest) == 64 and size > 1e6 for _file, size, digest in kp.STT_MODELS.values())
+    for model in (tc.LOCAL_MODEL, "koboldpull/someone/whisper-ja/ggml-ja.bin"):   # never served as another kind
+        for kind in ("tts", "image"):
+            with pytest.raises(kp.KoboldPullError, match="only transcribes audio"):
+                kp.ensure_ready(model, kind)
 
 
 def test_gpu_question_answers(kobold):
@@ -381,8 +441,11 @@ def test_gpu_question_answers(kobold):
         kp.set_gpu_question(lambda gpu, size: questions.append((gpu, size)) or value)
 
     answer_with("")
-    with pytest.raises(kp.KoboldPullCancelled):
-        kp.ensure_ready(tc.LOCAL_MODEL, "stt")
+    for _part in range(3):   # closing the dialog stops every waiting part, without asking again
+        with pytest.raises(kp.KoboldPullCancelled):
+            kp.ensure_ready(tc.LOCAL_MODEL, "stt")
+    assert len(questions) == 1
+    kp.set_stt_device("ask")   # the next run
     answer_with("api")
     with pytest.raises(kp.KoboldPullUseApi):
         kp.ensure_ready(tc.LOCAL_MODEL, "stt")
@@ -449,18 +512,23 @@ def qt():
     app.processEvents()
 
 
-def test_the_pool_view_on_desktop(qt, tmp_path):
+@pytest.fixture
+def window(qt, tmp_path):
     from PySide6.QtWidgets import QWidget
 
+    made = QWidget()
+    made.config = {}
+    made.config_file_path = str(tmp_path / "config.json")
+    made.save_config = lambda show_message=False: None
+    qt[1].append(made)
+    return made
+
+
+def test_the_pool_view_on_desktop(qt, window):
     import multi_api_key_manager as mkm
 
-    app, made = qt
-    window = QWidget()
-    window.config = {}
-    window.config_file_path = str(tmp_path / "config.json")
-    window.save_config = lambda show_message=False: None
     dialog = mkm.MultiAPIKeyDialog(window, window, preview_pool="transcription")
-    made += [dialog, window]
+    qt[1].insert(0, dialog)
     assert [key["model"] for key in window.config[tc.KEYS]] == [tc.LOCAL_MODEL]
     assert dialog.use_transcription_keys_checkbox.isChecked() and window.config[tc.TOGGLE]
     assert dialog._dedicated_widget("transcription", "tree").topLevelItemCount() == 1
@@ -468,6 +536,47 @@ def test_the_pool_view_on_desktop(qt, tmp_path):
     assert combo.currentData() == "ask"
     combo.setCurrentIndex(combo.findData("cpu"))
     assert window.config[tc.DEVICE_KEY] == "cpu"
+    combo = dialog.transcription_backend_combo   # undoes "Don't ask again" on "Use an API key instead"
+    assert combo.currentData() == "ask" and tc.BACKEND_KEY not in window.config
+    for backend in ("api", "local", "ask"):
+        combo.setCurrentIndex(combo.findData(backend))
+        assert window.config[tc.BACKEND_KEY] == backend
+
+
+def test_only_opening_the_pool_or_turning_it_on_adds_the_local_entry(qt, window, monkeypatch):
+    """The full manager builds every pool's section; that alone changes nothing."""
+    import multi_api_key_manager as mkm
+
+    monkeypatch.setattr(mkm, "animate_icon", lambda *args: None)   # it would outlive the dialog
+    window.config.update({tc.KEYS: [], tc.TOGGLE: False})
+    dialog = mkm.MultiAPIKeyDialog(window, window)
+    qt[1].insert(0, dialog)
+    dialog._ensure_key_pool_section("transcription")
+    assert dialog._dedicated_widget("transcription", "tree") is not None
+    assert window.config[tc.KEYS] == [] and window.config[tc.TOGGLE] is False
+    dialog.use_transcription_keys_checkbox.setChecked(True)
+    assert [key["model"] for key in window.config[tc.KEYS]] == [tc.LOCAL_MODEL] and window.config[tc.TOGGLE] is True
+    assert dialog._dedicated_widget("transcription", "tree").topLevelItemCount() == 1
+
+
+def test_the_key_test_sends_nothing_for_transcription(qt, window, monkeypatch):
+    import key_pool_service
+    import multi_api_key_manager as mkm
+
+    window.config.update({tc.KEYS: [{"api_key": "gsk", "model": "groq/whisper-large-v3"},
+                                    {"api_key": "", "model": tc.LOCAL_MODEL}], tc.TOGGLE: True})
+    before = json.dumps(window.config[tc.KEYS])
+    dialog = mkm.MultiAPIKeyDialog(window, window, preview_pool="transcription")
+    qt[1].insert(0, dialog)
+    shown = []
+    monkeypatch.setattr(mkm.QMessageBox, "information", lambda _parent, _title, text: shown.append(text))
+    monkeypatch.setattr(dialog, "_dedicated_test_single_key", lambda *args: pytest.fail("no request"))
+    monkeypatch.setattr(mkm.QTimer, "singleShot", lambda *args: pytest.fail("no request"))
+    dialog._dedicated_widget("transcription", "tree").topLevelItem(0).setSelected(True)
+    dialog._dedicated_test_selected("transcription")
+    dialog._dedicated_test_all("transcription")
+    assert shown == [key_pool_service.UNTESTABLE_POOLS["transcription"]] * 2
+    assert json.dumps(window.config[tc.KEYS]) == before
 
 
 @pytest.mark.parametrize("button, remember, kept", [(0, False, {}), (1, True, {tc.DEVICE_KEY: "cpu"}),

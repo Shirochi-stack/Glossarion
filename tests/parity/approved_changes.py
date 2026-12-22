@@ -9341,7 +9341,9 @@ APPROVED = (
     {
         "date": "2026-12-22",
         "what": "New Transcription key pool (transcription_keys / use_transcription_keys, off): exported and set up like "
-                "the other dedicated pools; new built-in 'Transcription' prompt profile after 'Subtitle Translation' "
+                "the other dedicated pools; its page's 'Transcribe with' (video_transcribe_backend, ask) and "
+                "'koboldpull/ transcribes on' (transcription_local_device, ask), written only there and by \"Don't ask "
+                "again\" on the GPU question; new built-in 'Transcription' prompt profile after 'Subtitle Translation' "
                 "(always included, cannot be deleted)",
         "source": {
             "src/owner_state.py": [_TRANSCRIPTION_VAR_ROW, _TRANSCRIPTION_PROFILE_LIST_ROW,

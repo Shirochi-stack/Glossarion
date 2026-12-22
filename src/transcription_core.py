@@ -28,8 +28,13 @@ TOGGLE = "use_transcription_keys"
 #: What the local engine runs on: ``ask`` (the "Speed up transcription?" question), ``gpu`` or ``cpu``.
 DEVICE_KEY = "transcription_local_device"
 DEVICES = (("ask", "Ask me"), ("gpu", "NVIDIA GPU"), ("cpu", "CPU"))
-#: Where to transcribe: ``ask`` / ``local`` / ``api``.
+DEVICE_TIP = ("The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\n"
+              "Ask me: asked once per run, before the GPU build is downloaded.")
+#: Where to transcribe: ``ask`` (at the start of a run; on this computer when nobody can be asked), ``local`` or ``api``.
 BACKEND_KEY = "video_transcribe_backend"
+BACKENDS = (("ask", "Ask me"), ("local", "On this computer"), ("api", "API keys"))
+BACKEND_TIP = ("Which entries of this list transcribe: the free koboldpull/ ones on this computer, or the API ones.\n"
+               "Ask me: asked when a video is transcribed.")
 
 PROFILE_NAME = "Transcription"
 #: The built-in text of the "Transcription" prompt profile (editable in every GUI).
@@ -66,7 +71,7 @@ def ensure_local_transcription_entry(config: dict) -> bool:
     """Add the local Whisper entry (no key) to the end of the Transcription pool and turn the pool on, when it has no
     ``koboldpull/`` entry. The user's own entries are never removed or reordered. True when ``config`` changed; the
     caller saves it."""
-    keys = config.get(KEYS)
+    keys = config.get('transcription_keys', [])
     keys = list(keys) if isinstance(keys, list) else []
     if any(is_local_entry(key) for key in keys):
         return False
@@ -85,8 +90,13 @@ def entries_for(keys: Any, backend: str = "") -> List[dict]:
 
 
 def saved_device(config: dict) -> str:
-    device = str(config.get(DEVICE_KEY) or "").strip().lower()
+    device = str(config.get('transcription_local_device', 'ask') or "").strip().lower()
     return device if device in dict(DEVICES) else "ask"
+
+
+def saved_backend(config: dict) -> str:
+    backend = str(config.get('video_transcribe_backend', 'ask') or "").strip().lower()
+    return backend if backend in dict(BACKENDS) else "ask"
 
 
 def configure_key_pool(config: dict, backend: Optional[str] = None, log: Optional[Callable[[str], None]] = None) -> str:
@@ -97,7 +107,7 @@ def configure_key_pool(config: dict, backend: Optional[str] = None, log: Optiona
 
     ensure_local_transcription_entry(config)
     if backend not in ("local", "api"):
-        backend = "api" if str(config.get(BACKEND_KEY) or "").strip().lower() == "api" else "local"
+        backend = "api" if saved_backend(config) == "api" else "local"
     keys = config.get(KEYS) or []
     os.environ["USE_TRANSCRIPTION_KEYS"] = "1" if config.get(TOGGLE) else "0"
     os.environ["TRANSCRIPTION_API_KEYS"] = json.dumps(keys)

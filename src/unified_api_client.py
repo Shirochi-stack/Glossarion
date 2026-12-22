@@ -8611,17 +8611,26 @@ class UnifiedClient:
         self._refresh_rotation_settings_from_environment()
 
         max_attempts = max(1, len(getattr(pool, 'keys', []) or []))
+        # Transcription goes on to the next entry after any failure (the entries are different services), as the Rust
+        # app does: ``failed`` entries are out for this request; a rate-limited one rests once and comes back.
+        failover = context == 'transcription'
+        failed, rested = set(), set()
+        if failover:
+            max_attempts *= 2
         last_error = None
         for _attempt in range(max_attempts):
             if self._is_stop_requested():
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
             # ⏳ Request Queue: every usable key of this pool in its window -> wait before sending
             self._wait_for_request_queue(pool=pool, request_id=request_id)
+            if failover and not self._wait_for_a_resting_key(pool, failed):
+                break
 
             try:
                 key_info = pool.get_key_for_request(
                     force_rotation=getattr(self, '_force_rotation', True),
                     rotation_frequency=getattr(self, '_rotation_frequency', 1),
+                    **({'exclude': failed} if failover else {}),
                 ) if hasattr(pool, 'get_key_for_request') else pool.get_key_for_thread(
                     force_rotation=False,
                     rotation_frequency=getattr(self, '_rotation_frequency', 1),
@@ -8629,6 +8638,8 @@ class UnifiedClient:
             except Exception as exc:
                 raise UnifiedClientError(f"{label} key pool selection failed: {exc}", error_type="no_keys")
             if not key_info:
+                if failover:
+                    continue  # another part has just taken the free key's turn
                 raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
 
             key_entry, key_idx = key_info[0], key_info[1]
@@ -8641,6 +8652,7 @@ class UnifiedClient:
 
             import copy as _copy
             temp = _copy.copy(self)
+            temp._failed_key_indexes = failed
             temp._thread_local = threading.local()
             temp._model_lock = threading.RLock()
             temp._sequential_send_lock = threading.Lock()
@@ -8783,8 +8795,8 @@ class UnifiedClient:
                 return result
             except Exception as exc:
                 last_error = exc
+                details = getattr(exc, 'details', None)
                 try:
-                    details = getattr(exc, 'details', None)
                     retry_after = details.get('retry_after_seconds') if isinstance(details, dict) else None
                     if self._is_rate_limit_error(exc):
                         retry_after = self._server_retry_after(exc) or retry_after
@@ -8792,7 +8804,18 @@ class UnifiedClient:
                                         cooldown=retry_after)
                 except Exception:
                     pass
-                if not self._is_rate_limit_error(exc):
+                if failover:
+                    error_type = getattr(exc, 'error_type', None)
+                    # "Use an API key instead" starts the request again with the API entries, once
+                    if error_type == 'cancelled' or (
+                            error_type == 'use_api' and self.__class__._transcription_backend != 'api'):
+                        raise
+                    if isinstance(details, dict) and details.get('other_key_free') and key_idx not in rested:
+                        rested.add(key_idx)
+                    else:
+                        failed.add(key_idx)
+                    print(f"⚠️ {label} with {temp.model} failed: {exc}")
+                elif not self._is_rate_limit_error(exc):
                     raise
             finally:
                 try:
@@ -8803,6 +8826,16 @@ class UnifiedClient:
         if last_error:
             raise last_error
         raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
+
+    def _wait_for_a_resting_key(self, pool, failed) -> bool:
+        """Wait until a key of ``pool`` outside ``failed`` (indexes) can be used; False when none is left."""
+        while True:
+            wait = pool.seconds_until_ready(failed)
+            if not wait:
+                return wait is not None
+            print(f"⏳ Transcription: every key is resting, waiting {wait:.0f}s")
+            if not self._sleep_with_cancel(wait, 0.1):
+                raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
 
     def activate_refinement_key_pool_for_batch(self):
         """Bind the refinement key pool for a whole batch without per-request override locking."""
@@ -11138,11 +11171,14 @@ class UnifiedClient:
             # Audio must participate in multi-key/per-key-delay setup just like
             # translation calls. Without this, it can skip key rotation and the
             # individual key's API call delay.
-            if getattr(self, "_multi_key_mode", False) and _key_pool_env(f"USE_{context.upper()}_KEYS", "0") != "1":
-                self._ensure_thread_client()
-                _api_watchdog_update_model(getattr(self, "model", None), request_id)
-
             pool, key_list = getattr(self, f"_resolve_{context}_key_pool")()
+            if pool is None and getattr(self, "_multi_key_mode", False):
+                if context == "transcription" and getattr(self._api_key_pool, "keys", None):
+                    pool = self._api_key_pool  # the main keys, with the Transcription pool's failover
+                else:
+                    self._ensure_thread_client()
+                    _api_watchdog_update_model(getattr(self, "model", None), request_id)
+
             if pool is None:
                 # ⏳ Request Queue (main key / main pool): wait before sending
                 self._wait_for_request_queue(request_id=request_id)
@@ -11312,15 +11348,16 @@ class UnifiedClient:
                 problem = str(exc)
             status = response.status_code if response is not None else None
             retry = status in (None, 200, 201, 408, 429) or status >= 500
-            if status == 429 and self._multi_key_mode and any(
-                    index != self.current_key_index and key.is_available()
-                    for index, key in enumerate(getattr(self._api_key_pool, "keys", None) or ())):
-                last = True   # the pool rests this key and takes a free one
-            if last or not retry:
+            given_up = getattr(self, "_failed_key_indexes", ())
+            other_key_free = status == 429 and self._multi_key_mode and any(
+                index != self.current_key_index and index not in given_up and key.is_available()
+                for index, key in enumerate(getattr(self._api_key_pool, "keys", None) or ()))
+            if last or not retry or other_key_free:   # the pool rests this key and takes the free one
                 raise UnifiedClientError(
                     f"Transcription failed: {problem}", http_status=status,
                     error_type="rate_limit" if status == 429 else "api_error",
-                    details={"retry_after_seconds": self._server_retry_after(response=response)} if status == 429 else None)
+                    details={"retry_after_seconds": self._server_retry_after(response=response),
+                             "other_key_free": other_key_free} if status == 429 else None)
             wait = min(2 ** attempt + random.uniform(0, 1), 30)
             if status == 429:
                 wait = self._respect_retry_after_wait(wait, response=response, label="Transcription")

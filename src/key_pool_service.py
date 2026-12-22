@@ -1033,8 +1033,8 @@ def build_test_request(entry, pool='main', *, timeout=None, api_key=None, model=
     ``{'attrs': [(name, value)], 'log': kind or None, 'value': ...}``), ``debug`` (the desktop
     debug-log wording or None), ``messages``, ``send_kwargs``, ``timeout`` (seconds) and
     ``testable`` / ``reason`` (False for the Audio / TTS, Transcription and Image gen / edit pools; the desktop
-    still sends the chat probe for them). *api_key* / *model* override the entry's (the dialog
-    passes the values it read when the test was queued).
+    still sends the chat probe for them, except for Transcription). *api_key* / *model* override the entry's (the
+    dialog passes the values it read when the test was queued).
     """
     if api_key is None:
         api_key = _entry_value(entry, 'api_key', '')
