@@ -300,6 +300,21 @@ def test_the_gpu_question_and_dont_ask_again():
     asyncio.run(scenario())
 
 
+def test_whisper_gets_the_memory_of_the_translation_model(monkeypatch):
+    import whisper_on_device
+    from glossarion_mobile.services import kobold_confirm
+    from glossarion_mobile.services.local_llm import service
+
+    freed = []
+    monkeypatch.setattr(whisper_on_device, "_make_room", [None])
+    kobold_confirm.install(lambda: None, lambda: None)
+    monkeypatch.setattr(service, "default_service", lambda: None)
+    whisper_on_device._make_room[0]()   # no engine: nothing to free
+    monkeypatch.setattr(service, "default_service", lambda: type("Engine", (), {"unload": lambda self: freed.append(1)})())
+    whisper_on_device._make_room[0]()
+    assert freed == [1]
+
+
 def test_koboldpull_asks_through_the_registered_question(monkeypatch, tmp_path):
     import koboldpull
     from glossarion_mobile.services import kobold_confirm

@@ -141,6 +141,10 @@ def test_what_goes_wrong_is_said(engine, speech, tmp_path, monkeypatch):
     with pytest.raises(wod.WhisperError, match="Not enough free memory for ggml-small.bin.*smaller Whisper model"):
         wod.transcribe(str(model), speech)
     assert wod.transcribe(str(model), sound(tmp_path / "empty.wav", frames=0))["segments"] == []
+    # the app gives its translation model's memory first
+    monkeypatch.setattr(wod, "_make_room", [None])
+    wod.set_make_room(lambda: monkeypatch.setattr(wod, "_free_memory", lambda: 4_000_000_000))
+    assert wod.transcribe(str(model), speech)["language"] == "ko"
 
 
 # ---- the entries of Transcription Keys ----------------------------------------------------------------------------

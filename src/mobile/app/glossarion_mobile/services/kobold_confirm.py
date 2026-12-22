@@ -120,6 +120,15 @@ class GpuQuestion(KoboldConfirm):
         return value
 
 
+def free_translation_model() -> None:
+    """Whisper needs memory: the on-device translation model goes, unless it is answering; it loads again when used."""
+    from glossarion_mobile.services.local_llm import service
+
+    engine = service.default_service()
+    if engine is not None:
+        engine.unload()
+
+
 def install(page: Callable[[], Any], loop: Callable[[], Any], store: Any = None) -> Optional[KoboldConfirm]:
     """Register the questions with ``koboldpull`` (None when the module is not in this build); ``store``: where the GPU
     question's "Don't ask again" is kept."""
@@ -131,6 +140,11 @@ def install(page: Callable[[], Any], loop: Callable[[], Any], store: Any = None)
     confirm = KoboldConfirm(page=page, loop=loop)
     koboldpull.set_confirm(confirm)
     koboldpull.set_gpu_question(GpuQuestion(page=page, loop=loop, store=store))
+    try:
+        import whisper_on_device
+        whisper_on_device.set_make_room(free_translation_model)
+    except Exception as exc:
+        log.info("whisper_on_device is not available: %s", exc)
     try:  # the same question before Glossarion's own browser download (a desktop with no Chromium browser)
         import chrome_for_testing
         chrome_for_testing.set_confirm(confirm)

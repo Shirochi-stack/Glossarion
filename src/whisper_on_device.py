@@ -28,6 +28,7 @@ _REPORT_SECONDS = 15
 
 _lock = threading.RLock()
 _loaded: Dict[str, Any] = {"path": "", "context": None, "binding": None}
+_make_room: list[Optional[Callable[[], Any]]] = [None]
 
 
 class WhisperError(RuntimeError):
@@ -77,6 +78,11 @@ def describe() -> str:
     return f"{engine.__name__}: {engine.whisper_print_system_info()}"
 
 
+def set_make_room(callback: Optional[Callable[[], Any]]) -> None:
+    """``callback()`` frees the app's own large memory (its translation model) when Whisper needs the room."""
+    _make_room[0] = callback
+
+
 def _free_memory() -> int:
     """Bytes the app can still take, 0 when the system does not say."""
     try:
@@ -94,6 +100,9 @@ def _free_memory() -> int:
 def _check_memory(path: str) -> None:
     """Refuse a model the phone has no room for: the system would end the app in the middle of the run."""
     needed, free = int(os.path.getsize(path) * 1.5) + 200_000_000, _free_memory()
+    if 0 < free < needed and _make_room[0]:
+        _make_room[0]()
+        free = _free_memory()
     if 0 < free < needed:
         raise WhisperError(f"Not enough free memory for {os.path.basename(path)}: it needs about {needed / 1e9:.1f} GB and "
                            f"{free / 1e9:.1f} GB is free. Close other apps, or choose a smaller Whisper model in "
