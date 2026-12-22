@@ -102,6 +102,8 @@ modules = [
   # Video and audio files for the subtitle feature: tracks, sidecar files, audio cutting, mux (Flet Mini runs the
   # ffmpeg back end; phones have no back end yet, so video_media reports that nothing is installed there).
   "video_media", "ffmpeg_deps", "transcription_core", "subtitle_settings", "subtitle_style", "video_subtitle_job",
+  # Picture subtitles read into text, and the PP-OCR engine it shares with ocr_manager.
+  "subtitle_ocr", "ppocr_engine",
   # Hugging Face GGUF search + repo listing (the on-device downloads' services/local_llm/hf is this module;
   # the desktop Hugging Face search dialog uses it too).
   "hf_search_core",

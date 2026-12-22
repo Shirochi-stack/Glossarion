@@ -114,7 +114,7 @@ class VideoQuestions(KoboldConfirm):
         if self.store is not None:
             keys = self.store.get(transcription_core.KEYS, None)
             question.api_entry = ss.first_api_entry({transcription_core.KEYS: keys}) or question.api_entry
-        self.controls["api"].label = question.backends[1][1]
+        self.controls["api"].value = question.backends[1][1]
 
     @staticmethod
     def _heading(text: str) -> Any:
@@ -126,11 +126,25 @@ class VideoQuestions(KoboldConfirm):
         """One radio per ``(text, enabled)``; the group's value is the row number."""
         import flet as ft
 
-        radios = [ft.Radio(value=str(n), label=text, disabled=not enabled, key=f"{key}-{n}")
-                  for n, (text, enabled) in enumerate(rows)]
-        group = ft.RadioGroup(value=str(selected), key=key, content=ft.Column(radios, spacing=0, tight=True))
+        group = ft.RadioGroup(value=str(selected), key=key, content=ft.Column(spacing=0, tight=True))
+
+        def pick(number: int) -> None:
+            group.value = str(number)
+            self.ctx.push(group)
+
+        for n, (text, enabled) in enumerate(rows):
+            row = self._with_text(ft.Radio(value=str(n), key=f"{key}-{n}"), text, lambda n=n: pick(n))
+            row.disabled = not enabled
+            group.content.controls.append(row)
         self.controls[key] = group
         return group
+
+    @staticmethod
+    def _with_text(control: Any, text: str, on_tap: Callable[[], None]) -> Any:
+        """A radio or checkbox with its text, which goes on in the next line on a phone (their own labels are cut off)."""
+        import flet as ft
+
+        return ft.Row([control, ft.Container(ft.Text(text), expand=True, on_click=lambda e=None: on_tap())], spacing=0)
 
     def _picker(self, key: str, rows: list, selected: str, width: int = 200) -> Any:
         import flet as ft
@@ -145,9 +159,14 @@ class VideoQuestions(KoboldConfirm):
         import flet as ft
         import subtitle_settings as ss
 
-        box = ft.Checkbox(label=ss.DONT_ASK, value=False, key="video-dont-ask")
+        box = ft.Checkbox(value=False, key="video-dont-ask")
+
+        def toggle() -> None:
+            box.value = not box.value
+            self.ctx.push(box)
+
         self.controls["dont_ask"] = box
-        return box
+        return self._with_text(box, ss.DONT_ASK, toggle)
 
     def _source(self, question: Any) -> tuple:
         import flet as ft
@@ -166,7 +185,7 @@ class VideoQuestions(KoboldConfirm):
         body.append(dont_ask)
         return body, lambda: ss.SourceAnswer(
             rows[int(group.value)][0], (others.value if others else question.other_language) or "auto",
-            bool(dont_ask.value)), lambda: ""
+            bool(self.controls["dont_ask"].value)), lambda: ""
 
     def _options(self, question: Any) -> tuple:
         import flet as ft
@@ -180,7 +199,7 @@ class VideoQuestions(KoboldConfirm):
             names = [value for value, _text in question.backends]
             backends = self._radios("video-backend", [(text, True) for _value, text in question.backends],
                                     names.index(question.backend))
-            self.controls["api"] = backends.content.controls[1]
+            self.controls["api"] = backends.content.controls[1].controls[1].content
             audio = self._picker("video-audio-language", ss.audio_languages(), question.audio_language)
             audio.label = ss.AUDIO_LANGUAGE.rstrip(":")
             keys = ft.TextButton(content=ss.KEYS_BUTTON, key="video-keys", visible=self.open_keys is not None,
@@ -209,7 +228,7 @@ class VideoQuestions(KoboldConfirm):
 
         return body, lambda: ss.OptionsAnswer(
             backend=backend(), audio_language=(audio.value if audio else question.audio_language) or "auto",
-            output_mode=modes[int(output.value)], languages=languages.ticked(), dont_ask=bool(dont_ask.value),
+            output_mode=modes[int(output.value)], languages=languages.ticked(), dont_ask=bool(self.controls["dont_ask"].value),
             style=look.values if look.values != question.style else {}), problem
 
 

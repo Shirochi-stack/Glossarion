@@ -117,12 +117,14 @@ def test_a_run_asks_both_questions_from_its_thread():
             worker.start()
             dialog = await next_dialog(1)
             rows = controls["video-source"].content.controls
-            assert dialog.title.value == ss.SOURCE_TITLE and [row.disabled for row in rows] == [False, True, False]
-            controls["video-source"].value = "2"     # transcribe this one; the other video has the same track
+            assert dialog.title.value == ss.SOURCE_TITLE and [row.disabled for row in rows] == [False, False, False]
+            assert rows[0].controls[1].content.value.startswith("Track 1")
+            rows[2].controls[1].on_click()           # its text: transcribe this one; the other video has the same track
+            assert controls["video-source"].value == "2"
             controls["video-others"].value = "ja"
             controls["proceed"]()
             await next_dialog(2)
-            assert [row.label for row in controls["video-backend"].content.controls][1].endswith(ss.NO_API_ENTRY)
+            assert controls["api"].value.endswith(ss.NO_API_ENTRY)
             listing, backend = controls["languages"], controls["video-backend"]
             boxes = [row.controls[0].content for row in listing.controls]
             assert boxes[0].label == "English" and boxes[0].value and not boxes[1].value
@@ -137,7 +139,7 @@ def test_a_run_asks_both_questions_from_its_thread():
             assert controls["warning"].value == transcription_core.NO_API_KEYS and not answers
             controls["keys"].on_click()              # the keys page, then the same question again
             await next_dialog(3)
-            assert len(opened) == 1 and controls["api"].label.endswith("groq/whisper-large-v3")
+            assert len(opened) == 1 and controls["api"].value.endswith("groq/whisper-large-v3")
             controls["video-output"].value, controls["dont_ask"].value = "1", True
             editor = controls["style"].change()      # the style editor opens over the question
             editor.mode.value, editor.fields["size"].value = "custom", "72"
@@ -202,14 +204,17 @@ def test_the_subtitles_section_and_its_style_editor(tmp_path, monkeypatch):
         assert section.title == ss.SECTION_TITLE and section.group == "Translation"
         assert set(section.keys) == {f"video_subtitle_{name}" for name in (
             "ask_again", "source", "source_language", "output_format", "style", "style_mode", "override_styles",
-            "font_file")} | {"video_output_mode", "video_output_container", "video_output_languages"}
+            "font_file")} | {"video_output_mode", "video_output_container", "video_output_languages"} | {
+            f"video_ocr_{name}" for name in ("model", "language", "use_detector", "flatten_to_white", "skip_pinyin_lines",
+                                             "skip_romanization_lines", "system_prompt", "user_prompt", "workers",
+                                             "api_delay")}
         store = helpers._memory_store(tmp_path, schema=schema)
         ctx = helpers._ctx(store, schema, session.page)
         screen = SectionPage(helpers._match("/settings/s/other.subtitles#video_subtitle_font_file"), ctx)
         session.page.views[0].controls.append(screen.get_body())
         session.page.update()
         assert screen.focus_target == "video_subtitle_style"   # the search finds the editor's settings on its tile
-        assert screen.keys[0] == "video_subtitle_ask_again" and screen.keys[-1] == "video_subtitle_style"
+        assert screen.keys[0] == "video_subtitle_ask_again" and screen.keys[7:9] == ["video_subtitle_style", "video_ocr_model"]
         assert not set(screen.keys) & set(FOLDED_KEYS)
         shown = screen.tiles
         assert isinstance(shown["video_subtitle_ask_again"], tiles.SwitchTile)
@@ -278,6 +283,68 @@ def test_the_subtitles_section_and_its_style_editor(tmp_path, monkeypatch):
         assert st.editor_values(saved)["color"] == "#FF8800" and store.get("video_subtitle_style_mode") == "custom"
         assert style.value_text.value == ss.style_summary(ss.style_values(ss.load(store.snapshot())))
         assert style.reset() and not store.has("video_subtitle_style") and not store.has("video_subtitle_style_mode")
+        store._saver.close()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_the_ocr_settings(tmp_path):
+    import subtitle_ocr as so
+    from glossarion_mobile.ui.settings import tiles
+    from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+    from glossarion_mobile.ui.settings.section_page import SECTION_POOL_KEYS, SectionPage
+
+    helpers = _settings_tests()
+
+    async def scenario():
+        _conn, session = helpers._fake_session("android")
+        schema = SchemaAccess()
+        store = helpers._memory_store(tmp_path, schema=schema)
+        store.set("vision_ocr_keys", [{"api_key": "k", "model": "gpt-4o"}, {"api_key": "k", "model": "deepseek-chat"}])
+        ctx = helpers._ctx(store, schema, session.page)
+        screen = SectionPage(helpers._match("/settings/s/other.subtitles"), ctx)
+        session.page.views[0].controls.append(screen.get_body())
+        session.page.update()
+        assert "vision_ocr_keys" in SECTION_POOL_KEYS["other.subtitles"]
+        config = store.snapshot
+        names = [key for key in screen.keys if key.startswith("video_ocr_")]
+        assert len(names) == 10
+        # every one of them has a tile, whatever part of the page is shown
+        shown = {key: tiles.make_tile(schema.spec(key), ctx) for key in names}
+        assert [type(shown[f"video_ocr_{name}"]) for name in ("model", "language", "use_detector", "system_prompt")] == [
+            tiles.SubtitleOcrModelTile, tiles.DropdownTile, tiles.SwitchTile, tiles.PromptTile]
+
+        def used():
+            for tile in shown.values():
+                tile.refresh(push=False)
+            return {key[10:] for key, tile in shown.items() if not tile.hidden_reason}
+
+        both = {"model", "flatten_to_white", "skip_pinyin_lines", "skip_romanization_lines"}
+        model = shown["video_ocr_model"]
+        assert model.options() == so.model_choices(config()) + [("custom", so.CUSTOM_LABEL)]
+        assert model.summary() == so.AUTO_LABEL and used() == both | {"language", "use_detector"}
+        values = [value for value, _label in model.options()]
+        assert model.choose(values.index("qota")) and store.get("video_ocr_model") == "qota"
+        assert used() == both | {"use_detector"}
+        assert model.choose(values.index("pool:gpt-4o")) and model.summary() == "Vision OCR Keys: gpt-4o"
+        assert used() == both | {"system_prompt", "user_prompt", "workers", "api_delay"}
+        # a model of the user's own
+        assert not model.choose(len(values) - 1) and model.custom_field.visible
+        assert store.get("video_ocr_model") == "pool:gpt-4o"
+        model.custom_field.value = "just-a-name"
+        assert not model.use_custom() and model.error == so.ERR_CUSTOM_ID and model.custom_field.visible
+        model.custom_field.value = "me/ocr/ja"
+        assert model.use_custom() and store.get("video_ocr_model") == "hf:me/ocr/ja" and model.error is None
+        assert not model.custom_field.visible and model.summary() == "Hugging Face: me/ocr/ja"
+        model.choose(len(model.options()) - 1)
+        model.custom_field.value = " "
+        assert not model.use_custom() and store.get("video_ocr_model") == "hf:me/ocr/ja" and not model.custom_field.visible
+        # the prompts: the built-in text until the user saves another
+        prompt = shown["video_ocr_user_prompt"]
+        editor = prompt.activate()
+        assert prompt.value() == prompt.default() == so.DEFAULT_USER_PROMPT
+        editor.close()
         store._saver.close()
 
     asyncio.run(scenario())
@@ -381,6 +448,17 @@ def test_the_progress_manager_page_of_a_video(video, tmp_path, monkeypatch):
         tab.toggle_select("language:en", True)
         assert await tab.retranslate_languages()
         assert not await tab.make_output() and said == [vj.ERR_NO_LANGUAGE_DONE]
+        # picture subtitles: their own row and button in place of the audio parts
+        assert tab.parts_button.visible and not tab.pictures_button.visible
+        vj.change_record(video.folder, lambda r: (
+            r["source"]["choice"].update(kind="ocr", index=1), r["languages"][0].update(status="done"),
+            r.update(parts=[], pictures=[{"start": 0, "end": 9, "file": "0.png", "status": "done", "text": "Hi", "error": ""}])))
+        await screen.reload_progress()
+        assert [(row.kind, row.title) for row in tab.rows][1] == ("pictures", "Subtitle pictures")
+        assert not tab.parts_button.visible and tab.pictures_button.visible and not tab.pictures_button.disabled
+        assert await tab.read_pictures_again()
+        record = vj.load_record(video.folder)
+        assert record["pictures"][0]["status"] == record["languages"][0]["status"] == "pending"
         service.jobs = types.SimpleNamespace(any_busy=True)
         assert not await tab.make_output() and "running" in said[1].lower()
 

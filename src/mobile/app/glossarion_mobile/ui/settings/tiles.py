@@ -1059,6 +1059,63 @@ class VideoContainerTile(DropdownTile):
         return out
 
 
+class SubtitleOcrModelTile(DropdownTile):
+    """Subtitles › Read with: the models of ``subtitle_ocr``; its last row asks for one from Hugging Face."""
+
+    inline_capable = False
+    CUSTOM = "custom"
+
+    def options(self) -> list[tuple[Any, str]]:
+        import subtitle_ocr
+
+        return subtitle_ocr.model_choices(self.config) + [(self.CUSTOM, subtitle_ocr.CUSTOM_LABEL)]
+
+    def summary(self) -> str:
+        return dict(self.options()).get(self.value() or "auto") or super().summary()
+
+    def build_editor_row(self) -> Optional[ft.Control]:
+        import subtitle_ocr
+
+        row = super().build_editor_row()
+        self.custom_field = commit_on_blur(
+            ft.TextField(color=ft.Colors.ON_SURFACE, value="", dense=True, visible=False, key="video-ocr-custom",
+                         hint_text=subtitle_ocr.CUSTOM_HINT, border_radius=tokens.RADII["field"]),
+            lambda _text: self.use_custom())
+        return ft.Column([row, self.custom_field], spacing=6, tight=True)
+
+    def refresh_value(self) -> None:
+        super().refresh_value()
+        self.custom_field.visible = False
+
+    def choose(self, index: int) -> bool:
+        import subtitle_ocr
+
+        options = self.options()
+        if not 0 <= index < len(options) or options[index][0] != self.CUSTOM:
+            return super().choose(index)
+        value, prefix = str(self.value() or ""), subtitle_ocr.CUSTOM_PREFIX
+        self.custom_field.value = value[len(prefix):] if value.startswith(prefix) else ""
+        self.custom_field.visible = True
+        self.ctx.push(self.control)
+        return False
+
+    def use_custom(self) -> bool:
+        import subtitle_ocr
+
+        text = str(self.custom_field.value or "").strip()
+        if not self.custom_field.visible:
+            return False
+        if not text:   # nothing typed: the choice of before
+            self.refresh()
+            return False
+        try:
+            return self.apply(subtitle_ocr.custom_choice(text))
+        except subtitle_ocr.OcrError as exc:
+            self.set_error(str(exc))
+            self.ctx.push(self.control)
+            return False
+
+
 class VideoLanguagesTile(SettingTile):
     """Subtitles › Translate into: the languages to tick and drag into order, as in the "Video translation" question."""
 
@@ -1797,7 +1854,8 @@ TILE_CLASSES: dict[str, type] = {
 
 #: Subtitles: the settings with a tile of their own
 VIDEO_TILES = {"video_subtitle_source_language": VideoLanguageTile, "video_output_container": VideoContainerTile,
-               "video_output_languages": VideoLanguagesTile, "video_subtitle_style": SubtitleStyleTile}
+               "video_output_languages": VideoLanguagesTile, "video_subtitle_style": SubtitleStyleTile,
+               "video_ocr_model": SubtitleOcrModelTile}
 
 
 def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,

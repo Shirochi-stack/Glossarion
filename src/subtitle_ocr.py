@@ -75,6 +75,7 @@ FLATTEN_LABEL = "Dark text on white"
 FLATTEN_TIP = "Subtitles are mostly white letters on nothing; OCR reads dark letters on white better."
 SYSTEM_PROMPT_LABEL = "System prompt (Vision OCR Keys):"
 USER_PROMPT_LABEL = "User prompt (Vision OCR Keys):"
+PROMPTS_TIP = "What is sent with each picture, exactly as it is written here."
 WORKERS_LABEL = "Pictures at once:"
 WORKERS_TIP = "How many pictures are sent at the same time with Vision OCR Keys."
 DELAY_LABEL = "Delay between requests (s):"
@@ -175,7 +176,8 @@ def _number(value: Any, default: float) -> float:
 
 def load(config: dict) -> OcrSettings:
     language = str(config.get('video_ocr_language', 'auto') or "").strip().lower()
-    system, user = config.get('video_ocr_system_prompt'), config.get('video_ocr_user_prompt')
+    system = config.get('video_ocr_system_prompt', DEFAULT_SYSTEM_PROMPT)
+    user = config.get('video_ocr_user_prompt', DEFAULT_USER_PROMPT)
     return OcrSettings(
         model=str(config.get('video_ocr_model', 'auto') or "").strip() or "auto",
         language=language if language in dict(LANGUAGES) else "auto",
@@ -201,7 +203,7 @@ def model_choices(config: dict) -> List[Tuple[str, str]]:
     """``(video_ocr_model value, label)`` for Settings: automatic, the local models, the Vision OCR Keys and each of its
     models, and the user's own choice when it is none of them."""
     rows = [("auto", AUTO_LABEL)] + local_models() + [(POOL, POOL_LABEL)]
-    for entry in config.get(KEYS) or ():
+    for entry in config.get('vision_ocr_keys', []) or ():
         name = str((entry or {}).get("model") or "").strip() if isinstance(entry, dict) else ""
         if name and not vision_refusal(name) and all(value != f"{POOL}:{name}" for value, _label in rows):
             rows.append((f"{POOL}:{name}", f"Vision OCR Keys: {name}"))
@@ -252,8 +254,8 @@ def configure_key_pool(config: dict, settings: OcrSettings, log: Optional[Callab
     """Set up Vision OCR Keys for a run (the environment and the in-memory pool), narrowed to the chosen model. Off: the
     main model reads the pictures. OcrError when nothing in it can."""
     from unified_api_client import UnifiedClient
-    use = bool(config.get(TOGGLE)) or bool(settings.key_model)
-    keys = vision_entries(config.get(KEYS), settings.key_model) if use else []
+    use = bool(config.get('use_vision_ocr_keys', False)) or bool(settings.key_model)
+    keys = vision_entries(config.get('vision_ocr_keys', []), settings.key_model) if use else []
     enabled = [key for key in keys if key.get("enabled", True)]
     if use and not enabled:
         raise OcrError(ERR_NO_KEY_FOR.format(model=settings.key_model) if settings.key_model else ERR_NO_KEYS)

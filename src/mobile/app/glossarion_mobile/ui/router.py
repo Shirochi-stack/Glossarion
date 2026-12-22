@@ -78,6 +78,7 @@ KEY_POOLS = (
     "inpainter",
     "tts",
     "transcription",
+    "vision_ocr",
 )
 
 # Value patterns. Everything is anchored; nothing allows '/', '\\', '.', '%' or spaces

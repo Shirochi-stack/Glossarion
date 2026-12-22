@@ -96,6 +96,26 @@ def test_line_boxes_and_the_language_of_the_pictures():
         assert so.detect_language(lambda model: [tuple(row) for row in case["reads"].get(model, [])]) == case["language"]
 
 
+def test_the_schema_has_the_texts_of_the_settings():
+    import settings_schema
+    specs = {key: settings_schema.spec(f"video_ocr_{key}") for key in (
+        "model", "language", "use_detector", "flatten_to_white", "skip_pinyin_lines", "skip_romanization_lines",
+        "system_prompt", "user_prompt", "workers", "api_delay")}
+    assert {spec.section for spec in specs.values()} == {"other.subtitles"}
+    texts = {"model": (so.MODEL_LABEL, so.MODEL_TIP), "language": (so.LANGUAGE_LABEL, so.LANGUAGE_TIP),
+             "use_detector": (so.DETECTOR_LABEL, so.DETECTOR_TIP), "flatten_to_white": (so.FLATTEN_LABEL, so.FLATTEN_TIP),
+             "skip_pinyin_lines": (so.PINYIN_LABEL, so.READINGS_TIP),
+             "skip_romanization_lines": (so.ROMANIZATION_LABEL, so.READINGS_TIP),
+             "system_prompt": (so.SYSTEM_PROMPT_LABEL, so.PROMPTS_TIP), "user_prompt": (so.USER_PROMPT_LABEL, so.PROMPTS_TIP),
+             "workers": (so.WORKERS_LABEL, so.WORKERS_TIP), "api_delay": (so.DELAY_LABEL, "")}
+    assert {key: (spec.label, spec.tooltip) for key, spec in specs.items()} == {
+        key: (label.rstrip(":"), tip) for key, (label, tip) in texts.items()}
+    assert specs["language"].choices == so.LANGUAGES
+    assert so.load({key: settings_schema.effective_default(key) for key in (f"video_ocr_{name}" for name in specs)}) \
+        == so.OcrSettings()
+    assert settings_schema.section_of(so.KEYS).id == settings_schema.section_of(so.TOGGLE).id == "keys.pools"
+
+
 # ---- the picture --------------------------------------------------------------------------------------------------
 
 def test_the_picture_becomes_dark_text_on_white(tmp_path):

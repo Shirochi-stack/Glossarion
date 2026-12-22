@@ -775,29 +775,29 @@ def sub_heading(spec: Any) -> str:
     return ""
 
 
-#: Settings a section page shows first, under their own heading: section id -> (heading, keys in order).
+#: Settings a section page shows first, under their own headings: section id -> ((heading, keys in order), ...).
 #: Model & API: the model above its API key (owner 2026-11-18: like the desktop main window and the Welcome).
 SECTION_LEAD_KEYS = {
-    "other.processing": ("Input & output", ("deep_scan",)),
-    "main.model": ("Model & API key", ("model", "api_key")),
-    "other.subtitles": ("Video & audio files", (
+    "other.processing": (("Input & output", ("deep_scan",)),),
+    "main.model": (("Model & API key", ("model", "api_key")),),
+    "other.subtitles": (("Video & audio files", (
         "video_subtitle_ask_again", "video_subtitle_source", "video_subtitle_source_language", "video_output_mode",
         "video_output_container", "video_output_languages", "video_subtitle_output_format", "video_subtitle_style")),
+        ("Picture subtitles (OCR)", (
+            "video_ocr_model", "video_ocr_language", "video_ocr_use_detector", "video_ocr_flatten_to_white",
+            "video_ocr_skip_pinyin_lines", "video_ocr_skip_romanization_lines", "video_ocr_system_prompt",
+            "video_ocr_user_prompt", "video_ocr_workers", "video_ocr_api_delay"))),
 }
 
 
 def lead_keys_first(section_id: str, specs: Sequence[Any], headings: dict) -> tuple[list, dict]:
     """``(specs, headings)`` with the section's ``SECTION_LEAD_KEYS`` (those it has) moved to the top under
-    their heading; the rest keep their order and headings. Sections without lead keys are returned as given."""
-    heading, keys = SECTION_LEAD_KEYS.get(section_id, ("", ()))
+    their headings; the rest keep their order and headings. Sections without lead keys are returned as given."""
+    lead_headings = {key: heading for heading, keys in SECTION_LEAD_KEYS.get(section_id, ()) for key in keys}
     by_key = {str(spec_attr(spec, "key", "")): spec for spec in specs}
-    lead = [by_key[key] for key in keys if key in by_key]
-    if not lead:
-        return list(specs), dict(headings)
-    rest = [spec for spec in specs if str(spec_attr(spec, "key", "")) not in keys]
-    out_headings = dict(headings)
-    out_headings.update({str(spec_attr(spec, "key", "")): heading for spec in lead})
-    return lead + rest, out_headings
+    lead = [by_key[key] for key in lead_headings if key in by_key]
+    rest = [spec for key, spec in by_key.items() if key not in lead_headings]
+    return lead + rest, {**headings, **{key: heading for key, heading in lead_headings.items() if key in by_key}}
 
 
 def grouped_specs(specs: Sequence[Any]) -> tuple[list, dict]:

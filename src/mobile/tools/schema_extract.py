@@ -119,6 +119,8 @@ OWNER_MODULES = (
     "transcription_core.py",
     # video and audio inputs: what the questions of a run remember
     "subtitle_settings.py",
+    # picture subtitles: what reads them
+    "subtitle_ocr.py",
     "translator_gui.py",
 )
 OWNER_CLASSES = ("TranslatorGUI",)          # plus every *Mixin class in OWNER_MODULES
@@ -306,6 +308,7 @@ UI_SITE_ROOTS = (
     ("other_settings.py", "_create_anti_duplicate_section", "other.anti_duplicate"),
     ("other_settings.py", "_create_tts_reasoning_section", "other.tts_reasoning"),
     ("other_settings.py", "_create_subtitles_section", "other.subtitles"),
+    ("other_settings.py", "_create_subtitle_ocr_group", "other.subtitles"),
     ("other_settings.py", "_create_custom_api_endpoints_section", "other.endpoints"),
     ("other_settings.py", "_create_debug_controls_section", "other.debug"),
     ("other_settings.py", "_create_output_settings_section", "other.output"),

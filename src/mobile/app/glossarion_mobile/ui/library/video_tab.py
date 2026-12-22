@@ -1,5 +1,5 @@
 """Book page › Chapters of a video or audio file: its stages from ``video_job.json`` (the source subtitles, the audio
-parts, one row per language, the output) and what can be done again, like the desktop Progress Manager's video page.
+parts or the subtitle pictures, one row per language, the output) and what can be done again, like the desktop Progress Manager's video page.
 
 A tapped language opens its own subtitle progress (its batches) as a page of its own; Run translation there and here
 runs the video. The rows and the actions are ``video_subtitle_job``'s.
@@ -27,6 +27,9 @@ log = logging.getLogger("glossarion.library.ui")
 
 TRANSCRIBE_AGAIN = "Transcribe again"
 TRANSCRIBE_AGAIN_TIP = "The next run sends the ticked audio parts again and translates the batches they cover."
+READ_AGAIN = "Read the pictures again"
+READ_AGAIN_TIP = ("The next run reads the subtitle pictures again, with the OCR settings of now, and translates the lines "
+                  "that changed.")
 RETRANSLATE = "Retranslate language"
 RETRANSLATE_TIP = "The next run translates the ticked languages again from the first line."
 MAKE_OUTPUT = "Make the output again"
@@ -46,6 +49,8 @@ class VideoTab(ChaptersTab):
 
         self.parts_button = button(TRANSCRIBE_AGAIN, ft.Icons.MIC, TRANSCRIBE_AGAIN_TIP, self.transcribe_again,
                                    "video-parts")
+        self.pictures_button = button(READ_AGAIN, ft.Icons.DOCUMENT_SCANNER, READ_AGAIN_TIP, self.read_pictures_again,
+                                      "video-pictures")
         self.languages_button = button(RETRANSLATE, ft.Icons.REFRESH, RETRANSLATE_TIP, self.retranslate_languages,
                                        "video-languages")
         self.output_button = button(MAKE_OUTPUT, ft.Icons.MOVIE, MAKE_OUTPUT_TIP, self.make_output, "video-output")
@@ -57,8 +62,8 @@ class VideoTab(ChaptersTab):
         self.root = ft.Column([
             ft.Container(padding=ft.Padding.only(left=12, right=12, top=8), content=ft.Column([
                 ft.Row([self.run_button]),
-                ft.Row([self.parts_button, self.languages_button, self.output_button], wrap=True, spacing=6,
-                       run_spacing=6, key="video-actions"),
+                ft.Row([self.parts_button, self.pictures_button, self.languages_button, self.output_button], wrap=True,
+                       spacing=6, run_spacing=6, key="video-actions"),
                 self.total_text], spacing=6, tight=True)),
             self.loading, self.list_holder], spacing=4, expand=True, key="chapters")
         self.sync_run_buttons()
@@ -131,11 +136,15 @@ class VideoTab(ChaptersTab):
             return None, None
         reason, idle = self.run_wait_reason(view), not self._jobs_busy()
         self.run_button.disabled, self.run_button.tooltip = reason is not None, reason
+        pictures = any(row.kind == "pictures" for row in self.rows)
+        self.parts_button.visible, self.pictures_button.visible = not pictures, pictures
         self.parts_button.disabled = not (idle and self._picked("part"))
+        self.pictures_button.disabled = not idle
         self.languages_button.disabled = not (idle and self._picked("language"))
         self.output_button.disabled = not (idle and any(r.kind == "language" and r.status == "completed"
                                                         for r in self.rows))
-        self.ctx.push(self.run_button, self.parts_button, self.languages_button, self.output_button)
+        self.ctx.push(self.run_button, self.parts_button, self.pictures_button, self.languages_button,
+                      self.output_button)
         return reason, None
 
     def open_language(self, row: pm.RowVM) -> str:
@@ -173,6 +182,11 @@ class VideoTab(ChaptersTab):
         numbers, service = [int(row.progress_key) for row in self._picked("part")], self.page.service
         return await self._do(lambda: video_subtitle_job.retranscribe_parts(
             self._workspace(), numbers, service.config_snapshot(), pm.make_owner(service)))
+
+    async def read_pictures_again(self) -> bool:
+        import video_subtitle_job
+
+        return await self._do(lambda: video_subtitle_job.reread_pictures(self._workspace()))
 
     async def retranslate_languages(self) -> bool:
         import video_subtitle_job

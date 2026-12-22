@@ -14629,6 +14629,7 @@ def _create_subtitles_section(self, parent_frame):
             self.video_output_languages_label.setText(subtitle_settings.languages_summary(self.config))
             self.video_container_warning_label.setVisible(settings.container == 'same' and settings.output_mode == 'mux')
             self.video_subtitle_style_row.show_values(subtitle_settings.style_values(settings))
+            refresh_ocr()
         except RuntimeError:   # this dialog is gone
             self._refresh_subtitles_section = lambda: None
 
@@ -14646,6 +14647,7 @@ def _create_subtitles_section(self, parent_frame):
         self.config['video_subtitle_ask_again'] = bool(checked)
 
     self.video_subtitle_ask_again_checkbox.toggled.connect(_on_ask_again)
+    refresh_ocr = _create_subtitle_ocr_group(self, section_box)
     _refresh()
 
     # Row 6, under Text to Speech Reasoning, spanning both columns
@@ -14655,6 +14657,188 @@ def _create_subtitles_section(self, parent_frame):
     else:
         section_box.setParent(parent_frame)
     return section_box
+
+
+def _create_subtitle_ocr_group(self, section_box):
+    """Subtitles > Picture subtitles (OCR): what reads PGS, VobSub and DVB tracks (subtitle_ocr). Returns the function
+    that shows the settings again."""
+    from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QLabel, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox
+    import subtitle_ocr
+    from qt_widget_helpers import open_qa_prompt_editor, style_combo
+    from subtitle_style_dialog import StyleDialog
+
+    section_v = section_box.layout()
+    section_v.addSpacing(6)
+    title = QLabel(subtitle_ocr.GROUP_TITLE)
+    title.setStyleSheet("font-weight: bold;")
+    section_v.addWidget(title)
+    about = QLabel(subtitle_ocr.GROUP_ABOUT)
+    about.setWordWrap(True)
+    about.setStyleSheet("color: gray; font-size: 9pt;")
+    section_v.addWidget(about)
+    grid = QGridLayout()
+    grid.setHorizontalSpacing(8)
+    grid.setVerticalSpacing(6)
+    grid.setColumnStretch(4, 1)
+    section_v.addLayout(grid)
+    custom = "custom"   # the row of the model list that asks for a Hugging Face name
+
+    # --- the model
+    grid.addWidget(QLabel(subtitle_ocr.MODEL_LABEL), 0, 0)
+    self.video_ocr_model_combo = model_combo = QComboBox()
+    model_combo.setToolTip(_wrapped_tooltip_html(subtitle_ocr.MODEL_TIP))
+    style_combo(model_combo)
+    grid.addWidget(model_combo, 0, 1, 1, 3)
+    self.video_ocr_keys_btn = _create_preview_pool_button(self, 'vision_ocr', subtitle_ocr.KEYS_BUTTON, parent=section_box)
+    grid.addWidget(self.video_ocr_keys_btn, 0, 4, Qt.AlignLeft)
+    self.video_ocr_custom_edit = custom_edit = QLineEdit()
+    custom_edit.setPlaceholderText(subtitle_ocr.CUSTOM_HINT)
+    custom_edit.hide()
+    grid.addWidget(custom_edit, 1, 1, 1, 3)
+    self.video_ocr_custom_error = custom_error = QLabel("")
+    custom_error.setStyleSheet("color: #f07070; font-size: 9pt;")
+    custom_error.setWordWrap(True)
+    custom_error.hide()
+    grid.addWidget(custom_error, 1, 4)
+
+    # --- the language and the requests
+    grid.addWidget(QLabel(subtitle_ocr.LANGUAGE_LABEL), 2, 0)
+    self.video_ocr_language_combo = language_combo = QComboBox()
+    for language, label in subtitle_ocr.LANGUAGES:
+        language_combo.addItem(label, language)
+    language_combo.setToolTip(_wrapped_tooltip_html(subtitle_ocr.LANGUAGE_TIP))
+    style_combo(language_combo)
+    grid.addWidget(language_combo, 2, 1)
+    self.video_ocr_workers_label = QLabel(subtitle_ocr.WORKERS_LABEL)
+    grid.addWidget(self.video_ocr_workers_label, 2, 2)
+    requests = QHBoxLayout()
+    self.video_ocr_workers_spin = workers_spin = QSpinBox()
+    workers_spin.setRange(1, 64)
+    workers_spin.setToolTip(_wrapped_tooltip_html(subtitle_ocr.WORKERS_TIP))
+    requests.addWidget(workers_spin)
+    requests.addSpacing(12)
+    self.video_ocr_delay_label = QLabel(subtitle_ocr.DELAY_LABEL)
+    requests.addWidget(self.video_ocr_delay_label)
+    self.video_ocr_delay_spin = delay_spin = QDoubleSpinBox()
+    delay_spin.setRange(0.0, 600.0)
+    delay_spin.setSingleStep(0.5)
+    delay_spin.setDecimals(1)
+    requests.addWidget(delay_spin)
+    for spin in (workers_spin, delay_spin):
+        self._disable_spinbox_mousewheel(spin)
+    grid.addLayout(requests, 2, 3)
+
+    # --- what is done with the picture and the text
+    boxes = QGridLayout()
+    boxes.setHorizontalSpacing(24)
+    boxes.setColumnStretch(2, 1)
+    checkboxes = {}
+    for number, (key, label, tip) in enumerate((
+            ('video_ocr_use_detector', subtitle_ocr.DETECTOR_LABEL, subtitle_ocr.DETECTOR_TIP),
+            ('video_ocr_flatten_to_white', subtitle_ocr.FLATTEN_LABEL, subtitle_ocr.FLATTEN_TIP),
+            ('video_ocr_skip_pinyin_lines', subtitle_ocr.PINYIN_LABEL, subtitle_ocr.READINGS_TIP),
+            ('video_ocr_skip_romanization_lines', subtitle_ocr.ROMANIZATION_LABEL, subtitle_ocr.READINGS_TIP))):
+        checkboxes[key] = box = self._create_styled_checkbox(label)
+        box.setToolTip(_wrapped_tooltip_html(tip))
+        box.toggled.connect(lambda checked, k=key: self.config.__setitem__(k, bool(checked)))
+        boxes.addWidget(box, number // 2, number % 2)
+    self.video_ocr_checkboxes = checkboxes
+    section_v.addLayout(boxes)
+
+    # --- the two prompts of a vision model
+    def _edit_prompt(key, label, default):
+        def _save(text, _role):
+            self.config[key] = text
+
+        self._video_ocr_prompt_dialog = open_qa_prompt_editor(
+            section_box.window(), subtitle_ocr.GROUP_TITLE, label, self.config.get(key, default), default, _save)
+
+    prompts = QHBoxLayout()
+    self.video_ocr_system_prompt_btn = StyleDialog._button(
+        "📝 System Prompt", lambda: _edit_prompt('video_ocr_system_prompt', subtitle_ocr.SYSTEM_PROMPT_LABEL,
+                                                subtitle_ocr.DEFAULT_SYSTEM_PROMPT))
+    self.video_ocr_user_prompt_btn = StyleDialog._button(
+        "📝 User Prompt", lambda: _edit_prompt('video_ocr_user_prompt', subtitle_ocr.USER_PROMPT_LABEL,
+                                              subtitle_ocr.DEFAULT_USER_PROMPT))
+    for button in (self.video_ocr_system_prompt_btn, self.video_ocr_user_prompt_btn):
+        button.setToolTip(_wrapped_tooltip_html(subtitle_ocr.PROMPTS_TIP))
+        prompts.addWidget(button)
+    prompts.addStretch()
+    section_v.addLayout(prompts)
+
+    vision_only = (self.video_ocr_workers_label, workers_spin, self.video_ocr_delay_label, delay_spin,
+                   self.video_ocr_system_prompt_btn, self.video_ocr_user_prompt_btn)
+
+    def _refresh():
+        settings = subtitle_ocr.load(self.config)
+        rows = subtitle_ocr.model_choices(self.config) + [(custom, subtitle_ocr.CUSTOM_LABEL)]
+        shown = {language_combo: lambda: language_combo.setCurrentIndex(max(0, language_combo.findData(settings.language))),
+                 workers_spin: lambda: workers_spin.setValue(settings.workers),
+                 delay_spin: lambda: delay_spin.setValue(settings.api_delay),
+                 checkboxes['video_ocr_use_detector']:
+                     lambda: checkboxes['video_ocr_use_detector'].setChecked(settings.use_detector),
+                 checkboxes['video_ocr_flatten_to_white']:
+                     lambda: checkboxes['video_ocr_flatten_to_white'].setChecked(settings.flatten),
+                 checkboxes['video_ocr_skip_pinyin_lines']:
+                     lambda: checkboxes['video_ocr_skip_pinyin_lines'].setChecked(settings.skip_pinyin),
+                 checkboxes['video_ocr_skip_romanization_lines']:
+                     lambda: checkboxes['video_ocr_skip_romanization_lines'].setChecked(settings.skip_romanization)}
+
+        def _show_model():
+            if [(model_combo.itemData(i), model_combo.itemText(i)) for i in range(model_combo.count())] != rows:
+                model_combo.clear()
+                for value, label in rows:
+                    model_combo.addItem(label, value)
+            model_combo.setCurrentIndex(max(0, model_combo.findData(settings.model)))
+
+        shown[model_combo] = _show_model
+        for widget, show in shown.items():
+            widget.blockSignals(True)
+            show()
+            widget.blockSignals(False)
+        custom_edit.hide()
+        custom_error.hide()
+        for widget in vision_only:   # greyed out, not hidden: the window keeps its shape
+            widget.setEnabled(settings.uses_keys)
+        language_combo.setEnabled(settings.model == "auto")
+        checkboxes['video_ocr_use_detector'].setEnabled(not settings.uses_keys)
+
+    def _on_model(_index):
+        if model_combo.currentData() == custom:
+            settings = subtitle_ocr.load(self.config)
+            custom_edit.setText(settings.model[len(subtitle_ocr.CUSTOM_PREFIX):]
+                                if settings.model.startswith(subtitle_ocr.CUSTOM_PREFIX) else "")
+            custom_edit.show()
+            custom_edit.setFocus()
+            return
+        self.config['video_ocr_model'] = model_combo.currentData()
+        _refresh()
+
+    def _on_custom():
+        if not custom_edit.text().strip():
+            _refresh()
+            return
+        try:
+            self.config['video_ocr_model'] = subtitle_ocr.custom_choice(custom_edit.text())
+        except subtitle_ocr.OcrError as exc:
+            custom_error.setText(str(exc))
+            custom_error.show()
+            return
+        _refresh()
+
+    def _show_models():   # the entries of Vision OCR Keys may have changed since
+        if model_combo.currentData() != custom:
+            _refresh()
+        QComboBox.showPopup(model_combo)
+
+    model_combo.showPopup = _show_models
+    model_combo.currentIndexChanged.connect(_on_model)
+    custom_edit.editingFinished.connect(_on_custom)
+    language_combo.currentIndexChanged.connect(
+        lambda _index: self.config.__setitem__('video_ocr_language', language_combo.currentData()))
+    workers_spin.valueChanged.connect(lambda value: self.config.__setitem__('video_ocr_workers', int(value)))
+    delay_spin.valueChanged.connect(lambda value: self.config.__setitem__('video_ocr_api_delay', float(value)))
+    return _refresh
 
 
 def _create_payload_cleanup_section(self, parent_frame):

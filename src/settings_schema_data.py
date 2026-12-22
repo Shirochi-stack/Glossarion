@@ -12594,6 +12594,13 @@ SETTINGS = {
      'type': 'bool',
      'ui_sites': ('keys',),
      'var_names': ('use_tts_keys_var',)},
+    'use_vision_ocr_keys': {'default': False,
+     'default_source': 'init',
+     'init_default': False,
+     'origins': ('init', 'read'),
+     'type': 'bool',
+     'ui_sites': ('keys',),
+     'var_names': ('use_vision_ocr_keys_var',)},
     'vertex_ai_location': {'converter': ('str',),
      'default': 'global',
      'default_source': 'init',
@@ -12606,6 +12613,60 @@ SETTINGS = {
      'ui_sites': ('main.file',),
      'var_names': ('vertex_location_var',),
      'widget_sources': ('vertex_location_entry',)},
+    'video_ocr_api_delay': {'default': 0.0,
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'float',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_flatten_to_white': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_language': {'default': 'auto',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_model': {'default': 'auto',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_skip_pinyin_lines': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_skip_romanization_lines': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_system_prompt': {'default': 'Extract only the readable text that is physically present in the image, in '
+                'natural reading order. The output language and script must match the visible '
+                'source text exactly. If the visible text is Chinese, output Chinese only except '
+                'for short visible terms such as HP, LV, names, numbers, symbols, or UI labels. '
+                'Return only the base source text. Preserve paragraph breaks and intentional '
+                'textual layout when they affect meaning, but do not reproduce every visual wrap '
+                'from the image; merge wrapped lines that belong to the same sentence or '
+                'paragraph. Preserve visible textual styling and marks when possible, including '
+                'brackets, parentheses, quote marks, emphasis, strikethrough/deleted text, '
+                'symbols, and emotes/emoticons. For Chinese/Japanese/Korean text with small '
+                'pronunciation guides above or beside the main characters, OCR only the main/base '
+                'characters and ignore the pronunciation guides. For pinyin-over-Chinese images, '
+                'output the Chinese characters only; do not output the pinyin unless the pinyin is '
+                'standalone text with no matching Chinese base text. Do not translate, summarize, '
+                'explain, annotate, transliterate, romanize, or add pronunciation guides. Do not '
+                'output duplicate reading lines such as pinyin, romaji, furigana, Jyutping, or '
+                'Latin readings when they are attached to the same base text. Never invent filler, '
+                'examples, schedules, notices, continuation text, or unrelated content that is not '
+                'visible in the image.',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_use_detector': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_user_prompt': {'default': 'OCR this image/chunk. Return only the main/base source text. Keep the original '
+                'visible language/script. Ignore pinyin/romaji/furigana/Jyutping pronunciation '
+                'guides attached to base characters. Do not translate or add any unrelated text.',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_workers': {'default': 4,
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'int',
+     'ui_sites': ('other.subtitles',)},
     'video_output_container': {'choices': (('same', 'Same as input'), ('mkv', 'MKV')),
      'default': 'same',
      'default_source': 'dialog',
@@ -12744,6 +12805,7 @@ SETTINGS = {
      'ui_group': 'Image Translation & Vision API',
      'ui_sites': ('other.image',),
      'var_names': ('vision_ocr_keep_images_var',)},
+    'vision_ocr_keys': {'default': [], 'default_source': 'read', 'origins': ('read',), 'type': 'list'},
     'vision_ocr_prompt': {'converter': ('str',),
      'default': {'$ref': 'prompt_defaults:DEFAULT_VISION_OCR_PROMPT'},
      'default_source': 'init',

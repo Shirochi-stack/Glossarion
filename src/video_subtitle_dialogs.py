@@ -285,7 +285,7 @@ _COLORS = {"pending": "#9aa0a6", "in progress": "#e6d27a", "failed": "#f07070"}
 
 
 class VideoPage(QWidget):
-    """A video's stages (its subtitles, the audio parts, the languages, the output) with what can be done again.
+    """A video's stages (its subtitles, the audio parts or pictures, the languages, the output) with what can be done again.
     ``owner`` is the main window (the Progress Manager's mixin)."""
 
     def __init__(self, owner: Any, folder: str, dialog: Any):
@@ -310,6 +310,9 @@ class VideoPage(QWidget):
         buttons = QHBoxLayout()
         self.parts = self._button(buttons, "🎙️ Transcribe Again", self.transcribe_again,
                                   "The next run sends the selected audio parts again and translates the batches they cover.")
+        self.pictures = self._button(buttons, "🔤 Read the Pictures Again", self.read_pictures_again,
+                                     "The next run reads the subtitle pictures again, with the OCR settings of now, and "
+                                     "translates the lines that changed.")
         self.languages = self._button(buttons, "🔄 Retranslate Language", self.retranslate,
                                       "The next run translates the selected languages again from the first line.")
         self.output = self._button(buttons, "🎬 Make the Output Again", self.make_output,
@@ -358,7 +361,11 @@ class VideoPage(QWidget):
     def _update_buttons(self) -> None:
         from progress_core import any_job_running
         idle = not any_job_running(self.owner)
+        kinds = {row["kind"] for row in self.shown or ()}
+        self.parts.setVisible("pictures" not in kinds)
+        self.pictures.setVisible("pictures" in kinds)
         self.parts.setEnabled(idle and bool(self.selected("part")))
+        self.pictures.setEnabled(idle)
         self.languages.setEnabled(idle and bool(self.selected("language")))
         self.output.setEnabled(idle and any(row["kind"] == "language" and row["status"] == "done"
                                             for row in self.shown or ()))
@@ -375,6 +382,9 @@ class VideoPage(QWidget):
     def transcribe_again(self) -> None:
         self._do(lambda: job.retranscribe_parts(self.folder, [row["key"] for row in self.selected("part")],
                                                 self.owner.config, self.owner))
+
+    def read_pictures_again(self) -> None:
+        self._do(lambda: job.reread_pictures(self.folder))
 
     def retranslate(self) -> None:
         def work() -> None:

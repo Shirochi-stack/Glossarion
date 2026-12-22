@@ -162,7 +162,8 @@ def test_the_settings_section(monkeypatch):
     import video_subtitle_dialogs as vd
 
     owner = window(output_language="English")
-    owner._create_styled_checkbox = types.MethodType(other_settings._create_styled_checkbox, owner)
+    for name in ("_create_styled_checkbox", "_disable_spinbox_mousewheel"):
+        setattr(owner, name, types.MethodType(getattr(other_settings, name), owner))
     monkeypatch.setattr(other_settings, "_create_preview_pool_button",
                         lambda gui, pool, text, tooltip=None, parent=None: sd.StyleDialog._button(pool + text, lambda: None))
     section = other_settings._create_subtitles_section(owner, owner)
@@ -202,6 +203,65 @@ def test_the_settings_section(monkeypatch):
     vj._question[1]({"video_output_mode": "files", "video_subtitle_style_mode": "keep"})
     assert owner.video_output_mode_combo.currentData() == "files"
     assert owner.video_subtitle_style_row.text.text() == "the subtitles' own look"
+
+
+def test_the_ocr_settings(monkeypatch):
+    import other_settings
+    import qt_widget_helpers
+    import subtitle_ocr as so
+    import subtitle_style_dialog as sd
+
+    owner = window(vision_ocr_keys=[{"api_key": "k", "model": "gpt-4o"}, {"api_key": "k", "model": "deepseek-chat"}])
+    for name in ("_create_styled_checkbox", "_disable_spinbox_mousewheel"):
+        setattr(owner, name, types.MethodType(getattr(other_settings, name), owner))
+    pools = []
+    asked = []
+    monkeypatch.setattr(qt_widget_helpers, "open_qa_prompt_editor",
+                        lambda _parent, _title, label, text, default, on_save: (asked.append((label, text == default)),
+                                                                                on_save(label, None)))
+    monkeypatch.setattr(other_settings, "_create_preview_pool_button", lambda gui, pool, text, tooltip=None, parent=None: (
+        pools.append((pool, text)), sd.StyleDialog._button(text, lambda: None))[1])
+    owner.section = other_settings._create_subtitles_section(owner, owner)
+    config, models = owner.config, owner.video_ocr_model_combo
+    assert ("vision_ocr", so.KEYS_BUTTON) in pools
+
+    def rows():
+        return [(models.itemData(row), models.itemText(row)) for row in range(models.count())]
+
+    assert rows() == so.model_choices(config) + [("custom", so.CUSTOM_LABEL)] and "video_ocr_model" not in config
+    prompts = (owner.video_ocr_system_prompt_btn, owner.video_ocr_user_prompt_btn)
+    assert owner.video_ocr_language_combo.isEnabled() and not any(button.isEnabled() for button in prompts)
+    owner.video_ocr_language_combo.setCurrentIndex(owner.video_ocr_language_combo.findData("japanese"))
+    models.setCurrentIndex(models.findData("pool:gpt-4o"))
+    assert (config["video_ocr_model"], config["video_ocr_language"]) == ("pool:gpt-4o", "japanese")
+    detector = owner.video_ocr_checkboxes["video_ocr_use_detector"]
+    assert not detector.isEnabled() and not owner.video_ocr_language_combo.isEnabled()
+    owner.video_ocr_workers_spin.setValue(9)
+    owner.video_ocr_delay_spin.setValue(1.5)
+    for box in owner.video_ocr_checkboxes.values():
+        assert box.isChecked()
+        box.setChecked(False)
+    for button in prompts:
+        assert button.isEnabled()
+        button.click()
+    assert asked == [(so.SYSTEM_PROMPT_LABEL, True), (so.USER_PROMPT_LABEL, True)]
+    assert so.load(config) == so.OcrSettings("pool:gpt-4o", "japanese", False, False, False, False, so.SYSTEM_PROMPT_LABEL,
+                                             so.USER_PROMPT_LABEL, 9, 1.5)
+    # a model of the user's own
+    edit = owner.video_ocr_custom_edit
+    models.setCurrentIndex(models.findData("custom"))
+    assert not edit.isHidden() and config["video_ocr_model"] == "pool:gpt-4o"
+    edit.setText("just-a-name")
+    edit.editingFinished.emit()
+    assert owner.video_ocr_custom_error.text() == so.ERR_CUSTOM_ID and not owner.video_ocr_custom_error.isHidden()
+    edit.setText("https://huggingface.co/me/ocr/tree/main/ja")
+    edit.editingFinished.emit()
+    assert config["video_ocr_model"] == "hf:me/ocr/ja" and models.currentText() == "Hugging Face: me/ocr/ja"
+    assert edit.isHidden() and owner.video_ocr_custom_error.isHidden() and detector.isEnabled() is True
+    # another window changed the settings
+    config["video_ocr_model"] = "auto"
+    owner._refresh_subtitles_section()
+    assert models.currentData() == "auto" and owner.video_ocr_workers_spin.value() == 9
 
 
 def _checked():
@@ -292,6 +352,19 @@ def test_the_progress_manager_shows_a_video(tmp_path, monkeypatch):
     page.rows.topLevelItem(3).setSelected(True)
     page.languages.click()
     assert vj.load_record(str(folder))["languages"][0]["status"] == "pending"
+    # picture subtitles: their own row and button
+    vj.change_record(str(folder), lambda r: (
+        r["languages"][0].update(status="done"), r["source"]["choice"].update(kind="ocr", index=1),
+        r.update(parts=[], pictures=[{"start": 0, "end": 1, "file": "0.png", "status": "done", "text": "Hi", "error": ""}])))
+    page.refresh()
+    assert page.rows.topLevelItem(1).text(0) == "Subtitle pictures" and page.parts.isHidden()
+    assert not page.pictures.isHidden() and page.pictures.isEnabled()
+    page.pictures.click()
+    record = vj.load_record(str(folder))
+    assert record["pictures"][0]["status"] == record["languages"][0]["status"] == "pending"
+    vj.change_record(str(folder), lambda r: (r.pop("pictures"), r["source"]["choice"].update(kind="transcribe")))
+    page.refresh()
+    assert page.pictures.isHidden() and not page.parts.isHidden()
     # the output again: refused while a job runs, else written from the finished languages
     vj.change_record(str(folder), lambda r: r["languages"][0].update(status="done"))
     (folder / "ep01.en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", "utf-8")

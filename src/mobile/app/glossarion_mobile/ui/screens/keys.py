@@ -1,6 +1,6 @@
 """Multi-Key Manager (``/settings/keys``, ``/settings/keys/<pool>``; UI_SPEC §4.12).
 
-All twelve pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
+All thirteen pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
 fallback, glossary and the nine dedicated pools): rotation card (force rotation, every N
 requests), pool chips with the pool switch / description / count, key cards in rotation order
 (``ReorderableListView`` + drag handles), tap → ``KeyEditor``, long-press → selection with bulk
@@ -74,6 +74,7 @@ SLUG_TO_POOL = {
     "inpainter": "inpainter",
     "tts": "tts",
     "transcription": "transcription",
+    "vision_ocr": "vision_ocr",
 }
 POOL_TO_SLUG = {pool: slug for slug, pool in SLUG_TO_POOL.items()}
 IMPORT_EXTENSIONS = ("json",)
@@ -103,6 +104,7 @@ _CONFIG_KEYS = (
     ("inpainter", "Image Gen / Edit Keys", "Image gen/edit", "inpainter_keys", "use_inpainter_keys"),
     ("tts", "Audio / TTS Keys", "Audio/TTS", "tts_keys", "use_tts_keys"),
     ("transcription", "Transcription Keys", "Transcription", "transcription_keys", "use_transcription_keys"),
+    ("vision_ocr", "Vision OCR Keys", "Vision OCR", "vision_ocr_keys", "use_vision_ocr_keys"),
 )
 
 
