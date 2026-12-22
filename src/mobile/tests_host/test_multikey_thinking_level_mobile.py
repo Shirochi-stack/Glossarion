@@ -72,3 +72,28 @@ def test_the_effort_list_offers_and_shows_xhigh_for_gemini_helium():
     control = effort_control("gemini-helium", stored.get)
     assert control.value == "xhigh"
     assert [choice.value for choice in control.choices] == ["off", "minimal", "low", "medium", "high", "xhigh"]
+
+
+def test_a_mobile_run_sends_xhigh_to_a_model_the_table_does_not_have(gemini_server, monkeypatch, tmp_path):
+    for name, value in (("GEMINI_THINKING_LEVEL", "xhigh"), ("ENABLE_GEMINI_THINKING", "1")):
+        monkeypatch.setenv(name, value)
+    models = ["gemini-5-krypton", "gemini-lithium", "gemini-4-carbon"]
+    translate_batch(monkeypatch, [key(number, model) for number, model in enumerate(models)], tmp_path)
+    assert [(model, level) for model, _key, level in sent_levels(gemini_server)] == [
+        ("gemini-4-carbon", "high"), ("gemini-5-krypton", "xhigh"), ("gemini-lithium", "xhigh")]
+
+
+@pytest.mark.parametrize("model", ["gemini-5-krypton", "authgem/gemini-lithium", "gemini-4-boron-pro"])
+def test_the_effort_list_offers_every_level_for_a_model_the_table_does_not_have(model, monkeypatch):
+    import gemini_policy
+    from glossarion_mobile.services.thinking_effort import effort_control
+
+    monkeypatch.setattr(gemini_policy, "_POLLED_THINKING_LEVELS", {})
+    stored = {"enable_gemini_thinking": True, "thinking_level": "xhigh", "thinking_budget": -1}
+    control = effort_control(model, stored.get)
+    assert control.value == "xhigh"
+    assert [choice.value for choice in control.choices] == ["off", "minimal", "low", "medium", "high", "xhigh"]
+    # once the catalog poll read its row, the list is the model's own
+    monkeypatch.setattr(gemini_policy, "_POLLED_THINKING_LEVELS", {model.rsplit("/", 1)[-1]: ("low", "high")})
+    control = effort_control(model, stored.get)
+    assert (control.value, [choice.value for choice in control.choices]) == ("high", ["off", "low", "high"])

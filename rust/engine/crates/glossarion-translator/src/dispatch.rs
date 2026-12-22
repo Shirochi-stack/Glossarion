@@ -2845,6 +2845,14 @@ mod tests {
         assert_eq!(lines.iter().filter(|l| l.contains("reasoning=high, lowered from xhigh")).count(), 3);
     }
 
+    /// The next gemini-helium: a new id is not in the table yet, and its levels are not guessed.
+    #[tokio::test]
+    async fn a_model_the_levels_table_does_not_have_is_sent_the_level_set_in_settings() {
+        let models = ["gemini-7-krypton", "gemini-lithium", "gemini-4-carbon"];
+        let (got, _) = rotate(models.iter().map(|m| json!({"model": m})).collect()).await;
+        assert_eq!(levels(&got).iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["XHIGH", "XHIGH", "HIGH"]);
+    }
+
     /// A key's own level (its effort, or a `thinking_config` custom parameter as PySide6 saves it)
     /// is sent for that key only.
     #[tokio::test]

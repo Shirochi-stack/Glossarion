@@ -27,11 +27,11 @@ def test_generation_detection(model, expected):
 
 def test_unnumbered_gemini_levels_and_sampling():
     from gemini_policy import gemini_supported_thinking_levels, gemini_thinking_level
-    # listed in Google's table; an id the table does not have follows the Gemini 4 rule
+    # listed in Google's table; an id the table does not have is sent the level that is set
     assert gemini_supported_thinking_levels("gemini-helium") == ("minimal", "low", "medium", "high", "xhigh")
     assert gemini_thinking_level("gemini-helium", "xhigh") == "xhigh"
-    assert gemini_supported_thinking_levels("gemini-krypton") == ("low", "medium", "high")
-    assert gemini_thinking_level("gemini-krypton", "xhigh") == "high"
+    assert gemini_supported_thinking_levels("gemini-krypton") == ("minimal", "low", "medium", "high", "xhigh")
+    assert gemini_thinking_level("gemini-krypton", "xhigh") == "xhigh"
     assert gemini_ignores_sampling("gemini-helium") is True
     assert gemini_ignores_sampling("gemini-pro") is False
 
