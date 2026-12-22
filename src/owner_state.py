@@ -49,6 +49,8 @@ from prompt_defaults import (
     sanitize_prompt_profiles,
 )
 from refinement_prompts import (
+    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,
+    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,
     DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,
     DEFAULT_REFINEMENT_FAILED_USER_PROMPT,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER,
@@ -1326,6 +1328,8 @@ Text to analyze:
         self.default_refinement_full_with_raw_user_prompt = DEFAULT_REFINEMENT_FULL_WITH_RAW_USER_PROMPT
         self.default_refinement_full_with_raw_raw_header = DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_HEADER
         self.default_refinement_full_with_raw_raw_footer = DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER
+        self.default_refinement_enhanced_system_prompt = DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT
+        self.default_refinement_enhanced_user_prefix = DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX
         self.default_refinement_failed_system_prompt = DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT
         self.default_refinement_failed_user_prompt = DEFAULT_REFINEMENT_FAILED_USER_PROMPT
         self.default_refinement_partial_system_prompt = DEFAULT_REFINEMENT_PARTIAL_SYSTEM_PROMPT
@@ -1398,6 +1402,14 @@ Text to analyze:
             self.refinement_full_with_raw_raw_footer = getattr(
                 self, 'default_refinement_full_with_raw_raw_footer', ''
             )
+        if 'refinement_enhanced_system_prompt' in self.config:
+            self.refinement_enhanced_system_prompt = str(self.config.get('refinement_enhanced_system_prompt', '') or '')
+        else:
+            self.refinement_enhanced_system_prompt = getattr(self, 'default_refinement_enhanced_system_prompt', '')
+        if 'refinement_enhanced_user_prefix' in self.config:
+            self.refinement_enhanced_user_prefix = str(self.config.get('refinement_enhanced_user_prefix', '') or '')
+        else:
+            self.refinement_enhanced_user_prefix = getattr(self, 'default_refinement_enhanced_user_prefix', '')
         self.refinement_failed_system_prompt = self.config.get(
             'refinement_failed_system_prompt',
             getattr(self, 'default_refinement_failed_system_prompt', self.refinement_system_prompt)

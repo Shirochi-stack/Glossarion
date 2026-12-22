@@ -108,11 +108,9 @@ The owner's rule is that no fixed sentences get added to model requests: every p
 
 | # | Where | Text (start) | Setting / Python |
 |---|---|---|---|
-| 1 | `refinement.rs:185` | "Translate remaining untranslated foreign text naturally" (the issue text for each fragment in partial modes) | none |
-| 2 | `refinement.rs:980` | `<!-- QA: ... -->` before each fragment in `partial.b` | none |
-| 3 | `glossarion-translator/src/tsettings.rs:22` | "[Instruction: Update the rolling summary using any prior summary context provided ...]" | fixed in Python too (`TransateKRtoEN.py`) |
-| 4 | `providers/src/adapter_authnd.rs:561` | "System instructions:" (puts the system prompt in front of the first user message). The Opera adapter adds similar role labels; `adapter_authgem.rs` `build_prompt` writes the `[system]`, `[user]` and `[assistant]` headers exactly as `authds_auth.build_prompt` does (no header for a single message). | fixed in Python too |
-| 5 | `providers/src/adapter_ocagy.rs:25`, `:315` | "Act only as a text-generation backend for Glossarion ..." and the `<SYSTEM_INSTRUCTIONS>` wrapper | fixed in Python too (`ocagy_cli.py`) |
+| 1 | `glossarion-translator/src/tsettings.rs:22` | "[Instruction: Update the rolling summary using any prior summary context provided ...]" | fixed in Python too (`TransateKRtoEN.py`) |
+| 2 | `providers/src/adapter_authnd.rs:561` | "System instructions:" (puts the system prompt in front of the first user message). The Opera adapter adds similar role labels; `adapter_authgem.rs` `build_prompt` writes the `[system]`, `[user]` and `[assistant]` headers exactly as `authds_auth.build_prompt` does (no header for a single message). | fixed in Python too |
+| 3 | `providers/src/adapter_ocagy.rs:25`, `:315` | "Act only as a text-generation backend for Glossarion ..." and the `<SYSTEM_INSTRUCTIONS>` wrapper | fixed in Python too (`ocagy_cli.py`) |
 
 The prompt profile, glossary prompt and refinement prompt defaults are PySide6's own texts, generated from the Python sources into `glossarion-core/src/builtin_prompt_profiles.json` by `rust/scripts/sync_prompt_profiles.py` (rerun it when a Python default changes). They are the editable defaults of settings (`system_prompt` and the 20 built-in profiles, `manual_glossary_prompt3`, `unified_auto_glosary_prompt3`, `refinement_*_system_prompt`, `metadata_batch_prompt`), not hidden text. Glossary prompt placeholders are filled as PySide6's builders fill them with default settings (entry types, custom fields, description, gender context and relations toggles are not read yet). The `drive.rs` folder note is UI text, not a model request.
 

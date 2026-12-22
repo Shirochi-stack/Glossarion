@@ -122,6 +122,46 @@ describe("Settings workspace", () => {
     expect(document.documentElement.dataset.theme).not.toBe(before);
   });
 
+  it("Enhanced refinement prompts: edited as text boxes, emptied stays empty, Reset to default restores the default", async () => {
+    const defaults: Record<string, string> = {
+      refinement_enhanced_system_prompt: "Default system.", refinement_enhanced_user_prefix: "Default prefix.\n\n",
+    };
+    const row = (key: string, label: string) =>
+      meta({ key, label, type: "str", widget: "str", default: defaults[key], subtab: "Multipass & Refinement", group: "Enhanced (html2text) Prompts" });
+    const refinement: Taxonomy = {
+      total: 2,
+      hidden: [],
+      categories: [{ id: "models", title: "Models & Thinking", icon: "sparkles", subtabs: [{ title: "Multipass & Refinement", settings: [
+        row("refinement_enhanced_system_prompt", "Enhanced (html2text) System Prompt"),
+        row("refinement_enhanced_user_prefix", "Enhanced (html2text) User Prefix"),
+      ] }] }],
+    };
+    const patch = vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null }));
+    const api = {
+      taxonomy: async () => refinement,
+      config: async () => ({ config: {}, state: {}, path: "x" }),
+      backups: async () => ({ backups: [] }),
+      patch,
+    } as unknown as Api;
+    useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "" });
+    await useSettings.getState().init(api);
+    useSettings.getState().setCategory("models", "Multipass & Refinement");
+    render(<AppShell />);
+    for (const [key, label] of [["refinement_enhanced_system_prompt", "Enhanced (html2text) System Prompt"],
+      ["refinement_enhanced_user_prefix", "Enhanced (html2text) User Prefix"]]) {
+      const box = () => screen.getByLabelText(label) as HTMLTextAreaElement;
+      expect(box().value).toBe(defaults[key]);
+      fireEvent.change(box(), { target: { value: "" } });
+      fireEvent.blur(box());
+      await waitFor(() => expect(patch).toHaveBeenLastCalledWith({ [key]: "" }));
+      expect(box().tagName).toBe("TEXTAREA");
+      const rowEl = document.querySelector(`[data-setting="${key}"]`) as HTMLElement;
+      fireEvent.click(within(rowEl).getByRole("button", { name: "Reset to default" }));
+      await waitFor(() => expect(patch).toHaveBeenLastCalledWith({ [key]: defaults[key] }));
+      expect(box().value).toBe(defaults[key]);
+    }
+  });
+
   it("Auto Expand Profiles: Characters by default, the types greyed while it is off, the custom types only for Custom", async () => {
     const row = (o: Partial<SettingMeta> & { key: string; label: string }) =>
       meta({ category: "output", subtab: "Interactive Images", group: "Which Characters", ...o });

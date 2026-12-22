@@ -892,6 +892,13 @@ LABEL_FIXES = {
 
 # U9: tooltips of desktop controls the generator saw no tooltip for (copied from the control). Display only.
 TOOLTIP_OVERRIDES = {
+    # Refinement Prompt dialog › Enhanced tab
+    "refinement_enhanced_system_prompt": (
+        "Text added after the Full, Full + raw, or Failed system prompt when the chapter is refined as "
+        "Enhanced (html2text) text. Leave blank to send nothing."),
+    "refinement_enhanced_user_prefix": (
+        "Text inserted immediately before the user message when the chapter is refined as Enhanced "
+        "(html2text) text. Whitespace and line breaks are preserved; leave blank to send nothing."),
     # Glossary Refinement › Description tracker: its entry-type dropdown and Custom types (taxonomy.json words)
     "glossary_description_tracker_mode": (
         "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
@@ -1026,6 +1033,9 @@ VISIBLE_IF = {
 
 # Labels for settings the generator found no widget text for (curated, short).
 LABEL_OVERRIDES = {
+    # Refinement Prompt dialog › Enhanced tab (labels given to the shared tab builder)
+    "refinement_enhanced_system_prompt": "Enhanced (html2text) system prompt",
+    "refinement_enhanced_user_prefix": "Enhanced (html2text) user prefix",
     "payload_cleanup_limit_mb": "Payload cleanup limit (MB)",  # desktop: slider + field, "MB" after it
     "show_cmd": "Show CMD",  # desktop: an ON/OFF toggle button whose text is set at runtime (2026-11-07)
     "model": "Model",

@@ -1195,6 +1195,8 @@
     "rapidocr_use_recognition": true,
     "read_timeout": 180.0,
     "refer_trim_count": 1,
+    "refinement_enhanced_system_prompt": "For this request, the input is the translated chapter converted through the Enhanced html2text extraction path, so it may be markdown/plain text with preserved HTML snippets such as images or ruby. Refine that markdown/plain text directly, preserve its structure and any embedded valid HTML snippets, and return only the refined markdown/plain text. Do not wrap it in a full HTML document.",
+    "refinement_enhanced_user_prefix": "Refine only this enhanced extraction markdown/plain text. Return only the refined markdown/plain text.\n\n",
     "refinement_failed_system_prompt": "You are refining an existing {target_lang} translation. Improve clarity, flow, consistency, and readability while preserving all HTML structure, tags, images, links, ids, and meaning. Retain the original meaning of the translation, while retaining the original translation style. Convert any foreign onomatopoeia to romaji. Return only the refined HTML.\n\nIf a glossary is appended below, it lists only the entries this text still needs: terms that appear in the raw source but whose glossary translation is missing from the current translated text. Apply each listed translation wherever its term occurs, and keep every other name and term exactly as it is already translated.\n\n{QA_Issues}",
     "refinement_failed_user_prompt": "",
     "refinement_full_with_raw_raw_footer": "\n[END RAW SOURCE HTML]",

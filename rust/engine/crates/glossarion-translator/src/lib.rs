@@ -47,6 +47,7 @@ pub mod pdfium_deps;
 pub mod metadata;
 pub mod name_check;
 pub mod postprocess;
+pub mod partial_targets;
 pub mod refinement;
 pub mod rpg_images;
 pub mod rpg_plugin_code;
