@@ -251,6 +251,35 @@ MIXIN_EDITS['_progress_display_status'] = MIXIN_EDITS['_progress_display_status'
      "    if status == 'qa_failed' and progress_entry_is_qa_ignored(entry):\n        return 'qa_ignored'\n"
      "    if status in ('failed', 'qa_failed', 'in_progress', 'pending', 'merged', 'not_translated'):\n"),
 ]
+#: 2026-12-22 RPG Maker games: Actors.json, System.json ... follow no book rules, and the row shows
+#: the game file's name instead of a chapter number.
+MIXIN_EDITS['_progress_entry_is_skipped_special'] = MIXIN_EDITS['_progress_entry_is_skipped_special'] + [
+    ("    if self._progress_epub_cover_status(ch, data) is not None:\n",
+     "    # Actors.json, System.json ... are translated like the maps: the book rules do not apply\n"
+     "    if rpgmaker_file_of(ch):\n        return False\n"
+     "    if self._progress_epub_cover_status(ch, data) is not None:\n"),
+]
+
+
+def _game_file_row(indent):
+    """A row built from a game's file list keeps which file it is (2026-12-22)."""
+    row = ("    'progress_key': spine_ch.get('progress_key')\n}\n",
+           "chapter_display_info.append(display_info)\n")
+    keep = "if spine_ch.get('rpgmaker_file'):\n    display_info['rpgmaker_file'] = spine_ch['rpgmaker_file']\n"
+
+    def pad(text):
+        return "".join(" " * indent + line for line in text.splitlines(True))
+
+    return pad("".join(row)), pad(row[0] + keep + row[1])
+
+
+MIXIN_EDITS['_rematch_spine_chapters'] = MIXIN_EDITS['_rematch_spine_chapters'] + [_game_file_row(8)]
+MIXIN_EDITS['_current_progress_output_mode'] = MIXIN_EDITS.get('_current_progress_output_mode', []) + [
+    ("    candidates = []\n",
+     "    if rpgmaker_file_of(entry) or _is_rpgmaker_view(data):\n"
+     "        return 'text'  # a game's text has no refinement or audio stage\n"
+     "    candidates = []\n"),
+]
 #: Methods covered by behavior tests after the original extraction.
 SPLIT_METHODS = {"_progress_list_display_text", "_append_image_gen_display_info"}
 
@@ -328,7 +357,12 @@ def _view_write_edits(text_block):
 def test_split_build_method_holds_the_frozen_blocks():
     source = _module_source("progress_core")
     _assert_block_in(source, 20801, 20807, strip=8, add=8)
-    _assert_block_in(source, 20809, 20826, strip=8, add=8)
+    # 2026-12-22: an RPG Maker game's progress lives in its own folder
+    _assert_block_in(source, 20809, 20826, strip=8, add=8, edits=[
+        ("        if resolved_output_dir:\n",
+         "        # An RPG Maker game keeps its progress in its own folder, whatever the output folder is\n"
+         "        resolved_output_dir = resolved_output_dir or rpgmaker_progress_dir(file_path)\n"
+         "        if resolved_output_dir:\n")])
     _assert_block_in(source, 20828, 20842, strip=8, add=8, edits=[
         ("                return None", "                return False")])
     # 2026-11-02: an OPF href is a URL, decoded when read
@@ -336,9 +370,13 @@ def test_split_build_method_holds_the_frozen_blocks():
         ("href = item.get('href')", "href = unquote(item.get('href') or '')")])
     _assert_block_in(source, 20844, 20863, strip=8, add=8, edits=[(
         "        _persist_progress_manager_source_link(file_path, output_dir)\n",
-        "        _persist_progress_manager_source_link(\n"
-        "            file_path, output_dir, registry_cb=self._progress_raw_input_recorder()\n"
-        "        )\n")])
+        "        if rpgmaker_progress_dir(file_path):  # a game is not a Library book\n"
+        "            from rpgmaker_job import adopt_game_progress\n"
+        "            adopt_game_progress(file_path)\n"
+        "        else:\n"
+        "            _persist_progress_manager_source_link(\n"
+        "                file_path, output_dir, registry_cb=self._progress_raw_input_recorder()\n"
+        "            )\n")])
     block = _legacy_block(20864, 21031, strip=8, add=8, edits=[
         ("        # Snapshot the output directory once.",
          "        migrate_legacy_image_html(file_path, output_dir, prog)\n\n"
@@ -355,12 +393,17 @@ def test_split_build_method_holds_the_frozen_blocks():
          "            cleanup_missing_files(prog, output_dir)\n"),
     ])
     assert _view_write_edits(block) in source
-    assert _view_write_edits(_legacy_block(21148, 21779, strip=8, add=8)) in source
+    assert _view_write_edits(_legacy_block(21148, 21779, strip=8, add=8, edits=[_game_file_row(16)])) in source
 
 
 def test_split_refresh_and_stats_hold_the_frozen_blocks():
     source = _module_source("progress_core")
-    _assert_block_in(source, 31335, 31371, strip=12, add=8)
+    _assert_block_in(source, 31335, 31371, strip=12, add=8, edits=[
+        # 2026-12-22 RPG Maker games
+        ("expected_output_dir = os.path.join(override_dir, epub_base) if override_dir else epub_base\n",
+         "expected_output_dir = rpgmaker_progress_dir(file_path) or (\n"
+         "                    os.path.join(override_dir, epub_base) if override_dir else epub_base\n"
+         "                )\n")])
     _assert_block_in(source, 31373, 31421, strip=12, add=8)
     _assert_block_in(source, 31440, 31529, strip=12, add=8)
     _assert_block_in(source, 33728, 33767, strip=12, add=8, edits=[
@@ -406,6 +449,18 @@ def test_split_refresh_and_stats_hold_the_frozen_blocks():
         # 2026-12-17 Ignore QA failure: an ignored row still shows its QA message
         ("        if status == 'qa_failed':\n",
          "        if status in ('qa_failed', 'qa_ignored'):\n"),
+        # 2026-12-22 RPG Maker games: a row is named by its file
+        ("                        else f\"Section {chapter_num}\"\n                    )\n",
+         "                        else f\"Section {chapter_num}\"\n                    )\n"
+         "                elif rpgmaker_file_of(info):\n"
+         "                    chapter_label = info.get('original_filename')\n"),
+        ("        elif 'opf_position' in info:\n",
+         "        elif rpgmaker_file_of(info) and 'opf_position' in info:\n"
+         "            display = (\n"
+         "                f\"[{info['opf_position'] + 1:03d}] {icon} {status_label:11s} | \"\n"
+         "                f\"{info.get('original_filename', ''):<{max_original_len}}{arrow_column_suffix}\"\n"
+         "            )\n"
+         "        elif 'opf_position' in info:\n"),
     ])
 
 

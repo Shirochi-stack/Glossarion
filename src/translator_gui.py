@@ -11402,6 +11402,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             for attr, default_attr in (
                 ('refinement_full_with_raw_raw_header', 'default_refinement_full_with_raw_raw_header'),
                 ('refinement_full_with_raw_raw_footer', 'default_refinement_full_with_raw_raw_footer'),
+                ('refinement_enhanced_system_prompt', 'default_refinement_enhanced_system_prompt'),
+                ('refinement_enhanced_user_prefix', 'default_refinement_enhanced_user_prefix'),
             )
         )
         raw_role = str(
@@ -11615,6 +11617,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "In the user prompt, {html} or {content} can mark where the translated HTML should be inserted. "
             "In Full, Full + raw, Failed, Partial, Partial.b, and Partial.b2 prompts, {QA_Issues} is replaced with current character-found QA issues when available. "
             "Full + raw sends the matching raw source HTML as a separate prompt using the role selected on that tab. "
+            "Enhanced is added to the Full, Full + raw, and Failed prompts when text extraction is Enhanced (html2text). "
             "The existing Assistant Prompt button is used for optional assistant prefill."
         )
         instructions.setWordWrap(True)
@@ -11683,15 +11686,15 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 value = getattr(self, default_attr, '')
             return str(value or '')
 
-        def _add_prompt_tab(mode_key, label, system_attr, user_attr, system_config_key, user_config_key, default_system_attr, default_user_attr, *, system_allow_default=True):
+        def _add_prompt_tab(mode_key, label, system_attr, user_attr, system_config_key, user_config_key, default_system_attr, default_user_attr, *, system_allow_default=True, system_label="System Prompt:", user_label="User Prompt (optional):", user_placeholders=None):
             tab = QWidget()
             tab_layout = QVBoxLayout(tab)
-            tab_layout.addWidget(QLabel("System Prompt:"))
+            tab_layout.addWidget(QLabel(system_label))
             system_editor = QTextEdit()
             system_editor.setPlainText(_prompt_value(system_attr, system_config_key, default_system_attr, allow_default=system_allow_default))
             tab_layout.addWidget(system_editor)
 
-            tab_layout.addWidget(QLabel("User Prompt (optional):"))
+            tab_layout.addWidget(QLabel(user_label))
             user_editor = QTextEdit()
             if mode_key == "all":
                 user_editor.setPlaceholderText("Optional extra instruction for this refinement request")
@@ -11699,7 +11702,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 user_editor.setPlaceholderText("Optional extra instruction for this refinement mode")
             user_editor.setPlainText(_prompt_value(user_attr, user_config_key, default_user_attr, allow_default=False))
             link_placeholders(system_editor, self._REFINEMENT_SYSTEM_PLACEHOLDERS, self._prompt_placeholder_value)
-            link_placeholders(user_editor, self._REFINEMENT_USER_PLACEHOLDERS, self._prompt_placeholder_value)
+            link_placeholders(user_editor, user_placeholders or self._REFINEMENT_USER_PLACEHOLDERS, self._prompt_placeholder_value)
             tab_layout.addWidget(user_editor)
             editors[mode_key] = (system_editor, user_editor)
             tab_index = tabs.addTab(tab, label)
@@ -11870,6 +11873,26 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         partial_b2_options_layout.addStretch()
         partial_b2_layout.insertWidget(0, partial_b2_options)
 
+        _enhanced_tab, _, enhanced_system_editor, enhanced_prefix_editor = _add_prompt_tab(
+            "enhanced", "Enhanced",
+            "refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix",
+            "refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix",
+            "default_refinement_enhanced_system_prompt", "default_refinement_enhanced_user_prefix",
+            system_allow_default=False,
+            system_label="Enhanced system prompt:",
+            user_label="Enhanced user prefix:",
+            user_placeholders=self._REFINEMENT_SYSTEM_PLACEHOLDERS,
+        )
+        enhanced_system_editor.setToolTip(
+            "Text added after the Full, Full + raw, or Failed system prompt when the chapter is refined as "
+            "Enhanced (html2text) text. Leave blank to send nothing."
+        )
+        enhanced_prefix_editor.setPlaceholderText("")
+        enhanced_prefix_editor.setToolTip(
+            "Text inserted immediately before the user message when the chapter is refined as Enhanced "
+            "(html2text) text. Whitespace and line breaks are preserved; leave blank to send nothing."
+        )
+
         key_preview_tab = QWidget()
         key_preview_index = tabs.addTab(key_preview_tab, "Refinement Keys")
         tabs.setTabToolTip(key_preview_index, "Open the Multi API Key Manager focused on the Refinement key pool.")
@@ -11911,6 +11934,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             partial_system, partial_user = editors["partial"]
             partial_b_system, partial_b_user = editors["partial.b"]
             partial_b2_system, partial_b2_user = editors["partial.b2"]
+            enhanced_system, enhanced_prefix = editors["enhanced"]
 
             self.refinement_system_prompt = all_system.toPlainText().strip() or getattr(self, 'default_refinement_system_prompt', '')
             self.refinement_user_prompt = all_user.toPlainText().strip()
@@ -11936,6 +11960,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             self.refinement_partial_b2_system_prompt = partial_b2_system.toPlainText().strip()
             self.refinement_partial_b2_user_prompt = partial_b2_user.toPlainText().strip()
             self.partial_b2_entries_per_request_var = self.partial_b2_entries_per_request_spinbox.value()
+            self.refinement_enhanced_system_prompt = enhanced_system.toPlainText().strip()
+            self.refinement_enhanced_user_prefix = enhanced_prefix.toPlainText()
 
             self.config['refinement_system_prompt'] = self.refinement_system_prompt
             self.config['refinement_user_prompt'] = self.refinement_user_prompt
@@ -11953,6 +11979,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             self.config['refinement_partial_b2_system_prompt'] = self.refinement_partial_b2_system_prompt
             self.config['refinement_partial_b2_user_prompt'] = self.refinement_partial_b2_user_prompt
             self.config['partial_b2_entries_per_request'] = self.partial_b2_entries_per_request_var
+            self.config['refinement_enhanced_system_prompt'] = self.refinement_enhanced_system_prompt
+            self.config['refinement_enhanced_user_prefix'] = self.refinement_enhanced_user_prefix
             self._update_refinement_prompt_button_style()
             self.save_config(show_message=False)
             self.append_log("✅ Refinement prompts updated")
@@ -11984,6 +12012,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 system_editor.setPlainText(getattr(self, 'default_refinement_partial_b2_system_prompt', ''))
                 user_editor.setPlainText(getattr(self, 'default_refinement_partial_b2_user_prompt', ''))
                 self.partial_b2_entries_per_request_spinbox.setValue(-1)
+            elif mode_key == "enhanced":
+                system_editor.setPlainText(getattr(self, 'default_refinement_enhanced_system_prompt', ''))
+                user_editor.setPlainText(getattr(self, 'default_refinement_enhanced_user_prefix', ''))
 
         def _confirm_reset(message):
             from review_dialog import confirm_prompt_profile_action
@@ -23080,7 +23111,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
             toolbar_items.append(("🖼️ Manga Translator", self.open_manga_translator, "primary"))
 
         toolbar_items.extend([
-            ("📦 Async Translator", self.open_async_processing, "success"),
             ("💾 Save Config", self.save_config, "secondary"),
             ("📄 Load Glossary", self.load_glossary, "glossary"),
             ("Profiles", self._profiles_button_clicked, "secondary"),
@@ -23107,21 +23137,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 self._register_startup_prewarm_button(
                     'glossary_settings', btn, loading_text="Loading..."
                 )
-            elif lbl == "ðŸ“¦ Async Translator":
-                self.async_translator_btn = btn
-                self._register_startup_prewarm_button(
-                    'async_translator', btn, loading_text="Loading..."
-                )
-            
+
             if "Glossary Settings" in lbl:
                 self.glossary_settings_btn = btn
                 self._register_startup_prewarm_button(
                     'glossary_settings', btn, loading_text="Loading..."
-                )
-            elif "Async Translator" in lbl:
-                self.async_translator_btn = btn
-                self._register_startup_prewarm_button(
-                    'async_translator', btn, loading_text="Loading..."
                 )
             elif "Manga Translator" in lbl:
                 self.manga_translator_btn = btn
@@ -23139,12 +23159,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
             if lbl in ["Profiles"]:
                 btn.setMinimumWidth(60)
                 btn.setMaximumWidth(120)
-                btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-
-            # Keep Async Translator compact (but slightly wider)
-            if lbl in ["📦 Async Translator"]:
-                btn.setMinimumWidth(85)
-                btn.setMaximumWidth(155)
                 btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
 
             # Keep Save/Load buttons from eating horizontal space (but slightly wider)
@@ -23205,7 +23219,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             try:
                 if lbl == "Progress Manager":
                     _add_toolbar_button(btn, 4)
-                elif lbl in ("📦 Async Translator", "💾 Save Config", "📄 Load Glossary", "Profiles", "⚙️ Glossary Settings", "🖼️ Manga Translator", "Extract Glossary", "EPUB Converter"):
+                elif lbl in ("💾 Save Config", "📄 Load Glossary", "Profiles", "⚙️ Glossary Settings", "🖼️ Manga Translator", "Extract Glossary", "EPUB Converter"):
                     _add_toolbar_button(btn, 0)
                 else:
                     _add_toolbar_button(btn, 0)
@@ -23424,9 +23438,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
                         border-color: #555555;
                     }}
                 """)
-            elif lbl == "📦 Async Translator":
-                # Track for enable/disable updates
-                self.async_button = btn
             elif lbl == "Progress Manager":
                 # Build a custom button with spinning Halgakos icon and label
                 pm_widget = QWidget()

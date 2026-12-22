@@ -4692,7 +4692,46 @@ def _create_response_handling_section(self, parent):
     btn_row_h.addWidget(btn_multi_key)
     btn_row_h.addStretch()
     section_v.addWidget(btn_row)
-    
+
+    # Separator
+    sep_async = QFrame()
+    sep_async.setFrameShape(QFrame.HLine)
+    sep_async.setFrameShadow(QFrame.Sunken)
+    section_v.addWidget(sep_async)
+
+    # Async Translator (provider batch API); it used to sit in the main window's bottom toolbar
+    async_title = QLabel("📦 Async Translator (Batch API)")
+    async_title.setStyleSheet("font-weight: bold; font-size: 11pt;")
+    section_v.addWidget(async_title)
+
+    async_desc = QLabel("Send the selected book through the provider's batch API (about 50% off); results arrive later.")
+    async_desc.setStyleSheet("color: gray; font-size: 10pt;")
+    async_desc.setContentsMargins(20, 0, 0, 5)
+    section_v.addWidget(async_desc)
+
+    async_row = QWidget()
+    async_row_h = QHBoxLayout(async_row)
+    async_row_h.setContentsMargins(20, 5, 0, 10)
+    self.async_translator_btn = QPushButton("📦 Async Translator")
+    self.async_translator_btn.setMinimumWidth(160)
+    self.async_translator_btn.setMaximumWidth(200)
+    self.async_translator_btn.setMinimumHeight(28)
+    self.async_translator_btn.setStyleSheet(
+        "QPushButton { "
+        "  background-color: #28a745; "
+        "  color: white; "
+        "  padding: 5px 12px; "
+        "  font-size: 10pt; "
+        "  font-weight: bold; "
+        "  border-radius: 3px; "
+        "} "
+        "QPushButton:hover { background-color: #218838; }"
+    )
+    self.async_translator_btn.clicked.connect(lambda: self.open_async_processing())
+    async_row_h.addWidget(self.async_translator_btn)
+    async_row_h.addStretch()
+    section_v.addWidget(async_row)
+
     # Separator
     sep5 = QFrame()
     sep5.setFrameShape(QFrame.HLine)
@@ -13578,6 +13617,25 @@ def _create_image_translation_section(self, parent):
     btn_gtool_scan_desc.setStyleSheet("color: gray; font-size: 9pt;")
     btn_gtool_scan_desc.setContentsMargins(0, 0, 0, 5)
     right_v.addWidget(btn_gtool_scan_desc)
+
+    gtool_plugin_code_cb = self._create_styled_checkbox("GTool: translate menu text in plugin code")
+    try:
+        gtool_plugin_code_cb.setChecked(bool(self.gtool_translate_plugin_code_var))
+    except Exception:
+        pass
+    def _on_gtool_plugin_code_toggle(checked):
+        try:
+            self.gtool_translate_plugin_code_var = bool(checked)
+        except Exception:
+            pass
+    gtool_plugin_code_cb.toggled.connect(_on_gtool_plugin_code_toggle)
+    right_v.addWidget(gtool_plugin_code_cb)
+
+    gtool_plugin_code_desc = QLabel("RPG Maker MV / MZ: also translate the menu and UI words written in the code of the game's plugins (js/plugins/*.js), such as Vocab.js.")
+    gtool_plugin_code_desc.setStyleSheet("color: gray; font-size: 9pt;")
+    gtool_plugin_code_desc.setContentsMargins(20, 0, 0, 5)
+    gtool_plugin_code_desc.setWordWrap(True)
+    right_v.addWidget(gtool_plugin_code_desc)
     
     # Image compression button
     btn_compression = QPushButton("🗜️ Configure Image Compression")

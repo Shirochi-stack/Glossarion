@@ -784,9 +784,22 @@ class BookPageScreen(Screen):
     # ---- actions shared by the tabs ---------------------------------------------------------------------
 
     async def open_translate(self) -> Any:
+        game = getattr(self.service, "game_folder", None)
+        if callable(game) and game(self.book):
+            return await self.translate_game()
         from glossarion_mobile.ui.library.translate_sheet import open_translate_sheet
 
         return await open_translate_sheet(self.ctx, [self.book])
+
+    async def translate_game(self) -> Optional[str]:
+        """An RPG Maker game's page: the ``rpgmaker`` job continues with what is missing, failed or reset."""
+        if self.service.jobs is None or not self.service.has_job_kind("rpgmaker"):
+            self.ctx.say("RPG Maker jobs are not available in this build")
+            return None
+        job_id = await self.service.submit(self.service.translate_game_spec(self.book))
+        if job_id:
+            self.ctx.haptic("medium_impact")
+        return job_id
 
     async def compile(self, kind: str) -> Optional[str]:
         service = self.service

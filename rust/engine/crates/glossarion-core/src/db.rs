@@ -129,6 +129,7 @@ impl Db {
                 "#,
                 [],
             )?;
+            let _ = c.execute("UPDATE chapter_chunks SET status = 'pending' WHERE status = 'in_progress'", []);
             let _ = c.execute(
                 "UPDATE glossary_refinement_progress SET status = 'not_refined' WHERE status = 'in_progress'",
                 [],
@@ -409,6 +410,12 @@ impl Db {
                 c,
                 "chapter_chunks",
                 "refinement_status",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            ensure_column(
+                c,
+                "chapter_chunks",
+                "source_html",
                 "TEXT NOT NULL DEFAULT ''",
             )?;
 

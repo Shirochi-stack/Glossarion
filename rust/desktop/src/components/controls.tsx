@@ -649,6 +649,11 @@ function NumberField({ meta, value, onChange, disabled }: {
   );
 }
 
+/** A text whose default has line breaks stays a multi-line box when it is emptied. */
+export function isMultilineDefault(meta: SettingMeta): boolean {
+  return typeof meta.default === "string" && meta.default.includes("\n");
+}
+
 function StringField({ meta, value, onChange, disabled, placeholder }: {
   meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean; placeholder?: string;
 }) {
@@ -661,7 +666,7 @@ function StringField({ meta, value, onChange, disabled, placeholder }: {
     if (isMaskedSecret && text.trim() === "") return;
     if (text !== str) onChange(text);
   };
-  const long = /prompt|pattern|template|css|sequences/i.test(meta.key) || str.length > 72 || str.includes("\n");
+  const long = /prompt|pattern|template|css|sequences/i.test(meta.key) || str.length > 72 || str.includes("\n") || isMultilineDefault(meta);
   if (long && !meta.secret) {
     return (
       <textarea

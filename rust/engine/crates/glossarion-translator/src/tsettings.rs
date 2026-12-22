@@ -942,6 +942,14 @@ pub fn refinement_user_message(
     format_refinement_user_prompt(&template, target_lang, html, qa_issues)
 }
 
+/// An Enhanced (html2text) refinement text (`refinement_enhanced_system_prompt` /
+/// `refinement_enhanced_user_prefix`): the saved text, else PySide6's default, with `{target_lang}` and
+/// the QA placeholders filled. Saved blank stays blank: nothing is sent for it.
+pub fn refinement_enhanced_text(cfg: &ConfigStore, key: &str, target_lang: &str, qa_issues: &str) -> String {
+    let text = Settings::new(cfg).prompt_allow_blank(key, "");
+    replace_qa_issues_placeholder(&text.replace("{target_lang}", target_lang), qa_issues)
+}
+
 /// The message that carries the raw source in Full + Raw refinement (`_refinement_raw_source_message`):
 /// header + source + footer, in the role set by Raw Prompt Role. `None` when the source is blank.
 pub fn refinement_raw_source_message(cfg: &ConfigStore, raw_source: &str) -> Option<ChatMessage> {

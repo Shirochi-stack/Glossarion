@@ -56,15 +56,17 @@ pub const MAX_CHAPTER_WORKERS: usize = 32;
 
 pub const LAYER_EXTENSION: &str = "Glossary Extension";
 pub const LAYER_GLOBAL: &str = "Global Glossary";
+/// Enable Unified Glossary's shared file (`glossary_name_check.LAYER_UNIFIED`).
+pub const LAYER_UNIFIED: &str = "Unified Glossary";
 
 const APOSTROPHE_FORMS: &str = "(?:'|’|&#39;|&#x27;|&apos;|&rsquo;|&#8217;)";
 
 fn re(pattern: &'static str, cell: &'static OnceLock<Regex>) -> &'static Regex {
-    cell.get_or_init(|| Regex::new(pattern).expect("valid name check pattern"))
+    cell.get_or_init(|| Regex::new(&py_pattern(pattern)).expect("valid name check pattern"))
 }
 
 fn fancy(pattern: &'static str, cell: &'static OnceLock<FancyRegex>) -> &'static FancyRegex {
-    cell.get_or_init(|| FancyRegex::new(pattern).expect("valid name check pattern"))
+    cell.get_or_init(|| FancyRegex::new(&py_pattern(pattern)).expect("valid name check pattern"))
 }
 
 fn roman_or_number() -> &'static Regex {
@@ -136,7 +138,7 @@ fn whitespace_run() -> &'static Regex {
 
 /// Python's `\w`.
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    py_is_word(c)
 }
 
 /// `str.casefold()` (the cases that differ from lowercasing in names: ß, final sigma).
@@ -159,7 +161,7 @@ fn fold(text: &str) -> String {
 
 /// `_norm`: casefolded letters only (no punctuation, spaces, underscores or digits).
 pub fn norm(text: &str) -> String {
-    casefold(text).chars().filter(|c| c.is_alphabetic()).collect()
+    casefold(text).chars().filter(|&c| py_is_word(c) && c != '_' && !py_is_decimal(c)).collect()
 }
 
 fn char_len(s: &str) -> usize {
@@ -398,7 +400,7 @@ fn verb_forms(word: &str) -> HashSet<String> {
     let mut forms: HashSet<String> = irregular_verbs(word).iter().map(|s| s.to_string()).collect();
     let ch: Vec<char> = word.chars().collect();
     let n = ch.len();
-    if n < 3 || !ch.iter().all(|c| c.is_alphabetic()) {
+    if n < 3 || !ch.iter().all(|&c| py_is_alpha(c)) {
         return forms;
     }
     forms.insert(if ends_any(word, &["s", "x", "z", "ch", "sh"]) { format!("{word}es") } else { format!("{word}s") });
@@ -580,13 +582,13 @@ fn inflected_forms(expected: &str, plurals: bool, tenses: bool) -> BTreeSet<Stri
 /// A generated form, as it is: no further ending ("Crown Princes" is not in "Crown Princess") and
 /// not right after an apostrophe ("S Ranking" is not in "Hari's ranking").
 fn form_present(form: &str, folded_text: &str, match_numbers: bool) -> bool {
-    let digit_start = form.chars().next().map(|c| c.is_numeric()).unwrap_or(false);
+    let digit_start = form.chars().next().map(py_is_digit).unwrap_or(false);
     find_bounded(
         folded_text,
         form,
         |prev| match prev {
             None => true,
-            Some(p) if match_numbers && digit_start => !p.is_numeric(),
+            Some(p) if match_numbers && digit_start => !py_is_decimal(p),
             Some(p) => !(is_word(p) || p == '\''),
         },
         |rest| !next_is_word(rest),
@@ -668,13 +670,13 @@ fn inflected_same(expected: &str, candidate: &str, plurals: bool, tenses: bool, 
 fn expected_present(expected: &str, text: &str, match_numbers: bool) -> bool {
     let folded = fold(expected);
     let hay = fold(text);
-    let digit_start = folded.chars().next().map(|c| c.is_numeric()).unwrap_or(false);
+    let digit_start = folded.chars().next().map(py_is_digit).unwrap_or(false);
     find_bounded(
         &hay,
         &folded,
         |prev| match prev {
             None => true,
-            Some(p) if match_numbers && digit_start => !p.is_numeric(),
+            Some(p) if match_numbers && digit_start => !py_is_decimal(p),
             Some(p) => !is_word(p),
         },
         |rest| {
@@ -707,7 +709,7 @@ fn title_candidates(text: &str) -> Vec<(String, String)> {
 }
 
 fn digits(s: &str) -> String {
-    s.chars().filter(|c| c.is_numeric()).collect()
+    s.chars().filter(|&c| py_is_decimal(c)).collect()
 }
 
 fn last_word(s: &str) -> &str {
@@ -1292,7 +1294,7 @@ fn variant_pattern(variant: &str) -> Option<FancyRegex> {
         .map(|p| fancy_regex::escape(p).into_owned())
         .collect::<Vec<_>>()
         .join(APOSTROPHE_FORMS);
-    FancyRegex::new(&format!(r"(?<![\w'’\-]){body}(?![\w])")).ok()
+    FancyRegex::new(&py_pattern(&format!(r"(?<![\w'’\-]){body}(?![\w])"))).ok()
 }
 
 /// The text pieces of markup (between tags; script / style blocks dropped), the way
@@ -1641,7 +1643,7 @@ fn read_title_rows(folder: &Path, name: &str) -> Option<(TitleContent, Vec<Title
     }
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(map)) => {
-            let rows = metadata_rows(&map);
+            let rows = rows_in_file_order(metadata_rows(&map), &text);
             Some((TitleContent::Json(map), rows))
         }
         _ => None,
@@ -1724,11 +1726,9 @@ pub fn fix_title_file(
     let path = folder.join(name);
     backup_once(&path, backup_dir)?;
     match content {
-        TitleContent::Json(mut map) => {
-            for c in &changed {
-                map.insert(c.row.key.clone(), Value::String(c.new.clone()));
-            }
-            let text = serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default();
+        TitleContent::Json(map) => {
+            let original = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let text = metadata_text_with(&original, map, &changed);
             write_text(&path, &text)?;
             return Ok(changed);
         }
@@ -2159,6 +2159,352 @@ pub fn summary_line(output_dir: &Path) -> Option<String> {
     ))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Python `re` / `str` character classes
+// ---------------------------------------------------------------------------------------------
+
+fn char_in(c: char, cell: &'static OnceLock<Regex>, pattern: &'static str) -> bool {
+    let mut buf = [0u8; 4];
+    cell.get_or_init(|| Regex::new(pattern).expect("valid class")).is_match(c.encode_utf8(&mut buf))
+}
+
+/// Python's `\w` on a `str` (`str.isalnum()` or `_`): Unicode letters and numbers, never a
+/// combining mark (Rust's `\w` / `is_alphanumeric` take marks and leave out `²`-like numbers).
+pub fn py_is_word(c: char) -> bool {
+    static C: OnceLock<Regex> = OnceLock::new();
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_';
+    }
+    char_in(c, &C, r"^[\p{L}\p{N}]$")
+}
+
+/// `str.isalpha()`: the Unicode letter categories.
+pub fn py_is_alpha(c: char) -> bool {
+    static C: OnceLock<Regex> = OnceLock::new();
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic();
+    }
+    char_in(c, &C, r"^\p{L}$")
+}
+
+/// Python's `\d` (`str.isdecimal()`): Unicode decimal digits.
+pub fn py_is_decimal(c: char) -> bool {
+    static C: OnceLock<Regex> = OnceLock::new();
+    if c.is_ascii() {
+        return c.is_ascii_digit();
+    }
+    char_in(c, &C, r"^\p{Nd}$")
+}
+
+/// The digits `str.isdigit()` takes beyond the decimal ones (superscripts, circled digits...),
+/// from Python 3.12 (Unicode 15).
+const PY_DIGIT_RANGES: [(u32, u32); 20] = [
+    (0xB2, 0xB3), (0xB9, 0xB9), (0x1369, 0x1371), (0x19DA, 0x19DA), (0x2070, 0x2070), (0x2074, 0x2079),
+    (0x2080, 0x2089), (0x2460, 0x2468), (0x2474, 0x247C), (0x2488, 0x2490), (0x24EA, 0x24EA), (0x24F5, 0x24FD),
+    (0x24FF, 0x24FF), (0x2776, 0x277E), (0x2780, 0x2788), (0x278A, 0x2792), (0x10A40, 0x10A43),
+    (0x10E60, 0x10E68), (0x11052, 0x1105A), (0x1F100, 0x1F10A),
+];
+
+/// `str.isdigit()`.
+pub fn py_is_digit(c: char) -> bool {
+    py_is_decimal(c) || PY_DIGIT_RANGES.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)))
+}
+
+/// A pattern written with Python's `re` classes, for the `regex` / `fancy_regex` crates: `\w` /
+/// `\W` as Python's ([`py_is_word`]) and `\s` / `\S` with the separators `str.isspace()` adds
+/// (U+001C..U+001F). `\d` is Unicode decimal digits in both.
+pub fn py_pattern(pattern: &str) -> String {
+    const WORD: &str = r"\p{L}\p{N}_";
+    const SPACE: &str = r"\s\x{1C}-\x{1F}";
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut depth = 0usize;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let Some(n) = chars.next() else {
+                    out.push('\\');
+                    break;
+                };
+                let class = match n {
+                    'w' => Some((WORD, false)),
+                    'W' => Some((WORD, true)),
+                    's' => Some((SPACE, false)),
+                    'S' => Some((SPACE, true)),
+                    _ => None,
+                };
+                match class {
+                    Some((body, false)) if depth > 0 => out.push_str(body),
+                    Some((body, negated)) => {
+                        out.push('[');
+                        if negated {
+                            out.push('^');
+                        }
+                        out.push_str(body);
+                        out.push(']');
+                    }
+                    None => {
+                        out.push('\\');
+                        out.push(n);
+                    }
+                }
+            }
+            '[' => {
+                depth += 1;
+                out.push('[');
+                if chars.peek() == Some(&'^') {
+                    out.push('^');
+                    chars.next();
+                }
+                if chars.peek() == Some(&']') {
+                    out.push(']');
+                    chars.next();
+                }
+            }
+            ']' if depth > 0 => {
+                depth -= 1;
+                out.push(']');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// QA scan: worker budget, progress, Stop
+// ---------------------------------------------------------------------------------------------
+
+/// Python `int(value)` on a JSON value (`None` where it raises).
+fn py_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Bool(b) => Some(*b as i64),
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)),
+        Value::String(s) => s.trim().replace('_', "").parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// The QA scanner's "Maximum parallel workers" (`scan_html_folder._resolve_scan_max_workers_config`,
+/// 0 = every core): `AI_HUNTER_MAX_WORKERS` (`env`), else `qa_scanner_config.max_workers`, else
+/// `ai_hunter_config.ai_hunter_max_workers`, by default half the cores. `get` reads dotted keys.
+pub fn scan_max_workers(env: Option<&str>, get: &dyn Fn(&str) -> Option<Value>, cores: usize) -> usize {
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(n) = raw.parse::<i64>() {
+            return n.max(0) as usize;
+        }
+    }
+    let value = match get("qa_scanner_config.max_workers") {
+        Some(v) => v,
+        None => match get("ai_hunter_config.ai_hunter_max_workers") {
+            Some(v) => v,
+            None => return (cores.max(1) / 2).max(1),
+        },
+    };
+    py_int(&value).map(|n| n.max(0) as usize).unwrap_or(0)
+}
+
+/// The QA scan's progress lines (`run_glossary_name_check.on_progress`): one every tenth of the
+/// chapters, at most 15 s apart, and the last one.
+pub struct ScanProgress {
+    shown: Mutex<(usize, std::time::Instant)>,
+}
+
+impl Default for ScanProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScanProgress {
+    pub fn new() -> Self {
+        Self { shown: Mutex::new((0, std::time::Instant::now())) }
+    }
+
+    /// The line for chapter `index` (0-based, in finishing order) of `total`, when one is due.
+    pub fn line(&self, index: usize, total: usize) -> Option<String> {
+        self.line_at(index, total, std::time::Instant::now())
+    }
+
+    pub fn line_at(&self, index: usize, total: usize, now: std::time::Instant) -> Option<String> {
+        let done = index + 1;
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let due = done == total
+            || done % (total / 10).max(1) == 0
+            || now.saturating_duration_since(shown.1) >= std::time::Duration::from_secs(15);
+        if done <= shown.0 || !due {
+            return None;
+        }
+        *shown = (done, now);
+        Some(format!("   📖 Glossary name check: {done}/{total} chapters ({}%)", done * 100 / total.max(1)))
+    }
+}
+
+/// [`check_pairs`] for the QA scan (`glossary_name_check.scan_folder`): `progress(index, total)`
+/// after each chapter checked, and no chapter started once `stop()` says so.
+pub fn check_pairs_progress(
+    pairs: &[(String, String, String)],
+    entries: &NameEntries,
+    ner: Option<&dyn NameTagger>,
+    workers: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Vec<(usize, ChapterResult)> {
+    let total = pairs.len();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut mine = Vec::new();
+        loop {
+            if stop() {
+                break;
+            }
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i >= total {
+                break;
+            }
+            let (src, markup, name) = &pairs[i];
+            let r = check_chapter(src, markup, entries, name, ner, false);
+            let count = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            progress(count - 1, total);
+            if !r.reportable().is_empty() {
+                mine.push((i, r));
+            }
+        }
+        mine
+    };
+    let workers = workers.max(1).min(total.max(1));
+    let mut out: Vec<(usize, ChapterResult)> = if workers <= 1 {
+        work()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers).map(|_| s.spawn(&work)).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        })
+    };
+    out.sort_by_key(|(i, _)| *i);
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// metadata.json in its own key order (Python's dict)
+// ---------------------------------------------------------------------------------------------
+
+/// A JSON value whose objects keep their key order, for rewriting metadata.json the way
+/// `json.dumps(..., indent=2)` does (serde_json's `Map` sorts its keys; its `preserve_order`
+/// feature would change every map the engine writes).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderedJson {
+    Object(Vec<(String, OrderedJson)>),
+    Array(Vec<OrderedJson>),
+    Scalar(Value),
+}
+
+impl<'de> serde::Deserialize<'de> for OrderedJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OrderedJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(Value::Bool(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(Value::from(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(Value::from(v)))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(serde_json::Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(Value::String(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(Value::String(v)))
+            }
+            fn visit_unit<E>(self) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(Value::Null))
+            }
+            fn visit_none<E>(self) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<OrderedJson, A::Error> {
+                let mut items = Vec::new();
+                while let Some(x) = a.next_element()? {
+                    items.push(x);
+                }
+                Ok(OrderedJson::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<OrderedJson, A::Error> {
+                let mut entries: Vec<(String, OrderedJson)> = Vec::new();
+                while let Some((k, x)) = a.next_entry::<String, OrderedJson>()? {
+                    // a repeated key keeps its first place and its last value, as in a dict
+                    match entries.iter_mut().find(|(key, _)| *key == k) {
+                        Some(slot) => slot.1 = x,
+                        None => entries.push((k, x)),
+                    }
+                }
+                Ok(OrderedJson::Object(entries))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl serde::Serialize for OrderedJson {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            OrderedJson::Scalar(v) => v.serialize(s),
+            OrderedJson::Array(items) => {
+                let mut seq = s.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            OrderedJson::Object(entries) => {
+                let mut map = s.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+/// metadata.json rows in the order their keys have in the file (`metadata_rows` on a dict).
+fn rows_in_file_order(mut rows: Vec<TitleRow>, text: &str) -> Vec<TitleRow> {
+    if let Ok(OrderedJson::Object(entries)) = serde_json::from_str::<OrderedJson>(text) {
+        rows.sort_by_key(|r| entries.iter().position(|(k, _)| *k == r.key).unwrap_or(usize::MAX));
+    }
+    rows
+}
+
+/// metadata.json (`text`, parsed as `map`) with the changed rows written in, every key where it
+/// was.
+fn metadata_text_with(text: &str, mut map: Map<String, Value>, changed: &[ChangedRow]) -> String {
+    if let Ok(OrderedJson::Object(mut entries)) = serde_json::from_str::<OrderedJson>(text) {
+        for c in changed {
+            let value = OrderedJson::Scalar(Value::String(c.new.clone()));
+            match entries.iter_mut().find(|(k, _)| *k == c.row.key) {
+                Some(slot) => slot.1 = value,
+                None => entries.push((c.row.key.clone(), value)),
+            }
+        }
+        return serde_json::to_string_pretty(&OrderedJson::Object(entries)).unwrap_or_default();
+    }
+    for c in changed {
+        map.insert(c.row.key.clone(), Value::String(c.new.clone()));
+    }
+    serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2489,5 +2835,122 @@ mod tests {
         let out = check_pairs(&pairs, &e, Some(&walter()), 3, &|| false);
         assert_eq!(out.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
         assert!(check_pairs(&pairs, &e, Some(&walter()), 3, &|| true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    fn row(raw: &str, translated: &str, t: &str) -> GlossaryRow {
+        GlossaryRow { raw: raw.into(), translated: translated.into(), entry_type: t.into(), origin: String::new() }
+    }
+
+    /// The NER stand-in of `tests/test_glossary_name_check.py` (`CapsTagger`): the capitalized runs.
+    struct CapsTagger;
+
+    impl NameTagger for CapsTagger {
+        fn entity_texts(&self, text: &str) -> Vec<String> {
+            capitalized_run().captures_iter(text).filter_map(Result::ok).map(|c| c[1].to_string()).collect()
+        }
+    }
+
+    #[test]
+    fn word_and_digit_classes_are_pythons() {
+        // `_norm`: Python keeps "²" (a number, not a decimal digit) and drops a combining mark
+        assert_eq!(norm("Demon King²"), "demonking²");
+        assert_eq!(norm("Demon King2"), "demonking");
+        assert_eq!(norm("Jose\u{301} Marquez"), "josemarquez");
+        assert_eq!(digits("Demon King²"), "");
+        assert_eq!(digits("Demon King٣"), "٣");
+        assert!(py_is_digit('²') && !py_is_decimal('²') && py_is_word('²'));
+        assert!(!py_is_word('\u{301}') && !py_is_alpha('\u{301}'));
+        assert_eq!(py_pattern(r"(?<![\w'\-])x\W[^\w]\\w\s"), r"(?<![\p{L}\p{N}_'\-])x[^\p{L}\p{N}_][^\p{L}\p{N}_]\\w[\s\x{1C}-\x{1F}]");
+        assert!(Regex::new(&py_pattern(r"^[^\W\d_]+$")).unwrap().is_match("Jose\u{301}") == false);
+        assert!(Regex::new(&py_pattern(r"^[^\W\d_]+$")).unwrap().is_match("Jos²"));
+    }
+
+    #[test]
+    fn superscript_and_combining_mark_names_match_pyside() {
+        // the differential harness's `superscript_digit`: "Demon Kinq²" is a respelling of "Demon King²"
+        let scope = NameCheckScope { mode: "all".into(), ..NameCheckScope::default() };
+        let e = build_entries(&[row("마왕²", "Demon King²", "term")], &scope);
+        let r = check_chapter("마왕²", "<p>They met Demon King2 there and Demon Kinq².</p>", &e, "f", Some(&CapsTagger), false);
+        assert_eq!(r.findings.len(), 1);
+        assert_eq!(r.findings[0].kind, KIND_VARIANT);
+        assert_eq!(r.findings[0].variants, vec!["Demon Kinq²".to_string()]);
+        // `combining_mark`: Python's `\w` stops a capitalized run at the mark, so nothing is close
+        let e = build_entries(&[row("호세", "José Marquez", "character")], &NameCheckScope::default());
+        let r = check_chapter("호세", "<p>They met Jose\u{301} Marqez there.</p>", &e, "f", Some(&CapsTagger), false);
+        assert_eq!(r.findings.len(), 1);
+        assert_eq!(r.findings[0].kind, KIND_MISSING);
+    }
+
+    #[test]
+    fn auto_workers_use_the_qa_scanner_budget() {
+        let none = |_: &str| -> Option<Value> { None };
+        // nothing set: half the cores (16 cores -> 8, 2 chapters at 4 cores each), not every core
+        assert_eq!(scan_max_workers(None, &none, 16), 8);
+        assert_eq!(chapter_workers(true, 0, scan_max_workers(None, &none, 16), 16), 2);
+        let qa = |k: &str| (k == "qa_scanner_config.max_workers").then(|| json!(12));
+        assert_eq!(scan_max_workers(None, &qa, 16), 12);
+        let hunter = |k: &str| (k == "ai_hunter_config.ai_hunter_max_workers").then(|| json!("0"));
+        assert_eq!(scan_max_workers(None, &hunter, 16), 0);
+        assert_eq!(chapter_workers(true, 0, 0, 16), 4);
+        assert_eq!(scan_max_workers(Some(" 4 "), &qa, 16), 4);
+        assert_eq!(scan_max_workers(Some("x"), &qa, 16), 12);
+        let bad = |k: &str| (k == "qa_scanner_config.max_workers").then(|| json!("4.5"));
+        assert_eq!(scan_max_workers(None, &bad, 16), 0);
+    }
+
+    #[test]
+    fn qa_scan_logs_progress_and_honours_stop() {
+        let start = std::time::Instant::now();
+        let p = ScanProgress { shown: Mutex::new((0, start)) };
+        let lines: Vec<String> = (0..25).filter_map(|i| p.line_at(i, 25, start)).collect();
+        assert_eq!(lines.len(), 13, "{lines:?}"); // every 2nd chapter and the last
+        assert_eq!(lines[0], "   📖 Glossary name check: 2/25 chapters (8%)");
+        assert_eq!(lines.last().unwrap(), "   📖 Glossary name check: 25/25 chapters (100%)");
+        let p = ScanProgress { shown: Mutex::new((0, start)) };
+        assert!(p.line_at(0, 100, start).is_none());
+        assert_eq!(p.line_at(2, 100, start + std::time::Duration::from_secs(16)).unwrap(), "   📖 Glossary name check: 3/100 chapters (3%)");
+        assert!(p.line_at(1, 100, start + std::time::Duration::from_secs(40)).is_none()); // already past it
+
+        let e = build_entries(&[row("발터 아르겐트", "Valter Argent", "character")], &NameCheckScope::default());
+        let pairs: Vec<(String, String, String)> = (0..6)
+            .map(|i| ("발터 아르겐트".to_string(), format!("<p>So Walter Argent left {i}.</p>"), format!("c{i}.html")))
+            .collect();
+        let seen = Mutex::new(Vec::new());
+        let out = check_pairs_progress(&pairs, &e, Some(&CapsTagger), 1, &|| seen.lock().unwrap().len() >= 2, &|i, total| {
+            seen.lock().unwrap().push((i, total));
+        });
+        assert_eq!(out.len(), 2);
+        assert_eq!(*seen.lock().unwrap(), vec![(0, 6), (1, 6)]);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let out = check_pairs_progress(&pairs, &e, Some(&CapsTagger), 3, &|| false, &|_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(out.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn metadata_fix_keeps_the_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "{\n  \"title\": \"Walter Argent's Sword\",\n  \"original_title\": \"발터 아르겐트의 검\",\n  \"zeta\": {\"b\": 1, \"a\": [2, 1]},\n  \"author\": \"A\"\n}";
+        std::fs::write(dir.path().join(METADATA_FILE), text).unwrap();
+        let e = build_entries(&[row("발터 아르겐트", "Valter Argent", "character")], &NameCheckScope::default());
+        let results = check_and_fix_titles(dir.path(), &e, true, Some(&CapsTagger), &[METADATA_FILE], false).unwrap();
+        assert_eq!(results.len(), 1);
+        let after = std::fs::read_to_string(dir.path().join(METADATA_FILE)).unwrap();
+        assert_eq!(
+            after,
+            "{\n  \"title\": \"Valter Argent's Sword\",\n  \"original_title\": \"발터 아르겐트의 검\",\n  \"zeta\": {\n    \"b\": 1,\n    \"a\": [\n      2,\n      1\n    ]\n  },\n  \"author\": \"A\"\n}"
+        );
+        // rows follow the file's order too
+        let meta = "{\"title\": \"T\", \"original_title\": \"o\", \"author\": \"Au\", \"original_author\": \"oa\"}";
+        let map: Map<String, Value> = serde_json::from_str(meta).unwrap();
+        let rows = rows_in_file_order(metadata_rows(&map), meta);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["title", "author"]);
     }
 }

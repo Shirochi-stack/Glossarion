@@ -252,6 +252,12 @@ def book_identity(book: Mapping[str, Any]) -> str:
     return os.path.abspath(path) if path else ""
 
 
+def game_folder_of(folder: str) -> str:
+    """The RPG Maker game whose ``GTool_Translation`` workspace ``folder`` is, "" for a book's output folder."""
+    parent, name = os.path.split(os.path.normpath(folder)) if folder else ("", "")
+    return parent if name == "GTool_Translation" and os.path.isdir(parent) else ""
+
+
 def book_key(book: Mapping[str, Any]) -> str:
     """Stable key for list reconciliation (normalised identity path)."""
     identity = book_identity(book)
@@ -838,7 +844,8 @@ class LibraryService:
     @staticmethod
     def _synthesise(identity: str) -> Optional[dict]:
         if os.path.isdir(identity):
-            name = os.path.basename(os.path.normpath(identity))
+            game = game_folder_of(identity)
+            name = os.path.basename(os.path.normpath(game or identity))
             progress = os.path.join(identity, "translation_progress.json")
             return {"name": name, "folder_name": name, "path": identity, "output_folder": identity,
                     "type": "in_progress", "is_in_progress": True, "in_library": False,
@@ -1721,6 +1728,20 @@ class LibraryService:
             if resolved and os.path.isfile(str(resolved)):
                 return str(resolved)
         return ""
+
+    def game_folder(self, book: Mapping[str, Any]) -> str:
+        """The RPG Maker game this row's workspace belongs to (:func:`game_folder_of`), "" for a book."""
+        return game_folder_of(str(book.get("output_folder") or ""))
+
+    def translate_game_spec(self, book: Mapping[str, Any]) -> Any:
+        """The ``rpgmaker`` job that continues a game (Tools › RPG Maker on the game's own folder)."""
+        from glossarion_mobile.services.jobs import JobSpec
+
+        game = self.game_folder(book)
+        if not game:
+            raise ValueError("This is not an RPG Maker game")
+        return JobSpec(kind="rpgmaker", title=str(book.get("name") or os.path.basename(game)), inputs=(game,),
+                       params={}, origin=self.origin_for(book))
 
     async def submit(self, spec: Any, *, instance: Optional[int] = None) -> Optional[str]:
         """Queue ``spec``; ``instance``: the job of a multi-instance run for that instance

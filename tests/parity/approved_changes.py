@@ -7531,6 +7531,70 @@ _NAME_CHECK_STOPPED_QA_SCANNER_GUI = [
 ]
 
 
+# 2026-12-22 the Enhanced (html2text) refinement texts are two editable prompts (refinement_enhanced_system_prompt /
+# REFINEMENT_ENHANCED_SYSTEM_PROMPT and refinement_enhanced_user_prefix / REFINEMENT_ENHANCED_USER_PREFIX): their rows
+# go right after the raw footer prompt's in every table; (footer row + next row's start) -> (footer row + new rows +
+# next row's start), so each applies once and is a no-op where the rows exist.
+_ENHANCED_KEYS = ("refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix")
+
+
+def _enhanced_prompt_rows():
+    footer = "refinement_full_with_raw_raw_footer"
+    follower = "refinement_failed_system_prompt"
+    pairs = []
+
+    def after_footer(line, next_start):
+        pairs.append((line(footer) + next_start, line(footer) + "".join(line(k) for k in _ENHANCED_KEYS) + next_start))
+
+    pairs.append((
+        "from refinement_prompts import (\n    DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,\n",
+        "from refinement_prompts import (\n    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,\n"
+        "    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,\n    DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,\n"))
+    after_footer(lambda k: f"        self.default_{k} = DEFAULT_{k.upper()}\n", f"        self.default_{follower} = ")
+    raw_init = ("            self.refinement_full_with_raw_raw_footer = getattr(\n"
+                "                self, 'default_refinement_full_with_raw_raw_footer', ''\n            )\n")
+    next_init = f"        self.{follower} = self.config.get(\n"
+    pairs.append((raw_init + next_init, raw_init + "".join(
+        f"        if '{k}' in self.config:\n"
+        f"            self.{k} = str(self.config.get('{k}', '') or '')\n"
+        "        else:\n"
+        f"            self.{k} = getattr(self, 'default_{k}', '')\n" for k in _ENHANCED_KEYS) + next_init))
+    for indent in (12, 16):
+        pad = " " * indent
+        after_footer(lambda k: f"{pad}('{k}', ['{k}'], getattr(self, 'default_{k}', ''), str),\n",
+                     f"{pad}('{follower}', [")
+        after_footer(lambda k: f"{pad}'{k.upper()}': _explicit_blank_prompt_value('{k}', '{k}', 'default_{k}'),\n",
+                     f"{pad}'{follower.upper()}'")
+        after_footer(lambda k: f"{pad}('{k.upper()}', _explicit_blank_prompt_value('{k}', '{k}', 'default_{k}')),\n",
+                     f"{pad}('{follower.upper()}'")
+    return {path: pairs for path in ("src/translator_gui.py", "src/owner_state.py", "src/settings_persistence.py",
+                                     "src/run_env.py")}
+
+
+_ENHANCED_PROMPT_ROWS = _enhanced_prompt_rows()
+
+# 2026-12-22 GTool plugin code (gtool_translate_plugin_code, on): its settings_map row goes between the fuzzy OCR
+# dedupe and the batching rows, its init row after the smart chunking one (a no-op where the rows exist; the first
+# pair ends in the start of the blank line, which carries spaces at some pins).
+def _gtool_plugin_code_pairs(indent):
+    pad = " " * indent
+    dedupe = f"{pad}('vision_ocr_fuzzy_chunk_dedupe', ['vision_ocr_fuzzy_chunk_dedupe_var'], False, bool),\n"
+    new = f"{pad}('gtool_translate_plugin_code', ['gtool_translate_plugin_code_var'], True, bool),\n"
+    return [(f"{dedupe}{blank}\n{pad}# Batching", f"{dedupe}{new}{blank}\n{pad}# Batching") for blank in ("", pad)]
+
+
+_GTOOL_PLUGIN_CODE_INIT = [
+    (f"        self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)\n{blank}\n",
+     "        self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)\n"
+     f"        self.gtool_translate_plugin_code_var = self.config.get('gtool_translate_plugin_code', True)\n{blank}\n")
+    for blank in ("", " " * 8)
+]
+_GTOOL_PLUGIN_CODE_ROWS = {
+    "src/settings_persistence.py": _gtool_plugin_code_pairs(12),
+    "src/owner_state.py": _GTOOL_PLUGIN_CODE_INIT,
+    "src/translator_gui.py": _gtool_plugin_code_pairs(16) + _gtool_plugin_code_pairs(12) + _GTOOL_PLUGIN_CODE_INIT,
+}
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9528,6 +9592,22 @@ APPROVED = (
         "what": "Check glossary names in existing output: the progress window's Cancel is Stop, a stop shows the names "
                 "found until then, and the review says the check was stopped early, as Flet and the Rust app do",
         "source": {"src/QA_Scanner_GUI.py": _NAME_CHECK_STOPPED_QA_SCANNER_GUI},
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "The two fixed Enhanced (html2text) refinement texts are editable prompts "
+                "(refinement_enhanced_system_prompt / REFINEMENT_ENHANCED_SYSTEM_PROMPT, refinement_enhanced_user_prefix "
+                "/ REFINEMENT_ENHANCED_USER_PREFIX); the defaults are the former texts, blank sends nothing. Owner rule: "
+                "no fixed text is added to a model request",
+        "source": _ENHANCED_PROMPT_ROWS,
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New GTool setting 'translate menu text in plugin code' (gtool_translate_plugin_code, on): the menu "
+                "and UI words in js/plugins/*.js of an RPG Maker MV / MZ game are extracted and patched too",
+        "source": _GTOOL_PLUGIN_CODE_ROWS,
         "values": {},
     },
 )

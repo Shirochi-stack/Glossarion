@@ -62,7 +62,23 @@ pub fn glossary_rows(glossary: &GlossaryStore, cfg: &ConfigStore, book_id: &str)
     if book_id != "global" {
         layers.push(rows_of(glossary.list("global").unwrap_or_default(), gnc::LAYER_GLOBAL));
     }
+    layers.extend(unified_layer(glossary, cfg, book_id));
     gnc::layer_rows(layers)
+}
+
+/// "Enable Unified Glossary"'s shared file, the one a translation request of this book reads
+/// (`unified_glossary::prompt_glossary_path`), every row as the file has it (PySide6
+/// `glossary_name_check.glossary_layers` parses the file itself).
+fn unified_layer(glossary: &GlossaryStore, cfg: &ConfigStore, book_id: &str) -> Option<Vec<GlossaryRow>> {
+    let path = glossarion_core::unified_glossary::prompt_glossary_path(cfg, glossary, book_id)?;
+    Some(rows_of(glossarion_core::unified_glossary::load_unified(&path), gnc::LAYER_UNIFIED))
+}
+
+/// "Maximum parallel workers" of the QA scanner for "Chapters checked at once" on Auto
+/// ([`gnc::scan_max_workers`]).
+pub fn scan_max_workers(cfg: &ConfigStore) -> usize {
+    let env = std::env::var("AI_HUNTER_MAX_WORKERS").ok();
+    gnc::scan_max_workers(env.as_deref(), &|k| cfg.get(k).ok().flatten(), cores())
 }
 
 /// Where the rows came from, for the QA scanner's log ("Book glossary + Glossary Extension").
@@ -523,7 +539,7 @@ fn control_re() -> &'static Regex {
 /// The letters joined to a name by a hyphen / apostrophe ("So-jeong", "Zhi'an").
 fn joined_part_re() -> &'static Regex {
     static C: OnceLock<Regex> = OnceLock::new();
-    C.get_or_init(|| Regex::new(r"^[-'’]([^\W\d_]+)").expect("valid pattern"))
+    C.get_or_init(|| Regex::new(&gnc::py_pattern(r"^[-'’]([^\W\d_]+)")).expect("valid pattern"))
 }
 
 fn char_str(ch: char, buf: &mut [u8; 4]) -> &str {
@@ -794,6 +810,39 @@ pub struct NerTagger {
     token_type_ids: bool,
     /// The first failure since the last [`NameTagger::take_error`] (logged by the caller).
     error: Mutex<Option<String>>,
+    cache: EntityCache,
+}
+
+/// `NerTagger._cache`: the entities found in a text, by the text (the chapter check and the titles
+/// ask for the same text more than once); cleared once it holds more than 64.
+#[derive(Default)]
+pub struct EntityCache {
+    found: Mutex<HashMap<String, Vec<String>>>,
+}
+
+impl EntityCache {
+    const LIMIT: usize = 64;
+
+    pub fn get(&self, text: &str) -> Option<Vec<String>> {
+        self.found.lock().ok()?.get(text).cloned()
+    }
+
+    pub fn put(&self, text: &str, entities: Vec<String>) {
+        if let Ok(mut found) = self.found.lock() {
+            if found.len() > Self::LIMIT {
+                found.clear();
+            }
+            found.insert(text.to_string(), entities);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.found.lock().map(|f| f.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl NerTagger {
@@ -834,6 +883,7 @@ impl NerTagger {
             attention_mask: names.contains("attention_mask"),
             token_type_ids: names.contains("token_type_ids"),
             error: Mutex::new(None),
+            cache: EntityCache::default(),
         })
     }
 
@@ -874,6 +924,9 @@ impl NerTagger {
     /// Named entities in `text`, adjacent B-/I- words of one name merged; only those whose words
     /// are part of a name with a mean probability of at least `min_score`.
     pub fn entities(&self, text: &str, min_score: f32) -> Result<Vec<String>> {
+        if let Some(found) = self.cache.get(text) {
+            return Ok(found);
+        }
         let mut labelled = Vec::new();
         for window in windows(&self.wordpiece, text) {
             let labels = self.run(&window)?;
@@ -885,7 +938,9 @@ impl NerTagger {
                     .collect(),
             );
         }
-        Ok(merge_entities(text, labelled, min_score))
+        let found = merge_entities(text, labelled, min_score);
+        self.cache.put(text, found.clone());
+        Ok(found)
     }
 }
 
@@ -1229,5 +1284,81 @@ mod tests {
     fn size_format_matches_pyside() {
         assert_eq!(format_size(108_952_255), "103.9 MB");
         assert_eq!(format_size(999), "999 B");
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use glossarion_core::db::Db;
+    use glossarion_core::glossary::NewGlossaryTerm;
+    use glossarion_core::unified_glossary as ug;
+    use serde_json::json;
+
+    #[test]
+    fn rows_include_the_unified_glossary_when_it_is_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let store = GlossaryStore::new(db.clone());
+        let cfg = ConfigStore::new(db);
+        let set = |v: serde_json::Value| cfg.patch(v.as_object().unwrap()).unwrap();
+        set(json!({
+            "output_directory": tmp.path().to_string_lossy(),
+            "enable_unified_glossary": true,
+            "unified_glossary_source_language": "korean",
+            "output_language": "English",
+        }));
+        store
+            .add(
+                "gnc_book",
+                &NewGlossaryTerm {
+                    source: "발터".into(),
+                    translation: "Valter".into(),
+                    category: "character".into(),
+                    gender: String::new(),
+                    aliases: vec![],
+                    note: String::new(),
+                    auto_inject: true,
+                    extra: Default::default(),
+                },
+            )
+            .unwrap();
+        let shared = glossarion_core::glossary_files::shared_glossary_dir(&cfg).unwrap();
+        let csv = ug::unified_paths(&shared, &ug::describe_folder_key(&cfg)).2;
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(&csv, "type,raw_name,translated_name\ncharacter,발터,Walter\ncharacter,린,Rin\n").unwrap();
+
+        let rows = glossary_rows(&store, &cfg, "gnc_book");
+        let got: Vec<(&str, &str, &str)> =
+            rows.iter().map(|r| (r.raw.as_str(), r.translated.as_str(), r.origin.as_str())).collect();
+        // the book's raw name wins; the unified file adds what the book does not have
+        assert_eq!(got, vec![("발터", "Valter", ""), ("린", "Rin", gnc::LAYER_UNIFIED)]);
+        assert_eq!(layer_names(&rows), "Book glossary + Unified Glossary");
+
+        set(json!({"enable_unified_glossary": false}));
+        assert_eq!(glossary_rows(&store, &cfg, "gnc_book").len(), 1);
+    }
+
+    #[test]
+    fn auto_workers_read_the_qa_scanner_budget() {
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        cfg.patch(json!({"qa_scanner_config": {"max_workers": 3}}).as_object().unwrap()).unwrap();
+        if std::env::var("AI_HUNTER_MAX_WORKERS").is_err() {
+            assert_eq!(scan_max_workers(&cfg), 3);
+        }
+    }
+
+    #[test]
+    fn entity_cache_keeps_texts_until_it_holds_more_than_64() {
+        let cache = EntityCache::default();
+        assert!(cache.get("a").is_none());
+        for i in 0..65 {
+            cache.put(&format!("text {i}"), vec![format!("Name{i}")]);
+        }
+        assert_eq!(cache.len(), 65);
+        assert_eq!(cache.get("text 3"), Some(vec!["Name3".to_string()]));
+        cache.put("one more", vec![]);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("one more"), Some(vec![]));
     }
 }

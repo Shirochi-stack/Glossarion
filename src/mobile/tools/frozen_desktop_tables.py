@@ -205,6 +205,8 @@ class FrozenDesktopTables:
             ('refinement_full_with_raw_raw_role', ['refinement_full_with_raw_raw_role_var'], 'assistant', lambda v: str(v).strip().lower() if str(v).strip().lower() in REFINEMENT_RAW_PROMPT_ROLES else 'assistant'),
             ('refinement_full_with_raw_raw_header', ['refinement_full_with_raw_raw_header'], getattr(self, 'default_refinement_full_with_raw_raw_header', ''), str),
             ('refinement_full_with_raw_raw_footer', ['refinement_full_with_raw_raw_footer'], getattr(self, 'default_refinement_full_with_raw_raw_footer', ''), str),
+            ('refinement_enhanced_system_prompt', ['refinement_enhanced_system_prompt'], getattr(self, 'default_refinement_enhanced_system_prompt', ''), str),
+            ('refinement_enhanced_user_prefix', ['refinement_enhanced_user_prefix'], getattr(self, 'default_refinement_enhanced_user_prefix', ''), str),
             ('refinement_failed_system_prompt', ['refinement_failed_system_prompt'], getattr(self, 'default_refinement_failed_system_prompt', ''), str),
             ('refinement_failed_user_prompt', ['refinement_failed_user_prompt'], getattr(self, 'default_refinement_failed_user_prompt', ''), str),
             ('refinement_partial_system_prompt', ['refinement_partial_system_prompt'], getattr(self, 'default_refinement_partial_system_prompt', ''), str),
@@ -256,6 +258,7 @@ class FrozenDesktopTables:
             ('image_chunk_min_overlap_pixels', ['image_chunk_min_overlap_pixels_var'], 80, lambda v: max(80, safe_int(v, 80))),
             ('image_smart_chunking', ['image_smart_chunking_var'], True, bool),
             ('vision_ocr_fuzzy_chunk_dedupe', ['vision_ocr_fuzzy_chunk_dedupe_var'], False, bool),
+            ('gtool_translate_plugin_code', ['gtool_translate_plugin_code_var'], True, bool),
 
             # Batching
             ('batch_translation', ['batch_checkbox', 'batch_translation_var'], True, bool),

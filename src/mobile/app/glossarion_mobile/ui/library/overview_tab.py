@@ -29,6 +29,7 @@ from typing import Any, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.services.library import game_folder_of
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
 from glossarion_mobile.ui.components.skeleton import Skeleton
@@ -129,6 +130,8 @@ def progress_strip_text(book: Mapping[str, Any], model: Any = None) -> Optional[
     ``_update_progress_strip`` over the loaded chapters); without a model, the card's scanned counts."""
     if not book.get("is_in_progress") or book.get("translation_state") == "completed":
         return None
+    if game_folder_of(str(book.get("output_folder") or "")):
+        return None  # an RPG Maker game: its files are counted by the At a glance chips, not by output pages
     if model is not None:
         try:
             text = model.progress_strip_text()

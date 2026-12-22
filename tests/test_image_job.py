@@ -232,45 +232,46 @@ def _git_ok():
 #: 2026-11-06: +50 lines in the legacy _run_generative_prompt_mode (approved Image gen/edit pool setup), later
 #: spans +50.
 #: 2026-11-06: +5 lines in the legacy _process_image_file (approved per-run image progress tracker).
+#: 2026-12-22: +2 import lines (approved Enhanced refinement prompts), every span +2.
 TG_U7_SPANS = (
-    (224, 341, 2),       # U9: _fmt_bytes / _sweep_size_capped_dir -> shutdown_utils (imported under the old names)
-    (345, 345, 1),       #   _sweep_large_caches docstring
-    (347, 438, 4),       #   ... its body calls shutdown_utils.sweep_large_caches(script_file=__file__)
-    (1365, 1364, 8),     # import the Direct Text rule functions from direct_text_store
-    (2774, 2782, 5),     # dialog __init__: configured_glossary_override_mode(...)
-    (3583, 3587, 2),     # _on_glossary_override_toggled: glossary_override_config_updates(mode)
-    (3590, 3594, 1),     #   ... config.update(updates)
-    (3616, 3616, 0),     # _request_direct_text_manual_glossary: json_lib import gone
-    (3619, 3619, 1),     #   allowed_extensions = set(MANUAL_GLOSSARY_EXTENSIONS)
-    (3777, 3777, 9),     #   _accept: manual_glossary_source_record(...)
-    (3784, 3812, 1),     #   ... result.update(record)
-    (5723, 5723, 1),     # _rename_chat: chat_rename_title(new_title)
-    (12300, 12299, 2),   # U9 review: select_google_credentials imports the settings_rules check + messages
-    (12304, 12304, 1),   #   if is_google_service_account(creds_data):
-    (12323, 12323, 1),   #   INVALID_GOOGLE_CREDENTIALS (tests/parity/test_u9_gap_round4.py runs it vs the frozen one)
-    (12326, 12326, 1),   #   google_credentials_load_error(e)
-    (13636, 13646, 8),   # _authgem_projects_loaded: authgem_auth.authgem_project_items(...)
-    (13648, 13658, 1),   #   ... authgem_auth.choose_authgem_project_index(...)
+    (226, 343, 2),       # U9: _fmt_bytes / _sweep_size_capped_dir -> shutdown_utils (imported under the old names)
+    (347, 347, 1),       #   _sweep_large_caches docstring
+    (349, 440, 4),       #   ... its body calls shutdown_utils.sweep_large_caches(script_file=__file__)
+    (1367, 1366, 8),     # import the Direct Text rule functions from direct_text_store
+    (2776, 2784, 5),     # dialog __init__: configured_glossary_override_mode(...)
+    (3585, 3589, 2),     # _on_glossary_override_toggled: glossary_override_config_updates(mode)
+    (3592, 3596, 1),     #   ... config.update(updates)
+    (3618, 3618, 0),     # _request_direct_text_manual_glossary: json_lib import gone
+    (3621, 3621, 1),     #   allowed_extensions = set(MANUAL_GLOSSARY_EXTENSIONS)
+    (3779, 3779, 9),     #   _accept: manual_glossary_source_record(...)
+    (3786, 3814, 1),     #   ... result.update(record)
+    (5725, 5725, 1),     # _rename_chat: chat_rename_title(new_title)
+    (12302, 12301, 2),   # U9 review: select_google_credentials imports the settings_rules check + messages
+    (12306, 12306, 1),   #   if is_google_service_account(creds_data):
+    (12325, 12325, 1),   #   INVALID_GOOGLE_CREDENTIALS (tests/parity/test_u9_gap_round4.py runs it vs the frozen one)
+    (12328, 12328, 1),   #   google_credentials_load_error(e)
+    (13638, 13648, 8),   # _authgem_projects_loaded: authgem_auth.authgem_project_items(...)
+    (13650, 13660, 1),   #   ... authgem_auth.choose_authgem_project_index(...)
     # U9 moved the provider HTML to model_options; 2026-12-07 (approved_changes) the info window became Manage
     # Models > Provider Info (_provider_info_widget) and the info button opens Manage Models on its Sign In tab
-    (14669, 14680, 5),
-    (14682, 14891, 0),
-    (14894, 14894, 0),
-    (14896, 14897, 1),
-    (14902, 14901, 1),
-    (14903, 14903, 8),
-    (14905, 14919, 0),
-    (19844, 19868, 0),   # U9: _rename_input_for_existing_workspace_collision moved into run_env.RunEnvMixin
-    (23434, 23491, 0),   # U9: _get_pdf_range_entries_for_preview moved into the GlossaryPipelineMixin
-    (23600, 25357, 0),   # _run_generative_prompt_mode, _process_image_file, _process_rpgmaker_game moved
+    (14671, 14682, 5),
+    (14684, 14893, 0),
+    (14896, 14896, 0),
+    (14898, 14899, 1),
+    (14904, 14903, 1),
+    (14905, 14905, 8),
+    (14907, 14921, 0),
+    (19846, 19870, 0),   # U9: _rename_input_for_existing_workspace_collision moved into run_env.RunEnvMixin
+    (23436, 23493, 0),   # U9: _get_pdf_range_entries_for_preview moved into the GlossaryPipelineMixin
+    (23602, 25359, 0),   # _run_generative_prompt_mode, _process_image_file, _process_rpgmaker_game moved
     # U7 Integrate: the QA Stop handlers call the qa_scan_runtime stop helpers (tests/test_u7_tool_cores.py
     # pins them against the frozen blocks)
-    (26575, 26574, 2),   # stop_qa_scan: next_qa_stop_phase(current_phase, graceful_stop_enabled)
-    (26578, 26578, 1),   #   if next_phase == 'graceful':
-    (26584, 26595, 4),   #   apply_qa_graceful_stop_flags()
-    (26630, 26631, 2),   #   elif next_phase == 'force':
-    (26641, 26661, 5),   # _do_qa_force_stop: apply_qa_force_stop_flags()
-    (26740, 26745, 2),   # _check_qa_stop_done._delayed_flag_cleanup: clear_qa_stop_flags()
+    (26577, 26576, 2),   # stop_qa_scan: next_qa_stop_phase(current_phase, graceful_stop_enabled)
+    (26580, 26580, 1),   #   if next_phase == 'graceful':
+    (26586, 26597, 4),   #   apply_qa_graceful_stop_flags()
+    (26632, 26633, 2),   #   elif next_phase == 'force':
+    (26643, 26663, 5),   # _do_qa_force_stop: apply_qa_force_stop_flags()
+    (26742, 26747, 2),   # _check_qa_stop_done._delayed_flag_cleanup: clear_qa_stop_flags()
 )
 
 

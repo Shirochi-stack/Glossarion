@@ -8,14 +8,16 @@ and ``_register_rpgmaker_game_input`` registers for ``run_translation_direct``.
 
 What is checked here:
 
-* verbatim: the moved method equals its text at ``runner_parity.LEGACY_SHA`` after the one
-  documented edit (``rpgmaker_game_dir``); TranslatorGUI no longer defines it;
+* verbatim: the moved method equals its text at ``runner_parity.LEGACY_SHA`` after the documented
+  edits (``rpgmaker_game_dir`` and the Progress Manager records of ``GameProgress``, 2026-12-22);
+  TranslatorGUI no longer defines it;
 * runner-level trace parity (``tests/parity/runner_parity.py``) on fixture MV / MZ games: the
   legacy method and the mixin run the real ``rpgmaker_handler`` extraction / chunking / parsing /
   apply with a recording ``UnifiedClient`` (and a recording ``translate_game_images`` in image
   mode); logs, client calls with their environment, the final environment and the whole game
   tree (``GTool_Translation/translation_map.json`` + progress + ``originals_backup``, patched data)
-  must be equal, including resume / scrub, re-runs over patched data, stops and failures;
+  must be equal, including resume / scrub, re-runs over patched data, stops and failures. The
+  Progress Manager's own files are the only ones the mixin adds (test_rpgmaker_progress.py);
 * the mobile entry: game root detection, writable-folder / read-only copy / ZIP extraction (with a
   zip-slip guard), registration, and a HeadlessOwner run through the shared worker whose game
   output equals the desktop ``.exe`` path's; an unregistered folder stays unsupported.
@@ -31,6 +33,7 @@ import ast
 import io
 import json
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -48,7 +51,45 @@ from parity import runner_parity as rp  # noqa: E402
 from parity.runner_parity import PNG_BYTES, RunnerScenario, rpg_echo  # noqa: E402
 
 EDITS = [("            game_dir = os.path.dirname(os.path.abspath(exe_path))\n",
-          "            game_dir = rpgmaker_game_dir(exe_path)\n", 1)]
+          "            game_dir = rpgmaker_game_dir(exe_path)\n", 1),
+         # 2026-12-22 the setting gtool_translate_plugin_code
+         ("                game_dir, self.append_log)\n\n            if version == ",
+          "                game_dir, self.append_log, plugin_code=plugin_code_enabled(self))\n\n            if version == ", 1),
+         # 2026-12-22 the Progress Manager lists every data file with its chunks (GameProgress)
+         ("        try:\n            import rpgmaker_handler\n",
+          "        game_progress = None\n        try:\n            import rpgmaker_handler\n", 1),
+         ("            progress = rpgmaker_handler.load_progress(game_dir)\n",
+          "            progress = rpgmaker_handler.load_progress(game_dir)\n"
+          "            # One Progress Manager row per data file, with its chunks; what was marked for\n"
+          "            # retranslation there counts as missing from here on.\n"
+          "            game_progress = GameProgress(\n"
+          "                game_dir, all_strings, chunks, progress, self.model_var, self.append_log)\n"
+          "            if game_progress.apply_resets():\n"
+          "                rpgmaker_handler.save_progress(game_dir, progress)\n", 1),
+         ("chunks need translation (of {len(chunks)} total)\")\n",
+          "chunks need translation (of {len(chunks)} total)\")\n"
+          "            game_progress.begin([i for i, _chunk in pending_chunks])\n", 1),
+         ("                idx, sub_chunk = chunk_info\n",
+          "                idx, sub_chunk = chunk_info\n                game_progress.chunk_started(idx)\n", 1),
+         ("                                f\"no translations parsed\")\n",
+          "                                f\"no translations parsed\")\n"
+          "                        game_progress.chunk_done(idx, \"\" if parsed else \"No translations in the reply\")\n", 1),
+         ("Chunk {chunk_idx+1} failed: {e}\")\n",
+          "Chunk {chunk_idx+1} failed: {e}\")\n"
+          "                        game_progress.chunk_done(chunk_idx, str(e) or type(e).__name__)\n", 1),
+         ("            self.append_log(f\"\\n📊 Translated {translated_count} strings total\")\n",
+          "            game_progress.finish()\n"
+          "            self.append_log(f\"\\n📊 Translated {translated_count} strings total\")\n", 1),
+         ("            self.append_log(f\"❌ GTool error: {str(e)}\")\n",
+          "            if game_progress is not None:\n                game_progress.finish()\n"
+          "            self.append_log(f\"❌ GTool error: {str(e)}\")\n", 1)]
+
+
+def _is_progress_view_file(rel):
+    """What only the Progress Manager reads: the ledger and the original / translation tables."""
+    folder, _, name = str(rel).replace("\\", "/").rpartition("/")
+    return folder.endswith("GTool_Translation") and (
+        name.startswith("translation_progress.json") or (name.startswith("response_") and name.endswith(".html")))
 
 
 def _legacy_or_skip(name):
@@ -234,6 +275,8 @@ def test_dispatch_edit_is_the_only_change_to_run_translation_direct():
 @pytest.mark.parametrize("scenario", RPG_SCENARIOS, ids=lambda s: s.name)
 def test_runner_matches_the_legacy_desktop_method(scenario, tmp_path):
     legacy, new = rp.run_pair(scenario, tmp_path)
+    assert not any(_is_progress_view_file(rel) for rel in legacy["fs"])
+    new["fs"] = {rel: value for rel, value in new["fs"].items() if not _is_progress_view_file(rel)}
     problems = rp.compare(legacy, new)
     assert not problems, "\n".join(problems)
     assert legacy["error"] is None, legacy["error"]
@@ -523,6 +566,8 @@ def _game_tree(game: Path) -> dict:
     for path in sorted(game.rglob("*")):
         if path.is_file() and path.name != "Game.exe":
             data = path.read_bytes()
+            if path.name == "translation_progress.json":
+                data = re.sub(rb'"last_updated": [0-9.]+', b'"last_updated": 0', data)
             out[path.relative_to(game).as_posix()] = (json.loads(data.decode("utf-8"))
                                                       if path.suffix == ".json" else data)
     return out
@@ -544,6 +589,7 @@ def test_headless_owner_folder_entry_matches_the_exe_path(tmp_path, monkeypatch)
     exe_tree = _game_tree(tmp_path / "exe_side" / "game")
     dir_tree = _game_tree(tmp_path / "dir_side" / "game")
     assert "GTool_Translation/progress.json" in exe_tree
+    assert "GTool_Translation/translation_progress.json" in exe_tree
     assert exe_tree == dir_tree
 
 

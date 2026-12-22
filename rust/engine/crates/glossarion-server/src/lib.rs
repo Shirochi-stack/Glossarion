@@ -2134,6 +2134,18 @@ async fn import_library(
                 Ok(Err(e)) => errors.push(format!("{raw_path}: {e}")),
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
+        } else if ext == "exe" && glossarion_translator::rpg_progress::is_game_exe(p) {
+            // an RPG Maker MV / MZ game: a book whose rows are its data files
+            let known = matches!(st.db.get_book(&raw_path), Ok(Some(_)));
+            let (jobs, exe) = (st.jobs.clone(), p.to_path_buf());
+            match tokio::task::spawn_blocking(move || jobs.open_rpgmaker_game(&exe)).await {
+                Ok(Ok(book)) => {
+                    selected_path = Some(book.source_path);
+                    if known { skipped.push(raw_path) } else { imported.push(raw_path) }
+                }
+                Ok(Err(e)) => errors.push(format!("{raw_path}: {e}")),
+                Err(e) => errors.push(format!("{raw_path}: {e}")),
+            }
         } else if matches!(ext.as_str(), "txt" | "md") {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
                 selected_path = Some(existing.source_path);
@@ -3190,6 +3202,27 @@ async fn deduplicate_glossary(
 // ---------------------------------------------------------------------------
 // Progress
 // ---------------------------------------------------------------------------
+/// The chunk rows under a game file that is sent in several requests (none for a file sent whole,
+/// as for a chapter: `1/1` is the file itself).
+fn game_chunk_rows(st: &AppState, book_id: &str, chapter_key: &str) -> Vec<Value> {
+    let chunks = st.progress.list_chapter_chunks(book_id, chapter_key).unwrap_or_default();
+    if chunks.len() < 2 {
+        return Vec::new();
+    }
+    chunks
+        .iter()
+        .map(|c| {
+            json!({
+                "key": glossarion_translator::rpg_progress::chunk_row_key(chapter_key, c.chunk_index),
+                "number": c.chunk_index + 1,
+                "total": c.total_chunks,
+                "status": c.status,
+                "model": c.model_name,
+            })
+        })
+        .collect()
+}
+
 fn attach_metadata_progress_row(
     book: &glossarion_core::db::BookRecord,
     mut summary: glossarion_core::progress::ProgressSummary,
@@ -3256,6 +3289,9 @@ struct ProgressChapterRow<'a> {
     glossary_extracted: bool,
     glossary_terms: usize,
     glossary_model: &'a str,
+    /// The chunk rows below an RPG Maker game file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    chunk_rows: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -3291,6 +3327,7 @@ async fn get_progress(
         };
         // a replaced source EPUB: the chapter list follows its spine (not while a job runs)
         st_bg.jobs.check_book_source_idle(&book, glossarion_translator::source_check::Hashing::Cached);
+        let is_game = glossarion_translator::rpg_progress::is_game_book(&book);
         let (mut summary, chapters) = st_bg.progress.list_chapters(&book.id)?;
         let g_prog = st_bg
             .glossary
@@ -3314,11 +3351,14 @@ async fn get_progress(
         } else {
             String::new()
         };
-        summary.total += 1;
-        if meta_exists {
-            summary.completed += 1;
-        } else {
-            summary.pending += 1;
+        // (a game has no book metadata: its rows are its files)
+        if !is_game {
+            summary.total += 1;
+            if meta_exists {
+                summary.completed += 1;
+            } else {
+                summary.pending += 1;
+            }
         }
 
         let empty_issues: [String; 0] = [];
@@ -3327,7 +3367,7 @@ async fn get_progress(
             .get("metadata.json")
             .map(|(s, c, m)| (s == "completed", *c, m.as_str()))
             .unwrap_or((false, 0, ""));
-        rows.push(ProgressChapterRow {
+        let metadata_row = ProgressChapterRow {
             key: "metadata.json",
             spine_index: -1,
             title: "Book Metadata & Title",
@@ -3347,7 +3387,11 @@ async fn get_progress(
             glossary_extracted: meta_g_ext,
             glossary_terms: meta_g_cnt,
             glossary_model: meta_g_model,
-        });
+            chunk_rows: Vec::new(),
+        };
+        if !is_game {
+            rows.push(metadata_row);
+        }
 
         for ch in &chapters {
             let (g_ext, g_cnt, g_model) = g_prog
@@ -3376,6 +3420,7 @@ async fn get_progress(
                 glossary_extracted: g_ext,
                 glossary_terms: g_cnt,
                 glossary_model: g_model,
+                chunk_rows: if is_game { game_chunk_rows(&st_bg, &book.id, &ch.key) } else { Vec::new() },
             });
         }
 
@@ -3393,6 +3438,7 @@ async fn get_progress(
         Ok(Some(json!({
             "book_id": book.id,
             "folder": book.output_folder,
+            "game": is_game,
             "summary": summary_out,
             "chapters": rows,
         })))
@@ -3615,6 +3661,60 @@ async fn replace_progress_chapters(
     .into_response()
 }
 
+/// "Retranslate Selected" in a game: a file sends all its strings again, a chunk row only its own
+/// (a chunk whose file is selected too goes with the file).
+fn reset_game_progress(st: &AppState, book: &BookRecord, body: ResetBody) -> Response {
+    use glossarion_translator::rpg_progress::parse_chunk_row_key;
+    let (chunks, files): (Vec<String>, Vec<String>) =
+        body.keys.into_iter().partition(|k| parse_chunk_row_key(k).is_some());
+    let mut reset = 0usize;
+    let mut deleted_files = 0usize;
+    if !files.is_empty() || chunks.is_empty() {
+        let out = Path::new(&book.output_folder);
+        let (n, deleted) = st
+            .progress
+            .reset_chapters_and_files_detailed(&book.id, out, &files, body.delete_files)
+            .unwrap_or((0, 0));
+        reset += n;
+        deleted_files += deleted;
+    }
+    for key in &chunks {
+        if let Some((file, index)) = parse_chunk_row_key(key) {
+            if !files.iter().any(|f| f == file) && st.progress.reset_chunk(&book.id, file, index).unwrap_or(false) {
+                reset += 1;
+            }
+        }
+    }
+    if st.jobs.is_idle() {
+        // the reset files get their (pending) chunk rows back
+        let _ = st.jobs.open_rpgmaker_game(Path::new(&book.source_path));
+    }
+    match st.progress.list_chapters(&book.id) {
+        Ok((summary, chapters)) => {
+            let rows: Vec<Value> = chapters
+                .into_iter()
+                .filter_map(|ch| {
+                    let chunk_rows = game_chunk_rows(st, &book.id, &ch.key);
+                    let mut row = serde_json::to_value(ch).ok()?;
+                    row["chunk_rows"] = json!(chunk_rows);
+                    Some(row)
+                })
+                .collect();
+            Json(json!({
+                "book_id": book.id,
+                "folder": book.output_folder,
+                "game": true,
+                "reset": reset,
+                "deleted_files": deleted_files,
+                "summary": summary,
+                "chapters": rows,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn reset_progress(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -3632,6 +3732,9 @@ async fn reset_progress(
         Ok(Some(b)) => b,
         _ => return err_resp(StatusCode::NOT_FOUND, format!("Book not found: {book_ref}")),
     };
+    if glossarion_translator::rpg_progress::is_game_book(&book) {
+        return reset_game_progress(&st, &book, body);
+    }
     let mut reset = 0usize;
     let mut deleted_files = 0usize;
     let reset_all = body.keys.is_empty();
@@ -3761,7 +3864,13 @@ async fn submit_job(
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         });
+    let is_game = match st.db.get_book(&target) {
+        Ok(Some(book)) => glossarion_translator::rpg_progress::is_game_book(&book),
+        _ => glossarion_translator::rpg_progress::is_game_exe(Path::new(&target)),
+    };
     let res = match body.kind.as_str() {
+        // Translate on an RPG Maker game: its data files (what is translated already is skipped)
+        "translate" | "retranslate" if is_game => st.jobs.submit_rpgmaker_job(target),
         "translate" => {
             let opts = PipelineOptions {
                 mode: body

@@ -416,6 +416,17 @@ export interface ProgressChapter {
   glossary_extracted?: boolean;
   glossary_terms?: number;
   glossary_model?: string;
+  /** RPG Maker game files sent in several requests: the rows below the file. */
+  chunk_rows?: ProgressChunkRow[];
+}
+
+/** One request of a game file; `key` selects it for Retranslate Selected. */
+export interface ProgressChunkRow {
+  key: string;
+  number: number;
+  total: number;
+  status: string;
+  model: string;
 }
 
 export interface LogEntry {
@@ -872,6 +883,8 @@ export interface ProgressFileData {
 
 export interface ProgressView {
   folder: string;
+  /** An RPG Maker game: the rows are its data files. */
+  game?: boolean;
   summary: {
     total: number;
     completed: number;

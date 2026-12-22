@@ -128,6 +128,8 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     progress_image_row_count,
     progress_pending_translation_count,
     progress_qa_ignored_count,
+    rpgmaker_file_of,
+    rpgmaker_progress_dir,
     _qa_value_has_llm_token_issue,
     _qa_value_has_missing_image_issue,
     _restore_pending_mark_record,
@@ -8902,7 +8904,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 dialog._pm_page_data[page_key] = result
                 dialog._pm_update_translation_count()
 
-                dialog.setWindowTitle("Progress Manager - OPF Based" if result.get('spine_chapters') else "Progress Manager")
+                dialog.setWindowTitle(self._progress_manager_title(result.get('spine_chapters')))
                 if not hasattr(self, '_retranslation_dialog_cache'):
                     self._retranslation_dialog_cache = {}
                 self._retranslation_dialog_cache[file_key] = result
@@ -9068,6 +9070,12 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         }
         return dialog
 
+    @staticmethod
+    def _progress_manager_title(spine_chapters):
+        if spine_chapters and rpgmaker_file_of(spine_chapters[0]):
+            return "Progress Manager - RPG Maker"
+        return "Progress Manager - OPF Based" if spine_chapters else "Progress Manager"
+
     def force_retranslation(self):
         """Force retranslation of specific chapters or images with improved display"""
 
@@ -9150,7 +9158,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         override_dir = self.config.get('output_directory')
                     except Exception:
                         override_dir = None
-                expected_output_dir = os.path.join(override_dir, epub_base) if override_dir else epub_base
+                game_output_dir = rpgmaker_progress_dir(input_path)
+                expected_output_dir = game_output_dir or (
+                    os.path.join(override_dir, epub_base) if override_dir else epub_base)
                 # On macOS .app bundles, cwd can be '/' (read-only root).
                 # Resolve relative output paths against the input file's directory.
                 # Only on macOS — on Windows this would change the output dir and break progress tracking.
@@ -9197,8 +9207,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         self._show_message('info', "Info", "No progress tracking found. Existing translations will be auto-discovered.")
                         del self._retranslation_dialog_cache[file_key]
                     else:
-                        _persist_progress_manager_source_link(
-                            input_path, output_dir)
+                        if not game_output_dir:
+                            _persist_progress_manager_source_link(
+                                input_path, output_dir)
                         dialog = cached_data['dialog']
                         dialog.show()
                         dialog.raise_()
@@ -9323,7 +9334,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # dark stylesheet and will fall back to the OS theme (white on some Win10 setups).
             parent_widget = self if isinstance(self, QWidget) else None
             dialog = QDialog(parent_widget)
-            dialog.setWindowTitle("Progress Manager - OPF Based" if spine_chapters else "Progress Manager")
+            dialog.setWindowTitle(self._progress_manager_title(spine_chapters))
             # Keep above the translator window but allow interaction with it
             # Parent-child windowing keeps this above the translator GUI
             dialog.setWindowModality(Qt.NonModal)
@@ -9370,7 +9381,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         title_layout = QHBoxLayout(title_row)
         title_layout.setContentsMargins(0, 0, 0, 0)
         
-        if spine_chapters:
+        if spine_chapters and rpgmaker_file_of(spine_chapters[0]):
+            title_text = "Game files (in translation order):"
+        elif spine_chapters:
             title_text = "Chapters from the OPF package (in reading order):"
         elif (
             str(file_path).lower().endswith('.pdf')
@@ -16189,6 +16202,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # Otherwise, continue with normal categorization
             epub_files = []
             text_files = []
+            game_files = []
             image_files = []
             folders = []
             
@@ -16203,6 +16217,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     text_files.append(file_path)
                 elif file_path.lower().endswith(image_extensions):
                     image_files.append(file_path)
+                elif rpgmaker_progress_dir(file_path):
+                    game_files.append(file_path)
             
             # Build summary
             summary_parts = []
@@ -16210,6 +16226,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 summary_parts.append(f"{len(epub_files)} EPUB file(s)")
             if text_files:
                 summary_parts.append(f"{len(text_files)} text file(s)")
+            if game_files:
+                summary_parts.append(f"{len(game_files)} RPG Maker game(s)")
+                text_files += game_files  # same tab as a text file's
             if image_files:
                 summary_parts.append(f"{len(image_files)} image file(s)")
             if folders:
@@ -16335,9 +16354,13 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             build_tasks = []
             for file_path in epub_files + text_files:
                 file_base = os.path.splitext(os.path.basename(file_path))[0]
+                game_output_dir = rpgmaker_progress_dir(file_path)
+                if game_output_dir:  # every game's file is Game.exe
+                    file_base = os.path.basename(os.path.dirname(game_output_dir)) or file_base
                 print(f"[DEBUG] Queueing EPUB/text tab: {file_base}")
 
-                output_dir = os.path.join(override_dir, file_base) if override_dir else file_base
+                output_dir = game_output_dir or (
+                    os.path.join(override_dir, file_base) if override_dir else file_base)
                 if not os.path.exists(output_dir):
                     print(f"[DEBUG] Output folder missing for {file_base}; will create via tab builder: {output_dir}")
 
