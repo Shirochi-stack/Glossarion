@@ -1,5 +1,5 @@
 //! Video and audio files for the subtitle feature: read their tracks, find subtitle files beside them, take
-//! text tracks and audio out, cut audio at silences, and write a copy with subtitle tracks added (no
+//! text tracks, subtitle pictures and audio out, cut audio at silences, and write a copy with subtitle tracks added (no
 //! re-encode). Port of `src/video_media.py`; `tests/fixtures/video_media_cases.json` checks both.
 //!
 //! [`FfmpegTools`] runs the downloaded ffmpeg and ffprobe (`ffmpeg_deps.rs`), else the ones on PATH. Every
@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -173,6 +174,8 @@ pub fn iso639_2(value: &str) -> &'static str {
 /// Subtitle codecs ffmpeg can turn into text files / codecs that are pictures.
 pub const TEXT_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"];
 pub const PICTURE_CODECS: &[&str] = &["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
+/// Pictures that can be taken out and read with OCR (Matroska, which holds the track on the way, has no xsub).
+pub const OCR_CODECS: &[&str] = &["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"];
 
 fn is_ass(codec: &str) -> bool {
     matches!(codec, "ass" | "ssa")
@@ -181,7 +184,7 @@ fn is_ass(codec: &str) -> bool {
 /// One track. `index`: its number in the file; `position`: its number among the tracks of its `kind` ("video",
 /// "audio", "subtitle", "attachment", "data"). `language`: [`language_code`] of its tag. `flags`: its
 /// dispositions that are set ("default", "forced", "attached_pic"...). `sample_format`: what an audio track
-/// decodes to ("s16", "s32", "fltp"...).
+/// decodes to ("s16", "s32", "fltp"...). `width` / `height`: of a picture (0: the file doesn't say).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Stream {
     pub index: u32,
@@ -194,6 +197,10 @@ pub struct Stream {
     pub filename: String,
     pub mimetype: String,
     pub sample_format: String,
+    #[serde(skip)]
+    pub width: u32,
+    #[serde(skip)]
+    pub height: u32,
 }
 
 impl Stream {
@@ -206,17 +213,22 @@ impl Stream {
     pub fn is_picture(&self) -> bool {
         self.kind == "subtitle" && PICTURE_CODECS.contains(&self.codec.as_str())
     }
+    pub fn can_ocr(&self) -> bool {
+        self.kind == "subtitle" && OCR_CODECS.contains(&self.codec.as_str())
+    }
     pub fn is_cover(&self) -> bool {
         self.kind == "video" && self.has("attached_pic")
     }
 }
 
-/// `duration` in seconds (0 when the file does not say).
+/// `duration` in seconds (0 when the file does not say); `start`: the timestamp the file begins with (a TV recording's
+/// isn't 0; players and ffmpeg count from it).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct MediaInfo {
     pub path: PathBuf,
     pub duration: f64,
     pub streams: Vec<Stream>,
+    pub start: f64,
 }
 
 impl MediaInfo {
@@ -251,6 +263,11 @@ fn split_name(name: &str) -> (&str, String) {
 
 fn extension_of(path: &Path) -> String {
     split_name(&name_of(path)).1
+}
+
+/// ffprobe writes most numbers as text.
+fn number(value: &Value) -> f64 {
+    value.as_f64().or_else(|| value.as_str().and_then(|v| v.trim().parse().ok())).unwrap_or(0.0)
 }
 
 /// A [`MediaInfo`] from ffprobe's `-show_format -show_streams` JSON.
@@ -289,11 +306,12 @@ pub fn parse_probe(data: &Value, path: &Path) -> MediaInfo {
             filename: tag("filename"),
             mimetype: tag("mimetype"),
             sample_format: raw["sample_fmt"].as_str().unwrap_or("").to_string(),
+            width: number(&raw["width"]) as u32,
+            height: number(&raw["height"]) as u32,
         });
     }
-    let duration = &data["format"]["duration"];
-    let duration = duration.as_f64().or_else(|| duration.as_str().and_then(|d| d.trim().parse().ok())).unwrap_or(0.0);
-    MediaInfo { path: path.to_path_buf(), duration: f64::max(duration, 0.0), streams }
+    let duration = number(&data["format"]["duration"]).max(0.0);
+    MediaInfo { path: path.to_path_buf(), duration, streams, start: number(&data["format"]["start_time"]) }
 }
 
 /// The audio track to transcribe: the one in the source language, then the default one, then the first;
@@ -397,19 +415,24 @@ pub fn find_sidecars(video: &Path) -> Vec<SubtitleSource> {
 
 /// What can be translated without transcribing: the file's text tracks, then the files beside it.
 pub fn subtitle_sources(info: &MediaInfo, sidecars: Vec<SubtitleSource>) -> Vec<SubtitleSource> {
-    info.of("subtitle")
-        .filter(|s| s.is_text())
-        .map(|s| SubtitleSource {
-            codec: s.codec.clone(),
-            language: s.language.clone(),
-            title: s.title.clone(),
-            default: s.has("default"),
-            forced: s.has("forced"),
-            stream: Some(s.clone()),
-            path: None,
-        })
-        .chain(sidecars)
-        .collect()
+    info.of("subtitle").filter(|s| s.is_text()).map(track_source).chain(sidecars).collect()
+}
+
+/// The tracks that are pictures and can be read with OCR.
+pub fn picture_sources(info: &MediaInfo) -> Vec<SubtitleSource> {
+    info.of("subtitle").filter(|s| s.can_ocr()).map(track_source).collect()
+}
+
+fn track_source(stream: &Stream) -> SubtitleSource {
+    SubtitleSource {
+        codec: stream.codec.clone(),
+        language: stream.language.clone(),
+        title: stream.title.clone(),
+        default: stream.has("default"),
+        forced: stream.has("forced"),
+        stream: Some(stream.clone()),
+        path: None,
+    }
 }
 
 /// The pre-selected choice: the source language first, then the default one, then the first; never forced or
@@ -423,6 +446,94 @@ pub fn pick_subtitle<'a>(sources: &'a [SubtitleSource], language: &str) -> Optio
         return Some(best);
     }
     whole.iter().copied().find(|s| is_ass(&s.codec) && s.language == best.language).or(Some(best))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Picture subtitles
+// ---------------------------------------------------------------------------------------------
+
+/// A picture nothing takes away again is shown this long at most.
+const PICTURE_MS: i64 = 7000;
+const FOREVER: i64 = 0xFFFF_FFFF;
+
+/// One picture of a subtitle track, shown from `start` to `end` (milliseconds from the start of the file).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    pub start: i64,
+    pub end: i64,
+    pub path: PathBuf,
+}
+
+/// `(start, end, timestamp)` in milliseconds of every picture, from ffprobe's `-show_frames` of the track. `start`:
+/// [`MediaInfo::start`]; `timestamp` still counts it, as the names of the picture files do. A picture stays until its
+/// own end or the next event, whichever is first.
+pub fn picture_times(frames: &[Value], start: f64, duration: f64) -> Vec<(i64, i64, i64)> {
+    let ms = |seconds: f64| if seconds > 0.0 { (seconds * 1000.0 + 0.5) as i64 } else { 0 };
+    let at_of = |frame: &Value| {
+        let at = &frame["pts_time"];
+        at.as_f64().or_else(|| at.as_str().and_then(|v| v.trim().parse::<f64>().ok())).map(ms)
+    };
+    // of two at the same time the later one counts
+    let events: std::collections::BTreeMap<i64, &Value> = frames.iter().filter_map(|f| Some((at_of(f)?, f))).collect();
+    let times: Vec<i64> = events.keys().copied().collect();
+    let offset = ms(start);
+    let mut pictures = Vec::new();
+    for (n, (&at, frame)) in events.iter().enumerate() {
+        let field = |name: &str| number(&frame[name]) as i64;
+        if field("num_rects") == 0 {
+            continue;
+        }
+        let (shown, hidden) = (field("start_display_time"), field("end_display_time"));
+        let own = (shown < hidden && hidden < FOREVER).then_some(at + hidden);
+        let end = match (own, times.get(n + 1)) {
+            (Some(own), Some(&next)) => own.min(next),
+            (Some(own), None) => own,
+            (None, Some(&next)) => next,
+            (None, None) if duration > 0.0 => (at + PICTURE_MS).min((at + 1).max(offset + (duration * 1000.0) as i64)),
+            (None, None) => at + PICTURE_MS,
+        };
+        let begin = (at + if shown < FOREVER { shown } else { 0 } - offset).max(0);
+        if end - offset > begin {
+            pictures.push((begin, end - offset, at));
+        }
+    }
+    pictures
+}
+
+/// The size pictures are drawn on: a cropped video can carry the disc's full-height pictures, which would be cut off at
+/// the video's size.
+fn picture_canvas(info: &MediaInfo, stream: &Stream) -> (u32, u32) {
+    info.of("video").chain([stream]).fold((1920, 1080), |(w, h), s| (w.max(s.width), h.max(s.height)))
+}
+
+/// Every picture of a track as `<timestamp in milliseconds>.png`.
+fn picture_args(track: &Path, canvas: (u32, u32), out: &Path) -> Vec<String> {
+    let mut args = strings(&["-copyts", "-canvas_size", &format!("{}x{}", canvas.0, canvas.1), "-i", &text(track)]);
+    args.extend(strings(&["-filter_complex", "[0:s:0]format=rgba,settb=1/1000", "-fps_mode", "passthrough"]));
+    args.extend(strings(&["-enc_time_base", "1:1000", "-c:v", "png", "-compression_level", "1", "-f", "image2"]));
+    args.extend(strings(&["-frame_pts", "1", &text(out)]));
+    args
+}
+
+/// Cut a picture to what is drawn and save it as `out`; its fingerprint, None when nothing is drawn.
+fn cut_picture(path: &Path, out: &Path) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let image = image::open(path)?.into_rgba8();
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, _) in image.enumerate_pixels().filter(|(_, _, p)| p[3] != 0) {
+        (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1));
+    }
+    if right == 0 {
+        return Ok(None);
+    }
+    let cut = image::imageops::crop_imm(&image, left, top, right - left, bottom - top).to_image();
+    cut.save_with_format(out, image::ImageFormat::Png)?;
+    let mut mark = Sha256::new();
+    mark.update(format!("{left},{top},{right},{bottom}"));
+    mark.update(cut.as_raw());
+    Ok(Some(format!("{:x}", mark.finalize())))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -883,6 +994,70 @@ impl FfmpegTools {
         Ok(out)
     }
 
+    /// Write a picture track's pictures into `folder` (emptied first), each cut to what is drawn. Empty ones are left
+    /// out, and one shown twice in a row is one.
+    pub fn extract_pictures(&self, info: &MediaInfo, stream: &Stream, folder: &Path, cancel: Cancel) -> Result<Vec<Picture>> {
+        if !stream.can_ocr() {
+            let codec = if stream.codec.is_empty() { "unknown" } else { &stream.codec };
+            bail!("Track {} of {} has no pictures to read ({codec}).", stream.index, info.name());
+        }
+        let work = folder.with_file_name(format!("{}.partial", name_of(folder)));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work)?;
+        let made = self.pictures_into(info, stream, &work, folder, cancel);
+        let _ = std::fs::remove_dir_all(&work);
+        made
+    }
+
+    fn pictures_into(&self, info: &MediaInfo, stream: &Stream, work: &Path, folder: &Path, cancel: Cancel) -> Result<Vec<Picture>> {
+        let track = work.join("track.mks"); // read the big file once, for the track alone
+        let mut args = strings(&["-copyts", "-i", &text(&info.path), "-map", &format!("0:{}", stream.index), "-c", "copy"]);
+        args.extend(strings(&["-f", "matroska", &text(&track)]));
+        self.run(args, &info.path, "error", cancel)?;
+        let args = strings(&["-v", "error", "-show_frames", "-of", "json", &text(&track)]);
+        let (ok, stdout, stderr) = ffmpeg_deps::run_output(&self.ffprobe, &args, cancel)?;
+        let data: Value = serde_json::from_slice(&stdout).unwrap_or_default();
+        let Some(frames) = data["frames"].as_array().filter(|_| ok) else {
+            bail!("{}: {}", info.name(), last_line(&stderr));
+        };
+        let times = picture_times(frames, info.start, info.duration);
+        if !times.is_empty() {
+            self.run(picture_args(&track, picture_canvas(info, stream), &work.join("%d.png")), &info.path, "error", cancel)?;
+        }
+        let cut = |at: i64| match cancel.is_some_and(|c| c.is_cancelled()) {
+            true => Err(anyhow!("Cancelled")),
+            false => cut_picture(&work.join(format!("{at}.png")), &work.join(format!("cut{at}.png"))),
+        };
+        let share = times.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get().min(4))).max(1);
+        let marks: Result<Vec<Option<String>>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = times
+                .chunks(share)
+                .map(|some| scope.spawn(move || some.iter().map(|row| cut(row.2)).collect::<Result<Vec<_>>>()))
+                .collect();
+            let mut all = Vec::new();
+            for thread in threads {
+                all.extend(thread.join().map_err(|_| anyhow!("a subtitle picture could not be cut"))??);
+            }
+            Ok(all)
+        });
+        let mut pictures: Vec<Picture> = Vec::new();
+        let mut last = None;
+        for ((start, end, at), mark) in times.into_iter().zip(marks?) {
+            match pictures.last_mut() {
+                Some(before) if mark.is_some() && mark == last && start - before.end <= 100 => before.end = end,
+                _ if mark.is_some() => pictures.push(Picture { start, end, path: folder.join(format!("{at}.png")) }),
+                _ => {}
+            }
+            last = mark;
+        }
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder)?;
+        for picture in &pictures {
+            std::fs::rename(work.join(format!("cut{}", name_of(&picture.path))), &picture.path)?;
+        }
+        Ok(pictures)
+    }
+
     /// Write `stream` (default: [`pick_audio`]) as 16 kHz mono 16-bit WAV. A track that starts later than the file,
     /// or has gaps, is filled with silence, so a time in the WAV is the time in the file.
     pub fn extract_audio(&self, info: &MediaInfo, out: &Path, stream: Option<&Stream>, cancel: Cancel) -> Result<()> {
@@ -1029,6 +1204,17 @@ mod tests {
                 assert_eq!(&json!(picked), index, "{} {language}", case["name"]);
             }
         }
+    }
+
+    #[test]
+    fn picture_times_match_python() {
+        for case in list(&cases()["picture_times"]) {
+            let times = picture_times(list(&case["frames"]), case["start"].as_f64().unwrap(), case["duration"].as_f64().unwrap());
+            assert_eq!(json!(times), case["pictures"], "{}", case["name"]);
+        }
+        let (dvd, disc) = (Stream { width: 720, height: 576, ..Default::default() }, Stream { width: 3840, height: 2160, ..Default::default() });
+        assert_eq!(picture_canvas(&MediaInfo::default(), &dvd), (1920, 1080));
+        assert_eq!(picture_canvas(&MediaInfo::default(), &disc), (3840, 2160));
     }
 
     #[test]

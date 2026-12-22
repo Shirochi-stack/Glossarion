@@ -2022,6 +2022,11 @@ export class Api {
     this.request<{ ok: boolean }>("/api/video/retranslate", { method: "POST", body: JSON.stringify({ book, tag }) });
   retranscribeVideo = (book: string, parts: number[]) =>
     this.request<{ ok: boolean }>("/api/video/retranscribe", { method: "POST", body: JSON.stringify({ book, parts }) });
+  rereadVideo = (book: string) => this.request<{ ok: boolean }>("/api/video/reread", { method: "POST", body: JSON.stringify({ book }) });
+  /** What can read picture subtitles, `[video_ocr_model, label]`. */
+  videoOcrModels = () => this.request<{ models: Array<[string, string]> }>("/api/video/ocr/models");
+  /** The `video_ocr_model` of a Hugging Face model the user typed. */
+  videoOcrCustom = (id: string) => this.request<{ model: string }>("/api/video/ocr/custom", { method: "POST", body: JSON.stringify({ id }) });
   /** The styles of an .ass or .ssa file as `[name, style line]`. */
   subtitleStyles = (path: string) =>
     this.request<{ styles: Array<[string, string]> }>("/api/video/style/load", { method: "POST", body: JSON.stringify({ path }) });
@@ -2276,7 +2281,7 @@ export class Api {
 
 /** One step of a video (engine `video_job::stage_rows`). */
 export interface VideoStage {
-  kind: "source" | "part" | "language" | "output";
+  kind: "source" | "pictures" | "part" | "language" | "output";
   key: string | number;
   label: string;
   status: string;
@@ -2300,7 +2305,7 @@ export interface VideoSourceQuestion {
   kind: "video_source";
   title: string;
   text: string;
-  /** `choice` null: picture subtitles. */
+  /** `choice` null: picture subtitles nothing here can read. */
   rows: Array<{ label: string; choice: { kind: string; index: number; path: string } | null }>;
   transcribe: string;
   selected: { kind: string; index: number; path: string };

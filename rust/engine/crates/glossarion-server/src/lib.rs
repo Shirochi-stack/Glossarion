@@ -4495,7 +4495,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pools["pools"].as_array().unwrap().len(), 13);
+        assert_eq!(pools["pools"].as_array().unwrap().len(), 14);
 
         let qa: serde_json::Value = client
             .get(format!("{base}/api/qa/chapters"))

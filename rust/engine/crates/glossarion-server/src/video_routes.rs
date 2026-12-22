@@ -11,6 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use glossarion_core::db::BookRecord;
 use glossarion_translator::runner::{JobInfo, PipelineOptions};
+use glossarion_translator::subtitle_ocr;
 use glossarion_translator::subtitle_style::{font_name, load_styles};
 use glossarion_translator::video_job::{backend_choices, first_api_entry, is_video_book};
 use serde::Deserialize;
@@ -23,7 +24,10 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/video/backends", get(backends))
         .route("/api/video/retranslate", post(retranslate))
         .route("/api/video/retranscribe", post(retranscribe))
+        .route("/api/video/reread", post(reread))
         .route("/api/video/output", post(output))
+        .route("/api/video/ocr/models", get(ocr_models))
+        .route("/api/video/ocr/custom", post(ocr_custom))
         .route("/api/video/style/load", post(load_style))
         .route("/api/video/style/font", post(load_font))
 }
@@ -64,6 +68,25 @@ async fn retranslate(State(st): State<AppState>, headers: HeaderMap, Json(q): Js
 
 async fn retranscribe(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<BookRef>) -> Response {
     answer(&st, &headers, || st.jobs.retranscribe_video(&q.book, &q.parts).map(|_| json!({"ok": true})))
+}
+
+async fn reread(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<BookRef>) -> Response {
+    answer(&st, &headers, || st.jobs.reread_video(&q.book).map(|_| json!({"ok": true})))
+}
+
+/// "Read with" under Settings > Subtitles: `[value, label]`.
+async fn ocr_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    answer(&st, &headers, || Ok(json!({"models": subtitle_ocr::model_choices(&st.config)})))
+}
+
+#[derive(Deserialize)]
+struct CustomModel {
+    id: String,
+}
+
+/// The setting's value for a Hugging Face model the user typed.
+async fn ocr_custom(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<CustomModel>) -> Response {
+    answer(&st, &headers, || Ok(json!({"model": subtitle_ocr::custom_choice(&q.id)?})))
 }
 
 async fn output(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<BookRef>) -> Response {

@@ -1,11 +1,13 @@
 // Settings > EPUB & PDF Output > Subtitles (PySide6 other_settings._create_subtitles_section): the controls that are
 // more than a switch or a list. The questions of a run change the same settings.
-import { useState, type ComponentType } from "react";
+import { useEffect, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
+import { SelectDropdown } from "../../components/controls";
 import { Modal, useEscape } from "../../components/Modal";
 import type { SettingMeta } from "../../lib/api";
 import { FORMAT_KEY, styleSettings } from "../../lib/subtitleStyle";
 import { useSettings } from "../../state/settings";
+import { useWorkspace } from "../../state/workspace";
 import { LanguageList, type LanguageRow } from "./LanguageList";
 import { PANEL, SMALL_BUTTON, StyleRow } from "./SubtitleStyle";
 
@@ -82,8 +84,80 @@ function SubtitleStyleControl({ locked }: ControlProps) {
   );
 }
 
+const CUSTOM = "custom";
+
+/** What reads picture subtitles; the last choice asks for a model from Hugging Face. */
+function OcrModel({ meta, value, locked, onChange }: ControlProps) {
+  const api = useWorkspace((s) => s.api);
+  const [models, setModels] = useState<Array<[string, string]>>([]);
+  const [typed, setTyped] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const chosen = String(value ?? "").trim() || "auto";
+  useEffect(() => {
+    void api?.videoOcrModels().then((r) => setModels(r.models)).catch(() => {});
+  }, [api]);
+  const known = models.some(([id]) => id === chosen);
+  const label = chosen.startsWith("hf:") ? `Hugging Face: ${chosen.slice(3)}` : chosen;
+  const pick = (id: string) => {
+    setError("");
+    if (id === CUSTOM) return setTyped(chosen.startsWith("hf:") ? chosen.slice(3) : "");
+    setTyped(null);
+    onChange(id);
+  };
+  const use = async () => {
+    if (!typed?.trim()) return setTyped(null);
+    try {
+      onChange((await api!.videoOcrCustom(typed)).model);
+      setTyped(null);
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <div className="flex w-90 max-w-full flex-col gap-1.5">
+      <SelectDropdown
+        label={meta.label}
+        value={typed === null ? chosen : CUSTOM}
+        disabled={locked}
+        onChange={pick}
+        className="w-full"
+        options={[
+          ...models.map(([id, text]) => ({ value: id, label: text })),
+          ...(known ? [] : [{ value: chosen, label }]),
+          { value: CUSTOM, label: "Model from Hugging Face…" },
+        ]}
+      />
+      {typed !== null && (
+        <input
+          autoFocus
+          aria-label="Model from Hugging Face"
+          placeholder="owner/name or owner/name/folder (a PP-OCR text recognizer as ONNX)"
+          value={typed}
+          onMouseDown={(e) => e.stopPropagation()}
+          onChange={(e) => setTyped(e.target.value)}
+          onBlur={() => void use()}
+          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          className="h-8.5 w-full rounded-[6px] border border-hairline bg-field px-2.5 text-[12.5px] text-fg outline-none focus:border-accent"
+        />
+      )}
+      {error && <div className="text-[12.5px] text-danger">{error}</div>}
+    </div>
+  );
+}
+
+/** Whether a setting is used with the model that reads the pictures (`settings_rules._subtitle_ocr_rule`). */
+export function ocrRowShown(key: string, config: Record<string, unknown>): boolean {
+  const model = String(config.video_ocr_model ?? "").trim() || "auto";
+  const keys = model === "pool" || model.startsWith("pool:");
+  if (key === "video_ocr_language") return model === "auto";
+  if (key === "video_ocr_use_detector") return !keys;
+  return keys || !["video_ocr_system_prompt", "video_ocr_user_prompt", "video_ocr_workers", "video_ocr_api_delay"].includes(key);
+}
+
 /** Settings drawn with a control of their own. */
 export const SUBTITLE_CONTROLS: Record<string, ComponentType<ControlProps>> = {
+  video_ocr_model: OcrModel,
   video_output_languages: OutputLanguages,
   video_subtitle_style: SubtitleStyleControl,
 };
@@ -99,7 +173,25 @@ function ContainerWarning() {
   );
 }
 
-export const SUBTITLE_NOTES: Record<string, ComponentType> = { video_output_container: ContainerWarning };
+/** Puts a prompt's built-in text back. */
+function promptReset(key: string) {
+  return function PromptReset() {
+    const text = useSettings((s) => s.flat.find((m) => m.key === key)?.default);
+    const changed = useSettings((s) => s.config[key] !== undefined && s.config[key] !== text);
+    const setValue = useSettings((s) => s.setValue);
+    return (
+      <button type="button" className={`${SMALL_BUTTON} mt-1.5`} disabled={!changed} onClick={() => setValue(key, text)}>
+        Reset to default
+      </button>
+    );
+  };
+}
+
+export const SUBTITLE_NOTES: Record<string, ComponentType> = {
+  video_output_container: ContainerWarning,
+  video_ocr_system_prompt: promptReset("video_ocr_system_prompt"),
+  video_ocr_user_prompt: promptReset("video_ocr_user_prompt"),
+};
 
 /** The top of the page. */
 export function SubtitlesIntro() {
@@ -107,10 +199,11 @@ export function SubtitlesIntro() {
   return (
     <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
       <p className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-muted">
-        Video and audio files: what is translated, who transcribes, what is made and how the subtitles look. The questions of a run
-        change these too.
+        Video and audio files: what is translated, who transcribes, what is made, how the subtitles look and what reads picture
+        subtitles. The questions of a run change these too.
       </p>
       <button type="button" className={SMALL_BUTTON} onClick={() => goTo("video_transcribe_backend")}>🔑 Transcription Keys</button>
+      <button type="button" className={SMALL_BUTTON} onClick={() => goTo("vision_ocr_keys")}>🔑 Vision OCR Keys</button>
     </div>
   );
 }

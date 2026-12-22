@@ -6,6 +6,7 @@ import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { ProgressWorkspace } from "../progress/ProgressWorkspace";
 import { TranslateWorkspace } from "../translate/TranslateWorkspace";
+import { VideoPage } from "./VideoPage";
 import { VideoQuestions } from "./VideoQuestions";
 
 const source: VideoSourceQuestion = {
@@ -15,7 +16,8 @@ const source: VideoSourceQuestion = {
   rows: [
     { label: "Track 2 · English · ASS", choice: { kind: "track", index: 2, path: "" } },
     { label: "Track 3 · Japanese · SRT", choice: { kind: "track", index: 3, path: "" } },
-    { label: "Track 4 · Japanese · PGS (picture subtitles, can't be read as text)", choice: null },
+    { label: "Track 4 · Japanese · PGS · Read with OCR (picture subtitles)", choice: { kind: "ocr", index: 4, path: "" } },
+    { label: "Track 5 · Japanese · XSUB (picture subtitles, can't be read as text)", choice: null },
   ],
   transcribe: "Transcribe the audio instead",
   selected: { kind: "track", index: 3, path: "" },
@@ -69,11 +71,11 @@ describe("Video questions", () => {
     useSettings.setState({ api: null, config: {}, state: {} });
   });
 
-  it("asks which subtitles to translate; picture subtitles can't be picked", async () => {
+  it("asks which subtitles to translate; picture subtitles are read with OCR when they can be", async () => {
     const answerJob = ask(source);
     const radio = (name: RegExp) => screen.getByRole("radio", { name }) as HTMLInputElement;
     expect(radio(/Track 3/).checked).toBe(true);
-    expect(radio(/PGS/).disabled).toBe(true);
+    expect([radio(/XSUB/).disabled, radio(/PGS/).disabled]).toEqual([true, false]);
     expect(screen.getByText("when there is one, otherwise transcribe.")).toBeTruthy();
     fireEvent.click(radio(/Transcribe the audio instead/));
     fireEvent.click(screen.getByRole("checkbox"));
@@ -88,6 +90,13 @@ describe("Video questions", () => {
     useWorkspace.setState({ currentJob: waiting(source) });
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     expect(answerJob).toHaveBeenLastCalledWith("j1", null);
+    act(() => useWorkspace.setState({ currentJob: null }));
+    act(() => useWorkspace.setState({ currentJob: waiting(source) }));
+    fireEvent.click(await screen.findByRole("radio", { name: /PGS/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(answerJob).toHaveBeenLastCalledWith("j1", {
+      choice: { kind: "ocr", index: 4, path: "" }, other_language: "ja", dont_ask: false,
+    });
   });
 
   it("asks for the service, the output and the languages in order", async () => {
@@ -271,6 +280,22 @@ describe("Progress Manager: a video", () => {
     expect(await screen.findByText("Cues 1-40")).toBeTruthy();
     expect(api.progress).toHaveBeenCalledWith("v::en");
     expect(screen.queryByText("Audio part 2 · 11:41 to 23:40")).toBeNull();
+  });
+
+  it("shows picture subtitles and reads them again", async () => {
+    const pictures = { ...video, stages: [
+      { ...video.stages[0], status: "read", text: "Read with OCR" },
+      { kind: "pictures", key: "pictures", label: "Subtitle pictures", status: "failed", text: "Failed", detail: "411 of 412 read, 1 failed: Timeout" },
+      ...video.stages.slice(3),
+    ] } as VideoProgress;
+    const api = { videoProgress: vi.fn(async () => pictures), rereadVideo: vi.fn(async () => ({ ok: true })) };
+    useWorkspace.setState({ api: api as unknown as Api, currentJob: null });
+    render(<VideoPage book="v" video={pictures} onChanged={() => {}} />);
+    expect(screen.getByText("411 of 412 read, 1 failed: Timeout")).toBeTruthy();
+    expect(screen.queryByRole("checkbox", { name: "Subtitle pictures" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Read the Pictures Again" }));
+    expect(await screen.findByText("Subtitle pictures: waiting for the next run.")).toBeTruthy();
+    expect(api.rereadVideo).toHaveBeenCalledWith("v");
   });
 
   it("knows video and audio files by their extension", () => {

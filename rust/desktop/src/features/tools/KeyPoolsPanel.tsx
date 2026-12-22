@@ -236,10 +236,14 @@ export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string 
   const { api, modelItems } = useWorkspace(
     useShallow((s) => ({ api: s.api, modelItems: s.modelItems })),
   );
-  const { config, setValue } = useSettings();
+  const { config, focusKey, setValue } = useSettings();
   const [data, setData] = useState<KeyPoolsView | null>(null);
   const [providers, setProviders] = useState<ProviderManifest[]>([]);
   const [activePoolId, setActivePoolId] = useState(initialPool);
+  // a button that goes to a pool's setting (Settings > Subtitles) opens that pool
+  useEffect(() => {
+    if (focusKey?.endsWith("_keys")) setActivePoolId(focusKey);
+  }, [focusKey]);
   const [formOpen, setFormOpen] = useState(false);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -308,7 +312,7 @@ export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string 
     void api.providers().then((r) => setProviders(r.providers ?? [])).catch(() => {});
   }, [api]);
 
-  const pool = data?.pools.find((p) => p.id === activePoolId) ?? data?.pools[0];
+  const pool = data?.pools.find((p) => p.id === activePoolId || p.config_key === activePoolId) ?? data?.pools[0];
   const selectedProvider = providers.find((p) => p.id === provider);
   const isKeylessProvider =
     selectedProvider?.requires_api_key === false || isKeylessProviderId(provider);
@@ -409,11 +413,13 @@ export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string 
       payload.api_key = "";
     }
 
-    const next = isEdit
-      ? await api.updatePoolKey(pool.id, editingIndex, payload)
-      : await api.addPoolKey(pool.id, payload);
-    setData(next);
-    resetForm();
+    try {
+      setData(isEdit ? await api.updatePoolKey(pool.id, editingIndex, payload) : await api.addPoolKey(pool.id, payload));
+      resetForm();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to update key pool."); // Vision OCR Keys take vision models only
+      setTimeout(() => setNotice(""), 8000);
+    }
   };
 
   const runTest = async (poolId: string, index?: number) => {

@@ -21,6 +21,8 @@ pub enum KeyContext {
     Inpainter,
     /// Speech to timed subtitles (transcription.rs).
     Transcription,
+    /// The pictures of a video's subtitles (subtitle_ocr.rs).
+    SubtitleOcr,
     Fallback,
 }
 
@@ -38,6 +40,7 @@ impl KeyContext {
             Self::TruncationRetry => "truncation_retry",
             Self::Inpainter => "inpainter",
             Self::Transcription => "transcription",
+            Self::SubtitleOcr => "subtitle_ocr",
             Self::Fallback => "fallback",
         }
     }
@@ -55,6 +58,7 @@ impl KeyContext {
             Self::TruncationRetry => "truncation_retry",
             Self::Inpainter => "inpainter",
             Self::Transcription => "transcription",
+            Self::SubtitleOcr => "vision_ocr",
             Self::Fallback => "fallback",
         }
     }

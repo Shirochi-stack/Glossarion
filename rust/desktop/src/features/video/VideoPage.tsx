@@ -1,7 +1,7 @@
 // A video's page of the Progress Manager (PySide6 VideoPage): its subtitles, the audio parts, the languages and the
 // output, with what can be done again. The batches of a language are that language's own progress page.
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, Clapperboard, Clock, FolderOpen, Mic, RotateCcw } from "lucide-react";
+import { AlertCircle, CheckCircle2, Clapperboard, Clock, FolderOpen, Mic, RotateCcw, ScanText } from "lucide-react";
 import type { VideoProgress, VideoStage } from "../../lib/api";
 import { openFile, revealPath } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
@@ -78,6 +78,17 @@ export function VideoPage({ book, video, onChanged }: { book: string; video: Vid
           >
             <Mic size={13} /> Transcribe Again ({parts.length})
           </button>
+          {rows.some((r) => r.kind === "pictures") && (
+            <button
+              type="button"
+              disabled={!idle}
+              title="The next run reads the subtitle pictures again, with the OCR settings of now, and translates the lines that changed."
+              onClick={() => void run(() => api!.rereadVideo(book), "Subtitle pictures: waiting for the next run.")}
+              className={button}
+            >
+              <ScanText size={13} /> Read the Pictures Again
+            </button>
+          )}
           <button
             type="button"
             disabled={!idle || languages.length === 0}
@@ -143,7 +154,7 @@ export function VideoPage({ book, video, onChanged }: { book: string; video: Vid
                     ) : (
                       <span />
                     )}
-                    <span className={`truncate pr-3 font-medium text-fg ${row.kind === "part" ? "pl-5" : ""}`}>{row.label}</span>
+                    <span className={`truncate pr-3 font-medium text-fg ${row.kind === "part" || row.kind === "pictures" ? "pl-5" : ""}`}>{row.label}</span>
                     <span>
                       <StatusChip row={row} />
                     </span>

@@ -14,7 +14,7 @@ import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
-import { SUBTITLE_CONTROLS, SUBTITLE_NOTES, SubtitlesIntro } from "../video/SubtitleSettings";
+import { ocrRowShown, SUBTITLE_CONTROLS, SUBTITLE_NOTES, SubtitlesIntro } from "../video/SubtitleSettings";
 import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
 import { CARD_GAP, cardGridLayout } from "./settingsGrid";
 
@@ -689,7 +689,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                   >
                     {/* the Description tracker's entry types (TOGGLED_TYPE_ROWS) */}
                     {g.items
-                      .filter((m) => typeRowShown(m.key, config))
+                      .filter((m) => typeRowShown(m.key, config) && ocrRowShown(m.key, config))
                       .map((m) => <SettingRow key={m.key} meta={m} dimmed={typeRowDimmed(m.key, config)} />)}
                   </Card>
                 );

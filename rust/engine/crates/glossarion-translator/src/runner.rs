@@ -507,7 +507,7 @@ pub struct JobEngine {
     pub(crate) config: ConfigStore,
     pub(crate) glossary: GlossaryStore,
     pub(crate) progress: ProgressStore,
-    providers: Arc<Mutex<ProviderRegistry>>,
+    pub(crate) providers: Arc<Mutex<ProviderRegistry>>,
     pub(crate) bus: EventBus,
     state: Arc<Mutex<(Option<ActiveRun>, Vec<JobInfo>)>>,
     /// App data folder; the local manga models and fonts live under it. Empty when not set.

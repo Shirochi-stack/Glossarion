@@ -550,6 +550,7 @@ pub fn build_context_rotators(
         KeyContext::Translation => vec!["multi"],
         KeyContext::Inpainter => vec!["inpainter", "multi"],
         KeyContext::Transcription => vec!["transcription", "multi"],
+        KeyContext::SubtitleOcr => vec!["vision_ocr", "multi"],
         KeyContext::Fallback => vec!["fallback"],
     };
 

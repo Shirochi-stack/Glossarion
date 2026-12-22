@@ -1,6 +1,6 @@
 //! Video inputs through the server: the two questions, transcription in parts that continues where it stopped, one
-//! subtitle run per language with one glossary, the output, a language that fails, a run without ffmpeg, and the
-//! Progress manager's buttons. ffmpeg and ffprobe
+//! subtitle run per language with one glossary, the output, a language that fails, a run without ffmpeg, picture
+//! subtitles read by a vision model, and the Progress manager's buttons. ffmpeg and ffprobe
 //! are a small program built here (the "video" is the JSON ffprobe answers with); the real ones are tested in
 //! `video_media.rs`.
 
@@ -9,6 +9,7 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
+use base64::Engine as _;
 use glossarion_server::start_server;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -38,6 +39,18 @@ fn main() {
             out.resize(44 + size as usize, 0);
             std::fs::File::create(last).unwrap().write_all(&out).unwrap();
         }
+        // a picture track: its events, then one picture for each
+        "matroska" if last.ends_with("track.mks") => {
+            let event = |at: u32, rects: u32| format!("{{\"pts_time\": \"{at}\", \"num_rects\": {rects}}}");
+            let frames = [event(1, 1), event(2, 0), event(3, 1), event(4, 0)].join(",");
+            std::fs::write(last, format!("{{\"frames\": [{frames}]}}")).unwrap()
+        }
+        "image2" => {
+            let me = std::env::current_exe().unwrap();
+            for at in ["1000", "3000"] {
+                std::fs::copy(me.with_file_name(format!("{at}.png")), last.replace("%d", at)).unwrap();
+            }
+        }
         "srt" => std::fs::write(last, "1\n00:00:01,000 --> 00:00:02,000\nこんばんは\n").unwrap(),
         _ => std::fs::write(last, args.join("\n")).unwrap(),
     }
@@ -51,6 +64,34 @@ struct Mock {
     /// The size of each transcribed part; one after the first fails until `ready`.
     parts: Arc<Mutex<Vec<usize>>>,
     ready: Arc<Mutex<bool>>,
+    /// `(model, prompts)` of each picture; the second one fails until `ready`.
+    pictures: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+/// A picture of one line: the vision model of the mock tells them apart by their width.
+fn picture(width: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    let picture = image::RgbaImage::from_fn(200, 50, |x, y| image::Rgba([255, 255, 255, if x < width && y > 9 { 255 } else { 0 }]));
+    picture.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+async fn read_picture(State(mock): State<Mock>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let messages = body["messages"].as_array().unwrap();
+    let parts = messages.last().unwrap()["content"].as_array().unwrap();
+    let url = parts.iter().find_map(|p| p["image_url"]["url"].as_str()).unwrap();
+    let png = base64::engine::general_purpose::STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
+    let first = image::load_from_memory(&png).unwrap().width() < 150;
+    let user = parts.iter().find_map(|p| p["text"].as_str()).unwrap();
+    let prompts = format!("{}|{user}", messages[0]["content"].as_str().unwrap());
+    mock.pictures.lock().unwrap().push((body["model"].as_str().unwrap().into(), prompts));
+    if !first && !*mock.ready.lock().unwrap() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "no such picture"}})));
+    }
+    let text = if first { "kon ban wa\nこんばんは" } else { "さようなら" };
+    let answer = json!({"model": "llava", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
+    (StatusCode::OK, Json(answer))
 }
 
 async fn chat(State(mock): State<Mock>, Json(body): Json<Value>) -> Json<Value> {
@@ -133,18 +174,21 @@ fn build_tools(folder: &Path) {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     assert!(std::process::Command::new(rustc).arg(&source).arg("-o").arg(&program).status().unwrap().success());
     std::fs::copy(&program, folder.join(format!("ffprobe{suffix}"))).unwrap();
+    std::fs::write(folder.join("1000.png"), picture(60)).unwrap();
+    std::fs::write(folder.join("3000.png"), picture(180)).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let all = std::iter::once(folder.to_path_buf()).chain(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(all).unwrap());
 }
 
-fn video(path: &Path, subtitles: bool) {
+/// `subtitles`: the codec of its subtitle track, "" for none.
+fn video(path: &Path, subtitles: &str) {
     let mut streams = vec![
         json!({"index": 0, "codec_type": "video", "codec_name": "h264"}),
         json!({"index": 1, "codec_type": "audio", "codec_name": "aac", "tags": {"language": "jpn"}}),
     ];
-    if subtitles {
-        streams.push(json!({"index": 2, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "jpn"}}));
+    if !subtitles.is_empty() {
+        streams.push(json!({"index": 2, "codec_type": "subtitle", "codec_name": subtitles, "tags": {"language": "jpn"}}));
     }
     std::fs::write(path, json!({"format": {"duration": "800"}, "streams": streams}).to_string()).unwrap();
 }
@@ -158,10 +202,12 @@ async fn videos_are_translated_into_every_language() {
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/audio/transcriptions", post(transcribe))
+        .route("/vision/chat/completions", post(read_picture))
         .layer(DefaultBodyLimit::disable())
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let vision_url = mock_url.replace("/v1", "/vision");
     tokio::spawn(async move { axum::serve(listener, app).await });
 
     let data = tmp.path().join("data");
@@ -185,8 +231,8 @@ async fn videos_are_translated_into_every_language() {
     c.get("/api/download-confirm").await; // a window is there: the run asks
 
     let (ep01, ep02) = (tmp.path().join("ep01.mkv"), tmp.path().join("ep02.mkv"));
-    video(&ep01, false);
-    video(&ep02, true);
+    video(&ep01, "");
+    video(&ep02, "subrip");
     let talk = tmp.path().join("talk.srt");
     std::fs::write(&talk, "1\n00:00:01,000 --> 00:00:02,000\nこんばんは\n").unwrap();
     let imported = c.post("/api/library/import", json!({"paths": [ep01, ep02, talk]})).await;
@@ -351,4 +397,62 @@ async fn videos_are_translated_into_every_language() {
     assert!(stages[3].ends_with("Video written ep02.translated.mkv"), "{stages:?}");
     let mux = std::fs::read_to_string(folder2.join("ep02.translated.mkv")).unwrap();
     assert!(mux.contains("ep02.ko.srt") && !mux.contains("ep02.fr.srt"), "{mux}");
+
+    // picture subtitles: read with the vision models of Vision OCR Keys; the next run reads only what failed
+    let models = c.get("/api/video/ocr/models").await;
+    assert_eq!(models["models"][0][0], "auto", "{models}");
+    assert_eq!(c.post("/api/video/ocr/custom", json!({"id": "owner/name"})).await["model"], "hf:owner/name");
+    let refused = c.post("/api/video/ocr/custom", json!({"id": "name"})).await;
+    assert!(refused.to_string().contains("owner/name or owner/name/folder"), "{refused}");
+    let ep03 = tmp.path().join("ep03.mkv");
+    video(&ep03, "hdmv_pgs_subtitle");
+    c.post("/api/library/import", json!({"paths": [ep03]})).await;
+    let library = c.get("/api/library").await;
+    let three = library["books"].as_array().unwrap().iter().find(|b| b["title"] == "ep03").unwrap();
+    let id3 = three["id"].as_str().unwrap();
+    let folder3 = Path::new(three["output_folder"].as_str().unwrap());
+    let key = json!({"provider": "custom", "model": "llava", "api_key": "k", "custom_endpoint": vision_url, "use_individual_endpoint": true});
+    set(json!({
+        "video_subtitle_ask_again": true, "video_output_languages": ["Korean"], "video_ocr_model": "pool", "video_ocr_workers": 1,
+        "video_ocr_system_prompt": "Read.", "video_ocr_user_prompt": "The text:", "max_retries": 1,
+        "use_vision_ocr_keys": true, "vision_ocr_keys": [key],
+    }))
+    .await
+    .unwrap();
+    *mock.ready.lock().unwrap() = false;
+    let read = |mock: &Mock| std::mem::take(&mut *mock.pictures.lock().unwrap()).len();
+    let run = json!({"kind": "translate", "inputs": [id3]});
+    let job = c.job(run.clone()).await;
+    let question = c.wait(&job, "video_source").await["question"].clone();
+    let row = &question["rows"][0];
+    assert_eq!(row["label"], "Track 2 · Japanese · PGS · Read with OCR (picture subtitles)");
+    assert_eq!((&row["choice"]["kind"], &question["selected"]), (&json!("ocr"), &row["choice"]));
+    let answer = json!({"choice": row["choice"], "other_language": "auto", "dont_ask": true});
+    c.post(&format!("/api/jobs/{job}/answer"), json!({"answer": answer})).await;
+    let question = c.wait(&job, "video_options").await["question"].clone();
+    assert_eq!(question["transcribe"], false, "{question}");
+    let answer = json!({"output_mode": "files", "languages": ["Korean"], "dont_ask": true});
+    c.post(&format!("/api/jobs/{job}/answer"), json!({"answer": answer})).await;
+    let done = c.wait(&job, "").await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(mock.pictures.lock().unwrap()[0], ("llava".to_string(), "Read.|The text:".to_string()), "nothing else is in the request");
+    assert!(read(&mock) >= 2 && calls(&mock).is_empty());
+    let stages = c.stages(id3).await;
+    assert!(stages[1].starts_with("Subtitle pictures = Failed 1 of 2 read, 1 failed: "), "{stages:?}");
+
+    *mock.ready.lock().unwrap() = true;
+    assert_eq!(c.wait(&c.job(run.clone()).await, "").await["state"], "done");
+    assert_eq!(read(&mock), 1);
+    let stages = c.stages(id3).await;
+    assert_eq!(stages[..2], ["Subtitles (Japanese) = Read with OCR ep03.srt", "Subtitle pictures = Done 2 of 2 read"]);
+    let korean = std::fs::read_to_string(folder3.join("ep03.ko.srt")).unwrap();
+    assert!(korean.contains("00:00:01,000 --> 00:00:02,000\nEvening") && korean.contains("00:00:03,000 --> 00:00:04,000\nBye"), "{korean}");
+    assert!(!korean.contains("kon ban wa"), "the reading above the line: {korean}");
+
+    // "Read the pictures again"
+    calls(&mock);
+    assert_eq!(c.post("/api/video/reread", json!({"book": id3})).await["ok"], true);
+    assert!(c.stages(id3).await[1].starts_with("Subtitle pictures = Pending"));
+    assert_eq!(c.wait(&c.job(run).await, "").await["state"], "done");
+    assert_eq!(read(&mock), 2);
 }

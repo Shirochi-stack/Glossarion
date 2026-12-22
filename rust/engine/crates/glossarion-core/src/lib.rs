@@ -36,6 +36,7 @@ pub mod text_fixes;
 pub mod taxonomy;
 pub mod txt;
 pub mod unified_glossary;
+pub mod vision_models;
 
 use std::path::{Path, PathBuf};
 

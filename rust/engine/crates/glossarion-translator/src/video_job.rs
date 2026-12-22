@@ -11,16 +11,20 @@
 //! * **Folders.** `<out>/<name>/source/<name>.srt` (what is translated), `<out>/<name>/<lang>/` (that language's
 //!   workspace, with its result before the style and the output format are applied), `<out>/<name>/<name>.<lang>.srt`
 //!   (or `.ass` / `.vtt`) and `<out>/<name>/<name>.translated.mkv`.
-//! * **video_job.json** beside them records the source, each transcription part, each language and the output. A run
-//!   continues from it, and the Progress Manager shows it. The Python apps read and write the same file.
+//! * **Picture subtitles** (PGS, VobSub, DVB) are taken out as pictures into `<out>/<name>/source/pictures/` and read
+//!   one by one (`subtitle_ocr.rs`) into that same source subtitle.
+//! * **video_job.json** beside them records the source, each transcription part, each picture, each language and the
+//!   output. A run continues from it, and the Progress Manager shows it. The Python apps read and write the same file.
 
 use crate::events::EventBus;
 use crate::runner::{atomic_write, AnswerSlot, JobEngine, JobInfo, JobProgress, PipelineOptions};
+use crate::subtitle_ocr::{self, OcrSettings, VisionReader};
 use crate::subtitle_style;
 use crate::transcription::{self, AudioRequest, Cue, Transcriber};
-use crate::video_media::{self, language_code, FfmpegTools, MediaInfo, MuxTrack, SubtitleSource};
+use crate::video_media::{self, language_code, FfmpegTools, MediaInfo, MuxTrack, Stream, SubtitleSource};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
+use futures::future::BoxFuture;
 use futures::StreamExt;
 use glossarion_core::book_formats;
 use glossarion_core::config::ConfigStore;
@@ -39,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const RECORD_NAME: &str = "video_job.json";
 pub const SOURCE_FOLDER: &str = "source";
+const PICTURES_FOLDER: &str = "pictures";
 
 const NO_RECORD: &str = "This video has not been translated yet.";
 const NO_LANGUAGE_DONE: &str = "No language is finished yet.";
@@ -50,6 +55,7 @@ const SOURCE_STATES: &[(&str, &str)] = &[
     ("copied", "Copied"),
     ("extracted", "Taken from the file"),
     ("transcribed", "Transcribed"),
+    ("read", "Read with OCR"),
     ("pending", "Pending"),
     ("failed", "Failed"),
 ];
@@ -173,6 +179,9 @@ pub struct VideoSettings {
     pub style: String,
     pub override_styles: bool,
     pub font_file: String,
+    /// What reads picture subtitles.
+    #[serde(skip)]
+    pub ocr: OcrSettings,
 }
 
 impl VideoSettings {
@@ -234,11 +243,13 @@ impl VideoSettings {
             style: word(STYLE_KEY),
             override_styles: cfg.get_bool_any(&[OVERRIDE_KEY], false),
             font_file: word(FONT_FILE_KEY),
+            ocr: OcrSettings::load(cfg),
         }
     }
 }
 
-/// What is translated. `kind`: `track` (`index`: the stream's number in the file), `file` (`path`) or `transcribe`.
+/// What is translated. `kind`: `track` (`index`: the stream's number in the file), `ocr` (a picture track, `index` too),
+/// `file` (`path`) or `transcribe`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SourceChoice {
     pub kind: String,
@@ -251,11 +262,16 @@ impl SourceChoice {
         SourceChoice { kind: "transcribe".into(), index: -1, path: String::new() }
     }
 
+    fn track(stream: &Stream) -> Self {
+        let kind = if stream.can_ocr() { "ocr" } else { "track" };
+        SourceChoice { kind: kind.into(), index: stream.index as i64, path: String::new() }
+    }
+
     fn of(source: Option<&SubtitleSource>) -> Self {
         match source {
             None => Self::transcribe(),
             Some(s) => match (&s.stream, &s.path) {
-                (Some(stream), _) => SourceChoice { kind: "track".into(), index: stream.index as i64, path: String::new() },
+                (Some(stream), _) => Self::track(stream),
                 (None, path) => SourceChoice {
                     kind: "file".into(),
                     index: -1,
@@ -302,7 +318,7 @@ fn language_name(code: &str) -> &'static str {
     video_media::LANGUAGES.iter().find(|l| !code.is_empty() && l.0 == code).map(|l| l.2).unwrap_or("")
 }
 
-/// `(label, choice)`; a picture track has no choice.
+/// `(label, choice)`; a track nothing here can read has no choice.
 fn source_rows(info: &MediaInfo, sidecars: &[SubtitleSource]) -> Vec<(String, Option<SourceChoice>)> {
     let mut out = Vec::new();
     for stream in info.subtitles() {
@@ -312,17 +328,20 @@ fn source_rows(info: &MediaInfo, sidecars: &[SubtitleSource]) -> Vec<(String, Op
             if name.is_empty() { "unknown language" } else { name }.to_string(),
             codec_name(&stream.codec),
         ];
-        if !stream.is_text() {
+        if !stream.is_text() && !stream.can_ocr() {
             out.push((format!("{} (picture subtitles, can't be read as text)", parts.join(" · ")), None));
             continue;
         }
         if !stream.title.is_empty() {
             parts.push(format!("\"{}\"", stream.title));
         }
-        let notes: Vec<&str> = ["default", "forced"].into_iter().filter(|f| stream.has(f)).collect();
+        let mut notes: Vec<&str> = ["default", "forced"].into_iter().filter(|f| stream.has(f)).collect();
+        if stream.can_ocr() {
+            parts.push("Read with OCR".into());
+            notes.insert(0, "picture subtitles");
+        }
         let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
-        let choice = SourceChoice { kind: "track".into(), index: stream.index as i64, path: String::new() };
-        out.push((parts.join(" · ") + &notes, Some(choice)));
+        out.push((parts.join(" · ") + &notes, Some(SourceChoice::track(stream))));
     }
     for source in sidecars {
         let name = source.path.as_deref().map(name_of).unwrap_or_default();
@@ -332,29 +351,38 @@ fn source_rows(info: &MediaInfo, sidecars: &[SubtitleSource]) -> Vec<(String, Op
 }
 
 /// The choice when nobody is asked: the subtitles in the wanted language when there are any (a track without a
-/// language counts as that language only when no other does), otherwise the audio.
+/// language counts as that language only when no other does), text before pictures, otherwise the audio.
 fn automatic_choice(info: &MediaInfo, sidecars: &[SubtitleSource], source: &str, source_language: &str) -> SourceChoice {
     if source == "transcribe" {
         return SourceChoice::transcribe();
     }
-    let mut sources = video_media::subtitle_sources(info, sidecars.to_vec());
+    let mut kinds = [video_media::subtitle_sources(info, sidecars.to_vec()), video_media::picture_sources(info)];
     let want = language_code(source_language);
     if !want.is_empty() {
-        let known: Vec<_> = sources.iter().filter(|s| s.language == want).cloned().collect();
-        sources = if known.is_empty() { sources.into_iter().filter(|s| s.language.is_empty()).collect() } else { known };
+        for sources in &mut kinds {
+            let known = sources.iter().any(|s| s.language == want);
+            sources.retain(|s| s.language == if known { want } else { "" });
+        }
     }
-    let mut picked = video_media::pick_subtitle(&sources, want);
+    let mut picked = kinds.iter().find_map(|sources| video_media::pick_subtitle(sources, want));
     if picked.is_none() && info.audio().is_empty() {
-        picked = sources.first(); // nothing to transcribe: forced or signs subtitles are all there is
+        picked = kinds.iter().flatten().next(); // nothing to transcribe: forced or signs subtitles are all there is
     }
     SourceChoice::of(picked)
 }
 
 type Video<'a> = (&'a MediaInfo, &'a [SubtitleSource]);
 
+/// Everything that can be translated without the audio: text, then pictures.
+fn usable_sources(info: &MediaInfo, sidecars: &[SubtitleSource]) -> Vec<SubtitleSource> {
+    let mut sources = video_media::subtitle_sources(info, sidecars.to_vec());
+    sources.extend(video_media::picture_sources(info));
+    sources
+}
+
 /// "Subtitles found": which video it is about (the first one with usable subtitles) and the question for the app.
 fn source_question(videos: &[Video], settings: &VideoSettings) -> Option<(usize, Value)> {
-    let usable = |(info, sidecars): &Video| video_media::subtitle_sources(info, sidecars.to_vec());
+    let usable = |(info, sidecars): &Video| usable_sources(info, sidecars);
     let at = videos.iter().position(|v| !usable(v).is_empty())?;
     let (info, sidecars) = videos[at];
     let mut codes: Vec<String> = videos.iter().flat_map(usable).map(|s| s.language).filter(|l| !l.is_empty()).collect();
@@ -635,6 +663,16 @@ fn languages_pending(record: &mut Value, tag: Option<&str>) {
     }
 }
 
+/// Every subtitle picture is read again.
+fn pictures_pending(record: &mut Value) {
+    for picture in record["pictures"].as_array_mut().into_iter().flatten() {
+        picture["status"] = json!("pending");
+        picture["text"] = json!("");
+        picture["error"] = json!("");
+    }
+    record["source"]["state"] = json!("pending");
+}
+
 fn file_identity(path: &Path) -> Result<Value> {
     let meta = std::fs::metadata(path).with_context(|| path.display().to_string())?;
     let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -647,6 +685,7 @@ fn file_identity(path: &Path) -> Result<Value> {
 fn begin(folder: &Path, video: &Path, choice: &SourceChoice, settings: &VideoSettings) -> Result<Value> {
     let identity = file_identity(video)?;
     let choice_record = json!(choice);
+    let reading = if choice.kind == "ocr" { settings.ocr.fingerprint(&settings.source_language) } else { String::new() };
     change_record(folder, |record| {
         let source = record["source"].clone();
         let same = record["file"] == identity
@@ -657,9 +696,13 @@ fn begin(folder: &Path, video: &Path, choice: &SourceChoice, settings: &VideoSet
         if !same {
             record["source"] = json!({
                 "state": "pending", "choice": choice_record, "language": "", "asked_language": settings.source_language,
-                "file": text(&source, "file"), "hash": text(&source, "hash"),
+                "file": text(&source, "file"), "hash": text(&source, "hash"), "ocr": reading,
             });
             record["parts"] = json!([]);
+            record["pictures"] = json!([]);
+        } else if choice.kind == "ocr" && text(&source, "ocr") != reading {
+            pictures_pending(record);
+            record["source"]["ocr"] = json!(reading);
         }
         let mut languages: Vec<Value> = Vec::new();
         for name in &settings.languages {
@@ -723,13 +766,20 @@ fn keep_source(folder: &Path, path: PathBuf, state: &str, language: &str) -> Res
 fn ready_source(folder: &Path, record: &Value) -> Option<PathBuf> {
     let path = source_path(folder, record)?;
     let source = &record["source"];
-    (matches!(text(source, "state"), "copied" | "extracted" | "transcribed")
+    (matches!(text(source, "state"), "copied" | "extracted" | "transcribed" | "read")
         && path.is_file()
         && file_hash(&path).is_ok_and(|h| h == text(source, "hash")))
     .then_some(path)
 }
 
-/// Take the chosen track or file (`copied` / `extracted`); transcribing is `JobEngine::transcribe_video`.
+fn chosen_track<'a>(info: &'a MediaInfo, choice: &SourceChoice) -> Result<&'a Stream> {
+    info.of("subtitle")
+        .find(|s| s.index as i64 == choice.index)
+        .ok_or_else(|| anyhow!("{} has no track {} any more.", name_of(&info.path), choice.index))
+}
+
+/// Take the chosen text track or file (`copied` / `extracted`); pictures are read by [`read_pictures`], speech by
+/// `JobEngine::transcribe_video`.
 fn existing_source(
     folder: &Path,
     info: &MediaInfo,
@@ -741,11 +791,7 @@ fn existing_source(
     let target = folder.join(SOURCE_FOLDER).join(stem_of(&info.path));
     std::fs::create_dir_all(folder.join(SOURCE_FOLDER))?;
     if choice.kind == "track" {
-        let subtitles = info.subtitles();
-        let stream = subtitles
-            .iter()
-            .find(|s| s.index as i64 == choice.index)
-            .ok_or_else(|| anyhow!("{} has no track {} any more.", name_of(&info.path), choice.index))?;
+        let stream = chosen_track(info, choice)?;
         let path = tools.extract_subtitle(info, stream, &target, Some(cancel))?;
         return keep_source(folder, path, "extracted", &stream.language);
     }
@@ -759,6 +805,167 @@ fn existing_source(
     let path = PathBuf::from(format!("{}{}", target.to_string_lossy(), extension_of(&from)));
     std::fs::copy(&from, &path)?;
     keep_source(folder, path, "copied", &sidecar.language)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Picture subtitles
+// ---------------------------------------------------------------------------------------------
+
+/// Reads one picture.
+type ReadPicture = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<String>> + Send + Sync>;
+
+/// What reads the pictures of a video: `workers` of them at once; `language` of the subtitles.
+struct PictureReader {
+    read: ReadPicture,
+    workers: usize,
+    language: String,
+}
+
+fn save_pictures(folder: &Path, pictures: &[Value]) -> Result<()> {
+    change_record(folder, |r| r["pictures"] = json!(pictures)).map(|_| ())
+}
+
+/// The record's pictures; taken out of the video when one that still has to be read is not there.
+fn picture_list(folder: &Path, info: &MediaInfo, stream: &Stream, tools: &FfmpegTools, cancel: &CancellationToken) -> Result<Vec<Value>> {
+    let place = folder.join(SOURCE_FOLDER).join(PICTURES_FOLDER);
+    let record = load_record(folder).unwrap_or_default();
+    let done = |p: &Value| text(p, "status") == "done";
+    let known = rows(&record, "pictures");
+    if !known.is_empty() && known.iter().all(|p| done(p) || place.join(text(p, "file")).is_file()) {
+        return Ok(known.to_vec());
+    }
+    let pictures: Vec<Value> = tools
+        .extract_pictures(info, stream, &place, Some(cancel))?
+        .into_iter()
+        .map(|p| {
+            let same = known.iter().find(|k| done(k) && k["start"] == p.start && k["end"] == p.end).cloned();
+            same.unwrap_or_else(|| {
+                json!({"start": p.start, "end": p.end, "file": name_of(&p.path), "status": "pending", "text": "", "error": ""})
+            })
+        })
+        .collect();
+    save_pictures(folder, &pictures)?;
+    Ok(pictures)
+}
+
+/// The subtitles in the pictures' texts; the same text again within 100 ms is a fade.
+fn picture_cues(pictures: &[Value]) -> Vec<Cue> {
+    let mut cues: Vec<Cue> = Vec::new();
+    for picture in pictures.iter().filter(|p| !text(p, "text").is_empty()) {
+        let time = |key: &str| picture[key].as_i64().unwrap_or(0);
+        let words = text(picture, "text");
+        match cues.last_mut() {
+            Some(last) if last.text == words && time("start") - last.end <= 100 => last.end = time("end"),
+            _ => cues.push(Cue { start: time("start"), end: time("end"), text: words.into() }),
+        }
+    }
+    cues
+}
+
+/// Read the pictures that are not read yet and write the source subtitle. `open(files)` gets the reader. Every picture's
+/// text is saved, so a later run reads only those that are missing.
+async fn read_pictures<F: std::future::Future<Output = Result<PictureReader>>>(
+    folder: &Path,
+    info: &MediaInfo,
+    stream: &Stream,
+    mut pictures: Vec<Value>,
+    open: impl FnOnce(Vec<PathBuf>) -> F,
+    cancel: &CancellationToken,
+    log: &(impl Fn(&str, String) + Sync),
+) -> Result<PathBuf> {
+    let name = name_of(&info.path);
+    let place = folder.join(SOURCE_FOLDER).join(PICTURES_FOLDER);
+    let known = text(&load_record(folder).unwrap_or_default()["source"], "language").to_string();
+    let mut language = if known.is_empty() { stream.language.clone() } else { known };
+    let done = |p: &&Value| text(p, "status") == "done";
+    if !pictures.iter().all(|p| done(&p)) {
+        let reader = open(pictures.iter().map(|p| place.join(text(p, "file"))).collect()).await?;
+        language = reader.language.clone();
+        let read = read_all(folder, &place, &mut pictures, &reader, cancel, log).await;
+        save_pictures(folder, &pictures)?;
+        read?;
+        if cancel.is_cancelled() {
+            bail!("Cancelled");
+        }
+        let failed: Vec<&Value> = pictures.iter().filter(|p| !done(p)).collect();
+        if !failed.is_empty() {
+            let error = failed.iter().map(|p| text(p, "error")).find(|e| !e.is_empty()).unwrap_or("");
+            let message = format!(
+                "{} of {} subtitle pictures could not be read. Run again to read only those. {error}",
+                failed.len(),
+                pictures.len()
+            );
+            bail!(message.trim_end().to_string());
+        }
+    }
+    let cues = picture_cues(&pictures);
+    if cues.is_empty() {
+        bail!("No text was found in the subtitle pictures of {name}.");
+    }
+    let path = folder.join(SOURCE_FOLDER).join(format!("{}.srt", stem_of(&info.path)));
+    std::fs::write(&path, transcription::to_srt(&cues))?;
+    log("info", format!("📝 {} subtitles read from {} pictures", cues.len(), pictures.len()));
+    keep_source(folder, path, "read", &language)
+}
+
+async fn read_all(
+    folder: &Path,
+    place: &Path,
+    pictures: &mut [Value],
+    reader: &PictureReader,
+    cancel: &CancellationToken,
+    log: &(impl Fn(&str, String) + Sync),
+) -> Result<()> {
+    let total = pictures.len();
+    let waiting: Vec<(usize, PathBuf)> = (0..total)
+        .filter(|n| text(&pictures[*n], "status") != "done")
+        .map(|n| (n, place.join(text(&pictures[n], "file"))))
+        .collect();
+    let count = waiting.len();
+    log("info", format!("🔤 Reading {count} of {total} subtitle pictures"));
+    let give_up = AtomicBool::new(false); // an answer every other picture would get too (no key)
+    let state = Mutex::new((pictures, std::time::Instant::now(), 0usize));
+    // hundreds of pictures a minute: the record is written once a second
+    let note = |number: usize, status: &str, words: &str, error: &str| -> Result<()> {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let (pictures, saved, read) = &mut *state;
+        pictures[number]["status"] = json!(status);
+        pictures[number]["text"] = json!(words);
+        pictures[number]["error"] = json!(error);
+        if status == "done" {
+            *read += 1;
+            if *read % 50 == 0 {
+                log("info", format!("🔤 {read}/{count} pictures read"));
+            }
+        }
+        if saved.elapsed().as_secs() >= 1 {
+            save_pictures(folder, pictures)?;
+            *saved = std::time::Instant::now();
+        }
+        Ok(())
+    };
+    let (give_up, note) = (&give_up, &note);
+    let work = |(number, path): (usize, PathBuf)| async move {
+        if give_up.load(Ordering::SeqCst) || cancel.is_cancelled() {
+            return Ok(());
+        }
+        note(number, "in progress", "", "")?;
+        match (reader.read)(path).await {
+            Ok(words) => note(number, "done", &words, ""),
+            Err(_) if cancel.is_cancelled() => note(number, "pending", "", ""),
+            Err(e) => {
+                let error = e.to_string();
+                if error == subtitle_ocr::ERR_NO_KEYS {
+                    give_up.store(true, Ordering::SeqCst);
+                }
+                log("error", format!("❌ Subtitle picture {}/{total} could not be read: {error}", number + 1));
+                note(number, "failed", "", &error)
+            }
+        }
+    };
+    let results: Vec<Result<()>> =
+        futures::stream::iter(waiting.into_iter().map(work)).buffer_unordered(reader.workers.max(1)).collect().await;
+    results.into_iter().collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1092,8 +1299,8 @@ fn first_of<'a>(value: &'a Value, keys: [&str; 2]) -> &'a str {
     }
 }
 
-/// The video's page of the Progress manager: `{kind, key, label, status, text, detail}` with `kind` source | part |
-/// language | output, `status` a key of `STATUS_LABELS` or `SOURCE_STATES`.
+/// The video's page of the Progress manager: `{kind, key, label, status, text, detail}` with `kind` source | pictures |
+/// part | language | output, `status` a key of `STATUS_LABELS` or `SOURCE_STATES`.
 pub fn stage_rows(record: &Value) -> Vec<Value> {
     let status_of = |value: &Value, key: &str| match text(value, key) {
         "" => "pending".to_string(),
@@ -1107,6 +1314,21 @@ pub fn stage_rows(record: &Value) -> Vec<Value> {
         "label": if spoken.is_empty() { "Subtitles".into() } else { format!("Subtitles ({spoken})") },
         "detail": first_of(source, ["error", "file"]),
     })];
+    let pictures = if text(&source["choice"], "kind") == "ocr" { rows(record, "pictures") } else { &[] };
+    if !pictures.is_empty() {
+        let count = |status: &str| pictures.iter().filter(|p| text(p, "status") == status).count();
+        let status = ["in progress", "failed"].into_iter().find(|s| count(s) > 0);
+        let status = status.unwrap_or(if count("done") == pictures.len() { "done" } else { "pending" });
+        let mut detail = format!("{} of {} read", count("done"), pictures.len());
+        if count("failed") > 0 {
+            let error = pictures.iter().map(|p| text(p, "error")).find(|e| !e.is_empty()).unwrap_or("");
+            detail += &format!(", {} failed: {error}", count("failed"));
+        }
+        out.push(json!({
+            "kind": "pictures", "key": "pictures", "status": status, "text": label_of(STATUS_LABELS, status),
+            "label": "Subtitle pictures", "detail": detail,
+        }));
+    }
     if text(&source["choice"], "kind") == "transcribe" {
         for (number, part) in rows(record, "parts").iter().enumerate() {
             let status = status_of(part, "status");
@@ -1285,7 +1507,7 @@ impl JobEngine {
                     Ok((info, sidecars))
                 })
                 .await?;
-                if info.audio().is_empty() && video_media::subtitle_sources(&info, sidecars.clone()).is_empty() {
+                if info.audio().is_empty() && usable_sources(&info, &sidecars).is_empty() {
                     bail!("{name} has no audio track and no subtitles that can be read as text.");
                 }
                 Ok(VideoInput { folder: PathBuf::from(&book.output_folder), info, sidecars })
@@ -1319,7 +1541,8 @@ impl JobEngine {
                 match done {
                     Ok(record) => {
                         let wanted: Vec<&str> = rows(&record, "languages").iter().map(|e| text(e, "name")).collect();
-                        let state = label_of(SOURCE_STATES, text(&record["source"], "state")).to_lowercase();
+                        let state = label_of(SOURCE_STATES, text(&record["source"], "state"));
+                        let state = format!("{}{}", state[..1].to_lowercase(), &state[1..]);
                         log("info", format!("📝 {name}: {state}; translating into {}", wanted.join(", ")));
                         ready.insert(book.id.clone(), input);
                     }
@@ -1389,7 +1612,9 @@ impl JobEngine {
         if ready_source(&folder, &record).is_some() {
             return Ok(record);
         }
-        let made = if !choice.transcribes() {
+        let made = if choice.kind == "ocr" {
+            self.read_video_pictures(job_id, book, input, choice, settings, tools, stop).await
+        } else if !choice.transcribes() {
             let (folder, info, sidecars) = (folder.clone(), input.info.clone(), input.sidecars.clone());
             let (choice, tools, stop) = (choice.clone(), tools.clone(), stop.clone());
             blocking(move || existing_source(&folder, &info, &sidecars, &choice, &tools, &stop)).await
@@ -1409,6 +1634,59 @@ impl JobEngine {
         }
         made?;
         load_record(&folder).ok_or_else(|| anyhow!(NO_RECORD))
+    }
+
+    /// [`read_pictures`] with the model chosen under Settings > Subtitles.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_video_pictures(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        input: &VideoInput,
+        choice: &SourceChoice,
+        settings: &VideoSettings,
+        tools: &FfmpegTools,
+        stop: &CancellationToken,
+    ) -> Result<PathBuf> {
+        let log = logger(&self.bus, job_id, &book.id);
+        let stream = chosen_track(&input.info, choice)?.clone();
+        let spoken = if stream.language.is_empty() { language_code(&settings.source_language) } else { &stream.language }.to_string();
+        let ocr = settings.ocr.clone();
+        self.update_job_phase(job_id, "Reading subtitle pictures");
+        // before the pictures are taken out, so a missing key is said at once
+        let vision = match ocr.uses_keys() {
+            true => Some(Arc::new(VisionReader::new(&self.config, &self.providers, &ocr, &self.bus, job_id, &book.id)?)),
+            false => None,
+        };
+        log("info", format!("🖼️ Taking the subtitle pictures out of {}...", name_of(&input.info.path)));
+        let pictures = {
+            let (folder, info, stream, tools, stop) =
+                (input.folder.clone(), input.info.clone(), stream.clone(), tools.clone(), stop.clone());
+            blocking(move || picture_list(&folder, &info, &stream, &tools, &stop)).await?
+        };
+        let open = |files: Vec<PathBuf>| {
+            let (ocr, stop, log, data_dir) = (ocr.clone(), stop.clone(), log.clone(), self.data_dir.clone());
+            async move {
+                if let Some(vision) = vision {
+                    let workers = ocr.workers;
+                    let read: ReadPicture = Arc::new(move |path| {
+                        let (vision, ocr, stop) = (vision.clone(), ocr.clone(), stop.clone());
+                        Box::pin(async move { Ok(ocr.clean(&vision.read(&path, &stop).await?)) })
+                    });
+                    return Ok(PictureReader { read, workers, language: spoken });
+                }
+                let (reader, language) = {
+                    let ocr = ocr.clone();
+                    blocking(move || subtitle_ocr::open_local(&data_dir, &ocr, &spoken, &files, &log, &stop)).await?
+                };
+                let read: ReadPicture = Arc::new(move |path| {
+                    let (reader, ocr) = (reader.clone(), ocr.clone());
+                    Box::pin(blocking(move || Ok(ocr.clean(&reader.read(&path)?))))
+                });
+                Ok(PictureReader { read, workers: 1, language })
+            }
+        };
+        read_pictures(&input.folder, &input.info, &stream, pictures, open, stop, &log).await
     }
 
     /// Transcribe the audio in parts, as many at once as the batch size, and write the transcript. Every part's
@@ -1968,6 +2246,21 @@ impl JobEngine {
         Ok(())
     }
 
+    /// "Read the pictures again": the next run reads every picture and translates the lines that changed.
+    pub fn reread_video(&self, book_ref: &str) -> Result<()> {
+        self.change_allowed()?;
+        let (video, folder, record) = self.video_of(book_ref)?;
+        if record.as_ref().map_or(true, |r| rows(r, "pictures").is_empty()) {
+            bail!(NO_RECORD);
+        }
+        change_record(&folder, |r| {
+            pictures_pending(r);
+            languages_pending(r, None);
+        })?;
+        self.note_video(&video, "pending", "");
+        Ok(())
+    }
+
     /// "Make the output again": the files of the finished languages from their batches, then the output with the
     /// settings of now, as a job.
     pub fn submit_video_output(&self, book_ref: &str) -> Result<JobInfo> {
@@ -2053,12 +2346,10 @@ mod tests {
                 language: text(s, "language").into(),
                 title: text(s, "title").into(),
                 flags: rows(s, "flags").iter().map(|f| f.as_str().unwrap().into()).collect(),
-                filename: String::new(),
-                mimetype: String::new(),
-                sample_format: String::new(),
+                ..Default::default()
             })
             .collect();
-        MediaInfo { path: text(case, "path").into(), duration: 0.0, streams }
+        MediaInfo { path: text(case, "path").into(), streams, ..Default::default() }
     }
 
     fn sidecars_of(case: &Value) -> Vec<SubtitleSource> {
@@ -2216,7 +2507,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (video, folder, beside) = (tmp.path().join("ep01.mkv"), tmp.path().join("out"), tmp.path().join("ep01.ja.srt"));
         std::fs::write(&video, "video").unwrap();
-        let info = MediaInfo { path: video.clone(), duration: 20.0, streams: vec![] };
+        let info = MediaInfo { path: video.clone(), duration: 20.0, ..Default::default() };
         let settings = VideoSettings::load(&config(&json!({})));
         let choice = SourceChoice { kind: "file".into(), index: -1, path: beside.to_string_lossy().into_owned() };
         let tools = FfmpegTools { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into() }; // not used for a file
@@ -2235,6 +2526,81 @@ mod tests {
         change_language(&folder, "en", json!({"status": "done"})).unwrap();
         assert_eq!(prepare("old"), (false, "done".into()));
         assert_eq!(prepare("new"), (true, "pending".into()));
+    }
+
+    /// A picture track of the record in `tmp`, its pictures already taken out.
+    fn picture_track(tmp: &Path, settings: &VideoSettings) -> (PathBuf, MediaInfo, Stream) {
+        let (video, folder) = (tmp.join("ep01.mkv"), tmp.join("out"));
+        std::fs::write(&video, "video").unwrap();
+        let stream = Stream { index: 2, kind: "subtitle".into(), codec: "hdmv_pgs_subtitle".into(), ..Default::default() };
+        begin(&folder, &video, &SourceChoice::track(&stream), settings).unwrap();
+        let place = folder.join(SOURCE_FOLDER).join(PICTURES_FOLDER);
+        std::fs::create_dir_all(&place).unwrap();
+        let pictures: Vec<Value> = [(1000, 2000), (2050, 3000), (4000, 5000), (6000, 7000)]
+            .map(|(start, end)| {
+                std::fs::write(place.join(format!("{start}.png")), "png").unwrap();
+                json!({"start": start, "end": end, "file": format!("{start}.png"), "status": "pending", "text": "", "error": ""})
+            })
+            .to_vec();
+        save_pictures(&folder, &pictures).unwrap();
+        (folder, MediaInfo { path: video, streams: vec![stream.clone()], ..Default::default() }, stream)
+    }
+
+    #[tokio::test]
+    async fn pictures_become_the_source_subtitle_and_only_the_missing_ones_are_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = VideoSettings::load(&config(&json!({})));
+        let (folder, info, stream) = picture_track(tmp.path(), &settings);
+        let tools = FfmpegTools { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into() }; // the pictures are there
+        let token = CancellationToken::new();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let run = |failing: &'static str| {
+            let (asked, folder, info, stream) = (asked.clone(), folder.clone(), info.clone(), stream.clone());
+            let pictures = picture_list(&folder, &info, &stream, &tools, &token).unwrap();
+            let token = token.clone();
+            async move {
+                asked.lock().unwrap().clear();
+                let read: ReadPicture = Arc::new(move |path| {
+                    let name = stem_of(&path);
+                    asked.lock().unwrap().push(name.clone());
+                    Box::pin(async move {
+                        match name.as_str() {
+                            n if n == failing => bail!("the service is down"),
+                            "1000" | "2050" => Ok("안녕".into()),
+                            "4000" => Ok(String::new()),
+                            _ => Ok("잘 가".to_string()),
+                        }
+                    })
+                });
+                let open = |_| async { Ok(PictureReader { read, workers: 3, language: "ko".into() }) };
+                read_pictures(&folder, &info, &stream, pictures, open, &token, &|_, _| {}).await
+            }
+        };
+        let error = run("6000").await.unwrap_err().to_string();
+        assert_eq!(error, "1 of 4 subtitle pictures could not be read. Run again to read only those. the service is down");
+        let row = |record: &Value| stage_rows(record)[1].clone();
+        let failed = row(&load_record(&folder).unwrap());
+        assert_eq!((text(&failed, "kind"), text(&failed, "status")), ("pictures", "failed"));
+        assert_eq!(text(&failed, "detail"), "3 of 4 read, 1 failed: the service is down");
+
+        let path = run("").await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["6000"]);
+        let srt = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(srt.trim(), "1\n00:00:01,000 --> 00:00:03,000\n안녕\n\n2\n00:00:06,000 --> 00:00:07,000\n잘 가");
+        let record = load_record(&folder).unwrap();
+        assert_eq!((text(&record["source"], "state"), text(&record["source"], "language")), ("read", "ko"));
+        assert_eq!(text(&row(&record), "detail"), "4 of 4 read");
+        assert_eq!(ready_source(&folder, &record), Some(path));
+
+        // another way to read them is another subtitle; another output setting is not
+        let start = |values: Value| {
+            begin(&folder, &info.path, &SourceChoice::track(&stream), &VideoSettings::load(&config(&values))).unwrap()
+        };
+        assert!(ready_source(&folder, &start(json!({"video_output_mode": "files", "video_ocr_workers": 9}))).is_some());
+        let record = start(json!({"video_ocr_model": "qota"}));
+        assert!(ready_source(&folder, &record).is_none());
+        assert!(rows(&record, "pictures").iter().all(|p| text(p, "status") == "pending" && text(p, "text").is_empty()));
+        assert_eq!(rows(&record, "pictures").len(), 4, "the pictures stay");
     }
 
     #[test]
@@ -2271,7 +2637,7 @@ mod tests {
         assert_eq!((again.len(), text(&again[0], "status"), seconds(&again[1], "start")), (3, "done", 8.5));
         assert_eq!(text(&stage_rows(&record)[1], "label"), "Audio part 1 · 0:00 to 0:08");
         change_record(&folder, |r| r["parts"] = json!([again[0]])).unwrap();
-        let info = MediaInfo { path: video.clone(), duration: 20.0, streams: vec![] };
+        let info = MediaInfo { path: video.clone(), duration: 20.0, ..Default::default() };
         let path = write_transcript(&folder, &info, "ko", &|_, _| {}).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("00:00:03,000 --> 00:00:04,000\n둘"));
         assert!(folder.join("ep01.original.srt").is_file(), "ep01.ko.srt is the Korean translation");
