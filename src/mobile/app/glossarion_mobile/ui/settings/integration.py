@@ -158,7 +158,7 @@ class SettingsFeature:
         try:  # a run with videos asks here what to translate and into which languages
             from glossarion_mobile.services import video_questions
 
-            navigate = feature.navigate_name
+            navigate = getattr(app, "navigate_to", None)
             video_questions.install(
                 lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None), store=feature.store,
                 open_keys=(lambda: navigate("settings.keys.pool", {"pool": "transcription"})) if navigate else None)

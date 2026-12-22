@@ -12064,8 +12064,7 @@ class MultiAPIKeyDialog(QDialog):
             self._disable_combobox_mousewheel(combo)
             combo.currentIndexChanged.connect(lambda _index, k=key, c=combo: save(k, c.currentData()))
         import subtitle_settings
-        from ollama_settings_dialog import _styled_checkbox
-        self.video_ask_checkbox = _styled_checkbox(subtitle_settings.ASK_AGAIN_LABEL)
+        self.video_ask_checkbox = self._create_styled_checkbox(subtitle_settings.ASK_AGAIN_LABEL)
         self.video_ask_checkbox.setChecked(bool(config.get('video_subtitle_ask_again', True)))
         self.video_ask_checkbox.setToolTip(subtitle_settings.ASK_AGAIN_TIP)
         self.video_ask_checkbox.toggled.connect(lambda on: save('video_subtitle_ask_again', on))

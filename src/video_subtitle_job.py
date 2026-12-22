@@ -914,6 +914,7 @@ class VideoSubtitleMixin:
             if not glossary and os.environ.get("AUTO_GLOSSARY_MODE") != "no_glossary":
                 from TransateKRtoEN import find_glossary_file
                 glossary = find_glossary_file(language["first_work"], source_path=language["source"]) or ""
+            values["ENABLE_UNIFIED_GLOSSARY"] = "0"   # it is kept per output language
             if glossary:
                 values["MANUAL_GLOSSARY"] = glossary
                 if os.environ.get("SINGLE_PASS_GLOSSARY_MODE"):   # it would extract the names once more
