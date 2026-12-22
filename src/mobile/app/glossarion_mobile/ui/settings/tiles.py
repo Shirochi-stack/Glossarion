@@ -278,6 +278,10 @@ class SettingTile:
         self.path = config_path(spec)  # nested settings live inside their parent object
         self.label = label_for(spec)
         self.help = help_line(spec)
+        if "this computer" in self.help:  # "this device" on a phone
+            import transcription_core
+
+            self.help = transcription_core.here(self.help)
         self.config = config if config is not None else EffectiveConfig(ctx.store)
         self.include_dependencies = include_dependencies
         self.available, self.unavailable_reason = ctx.schema.availability(self.key)

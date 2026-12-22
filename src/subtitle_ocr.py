@@ -206,10 +206,16 @@ def local_models() -> List[Tuple[str, str]]:
             if spec.key != manga_models.SUBTITLE_OCR_DETECTOR]
 
 
+def _here(text: str) -> str:
+    """"this computer" reads "this device" on a phone, like in Transcription Keys."""
+    import transcription_core
+    return transcription_core.here(text)
+
+
 def model_choices(config: dict) -> List[Tuple[str, str]]:
     """``(video_ocr_model value, label)`` for Settings: automatic, the local models, the Vision OCR Keys and each of its
     models, and the user's own choice when it is none of them."""
-    rows = [("auto", AUTO_LABEL)] + local_models() + [(POOL, POOL_LABEL)]
+    rows = [("auto", _here(AUTO_LABEL))] + local_models() + [(POOL, POOL_LABEL)]
     for entry in config.get('vision_ocr_keys', []) or ():
         name = str((entry or {}).get("model") or "").strip() if isinstance(entry, dict) else ""
         if name and not vision_refusal(name) and all(value != f"{POOL}:{name}" for value, _label in rows):
@@ -482,7 +488,7 @@ def runtime_missing() -> str:
         found = all(importlib.util.find_spec(name) for name in ("numpy", "cv2", "onnxruntime", "rapidocr_onnxruntime"))
     except (ImportError, ValueError):
         found = False
-    return "" if found else ERR_RUNTIME
+    return "" if found else _here(ERR_RUNTIME)
 
 
 #: The detector overlooked something (a short word) when more than this share of the ink is outside its boxes.
@@ -550,7 +556,7 @@ def track_language(language: Any) -> str:
         return "auto"
     if code not in _BY_TRACK:
         name = next((row[2] for row in video_media.LANGUAGES if row[0] == code), str(language))
-        raise OcrError(ERR_LANGUAGE.format(language=name))
+        raise OcrError(_here(ERR_LANGUAGE).format(language=name))
     return _BY_TRACK[code]
 
 

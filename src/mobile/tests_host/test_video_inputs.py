@@ -289,6 +289,29 @@ def test_the_subtitles_section_and_its_style_editor(tmp_path, monkeypatch):
 
 
 @needs_flet
+def test_the_ocr_settings_say_this_device_on_a_phone(tmp_path, monkeypatch):
+    import koboldpull
+    import subtitle_ocr as so
+    from glossarion_mobile.ui.settings import tiles
+    from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+
+    helpers = _settings_tests()
+    schema = SchemaAccess()
+
+    async def scenario():
+        _conn, session = helpers._fake_session("android")
+        ctx = helpers._ctx(helpers._memory_store(tmp_path, schema=schema), schema, session.page)
+        model = tiles.make_tile(schema.spec("video_ocr_model"), ctx)
+        return model.help, model.summary()
+
+    assert all("this computer" in text for text in asyncio.run(scenario()))
+    monkeypatch.setattr(koboldpull, "on_device", lambda: True)
+    text = asyncio.run(scenario())
+    assert all("this device" in part and "this computer" not in part for part in text), text
+    assert text[1] == so.model_choices({})[0][1]
+
+
+@needs_flet
 def test_the_ocr_settings(tmp_path):
     import subtitle_ocr as so
     from glossarion_mobile.ui.settings import tiles
