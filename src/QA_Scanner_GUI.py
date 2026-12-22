@@ -404,7 +404,8 @@ class QAScannerMixin:
     def _glossary_name_review_with_progress(self, parent, title, folders):
         """``review_folder`` for each folder on a worker thread behind a progress dialog (the NER model
         download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),
-        so the window keeps responding. Returns the ``FolderReview`` list; None when cancelled."""
+        so the window keeps responding. Returns the ``FolderReview`` list; after a Stop, the folders it
+        did not finish are ``stopped``."""
         import glossary_name_check as name_check
         scope = self._glossary_name_check_scope()
         # only the glossaries a translation request uses: the book's, then Add Additional Glossary's
@@ -439,7 +440,8 @@ class QAScannerMixin:
             reviews = []
             for index, folder in enumerate(folders):
                 if cancelled():
-                    break
+                    reviews.append(name_check.FolderReview(folder=folder, stopped=True))
+                    continue
                 if len(folders) > 1:
                     where["text"] = f"{os.path.basename(folder)} ({index + 1} of {len(folders)})\n"
                 state.update(text=f"{where['text']}Checking glossary names...", value=0, maximum=0)
@@ -456,7 +458,7 @@ class QAScannerMixin:
 
         from qt_widget_helpers import run_with_progress
         return run_with_progress(parent, title, work, text="Checking glossary names...", on_tick=flush_logs,
-                                 thread_name="GlossaryNameReview")
+                                 thread_name="GlossaryNameReview", partial=True)
 
     def _glossary_name_check_scope(self):
         """Emergency Glossary Compliance's entry types and the name check's minimum length (live values)."""
@@ -496,7 +498,9 @@ class QAScannerMixin:
         if reviews is None:
             return
         if not any(r.chapters for r in reviews):
-            lines = [r.problem or name_check.ALL_MATCH for r in reviews]
+            if any(r.stopped for r in reviews):
+                return  # stopped with nothing to review yet
+            lines = [r.nothing_text for r in reviews]
             if len(reviews) > 1:
                 lines = [f"{os.path.basename(r.folder)}: {line}" for r, line in zip(reviews, lines)]
             self._glossary_name_message(parent, title, "\n\n".join(lines))
@@ -529,8 +533,12 @@ class QAScannerMixin:
                         "Each changed file is backed up to <i>glossary_name_check_backup</i> first.")
                 label = f"{os.path.basename(folder_review.folder)} — {total} name(s)"
             else:
-                text = _html.escape(folder_review.problem or name_check.ALL_MATCH)
-                label = f"{os.path.basename(folder_review.folder)} — {'not checked' if folder_review.problem else 'all match'}"
+                text = _html.escape(folder_review.nothing_text)
+                label = (f"{os.path.basename(folder_review.folder)} — "
+                         f"{'not checked' if folder_review.problem else 'nothing found' if folder_review.stopped else 'all match'}")
+            if folder_review.stopped:
+                text = f"<b style='color:#f0ad4e'>{_html.escape(name_check.STOPPED_EARLY)}</b><br>{text}"
+                label += ", stopped early"
             intro = QLabel(text)
             intro.setTextFormat(Qt.RichText)
             intro.setWordWrap(True)

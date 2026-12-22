@@ -885,6 +885,147 @@ def test_review_folder_lists_title_files_and_fix_files_applies_them(tmp_path):
     assert (backups / "translated_headers.txt").read_bytes().decode("utf-8") == HEADERS
 
 
+def _stopped_book(folder):
+    """Two chapters that spell the name differently, and a title file."""
+    _titled_book(folder)
+    chapters, progress = [], {}
+    for n in (1, 2):
+        chapters.append({"content_hash": f"h{n}", "original_basename": f"chapter{n:04d}.xhtml",
+                         "body": "<p>발터 아르겐트가 웃었다.</p>"})
+        progress[str(n)] = {"status": "completed", "output_file": f"response_chapter{n:04d}.html",
+                            "content_hash": f"h{n}", "original_basename": f"chapter{n:04d}.xhtml"}
+        (folder / f"response_chapter{n:04d}.html").write_text("<p>Walter Argent smiled.</p>", encoding="utf-8")
+    (folder / "chapters_full.json").write_text(json.dumps(chapters), encoding="utf-8")
+    (folder / "translation_progress.json").write_text(json.dumps({"chapters": progress}), encoding="utf-8")
+    return folder
+
+
+def test_a_stopped_review_keeps_what_it_found_and_says_so(tmp_path):
+    book = _stopped_book(tmp_path)
+    scope = {"mode": "characters", "custom_types": (), "min_chars": 0}
+    stop = []
+    review = g.review_folder(str(book), scope, stop=lambda: bool(stop), workers=1,
+                             progress=lambda done, total: stop.append(1))
+    assert review.stopped and [c.output_file for c in review.chapters] == ["response_chapter0001.html"]
+    whole = g.review_folder(str(book), scope, stop=lambda: False, workers=1)
+    assert not whole.stopped and len(whole.chapters) == 5
+    # the words of all 3 GUIs (the Rust app's: GlossaryNameCheck.test.tsx)
+    assert g.STOPPED_EARLY == ("The check was stopped early, so not everything in this folder was checked. "
+                               "Run it again for the full list.")
+    assert g.STOPPED_NO_MATCH == "No names that differ from the glossary were found before the stop."
+    # never "every name matches" for a folder that was not checked completely
+    assert g.FolderReview("f", stopped=True).nothing_text == g.STOPPED_NO_MATCH
+    assert g.FolderReview("f").nothing_text == g.ALL_MATCH
+    assert g.FolderReview("f", problem=g.NO_ENTRIES, stopped=True).nothing_text == g.NO_ENTRIES
+
+
+def test_a_stop_during_the_model_download_is_not_a_missing_model(tmp_path, real_ner_path):
+    book = _stopped_book(tmp_path)
+    scope = {"mode": "characters", "custom_types": (), "min_chars": 0}
+    review = g.review_folder(str(book), scope, stop=lambda: True, ner=None)
+    assert review.stopped and not review.problem and not review.chapters
+
+
+_STOPPED_DIALOG = r'''
+import json, sys, threading
+sys.path.insert(0, sys.argv[1])
+from types import SimpleNamespace
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QPushButton, QTreeWidget, QWidget
+app = QApplication.instance() or QApplication([])
+import glossary_name_check as name_check
+from QA_Scanner_GUI import QAScannerMixin
+
+class Owner(QAScannerMixin, QWidget):
+    def __init__(self):
+        QWidget.__init__(self)
+        self.config = {"glossary_name_check_workers": 1}
+
+class Tagger:
+    def __init__(self, wait_at):
+        self.n, self.wait_at = 0, wait_at
+        self.waiting, self.release = threading.Event(), threading.Event()
+
+    def entities(self, text):
+        self.n += 1
+        if self.n == self.wait_at:  # this chapter is still being checked when Stop is clicked
+            self.waiting.set()
+            self.release.wait(60)
+        return [SimpleNamespace(text=m.group(1), label="PER", score=1.0)
+                for m in name_check._CAPITALIZED_RUN.finditer(text)]
+
+    def with_threads(self, _threads):
+        return self
+
+name_check.ner_status = lambda: name_check.NER_READY
+name_check.resolve_ner = lambda *a, **k: tagger
+owner = Owner()
+folders = sys.argv[2:]
+owner._glossary_name_fix_folders = lambda parent: list(folders)
+tagger, messages, shown, buttons = None, [], [], []
+owner._glossary_name_message = lambda parent, title, text, *a: messages.append(text)
+
+def press_stop():
+    if tagger is not None and tagger.waiting.is_set() and not buttons:
+        for dlg in app.topLevelWidgets():
+            for button in dlg.findChildren(QPushButton) if isinstance(dlg, QDialog) and dlg.isVisible() else []:
+                buttons.append(button.text())
+                button.click()
+
+timer = QTimer()
+timer.timeout.connect(press_stop)
+timer.start(20)
+
+def fake_exec(dlg):
+    combo = dlg.findChild(QComboBox)
+    shown.append({"labels": [l.text() for l in dlg.findChildren(QLabel)],
+                  "folders": [combo.itemText(i) for i in range(combo.count())],
+                  "rows": sum(t.topLevelItemCount() for t in dlg.findChildren(QTreeWidget))})
+    return 0
+
+QDialog.exec = fake_exec
+
+def run(wait_at):
+    global tagger
+    for seen in (shown, messages, buttons):
+        seen.clear()
+    tagger = Tagger(wait_at)
+    owner.open_glossary_name_fix_dialog()
+    tagger.release.set()
+    return {"shown": list(shown), "messages": list(messages), "buttons": list(buttons)}
+
+print("STOPPED=" + json.dumps({"second": run(2), "first": run(1), "never": run(0)}))
+'''
+
+
+def test_the_pyside6_review_says_when_the_check_was_stopped_early(tmp_path):
+    """Stop shows the names found until then under the STOPPED_EARLY note (as Flet and the Rust app do)."""
+    pytest.importorskip("PySide6")
+    import subprocess
+    folders = [tmp_path / "Book A", tmp_path / "Book B"]
+    for folder in folders:
+        folder.mkdir()
+        _stopped_book(folder)
+    script = tmp_path / "stopped_dialog.py"
+    script.write_text(_STOPPED_DIALOG, encoding="utf-8")
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", GLOSSARION_HTTP_LOG="0", PYTHONIOENCODING="utf-8")
+    result = subprocess.run([sys.executable, str(script), SRC, *map(str, folders)], cwd=str(tmp_path), env=env,
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    line = next((ln for ln in result.stdout.splitlines() if ln.startswith("STOPPED=")), None)
+    assert line is not None, (result.returncode, result.stdout[-2000:], result.stderr[-2000:])
+    out = json.loads(line[len("STOPPED="):])
+    # stopped in chapter 2 of the first folder: chapter 1's name is listed, both folders say it
+    [shown] = out["second"]["shown"]
+    assert out["second"]["buttons"] == ["Stop"] and out["second"]["messages"] == []
+    assert sum(g.STOPPED_EARLY in text for text in shown["labels"]) == 2 and shown["rows"] == 1
+    assert shown["folders"] == ["Book A — 1 name(s), stopped early", "Book B — nothing found, stopped early"]
+    # stopped before anything was found: no dialog, as before
+    assert out["first"]["shown"] == [] and out["first"]["messages"] == []
+    # not stopped: no note
+    [whole] = out["never"]["shown"]
+    assert not any(g.STOPPED_EARLY in text for text in whole["labels"]) and whole["rows"] > 2
+
+
 def test_resolve_ner_passes_download_progress_and_cancel(monkeypatch, real_ner_path):
     calls = []
     monkeypatch.setattr(ner_names, "runtime_available", lambda: True)

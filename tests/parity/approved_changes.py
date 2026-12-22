@@ -7475,6 +7475,61 @@ _NER_ONLY_SETTINGS_SCHEMA_DATA = [
     ),
 ]
 
+# 2026-12-22 Check glossary names in existing output: Stop keeps the names found and the review says the check
+# was stopped early (glossary_name_check.STOPPED_EARLY), as Flet and the Rust app do. The real diff.
+_NAME_CHECK_STOPPED_QA_SCANNER_GUI = [
+    (
+        '        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n'
+        '        so the window keeps responding. Returns the ``FolderReview`` list; None when cancelled."""\n'
+        '        import glossary_name_check as name_check\n',
+        '        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n'
+        '        so the window keeps responding. Returns the ``FolderReview`` list; after a Stop, the folders it\n'
+        '        did not finish are ``stopped``."""\n'
+        '        import glossary_name_check as name_check\n',
+    ),
+    (
+        '                if cancelled():\n'
+        '                    break\n'
+        '                if len(folders) > 1:\n',
+        '                if cancelled():\n'
+        '                    reviews.append(name_check.FolderReview(folder=folder, stopped=True))\n'
+        '                    continue\n'
+        '                if len(folders) > 1:\n',
+    ),
+    (
+        '        return run_with_progress(parent, title, work, text="Checking glossary names...", on_tick=flush_logs,\n'
+        '                                 thread_name="GlossaryNameReview")\n'
+        '\n',
+        '        return run_with_progress(parent, title, work, text="Checking glossary names...", on_tick=flush_logs,\n'
+        '                                 thread_name="GlossaryNameReview", partial=True)\n'
+        '\n',
+    ),
+    (
+        '        if not any(r.chapters for r in reviews):\n'
+        '            lines = [r.problem or name_check.ALL_MATCH for r in reviews]\n'
+        '            if len(reviews) > 1:\n',
+        '        if not any(r.chapters for r in reviews):\n'
+        '            if any(r.stopped for r in reviews):\n'
+        '                return  # stopped with nothing to review yet\n'
+        '            lines = [r.nothing_text for r in reviews]\n'
+        '            if len(reviews) > 1:\n',
+    ),
+    (
+        '            else:\n'
+        '                text = _html.escape(folder_review.problem or name_check.ALL_MATCH)\n'
+        '                label = f"{os.path.basename(folder_review.folder)} — {\'not checked\' if folder_review.problem else \'all match\'}"\n'
+        '            intro = QLabel(text)\n',
+        '            else:\n'
+        '                text = _html.escape(folder_review.nothing_text)\n'
+        '                label = (f"{os.path.basename(folder_review.folder)} — "\n'
+        '                         f"{\'not checked\' if folder_review.problem else \'nothing found\' if folder_review.stopped else \'all match\'}")\n'
+        '            if folder_review.stopped:\n'
+        '                text = f"<b style=\'color:#f0ad4e\'>{_html.escape(name_check.STOPPED_EARLY)}</b><br>{text}"\n'
+        '                label += ", stopped early"\n'
+        '            intro = QLabel(text)\n',
+    ),
+]
+
 
 APPROVED = (
     {
@@ -9466,6 +9521,13 @@ APPROVED = (
             "src/scan_html_folder.py": _NER_ONLY_SCAN_HTML_FOLDER,
             "src/settings_schema_data.py": _NER_ONLY_SETTINGS_SCHEMA_DATA,
         },
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "Check glossary names in existing output: the progress window's Cancel is Stop, a stop shows the names "
+                "found until then, and the review says the check was stopped early, as Flet and the Rust app do",
+        "source": {"src/QA_Scanner_GUI.py": _NAME_CHECK_STOPPED_QA_SCANNER_GUI},
         "values": {},
     },
 )
