@@ -3,7 +3,7 @@ Progress Manager. What they do is ``video_subtitle_job``."""
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
@@ -15,6 +15,7 @@ import video_subtitle_job as job
 from hf_search_dialog import DIALOG_STYLE
 from ollama_settings_dialog import _styled_checkbox
 from qt_widget_helpers import CONTEXT_MENU_STYLE, CheckmarkDelegate, dialog_button, style_combo
+from subtitle_style_dialog import StyleRow
 
 _RADIO_STYLE = """
     QRadioButton { color: white; spacing: 6px; padding: 2px 0px; }
@@ -34,6 +35,9 @@ def install(window: Any, on_ui_thread: Callable[..., Any]) -> None:
     def save(changed: dict) -> None:
         window.config.update(changed)
         window.save_config(show_message=False)
+        refresh = getattr(window, "_refresh_subtitles_section", None)   # Other Settings > Subtitles, when it was opened
+        if refresh is not None:
+            refresh()
 
     window._video_question = on_ui_thread(lambda question: ask(window, question), None)
     window._video_answers = on_ui_thread(save, None)
@@ -65,6 +69,12 @@ class _Question(QDialog):
         label.setWordWrap(True)
         label.setStyleSheet(_HEADING)
         self.box.addWidget(label)
+
+    @staticmethod
+    def hint(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setStyleSheet("color: #9aa0a6;")
+        return label
 
     def radios(self, rows: Any, selected: Any) -> QButtonGroup:
         """One radio button per ``(value, text)``; a None value is shown but can't be picked."""
@@ -100,6 +110,67 @@ class _Question(QDialog):
         row.addWidget(self.ok)
         row.addWidget(cancel)
         self.box.addLayout(row)
+
+
+class LanguageList(QTreeWidget):
+    """The output languages to tick and drag into order."""
+
+    def __init__(self, languages: Sequence[Tuple[str, bool]]):
+        super().__init__()
+        self.setColumnCount(2)
+        self.setHeaderHidden(True)
+        self.setRootIsDecorated(False)
+        self.setToolTip(ss.LANGUAGES_TIP)
+        self.setItemDelegateForColumn(0, CheckmarkDelegate(self))
+        self.setColumnWidth(0, 30)
+        self.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setMinimumHeight(190)
+        for name, ticked in languages:
+            item = QTreeWidgetItem(["", name])
+            item.setFlags((item.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsDropEnabled)   # moved, never nested
+            item.setCheckState(0, Qt.Checked if ticked else Qt.Unchecked)
+            self.addTopLevelItem(item)
+        self.itemClicked.connect(
+            lambda item, column: column and item.setCheckState(
+                0, Qt.Unchecked if item.checkState(0) == Qt.Checked else Qt.Checked))
+
+    def ticked(self) -> List[str]:
+        items = (self.topLevelItem(row) for row in range(self.topLevelItemCount()))
+        return [item.text(1) for item in items if item.checkState(0) == Qt.Checked]
+
+
+class LanguagesDialog(_Question):
+    """The output languages in the settings."""
+
+    def __init__(self, config: dict, window: Any = None):
+        super().__init__(ss.LANGUAGES_TEXT.rstrip(":"), window)
+        self.setMinimumWidth(360)
+        self.config = config
+        self.languages = LanguageList(ss.language_choices(ss.load(config).languages))
+        self.languages.setMinimumHeight(320)
+        self.box.addWidget(self.languages, 1)
+        self.box.addWidget(self.hint(ss.LANGUAGES_TIP))
+        row = QHBoxLayout()
+        row.addStretch()
+        self.ok, cancel = dialog_button("💾 Save", "save"), dialog_button("Cancel", "close")
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(self.ok)
+        row.addWidget(cancel)
+        self.box.addLayout(row)
+
+    def answer(self) -> List[str]:
+        return ss.kept_languages(self.config, self.languages.ticked())
+
+
+def pick_languages(window: Any, config: dict) -> Optional[List[str]]:
+    dialog = LanguagesDialog(config, window)
+    try:
+        return dialog.answer() if dialog.exec() == QDialog.Accepted else None
+    finally:
+        dialog.deleteLater()
 
 
 class SourceDialog(_Question):
@@ -151,28 +222,12 @@ class OptionsDialog(_Question):
         self.heading(ss.OUTPUT_TEXT, 10 if question.transcribe else 0)
         self.outputs = self.radios(ss.OUTPUT_MODES, question.output_mode)
         self.heading(ss.LANGUAGES_TEXT, 10)
-        self.languages = QTreeWidget()
-        self.languages.setColumnCount(2)
-        self.languages.setHeaderHidden(True)
-        self.languages.setRootIsDecorated(False)
-        self.languages.setToolTip(ss.LANGUAGES_TIP)
-        self.languages.setItemDelegateForColumn(0, CheckmarkDelegate(self.languages))
-        self.languages.setColumnWidth(0, 30)
-        self.languages.header().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.languages.setDragDropMode(QAbstractItemView.InternalMove)
-        self.languages.setMinimumHeight(190)
-        for name, ticked in question.languages:
-            item = QTreeWidgetItem(["", name])
-            item.setFlags((item.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsDropEnabled)   # moved, never nested
-            item.setCheckState(0, Qt.Checked if ticked else Qt.Unchecked)
-            self.languages.addTopLevelItem(item)
-        self.languages.itemClicked.connect(
-            lambda item, column: column and item.setCheckState(
-                0, Qt.Unchecked if item.checkState(0) == Qt.Checked else Qt.Checked))
+        self.languages = LanguageList(question.languages)
         self.box.addWidget(self.languages, 1)
-        tip = QLabel(ss.LANGUAGES_TIP)
-        tip.setStyleSheet("color: #9aa0a6;")
-        self.box.addWidget(tip)
+        self.box.addWidget(self.hint(ss.LANGUAGES_TIP))
+        self.box.addSpacing(6)
+        self.style_row = StyleRow(question.style, question.output_format, owner=self)
+        self.box.addWidget(self.style_row)
         self.warning = QLabel("")
         self.warning.setWordWrap(True)
         self.warning.setStyleSheet("color: #f07070;")
@@ -190,8 +245,7 @@ class OptionsDialog(_Question):
                 button.setText(text.replace("&", "&&"))
 
     def ticked(self) -> list:
-        items = (self.languages.topLevelItem(row) for row in range(self.languages.topLevelItemCount()))
-        return [item.text(1) for item in items if item.checkState(0) == Qt.Checked]
+        return self.languages.ticked()
 
     def accept(self) -> None:
         import transcription_core
@@ -207,7 +261,8 @@ class OptionsDialog(_Question):
         return ss.OptionsAnswer(
             backend=self.backends.checkedButton().choice if self.backends else self.question.backend,
             audio_language=self.audio.currentData() if self.audio else self.question.audio_language,
-            output_mode=self.outputs.checkedButton().choice, languages=self.ticked(), dont_ask=self.dont_ask.isChecked())
+            output_mode=self.outputs.checkedButton().choice, languages=self.ticked(), dont_ask=self.dont_ask.isChecked(),
+            style=self.style_row.style_values if self.style_row.style_values != self.question.style else {})
 
 
 # ---- the Progress Manager -----------------------------------------------------------------------------------------
@@ -318,7 +373,8 @@ class VideoPage(QWidget):
         from qt_widget_helpers import run_with_progress
 
         self._do(lambda: run_with_progress(
-            self.dialog, "Video", lambda _state, cancelled: job.write_output(self.folder, cancelled, self.owner.append_log),
+            self.dialog, "Video", lambda _state, cancelled: job.write_output(
+                self.folder, cancelled, self.owner.append_log, config=self.owner.config),
             text="Writing the video with its translated subtitles...", thread_name="VideoOutput"))
 
     def file_of(self, row: dict) -> str:

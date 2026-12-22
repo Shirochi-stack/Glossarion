@@ -160,7 +160,7 @@ class SettingsFeature:
 
             navigate = getattr(app, "navigate_to", None)
             video_questions.install(
-                lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None), store=feature.store,
+                lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None), store=feature.store, ctx=feature.ctx,
                 open_keys=(lambda: navigate("settings.keys.pool", {"pool": "transcription"})) if navigate else None)
         except Exception:
             log.exception("registering the video questions failed")

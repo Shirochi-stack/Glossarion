@@ -1,16 +1,17 @@
 // The two questions a run asks about its videos (engine video_job.rs; PySide6 video_subtitle_dialogs.py): what to
 // translate of a video that has subtitles, and how to transcribe, what to make and into which languages. The run
 // waits for the answer; closing a question stops it.
-import { useEffect, useRef, useState } from "react";
-import { GripVertical } from "lucide-react";
+import { useEffect, useState } from "react";
 import { SelectDropdown } from "../../components/controls";
-import { Modal } from "../../components/Modal";
+import { Modal, useEscape } from "../../components/Modal";
 import type { VideoOptionsQuestion, VideoSourceQuestion } from "../../lib/api";
+import { styleSettings } from "../../lib/subtitleStyle";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { KeyPoolsPanel } from "../tools/KeyPoolsPanel";
+import { LanguageList } from "./LanguageList";
+import { PANEL, StyleRow } from "./SubtitleStyle";
 
-const panel = "rounded-[12px] border border-[var(--hairline-strong)] bg-popover shadow-[var(--shadow)]";
 const options = (pairs: Array<[string, string]>) => pairs.map(([value, label]) => ({ value, label }));
 
 export function VideoQuestions() {
@@ -50,14 +51,10 @@ function Dialog({ title, text, dontAsk, onOk, onClose, error, children }: {
   onOk: (dontAsk: boolean) => void; onClose: () => void; children: React.ReactNode;
 }) {
   const [remember, setRemember] = useState(false);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscape(title, onClose);
   return (
     // a click beside it would stop the run: only Cancel, Escape and an answer close it
-    <Modal onClose={() => {}} label={title} maxWidth={560} className={panel}>
+    <Modal onClose={() => {}} label={title} maxWidth={560} className={PANEL}>
       <div className="px-5 pt-5">
         <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
         {text && <p className="mt-1.5 text-[13px] leading-relaxed text-muted">{text}</p>}
@@ -165,21 +162,11 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
   const [audio, setAudio] = useState(question.audio_language);
   const [mode, setMode] = useState(question.output_mode);
   const [languages, setLanguages] = useState(question.languages);
+  const [style, setStyle] = useState(() => styleSettings(question.style));
   const [keysOpen, setKeysOpen] = useState(false);
-  const dragged = useRef("");
   const picked = languages.filter(([, on]) => on).map(([name]) => name);
   const noEntry = question.transcribe && backend === "api" && !apiEntry;
 
-  // `name` takes the place of `other` (drag events can come faster than the list is drawn again)
-  const move = (name: string, other: string | undefined) =>
-    setLanguages((rows) => {
-      const from = rows.findIndex((r) => r[0] === name);
-      const to = rows.findIndex((r) => r[0] === other);
-      if (from < 0 || to < 0 || from === to) return rows;
-      const next = [...rows];
-      next.splice(to, 0, ...next.splice(from, 1));
-      return next;
-    });
   const closeKeys = async () => {
     setKeysOpen(false);
     await useSettings.getState().flushNow();
@@ -191,6 +178,7 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
       })
       .catch(() => {});
   };
+  useEscape(question.keys, () => void closeKeys(), keysOpen);
 
   return (
     <>
@@ -198,8 +186,8 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
         title={question.title}
         dontAsk={question.dont_ask}
         error={!picked.length ? question.no_language : noEntry ? question.no_api_entry : ""}
-        onClose={() => (keysOpen ? void closeKeys() : onAnswer(null))}
-        onOk={(dont_ask) => onAnswer({ backend, audio_language: audio, output_mode: mode, languages: picked, dont_ask })}
+        onClose={() => onAnswer(null)}
+        onOk={(dont_ask) => onAnswer({ backend, audio_language: audio, output_mode: mode, languages: picked, style, dont_ask })}
       >
         {question.transcribe && (
           <section>
@@ -238,45 +226,12 @@ function OptionsDialog({ question, onAnswer }: { question: VideoOptionsQuestion;
         </section>
         <section>
           <div className="mb-1 font-medium">{question.languages_text}</div>
-          <ul aria-label={question.languages_text} className="max-h-56 overflow-y-auto rounded-[8px] border border-hairline bg-field py-1">
-            {languages.map(([name, on], i) => (
-              <li
-                key={name}
-                draggable
-                title={question.languages_tip}
-                onDragStart={(e) => {
-                  dragged.current = name;
-                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  move(dragged.current, name);
-                }}
-                onDragEnd={() => (dragged.current = "")}
-                onKeyDown={(e) => {
-                  if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
-                  e.preventDefault();
-                  move(name, languages[i + (e.key === "ArrowUp" ? -1 : 1)]?.[0]);
-                }}
-                className="flex items-center gap-2 px-2.5 py-1 hover:bg-card-hover"
-              >
-                <GripVertical size={13} className="shrink-0 cursor-grab text-muted" />
-                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={on}
-                    onChange={() => setLanguages(languages.map((row, n) => (n === i ? [row[0], !row[1]] : row)))}
-                    className="h-3.5 w-3.5 accent-[var(--accent)]"
-                  />
-                  <span className="truncate">{name}</span>
-                </label>
-              </li>
-            ))}
-          </ul>
+          <LanguageList label={question.languages_text} tip={question.languages_tip} rows={languages} onChange={setLanguages} />
         </section>
+        <StyleRow settings={style} format={question.output_format} onChange={setStyle} />
       </Dialog>
       {keysOpen && (
-        <Modal onClose={() => void closeKeys()} label={question.keys} maxWidth={980} maxHeight={720} fill className={panel}>
+        <Modal onClose={() => void closeKeys()} label={question.keys} maxWidth={980} maxHeight={720} fill className={PANEL}>
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             <KeyPoolsPanel initialPool="transcription" />
           </div>

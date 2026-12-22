@@ -259,6 +259,9 @@ SECTION_DEFS = (
     ("other.tts_reasoning", "Text to Speech Reasoning", "other_settings",
      "A text model writes a speaking direction (emotion, tone, pace) for read-aloud voices that take one. "
      "The reader's toggle is the same switch."),
+    ("other.subtitles", "Subtitles", "other_settings",
+     "Video and audio files: what is translated, what is made and how the subtitles look. The questions of a run "
+     "change these too."),
     ("other.endpoints", "Custom API Endpoints", "other_settings", ""),
     ("other.debug", "Debug Controls", "other_settings", ""),
     ("other.output", "Output Settings", "other_settings", ""),
@@ -298,6 +301,7 @@ SITE_TO_SECTION = {
     "other.anti_duplicate": "other.anti_duplicate.core",
     "other.endpoints": "other.endpoints",
     "other.tts_reasoning": "other.tts_reasoning",
+    "other.subtitles": "other.subtitles",
     "other.debug": "other.debug",
     "other.output": "other.output",
     "other.danger": "other.danger",
@@ -332,6 +336,7 @@ GROUP_SECTIONS = {
 SECTION_PATTERNS = (
     (r"^(context_window_size)$", None),
     (r"^tts_reasoning_", "other.tts_reasoning"),
+    (r"^video_(subtitle|output)_", "other.subtitles"),
     (r"^qa_scanner_settings\.", "qa.settings"),
     (r"^ai_hunter_config\.", "qa.ai_hunter"),
     (r"^manga_settings\.", "manga.settings"),
@@ -742,6 +747,8 @@ CHOICES_OVERRIDES = {
     # tests/test_custom_image_references.py); a path of the user's own stays shown as custom
     "openai_endpoint_type": ("/chat/completions", "/images/generations", "/images/edits", "/v1/messages", "/v1/ocr",
                              "/{model_id}"),
+    # Other Settings › Subtitles (subtitle_style.FORMATS, pinned equal by tests/test_subtitle_style.py)
+    "video_subtitle_output_format": (("same", "Same as the subtitles"), ("srt", "SRT"), ("ass", "ASS"), ("vtt", "VTT")),
 }
 
 # U9: types the generator inferred from a text widget although the stored value is structured
@@ -892,6 +899,22 @@ LABEL_FIXES = {
 
 # U9: tooltips of desktop controls the generator saw no tooltip for (copied from the control). Display only.
 TOOLTIP_OVERRIDES = {
+    # Other Settings › Subtitles (subtitle_settings / subtitle_style texts; the languages and the style are buttons)
+    "video_subtitle_ask_again": (
+        "Off: a video uses the choices below without asking, and what \"Transcribe with\" in Transcription Keys says."),
+    "video_subtitle_source": "What a video's translation starts from: the subtitles it already has, or its speech.",
+    "video_subtitle_source_language": (
+        "The language spoken in the video, and the subtitle track to use when it has several."),
+    "video_subtitle_output_format": "The format of the translated subtitles, inside the video and as files.",
+    "video_output_languages": "The languages a video is translated into, in their order.",
+    "video_subtitle_style": (
+        "Font, colours, outline and position of the translated subtitles, as an ASS style. ASS keeps all of it; SRT "
+        "and VTT keep a part."),
+    "video_subtitle_override_styles": (
+        "ASS subtitles: every style of the file gets this look. Positions and effects written in the lines "
+        "stay. Off: ASS subtitles keep their own styles."),
+    "video_subtitle_font_file": (
+        "A .ttf, .otf or .ttc file. It is added to MKV videos, so the subtitles look the same on every player."),
     # Glossary Refinement › Description tracker: its entry-type dropdown and Custom types (taxonomy.json words)
     "glossary_description_tracker_mode": (
         "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
@@ -1067,6 +1090,18 @@ LABEL_OVERRIDES = {
     "interactive_images_skip_unspecified_art": "No pictures of characters with no appearance",
     # Other Settings › Custom API Endpoints: a combo built by qt_widget_helpers.fill_endpoint_type_combo
     "openai_endpoint_type": "Endpoint Type",
+    # Other Settings › Subtitles (texts of subtitle_settings / subtitle_style, pinned by tests/test_subtitle_style.py)
+    "video_subtitle_ask_again": "Ask how to translate videos when a run starts",
+    "video_subtitle_source": "Translate",
+    "video_subtitle_source_language": "Video language",
+    "video_output_mode": "Output",
+    "video_output_container": "Output container",
+    "video_subtitle_output_format": "Subtitle format",
+    "video_output_languages": "Translate into",
+    "video_subtitle_style": "Style",
+    "video_subtitle_style_mode": "Subtitle look",
+    "video_subtitle_override_styles": "Override styles",
+    "video_subtitle_font_file": "Subtitle font file",
 }
 
 

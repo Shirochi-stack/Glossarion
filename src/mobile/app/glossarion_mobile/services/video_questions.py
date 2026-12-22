@@ -28,9 +28,11 @@ class VideoQuestions(KoboldConfirm):
     refused = None
     about = "The video question"
 
-    def __init__(self, *, store: Any = None, open_keys: Optional[Callable[[], Any]] = None, **kwargs: Any) -> None:
+    def __init__(self, *, store: Any = None, open_keys: Optional[Callable[[], Any]] = None, ctx: Any = None,
+                 **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.store = store
+        self.ctx = ctx   # SettingsContext: the style editor
         self.open_keys = open_keys
         self.controls: dict = {}
 
@@ -170,6 +172,7 @@ class VideoQuestions(KoboldConfirm):
         import flet as ft
         import subtitle_settings as ss
         import transcription_core
+        from glossarion_mobile.ui.settings.subtitle_style_editor import LanguageList, StyleRow
 
         body: list = []
         backends = audio = None
@@ -187,53 +190,37 @@ class VideoQuestions(KoboldConfirm):
         modes = [value for value, _text in ss.OUTPUT_MODES]
         output = self._radios("video-output", [(text, True) for _value, text in ss.OUTPUT_MODES],
                               modes.index(question.output_mode))
-        languages = [ft.Checkbox(label=name, value=ticked, key=f"video-language-{name}")
-                     for name, ticked in question.languages]
-        # the list says which control is where: a drag moves both
-        listing = ft.ReorderableListView(
-            controls=[ft.Row([ft.Container(box, expand=True),
-                              ft.ReorderableDragHandle(content=ft.Icon(ft.Icons.DRAG_HANDLE),
-                                                       mouse_cursor=ft.MouseCursor.GRAB),
-                              ft.Container(width=16)], spacing=0,   # the scroll bar's place
-                             key=f"row-{box.key}") for box in languages],
-            show_default_drag_handles=False, height=210, key="video-languages")
-
-        def moved(e: Any) -> None:
-            old, new = int(e.old_index), int(e.new_index)
-            for items in (languages, listing.controls):
-                items.insert(max(0, min(new, len(items) - 1)), items.pop(old))
-
-        listing.on_reorder = moved
-        self.controls["languages"] = listing
+        languages = LanguageList(question.languages, height=210)
+        self.controls["languages"] = languages.control
+        look = StyleRow(self.ctx, question.style, question.output_format)
+        self.controls["style"] = look
         dont_ask = self._dont_ask()
-        body += [self._heading(ss.OUTPUT_TEXT), output, self._heading(ss.LANGUAGES_TEXT), listing,
+        body += [self._heading(ss.OUTPUT_TEXT), output, self._heading(ss.LANGUAGES_TEXT), languages.control,
                  ft.Text(ss.LANGUAGES_TIP, theme_style=ft.TextThemeStyle.BODY_SMALL,
-                         color=ft.Colors.ON_SURFACE_VARIANT), dont_ask]
+                         color=ft.Colors.ON_SURFACE_VARIANT), look.control, dont_ask]
 
         def backend() -> str:
             return question.backends[int(backends.value)][0] if backends else question.backend
 
-        def ticked() -> list:
-            return [box.label for box in languages if box.value]
-
         def problem() -> str:
-            if not ticked():
+            if not languages.ticked():
                 return ss.NO_LANGUAGE
             return transcription_core.NO_API_KEYS if backends and backend() == "api" and not question.api_entry else ""
 
         return body, lambda: ss.OptionsAnswer(
             backend=backend(), audio_language=(audio.value if audio else question.audio_language) or "auto",
-            output_mode=modes[int(output.value)], languages=ticked(), dont_ask=bool(dont_ask.value)), problem
+            output_mode=modes[int(output.value)], languages=languages.ticked(), dont_ask=bool(dont_ask.value),
+            style=look.values if look.values != question.style else {}), problem
 
 
 def install(page: Callable[[], Any], loop: Callable[[], Any], store: Any = None,
-            open_keys: Optional[Callable[[], Any]] = None) -> Optional[VideoQuestions]:
+            open_keys: Optional[Callable[[], Any]] = None, ctx: Any = None) -> Optional[VideoQuestions]:
     """Register the questions with ``video_subtitle_job`` (None when the module is not in this build)."""
     try:
         import video_subtitle_job
     except Exception as exc:  # pragma: no cover - video_subtitle_job ships with the backend
         log.info("video_subtitle_job is not available: %s", exc)
         return None
-    questions = VideoQuestions(page=page, loop=loop, store=store, open_keys=open_keys)
+    questions = VideoQuestions(page=page, loop=loop, store=store, open_keys=open_keys, ctx=ctx)
     video_subtitle_job.set_question(questions, questions.save)
     return questions

@@ -641,18 +641,6 @@ export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string 
                 />
               </div>
             ))}
-            <label
-              className="flex w-full cursor-pointer items-center gap-2 text-fg"
-              title={"Off: a video uses the last answers without asking (the choices beside this one, and the last\noutput and languages picked in the questions)."}
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(config.video_subtitle_ask_again ?? true)}
-                onChange={(e) => setValue("video_subtitle_ask_again", e.target.checked)}
-                className="h-3.5 w-3.5 accent-[var(--accent)]"
-              />
-              Ask how to translate videos when a run starts
-            </label>
           </div>
         )}
 

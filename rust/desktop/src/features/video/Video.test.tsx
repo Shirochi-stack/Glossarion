@@ -24,7 +24,7 @@ const source: VideoSourceQuestion = {
   others_after: "when there is one, otherwise transcribe.",
   other_languages: [["auto", "any language"], ["ja", "Japanese"]],
   other_language: "ja",
-  dont_ask: "Don't ask again (change it in Transcription Keys)",
+  dont_ask: "Don't ask again (change it in Settings > Subtitles)",
 };
 
 const options: VideoOptionsQuestion = {
@@ -47,7 +47,9 @@ const options: VideoOptionsQuestion = {
   languages_tip: "Drag to change the order. The first one is the default track.",
   no_language: "Tick at least one language.",
   languages: [["English", true], ["Korean", false], ["French", false]],
-  dont_ask: "Don't ask again (change it in Transcription Keys)",
+  style: { video_subtitle_style_mode: "keep", video_subtitle_style: "", video_subtitle_override_styles: false, video_subtitle_font_file: "" },
+  output_format: "same",
+  dont_ask: "Don't ask again (change it in Settings > Subtitles)",
 };
 
 const waiting = (question: object) => ({ id: "j1", kind: "translate", state: "waiting", question }) as unknown as JobInfo;
@@ -111,9 +113,37 @@ describe("Video questions", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Back" }));
     await waitFor(() => expect(start.disabled).toBe(false));
     expect(screen.queryByText("Transcription Keys has no enabled API entry.")).toBeNull();
+    // the style of the subtitles, for this run and in the settings
+    expect(screen.getByText("the subtitles' own look")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Change…" }));
+    const editor = within(screen.getByRole("dialog", { name: "Subtitle style" }));
+    expect((editor.getByLabelText("Bold") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(editor.getByRole("button", { name: "Style" }));
+    fireEvent.click(screen.getByRole("option", { name: "Use my style" }));
+    fireEvent.click(editor.getByLabelText("Bold"));
+    fireEvent.change(editor.getByLabelText("Size"), { target: { value: "72" } });
+    fireEvent.change(editor.getByLabelText("Font"), { target: { value: "Noto " } });
+    fireEvent.change(editor.getByLabelText("Font"), { target: { value: "Noto Sans" } });
+    // Escape closes what is on top: the menu, then the editor, not the question of the run
+    fireEvent.click(editor.getByRole("button", { name: "Position" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("option")).toBeNull();
+    fireEvent.click(editor.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Change…" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Subtitle style" })).toBeNull();
+    expect(answerJob).not.toHaveBeenCalled();
+    expect(screen.getByText("Noto Sans 72, bold, #FFFFFF, outline 3")).toBeTruthy();
     fireEvent.click(start);
     expect(answerJob).toHaveBeenCalledWith("j1", {
       backend: "api", audio_language: "auto", output_mode: "files", languages: ["French", "English"], dont_ask: false,
+      style: {
+        video_subtitle_style_mode: "custom",
+        video_subtitle_style:
+          "Style: Default,Noto Sans,72,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,60,60,50,1",
+        video_subtitle_override_styles: false,
+        video_subtitle_font_file: "",
+      },
     });
   });
 

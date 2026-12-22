@@ -134,6 +134,7 @@ class FakeMedia(vm.MediaBackend):
     def mux(self, info, tracks, out, container="same", fonts=(), cancel=None):
         rows = [[track.language, Path(track.path).read_text("utf-8")] for track in tracks]
         Path(out).write_text(json.dumps(rows, ensure_ascii=False), "utf-8")
+        self.fonts = list(fonts)
         return []
 
 
@@ -240,6 +241,64 @@ def test_the_output_step(media, tmp_path):
     assert vj.load_record(str(folder))["output"]["status"] == "pending"
     vj.write_output(str(folder), log=lambda line: None)
     assert vj.stage_rows(str(folder), vj.load_record(str(folder)))[-1]["text"] == "Files written"
+
+
+def test_the_style_and_the_format_of_the_output(media, tmp_path):
+    path, folder = video(tmp_path), tmp_path / "out"
+    font, lines = tmp_path / "mine.ttf", []
+    font.write_text("font")
+    config = {"video_subtitle_style_mode": "custom", "video_subtitle_style": "Style: Mine,Arial,70",
+              "video_subtitle_font_file": str(font)}
+    vj.begin(str(folder), path, ss.TRANSCRIBE, ss.load({}))
+    base = folder / "en/ep01.en.srt"
+    base.parent.mkdir()
+    base.write_text("1\n00:00:01,000 --> 00:00:03,000\nHello\n", "utf-8")
+    vj.change_record(str(folder), lambda r: r["languages"][0].update(status="done", base="en/ep01.en.srt"))
+
+    def write(changes):
+        lines.clear()
+        written = vj.write_output(str(folder), log=lines.append, config={**config, **changes})
+        tracks = json.loads(Path(written).read_text("utf-8")) if Path(written).is_file() else []
+        return sorted(p.name for p in folder.iterdir() if p.is_file() and p.stem.endswith(".en")), tracks
+
+    names, tracks = write({"video_subtitle_style_mode": "keep"})
+    assert names == ["ep01.en.srt"] and tracks[0][1] == base.read_text("utf-8") and vm.BACKENDS[0].fonts == []
+    names, tracks = write({})
+    assert names == ["ep01.en.ass"] and "Style: Default,Arial,70," in tracks[0][1]   # SRT holds no such style
+    assert vm.BACKENDS[0].fonts == [str(font)]
+    font.unlink()
+    write({})
+    assert vm.BACKENDS[0].fonts == [] and any("font file of the subtitle style is not there" in line for line in lines)
+    names, tracks = write({"video_subtitle_output_format": "vtt"})
+    assert names == ["ep01.en.vtt"] and tracks[0][1].startswith("WEBVTT")
+    # an edited file is kept until its text or the settings change
+    (folder / "ep01.en.vtt").write_text("edited", "utf-8")
+    assert write({"video_subtitle_output_format": "vtt"})[1][0][1] == "edited"
+    base.write_text("1\n00:00:01,000 --> 00:00:03,000\nBye\n", "utf-8")
+    assert "Bye" in write({"video_subtitle_output_format": "vtt"})[1][0][1]
+    names, _tracks = write({"video_output_mode": "files"})
+    assert names == ["ep01.en.ass"] and vj.load_record(str(folder))["output"]["status"] == "files written"
+    # a finished language only needs its own result: the file beside the video is made again from it
+    (folder / "en/translation_progress.json").write_text('{"chapters": {"1": {"status": "completed"}}}', "utf-8")
+    (folder / "ep01.en.ass").unlink()
+    assert vj._language_finished(str(folder), vj.load_record(str(folder))["languages"][0])
+
+
+@pytest.mark.parametrize("case", CASES["output_settings"], ids=range(len(CASES["output_settings"])))
+def test_other_output_settings_are_another_output(media, tmp_path, case):
+    path, folder = video(tmp_path), str(tmp_path / "out")
+    vj.begin(folder, path, ss.TRANSCRIBE, ss.load({}))
+    vj.change_record(folder, lambda r: r["output"].update(status="muxed", file="ep01.translated.mkv"))
+    output = vj.begin(folder, path, ss.TRANSCRIBE, ss.load(case["config"]))["output"]
+    assert (output["status"], output["file"]) == (case["status"], "ep01.translated.mkv")
+
+
+def test_the_languages_of_the_settings():
+    assert ss.languages_summary({"output_language": "Korean"}) == "the output language (Korean)"
+    assert ss.languages_summary({"video_output_languages": ["Korean", "English"]}) == "Korean, English"
+    assert ss.kept_languages({"output_language": "Korean"}, ["Korean"]) == []
+    assert ss.kept_languages({}, ["Korean", "English"]) == ["Korean", "English"]
+    assert ss.language_choices(["Korean"])[:2] == [("Korean", True), ("English", False)]
 
 
 @pytest.mark.parametrize("case", CASES["output_again"], ids=range(len(CASES["output_again"])))
@@ -405,7 +464,7 @@ def _drive(work):
         del owner._process_text_file
         found = {}
         for path in sorted((work / "outputs").glob("*/*.*")):
-            if path.suffix != ".json":
+            if path.suffix != ".json" and path.is_file():
                 found[path.relative_to(work / "outputs").as_posix()] = path.read_text("utf-8")
         results.append({"name": name, "result": result, "audio": server.audio - before[0],
                         "chats": server.chats[before[1]:], "files": found, "selected": list(owner.selected_files),
@@ -426,6 +485,11 @@ def _drive(work):
                         glossary_target_language="English")
     owner.auto_glossary_mode_var = "balanced"
     run("a glossary for French", names=None)
+    # the place of the German file is taken: the language failed, the run goes on
+    owner.config.update(video_output_languages=["German", "French"])
+    (work / "outputs/ep04/ep04.de.srt").mkdir()
+    run("a file that cannot be written", names=None)
+    results[-1]["records"] = vj.load_record(str(work / "outputs/ep04"))
     (work / "results.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
     os._exit(0)
 
@@ -438,7 +502,7 @@ def test_whole_runs(tmp_path):
     done = subprocess.run([sys.executable, __file__, str(work)], env=env, capture_output=True, encoding="utf-8",
                           errors="replace", timeout=600)
     assert (work / "results.json").exists(), (done.stdout + done.stderr)[-3000:]
-    failed, stopped, finished, idle, again, french = json.loads((work / "results.json").read_text("utf-8"))
+    failed, stopped, finished, idle, again, french, blocked = json.loads((work / "results.json").read_text("utf-8"))
     for run in (failed, stopped, finished, idle, again):   # the selection and the output mode are the user's again
         assert [Path(path).name for path in run["selected"]] == ["ep01.mkv", "ep02.mp4"] and run["mode"] == "vision"
 
@@ -471,6 +535,10 @@ def test_whole_runs(tmp_path):
     assert french["result"] is True and "ep04/ep04.fr.srt" in french["files"]
     glossary, *_rest = french["chats"]
     assert "raw_name" in glossary[0] and "French" in glossary[0] and "English" not in glossary[0]
+
+    german, french = blocked["records"]["languages"]
+    assert blocked["result"] is False and (german["status"], french["status"]) == ("failed", "done")
+    assert "ep04.de.srt" in german["error"] and any(line.startswith("❌ German: ") for line in blocked["logs"])
 
 
 if __name__ == "__main__":

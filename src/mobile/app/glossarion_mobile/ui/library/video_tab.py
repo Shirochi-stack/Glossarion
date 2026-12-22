@@ -188,4 +188,6 @@ class VideoTab(ChaptersTab):
     async def make_output(self) -> bool:
         import video_subtitle_job
 
-        return await self._do(lambda: video_subtitle_job.write_output(self._workspace(), log=log.info))
+        service = self.page.service
+        return await self._do(lambda: video_subtitle_job.write_output(
+            self._workspace(), log=log.info, config=service.config_snapshot()))

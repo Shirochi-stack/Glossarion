@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 import threading
@@ -62,6 +63,9 @@ class Page:
         dialog.open = True
         self.shown.append(dialog)
 
+    def asked(self):
+        return [dialog for dialog in self.shown if dialog.key == "video-question"]
+
     def update(self, *_a):
         pass
 
@@ -81,6 +85,7 @@ class Store:
 def test_a_run_asks_both_questions_from_its_thread():
     import transcription_core
     from glossarion_mobile.services import video_questions
+    from glossarion_mobile.ui.settings.context import SettingsContext
 
     info = vm.MediaInfo(path="C:/v/ep01.mkv", streams=[
         vm.Stream(index=0, position=0, kind="audio", codec="aac", language="ja", title="", flags=()),
@@ -97,14 +102,15 @@ def test_a_run_asks_both_questions_from_its_thread():
             store.values[transcription_core.KEYS] = [{"model": "groq/whisper-large-v3"}]
             loop.call_later(0.5, setattr, page, "route", "/")
 
-        questions = video_questions.install(lambda: page, lambda: loop, store=store, open_keys=keys_page)
+        questions = video_questions.install(lambda: page, lambda: loop, store=store, open_keys=keys_page,
+                                            ctx=SettingsContext(page=page, store=store, schema=None))
         questions.timeout = 10
         controls, answers = questions.controls, []
 
         async def next_dialog(count):
-            while len(page.shown) < count or not page.shown[-1].open:
+            while len(page.asked()) < count or not page.asked()[-1].open:
                 await asyncio.sleep(0.01)
-            return page.shown[-1]
+            return page.asked()[-1]
 
         try:
             worker = threading.Thread(target=lambda: answers.append(vj.ask({"output_language": "English"}, [(info, [])] * 2)))
@@ -133,12 +139,17 @@ def test_a_run_asks_both_questions_from_its_thread():
             await next_dialog(3)
             assert len(opened) == 1 and controls["api"].label.endswith("groq/whisper-large-v3")
             controls["video-output"].value, controls["dont_ask"].value = "1", True
+            editor = controls["style"].change()      # the style editor opens over the question
+            editor.mode.value, editor.fields["size"].value = "custom", "72"
+            editor.mode.on_select(None)
+            assert editor.save() and controls["style"].text.value == "Arial 72, #FFFFFF, outline 3"
             controls["proceed"]()
             await asyncio.to_thread(worker.join, 5)
             settings, choices, changed = answers[0]
             assert choices == [ss.TRANSCRIBE, ss.SourceChoice("track", 1)]
             assert settings.languages == [boxes[1].label, "English"] and settings.backend == "api"
             assert changed["video_output_mode"] == "files" and changed["video_subtitle_ask_again"] is False
+            assert settings.style_mode == "custom" and changed["video_subtitle_style"] == settings.style != ""
             vj._question[1](changed)
             await asyncio.sleep(0.05)
             assert store.values["video_output_languages"] == settings.languages
@@ -161,6 +172,97 @@ def test_a_run_asks_both_questions_from_its_thread():
             assert answers[2][2]["video_subtitle_source_language"] == "ja"
         finally:
             vj.set_question(None)
+
+    asyncio.run(scenario())
+
+
+def _settings_tests():
+    spec = importlib.util.spec_from_file_location("_glossarion_settings_helpers_video",
+                                                  Path(__file__).with_name("test_mobile_settings.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@needs_flet
+def test_the_subtitles_section_and_its_style_editor(tmp_path):
+    import subtitle_style as st
+    from glossarion_mobile.ui.settings import tiles
+    from glossarion_mobile.ui.settings.model import FOLDED_KEYS
+    from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+    from glossarion_mobile.ui.settings.section_page import SectionPage
+
+    helpers = _settings_tests()
+
+    async def scenario():
+        _conn, session = helpers._fake_session("android")
+        schema = SchemaAccess()
+        section = schema.section("other.subtitles")
+        assert section.title == ss.SECTION_TITLE and section.group == "Translation"
+        assert set(section.keys) == {f"video_subtitle_{name}" for name in (
+            "ask_again", "source", "source_language", "output_format", "style", "style_mode", "override_styles",
+            "font_file")} | {"video_output_mode", "video_output_container", "video_output_languages"}
+        store = helpers._memory_store(tmp_path, schema=schema)
+        ctx = helpers._ctx(store, schema, session.page)
+        screen = SectionPage(helpers._match("/settings/s/other.subtitles#video_subtitle_font_file"), ctx)
+        session.page.views[0].controls.append(screen.get_body())
+        session.page.update()
+        assert screen.focus_target == "video_subtitle_style"   # the search finds the editor's settings on its tile
+        assert screen.keys[0] == "video_subtitle_ask_again" and screen.keys[-1] == "video_subtitle_style"
+        assert not set(screen.keys) & set(FOLDED_KEYS)
+        shown = screen.tiles
+        assert isinstance(shown["video_subtitle_ask_again"], tiles.SwitchTile)
+        # the container: "Same as input" warns about MP4 while a video is made
+        container = shown["video_output_container"]
+
+        def warned():
+            container.refresh()
+            return any(getattr(badge, "key", "") == "mp4-style-warning" for badge in container.badges.controls)
+
+        assert warned()
+        container.apply("mkv")
+        assert not warned()
+        # the languages: the main one alone is not saved
+        languages = shown["video_output_languages"]
+        assert "English" in languages.value_text.value
+        editor = languages.activate()
+        editor.languages.boxes[1].value = True
+        assert editor.save()
+        assert store.get("video_output_languages") == [box.label for box in editor.languages.boxes[:2]]
+        editor = languages.activate()
+        editor.languages.boxes[1].value = False
+        assert editor.save() and store.get("video_output_languages") == []
+        # the style
+        style = shown["video_subtitle_style"]
+        assert style.value_text.value.startswith(st.KEEP_SUMMARY)
+        store.set("video_subtitle_output_format", "srt")
+        editor = style.activate()
+        assert editor.fields["bold"].disabled      # "Keep the subtitles' own look"
+        editor.mode.value = "custom"
+        editor.mode.on_select(None)
+        assert not editor.fields["bold"].disabled and editor.fields["size"].disabled and editor.override.disabled
+        editor.close()
+        store.set("video_subtitle_output_format", "ass")
+        editor = style.activate()
+        text = json.loads((SRC_DIR.parent / "tests/fixtures/subtitle_style_cases.json").read_text("utf-8"))
+        path = tmp_path / "mine.ass"
+        path.write_text(text["texts"]["ass"], "utf-8")
+        await editor.use_style_file(str(path), "mine.ass")
+        rows = editor.chooser.content.content.controls[1:]
+        rows[1].on_click(None)
+        line = st.load_styles(str(path))[1][1]
+        assert editor.line == st.with_values(line, {}) and editor.mode.value == "custom"
+        picker = editor.pick_color("color")
+        picker.on_pick("#ff8800")
+        await editor.use_font_file(str(path), "mine.ass")
+        assert editor.error_text.value == st.ERR_FONT.format(name="mine.ass")
+        assert editor.save()
+        saved = store.get("video_subtitle_style")
+        assert st.editor_values(saved)["color"] == "#FF8800" and store.get("video_subtitle_style_mode") == "custom"
+        assert style.value_text.value == ss.style_summary(ss.style_values(ss.load(store.snapshot())))
+        assert style.reset() and not store.has("video_subtitle_style") and not store.has("video_subtitle_style_mode")
+        store._saver.close()
 
     asyncio.run(scenario())
 

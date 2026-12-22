@@ -122,6 +122,7 @@ SECTION_GROUPS = {
     "other.stored": "Advanced",
     # read-aloud's speaking directions: beside the Reader (its strip has the same switch)
     "other.tts_reasoning": "Reader & Library",
+    "other.subtitles": "Translation",
 }
 #: Sections whose one setting the Settings home shows directly in its group, with no page of their own
 #: (owner 2026-11-18: Debug Controls held only "Show debug buttons"). Search opens the home on that switch.
@@ -358,12 +359,15 @@ def _folded_keys() -> dict:
     return {**{key: STREAMING_KEY for key in STREAMING_WRITES}, "delay_max": "delay",
             "qa_scanner_settings.ai_truncation_api_call_delay_max": "qa_scanner_settings.ai_truncation_api_call_delay",
             "interactive_images_skip_range_max": "interactive_images_skip_range",
-            "interactive_images_gif_skip_range_max": "interactive_images_gif_skip_range"}
+            "interactive_images_gif_skip_range_max": "interactive_images_gif_skip_range",
+            # the subtitle style editor edits the four keys together
+            **{key: "video_subtitle_style" for key in (
+                "video_subtitle_style_mode", "video_subtitle_override_styles", "video_subtitle_font_file")}}
 
 
 #: Config keys a virtual control represents on mobile and that get no tile of their own (key -> virtual
 #: key): the Streaming switch stands for the four desktop streaming toggles and Enable thoughts; the API
-#: call delay tiles stand for their range max keys. They stay
+#: call delay tiles stand for their range max keys, the subtitle Style tile for all its editor's keys. They stay
 #: in their section's keys (counts, ``section_for_key``); ``SchemaAccess.specs_for`` leaves them out.
 FOLDED_KEYS: dict = _folded_keys()
 
@@ -380,6 +384,8 @@ def virtual_writes(key: str) -> tuple:
         from glossarion_mobile.state.setting_writes import STREAMING_WRITES
 
         return tuple(STREAMING_WRITES)
+    if key == "video_subtitle_style":
+        return (key, *(name for name, tile in FOLDED_KEYS.items() if tile == key))
     return (key,)
 
 
@@ -402,7 +408,7 @@ SECTION_TITLES = {
 #: Settings home order of the sections inside their groups (unlisted ones follow in schema order).
 SECTION_ORDER = (
     "translation_defaults", "direct_text.settings", "context_memory", "other.response", "other.processing",
-    "other.processing.extraction", "other.meta_data", "epub_output", "pdf", "other.image",
+    "other.processing.extraction", "other.meta_data", "epub_output", "pdf", "other.image", "other.subtitles",
     "main.model", "other.endpoints", "thinking", "provider_options", "keys.pools",
 )
 
@@ -774,6 +780,9 @@ def sub_heading(spec: Any) -> str:
 SECTION_LEAD_KEYS = {
     "other.processing": ("Input & output", ("deep_scan",)),
     "main.model": ("Model & API key", ("model", "api_key")),
+    "other.subtitles": ("Video & audio files", (
+        "video_subtitle_ask_again", "video_subtitle_source", "video_subtitle_source_language", "video_output_mode",
+        "video_output_container", "video_output_languages", "video_subtitle_output_format", "video_subtitle_style")),
 }
 
 

@@ -239,7 +239,7 @@ def setup_other_settings_methods(gui_instance):
         '_create_prompt_management_section', '_create_processing_options_section',
         '_create_image_translation_section', '_create_anti_duplicate_section',
         '_create_payload_cleanup_section', '_create_custom_api_endpoints_section', '_create_debug_controls_section',
-        '_create_tts_reasoning_section',
+        '_create_tts_reasoning_section', '_create_subtitles_section',
         '_auto_update_payload_summary',
         '_create_output_settings_section', '_create_danger_zone_section',
         # Helper methods
@@ -2083,6 +2083,7 @@ def open_other_settings(self, *args, show=True):
         ("image_translation", lambda: self._create_image_translation_section(container)),
         ("anti_duplicate", lambda: self._create_anti_duplicate_section(container)),
         ("tts_reasoning", lambda: self._create_tts_reasoning_section(container)),
+        ("subtitles", lambda: self._create_subtitles_section(container)),
         ("payloads", lambda: self._create_payload_cleanup_section(container)),
         ("custom_api_endpoints", lambda: self._create_custom_api_endpoints_section(container)),
         ("debug_controls", lambda: self._create_debug_controls_section(container)),
@@ -14107,11 +14108,11 @@ def _create_anti_duplicate_section(self, parent):
     # Store all tab frames for enable/disable
     self.anti_duplicate_tabs = [core_frame, bias_frame]
     
-    # Place the section at row 6, spanning both columns
+    # Place the section at row 7, spanning both columns
     try:
         grid = parent.layout()
         if grid:
-            grid.addWidget(section_box, 6, 0, 1, 2)
+            grid.addWidget(section_box, 7, 0, 1, 2)
     except Exception:
         # Fallback: just stack
         section_box.setParent(parent)
@@ -14487,12 +14488,171 @@ def _create_tts_reasoning_section(self, parent_frame):
     content_v.addWidget(self.tts_reasoning_voice_note_label)
     self.tts_reasoning_content.setVisible(self.tts_reasoning_enabled_checkbox.isChecked())   # no fade when built
 
-    # Row 5, above Anti-Duplicate Parameters (row 6), spanning both columns
+    # Row 5, above Subtitles (row 6), spanning both columns
     try:
         grid = parent_frame.layout()
         if grid:
             grid.addWidget(section_box, 5, 0, 1, 2)
     except Exception:
+        section_box.setParent(parent_frame)
+    return section_box
+
+
+def _create_subtitles_section(self, parent_frame):
+    """Subtitles: how video and audio files are translated (subtitle_settings). The two questions of a run write the
+    same settings, so ``self._refresh_subtitles_section`` shows them again after a run asked."""
+    from PySide6.QtWidgets import QGroupBox, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QComboBox, QWidget
+    import subtitle_settings
+    import subtitle_style
+    import video_media
+    from qt_widget_helpers import style_combo
+    from subtitle_style_dialog import StyleDialog, StyleRow
+    from video_subtitle_dialogs import pick_languages
+
+    section_box = QGroupBox(subtitle_settings.SECTION_TITLE)
+    section_v = QVBoxLayout(section_box)
+    section_v.setContentsMargins(8, 8, 8, 8)
+    section_v.setSpacing(6)
+    about = QLabel(subtitle_settings.SECTION_ABOUT)
+    about.setWordWrap(True)
+    about.setStyleSheet("color: gray; font-size: 9pt;")
+    section_v.addWidget(about)
+
+    self.video_subtitle_ask_again_checkbox = self._create_styled_checkbox(subtitle_settings.ASK_AGAIN_LABEL)
+    self.video_subtitle_ask_again_checkbox.setChecked(bool(self.config.get('video_subtitle_ask_again', True)))
+    self.video_subtitle_ask_again_checkbox.setToolTip(_wrapped_tooltip_html(subtitle_settings.ASK_AGAIN_TIP))
+    section_v.addWidget(self.video_subtitle_ask_again_checkbox)
+
+    grid = QGridLayout()
+    grid.setHorizontalSpacing(8)
+    grid.setVerticalSpacing(6)
+    grid.setColumnStretch(4, 1)
+    section_v.addLayout(grid)
+
+    grid.addWidget(QLabel(subtitle_settings.SOURCE_LABEL), 0, 0)
+    self.video_subtitle_source_combo = QComboBox()
+    for source, label in subtitle_settings.SOURCES:
+        self.video_subtitle_source_combo.addItem(label, source)
+    self.video_subtitle_source_combo.setToolTip(_wrapped_tooltip_html(subtitle_settings.SOURCE_TIP))
+    self.video_subtitle_source_combo.setCurrentIndex(
+        max(0, self.video_subtitle_source_combo.findData(self.config.get('video_subtitle_source', 'ask'))))
+    grid.addWidget(self.video_subtitle_source_combo, 0, 1)
+
+    grid.addWidget(QLabel(subtitle_settings.LANGUAGE_LABEL), 0, 2)
+    self.video_subtitle_source_language_combo = QComboBox()
+    for code, name in subtitle_settings.audio_languages():
+        self.video_subtitle_source_language_combo.addItem(name, code)
+    self.video_subtitle_source_language_combo.setToolTip(_wrapped_tooltip_html(subtitle_settings.LANGUAGE_TIP))
+    self.video_subtitle_source_language_combo.setCurrentIndex(max(0, self.video_subtitle_source_language_combo.findData(
+        self.config.get('video_subtitle_source_language', 'auto'))))
+    grid.addWidget(self.video_subtitle_source_language_combo, 0, 3)
+    keys_btn = _create_preview_pool_button(self, 'transcription', subtitle_settings.KEYS_BUTTON, parent=section_box)
+    grid.addWidget(keys_btn, 0, 4, Qt.AlignLeft)
+
+    grid.addWidget(QLabel(subtitle_settings.MODE_LABEL), 1, 0)
+    self.video_output_mode_combo = QComboBox()
+    for mode, label in subtitle_settings.OUTPUT_MODES:
+        self.video_output_mode_combo.addItem(label, mode)
+    self.video_output_mode_combo.setCurrentIndex(
+        max(0, self.video_output_mode_combo.findData(self.config.get('video_output_mode', 'mux'))))
+    grid.addWidget(self.video_output_mode_combo, 1, 1)
+
+    grid.addWidget(QLabel(subtitle_settings.CONTAINER_LABEL), 1, 2)
+    self.video_output_container_combo = QComboBox()
+    for container, label in subtitle_settings.CONTAINERS:
+        self.video_output_container_combo.addItem(label, container)
+    self.video_output_container_combo.setCurrentIndex(
+        max(0, self.video_output_container_combo.findData(self.config.get('video_output_container', 'same'))))
+    grid.addWidget(self.video_output_container_combo, 1, 3)
+    self.video_container_warning_label = QLabel("⚠️ " + video_media.MP4_STYLE_WARNING)
+    self.video_container_warning_label.setWordWrap(True)
+    self.video_container_warning_label.setStyleSheet("color: #e0a040; font-size: 9pt;")
+    grid.addWidget(self.video_container_warning_label, 2, 1, 1, 4)
+
+    grid.addWidget(QLabel(subtitle_settings.OUTPUT_LANGUAGES_LABEL), 3, 0)
+    languages_row = QWidget()
+    languages_h = QHBoxLayout(languages_row)
+    languages_h.setContentsMargins(0, 0, 0, 0)
+    self.video_output_languages_label = QLabel("")
+    self.video_output_languages_label.setWordWrap(True)
+    self.video_output_languages_label.setStyleSheet("color: #9ec7ec;")
+    languages_h.addWidget(self.video_output_languages_label, 1)
+
+    def _choose_languages():
+        languages = pick_languages(self, self.config)
+        if languages is not None:
+            self.config['video_output_languages'] = languages
+            self._refresh_subtitles_section()
+
+    self.video_output_languages_btn = StyleDialog._button(subtitle_settings.OUTPUT_LANGUAGES_BUTTON, _choose_languages)
+    languages_h.addWidget(self.video_output_languages_btn)
+    grid.addWidget(languages_row, 3, 1, 1, 3)
+
+    grid.addWidget(QLabel(subtitle_settings.FORMAT_LABEL), 4, 0)
+    self.video_subtitle_output_format_combo = QComboBox()
+    for output_format, label in subtitle_style.FORMATS:
+        self.video_subtitle_output_format_combo.addItem(label, output_format)
+    self.video_subtitle_output_format_combo.setToolTip(_wrapped_tooltip_html(subtitle_settings.FORMAT_TIP))
+    self.video_subtitle_output_format_combo.setCurrentIndex(max(0, self.video_subtitle_output_format_combo.findData(
+        self.config.get('video_subtitle_output_format', 'same'))))
+    grid.addWidget(self.video_subtitle_output_format_combo, 4, 1)
+
+    # the style editor: video_subtitle_style_mode, _style, _override_styles and _font_file
+    self.video_subtitle_style_row = StyleRow(
+        subtitle_settings.style_values(subtitle_settings.load(self.config)),
+        lambda: self.config.get('video_subtitle_output_format', 'same'), self.config.update, section_box)
+    grid.addWidget(self.video_subtitle_style_row, 4, 2, 1, 3)
+
+    combos = {
+        'video_subtitle_source': self.video_subtitle_source_combo,
+        'video_subtitle_source_language': self.video_subtitle_source_language_combo,
+        'video_output_mode': self.video_output_mode_combo,
+        'video_output_container': self.video_output_container_combo,
+        'video_subtitle_output_format': self.video_subtitle_output_format_combo,
+    }
+
+    def _refresh():
+        """Show the settings again (a question of a run changed them)."""
+        settings = subtitle_settings.load(self.config)
+        try:
+            shown = {'video_subtitle_source': settings.source, 'video_subtitle_source_language': settings.source_language,
+                     'video_output_mode': settings.output_mode, 'video_output_container': settings.container,
+                     'video_subtitle_output_format': settings.output_format}
+            for key, value in shown.items():
+                combo = combos[key]
+                combo.blockSignals(True)
+                combo.setCurrentIndex(max(0, combo.findData(value)))
+                combo.blockSignals(False)
+            self.video_subtitle_ask_again_checkbox.blockSignals(True)
+            self.video_subtitle_ask_again_checkbox.setChecked(settings.ask_again)
+            self.video_subtitle_ask_again_checkbox.blockSignals(False)
+            self.video_output_languages_label.setText(subtitle_settings.languages_summary(self.config))
+            self.video_container_warning_label.setVisible(settings.container == 'same' and settings.output_mode == 'mux')
+            self.video_subtitle_style_row.show_values(subtitle_settings.style_values(settings))
+        except RuntimeError:   # this dialog is gone
+            self._refresh_subtitles_section = lambda: None
+
+    self._refresh_subtitles_section = _refresh
+
+    def _save_combo(key):
+        self.config[key] = combos[key].currentData()
+        self._refresh_subtitles_section()
+
+    for key, combo in combos.items():
+        style_combo(combo)
+        combo.currentIndexChanged.connect(lambda _index, k=key: _save_combo(k))
+
+    def _on_ask_again(checked):
+        self.config['video_subtitle_ask_again'] = bool(checked)
+
+    self.video_subtitle_ask_again_checkbox.toggled.connect(_on_ask_again)
+    _refresh()
+
+    # Row 6, under Text to Speech Reasoning, spanning both columns
+    parent_grid = parent_frame.layout()
+    if parent_grid:
+        parent_grid.addWidget(section_box, 6, 0, 1, 2)
+    else:
         section_box.setParent(parent_frame)
     return section_box
 
@@ -14680,11 +14840,11 @@ def _create_payload_cleanup_section(self, parent_frame):
     open_row.addStretch()
     section_v.addLayout(open_row)
 
-    # Row 7, above Custom API Endpoints (row 8), spanning both columns
+    # Row 8, above Custom API Endpoints (row 9), spanning both columns
     try:
         grid = parent_frame.layout()
         if grid:
-            grid.addWidget(section_box, 7, 0, 1, 2)
+            grid.addWidget(section_box, 8, 0, 1, 2)
     except Exception:
         section_box.setParent(parent_frame)
 
@@ -15592,7 +15752,7 @@ def _create_custom_api_endpoints_section(self, parent_frame):
     try:
         grid = parent_frame.layout()
         if grid:
-            grid.addWidget(section_box, 8, 0, 1, 2)
+            grid.addWidget(section_box, 9, 0, 1, 2)
     except Exception:
         # Fallback: just stack
         section_box.setParent(parent_frame)

@@ -7,11 +7,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use glossarion_core::db::BookRecord;
 use glossarion_translator::runner::{JobInfo, PipelineOptions};
+use glossarion_translator::subtitle_style::{font_name, load_styles};
 use glossarion_translator::video_job::{backend_choices, first_api_entry, is_video_book};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
     router
@@ -20,6 +24,8 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/video/retranslate", post(retranslate))
         .route("/api/video/retranscribe", post(retranscribe))
         .route("/api/video/output", post(output))
+        .route("/api/video/style/load", post(load_style))
+        .route("/api/video/style/font", post(load_font))
 }
 
 /// `book`: the video's id, path or output folder, or one of its languages.
@@ -62,6 +68,25 @@ async fn retranscribe(State(st): State<AppState>, headers: HeaderMap, Json(q): J
 
 async fn output(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<BookRef>) -> Response {
     answer(&st, &headers, || Ok(json!(st.jobs.submit_video_output(&q.book)?)))
+}
+
+/// A file picked in the subtitle style editor.
+#[derive(Deserialize)]
+struct StyleFile {
+    path: PathBuf,
+}
+
+/// "Load ASS style": the styles of an .ass or .ssa file as `[name, style line]`.
+async fn load_style(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<StyleFile>) -> Response {
+    answer(&st, &headers, || Ok(json!({"styles": load_styles(&q.path)?})))
+}
+
+/// The name a font file has in a style, and the file itself for the preview.
+async fn load_font(State(st): State<AppState>, headers: HeaderMap, Json(q): Json<StyleFile>) -> Response {
+    answer(&st, &headers, || {
+        let font = font_name(&q.path)?;
+        Ok(json!({"font": font, "data": BASE64.encode(std::fs::read(&q.path)?)}))
+    })
 }
 
 /// The book of a video or audio file (not one of its languages).

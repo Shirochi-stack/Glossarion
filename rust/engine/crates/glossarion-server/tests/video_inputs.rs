@@ -315,6 +315,26 @@ async fn videos_are_translated_into_every_language() {
     assert!(calls(&mock).is_empty());
     assert_eq!(mock.parts.lock().unwrap().len(), 4);
 
+    // the output again with a style: MKV files keep all of it, and the font goes along
+    let style = tmp.path().join("mine.ass");
+    std::fs::write(&style, "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Mine,Noto Sans,20\n[Events]\n").unwrap();
+    let styles = c.post("/api/video/style/load", json!({"path": style})).await;
+    assert_eq!(styles["styles"][0][0], "Mine", "{styles}");
+    let line = styles["styles"][0][1].as_str().unwrap();
+    assert!(line.starts_with("Style: Mine,Noto Sans,75,"), "sized for 1080 lines: {line}");
+    let answer = c.post("/api/video/style/font", json!({"path": style})).await;
+    assert!(answer.to_string().contains("mine.ass is not a font file that can be read."), "{answer}");
+    let look = |mode: &str| json!({"video_subtitle_style_mode": mode, "video_subtitle_style": line, "video_subtitle_font_file": style});
+    let set = |values: Value| c.http.patch(format!("{}/api/config", c.base)).bearer_auth("t").json(&values).send();
+    set(look("custom")).await.unwrap();
+    let job = c.post("/api/video/output", json!({"book": id})).await;
+    assert_eq!(c.wait(job["id"].as_str().unwrap(), "").await["state"], "done");
+    assert!(std::fs::read_to_string(folder.join("ep01.en.ass")).unwrap().contains("Style: Default,Noto Sans,75,"));
+    assert!(!folder.join("ep01.en.srt").exists() && folder.join("en").join("ep01.en.srt").is_file());
+    let mux = std::fs::read_to_string(folder.join("ep01.translated.mkv")).unwrap();
+    assert!(mux.contains("ep01.en.ass") && mux.contains("mine.ass"), "{mux}");
+    set(look("keep")).await.unwrap();
+
     // a language that fails (its file can't be written) stops neither the next one nor the output
     std::fs::create_dir_all(folder2.join("ep02.fr.srt/in the way")).unwrap();
     assert_eq!(c.post("/api/video/retranslate", json!({"book": id2, "tag": "ko"})).await["ok"], true);

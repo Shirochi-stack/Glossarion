@@ -2022,6 +2022,12 @@ export class Api {
     this.request<{ ok: boolean }>("/api/video/retranslate", { method: "POST", body: JSON.stringify({ book, tag }) });
   retranscribeVideo = (book: string, parts: number[]) =>
     this.request<{ ok: boolean }>("/api/video/retranscribe", { method: "POST", body: JSON.stringify({ book, parts }) });
+  /** The styles of an .ass or .ssa file as `[name, style line]`. */
+  subtitleStyles = (path: string) =>
+    this.request<{ styles: Array<[string, string]> }>("/api/video/style/load", { method: "POST", body: JSON.stringify({ path }) });
+  /** The name a font file has in a style, and the file (base64) for the preview. */
+  subtitleFont = (path: string) =>
+    this.request<{ font: string; data: string }>("/api/video/style/font", { method: "POST", body: JSON.stringify({ path }) });
   videoOutput = (book: string) => this.request<JobInfo>("/api/video/output", { method: "POST", body: JSON.stringify({ book }) });
 
   logs = (params?: {
@@ -2329,6 +2335,9 @@ export interface VideoOptionsQuestion {
   languages_tip: string;
   no_language: string;
   languages: Array<[string, boolean]>;
+  /** The config keys of the style editor, and the format the style is for. */
+  style: Record<string, unknown>;
+  output_format: string;
   dont_ask: string;
 }
 

@@ -9,7 +9,8 @@ GUI-free; shared by PySide6 and Flet. Rust has the same job in ``glossarion-tran
   file loop see an ordinary subtitle. :meth:`VideoSubtitleMixin._process_video_source` runs ``_process_text_file``
   once per language and then :func:`write_output`.
 * **Folders.** ``<out>/<name>/source/<name>.srt`` (what is translated), ``<out>/<name>/<lang>/`` (that language's own
-  subtitle workspace), ``<out>/<name>/<name>.<lang>.srt`` and ``<out>/<name>/<name>.translated.mkv``.
+  subtitle workspace, with its result before the style and the output format are applied),
+  ``<out>/<name>/<name>.<lang>.srt`` (or ``.ass`` / ``.vtt``) and ``<out>/<name>/<name>.translated.mkv``.
 * **video_job.json** beside them records the source, each transcription part, each language and the output. A run
   continues from it, and the Progress Manager shows it.
 """
@@ -25,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import subtitle_settings
+import subtitle_style
 import transcription_core
 import video_media
 from app_paths import _atomic_json_write
@@ -49,6 +51,7 @@ ERR_PARTS = "{failed} of {total} audio parts could not be transcribed. Run again
 ERR_NOTHING_TO_USE = "{name} has no audio track and no subtitles that can be read as text."
 ERR_NO_RECORD = "This video has not been translated yet."
 ERR_NO_LANGUAGE_DONE = "No language is finished yet."
+ERR_NO_FONT = "The font file of the subtitle style is not there any more: {path}"
 ERR_SAME_FOLDER = "{name} would use the same output folder as another selected file ({other}); it is left out."
 
 
@@ -193,12 +196,19 @@ def begin(folder: str, video: str, choice: SourceChoice, settings: VideoSettings
                 languages.append({**known.get(tag, {"tag": tag, "status": "pending", "file": ""}), "name": name})
         record.update(version=1, video=os.path.abspath(video), file=identity, languages=languages)
         output = record.get("output") or {}
-        if (output.get("mode"), output.get("container"), list(known)) \
-                != (settings.output_mode, settings.container, [entry["tag"] for entry in languages]):
+        if list(known) != [entry["tag"] for entry in languages]:
             output = {"status": "pending", "file": output.get("file") or ""}
-        record["output"] = {**output, "mode": settings.output_mode, "container": settings.container}
+        record["output"] = _output_now(output, settings)
 
     return change_record(folder, change)
+
+
+def _output_now(output: dict, settings: VideoSettings) -> dict:
+    """The record's output with the settings of now; pending when they differ from those it was made with."""
+    wanted = settings.output()
+    if any(output.get(key) != value for key, value in wanted.items()):
+        output = {"status": "pending", "file": output.get("file") or ""}
+    return {**output, **wanted}
 
 
 # ---- the source subtitle ------------------------------------------------------------------------------------------
@@ -427,28 +437,74 @@ def lyrics_to_srt(text: str, extension: str) -> str:
     return transcription_core.to_srt(cues)
 
 
-def write_output(folder: str, cancel: Any = None, log: Callable[[str], Any] = print, info: Any = None) -> str:
+def _base_file(folder: str, entry: dict) -> str:
+    """A language's own result, before the style and the output format; "" when it is not there."""
+    path = os.path.join(folder, entry.get("base") or entry.get("file") or "?")
+    return path if os.path.isfile(path) else ""
+
+
+def publish_language(folder: str, tag: str) -> str:
+    """Write a finished language beside the video's others, in the output format and with the style. Returns the file.
+    One that was already made from the same text and settings is left alone (it may have been edited)."""
+    record = load_record(folder) or {}
+    entry, output = language_entry(record, tag) or {}, record.get("output") or {}
+    base = _base_file(folder, entry)
+    if not base:
+        raise video_media.MediaError(ERR_NO_LANGUAGE_DONE)
+    fmt = output.get("format") or "same"
+    style = subtitle_style.active_style(output.get("style_mode"), output.get("style"))
+    override = bool(output.get("override_styles"))
+    made = hashlib.sha256(json.dumps([_text_hash(base), fmt, style, override], ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+    path = os.path.join(folder, entry.get("file") or "?")
+    if entry.get("base") and entry.get("made") == made and os.path.isfile(path):
+        return path
+    from subtitle_processor import _decode_subtitle
+    text = before = _decode_subtitle(base)[0]
+    stem, extension = os.path.splitext(os.path.basename(base))
+    extension = extension.lower()
+    if extension in (".lrc", ".sbv") and (style or fmt != "same"):
+        text, extension = lyrics_to_srt(text, extension), ".srt"
+    text, extension = subtitle_style.convert(text, extension, fmt, style, override)
+    path = os.path.join(folder, stem + extension)
+    if text != before:
+        with open(path, "w", encoding="utf-8", newline="") as target:
+            target.write(text)
+    elif os.path.normcase(path) != os.path.normcase(base):
+        shutil.copyfile(base, path)
+    old = entry.get("file")
+    if entry.get("base") and old and old != os.path.basename(path):
+        _remove(os.path.join(folder, old))   # the file in the other format
+    change_record(folder, lambda r: language_entry(r, tag).update(file=os.path.basename(path), made=made))
+    return path
+
+
+def write_output(folder: str, cancel: Any = None, log: Callable[[str], Any] = print, info: Any = None,
+                 config: Optional[dict] = None) -> str:
     """The last step, from the record: the copy with the finished languages added as tracks, or only their files.
-    Returns what was written. Raises ``MediaError`` with the text to show."""
+    With ``config`` ("Make the output again") the output settings of now are used. Returns what was written. Raises
+    ``MediaError`` with the text to show."""
     record = load_record(folder)
     if record is None:
         raise video_media.MediaError(ERR_NO_RECORD)
+    if config is not None:
+        settings = subtitle_settings.load(config)
+        record = change_record(folder, lambda r: r.update(output=_output_now(r.get("output") or {}, settings)))
     done = [entry for entry in record.get("languages") or ()
-            if entry.get("status") == "done" and entry.get("file")
-            and os.path.isfile(os.path.join(folder, entry["file"]))]
+            if entry.get("status") == "done" and _base_file(folder, entry)]
     output = record.get("output") or {}
     converted: List[str] = []
     try:
         if not done:
             raise video_media.MediaError(ERR_NO_LANGUAGE_DONE)
+        files = [publish_language(folder, entry["tag"]) for entry in done]
         if output.get("mode") == "files":
             change_record(folder, lambda r: r["output"].update(status="files written", file="", error=""))
             log(f"✅ {len(done)} subtitle file(s) in {folder}")
             return folder
         info = info or video_media.probe(record["video"], cancel)
         tracks = []
-        for entry in done:
-            path = os.path.join(folder, entry["file"])
+        for entry, path in zip(done, files):
             extension = os.path.splitext(path)[1].lower()
             if extension in (".lrc", ".sbv"):
                 from subtitle_processor import _decode_subtitle
@@ -460,11 +516,16 @@ def write_output(folder: str, cancel: Any = None, log: Callable[[str], Any] = pr
             tracks.append(video_media.MuxTrack(path, entry["name"]))
         container = output.get("container") or "same"
         warning = video_media.style_warning(info, container)
-        if warning and any(track.path.lower().endswith((".ass", ".ssa")) for track in tracks):
+        styled = any(track.path.lower().endswith((".ass", ".ssa")) for track in tracks)
+        if warning and styled:
             log(f"⚠️ {warning}")
+        font = str(output.get("font_file") or "") if styled and output.get("style_mode") == "custom" else ""
+        if font and not os.path.isfile(font):
+            log(f"⚠️ {ERR_NO_FONT.format(path=font)}")
+            font = ""
         target = os.path.join(folder, video_media.output_name(info, container))
         log(f"🎬 Adding {len(tracks)} subtitle track(s) to {os.path.basename(target)}...")
-        video_media.mux(info, tracks, target, container, cancel=cancel, log=log)
+        video_media.mux(info, tracks, target, container, fonts=[font] if font else [], cancel=cancel, log=log)
         old = output.get("file")
         change_record(folder, lambda r: r["output"].update(status="muxed", file=os.path.basename(target), error=""))
         if old and old != os.path.basename(target):
@@ -665,7 +726,7 @@ def retranscribe_parts(folder: str, numbers: Iterable[int], config: dict, owner:
 
 def _language_finished(folder: str, entry: dict) -> bool:
     """Nothing is left to do for the language: its file is there and no batch waits for a translation."""
-    if entry.get("status") != "done" or not os.path.isfile(os.path.join(folder, entry.get("file") or "?")):
+    if entry.get("status") != "done" or not _base_file(folder, entry):
         return False
     try:
         with open(os.path.join(work_folder(folder, entry["tag"]), "translation_progress.json"), "r",
@@ -853,18 +914,19 @@ class VideoSubtitleMixin:
             if self._video_cancelled():
                 return False
             tag, name = entry["tag"], entry["name"]
-            work, final = work_folder(folder, tag), f"{stem}.{tag}{extension}"
+            work = work_folder(folder, tag)
+            final = os.path.join(work, f"{stem}.{tag}{extension}")
             if number == 0:
                 first_work = work
             if len(languages) > 1:
                 self.append_log(f"\n🌐 Language {number + 1}/{len(languages)}: {name}")
             if _language_finished(folder, entry):
-                self.append_log(f"⏭️ {name} is already translated: {final}")
+                self.append_log(f"⏭️ {name} is already translated: {entry.get('file')}")
                 continue
             translated = True
             change_record(folder, lambda r: language_entry(r, tag).update(status="in progress", error=""))
             self._subtitle_zip_output_groups[key] = {
-                "output_dir": folder, "output_path": os.path.join(folder, final), "work_dir": work}
+                "output_dir": folder, "output_path": final, "work_dir": work}
             self._video_language = {"name": name, "first": languages[0]["name"], "first_work": first_work,
                                     "source": source}
             result = False
@@ -874,14 +936,24 @@ class VideoSubtitleMixin:
                 self._video_language = None
                 self._subtitle_zip_output_groups.pop(key, None)
                 stopped = self._video_cancelled()
-                status = "done" if result and not stopped and os.path.isfile(os.path.join(folder, final)) \
+                status = "done" if result and not stopped and os.path.isfile(final) \
                     else "pending" if stopped else "failed"
-                change_record(folder, lambda r: language_entry(r, tag).update(status=status, file=final))
+                base = os.path.relpath(final, folder).replace(os.sep, "/")
+                change_record(folder, lambda r: language_entry(r, tag).update(status=status, base=base))
             if stopped:
                 return False
+            if status == "done":
+                try:
+                    self.append_log(f"📝 {name}: {publish_language(folder, tag)}")
+                except (OSError, video_media.MediaError) as exc:   # the file is open in a player
+                    status, error = "failed", str(exc)
+                    change_record(folder, lambda r: language_entry(r, tag).update(status="failed", error=error))
+                    self.append_log(f"❌ {name}: {exc}")
             complete = complete and status == "done"
-        written = (load_record(folder) or {}).get("output") or {}
-        if not translated and (written.get("status") == "files written" or written.get("status") == "muxed"
+        record = load_record(folder) or {}
+        written = record.get("output") or {}
+        files = all(os.path.isfile(os.path.join(folder, entry.get("file") or "?")) for entry in record["languages"])
+        if not translated and files and (written.get("status") == "files written" or written.get("status") == "muxed"
                                and os.path.isfile(os.path.join(folder, written.get("file") or "?"))):
             self.append_log(f"⏭️ The output is already there: {os.path.join(folder, written.get('file') or '')}")
             return True
@@ -889,7 +961,7 @@ class VideoSubtitleMixin:
             write_output(folder, self._video_cancelled, self.append_log, video["info"])
         except video_media.MediaCancelled:
             return False
-        except video_media.MediaError as exc:
+        except (video_media.MediaError, OSError) as exc:
             self.append_log(f"❌ {exc}")
             return False
         return complete

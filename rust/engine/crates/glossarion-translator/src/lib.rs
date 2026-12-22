@@ -59,6 +59,7 @@ pub mod runtime_data;
 pub mod script_ban;
 pub mod source_check;
 pub mod source_update;
+pub mod subtitle_style;
 pub mod torch_deps;
 pub mod transcription;
 pub mod video_job;

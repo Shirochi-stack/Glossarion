@@ -73,10 +73,11 @@ def test_the_source_dialog():
     assert dialog.others is None and dialog.answer().other_language == "ja"
 
 
-def test_the_options_dialog():
+def test_the_options_dialog(monkeypatch):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QDialog
 
+    import subtitle_style_dialog as sd
     import transcription_core
     import video_subtitle_dialogs as vd
 
@@ -101,8 +102,102 @@ def test_the_options_dialog():
     dialog.ok.click()
     assert dialog.result() == QDialog.Accepted
     assert dialog.answer() == ss.OptionsAnswer("api", "auto", "files", ["English"], False)
+    # the style editor's answer goes with the others
+    style = {"video_subtitle_style_mode": "custom", "video_subtitle_style": "Style: Default,Impact,72"}
+    monkeypatch.setattr(sd, "edit_style", lambda parent, values, output_format: {**values, **style})
+    dialog.style_row.button.click()
+    assert dialog.style_row.text.text() == "Impact 72, #FFFFFF, outline 3"
+    assert dialog.answer().style == {**ss.style_values(ss.load({})), **style}
     hidden = vd.OptionsDialog(ss.options_question({}, ss.load({}), False), owner)
     assert hidden.backends is None and hidden.answer().backend == "local"
+
+
+def test_the_style_editor(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+
+    import subtitle_style as st
+    import subtitle_style_dialog as sd
+
+    owner = window()
+    owner.setStyleSheet("QSpinBox { background: red; } QLabel { color: white; }")
+    dialog = sd.StyleDialog(ss.style_values(ss.load({})), "same", owner)
+    assert "SpinBox" not in dialog.styleSheet() and not dialog.form.isEnabled()
+    assert dialog.values() == ss.style_values(ss.load({}))
+    dialog.mode.setCurrentIndex(1)
+    assert dialog.form.isEnabled() and dialog.note.text() == st.NOTES["same"]
+    dialog.fields["size"].setValue(72)
+    dialog.fields["bold"].click()
+    dialog.fields["alignment"].setCurrentIndex(7)
+    dialog.override.click()
+    values = dialog.values()
+    shown = st.editor_values(values["video_subtitle_style"])
+    assert (shown["size"], shown["bold"], shown["alignment"]) == (72, True, 8)
+    assert values["video_subtitle_style_mode"] == "custom" and values["video_subtitle_override_styles"] is True
+    # "Load ASS style": a file with two styles asks which
+    styles = json.loads((ROOT / "tests/fixtures/subtitle_style_cases.json").read_text("utf-8"))["texts"]["ass"]
+    (tmp_path / "mine.ass").write_text(styles, "utf-8")
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a: (a[3][1], True))
+    dialog.use_style_file(str(tmp_path / "mine.ass"))
+    assert dialog.line == st.with_values(st.load_styles(str(tmp_path / "mine.ass"))[1][1], {})
+    said = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: said.append(text))
+    (tmp_path / "font.ttf").write_text("x")
+    dialog.use_font_file(str(tmp_path / "font.ttf"))
+    assert said == [st.ERR_FONT.format(name="font.ttf")] and not dialog.values()["video_subtitle_font_file"]
+    monkeypatch.setattr(st, "font_family", lambda path: "My Font")
+    dialog.use_font_file(str(tmp_path / "font.ttf"))
+    assert dialog.values()["video_subtitle_font_file"].endswith("font.ttf")
+    assert st.editor_values(dialog.line)["font"] == "My Font"
+    dialog.reset.click()
+    assert dialog.values()["video_subtitle_style"] == ""
+    dialog.preview.grab()
+    # what a format drops is grey
+    srt = sd.StyleDialog({**values}, "srt", owner)
+    assert srt.fields["bold"].isEnabled() and not srt.fields["size"].isEnabled() and not srt.override.isEnabled()
+
+
+def test_the_settings_section(monkeypatch):
+    import other_settings
+    import subtitle_style_dialog as sd
+    import video_subtitle_dialogs as vd
+
+    owner = window(output_language="English")
+    owner._create_styled_checkbox = types.MethodType(other_settings._create_styled_checkbox, owner)
+    monkeypatch.setattr(other_settings, "_create_preview_pool_button",
+                        lambda gui, pool, text, tooltip=None, parent=None: sd.StyleDialog._button(pool + text, lambda: None))
+    section = other_settings._create_subtitles_section(owner, owner)
+    config = owner.config
+    assert section.title() == ss.SECTION_TITLE and owner.video_subtitle_ask_again_checkbox.isChecked()
+    assert owner.video_output_languages_label.text() == "the output language (English)"
+    assert not owner.video_container_warning_label.isHidden()
+    owner.video_subtitle_ask_again_checkbox.click()
+    for combo, row in ((owner.video_subtitle_source_combo, 2), (owner.video_subtitle_source_language_combo, 1),
+                       (owner.video_output_container_combo, 1), (owner.video_subtitle_output_format_combo, 2)):
+        combo.setCurrentIndex(row)
+    assert config["video_subtitle_ask_again"] is False and config["video_subtitle_source"] == "transcribe"
+    assert config["video_subtitle_source_language"] == ss.audio_languages()[1][0]
+    assert config["video_output_container"] == "mkv" and owner.video_container_warning_label.isHidden()
+    monkeypatch.setattr(vd.LanguagesDialog, "exec", lambda dialog: (
+        dialog.languages.topLevelItem(1).setCheckState(0, _checked()), vd.QDialog.Accepted)[1])
+    owner.video_output_languages_btn.click()
+    assert len(config["video_output_languages"]) == 2
+    assert owner.video_output_languages_label.text() == ", ".join(config["video_output_languages"])
+    asked = []
+    monkeypatch.setattr(sd, "edit_style", lambda parent, values, output_format: (
+        asked.append(output_format), {**values, "video_subtitle_style_mode": "custom"})[1])
+    owner.video_subtitle_style_row.button.click()
+    assert asked == ["ass"] and config["video_subtitle_style_mode"] == "custom"
+    # a question's answers show here too
+    vd.install(owner, lambda function, _default: function)
+    vj._question[1]({"video_output_mode": "files", "video_subtitle_style_mode": "keep"})
+    assert owner.video_output_mode_combo.currentData() == "files"
+    assert owner.video_subtitle_style_row.text.text() == "the subtitles' own look"
+
+
+def _checked():
+    from PySide6.QtCore import Qt
+
+    return Qt.Checked
 
 
 def test_a_worker_asks_on_the_window_thread(monkeypatch):

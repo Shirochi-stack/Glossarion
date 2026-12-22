@@ -9,12 +9,14 @@
 //! * **Languages.** Each output language is a book of its own (`db::LANGUAGE_BOOK_MARK`), so its batches resume, are
 //!   checked and are retranslated like any subtitle's. The names' glossary is the video's; all languages share it.
 //! * **Folders.** `<out>/<name>/source/<name>.srt` (what is translated), `<out>/<name>/<lang>/` (that language's
-//!   workspace), `<out>/<name>/<name>.<lang>.srt` and `<out>/<name>/<name>.translated.mkv`.
+//!   workspace, with its result before the style and the output format are applied), `<out>/<name>/<name>.<lang>.srt`
+//!   (or `.ass` / `.vtt`) and `<out>/<name>/<name>.translated.mkv`.
 //! * **video_job.json** beside them records the source, each transcription part, each language and the output. A run
 //!   continues from it, and the Progress Manager shows it. The Python apps read and write the same file.
 
 use crate::events::EventBus;
 use crate::runner::{atomic_write, AnswerSlot, JobEngine, JobInfo, JobProgress, PipelineOptions};
+use crate::subtitle_style;
 use crate::transcription::{self, AudioRequest, Cue, Transcriber};
 use crate::video_media::{self, language_code, FfmpegTools, MediaInfo, MuxTrack, SubtitleSource};
 use anyhow::{anyhow, bail, Context, Result};
@@ -138,6 +140,11 @@ pub const OUTPUT_MODES: &[(&str, &str)] =
     &[("mux", "Video with translated subtitles added (no re-encode)"), ("files", "Subtitle files only")];
 pub const CONTAINERS: &[(&str, &str)] = &[("same", "Same as input"), ("mkv", "MKV")];
 
+const STYLE_MODE_KEY: &str = "video_subtitle_style_mode";
+const STYLE_KEY: &str = "video_subtitle_style";
+const OVERRIDE_KEY: &str = "video_subtitle_override_styles";
+const FONT_FILE_KEY: &str = "video_subtitle_font_file";
+
 /// The languages every app offers (`language_options.TARGET_LANGUAGES`).
 #[rustfmt::skip]
 pub const TARGET_LANGUAGES: &[&str] = &[
@@ -161,9 +168,39 @@ pub struct VideoSettings {
     pub container: String,
     pub languages: Vec<String>,
     pub ask_again: bool,
+    pub output_format: String,
+    pub style_mode: String,
+    pub style: String,
+    pub override_styles: bool,
+    pub font_file: String,
 }
 
 impl VideoSettings {
+    /// What decides how the output is made, as `video_job.json` keeps it.
+    fn output(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        for (key, value) in [
+            ("mode", json!(self.output_mode)),
+            ("container", json!(self.container)),
+            ("format", json!(self.output_format)),
+            ("style_mode", json!(self.style_mode)),
+            ("style", json!(self.style)),
+            ("override_styles", json!(self.override_styles)),
+            ("font_file", json!(self.font_file)),
+        ] {
+            out.insert(key.into(), value);
+        }
+        out
+    }
+
+    /// The config keys the style editor changes, with their values now.
+    fn style_values(&self) -> Value {
+        json!({
+            STYLE_MODE_KEY: self.style_mode, STYLE_KEY: self.style, OVERRIDE_KEY: self.override_styles,
+            FONT_FILE_KEY: self.font_file,
+        })
+    }
+
     pub fn load(cfg: &ConfigStore) -> VideoSettings {
         let word = |key: &str| cfg.get_str(key).unwrap_or_default().trim().to_string();
         let choice = |key: &str, choices: &[&str], default: &str| {
@@ -192,6 +229,11 @@ impl VideoSettings {
             container: choice("video_output_container", &keys(CONTAINERS), "same"),
             languages,
             ask_again: cfg.get_bool_any(&["video_subtitle_ask_again"], true),
+            output_format: choice("video_subtitle_output_format", &keys(subtitle_style::FORMATS), "same"),
+            style_mode: choice(STYLE_MODE_KEY, &keys(subtitle_style::STYLE_MODES), "keep"),
+            style: word(STYLE_KEY),
+            override_styles: cfg.get_bool_any(&[OVERRIDE_KEY], false),
+            font_file: word(FONT_FILE_KEY),
         }
     }
 }
@@ -344,7 +386,7 @@ fn source_question(videos: &[Video], settings: &VideoSettings) -> Option<(usize,
     Some((at, question))
 }
 
-const DONT_ASK: &str = "Don't ask again (change it in Transcription Keys)";
+const DONT_ASK: &str = "Don't ask again (change it in Settings > Subtitles)";
 
 /// The first enabled API entry of the Transcription keys.
 pub fn first_api_entry(cfg: &ConfigStore) -> String {
@@ -399,6 +441,8 @@ fn options_question(cfg: &ConfigStore, settings: &VideoSettings, transcribe: boo
         "languages_tip": "Drag to change the order. The first one is the default track.",
         "no_language": "Tick at least one language.",
         "languages": languages,
+        "style": settings.style_values(),
+        "output_format": settings.output_format,
         "dont_ask": DONT_ASK,
     })
 }
@@ -415,6 +459,8 @@ struct OptionsAnswer {
     output_mode: String,
     languages: Vec<String>,
     dont_ask: bool,
+    /// the config keys the style editor changed
+    style: Map<String, Value>,
 }
 
 /// None when the question was closed.
@@ -440,7 +486,21 @@ fn options_answer(value: &Value) -> Option<OptionsAnswer> {
         output_mode: if text(value, "output_mode") == "files" { "files" } else { "mux" }.into(),
         languages,
         dont_ask: value["dont_ask"].as_bool().unwrap_or(false),
+        style: value["style"].as_object().map(style_answer).unwrap_or_default(),
     })
+}
+
+/// Only the keys of the style editor, with values of their kind.
+fn style_answer(style: &Map<String, Value>) -> Map<String, Value> {
+    style
+        .iter()
+        .filter(|(key, value)| match key.as_str() {
+            STYLE_MODE_KEY | STYLE_KEY | FONT_FILE_KEY => value.is_string(),
+            OVERRIDE_KEY => value.is_boolean(),
+            _ => false,
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// The run's settings after the questions, and the config keys that keep the answers for the next run.
@@ -457,6 +517,16 @@ fn answered(
     result.languages = options.languages.clone();
     keep("video_output_mode", json!(options.output_mode));
     keep("video_output_languages", json!(options.languages));
+    for (key, value) in &options.style {
+        let words = || value.as_str().unwrap_or("").trim().to_string();
+        match key.as_str() {
+            STYLE_MODE_KEY => result.style_mode = if words() == "custom" { "custom" } else { "keep" }.into(),
+            STYLE_KEY => result.style = words(),
+            OVERRIDE_KEY => result.override_styles = value == true,
+            _ => result.font_file = words(),
+        }
+        keep(key, value.clone());
+    }
     if let Some(source) = source {
         result.source = if source.choice.transcribes() { "transcribe" } else { "existing" }.into();
         result.source_language = source.other_language.clone();
@@ -607,13 +677,22 @@ fn begin(folder: &Path, video: &Path, choice: &SourceChoice, settings: &VideoSet
         record["video"] = json!(video.to_string_lossy());
         record["file"] = identity;
         record["languages"] = json!(languages);
-        let output = record["output"].clone();
-        if !same_tracks || text(&output, "mode") != settings.output_mode || text(&output, "container") != settings.container {
-            record["output"] = json!({"status": "pending", "file": text(&output, "file")});
+        if !same_tracks {
+            record["output"] = json!({"status": "pending", "file": text(&record["output"], "file")});
         }
-        record["output"]["mode"] = json!(settings.output_mode);
-        record["output"]["container"] = json!(settings.container);
+        output_now(record, settings);
     })
+}
+
+/// The record's output with the settings of now; pending when they differ from those it was made with.
+fn output_now(record: &mut Value, settings: &VideoSettings) {
+    let wanted = settings.output();
+    if wanted.iter().any(|(key, value)| record["output"][key] != *value) {
+        record["output"] = json!({"status": "pending", "file": text(&record["output"], "file")});
+    }
+    if let Some(output) = record["output"].as_object_mut() {
+        output.extend(wanted);
+    }
 }
 
 fn file_hash(path: &Path) -> Result<String> {
@@ -823,16 +902,66 @@ pub fn lyrics_to_srt(content: &str, extension: &str) -> String {
     transcription::to_srt(&cues)
 }
 
-/// The last step, from the record: the copy with the finished languages added as tracks, or only their files. Returns
-/// what was written. The error is the text to show.
+/// A language's own result, before the style and the output format.
+fn base_file(folder: &Path, entry: &Value) -> Option<PathBuf> {
+    let name = first_of(entry, ["base", "file"]);
+    (!name.is_empty()).then(|| folder.join(name)).filter(|path| path.is_file())
+}
+
+/// Write a finished language beside the video's others, in the output format and with the style. Returns the file. One
+/// that was already made from the same text and settings is left alone (it may have been edited).
+fn publish_language(folder: &Path, tag: &str) -> Result<PathBuf> {
+    let record = load_record(folder).ok_or_else(|| anyhow!(NO_RECORD))?;
+    let entry = language_entry(&record, tag).ok_or_else(|| anyhow!(NO_LANGUAGE_DONE))?;
+    let base = base_file(folder, entry).ok_or_else(|| anyhow!(NO_LANGUAGE_DONE))?;
+    let output = &record["output"];
+    let format = match text(output, "format") {
+        "" => "same",
+        other => other,
+    };
+    let style = subtitle_style::active_style(text(output, "style_mode"), text(output, "style"));
+    let override_styles = output["override_styles"] == true;
+    let made = serde_json::to_string(&json!([file_hash(&base)?, format, style, override_styles]))?;
+    let made: String = Sha256::digest(made).iter().map(|b| format!("{b:02x}")).collect();
+    let (own, old) = (!text(entry, "base").is_empty(), text(entry, "file"));
+    if own && !old.is_empty() && text(entry, "made") == made && folder.join(old).is_file() {
+        return Ok(folder.join(old));
+    }
+    let (before, _) = glossarion_core::subtitle_formats::decode_subtitle(&std::fs::read(&base)?);
+    let (mut content, mut extension) = (before.clone(), extension_of(&base));
+    if matches!(extension.as_str(), ".lrc" | ".sbv") && (!style.is_empty() || format != "same") {
+        (content, extension) = (lyrics_to_srt(&content, &extension), ".srt".into());
+    }
+    (content, extension) = subtitle_style::convert(&content, &extension, format, &style, override_styles);
+    let name = format!("{}{extension}", stem_of(&base));
+    let path = folder.join(&name);
+    if content != before {
+        atomic_write(&path, content).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    } else if path != base {
+        std::fs::copy(&base, &path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    }
+    if own && !old.is_empty() && old != name {
+        let _ = std::fs::remove_file(folder.join(old)); // the file in the other format
+    }
+    change_language(folder, tag, json!({"file": name, "made": made}))?;
+    Ok(path)
+}
+
+/// The last step, from the record: the copy with the finished languages added as tracks, or only their files. With
+/// `settings` ("Make the output again") the output settings of now are used. Returns what was written. The error is the
+/// text to show.
 pub fn write_output(
     folder: &Path,
     data_dir: &Path,
     info: Option<&MediaInfo>,
+    settings: Option<&VideoSettings>,
     cancel: &CancellationToken,
     log: &dyn Fn(&str, String),
 ) -> Result<PathBuf> {
-    let record = load_record(folder).ok_or_else(|| anyhow!(NO_RECORD))?;
+    let mut record = load_record(folder).ok_or_else(|| anyhow!(NO_RECORD))?;
+    if let Some(settings) = settings {
+        record = change_record(folder, |record| output_now(record, settings))?;
+    }
     let mut converted = Vec::new();
     let result = make_output(folder, &record, data_dir, info, cancel, log, &mut converted);
     for path in converted {
@@ -863,11 +992,12 @@ fn make_output(
 ) -> Result<PathBuf> {
     let done: Vec<&Value> = rows(record, "languages")
         .iter()
-        .filter(|e| text(e, "status") == "done" && !text(e, "file").is_empty() && folder.join(text(e, "file")).is_file())
+        .filter(|e| text(e, "status") == "done" && base_file(folder, e).is_some())
         .collect();
     if done.is_empty() {
         bail!(NO_LANGUAGE_DONE);
     }
+    let files = done.iter().map(|entry| publish_language(folder, text(entry, "tag"))).collect::<Result<Vec<_>>>()?;
     let written = |status: &str, file: &str| {
         change_record(folder, |record| {
             for (key, value) in [("status", status), ("file", file), ("error", "")] {
@@ -891,8 +1021,7 @@ fn make_output(
         }
     };
     let mut tracks = Vec::new();
-    for entry in done {
-        let mut path = folder.join(text(entry, "file"));
+    for (entry, mut path) in done.into_iter().zip(files) {
         let extension = extension_of(&path);
         if matches!(extension.as_str(), ".lrc" | ".sbv") {
             let (content, _) = glossarion_core::subtitle_formats::decode_subtitle(&std::fs::read(&path)?);
@@ -906,15 +1035,23 @@ fn make_output(
         "" => "same",
         other => other,
     };
-    if let Some(warning) = video_media::style_warning(info, container) {
-        if tracks.iter().any(|t| matches!(extension_of(&t.path).as_str(), ".ass" | ".ssa")) {
-            log("warn", format!("⚠️ {warning}"));
+    let styled = tracks.iter().any(|t| matches!(extension_of(&t.path).as_str(), ".ass" | ".ssa"));
+    if let Some(warning) = video_media::style_warning(info, container).filter(|_| styled) {
+        log("warn", format!("⚠️ {warning}"));
+    }
+    let mut fonts = Vec::new();
+    let font = text(output, "font_file");
+    if styled && text(output, "style_mode") == "custom" && !font.is_empty() {
+        if Path::new(font).is_file() {
+            fonts.push(PathBuf::from(font));
+        } else {
+            log("warn", format!("⚠️ The font file of the subtitle style is not there any more: {font}"));
         }
     }
     let name = video_media::output_name(info, container);
     let target = folder.join(&name);
     log("info", format!("🎬 Adding {} subtitle track(s) to {name}...", tracks.len()));
-    for stream in tools.mux(info, &tracks, &target, container, &[], Some(cancel))? {
+    for stream in tools.mux(info, &tracks, &target, container, &fonts, Some(cancel))? {
         let what = if stream.codec.is_empty() { &stream.kind } else { &stream.codec };
         let format = extension_of(&target).trim_start_matches('.').to_uppercase();
         log("warn", format!("Track {} ({what}) cannot be kept in {format}, so it is left out.", stream.index));
@@ -1482,8 +1619,7 @@ impl JobEngine {
     /// Nothing is left to do for the language: its file is there and no batch waits for a translation.
     fn language_finished(&self, book_id: &str, folder: &Path, entry: &Value) -> bool {
         text(entry, "status") == "done"
-            && !text(entry, "file").is_empty()
-            && folder.join(text(entry, "file")).is_file()
+            && base_file(folder, entry).is_some()
             && self.progress.list_chapters(book_id).is_ok_and(|(_, rows)| !rows.is_empty() && rows.iter().all(|c| c.is_done()))
     }
 
@@ -1542,12 +1678,13 @@ impl JobEngine {
             "muxed" => folder.join(text(output, "file")).is_file(),
             _ => false,
         };
-        if !translated && there {
+        let files = rows(&record, "languages").iter().all(|e| folder.join(first_of(e, ["file", "tag"])).is_file());
+        if !translated && there && files {
             log("info", format!("⏭️ The output is already there: {}", folder.join(text(output, "file")).display()));
             self.note_output(job_id, video, &record);
             return Ok(true);
         }
-        let written = self.finish_video(job_id, video, folder, Some(input.info.clone()), cancel, soft_stop).await;
+        let written = self.finish_video(job_id, video, folder, Some(input.info.clone()), None, cancel, soft_stop).await;
         match error {
             Some(e) => Err(e),
             None => Ok(written? && complete),
@@ -1573,7 +1710,7 @@ impl JobEngine {
         let languages = rows(&record, "languages");
         let at = languages.iter().position(|e| text(e, "tag") == tag).ok_or_else(|| anyhow!(NO_RECORD))?;
         let first = at == 0;
-        let final_name = format!("{}.{tag}{}", stem_of(Path::new(&video.source_path)), extension_of(Path::new(&book.source_path)));
+        let base = format!("{tag}/{}.{tag}{}", stem_of(Path::new(&video.source_path)), extension_of(Path::new(&book.source_path)));
         let engine = self.for_language(languages, at);
         let terms = as_new_terms(self.glossary.list(&video.id)?);
         if !terms.is_empty() {
@@ -1599,10 +1736,18 @@ impl JobEngine {
         }
         let missing = self.missing_batches(book)?;
         if result.is_ok() && missing == 0 {
-            result = engine.make_language_file(job_id, book, &folder.join(&final_name), cancel).await;
+            result = engine.make_language_file(job_id, book, &folder.join(&base), cancel).await;
             if result.is_err() && cancel.is_cancelled() {
                 change_language(&folder, tag, json!({"status": "pending"}))?;
                 return Ok(false);
+            }
+            if result.is_ok() {
+                change_language(&folder, tag, json!({"base": base}))?;
+                result = publish_language(&folder, tag).map(|path| {
+                    let file = path.to_string_lossy().into_owned();
+                    logger(&self.bus, job_id, &video.id)("info", format!("📝 {}: {file}", text(&languages[at], "name")));
+                    self.push_job_output(job_id, file);
+                });
             }
         }
         let error = match &result {
@@ -1611,7 +1756,7 @@ impl JobEngine {
             Ok(()) => String::new(),
         };
         if error.is_empty() {
-            change_language(&folder, tag, json!({"status": "done", "file": final_name}))?;
+            change_language(&folder, tag, json!({"status": "done"}))?;
         } else {
             change_language(&folder, tag, json!({"status": "failed", "error": error}))?;
             self.note_video(video, "failed", "");
@@ -1630,9 +1775,7 @@ impl JobEngine {
     /// Build the language's subtitle file from its batches (`self` has the language's settings).
     async fn make_language_file(&self, job_id: &str, book: &BookRecord, target: &Path, cancel: &CancellationToken) -> Result<()> {
         let made = self.compile_book_output_inline(job_id, book, cancel, false).await?;
-        std::fs::rename(&made, target).map_err(|e| anyhow!("{}: {e}", target.display()))?;
-        self.push_job_output(job_id, target.to_string_lossy().into_owned());
-        Ok(())
+        std::fs::rename(&made, target).map_err(|e| anyhow!("{}: {e}", target.display()))
     }
 
     /// The last step ([`write_output`]) and the video's row in the library.
@@ -1642,6 +1785,7 @@ impl JobEngine {
         video: &BookRecord,
         folder: &Path,
         info: Option<MediaInfo>,
+        settings: Option<VideoSettings>,
         cancel: &CancellationToken,
         soft_stop: &Arc<AtomicBool>,
     ) -> Result<bool> {
@@ -1649,7 +1793,7 @@ impl JobEngine {
         let (stop, _guard) = stop_token(cancel, soft_stop);
         let log = logger(&self.bus, job_id, &video.id);
         let (to, data_dir, token, lines) = (folder.to_path_buf(), self.data_dir.clone(), stop.clone(), log.clone());
-        let written = blocking(move || write_output(&to, &data_dir, info.as_ref(), &token, &lines)).await;
+        let written = blocking(move || write_output(&to, &data_dir, info.as_ref(), settings.as_ref(), &token, &lines)).await;
         let record = load_record(folder).unwrap_or_default();
         self.note_output(job_id, video, &record);
         match written {
@@ -1696,7 +1840,7 @@ impl JobEngine {
         if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
             return Ok(false);
         }
-        Ok(self.finish_video(job_id, &video, &folder, None, cancel, soft_stop).await? && done)
+        Ok(self.finish_video(job_id, &video, &folder, None, None, cancel, soft_stop).await? && done)
     }
 
     // ---- the Progress manager -------------------------------------------------------------------
@@ -1817,7 +1961,8 @@ impl JobEngine {
         Ok(())
     }
 
-    /// "Make the output again": the files of the finished languages from their batches, then the output, as a job.
+    /// "Make the output again": the files of the finished languages from their batches, then the output with the
+    /// settings of now, as a job.
     pub fn submit_video_output(&self, book_ref: &str) -> Result<JobInfo> {
         let (video, folder, record) = self.video_of(book_ref)?;
         let record = record.ok_or_else(|| anyhow!(NO_RECORD))?;
@@ -1836,12 +1981,12 @@ impl JobEngine {
             question: None,
         };
         let (cancel, soft_stop, _) = self.register_run(info.clone())?;
-        let engine = self.clone();
+        let (engine, settings) = (self.clone(), VideoSettings::load(&self.config));
         tokio::spawn(async move {
             let work = async {
                 for (number, entry) in rows(&record, "languages").iter().enumerate() {
                     let id = format!("{}{LANGUAGE_BOOK_MARK}{}", video.id, text(entry, "tag"));
-                    let file = text(entry, "file");
+                    let file = first_of(entry, ["base", "file"]);
                     let Some(book) = engine.db.get_book(&id)?.filter(|_| text(entry, "status") == "done" && !file.is_empty()) else {
                         continue;
                     };
@@ -1850,7 +1995,7 @@ impl JobEngine {
                         language.make_language_file(&job_id, &book, &folder.join(file), &cancel).await?;
                     }
                 }
-                engine.finish_video(&job_id, &video, &folder, None, &cancel, &soft_stop).await.map(|_| ())
+                engine.finish_video(&job_id, &video, &folder, None, Some(settings), &cancel, &soft_stop).await.map(|_| ())
             };
             let result = work.await;
             engine.finish_job(&job_id, result);
@@ -2004,6 +2149,51 @@ mod tests {
     }
 
     #[test]
+    fn another_output_setting_is_another_output() {
+        for case in rows(&cases(), "output_settings") {
+            let tmp = tempfile::tempdir().unwrap();
+            let (video, folder) = (tmp.path().join("ep01.mkv"), tmp.path().join("out"));
+            std::fs::write(&video, "video").unwrap();
+            let start = |values: &Value| {
+                let settings = VideoSettings::load(&config(values));
+                begin(&folder, &video, &SourceChoice::transcribe(), &settings).unwrap()
+            };
+            start(&json!({}));
+            change_record(&folder, |r| r["output"]["status"] = json!("muxed")).unwrap();
+            assert_eq!(text(&start(&case["config"])["output"], "status"), text(case, "status"), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_language_is_published_with_its_style() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (video, folder) = (tmp.path().join("ep01.mkv"), tmp.path().join("out"));
+        std::fs::write(&video, "video").unwrap();
+        let settings = |values: Value| VideoSettings::load(&config(&values));
+        let plain = settings(json!({"video_output_mode": "files"}));
+        begin(&folder, &video, &SourceChoice::transcribe(), &plain).unwrap();
+        std::fs::create_dir_all(folder.join("en")).unwrap();
+        std::fs::write(folder.join("en/ep01.en.srt"), "1\n00:00:01,000 --> 00:00:03,000\nHello\n").unwrap();
+        change_language(&folder, "en", json!({"status": "done", "base": "en/ep01.en.srt"})).unwrap();
+        let file = || text(&load_record(&folder).unwrap()["languages"][0], "file").to_string();
+        let write = |settings: Option<&VideoSettings>| {
+            write_output(&folder, tmp.path(), None, settings, &CancellationToken::new(), &|_, _| {}).unwrap();
+            std::fs::read_to_string(folder.join(file())).unwrap()
+        };
+        assert!(write(None).contains("Hello") && file() == "ep01.en.srt");
+        std::fs::write(folder.join("ep01.en.srt"), "edited").unwrap();
+        assert_eq!(write(None), "edited", "the same settings: a file edited by hand stays");
+        let style = "Style: Mine,Arial,70,&H0000FFFF";
+        let styled = settings(json!({
+            "video_output_mode": "files", "video_subtitle_style_mode": "custom", "video_subtitle_style": style,
+        }));
+        assert!(write(Some(&styled)).contains("Style: Default,Arial,70,&H0000FFFF"));
+        assert!(file() == "ep01.en.ass" && !folder.join("ep01.en.srt").exists());
+        let vtt = settings(json!({"video_output_mode": "files", "video_subtitle_output_format": "vtt"}));
+        assert!(write(Some(&vtt)).starts_with("WEBVTT") && folder.join("en/ep01.en.srt").is_file());
+    }
+
+    #[test]
     fn an_edited_file_beside_the_video_is_a_new_source() {
         let tmp = tempfile::tempdir().unwrap();
         let (video, folder, beside) = (tmp.path().join("ep01.mkv"), tmp.path().join("out"), tmp.path().join("ep01.ja.srt"));
@@ -2074,7 +2264,7 @@ mod tests {
         // without ffmpeg only the files can be written
         let no_log = |_: &str, _: String| {};
         let token = CancellationToken::new();
-        let write = || write_output(&folder, tmp.path(), None, &token, &no_log);
+        let write = || write_output(&folder, tmp.path(), None, None, &token, &no_log);
         assert_eq!(write().unwrap_err().to_string(), NO_LANGUAGE_DONE);
         std::fs::write(folder.join("ep01.en.srt"), "1\n").unwrap();
         change_language(&folder, "en", json!({"status": "done", "file": "ep01.en.srt"})).unwrap();

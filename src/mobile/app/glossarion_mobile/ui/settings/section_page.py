@@ -115,6 +115,7 @@ SECTION_POOL_KEYS: dict = {
     "provider_options": ("fallback_keys",),
     "qa.settings": ("ai_truncation_detection_keys",),
     "glossary.refinement": ("glossary_refinement_keys",),  # the Glossary Refinement tab
+    "other.subtitles": ("transcription_keys",),  # the desktop "🔑 Transcription Keys" button
 }
 
 

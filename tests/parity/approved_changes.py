@@ -9358,6 +9358,18 @@ APPROVED = (
              "key": "Transcription", "value": _TRANSCRIPTION_PROMPT},
         ],
     },
+    {
+        "date": "2026-12-22",
+        "what": "New Other Settings section 'Subtitles' (row 6, the sections below move down one row) for video and audio "
+                "files: video_subtitle_ask_again (on; moved from the Transcription Keys page), video_subtitle_source "
+                "(ask), video_subtitle_source_language (auto), video_output_mode (mux), video_output_container (same), "
+                "video_output_languages ([]: the output language), video_subtitle_output_format (same), and the style "
+                "editor's video_subtitle_style_mode (keep), video_subtitle_style (''), video_subtitle_override_styles "
+                "(off) and video_subtitle_font_file (''). Written only by this section and by a run's questions "
+                "(self.config), read by subtitle_settings.load: no variable, no environment variable",
+        "source": {},
+        "values": {},
+    },
 )
 
 

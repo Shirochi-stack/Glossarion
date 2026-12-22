@@ -19383,6 +19383,864 @@
               "visible_rule": null
             }
           ]
+        },
+        {
+          "title": "Subtitles",
+          "settings": [
+            {
+              "key": "video_subtitle_ask_again",
+              "label": "Ask how to translate videos when a run starts",
+              "tooltip": "Off: a video uses the choices below without asking, and what \"Transcribe with\" in Transcription Keys says.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_source",
+              "label": "Translate",
+              "tooltip": "What a video's translation starts from: the subtitles it already has, or its speech.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "ask",
+              "choices": [
+                [
+                  "ask",
+                  "Ask me"
+                ],
+                [
+                  "existing",
+                  "Use the video's subtitles"
+                ],
+                [
+                  "transcribe",
+                  "Transcribe the audio"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_source_language",
+              "label": "Video language",
+              "tooltip": "The language spoken in the video, and the subtitle track to use when it has several.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "auto",
+              "choices": [
+                [
+                  "auto",
+                  "Auto-detect"
+                ],
+                [
+                  "af",
+                  "Afrikaans"
+                ],
+                [
+                  "sq",
+                  "Albanian"
+                ],
+                [
+                  "am",
+                  "Amharic"
+                ],
+                [
+                  "ar",
+                  "Arabic"
+                ],
+                [
+                  "hy",
+                  "Armenian"
+                ],
+                [
+                  "az",
+                  "Azerbaijani"
+                ],
+                [
+                  "eu",
+                  "Basque"
+                ],
+                [
+                  "bn",
+                  "Bengali"
+                ],
+                [
+                  "bs",
+                  "Bosnian"
+                ],
+                [
+                  "bg",
+                  "Bulgarian"
+                ],
+                [
+                  "my",
+                  "Burmese"
+                ],
+                [
+                  "ca",
+                  "Catalan"
+                ],
+                [
+                  "zh",
+                  "Chinese"
+                ],
+                [
+                  "hr",
+                  "Croatian"
+                ],
+                [
+                  "cs",
+                  "Czech"
+                ],
+                [
+                  "da",
+                  "Danish"
+                ],
+                [
+                  "nl",
+                  "Dutch"
+                ],
+                [
+                  "en",
+                  "English"
+                ],
+                [
+                  "et",
+                  "Estonian"
+                ],
+                [
+                  "fil",
+                  "Filipino"
+                ],
+                [
+                  "fi",
+                  "Finnish"
+                ],
+                [
+                  "fr",
+                  "French"
+                ],
+                [
+                  "gl",
+                  "Galician"
+                ],
+                [
+                  "ka",
+                  "Georgian"
+                ],
+                [
+                  "de",
+                  "German"
+                ],
+                [
+                  "el",
+                  "Greek"
+                ],
+                [
+                  "gu",
+                  "Gujarati"
+                ],
+                [
+                  "ha",
+                  "Hausa"
+                ],
+                [
+                  "he",
+                  "Hebrew"
+                ],
+                [
+                  "hi",
+                  "Hindi"
+                ],
+                [
+                  "hu",
+                  "Hungarian"
+                ],
+                [
+                  "is",
+                  "Icelandic"
+                ],
+                [
+                  "id",
+                  "Indonesian"
+                ],
+                [
+                  "ga",
+                  "Irish"
+                ],
+                [
+                  "it",
+                  "Italian"
+                ],
+                [
+                  "ja",
+                  "Japanese"
+                ],
+                [
+                  "kn",
+                  "Kannada"
+                ],
+                [
+                  "kk",
+                  "Kazakh"
+                ],
+                [
+                  "km",
+                  "Khmer"
+                ],
+                [
+                  "ko",
+                  "Korean"
+                ],
+                [
+                  "lo",
+                  "Lao"
+                ],
+                [
+                  "la",
+                  "Latin"
+                ],
+                [
+                  "lv",
+                  "Latvian"
+                ],
+                [
+                  "lt",
+                  "Lithuanian"
+                ],
+                [
+                  "mk",
+                  "Macedonian"
+                ],
+                [
+                  "ms",
+                  "Malay"
+                ],
+                [
+                  "ml",
+                  "Malayalam"
+                ],
+                [
+                  "mr",
+                  "Marathi"
+                ],
+                [
+                  "mn",
+                  "Mongolian"
+                ],
+                [
+                  "ne",
+                  "Nepali"
+                ],
+                [
+                  "no",
+                  "Norwegian"
+                ],
+                [
+                  "fa",
+                  "Persian"
+                ],
+                [
+                  "pl",
+                  "Polish"
+                ],
+                [
+                  "pt",
+                  "Portuguese"
+                ],
+                [
+                  "pa",
+                  "Punjabi"
+                ],
+                [
+                  "ro",
+                  "Romanian"
+                ],
+                [
+                  "ru",
+                  "Russian"
+                ],
+                [
+                  "sr",
+                  "Serbian"
+                ],
+                [
+                  "si",
+                  "Sinhala"
+                ],
+                [
+                  "sk",
+                  "Slovak"
+                ],
+                [
+                  "sl",
+                  "Slovenian"
+                ],
+                [
+                  "es",
+                  "Spanish"
+                ],
+                [
+                  "sw",
+                  "Swahili"
+                ],
+                [
+                  "sv",
+                  "Swedish"
+                ],
+                [
+                  "ta",
+                  "Tamil"
+                ],
+                [
+                  "te",
+                  "Telugu"
+                ],
+                [
+                  "th",
+                  "Thai"
+                ],
+                [
+                  "tr",
+                  "Turkish"
+                ],
+                [
+                  "uk",
+                  "Ukrainian"
+                ],
+                [
+                  "ur",
+                  "Urdu"
+                ],
+                [
+                  "uz",
+                  "Uzbek"
+                ],
+                [
+                  "vi",
+                  "Vietnamese"
+                ],
+                [
+                  "cy",
+                  "Welsh"
+                ],
+                [
+                  "yo",
+                  "Yoruba"
+                ],
+                [
+                  "zu",
+                  "Zulu"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_output_mode",
+              "label": "Output",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "mux",
+              "choices": [
+                [
+                  "mux",
+                  "Video with translated subtitles added (no re-encode)"
+                ],
+                [
+                  "files",
+                  "Subtitle files only"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_output_container",
+              "label": "Output container",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "same",
+              "choices": [
+                [
+                  "same",
+                  "Same as input"
+                ],
+                [
+                  "mkv",
+                  "MKV"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_output_languages",
+              "label": "Translate into",
+              "tooltip": "The languages a video is translated into, in their order.",
+              "type": "list",
+              "widget": "tags",
+              "managed_by": "",
+              "default": [],
+              "choices": [
+                [
+                  "English",
+                  "English"
+                ],
+                [
+                  "Spanish",
+                  "Spanish"
+                ],
+                [
+                  "French",
+                  "French"
+                ],
+                [
+                  "German",
+                  "German"
+                ],
+                [
+                  "Italian",
+                  "Italian"
+                ],
+                [
+                  "Portuguese",
+                  "Portuguese"
+                ],
+                [
+                  "Russian",
+                  "Russian"
+                ],
+                [
+                  "Arabic",
+                  "Arabic"
+                ],
+                [
+                  "Hindi",
+                  "Hindi"
+                ],
+                [
+                  "Bengali",
+                  "Bengali"
+                ],
+                [
+                  "Urdu",
+                  "Urdu"
+                ],
+                [
+                  "Marathi",
+                  "Marathi"
+                ],
+                [
+                  "Punjabi",
+                  "Punjabi"
+                ],
+                [
+                  "Gujarati",
+                  "Gujarati"
+                ],
+                [
+                  "Tamil",
+                  "Tamil"
+                ],
+                [
+                  "Telugu",
+                  "Telugu"
+                ],
+                [
+                  "Kannada",
+                  "Kannada"
+                ],
+                [
+                  "Malayalam",
+                  "Malayalam"
+                ],
+                [
+                  "Nepali",
+                  "Nepali"
+                ],
+                [
+                  "Sinhala",
+                  "Sinhala"
+                ],
+                [
+                  "Chinese",
+                  "Chinese"
+                ],
+                [
+                  "Chinese (Simplified)",
+                  "Chinese (Simplified)"
+                ],
+                [
+                  "Chinese (Traditional)",
+                  "Chinese (Traditional)"
+                ],
+                [
+                  "Japanese",
+                  "Japanese"
+                ],
+                [
+                  "Korean",
+                  "Korean"
+                ],
+                [
+                  "Turkish",
+                  "Turkish"
+                ],
+                [
+                  "Azerbaijani",
+                  "Azerbaijani"
+                ],
+                [
+                  "Kazakh",
+                  "Kazakh"
+                ],
+                [
+                  "Uzbek",
+                  "Uzbek"
+                ],
+                [
+                  "Vietnamese",
+                  "Vietnamese"
+                ],
+                [
+                  "Bahasa Indonesia",
+                  "Bahasa Indonesia"
+                ],
+                [
+                  "Malay",
+                  "Malay"
+                ],
+                [
+                  "Filipino",
+                  "Filipino"
+                ],
+                [
+                  "Thai",
+                  "Thai"
+                ],
+                [
+                  "Burmese",
+                  "Burmese"
+                ],
+                [
+                  "Khmer",
+                  "Khmer"
+                ],
+                [
+                  "Lao",
+                  "Lao"
+                ],
+                [
+                  "Dutch",
+                  "Dutch"
+                ],
+                [
+                  "Polish",
+                  "Polish"
+                ],
+                [
+                  "Ukrainian",
+                  "Ukrainian"
+                ],
+                [
+                  "Persian",
+                  "Persian"
+                ],
+                [
+                  "Hebrew",
+                  "Hebrew"
+                ],
+                [
+                  "Greek",
+                  "Greek"
+                ],
+                [
+                  "Romanian",
+                  "Romanian"
+                ],
+                [
+                  "Swedish",
+                  "Swedish"
+                ],
+                [
+                  "Czech",
+                  "Czech"
+                ],
+                [
+                  "Catalan",
+                  "Catalan"
+                ],
+                [
+                  "Bulgarian",
+                  "Bulgarian"
+                ],
+                [
+                  "Croatian",
+                  "Croatian"
+                ],
+                [
+                  "Serbian",
+                  "Serbian"
+                ],
+                [
+                  "Slovak",
+                  "Slovak"
+                ],
+                [
+                  "Slovenian",
+                  "Slovenian"
+                ],
+                [
+                  "Hungarian",
+                  "Hungarian"
+                ],
+                [
+                  "Danish",
+                  "Danish"
+                ],
+                [
+                  "Finnish",
+                  "Finnish"
+                ],
+                [
+                  "Norwegian",
+                  "Norwegian"
+                ],
+                [
+                  "Swahili",
+                  "Swahili"
+                ],
+                [
+                  "Afrikaans",
+                  "Afrikaans"
+                ],
+                [
+                  "Amharic",
+                  "Amharic"
+                ],
+                [
+                  "Hausa",
+                  "Hausa"
+                ],
+                [
+                  "Yoruba",
+                  "Yoruba"
+                ],
+                [
+                  "Zulu",
+                  "Zulu"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_output_format",
+              "label": "Subtitle format",
+              "tooltip": "The format of the translated subtitles, inside the video and as files.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "same",
+              "choices": [
+                [
+                  "same",
+                  "Same as the subtitles"
+                ],
+                [
+                  "srt",
+                  "SRT"
+                ],
+                [
+                  "ass",
+                  "ASS"
+                ],
+                [
+                  "vtt",
+                  "VTT"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_style",
+              "label": "Style",
+              "tooltip": "Font, colours, outline and position of the translated subtitles, as an ASS style. ASS keeps all of it; SRT and VTT keep a part.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_style_mode",
+              "label": "Subtitle look",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "subtitle_style",
+              "default": "keep",
+              "choices": [
+                [
+                  "keep",
+                  "Keep the subtitles' own look"
+                ],
+                [
+                  "custom",
+                  "Use my style"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_override_styles",
+              "label": "Override styles",
+              "tooltip": "ASS subtitles: every style of the file gets this look. Positions and effects written in the lines stay. Off: ASS subtitles keep their own styles.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "subtitle_style",
+              "default": false,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_font_file",
+              "label": "Subtitle font file",
+              "tooltip": "A .ttf, .otf or .ttc file. It is added to MKV videos, so the subtitles look the same on every player.",
+              "type": "path",
+              "widget": "path",
+              "managed_by": "subtitle_style",
+              "default": "",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            }
+          ]
         }
       ]
     },
@@ -20586,7 +21444,7 @@
             },
             {
               "key": "video_transcribe_backend",
-              "label": "Transcribe With",
+              "label": "Transcribe with",
               "tooltip": "Which entries of Transcription Keys transcribe: the free koboldpull/ ones on this computer, or the API ones.\nAsk me: asked when a video is transcribed.",
               "type": "choice",
               "widget": "choice",
@@ -20641,28 +21499,6 @@
                   "CPU"
                 ]
               ],
-              "min": null,
-              "max": null,
-              "category": "network",
-              "subtab": "Keys & Endpoints",
-              "section": "keys.pools",
-              "group": "Key Pool Toggles & Rotation",
-              "sort_rank": 70,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
-            },
-            {
-              "key": "video_subtitle_ask_again",
-              "label": "Ask How to Translate Videos",
-              "tooltip": "Asked when a run with a video or audio file starts.\nOff: a video uses the last answers without asking.",
-              "type": "bool",
-              "widget": "bool",
-              "managed_by": "",
-              "default": true,
-              "choices": null,
               "min": null,
               "max": null,
               "category": "network",
@@ -22866,5 +23702,5 @@
       "visible_rule": null
     }
   ],
-  "total": 904
+  "total": 914
 }

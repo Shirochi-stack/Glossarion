@@ -12053,8 +12053,8 @@ class MultiAPIKeyDialog(QDialog):
         layout.addWidget(self.transcription_device_combo)
         layout.addStretch()
 
-        def save(key, value):
-            config[key] = value
+        def save(key, combo):
+            config[key] = combo.currentData()
             self._schedule_key_pool_config_flush('transcription', refresh_parent=False)
 
         for key, combo in ((transcription_core.BACKEND_KEY, self.transcription_backend_combo),
@@ -12062,19 +12062,8 @@ class MultiAPIKeyDialog(QDialog):
             combo.setMinimumWidth(150)
             self._apply_combobox_icon(combo)
             self._disable_combobox_mousewheel(combo)
-            combo.currentIndexChanged.connect(lambda _index, k=key, c=combo: save(k, c.currentData()))
-        import subtitle_settings
-        self.video_ask_checkbox = self._create_styled_checkbox(subtitle_settings.ASK_AGAIN_LABEL)
-        self.video_ask_checkbox.setChecked(bool(config.get('video_subtitle_ask_again', True)))
-        self.video_ask_checkbox.setToolTip(subtitle_settings.ASK_AGAIN_TIP)
-        self.video_ask_checkbox.toggled.connect(lambda on: save('video_subtitle_ask_again', on))
-        block = QWidget()
-        column = QVBoxLayout(block)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.addWidget(row)
-        column.addWidget(self.video_ask_checkbox)
-        column.addSpacing(8)
-        return block
+            combo.currentIndexChanged.connect(lambda _index, k=key, c=combo: save(k, c))
+        return row
 
     def _create_dedicated_key_pool_list(self, parent_layout, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)

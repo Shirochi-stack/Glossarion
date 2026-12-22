@@ -11,6 +11,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import subtitle_style
 import video_media
 from language_options import TARGET_LANGUAGES
 from video_media import MediaInfo, SubtitleSource
@@ -20,12 +21,35 @@ OUTPUT_MODES = (("mux", "Video with translated subtitles added (no re-encode)"),
 CONTAINERS = (("same", "Same as input"), ("mkv", "MKV"))
 
 ASK_AGAIN_LABEL = "Ask how to translate videos when a run starts"
-ASK_AGAIN_TIP = ("Off: a video uses the last answers without asking (the choices beside this one, and the last\n"
-                 "output and languages picked in the questions).")
+ASK_AGAIN_TIP = ("Off: a video uses the choices below without asking, and what \"Transcribe with\" in Transcription Keys "
+                 "says.")
+
+# ---- Settings > Subtitles -------------------------------------------------------------------------------------------
+
+SECTION_TITLE = "Subtitles"
+SECTION_ABOUT = ("Video and audio files: what is translated, who transcribes, what is made and how the subtitles look. "
+                 "The questions of a run change these too.")
+SOURCE_LABEL = "Translate:"
+SOURCE_TIP = "What a video's translation starts from: the subtitles it already has, or its speech."
+LANGUAGE_LABEL = "Video language:"
+LANGUAGE_TIP = "The language spoken in the video, and the subtitle track to use when it has several."
+MODE_LABEL = "Output:"
+CONTAINER_LABEL = "Output container:"
+OUTPUT_LANGUAGES_LABEL = "Translate into:"
+OUTPUT_LANGUAGES_BUTTON = "Choose…"
+MAIN_LANGUAGE = "the output language"
+FORMAT_LABEL = "Subtitle format:"
+FORMAT_TIP = "The format of the translated subtitles, inside the video and as files."
+
+
+def languages_summary(config: dict) -> str:
+    """The languages a video is translated into, in their order."""
+    return ", ".join(_names(config.get('video_output_languages', []))) \
+        or f"{MAIN_LANGUAGE} ({str(config.get('output_language') or 'English').strip()})"
 
 # ---- what the questions say ---------------------------------------------------------------------------------------
 
-DONT_ASK = "Don't ask again (change it in Transcription Keys)"
+DONT_ASK = "Don't ask again (change it in Settings > Subtitles)"
 SOURCE_TITLE = "Subtitles found"
 SOURCE_TEXT = "{name} already has subtitles. What should Glossarion translate?"
 SOURCE_TRANSCRIBE = "Transcribe the audio instead"
@@ -58,6 +82,17 @@ class VideoSettings:
     container: str = "same"
     languages: List[str] = field(default_factory=lambda: ["English"])
     ask_again: bool = True
+    output_format: str = "same"
+    style_mode: str = "keep"
+    style: str = ""
+    override_styles: bool = False
+    font_file: str = ""
+
+    def output(self) -> dict:
+        """What decides how the output is made, as ``video_job.json`` keeps it."""
+        return {"mode": self.output_mode, "container": self.container, "format": self.output_format,
+                "style_mode": self.style_mode, "style": self.style, "override_styles": self.override_styles,
+                "font_file": self.font_file}
 
 
 def _choice(value: Any, choices: Sequence[Tuple[str, str]], default: str) -> str:
@@ -84,7 +119,33 @@ def load(config: dict) -> VideoSettings:
         output_mode=_choice(config.get('video_output_mode', 'mux'), OUTPUT_MODES, "mux"),
         container=_choice(config.get('video_output_container', 'same'), CONTAINERS, "same"),
         languages=_names(config.get('video_output_languages', [])) or [main],
-        ask_again=bool(config.get('video_subtitle_ask_again', True)))
+        ask_again=bool(config.get('video_subtitle_ask_again', True)),
+        output_format=_choice(config.get('video_subtitle_output_format', 'same'), subtitle_style.FORMATS, "same"),
+        style_mode=_choice(config.get('video_subtitle_style_mode', 'keep'), subtitle_style.STYLE_MODES, "keep"),
+        style=str(config.get('video_subtitle_style', '') or "").strip(),
+        override_styles=bool(config.get('video_subtitle_override_styles', False)),
+        font_file=str(config.get('video_subtitle_font_file', '') or "").strip())
+
+
+def style_values(settings: VideoSettings) -> Dict[str, Any]:
+    """The config keys the style editor changes, with their values now."""
+    return {'video_subtitle_style_mode': settings.style_mode, 'video_subtitle_style': settings.style,
+            'video_subtitle_override_styles': settings.override_styles, 'video_subtitle_font_file': settings.font_file}
+
+
+def style_summary(values: Dict[str, Any]) -> str:
+    return subtitle_style.summary(values.get('video_subtitle_style_mode'), values.get('video_subtitle_style'))
+
+
+def language_choices(ticked: Sequence[str]) -> List[Tuple[str, bool]]:
+    """Every output language as ``(name, ticked)``: the ticked ones first, in their order."""
+    return [(name, True) for name in ticked] + [(name, False) for name in TARGET_LANGUAGES if name not in ticked]
+
+
+def kept_languages(config: dict, ticked: Sequence[str]) -> List[str]:
+    """What Settings saves: nothing when only the main output language is ticked, so a video follows it."""
+    main = str(config.get('output_language') or "").strip() or "English"
+    return [] if list(ticked) == [main] else list(ticked)
 
 
 # ---- question A: "Subtitles found" --------------------------------------------------------------------------------
@@ -213,7 +274,8 @@ def source_question(videos: Sequence[Tuple[MediaInfo, Sequence[SubtitleSource]]]
 @dataclass
 class OptionsQuestion:
     """"Video translation". ``transcribe``: False hides the first part. ``api_entry``: the first enabled API entry of
-    the Transcription keys. ``languages``: every one offered as ``(name, ticked)``, the ticked ones first."""
+    the Transcription keys. ``languages``: every one offered as ``(name, ticked)``, the ticked ones first. ``style``:
+    the config keys of the style editor, ``output_format`` the format it is for."""
 
     transcribe: bool
     api_entry: str
@@ -221,6 +283,8 @@ class OptionsQuestion:
     audio_language: str
     output_mode: str
     languages: List[Tuple[str, bool]]
+    style: Dict[str, Any] = field(default_factory=dict)
+    output_format: str = "same"
 
     @property
     def backends(self) -> List[Tuple[str, str]]:
@@ -234,6 +298,8 @@ class OptionsAnswer:
     output_mode: str
     languages: List[str]
     dont_ask: bool = False
+    #: the config keys the style editor changed
+    style: Dict[str, Any] = field(default_factory=dict)
 
 
 def audio_languages() -> List[Tuple[str, str]]:
@@ -257,8 +323,7 @@ def options_question(config: dict, settings: VideoSettings, transcribe: bool) ->
         transcribe=transcribe, api_entry=first_api_entry(config),
         backend="api" if settings.backend == "api" else "local", audio_language=settings.source_language,
         output_mode=settings.output_mode,
-        languages=[(name, True) for name in ticked] + [(name, False) for name in TARGET_LANGUAGES
-                                                       if name not in ticked])
+        languages=language_choices(ticked), style=style_values(settings), output_format=settings.output_format)
 
 
 # ---- the answers in the settings ----------------------------------------------------------------------------------
@@ -267,9 +332,11 @@ def answered(settings: VideoSettings, source: Optional[SourceAnswer], options: O
              transcribe: bool) -> Tuple[VideoSettings, Dict[str, Any]]:
     """The run's settings after the questions, and the config keys that keep the answers for the next run."""
     changed: Dict[str, Any] = {'video_output_mode': options.output_mode,
-                               'video_output_languages': list(options.languages)}
+                               'video_output_languages': list(options.languages), **options.style}
+    look = load({**style_values(settings), **options.style})
     result = VideoSettings(**{**settings.__dict__, "output_mode": options.output_mode,
-                              "languages": list(options.languages)})
+                              "languages": list(options.languages), "style_mode": look.style_mode, "style": look.style,
+                              "override_styles": look.override_styles, "font_file": look.font_file})
     if source is not None:
         result.source = "transcribe" if source.choice.kind == "transcribe" else "existing"
         result.source_language = source.other_language
