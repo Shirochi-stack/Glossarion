@@ -925,7 +925,8 @@ TOOLTIP_OVERRIDES = {
     # ... › Picture subtitles (OCR) (subtitle_ocr texts, pinned by tests/test_subtitle_ocr.py)
     "video_ocr_model": (
         "The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one "
-        "for the language of the subtitles. Vision OCR Keys sends each picture to a vision model."),
+        "for the language of the subtitles. Vision OCR Keys sends each picture to a vision model: the entries of that "
+        "key pool, or the main model while the pool is off and has no entry."),
     "video_ocr_language": (
         "For the automatic model. Auto-detect uses the language the track says, or finds it in the pictures."),
     "video_ocr_use_detector": (

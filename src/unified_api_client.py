@@ -8671,6 +8671,7 @@ class UnifiedClient:
         # and comes back.
         failover = context in ('transcription', 'subtitle_ocr')
         failed, rested = set(), set()
+        no_text, unfinished = None, False   # subtitle pictures: an entry saw no text; one did not finish with the picture
         if failover:
             max_attempts *= 2
         last_error = None
@@ -8833,8 +8834,8 @@ class UnifiedClient:
                         request_id=request_id,
                         image_data=image_data,
                     )
-                    if context == 'subtitle_ocr':
-                        self._picture_text(result)
+                    if context == 'subtitle_ocr' and not self._picture_text(result):
+                        no_text = result
                 try:
                     pool.mark_key_success(key_idx)
                 except Exception:
@@ -8850,10 +8851,16 @@ class UnifiedClient:
                     )
                 except Exception:
                     pass
+                if no_text is result:
+                    failed.add(key_idx)   # the next entry looks at the picture too
+                    continue
                 return result
             except Exception as exc:
                 last_error = exc
                 details = getattr(exc, 'details', None)
+                if getattr(exc, 'error_type', None) == 'prohibited_content' or (
+                        isinstance(details, dict) and details.get('unfinished')):
+                    unfinished = True
                 try:
                     retry_after = details.get('retry_after_seconds') if isinstance(details, dict) else None
                     if self._is_rate_limit_error(exc):
@@ -8883,6 +8890,8 @@ class UnifiedClient:
                 except Exception:
                     pass
 
+        if no_text is not None and not unfinished:
+            return no_text   # every entry that answered saw no text
         if last_error:
             raise last_error
         raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
@@ -11331,12 +11340,23 @@ class UnifiedClient:
 
     @staticmethod
     def _picture_text(result) -> str:
-        """The text of a subtitle picture's answer; an unfinished, refused or empty one is a failure."""
+        """The text of a subtitle picture's answer, "" for one without text; an unfinished or refused one is a
+        failure."""
         import subtitle_ocr
         try:
             return subtitle_ocr.answer(result)
         except subtitle_ocr.OcrError as exc:
-            raise UnifiedClientError(f"The picture was not read: {exc}", error_type="api_error") from exc
+            raise UnifiedClientError(f"The picture was not read: {exc}", error_type="api_error",
+                                     details={"unfinished": isinstance(exc, subtitle_ocr.Unfinished)}) from exc
+
+    @staticmethod
+    def _is_picture_without_text(context, finish_reason, response=None) -> bool:
+        """An empty answer to this request means that the subtitle picture has no text: the model ended by itself (not
+        with "Empty response = safety filter" turned on, which counts every empty answer as a block)."""
+        if context != 'subtitle_ocr' or os.getenv('DISABLE_EMPTY_SAFETY_HEURISTIC', '1') != '1':
+            return False
+        import subtitle_ocr
+        return subtitle_ocr.finished(finish_reason) and not getattr(response, 'error_details', None)
 
     def _dispatch_transcription(self, path, language, template, glossary_terms, request_id, pool_key_active):
         """Transcribe one file with this client's current key."""
@@ -12436,7 +12456,7 @@ class UnifiedClient:
                             and not getattr(response, "content", "").strip()
                             and self._normalize_finish_reason(getattr(response, "finish_reason", None)) in ("error", "incomplete", "length")
                         )
-                        if not _empty_unified_response:
+                        if not (_empty_unified_response or self._is_picture_without_text(context, finish_reason, response)):
                             # Log the response structure for debugging
                             self._save_failed_request(messages, "Extraction failed", context, response)
                         
@@ -12546,6 +12566,13 @@ class UnifiedClient:
                         provider_content=extracted_content,
                         failure_reason='error',
                     ), 'error'
+
+                # A subtitle picture without text: an answer like any other
+                if is_empty_response and self._is_picture_without_text(context, original_finish, response):
+                    self._track_stats(context, True, None, time.time() - start_time)
+                    self._mark_key_success()
+                    self._attach_usage_to_last_payload(usage)
+                    return "", 'stop'
 
                 # Handle empty responses
                 if is_empty_response:
@@ -18283,6 +18310,8 @@ class UnifiedClient:
                                 finish_reason='length',
                                 raw_response=response
                             )
+                        if self._is_picture_without_text(self.context, finish_reason):
+                            return UnifiedResponse(content="", finish_reason='stop', raw_response=response)
                         raise UnifiedClientError(
                             "Empty response from Vertex AI Gemini - likely safety filter",
                             error_type="prohibited_content"
@@ -22815,7 +22844,8 @@ class UnifiedClient:
                         content = "[CONTENT BLOCKED BY OPENAI]"
                     else:
                         print(f"Empty content with finish_reason: {finish_reason}")
-                        content = f"[EMPTY - Reason: {finish_reason}]"
+                        if not self._is_picture_without_text(self.context, finish_reason):
+                            content = f"[EMPTY - Reason: {finish_reason}]"
                 
                 # Get finish reason (with fallback)
                 finish_reason = getattr(choice, 'finish_reason', 'stop')

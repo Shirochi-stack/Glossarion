@@ -2026,8 +2026,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     return Err(last_err);
                 }
 
-                // 2. Empty response -> treat as retryable
-                if resp.text.trim().is_empty() {
+                // 2. Empty response -> treat as retryable. A subtitle picture can have no text: subtitle_ocr.rs decides.
+                let reason = resp.finish_reason.as_deref();
+                let ended = crate::subtitle_ocr::finished(reason) || is_truncated_finish_reason(reason);
+                if resp.text.trim().is_empty() && !(ctx.stage == "subtitle_ocr" && ended) {
                     let msg = format!(
                         "Provider returned an empty response (finish_reason={})",
                         resp.finish_reason.as_deref().unwrap_or("unknown")

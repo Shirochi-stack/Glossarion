@@ -104,6 +104,8 @@ const ERR_RUNTIME: &str =
 const ERR_CUSTOM_ID: &str = "A model from Hugging Face is written owner/name or owner/name/folder.";
 pub const ERR_NO_KEYS: &str =
     "Vision OCR Keys has no enabled entry. Add a vision model (for example ollamapull/qwen2.5vl).";
+const MAIN_MODEL_READS: &str = "👁️ Vision OCR Keys is off and has no entry: the main model reads the pictures ({model})";
+const MAIN_KEYS_READ: &str = "👁️ Vision OCR Keys is off and has no entry: the main API keys read the pictures";
 
 fn rx(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
@@ -222,16 +224,28 @@ pub fn custom_choice(text: &str) -> Result<String> {
 
 // ---- the answer ------------------------------------------------------------------------------------------
 
-/// A model's answer; an error when it did not read the whole picture.
-fn answer(text: &str, reason: Option<&str>) -> Result<String> {
-    let (text, reason) = (text.trim(), reason.filter(|r| !r.is_empty()).unwrap_or("stop").to_lowercase());
-    if matches!(reason.as_str(), "length" | "incomplete" | "max_tokens") {
-        bail!("the answer was cut off");
+/// A model saw the picture and did not finish: cut off, or refused.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Unfinished(&'static str);
+
+/// The model says that it ended by itself. An empty answer is then "no text in this picture" (a logo, a note).
+pub(crate) fn finished(reason: Option<&str>) -> bool {
+    let reason = reason.unwrap_or("").trim().to_lowercase();
+    matches!(reason.as_str(), "stop" | "end_turn" | "stop_sequence" | "completed" | "complete" | "eos")
+}
+
+/// A model's answer, "" for a picture without text; an error when it did not read the whole picture.
+fn answer(text: &str, given: Option<&str>) -> Result<String> {
+    let (text, reason) = (text.trim(), given.filter(|r| !r.is_empty()).unwrap_or("stop").to_lowercase());
+    if dispatch::is_truncated_finish_reason(Some(&reason)) {
+        bail!(Unfinished("the answer was cut off"));
     }
     if ["filter", "safety", "prohibited", "refusal"].iter().any(|word| reason.contains(word)) {
-        bail!("the service refused the picture");
+        bail!(Unfinished("the service refused the picture"));
     }
-    if matches!(reason.as_str(), "error" | "other_error" | "cancelled" | "timeout") || text.is_empty() {
+    let failed = matches!(reason.as_str(), "error" | "other_error" | "cancelled" | "timeout");
+    if failed || (text.is_empty() && !finished(given)) {
         bail!("the model sent no text");
     }
     Ok(text.to_string())
@@ -873,8 +887,9 @@ pub fn open_local(
 
 const CONTEXT: KeyContext = KeyContext::SubtitleOcr;
 
-/// Reads pictures with the vision models of Vision OCR Keys, narrowed to the chosen model. With the pool turned off the
-/// main multi-key pool is used when it is on, else the main key and model.
+/// Reads pictures with the vision models of Vision OCR Keys, narrowed to the chosen model. The settings chose these keys,
+/// so the pool's own switch only matters without an enabled entry: on is an error, off leaves the pictures to the main
+/// multi-key pool when it is on, else to the main key and model.
 pub struct VisionReader {
     config: ConfigStore,
     providers: Arc<Mutex<ProviderRegistry>>,
@@ -897,9 +912,10 @@ impl VisionReader {
         job_id: &str,
         book_id: &str,
     ) -> Result<Self> {
-        let use_pool = cfg.get_bool_any(&[TOGGLE], false) || settings.key_model().is_some();
         let keys = cfg.get(KEYS).ok().flatten().unwrap_or_default();
         let keys = vision_entries(keys.as_array().map(Vec::as_slice).unwrap_or_default(), settings.key_model().unwrap_or(""));
+        let enabled = keys.iter().any(|key| key["enabled"].as_bool().unwrap_or(true));
+        let use_pool = enabled || cfg.get_bool_any(&[TOGGLE], false) || settings.key_model().is_some();
         let mut values = Map::new();
         for (key, value) in [
             (TOGGLE, json!(use_pool)),
@@ -921,7 +937,7 @@ impl VisionReader {
         if rotators.primary_pool_name == "main" && !vision_refusal(&model).is_empty() {
             bail!(vision_refusal(&model));
         }
-        Ok(VisionReader {
+        let reader = VisionReader {
             retries: config.get_u64_any(&["max_retries"], 7).clamp(1, 10) as usize,
             config,
             providers: providers.clone(),
@@ -931,15 +947,21 @@ impl VisionReader {
             bus: bus.clone(),
             job_id: job_id.into(),
             book_id: book_id.into(),
-        })
+        };
+        match reader.rotators.primary_pool_name.as_str() {
+            "vision_ocr" => {}
+            "main" => reader.log("info", MAIN_MODEL_READS.replace("{model}", &reader.model)),
+            _ => reader.log("info", MAIN_KEYS_READ.into()),
+        }
+        Ok(reader)
     }
 
     fn log(&self, level: &str, text: String) {
         self.bus.log_stage(&self.job_id, &self.book_id, "subtitle_ocr", level, "subtitle_ocr", text, None);
     }
 
-    /// The text in one picture. A key that fails is out for this picture and the next one reads it; a rate-limited one
-    /// rests once first.
+    /// The text in one picture, "" when every key that answered saw none. A key that fails is out for this picture and
+    /// the next one reads it; a rate-limited one rests once first.
     pub async fn read(&self, path: &Path, cancel: &CancellationToken) -> Result<String> {
         let (file, flatten) = (path.to_path_buf(), self.settings.flatten);
         let png = tokio::task::spawn_blocking(move || picture_bytes(&file, flatten)).await??;
@@ -953,6 +975,7 @@ impl VisionReader {
         let keys = &self.rotators.primary;
         let (mut failed, mut rested): (HashSet<i64>, HashSet<i64>) = Default::default();
         let mut last: Option<anyhow::Error> = None;
+        let (mut no_text, mut unfinished) = (false, false);
         loop {
             let entry = match keys.pick_for(Some(CONTEXT), &failed) {
                 PoolPick::Ready(entry) => entry,
@@ -963,6 +986,7 @@ impl VisionReader {
                         _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => continue,
                     }
                 }
+                PoolPick::Empty if no_text && !unfinished => return Ok(String::new()),
                 PoolPick::Empty => return Err(last.unwrap_or_else(|| anyhow!(ERR_NO_KEYS))),
             };
             let mut tried = failed.clone();
@@ -971,11 +995,17 @@ impl VisionReader {
             let error = match self.send(&entry, &request, path, others, cancel).await {
                 Ok(text) => {
                     keys.record_success(entry.id);
-                    return Ok(text);
+                    if !text.is_empty() {
+                        return Ok(text);
+                    }
+                    no_text = true; // the next key looks at the picture too
+                    failed.insert(entry.id);
+                    continue;
                 }
                 Err(_) if cancel.is_cancelled() => bail!("Cancelled"),
                 Err(error) => error,
             };
+            unfinished |= error.is::<Unfinished>() || error.is::<dispatch::BlockedResponse>();
             keys.record_error(entry.id, &error.to_string());
             if others && dispatch::is_rate_limit_error(&error.to_string()) && rested.insert(entry.id) {
                 keys.mark_cooldown(entry.id, entry.cooldown_secs.max(1) as i64);
@@ -1067,6 +1097,7 @@ mod tests {
     fn the_tables_match_python() {
         let c = cases();
         assert_eq!((json!(DEFAULT_SYSTEM_PROMPT), json!(DEFAULT_USER_PROMPT)), (c["prompts"]["system"].clone(), c["prompts"]["user"].clone()));
+        assert_eq!((MAIN_MODEL_READS, MAIN_KEYS_READ), (s(&c["texts"]["MAIN_MODEL_READS"]), s(&c["texts"]["MAIN_KEYS_READ"])));
         assert_eq!(json!(LANGUAGES), c["languages"]);
         assert_eq!(json!(AUTO_MODELS.iter().copied().collect::<HashMap<_, _>>()), c["auto_models"]);
         let file = |f: &manga::ModelFile, row: &Value| {
@@ -1205,6 +1236,9 @@ mod tests {
         let pool = |model: &str| json!({"video_ocr_model": model, "use_vision_ocr_keys": true, "vision_ocr_keys": keys});
         assert_eq!(open(pool("pool")).unwrap(), 2);
         assert_eq!(open(pool("pool:gpt-4o")).unwrap(), 1);
+        // the settings chose these keys: the pool's own switch doesn't matter while it has an enabled entry
+        let off = json!({"video_ocr_model": "pool", "use_vision_ocr_keys": false, "vision_ocr_keys": keys, "model": "deepseek-chat"});
+        assert_eq!(open(off).unwrap(), 2);
         assert_eq!(open(pool("pool:gpt-5")).err().unwrap().to_string(), "Vision OCR Keys has no enabled entry with the model gpt-5.");
         let empty = json!({"video_ocr_model": "pool", "use_vision_ocr_keys": true, "vision_ocr_keys": []});
         assert_eq!(open(empty).err().unwrap().to_string(), ERR_NO_KEYS);
@@ -1230,7 +1264,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let info = tools.probe(Path::new(video), None).unwrap();
             let stream = info.streams.iter().find(|s| s.can_ocr()).unwrap();
-            let pictures = tools.extract_pictures(&info, stream, &tmp.path().join("pictures"), None).unwrap();
+            let pictures = tools.extract_pictures(&info, stream, &tmp.path().join("pictures"), None, &|_, line| println!("{line}")).unwrap();
             let files: Vec<PathBuf> = pictures.iter().map(|p| p.path.clone()).collect();
             let data = PathBuf::from(var("GLOSSARION_OCR_E2E"));
             let read = tokio::task::spawn_blocking(move || {

@@ -826,7 +826,14 @@ fn save_pictures(folder: &Path, pictures: &[Value]) -> Result<()> {
 }
 
 /// The record's pictures; taken out of the video when one that still has to be read is not there.
-fn picture_list(folder: &Path, info: &MediaInfo, stream: &Stream, tools: &FfmpegTools, cancel: &CancellationToken) -> Result<Vec<Value>> {
+fn picture_list(
+    folder: &Path,
+    info: &MediaInfo,
+    stream: &Stream,
+    tools: &FfmpegTools,
+    cancel: &CancellationToken,
+    log: &dyn Fn(&str, String),
+) -> Result<Vec<Value>> {
     let place = folder.join(SOURCE_FOLDER).join(PICTURES_FOLDER);
     let record = load_record(folder).unwrap_or_default();
     let done = |p: &Value| text(p, "status") == "done";
@@ -835,7 +842,7 @@ fn picture_list(folder: &Path, info: &MediaInfo, stream: &Stream, tools: &Ffmpeg
         return Ok(known.to_vec());
     }
     let pictures: Vec<Value> = tools
-        .extract_pictures(info, stream, &place, Some(cancel))?
+        .extract_pictures(info, stream, &place, Some(cancel), log)?
         .into_iter()
         .map(|p| {
             let same = known.iter().find(|k| done(k) && k["start"] == p.start && k["end"] == p.end).cloned();
@@ -1660,9 +1667,9 @@ impl JobEngine {
         };
         log("info", format!("🖼️ Taking the subtitle pictures out of {}...", name_of(&input.info.path)));
         let pictures = {
-            let (folder, info, stream, tools, stop) =
-                (input.folder.clone(), input.info.clone(), stream.clone(), tools.clone(), stop.clone());
-            blocking(move || picture_list(&folder, &info, &stream, &tools, &stop)).await?
+            let (folder, info, stream, tools, stop, log) =
+                (input.folder.clone(), input.info.clone(), stream.clone(), tools.clone(), stop.clone(), log.clone());
+            blocking(move || picture_list(&folder, &info, &stream, &tools, &stop, &log)).await?
         };
         let open = |files: Vec<PathBuf>| {
             let (ocr, stop, log, data_dir) = (ocr.clone(), stop.clone(), log.clone(), self.data_dir.clone());
@@ -2556,7 +2563,7 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
         let run = |failing: &'static str| {
             let (asked, folder, info, stream) = (asked.clone(), folder.clone(), info.clone(), stream.clone());
-            let pictures = picture_list(&folder, &info, &stream, &tools, &token).unwrap();
+            let pictures = picture_list(&folder, &info, &stream, &tools, &token, &|_, line| println!("{line}")).unwrap();
             let token = token.clone();
             async move {
                 asked.lock().unwrap().clear();

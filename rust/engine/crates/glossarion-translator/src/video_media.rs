@@ -465,8 +465,8 @@ pub struct Picture {
 }
 
 /// `(start, end, timestamp)` in milliseconds of every picture, from ffprobe's `-show_frames` of the track. `start`:
-/// [`MediaInfo::start`]; `timestamp` still counts it, as the names of the picture files do. A picture stays until its
-/// own end or the next event, whichever is first.
+/// [`MediaInfo::start`]; `timestamp` still counts it: ffmpeg names the picture's file after it. A picture stays until
+/// its own end or the next event, whichever is first.
 pub fn picture_times(frames: &[Value], start: f64, duration: f64) -> Vec<(i64, i64, i64)> {
     let ms = |seconds: f64| if seconds > 0.0 { (seconds * 1000.0 + 0.5) as i64 } else { 0 };
     let at_of = |frame: &Value| {
@@ -492,9 +492,10 @@ pub fn picture_times(frames: &[Value], start: f64, duration: f64) -> Vec<(i64, i
             (None, None) if duration > 0.0 => (at + PICTURE_MS).min((at + 1).max(offset + (duration * 1000.0) as i64)),
             (None, None) => at + PICTURE_MS,
         };
-        let begin = (at + if shown < FOREVER { shown } else { 0 } - offset).max(0);
+        let drawn = at + if shown < FOREVER { shown } else { 0 }; // a VobSub picture can start later than its packet
+        let begin = (drawn - offset).max(0);
         if end - offset > begin {
-            pictures.push((begin, end - offset, at));
+            pictures.push((begin, end - offset, drawn));
         }
     }
     pictures
@@ -995,8 +996,15 @@ impl FfmpegTools {
     }
 
     /// Write a picture track's pictures into `folder` (emptied first), each cut to what is drawn. Empty ones are left
-    /// out, and one shown twice in a row is one.
-    pub fn extract_pictures(&self, info: &MediaInfo, stream: &Stream, folder: &Path, cancel: Cancel) -> Result<Vec<Picture>> {
+    /// out, and one shown twice in a row is one. `log` is told of a picture that did not come out.
+    pub fn extract_pictures(
+        &self,
+        info: &MediaInfo,
+        stream: &Stream,
+        folder: &Path,
+        cancel: Cancel,
+        log: &dyn Fn(&str, String),
+    ) -> Result<Vec<Picture>> {
         if !stream.can_ocr() {
             let codec = if stream.codec.is_empty() { "unknown" } else { &stream.codec };
             bail!("Track {} of {} has no pictures to read ({codec}).", stream.index, info.name());
@@ -1004,12 +1012,20 @@ impl FfmpegTools {
         let work = folder.with_file_name(format!("{}.partial", name_of(folder)));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work)?;
-        let made = self.pictures_into(info, stream, &work, folder, cancel);
+        let made = self.pictures_into(info, stream, &work, folder, cancel, log);
         let _ = std::fs::remove_dir_all(&work);
         made
     }
 
-    fn pictures_into(&self, info: &MediaInfo, stream: &Stream, work: &Path, folder: &Path, cancel: Cancel) -> Result<Vec<Picture>> {
+    fn pictures_into(
+        &self,
+        info: &MediaInfo,
+        stream: &Stream,
+        work: &Path,
+        folder: &Path,
+        cancel: Cancel,
+        log: &dyn Fn(&str, String),
+    ) -> Result<Vec<Picture>> {
         let track = work.join("track.mks"); // read the big file once, for the track alone
         let mut args = strings(&["-copyts", "-i", &text(&info.path), "-map", &format!("0:{}", stream.index), "-c", "copy"]);
         args.extend(strings(&["-f", "matroska", &text(&track)]));
@@ -1023,6 +1039,11 @@ impl FfmpegTools {
         let times = picture_times(frames, info.start, info.duration);
         if !times.is_empty() {
             self.run(picture_args(&track, picture_canvas(info, stream), &work.join("%d.png")), &info.path, "error", cancel)?;
+        }
+        let missing = times.iter().filter(|(_, _, at)| !work.join(format!("{at}.png")).is_file()).count();
+        if missing > 0 {
+            let (total, name) = (times.len(), info.name());
+            log("warn", format!("⚠️ {missing} of {total} subtitle pictures did not come out of {name}; their lines are missing."));
         }
         let cut = |at: i64| match cancel.is_some_and(|c| c.is_cancelled()) {
             true => Err(anyhow!("Cancelled")),
@@ -1410,7 +1431,8 @@ mod tests {
             assert_eq!(made.streams.iter().map(|x| x.codec.as_str()).collect::<Vec<_>>(), codecs);
         }
 
-        // a VTT file with a style: ffmpeg leaves the STYLE block out of the video, the ASS track made from it keeps the look
+        // a VTT file with a style: ffmpeg leaves the STYLE block out of the video (6.1 the lines too), the ASS track made
+        // from it keeps lines and look
         let style = "Style: Mine,Comic Test,70,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1";
         let (vtt, _) = subtitle_style::convert(&std::fs::read_to_string(at("a.srt")).unwrap(), ".srt", "vtt", style, false);
         assert!(vtt.contains("Comic Test"));
@@ -1424,8 +1446,16 @@ mod tests {
             assert_eq!(made.subtitles()[0].codec, codec);
             let back = tools.extract_subtitle(&made, made.subtitles()[0], &at("styled").join(codec), None).unwrap();
             let back = std::fs::read_to_string(&back).unwrap();
-            assert!(back.contains("there") && back.contains("Comic Test") == kept, "{back}");
+            assert!(back.contains("Comic Test") == kept && (back.contains("there") || !kept), "{back}");
         }
+
+        // VobSub pictures that start later than their packets
+        std::fs::write(at("late.mkv"), include_bytes!("../../../../../tests/fixtures/vobsub_late.mkv")).unwrap();
+        let late = tools.probe(&at("late.mkv"), None).unwrap();
+        let log = |_: &str, line: String| panic!("{line}");
+        let pictures = tools.extract_pictures(&late, late.subtitles()[0], &at("late"), None, &log).unwrap();
+        let times: Vec<_> = pictures.iter().map(|p| (p.start, p.end)).collect();
+        assert_eq!(times, [(102, 1490), (2352, 3740), (6000, 7490)]);
 
         let text_track = tools.extract_subtitle(&mp4, mp4.subtitles()[0], &at("back"), None).unwrap();
         assert_eq!(name_of(&text_track), "back.srt");

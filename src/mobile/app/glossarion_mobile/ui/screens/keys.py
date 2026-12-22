@@ -871,21 +871,30 @@ class KeysController:
                 self.set_keys(pool, keys)
             return changed
 
-    def copy_to(self, pool: str, indices: Iterable[int], target: str, *, move: bool = False) -> int:
+    def copy_to(self, pool: str, indices: Iterable[int], target: str, *, move: bool = False) -> tuple:
+        """``(copied, [errors])``: an entry the target pool refuses (a text model in Vision OCR Keys) stays where it
+        is."""
         if self.spec(pool).id == self.spec(target).id:
-            return 0
+            return 0, []
+        errors: list = []
         with self._lock:
             keys = self.keys(pool)
-            picked = sorted({i for i in indices if 0 <= i < len(keys)})
+            picked = []
+            for i in sorted({i for i in indices if 0 <= i < len(keys)}):
+                clean, error = self.backend.validate(keys[i], self.spec(target).id)
+                if clean is None:
+                    errors.append(error or "invalid")
+                else:
+                    picked.append(i)
             if not picked:
-                return 0
+                return 0, errors
             dest = self.keys(target)
             dest.extend(copy.deepcopy(keys[i]) for i in picked)
             values = {self.spec(target).config_key: dest}
             if move:
                 values[self.spec(pool).config_key] = [k for i, k in enumerate(keys) if i not in set(picked)]
             self.store.set_many(values)
-            return len(picked)
+            return len(picked), errors
 
     # ---- tests -----------------------------------------------------------------------------------------
 
@@ -1725,11 +1734,13 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         return None
 
     def copy_selected(self, target: str, *, move: bool) -> int:
-        count = self.controller.copy_to(self.pool, sorted(self.selected), target, move=move)
+        count, errors = self.controller.copy_to(self.pool, sorted(self.selected), target, move=move)
         if move:
             self.selected.clear()
         self.render()
         _push(self.list_view)
+        if errors:
+            self.say(f"{len(errors)} of {count + len(errors)} key(s) not {'moved' if move else 'copied'}: {errors[0]}")
         return count
 
     def _schedule_now(self) -> Any:

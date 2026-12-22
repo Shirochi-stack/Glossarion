@@ -216,9 +216,9 @@ def client(monkeypatch, tmp_path):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append(request)
             content, reason = answers[request["model"]]
-            data = json.dumps({"id": "x", "object": "chat.completion", "model": "m", "created": 1, "choices": [
+            data = json.dumps({"error": {"message": "Invalid API key", "code": "invalid_api_key"}} if not reason else {"id": "x", "object": "chat.completion", "model": "m", "created": 1, "choices": [
                 {"index": 0, "finish_reason": reason, "message": {"role": "assistant", "content": content}}]}).encode()
-            self.send_response(200)
+            self.send_response(200 if reason else 401)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -257,6 +257,53 @@ def test_a_picture_goes_to_the_next_entry_after_a_failure(client):
     with pytest.raises(Exception, match="The picture was not read: the answer was cut off"):
         client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
     assert {request["model"] for request in seen} == {"cut-vl"}
+
+
+def test_a_picture_without_text(client, monkeypatch):
+    """An empty answer is "no text here" when every entry that answered says so; one that was cut off or refused the
+    picture is not outvoted."""
+    client, answers, seen, entries = client
+    answers.update({"a-vl": ("", "stop"), "b-vl": ("", "end_turn"), "cut-vl": ("", "length"),
+                    "no-vl": ("", "content_filter"), "dead-vl": ("", None), "good-vl": ("안녕", "stop")})
+    for models, wanted in ((("a-vl",), ""), (("a-vl", "b-vl"), ""), (("a-vl", "dead-vl"), ""), (("a-vl", "good-vl"), "안녕"),
+                           (("a-vl", "cut-vl"), "cut off"), (("no-vl", "a-vl"), "refused")):
+        config = {so.KEYS: entries(*models), "video_ocr_model": "pool"}
+        so.configure_key_pool(config, so.load(config))
+        seen.clear()
+        if wanted in ("", "안녕"):
+            assert client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == wanted, models
+            assert list(dict.fromkeys(request["model"] for request in seen)) == list(models)
+        else:
+            with pytest.raises(Exception, match=wanted):
+                client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
+    # the main model, while the pool is off and empty: asked once
+    from unified_api_client import UnifiedClient
+    monkeypatch.setenv("USE_CUSTOM_OPENAI_ENDPOINT", "1")
+    monkeypatch.setenv("OPENAI_CUSTOM_BASE_URL", entries("x")[0]["azure_endpoint"])
+    lines = []
+    so.configure_key_pool({"video_ocr_model": "pool"}, so.load({"video_ocr_model": "pool"}), lines.append, "a-vl")
+    assert lines == [so.MAIN_MODEL_READS.format(model="a-vl")]
+    seen.clear()
+    main = UnifiedClient(model="a-vl", api_key="sk-main", output_dir=client.output_dir)
+    assert main.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == "" and len(seen) == 1
+    # "Empty response = safety filter" is the user's own rule and stays
+    monkeypatch.setenv("DISABLE_EMPTY_SAFETY_HEURISTIC", "0")
+    with pytest.raises(Exception, match="not read"):
+        main.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
+
+
+def test_the_chosen_keys_are_used_while_the_pool_is_off(client):
+    client, answers, seen, entries = client
+    answers["good-vl"] = ("안녕", "stop")
+    config, lines = {so.TOGGLE: False, so.KEYS: entries("good-vl"), "video_ocr_model": "pool"}, []
+    so.configure_key_pool(config, so.load(config), lines.append, "deepseek-chat")
+    assert client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == "안녕"
+    assert [request["model"] for request in seen] == ["good-vl"] and lines == ["👁️ Vision OCR Keys: 1 entries"]
+    # every entry turned off: like an empty pool
+    config[so.KEYS][0]["enabled"] = False
+    config.update(use_multi_api_keys=True, multi_api_keys=[{"api_key": "k", "model": "m"}])
+    so.configure_key_pool(config, so.load(config), lines.append, "deepseek-chat")
+    assert lines[1:] == [so.MAIN_KEYS_READ] and os.environ["USE_VISION_OCR_KEYS"] == "0"
 
 
 def test_what_the_pool_says_without_an_entry(client):

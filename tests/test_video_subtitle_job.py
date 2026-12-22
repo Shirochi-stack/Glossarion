@@ -2,6 +2,8 @@
 through ``_translation_worker`` with a fake media backend and a fake server for transcription and translation."""
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import re
@@ -17,6 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+import subtitle_ocr  # noqa: E402
 import subtitle_settings as ss  # noqa: E402
 import transcription_core as tc  # noqa: E402
 import video_media as vm  # noqa: E402
@@ -506,11 +509,19 @@ class Server:
                         data = {"segments": [{"start": 1, "end": 2, "text": f"안녕 {test.audio}"},
                                              {"start": 3, "end": 4, "text": "친구"}]}
                 elif b"image_url" in body:
-                    test.pictures.append(json.loads(body))
-                    reason = "length" if test.pictures[-1]["model"] == "first-vl" else "stop"
+                    request = json.loads(body)
+                    test.pictures.append(request)
+                    reason = "length" if request["model"] == "first-vl" else "stop"
+                    url = next(part["image_url"]["url"] for part in request["messages"][-1]["content"] if "image_url" in part)
+                    from PIL import Image
+                    with Image.open(io.BytesIO(base64.b64decode(url.partition(",")[2]))) as picture:
+                        logo = picture.width == 60 + 2 * subtitle_ocr._MARGIN   # the second line's picture
+                    if logo:
+                        reason = "stop"   # no text in it, say both entries
                     data = {"id": "x", "object": "chat.completion", "model": "m", "created": 1,
                             "choices": [{"index": 0, "finish_reason": reason,
-                                         "message": {"role": "assistant", "content": "안녕\nannyeong haseyo"}}],
+                                         "message": {"role": "assistant",
+                                                     "content": "" if logo else "안녕\nannyeong haseyo"}}],
                             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
                 else:
                     messages = json.loads(body)["messages"]
@@ -625,7 +636,7 @@ def _drive(work):
     files[:] = [video(work, "ep05.mkv", WITH_PICTURES)]
     owner.config.update(video_output_languages=["English"], auto_glossary_mode="off", enable_auto_glossary=False,
                         video_ocr_model="pool", video_ocr_workers=2, video_ocr_system_prompt="Read the picture.",
-                        video_ocr_user_prompt="Only the text.", use_vision_ocr_keys=True, vision_ocr_keys=[
+                        video_ocr_user_prompt="Only the text.", use_vision_ocr_keys=False, vision_ocr_keys=[
                             {"api_key": "sk-v", "model": model, "use_individual_endpoint": True,
                              "azure_endpoint": server.url, "enabled": True} for model in ("first-vl", "deepseek-chat", "second-vl")])
     owner.auto_glossary_mode_var = "off"
@@ -684,7 +695,9 @@ def test_whole_runs(tmp_path):
     assert "ep04.de.srt" in german["error"] and any(line.startswith("❌ German: ") for line in blocked["logs"])
 
     assert pictures["result"] is True and pictures["records"]["source"]["state"] == "read", pictures["logs"]
-    assert pictures["files"]["ep05/ep05.en.srt"].count("EN 안녕\n") == 3   # without the reading below it
+    assert pictures["files"]["ep05/ep05.en.srt"].count("EN 안녕\n") == 2   # without the reading below it
+    assert [(p["start"], p["status"], bool(p["text"])) for p in pictures["records"]["pictures"]] == [
+        (1000, "done", True), (4000, "done", False), (8000, "done", True)]   # one without text is read too
     assert {request["model"] for request in pictures["pictures"]} == {"first-vl", "second-vl"}   # deepseek has no eyes
     for request in pictures["pictures"]:   # the two prompts of the settings and the picture, nothing else
         system, user = request["messages"]

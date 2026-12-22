@@ -99,7 +99,7 @@ def test_every_pools_keys_store_their_instance_like_the_desktop(tmp_path):
             assert "instance" not in stored[1], (pid, stored[1])
             assert [instance_plan.key_instance(row) for row in stored] == [2, 1]
         # a key copied to another pool keeps its instance
-        assert keys.copy_to("main", [0], "fallback") == 1
+        assert keys.copy_to("main", [0], "fallback") == (1, [])
         assert store.get("fallback_keys")[-1]["instance"] == 2
     finally:
         store._saver.close()

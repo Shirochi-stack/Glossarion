@@ -62,7 +62,8 @@ GROUP_TITLE = "Picture subtitles (OCR)"
 GROUP_ABOUT = "Subtitle tracks that are pictures (PGS, VobSub, DVB) are read into text before they are translated."
 MODEL_LABEL = "Read with:"
 MODEL_TIP = ("The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one "
-             "for the language of the subtitles. Vision OCR Keys sends each picture to a vision model.")
+             "for the language of the subtitles. Vision OCR Keys sends each picture to a vision model: the entries of "
+             "that key pool, or the main model while the pool is off and has no entry.")
 LANGUAGE_LABEL = "Subtitle language:"
 LANGUAGE_TIP = "For the automatic model. Auto-detect uses the language the track says, or finds it in the pictures."
 DETECTOR_LABEL = "Find the text lines first"
@@ -125,10 +126,16 @@ ERR_NOT_VISION = ("{model} can't read pictures. Vision OCR Keys takes vision mod
                   "gpt-4o or ollamapull/qwen2.5vl.")
 ERR_NO_KEYS = "Vision OCR Keys has no enabled entry. Add a vision model (for example ollamapull/qwen2.5vl)."
 ERR_NO_KEY_FOR = "Vision OCR Keys has no enabled entry with the model {model}."
+MAIN_MODEL_READS = "👁️ Vision OCR Keys is off and has no entry: the main model reads the pictures ({model})"
+MAIN_KEYS_READ = "👁️ Vision OCR Keys is off and has no entry: the main API keys read the pictures"
 
 
 class OcrError(ValueError):
     """A picture could not be read, or nothing here can read it; the text says what to do."""
+
+
+class Unfinished(OcrError):
+    """A model saw the picture and did not finish: cut off, or refused."""
 
 
 # ---- the settings ---------------------------------------------------------------------------------------------------
@@ -250,17 +257,19 @@ def vision_entries(keys: Any, model: str = "") -> List[dict]:
             and (not model or str(key.get("model") or "").strip() == model)]
 
 
-def configure_key_pool(config: dict, settings: OcrSettings, log: Optional[Callable[[str], None]] = None) -> None:
-    """Set up Vision OCR Keys for a run (the environment and the in-memory pool), narrowed to the chosen model. Off: the
-    main model reads the pictures. OcrError when nothing in it can."""
+def configure_key_pool(config: dict, settings: OcrSettings, log: Optional[Callable[[str], None]] = None,
+                       model: str = "") -> None:
+    """Set up Vision OCR Keys for a run (the environment and the in-memory pool), narrowed to the chosen model. The
+    settings chose these keys, so the pool's own switch only matters without an enabled entry: on is an OcrError, off
+    leaves the pictures to the main ``model``."""
     from unified_api_client import UnifiedClient
-    use = bool(config.get('use_vision_ocr_keys', False)) or bool(settings.key_model)
-    keys = vision_entries(config.get('vision_ocr_keys', []), settings.key_model) if use else []
+    keys = vision_entries(config.get('vision_ocr_keys', []), settings.key_model)
     enabled = [key for key in keys if key.get("enabled", True)]
+    use = bool(enabled) or bool(config.get('use_vision_ocr_keys', False)) or bool(settings.key_model)
     if use and not enabled:
         raise OcrError(ERR_NO_KEY_FOR.format(model=settings.key_model) if settings.key_model else ERR_NO_KEYS)
     os.environ["USE_VISION_OCR_KEYS"] = "1" if use else "0"
-    os.environ["VISION_OCR_API_KEYS"] = json.dumps(keys)
+    os.environ["VISION_OCR_API_KEYS"] = json.dumps(keys if use else [])
     if use:
         UnifiedClient.set_in_memory_vision_ocr_keys(
             keys, force_rotation=config.get("force_key_rotation", True),
@@ -269,17 +278,26 @@ def configure_key_pool(config: dict, settings: OcrSettings, log: Optional[Callab
             log(f"👁️ Vision OCR Keys: {len(enabled)} entries")
     else:
         UnifiedClient.clear_in_memory_vision_ocr_keys()
+        if log:
+            log(MAIN_KEYS_READ if config.get('use_multi_api_keys') and config.get('multi_api_keys')
+                else MAIN_MODEL_READS.format(model=model))
+
+
+def finished(reason: Any) -> bool:
+    """The model says that it ended by itself. An empty answer is then "no text in this picture" (a logo, a note)."""
+    return str(reason or "").strip().lower() in ("stop", "end_turn", "stop_sequence", "completed", "complete", "eos")
 
 
 def answer(result: Any) -> str:
-    """The text of a client's ``(content, finish_reason)``; OcrError when the model did not read the whole picture."""
-    content, reason = result
-    text, reason = str(content or "").strip(), str(reason or "stop").lower()
+    """The text of a client's ``(content, finish_reason)``, "" for a picture without text; OcrError when the model did
+    not read the whole picture."""
+    content, given = result
+    text, reason = str(content or "").strip(), str(given or "stop").lower()
     if reason in ("length", "incomplete", "max_tokens"):
-        raise OcrError("the answer was cut off")
+        raise Unfinished("the answer was cut off")
     if any(word in reason for word in ("filter", "safety", "prohibited", "refusal")):
-        raise OcrError("the service refused the picture")
-    if reason in ("error", "other_error", "cancelled", "timeout") or not text:
+        raise Unfinished("the service refused the picture")
+    if reason in ("error", "other_error", "cancelled", "timeout") or not (text or finished(given)):
         raise OcrError("the model sent no text")
     return text
 

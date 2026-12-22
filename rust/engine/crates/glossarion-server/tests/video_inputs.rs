@@ -41,13 +41,15 @@ fn main() {
         }
         // a picture track: its events, then one picture for each
         "matroska" if last.ends_with("track.mks") => {
-            let event = |at: u32, rects: u32| format!("{{\"pts_time\": \"{at}\", \"num_rects\": {rects}}}");
-            let frames = [event(1, 1), event(2, 0), event(3, 1), event(4, 0)].join(",");
+            let event = |at: u32, late: u32, rects: u32| {
+                format!("{{\"pts_time\": \"{at}\", \"start_display_time\": {late}, \"num_rects\": {rects}}}")
+            };
+            let frames = [event(1, 0, 1), event(2, 0, 0), event(3, 100, 1), event(4, 0, 0), event(5, 0, 1), event(6, 0, 0)].join(",");
             std::fs::write(last, format!("{{\"frames\": [{frames}]}}")).unwrap()
         }
         "image2" => {
             let me = std::env::current_exe().unwrap();
-            for at in ["1000", "3000"] {
+            for at in ["1000", "3100", "5000"] {
                 std::fs::copy(me.with_file_name(format!("{at}.png")), last.replace("%d", at)).unwrap();
             }
         }
@@ -64,7 +66,7 @@ struct Mock {
     /// The size of each transcribed part; one after the first fails until `ready`.
     parts: Arc<Mutex<Vec<usize>>>,
     ready: Arc<Mutex<bool>>,
-    /// `(model, prompts)` of each picture; the second one fails until `ready`.
+    /// `(model, prompts)` of each picture; the second one fails until `ready`, the third one has no text.
     pictures: Arc<Mutex<Vec<(String, String)>>>,
 }
 
@@ -81,14 +83,19 @@ async fn read_picture(State(mock): State<Mock>, Json(body): Json<Value>) -> (Sta
     let parts = messages.last().unwrap()["content"].as_array().unwrap();
     let url = parts.iter().find_map(|p| p["image_url"]["url"].as_str()).unwrap();
     let png = base64::engine::general_purpose::STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
-    let first = image::load_from_memory(&png).unwrap().width() < 150;
+    let width = image::load_from_memory(&png).unwrap().width();
+    let (first, second) = (width < 150, width > 200);
     let user = parts.iter().find_map(|p| p["text"].as_str()).unwrap();
     let prompts = format!("{}|{user}", messages[0]["content"].as_str().unwrap());
     mock.pictures.lock().unwrap().push((body["model"].as_str().unwrap().into(), prompts));
-    if !first && !*mock.ready.lock().unwrap() {
+    if second && !*mock.ready.lock().unwrap() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "no such picture"}})));
     }
-    let text = if first { "kon ban wa\nこんばんは" } else { "さようなら" };
+    let text = match (first, second) {
+        (true, _) => "kon ban wa\nこんばんは",
+        (_, true) => "さようなら",
+        _ => "",
+    };
     let answer = json!({"model": "llava", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
     (StatusCode::OK, Json(answer))
@@ -175,7 +182,8 @@ fn build_tools(folder: &Path) {
     assert!(std::process::Command::new(rustc).arg(&source).arg("-o").arg(&program).status().unwrap().success());
     std::fs::copy(&program, folder.join(format!("ffprobe{suffix}"))).unwrap();
     std::fs::write(folder.join("1000.png"), picture(60)).unwrap();
-    std::fs::write(folder.join("3000.png"), picture(180)).unwrap();
+    std::fs::write(folder.join("3100.png"), picture(180)).unwrap();
+    std::fs::write(folder.join("5000.png"), picture(120)).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let all = std::iter::once(folder.to_path_buf()).chain(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(all).unwrap());
@@ -411,11 +419,13 @@ async fn videos_are_translated_into_every_language() {
     let three = library["books"].as_array().unwrap().iter().find(|b| b["title"] == "ep03").unwrap();
     let id3 = three["id"].as_str().unwrap();
     let folder3 = Path::new(three["output_folder"].as_str().unwrap());
-    let key = json!({"provider": "custom", "model": "llava", "api_key": "k", "custom_endpoint": vision_url, "use_individual_endpoint": true});
+    let key = |model: &str| {
+        json!({"provider": "custom", "model": model, "api_key": "k", "custom_endpoint": vision_url, "use_individual_endpoint": true})
+    };
     set(json!({
         "video_subtitle_ask_again": true, "video_output_languages": ["Korean"], "video_ocr_model": "pool", "video_ocr_workers": 1,
         "video_ocr_system_prompt": "Read.", "video_ocr_user_prompt": "The text:", "max_retries": 1,
-        "use_vision_ocr_keys": true, "vision_ocr_keys": [key],
+        "use_vision_ocr_keys": false, "vision_ocr_keys": [key("llava"), key("llava-13b")],
     }))
     .await
     .unwrap();
@@ -438,15 +448,16 @@ async fn videos_are_translated_into_every_language() {
     assert_eq!(mock.pictures.lock().unwrap()[0], ("llava".to_string(), "Read.|The text:".to_string()), "nothing else is in the request");
     assert!(read(&mock) >= 2 && calls(&mock).is_empty());
     let stages = c.stages(id3).await;
-    assert!(stages[1].starts_with("Subtitle pictures = Failed 1 of 2 read, 1 failed: "), "{stages:?}");
+    assert!(stages[1].starts_with("Subtitle pictures = Failed 2 of 3 read, 1 failed: "), "{stages:?}");
 
     *mock.ready.lock().unwrap() = true;
     assert_eq!(c.wait(&c.job(run.clone()).await, "").await["state"], "done");
     assert_eq!(read(&mock), 1);
     let stages = c.stages(id3).await;
-    assert_eq!(stages[..2], ["Subtitles (Japanese) = Read with OCR ep03.srt", "Subtitle pictures = Done 2 of 2 read"]);
+    assert_eq!(stages[..2], ["Subtitles (Japanese) = Read with OCR ep03.srt", "Subtitle pictures = Done 3 of 3 read"]);
     let korean = std::fs::read_to_string(folder3.join("ep03.ko.srt")).unwrap();
-    assert!(korean.contains("00:00:01,000 --> 00:00:02,000\nEvening") && korean.contains("00:00:03,000 --> 00:00:04,000\nBye"), "{korean}");
+    assert!(korean.contains("00:00:01,000 --> 00:00:02,000\nEvening") && korean.contains("00:00:03,100 --> 00:00:04,000\nBye"), "{korean}");
+    assert_eq!(korean.matches("-->").count(), 2, "the picture without text is no line: {korean}");
     assert!(!korean.contains("kon ban wa"), "the reading above the line: {korean}");
 
     // "Read the pictures again"
@@ -454,5 +465,5 @@ async fn videos_are_translated_into_every_language() {
     assert_eq!(c.post("/api/video/reread", json!({"book": id3})).await["ok"], true);
     assert!(c.stages(id3).await[1].starts_with("Subtitle pictures = Pending"));
     assert_eq!(c.wait(&c.job(run).await, "").await["state"], "done");
-    assert_eq!(read(&mock), 2);
+    assert_eq!(read(&mock), 4, "both keys look at the picture without text, once");
 }

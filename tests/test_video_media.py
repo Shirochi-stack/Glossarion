@@ -185,6 +185,20 @@ def test_operations_go_through_the_backend_and_write_whole_files(fake, tmp_path)
     assert lines == ["Track 11 (attachment) cannot be kept in MKV, so it is left out."]
 
 
+def test_a_picture_that_did_not_come_out_is_said(fake, tmp_path, monkeypatch):
+    from PIL import Image
+
+    def extract(info, stream, folder, cancel=None):
+        Image.new("RGBA", (20, 10), (255, 255, 255, 255)).save(os.path.join(folder, "1000.png"))
+        return [(1000, 2000, 1000), (3000, 4000, 3000)]
+
+    monkeypatch.setattr(fake, "extract_pictures", extract)
+    track, lines = vm.Stream(index=9, position=9, kind="subtitle", codec="dvd_subtitle"), []
+    pictures = vm.extract_pictures(vm.MediaInfo("ep01.mkv"), track, str(tmp_path / "pictures"), log=lines.append)
+    assert [(p.start, p.end) for p in pictures] == [(1000, 2000)]
+    assert lines == ["⚠️ 1 of 2 subtitle pictures did not come out of ep01.mkv; their lines are missing."]
+
+
 @pytest.mark.parametrize("error", [vm.MediaError("disk full"), vm.MediaCancelled(vm.ERR_STOPPED)])
 def test_nothing_half_written_stays(fake, tmp_path, error):
     fake.fail = error
@@ -594,6 +608,15 @@ def test_real_pictures(ff, media, tmp_path, name, codec):
             assert image.mode == "RGBA" and abs(image.width - size[0]) <= 2 and abs(image.height - size[1]) <= 2
         assert abs(picture.start - start) <= 60 and abs(picture.end - end) <= 60, (picture, start, end)
     assert not os.path.exists(str(folder) + ".partial")
+
+
+def test_real_pictures_that_start_later_than_their_packets(ff, tmp_path):
+    """``fixtures/vobsub_late.mkv``: three VobSub pictures; the display start of the first two is 102 ms."""
+    path, lines = shutil.copy(Path(ROOT, "tests/fixtures/vobsub_late.mkv"), tmp_path), []
+    info = vm.probe(str(path))
+    pictures = vm.extract_pictures(info, info.subtitles[0], str(tmp_path / "pictures"), log=lines.append)
+    assert [(p.start, p.end) for p in pictures] == [(102, 1490), (2352, 3740), (6000, 7490)] and lines == []
+    assert all(os.path.isfile(p.path) for p in pictures)
 
 
 def test_real_audio_and_silences(media, tmp_path):

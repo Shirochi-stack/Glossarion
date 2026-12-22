@@ -47,6 +47,7 @@ NOT_INSTALLED = "ffmpeg is not installed. Install \"Video subtitles (ffmpeg)\" u
 ERR_NO_AUDIO = "{name} has no audio track."
 ERR_NOT_TEXT = "Track {track} of {name} has no text to extract ({codec})."
 ERR_NOT_PICTURES = "Track {track} of {name} has no pictures to read ({codec})."
+WARN_PICTURES = "⚠️ {missing} of {total} subtitle pictures did not come out of {name}; their lines are missing."
 ERR_SAME_FILE = "The output would replace {name}."
 ERR_STOPPED = "Stopped."
 
@@ -411,8 +412,8 @@ class Picture:
 
 def picture_times(frames: Iterable[Any], start: float = 0.0, duration: float = 0.0) -> List[Tuple[int, int, int]]:
     """``(start, end, timestamp)`` in milliseconds of every picture, from ffprobe's ``-show_frames`` of the track.
-    ``start``: :attr:`MediaInfo.start`; ``timestamp`` still counts it, as the names of the picture files do. A picture
-    stays until its own end or the next event, whichever is first."""
+    ``start``: :attr:`MediaInfo.start`; ``timestamp`` still counts it: ffmpeg names the picture's file after it. A
+    picture stays until its own end or the next event, whichever is first."""
     events = {}
     for frame in frames or ():
         try:
@@ -434,9 +435,10 @@ def picture_times(frames: Iterable[Any], start: float = 0.0, duration: float = 0
             end = at + int(PICTURE_SECONDS * 1000)
             if duration > 0:
                 end = min(end, max(at + 1, offset + int(duration * 1000)))
-        begin = max(0, at + (shown if shown < _FOREVER else 0) - offset)
+        drawn = at + (shown if shown < _FOREVER else 0)   # a VobSub picture can start later than its packet
+        begin = max(0, drawn - offset)
         if end - offset > begin:
-            pictures.append((begin, end - offset, at))
+            pictures.append((begin, end - offset, drawn))
     return pictures
 
 
@@ -943,9 +945,10 @@ def extract_subtitle(info: MediaInfo, stream: Stream, out_stem: str, cancel: Any
     return out_stem + extension
 
 
-def extract_pictures(info: MediaInfo, stream: Stream, folder: str, cancel: Any = None) -> List[Picture]:
+def extract_pictures(info: MediaInfo, stream: Stream, folder: str, cancel: Any = None,
+                     log: Callable[[str], Any] = print) -> List[Picture]:
     """Write a picture track's pictures into ``folder`` (emptied first), each cut to what is drawn. Empty ones are left
-    out, and one shown twice in a row is one."""
+    out, and one shown twice in a row is one. ``log`` is told of a picture that did not come out."""
     if not stream.can_ocr:
         raise MediaError(ERR_NOT_PICTURES.format(track=stream.index, name=os.path.basename(info.path),
                                                  codec=stream.codec or "unknown"))
@@ -955,6 +958,9 @@ def extract_pictures(info: MediaInfo, stream: Stream, folder: str, cancel: Any =
     os.makedirs(work)
     try:
         times = backend().extract_pictures(info, stream, work, cancel)
+        missing = sum(not os.path.isfile(os.path.join(work, f"{at}.png")) for _start, _end, at in times)
+        if missing:
+            log(WARN_PICTURES.format(missing=missing, total=len(times), name=os.path.basename(info.path)))
 
         def cut(at: int) -> str:
             """Its fingerprint; "" when nothing is drawn."""

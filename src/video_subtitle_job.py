@@ -433,7 +433,7 @@ def read_pictures(folder: str, info: Any, stream: Any,
         done = {(p["start"], p["end"]): p for p in pictures if p.get("status") == "done"}
         pictures = [done.get((p.start, p.end)) or {"start": p.start, "end": p.end, "file": os.path.basename(p.path),
                                                    "status": "pending", "text": "", "error": ""}
-                    for p in video_media.extract_pictures(info, stream, place, cancel)]
+                    for p in video_media.extract_pictures(info, stream, place, cancel, log)]
         change_record(folder, lambda r: r.update(pictures=pictures))
     if any(picture["status"] != "done" for picture in pictures):
         read, workers, language = open_reader([os.path.join(place, picture["file"]) for picture in pictures])
@@ -1027,7 +1027,7 @@ class VideoSubtitleMixin:
             api_key = self.api_key_entry.text()
             large_env.update_env(self._get_environment_variables(info.path, api_key))
             large_env.update_env({"SEND_INTERVAL_SECONDS": str(ocr.api_delay), "SEND_INTERVAL_MAX_SECONDS": ""})
-            subtitle_ocr.configure_key_pool(self.config, ocr, self.append_log)
+            subtitle_ocr.configure_key_pool(self.config, ocr, self.append_log, self.model_var)
             client = UnifiedClient(model=self.model_var, api_key=api_key or "dummy-key-for-dedicated-endpoint",
                                    output_dir=folder)
 

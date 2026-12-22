@@ -600,9 +600,36 @@ def test_contexts_are_tri_state_and_keys_copy_or_move_between_pools(tmp_path):
     assert after[0]["disabled_contexts"] == ["glossary", "translation"] and after[1]["disabled_contexts"] == ["translation"]
     keys.set_disabled_contexts("main", [0], {"glossary": True})
     assert keys.keys("main")[0]["disabled_contexts"] == ["translation"]
-    assert keys.copy_to("main", [0], "glossary") == 1 and keys.count("main") == 2 and keys.count("glossary") == 1
-    assert keys.copy_to("main", [1], "tts", move=True) == 1 and keys.count("main") == 1 and keys.count("tts") == 1
-    assert keys.copy_to("main", [0], "translation") == 0
+    assert keys.copy_to("main", [0], "glossary") == (1, []) and keys.count("main") == 2 and keys.count("glossary") == 1
+    assert keys.copy_to("main", [1], "tts", move=True) == (1, []) and keys.count("main") == 1 and keys.count("tts") == 1
+    assert keys.copy_to("main", [0], "translation") == (0, [])
+    store._saver.close()
+
+
+@needs_flet
+def test_a_text_model_is_not_copied_or_moved_to_vision_ocr(tmp_path):
+    from glossarion_mobile.ui.screens.keys import KeysScreen
+
+    store, keys = _keys(tmp_path, {"multi_api_keys": [
+        {"api_key": "a", "model": "deepseek-chat"}, {"api_key": "b", "model": "gpt-4o"}]},
+        importlib.import_module("key_pool_service"))
+
+    async def scenario():
+        page, notes = _fake_session("android")[1].page, []
+        screen = KeysScreen(parse_route("/settings/keys/main"), controller=keys, ctx=_settings_ctx(store, page), page=page,
+                            notify=lambda message, *_: notes.append(message))
+        page.views[0].controls.append(screen.get_body())
+        for move, verb in ((False, "copied"), (True, "moved")):
+            screen.toggle_select(0)
+            screen.toggle_select(1)
+            assert screen.copy_selected("vision_ocr", move=move) == 1
+            assert notes.pop().startswith(f"1 of 2 key(s) not {verb}: deepseek-chat can't read pictures.") and notes == []
+            screen.selected.clear()
+
+    asyncio.run(scenario())
+    assert [k["model"] for k in keys.keys("vision_ocr")] == ["gpt-4o", "gpt-4o"]
+    assert [k["model"] for k in keys.keys("main")] == ["deepseek-chat"]
+    assert keys.copy_to("main", [0], "vision_ocr", move=True)[0] == 0 and keys.count("main") == 1
     store._saver.close()
 
 
