@@ -59,6 +59,8 @@ from glossary_matching import (
     term_variants,
 )
 from glossary_usage import (
+    description_colon,
+    split_head_desc,
     _output_contains_term_prepared,
     prepare_translated_output_text,
 )
@@ -749,20 +751,10 @@ def _replace_token_gender(line, gender, clear=False):
     if bracket:
         return f"{line[:bracket.start()]} [{display_gender(gender)}]{line[bracket.end():]}"
 
-    # Insert immediately before the first top-level description colon.
-    paren_depth = 0
-    bracket_depth = 0
-    for index, char in enumerate(line):
-        if char == "(" and bracket_depth == 0:
-            paren_depth += 1
-        elif char == ")" and bracket_depth == 0 and paren_depth:
-            paren_depth -= 1
-        elif char == "[" and paren_depth == 0:
-            bracket_depth += 1
-        elif char == "]" and paren_depth == 0 and bracket_depth:
-            bracket_depth -= 1
-        elif char == ":" and paren_depth == 0 and bracket_depth == 0:
-            return f"{line[:index].rstrip()} [{display_gender(gender)}]{line[index:]}"
+    # Insert immediately before the colon that starts the description.
+    index = description_colon(line)
+    if index >= 0:
+        return f"{line[:index].rstrip()} [{display_gender(gender)}]{line[index:]}"
     return f"{line.rstrip()} [{display_gender(gender)}]"
 
 
@@ -813,6 +805,9 @@ def compress_glossary(
             result = drop_covered_names(
                 [result], source_text, glossary_paths=[glossary_path], settings=settings,
             )[0]
+        if isinstance(glossary_content, str) and isinstance(result, (dict, list)):
+            # Text in, text out: the callers put the result straight into a prompt.
+            return json.dumps(result, ensure_ascii=False, indent=2) if _compressed_rows(result) else ""
         return result
     except GlossaryCompressionCancelled:
         # The request this was for is being aborted. "" is what compression
@@ -957,23 +952,7 @@ def _compress_csv_glossary(csv_content, source_text, glossary_path=None, chapter
 def _token_entry_identity(line):
     body = line.strip()[2:].strip()
 
-    def _split_head_desc(text):
-        paren_depth = 0
-        bracket_depth = 0
-        for idx, ch in enumerate(text):
-            if ch == '(' and bracket_depth == 0:
-                paren_depth += 1
-            elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                paren_depth -= 1
-            elif ch == '[' and paren_depth == 0:
-                bracket_depth += 1
-            elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                bracket_depth -= 1
-            elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                return text[:idx].rstrip(), text[idx + 1:].strip()
-        return text, ""
-
-    head, _desc = _split_head_desc(body)
+    head, _desc = split_head_desc(body)
 
     def _strip_custom_tails(text):
         while True:
@@ -1229,6 +1208,13 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
             else:
                 print("⚠️ Glossary compression: JSON parsing failed (no fallback in auto mode)")
                 return json_data
+    if isinstance(json_data, dict):
+        for wrapper in ("entries", "glossary"):
+            if isinstance(json_data.get(wrapper), list):
+                # {"glossary": [...]}: a list of entries inside an object
+                return _compress_json_glossary(
+                    json_data[wrapper], source_text, glossary_path=glossary_path, chapter_ref=chapter_ref
+                )
     gender_tracker = _load_gender_tracker(glossary_path)
     
     def _is_char_entry(val):
@@ -1365,12 +1351,25 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
 _NO_GENDER_HINT = frozenset({"", "unknown", "n/a", "na", "none", "-"})
 
 
+def _json_glossary(text):
+    """A JSON glossary's text as its object or list; anything else as it is."""
+    if isinstance(text, str) and text.lstrip()[:1] in ("{", "["):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return text
+        if isinstance(data, (dict, list)):
+            return data
+    return text
+
+
 def _compressed_rows(text):
     """``(key, raw_name, translated_name, gender)`` of every entry of one compressed glossary.
 
     The key is the line number, or the JSON key / list index. Free text has no
     known raw-name column and yields nothing.
     """
+    text = _json_glossary(text)
     if isinstance(text, (dict, list)):
         container = text.get("entries", text) if isinstance(text, dict) else text
         items = container.items() if isinstance(container, dict) else enumerate(container)
@@ -1419,6 +1418,10 @@ def _compressed_rows(text):
 
 def _without_rows(text, dropped):
     """One compressed glossary without the rows whose keys are in `dropped`."""
+    data = _json_glossary(text)
+    if data is not text:
+        data = _without_rows(data, dropped)
+        return json.dumps(data, ensure_ascii=False, indent=2) if _compressed_rows(data) else ""
     if isinstance(text, list):
         return [entry for index, entry in enumerate(text) if index not in dropped]
     if isinstance(text, dict):

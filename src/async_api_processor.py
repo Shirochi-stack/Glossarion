@@ -71,6 +71,7 @@ from async_batch_core import (
     _clamp_antigravity_output_tokens,
     _clamp_output_tokens_for_selected_model,
     _is_antigravity_model_name,
+    _read_glossary_text,
     async_support_status,
     gui_model_name,
     job_display_row,

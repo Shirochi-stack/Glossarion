@@ -164,9 +164,20 @@ def _normalize_entry(entry, source_index, source_key=None):
     return normalized
 
 
-def _split_head_desc(text):
+_LEGACY_HEAD_RE = re.compile(r"\S\s+\(.*\)\s*(?:\[[^\]]*\])?\s*$")
+
+
+def description_colon(text):
+    """Index of the ``:`` that starts the description of a ``* raw = translated [gender]: description``
+    line (or of the older ``* translated (raw): description``), -1 without one.
+
+    Colons in brackets and parentheses never count. A colon before `` = `` belongs to the raw name
+    (``랭크:D = Rank:D``); the translated name of such an entry may have one too, so its description
+    starts at a colon followed by a space.
+    """
     paren_depth = 0
     bracket_depth = 0
+    colons = []
     for idx, ch in enumerate(text):
         if ch == "(" and bracket_depth == 0:
             paren_depth += 1
@@ -177,8 +188,24 @@ def _split_head_desc(text):
         elif ch == "]" and paren_depth == 0 and bracket_depth > 0:
             bracket_depth -= 1
         elif ch == ":" and paren_depth == 0 and bracket_depth == 0:
-            return text[:idx].rstrip(), text[idx + 1 :].strip()
-    return text, ""
+            colons.append(idx)
+    if not colons:
+        return -1
+    equals = text.find(" = ")
+    if equals < colons[0] or _LEGACY_HEAD_RE.search(text[:colons[0]]):
+        return colons[0]
+    for idx in colons:
+        if idx > equals and (idx + 1 == len(text) or text[idx + 1].isspace()):
+            return idx
+    return -1
+
+
+def split_head_desc(text):
+    """An entry line's names and its description (see description_colon)."""
+    idx = description_colon(text)
+    if idx < 0:
+        return text, ""
+    return text[:idx].rstrip(), text[idx + 1 :].strip()
 
 
 def _strip_custom_tails(text):
@@ -191,7 +218,7 @@ def _strip_custom_tails(text):
 
 def _parse_token_entry_line(line, current_type="terms", source_index=0):
     body = line[2:].strip() if line.lstrip().startswith("* ") else line.strip()
-    head, desc = _split_head_desc(body)
+    head, desc = split_head_desc(body)
     head = _strip_custom_tails(head)
     gender = ""
     gender_match = re.search(r"\s*\[([^\]]*)\]\s*$", head)
@@ -281,6 +308,9 @@ def parse_glossary_file(path):
 def parse_json_glossary(data):
     entries = []
     if isinstance(data, dict):
+        for wrapper in ("entries", "glossary"):
+            if isinstance(data.get(wrapper), list):
+                return parse_json_glossary(data[wrapper])
         source = data.get("entries", data)
         if isinstance(source, dict):
             for idx, (key, value) in enumerate(source.items()):

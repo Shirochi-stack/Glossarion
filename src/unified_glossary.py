@@ -1550,9 +1550,12 @@ def glossary_raw_names(path):
         if cached and cached[0] == fingerprint:
             return cached[1]
     try:
-        names = frozenset(
-            name for name in (_raw_key(entry) for entry in load_entries(path)) if name
-        )
+        entries = load_entries(path)
+        if not entries and str(path).lower().endswith(".json"):
+            # {"raw": "translated"} objects, which only the usage reader knows
+            from glossary_usage import parse_glossary_file
+            entries = parse_glossary_file(path)
+        names = frozenset(name for name in (_raw_key(entry) for entry in entries) if name)
     except Exception:
         names = frozenset()
     with _LOCK:

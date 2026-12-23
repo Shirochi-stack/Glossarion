@@ -1218,6 +1218,94 @@
     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 天白云山 = Sky Hill",
     "excluded_applied": 0
    }
+  },
+  {
+   "name": "token-colon-in-raw-name",
+   "glossary": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 랭크:D = Rank D: The lowest rank\n* 랭크:S = Rank:S\n* 랭크:Z = Rank Z: Not here\n* 게이트 = Gate: note: with colons\n* Gate Two (제2게이트): older = form\n",
+   "source": "그는 랭크:D 였고 그녀는 랭크:S 였다. 게이트가 열렸다. 제2게이트도 열렸다.",
+   "expected": {
+    "text": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 랭크:D = Rank D: The lowest rank\n* 랭크:S = Rank:S\n* 게이트 = Gate: note: with colons\n* Gate Two (제2게이트): older = form",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-colon-gender",
+   "glossary": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 요원:수아 = Agent:Sua: A spy\n* 민호 = Minho: A knight: brave\n",
+   "source": "요원:수아 는 민호를 보았다.",
+   "chapter": {
+    "chapter_num": 3,
+    "chapter_file": "c3.xhtml"
+   },
+   "tracker": {
+    "요원:수아": {
+     "raw_name": "요원:수아",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ]
+    },
+    "민호": {
+     "raw_name": "민호",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "text": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 요원:수아 = Agent:Sua [Female]: A spy\n* 민호 = Minho [Female]: A knight: brave",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-colon-excluded",
+   "glossary": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 랭크:D = Rank D: The lowest rank\n* 랭크:S = Rank:S\n",
+   "source": "랭크:D 와 랭크:S",
+   "exclude": [
+    "랭크:d"
+   ],
+   "expected": {
+    "text": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 랭크:S = Rank:S",
+    "excluded_applied": 0
+   }
   }
  ],
  "merge": [

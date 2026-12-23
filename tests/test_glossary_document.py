@@ -150,6 +150,9 @@ MOVED_BLOCKS = {
          "default_extra_columns.extend(custom_glossary_fields)"),
         ("custom_types = getattr(self, 'custom_entry_types', {}) or {",
          "custom_types = custom_entry_types or {"),
+        # 2026-12-24 a raw name may have a colon: the shared splitter (glossary_usage)
+        ("re", r"(?s) +def _split_head_desc\(text\):\n.*?return text, \"\"\n\n", ""),
+        ("head, desc = _split_head_desc(body)", "head, desc = split_head_desc(body)"),
     ]),
     "parse_glossary_file": (1369, 1555, 4, 0, [
         ("def _parse_glossary_file_for_editor_async(self, path):",
@@ -924,6 +927,10 @@ LEGACY_GM_APPROVED = [
     # manual limit; the automatic and manual backups are pruned apart, tests/test_glossary_backups.py)
     ("            backup_dialog.setWindowTitle(\"Automatic Backup Settings\")\n",
      "            backup_dialog.setWindowTitle(\"Backup Settings\")\n"),
+    # 2026-12-24 a raw name may have a colon: the shared splitter (glossary_usage)
+    ("re", r"(?s)( +)def _split_head_desc\(text\):\n.*?return text, \"\"\n",
+     r"\1def _split_head_desc(text):\n\1    from glossary_usage import split_head_desc\n"
+     r"\1    return split_head_desc(text)\n"),
 ]
 
 
@@ -1413,7 +1420,8 @@ def _owner(base, **attrs):
 
 @needs_qt
 def test_token_parsers_match_frozen(legacy_gm, new_gm, real_lines):
-    legacy_text = _git_text("src/GlossaryManager_GUI.py")
+    legacy_text = _apply_edits(_git_text("src/GlossaryManager_GUI.py"), LEGACY_GM_APPROVED,
+                               "frozen GlossaryManager_GUI.py")
     for state in range(STATES):
         rng = random.Random(SEED + state)
         lines = _rand_token_lines(rng, real_lines)

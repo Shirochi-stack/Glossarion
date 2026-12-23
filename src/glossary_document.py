@@ -68,6 +68,7 @@ from glossary_files import (
     AUTO_BACKUP, BACKUP_KINDS, MANUAL_BACKUP, backup_kind, create_glossary_backup, parse_backup_name,
 )
 from glossary_usage import (
+    split_head_desc,
     build_prepared_output_index,
     entry_matches_output_index,
     html_to_text,
@@ -771,23 +772,7 @@ def parse_token_glossary(lines, custom_glossary_fields=(), custom_entry_types=No
     def _parse_token_entry_line(line):
         body = line[2:].strip()
 
-        def _split_head_desc(text):
-            paren_depth = 0
-            bracket_depth = 0
-            for idx, ch in enumerate(text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    return text[:idx].rstrip(), text[idx + 1:].strip()
-            return text, ""
-
-        head, desc = _split_head_desc(body)
+        head, desc = split_head_desc(body)
 
         extra_values = {}
 

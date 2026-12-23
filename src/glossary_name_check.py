@@ -556,6 +556,7 @@ def layer_settings_from_config(config):
     on = lambda key, default=False: "1" if _truthy(config.get(key, default), default) else "0"
     return {
         "ADD_ADDITIONAL_GLOSSARY": on("add_additional_glossary"),
+        "ADDITIONAL_GLOSSARY_PATH": str(config.get("additional_glossary_path") or ""),
         "ENABLE_UNIFIED_GLOSSARY": on("enable_unified_glossary"),
         "UNIFIED_GLOSSARY_SOURCE_LANGUAGE": str(config.get("unified_glossary_source_language") or "auto").lower(),
         "UNIFIED_GLOSSARY_COMBINE_ALL_LANGUAGES": on("unified_glossary_combine_all_languages"),

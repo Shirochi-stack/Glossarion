@@ -226,10 +226,10 @@ fn raw_names(terms: &[GlossaryTerm]) -> HashSet<String> {
 
 /// The raw names PySide6 finds in a glossary file (`glossary_raw_names`), so that the next glossaries
 /// leave them out: none in one it does not know (a table without column names, a list with a byte order
-/// mark, a JSON object), whose names are then sent again.
+/// mark), whose names are then sent again.
 fn names_read(text: &str, terms: &[GlossaryTerm]) -> HashSet<String> {
     let first = text.lines().map(py_text::strip).find(|l| !l.is_empty()).unwrap_or_default();
-    let known = first.starts_with('[')
+    let known = first.starts_with(['[', '{'])
         || first.to_lowercase().starts_with("glossary columns:")
         || first.starts_with("===")
         || first.starts_with("* ")

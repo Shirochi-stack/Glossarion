@@ -60,7 +60,7 @@ from glossary_refinement import (
     refinement_enabled as _glossary_refinement_enabled,
     refinement_waits_for_completion as _glossary_refinement_waits_for_completion,
 )
-from glossary_usage import compact_extracted_entries
+from glossary_usage import compact_extracted_entries, split_head_desc
 from epub_package import find_epub_opf_member, source_epub_content_fingerprint
 from epub_special_files import glossary_special_file_flags, glossary_special_file_settings
 from gender_tracking import (
@@ -6880,23 +6880,7 @@ def _parse_token_efficient_glossary(text: str) -> List[Dict]:
         body = line[2:].strip()
         custom_values = {}
 
-        def _split_head_desc(text):
-            paren_depth = 0
-            bracket_depth = 0
-            for idx, ch in enumerate(text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    return text[:idx].rstrip(), text[idx + 1:].strip()
-            return text, ""
-
-        head, desc = _split_head_desc(body)
+        head, desc = split_head_desc(body)
 
         def _pull_custom_tails(text):
             while True:
