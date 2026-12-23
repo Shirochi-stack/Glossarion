@@ -71,6 +71,7 @@ def handlers(tmp_path, monkeypatch):
     client._should_abort_retry = lambda: False
     client._is_stop_requested = lambda: False
     client._ensure_thread_client = lambda: None
+    client._ensure_signed_in = lambda: None
     client._get_request_hash_with_request_id = lambda *_args: "test-request"
     client._get_max_retries = lambda: 3
     client._normalize_nanogpt_image_message_payloads = lambda value: value

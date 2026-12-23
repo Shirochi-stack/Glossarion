@@ -1230,6 +1230,7 @@ class AuthGrokTokenStore(oauth_session.PendingOAuthMixin):
             lambda: self._sign_in_in_browser(rejected),
             "your saved Grok session has expired and could not be renewed" if tokens
             else "no Grok account is signed in",
+            signed_in=lambda: self._saved_access_token(rejected),
         )
 
     def _access_token_without_browser(self, force_refresh: bool) -> Optional[str]:
@@ -1274,12 +1275,19 @@ class AuthGrokTokenStore(oauth_session.PendingOAuthMixin):
             return str(refreshed["access_token"])
         return None
 
-    def _sign_in_in_browser(self, rejected: str = "") -> str:
-        """The access token of a browser sign-in (runs once for all requests)."""
+    def _saved_access_token(self, rejected: str = "") -> Optional[str]:
+        """The saved access token while it is valid and not the *rejected* one, else None."""
         saved = self.load_tokens()
         if (saved and saved.get("access_token") and saved["access_token"] != rejected
                 and not self._is_token_expired(saved)):
-            return str(saved["access_token"])  # signed in between the refresh and now
+            return str(saved["access_token"])
+        return None
+
+    def _sign_in_in_browser(self, rejected: str = "") -> str:
+        """The access token of a browser sign-in (runs once for all requests)."""
+        saved = self._saved_access_token(rejected)
+        if saved:
+            return saved  # signed in between the refresh and now
         # Always clear the regular xAI website session before an interactive
         # login. The saved OAuth token for an existing slot is independent
         # of that browser session, and this prevents silent account reuse.

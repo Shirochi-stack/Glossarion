@@ -1320,6 +1320,7 @@ class AuthCDTokenStore(oauth_session.PendingOAuthMixin):
             self._sign_in_in_browser,
             "your saved Claude session has expired and could not be renewed" if tokens
             else "no Claude account is signed in",
+            signed_in=self._usable_access_token,
         )
 
     def _usable_access_token(self) -> Optional[str]:

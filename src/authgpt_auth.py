@@ -1030,6 +1030,7 @@ class AuthGPTTokenStore:
             self._sign_in_in_browser,
             "your saved ChatGPT session has expired and could not be renewed" if tokens
             else "no ChatGPT account is signed in",
+            signed_in=self._usable_access_token,
         )
 
     def _usable_access_token(self) -> Optional[str]:

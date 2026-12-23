@@ -197,19 +197,22 @@ def _refreshed_token(rejected):
     Runs once for all requests (the token store's shared refresh): concurrent requests (batch
     translation) that all got the rejection refresh once, and the others take that new token. Two
     refreshes with the same refresh token would rotate it twice and lose the login. Stop ends the
-    wait for it, not the refresh."""
+    wait for it, not the refresh. The store's lock is not held meanwhile: the other requests take it
+    just to read the token, and Stop could not reach them there."""
     def refresh():
-        with getattr(store, "_lock", None) or nullcontext():
-            tokens = store.load_tokens() or {}
-            if tokens.get("access_token") and tokens["access_token"] != rejected:
-                return tokens["access_token"]  # another request already refreshed it
-            refreshed = store._try_refresh(tokens) if tokens else None
-            return (refreshed or {}).get("access_token")
+        tokens = store.load_tokens() or {}
+        if tokens.get("access_token") and tokens["access_token"] != rejected:
+            return tokens["access_token"]  # another request already refreshed it
+        refreshed = store._try_refresh(tokens) if tokens else None
+        return (refreshed or {}).get("access_token")
 
     try:
         store = _token_store()
         shared = getattr(store, "_sign_in", None)
-        return shared.refresh(refresh) if shared is not None else refresh()
+        if shared is not None:
+            return shared.refresh(refresh)
+        with getattr(store, "_lock", None) or nullcontext():
+            return refresh()
     except oauth_session.SignInCancelled as exc:
         raise AuthChatGPTError("AuthChatGPT: translation stopped by user", "cancelled") from exc
     except Exception:

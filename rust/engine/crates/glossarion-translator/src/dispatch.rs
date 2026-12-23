@@ -1157,19 +1157,41 @@ pub async fn send_after_setup(
     adapter.complete_stream(req.clone(), on_delta).await
 }
 
-/// [`send_after_setup`] for an account that is signed in. When the server refuses the login and it
-/// cannot be renewed, nothing is in flight any more: sign in again (stoppable) and send once more.
+/// A request took longer than "Timeout After".
+#[derive(Debug)]
+pub struct RequestTimedOut(Duration);
+
+impl std::fmt::Display for RequestTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "API call timed out after {} seconds", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for RequestTimedOut {}
+
+/// [`send_after_setup`] for an account that is signed in, ended by `time_limit` with
+/// [`RequestTimedOut`]. When the server refuses the login and it cannot be renewed, nothing is in
+/// flight any more: sign in again (stoppable) and send once more. The time the user needs for that
+/// does not count.
 pub async fn send_signed_in(
     adapter: &dyn ModelProvider,
     req: &CompletionRequest,
     on_delta: Option<StreamCallback>,
     soft_stop: Option<&AtomicBool>,
     may_open_browser: bool,
+    time_limit: Option<Duration>,
 ) -> Result<CompletionResponse> {
-    match send_after_setup(adapter, req, on_delta.clone(), soft_stop).await {
+    let send = || async {
+        let request = send_after_setup(adapter, req, on_delta.clone(), soft_stop);
+        match time_limit {
+            Some(limit) => tokio::time::timeout(limit, request).await.unwrap_or_else(|_| Err(RequestTimedOut(limit).into())),
+            None => request.await,
+        }
+    };
+    match send().await {
         Err(e) if may_open_browser && matches!(sign_in_error(&e), Some(SignInError::Needed(_))) => {
             until_soft_stop(adapter.sign_in(req, true, on_delta.clone()), soft_stop).await?;
-            send_after_setup(adapter, req, on_delta, soft_stop).await
+            send().await
         }
         result => result,
     }
@@ -1935,23 +1957,15 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         let call_t0 = std::time::Instant::now();
         // The provider's setup (a local proxy start) sends nothing, so a graceful stop ends it too;
         // only the request it then sends is in flight.
-        let fut = send_signed_in(adapter.as_ref(), &req, stream_cb, ctx.soft_stop, may_open_browser);
+        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
+        // long, then it is abandoned and sent again (Timeout Attempts).
+        let fut = send_signed_in(adapter.as_ref(), &req, stream_cb, ctx.soft_stop, may_open_browser, chunk_timeout);
         tokio::pin!(fut);
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(90),
             Duration::from_secs(90),
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
-        // long, then it is abandoned and sent again (Timeout Attempts).
-        let request_deadline = async move {
-            match chunk_timeout {
-                Some(limit) => tokio::time::sleep(limit).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(request_deadline);
-        let mut request_timed_out = false;
 
         let mut sign_in_failure = signed_in.err();
         let res = loop {
@@ -1962,13 +1976,6 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 biased;
                 _ = ctx.cancel.cancelled() => break Err(anyhow!("Cancelled")),
                 r = &mut fut => break r,
-                _ = &mut request_deadline => {
-                    request_timed_out = true;
-                    break Err(anyhow!(
-                        "API call timed out after {} seconds",
-                        chunk_timeout.map(|d| d.as_secs()).unwrap_or(0)
-                    ));
-                }
                 _ = heartbeat.tick() => {
                     if let Some(eb) = ctx.bus {
                         let secs = call_t0.elapsed().as_secs();
@@ -1988,6 +1995,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             }
         };
+        let request_timed_out = res.as_ref().is_err_and(|e| e.is::<RequestTimedOut>());
         if res.as_ref().is_err_and(|e| e.is::<SetupStopped>()) {
             if let Some(eb) = ctx.bus {
                 eb.log_stage(
@@ -2741,11 +2749,13 @@ mod setup_stop_tests {
         let route = sign_in_route();
         route.refuse_first.store(true, Ordering::SeqCst);
         let req = CompletionRequest::default();
-        let send = send_signed_in(&route, &req, None, None, true);
+        // The user takes longer than "Timeout After" allows a request.
+        let send = send_signed_in(&route, &req, None, None, true, Some(Duration::from_millis(100)));
         let user = async {
             while route.opened.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            tokio::time::sleep(Duration::from_millis(300)).await;
             route.signed_in.store(true, Ordering::SeqCst);
         };
         let (answer, ()) = tokio::join!(send, user);
@@ -2754,7 +2764,7 @@ mod setup_stop_tests {
 
         // An entry of a pool with other keys fails instead.
         route.refuse_first.store(true, Ordering::SeqCst);
-        let error = send_signed_in(&route, &req, None, None, false).await.unwrap_err();
+        let error = send_signed_in(&route, &req, None, None, false, None).await.unwrap_err();
         assert!(sign_in_error(&error).is_some());
         assert_eq!(route.opened.load(Ordering::SeqCst), 1);
     }

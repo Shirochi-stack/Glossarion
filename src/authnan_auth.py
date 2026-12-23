@@ -54,8 +54,9 @@ class OAuthSession(oauth_session.LoopbackOAuthSession):
 
 
 def _sign_in_cancelled(session):
-    """Whether *session*'s sign-in must end: its run was stopped, or a Stop came after it began."""
-    return oauth_session.sign_in_stopped(_cancel_event, getattr(session, "cancelled_before", False))
+    """Whether *session*'s sign-in must end: its run was stopped, or a Stop came after it began.
+    Without a session (a pasted redirect) the user finishes it now: no Stop concerns it."""
+    return oauth_session.sign_in_stopped(_cancel_event, getattr(session, "cancelled_before", True))
 
 
 def is_cancelled():
@@ -419,13 +420,15 @@ class AuthNanTokenStore(oauth_session.PendingOAuthMixin):
             self._sign_in_in_browser,
             "your saved NanoGPT key has expired or was refused" if self.load_tokens() or self._key_refused
             else "no NanoGPT account is signed in",
+            signed_in=self._saved_key,
         )
 
-    def _sign_in_in_browser(self):
+    def _saved_key(self):
         with self._lock:
-            if self.has_tokens:
-                return self._tokens["access_token"]
-        return run_oauth_flow(store=self)["access_token"]
+            return self._tokens["access_token"] if self.has_tokens else None
+
+    def _sign_in_in_browser(self):
+        return self._saved_key() or run_oauth_flow(store=self)["access_token"]
 
     def recover_from_unauthorized(self, rejected_access_token, auto_login=True):
         with self._lock:

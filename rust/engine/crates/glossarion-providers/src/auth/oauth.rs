@@ -15,7 +15,9 @@ use tokio::task::JoinHandle;
 use crate::adapter::StreamCallback;
 use crate::manifest::{AdapterKind, AuthConfig, ProviderManifest};
 
-use super::sign_in::{credential_refused, refuse_credential, sign_in_once, SignInError, SignInText, SIGN_IN_WAIT};
+use super::sign_in::{
+    refresh_refused, refuse_refresh, refuse_token, sign_in_once, token_refused, SignInError, SignInText, SIGN_IN_WAIT,
+};
 use super::token_store::{self, load_any_tokens, load_valid_tokens, TokenFile};
 
 #[derive(Debug)]
@@ -400,7 +402,7 @@ async fn refresh_tokens_inner(manifest: &ProviderManifest, auth: &AuthConfig) ->
         payload.insert("scope".into(), json!(auth.refresh_scope.trim()));
     }
 
-    if credential_refused(&refresh) {
+    if refresh_refused(&refresh) {
         bail!("The saved session was refused");
     }
     let result = post_token_request(&client, auth, payload.clone()).await;
@@ -413,7 +415,7 @@ async fn refresh_tokens_inner(manifest: &ProviderManifest, auth: &AuthConfig) ->
                 post_token_request(&client, auth, payload).await?
             } else {
                 if ["HTTP 400", "HTTP 401", "HTTP 403"].iter().any(|code| text.contains(code)) {
-                    refuse_credential(&refresh); // the other requests need not ask again
+                    refuse_refresh(&refresh); // the other requests need not ask again
                 }
                 return Err(err);
             }
@@ -498,7 +500,7 @@ fn parse_token_response(body: &str) -> Result<TokenFile> {
 
 /// The saved access token when it is still good for a request.
 fn usable_tokens(manifest: &ProviderManifest, auth: &AuthConfig) -> Result<Option<TokenFile>> {
-    Ok(load_valid_tokens(manifest, auth)?.filter(|tokens| !credential_refused(&tokens.access_token)))
+    Ok(load_valid_tokens(manifest, auth)?.filter(|tokens| !token_refused(&tokens.access_token)))
 }
 
 /// Return a usable access token, refreshing it as needed. Never opens a browser: without a usable
@@ -513,6 +515,14 @@ pub async fn ensure_access_token(
             return Ok(tokens.access_token);
         }
     }
+    // On a task of its own: a stopped request leaves the refresh, which still saves its answer.
+    // A refresh token that was already exchanged for a new one would otherwise be lost.
+    let manifest = manifest.clone();
+    tokio::spawn(async move { renew_access_token(&manifest, force_refresh).await }).await?
+}
+
+async fn renew_access_token(manifest: &ProviderManifest, force_refresh: bool) -> Result<String> {
+    let auth = auth_config(manifest)?;
     let lock = refresh_lock(&manifest.id);
     let _guard = lock.lock().await;
     if !force_refresh {
@@ -538,7 +548,7 @@ pub async fn ensure_access_token(
 /// A usable access token after the server refused `refused`: the one another request got in the
 /// meantime, or a refreshed one.
 pub async fn renew_refused_token(manifest: &ProviderManifest, refused: &str) -> Result<String> {
-    refuse_credential(refused);
+    refuse_token(refused);
     ensure_access_token(manifest, false).await
 }
 
@@ -610,7 +620,7 @@ pub async fn login_and_wait(manifest: &ProviderManifest, open_browser: bool) -> 
     while Instant::now() < deadline {
         // A pasted redirect URL and a sign-in from the Providers panel save the tokens too.
         if let Some(tokens) = token_store::read_tokens(&path) {
-            if tokens.is_valid(0) && !credential_refused(&tokens.access_token) {
+            if tokens.is_valid(0) && !token_refused(&tokens.access_token) {
                 return Ok(tokens);
             }
         }
@@ -848,6 +858,57 @@ mod sign_in_tests {
         let lines = lines.lock().unwrap();
         assert!(lines[0].starts_with("🔐 AuthGPT: sign-in needed for account #7001: your saved ChatGPT session has expired and could not be renewed."), "{lines:?}");
         assert_eq!(lines[1..], ["⏹️ AuthGPT: sign-in cancelled."]);
+    }
+
+    /// A token endpoint that answers after `delay`; the number of requests it got.
+    async fn token_server(status: &'static str, body: &'static str, delay: Duration) -> (String, Arc<Mutex<usize>>) {
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/token", server.local_addr().unwrap());
+        let asked: Arc<Mutex<usize>> = Arc::default();
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = server.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                *count.lock().unwrap() += 1;
+                tokio::time::sleep(delay).await;
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        (url, asked)
+    }
+
+    #[tokio::test]
+    async fn a_refresh_under_way_is_saved_although_its_request_was_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = expired_login("authgpt7005", dir.path()).await;
+        let answer = r#"{"access_token":"renewed","refresh_token":"rotated","expires_in":3600}"#;
+        let (url, asked) = token_server("200 OK", answer, Duration::from_millis(400)).await;
+        manifest.auth.as_mut().unwrap().token_url = url;
+        let stopped = tokio::time::timeout(Duration::from_millis(200), sign_in(&manifest, true, &None)).await;
+        assert!(stopped.is_err() && *asked.lock().unwrap() == 1);
+        let path = token_store::token_path(&manifest, manifest.auth.as_ref().unwrap()).unwrap();
+        until(|| token_store::read_tokens(&path).is_some_and(|t| t.refresh_token.as_deref() == Some("rotated"))).await;
+        assert_eq!(ensure_access_token(&manifest, false).await.unwrap(), "renewed");
+        assert_eq!(*asked.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_is_asked_again_by_the_next_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = expired_login("authgpt7006", dir.path()).await;
+        let (url, asked) = token_server("403 Forbidden", "{}", Duration::ZERO).await;
+        manifest.auth.as_mut().unwrap().token_url = url;
+        for _ in 0..3 {
+            assert!(ensure_access_token(&manifest, false).await.is_err());
+        }
+        super::super::sign_in::forget_refused_refreshes(); // the part of forget_sign_in_failures() other tests do not notice
+        assert!(ensure_access_token(&manifest, false).await.is_err());
+        assert_eq!(*asked.lock().unwrap(), 2);
     }
 
     #[tokio::test]

@@ -383,6 +383,37 @@ def test_a_login_button_is_not_cancelled_by_an_earlier_stop(expired, monkeypatch
     assert results and results[0]["access_token"] == "fresh"
 
 
+def test_a_login_saved_by_the_app_ends_the_wait(expired, log, tmp_path):
+    """The browser tab was closed and the account signed in with the app's own login button."""
+    threads, errors = start_workers(new_client(tmp_path))
+    assert wait_for(lambda: expired.opened)
+    expired.store.save_tokens({"access_token": "button", "refresh_token": "r", "expires_at": time.time() + 3600})
+    assert wait_for(lambda: log.having("signed in, the run continues"), 3)
+    assert port_is_free(expired.port)
+    seconds_until_ended(threads)
+    assert expired.sent == ["button"] * WORKERS and [e[0] for e in errors] == ["Translated."] * WORKERS
+
+
+@pytest.mark.parametrize("stop", ["TRANSLATION_CANCELLED", "GRACEFUL_STOP"])
+def test_polling_the_models_after_a_stopped_run_still_renews_the_token(expired, monkeypatch, stop):
+    """The flags of a stopped run stay set until the next one starts."""
+    fresh = {"access_token": "fresh", "refresh_token": "r", "expires_at": time.time() + 3600}
+    monkeypatch.setattr(authgpt_auth, "refresh_access_token", lambda *a, **k: fresh)
+    os.environ[stop] = "1"
+    assert expired.store.get_valid_access_token(auto_login=False) == "fresh"
+
+
+def test_a_pasted_nanogpt_redirect_is_not_cancelled_by_an_earlier_stop(tmp_path, monkeypatch):
+    store = authnan_auth.AuthNanTokenStore(token_file=str(tmp_path / "nan.json"))
+    force_stop()
+    session = authnan_auth.begin_oauth(store=store)
+    pending = session.pending_state()
+    session.close()
+    monkeypatch.setattr(authnan_auth, "exchange_code_for_tokens", lambda *a, **k: {"access_token": "key"})
+    tokens = authnan_auth.complete_from_redirect(pending, f"code=c&state={pending['state']}", store)
+    assert tokens["access_token"] == "key"
+
+
 def test_a_sign_in_sees_the_stop_before_its_waiting_requests_left():
     """It may get the proxy's launch lock at the moment of the Stop: it must not go on to open a browser."""
     shared, stop, seen = oauth_session.SharedSignIn("Test"), threading.Event(), []
@@ -582,17 +613,30 @@ def test_authds_does_not_open_a_window_per_request_after_a_failed_login(monkeypa
 
 
 def test_authchatgpt_refresh_ends_with_the_run(expired, monkeypatch):
-    release = threading.Event()
-    monkeypatch.setattr(authgpt_auth.requests, "post", lambda *a, **k: release.wait(20) and BrokenResponse())
+    """For the request that refreshes, and for the others, which only want to read the token."""
+    asked, release, errors = threading.Event(), threading.Event(), []
+    monkeypatch.setattr(authgpt_auth.requests, "post",
+                        lambda *a, **k: (asked.set(), release.wait(20), BrokenResponse())[2])
     monkeypatch.setattr(authchatgpt_auth, "_token_store", lambda: expired.store)
-    threading.Timer(0.5, lambda: os.environ.__setitem__("TRANSLATION_CANCELLED", "1")).start()
-    started = time.monotonic()
+
+    def request(call, *args):
+        try:
+            call(*args)
+        except authchatgpt_auth.AuthChatGPTError as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=request, args=(authchatgpt_auth._refreshed_token, "expired"), daemon=True)]
+    threads[0].start()
     try:
-        with pytest.raises(authchatgpt_auth.AuthChatGPTError) as error:
-            authchatgpt_auth._refreshed_token("expired")
+        assert asked.wait(5)
+        threads.append(threading.Thread(target=request, args=(authchatgpt_auth._access_token, print), daemon=True))
+        threads[1].start()
+        time.sleep(0.3)
+        os.environ["TRANSLATION_CANCELLED"] = "1"
+        assert seconds_until_ended(threads, 5) < 2.0
     finally:
         release.set()
-    assert error.value.error_type == "cancelled" and time.monotonic() - started < 2.0
+    assert error_types(errors) == ["cancelled"] * 2
 
 
 # ------------------------------------------------------------------ GTool

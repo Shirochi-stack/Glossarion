@@ -73,25 +73,47 @@ fn accounts() -> MutexGuard<'static, HashMap<String, Arc<Account>>> {
     locked(ACCOUNTS.get_or_init(Default::default))
 }
 
-/// A new job (or an API key test) starts: its first request may open the browser again.
+/// A new job (or an API key test) starts: its first request may open the browser again, and asks
+/// once more for a refresh that was refused (a 403 can come from a proxy or a blocked network).
 pub fn forget_sign_in_failures() {
     for account in accounts().values() {
         *locked(&account.failure) = None;
     }
+    forget_refused_refreshes();
 }
 
-fn refused_credentials() -> MutexGuard<'static, HashSet<String>> {
-    static REFUSED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+pub(crate) fn forget_refused_refreshes() {
+    refused_refreshes().clear();
+}
+
+type Credentials = Mutex<HashSet<String>>;
+
+fn refused_tokens() -> MutexGuard<'static, HashSet<String>> {
+    static REFUSED: OnceLock<Credentials> = OnceLock::new();
     locked(REFUSED.get_or_init(Default::default))
 }
 
-/// Remember for the session that the server refused this credential, whatever its expiry says.
-pub(crate) fn refuse_credential(credential: &str) {
-    refused_credentials().insert(credential.to_string());
+fn refused_refreshes() -> MutexGuard<'static, HashSet<String>> {
+    static REFUSED: OnceLock<Credentials> = OnceLock::new();
+    locked(REFUSED.get_or_init(Default::default))
 }
 
-pub(crate) fn credential_refused(credential: &str) -> bool {
-    refused_credentials().contains(credential)
+/// Remember for the session that the server refused this access token, whatever its expiry says.
+pub(crate) fn refuse_token(token: &str) {
+    refused_tokens().insert(token.to_string());
+}
+
+pub(crate) fn token_refused(token: &str) -> bool {
+    refused_tokens().contains(token)
+}
+
+/// Remember for this job that the server refused to renew this refresh token.
+pub(crate) fn refuse_refresh(refresh_token: &str) {
+    refused_refreshes().insert(refresh_token.to_string());
+}
+
+pub(crate) fn refresh_refused(refresh_token: &str) -> bool {
+    refused_refreshes().contains(refresh_token)
 }
 
 type UrlOpener = Arc<dyn Fn(&str) + Send + Sync>;
