@@ -209,6 +209,7 @@ jobs:
           tests/test_glossary_request_paths.py \
           tests/test_glossary_dedup_parity.py \
           tests/test_tracker_parity.py \
+          tests/test_relations_layout_parity.py \
           tests/test_key_instance_column.py \
           tests/test_instance_worker.py \
           tests/test_instance_runs.py \
