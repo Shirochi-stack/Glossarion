@@ -675,6 +675,43 @@ function NumberField({ meta, value, onChange, disabled }: {
   );
 }
 
+/** PySide6's "minimum length" slider (`glossary_min_chars_slider_row`): whole numbers with the value spelled out
+ * beside it. The value is saved when the handle is let go, not at every step of a drag. */
+function SliderField({ meta, value, onChange, disabled }: {
+  meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean;
+}) {
+  const min = meta.min ?? 0;
+  const max = meta.max ?? 10;
+  const n = Number(value ?? meta.default);
+  const saved = Math.min(max, Math.max(min, Number.isFinite(n) ? n : min));
+  const [current, setCurrent] = useState(saved);
+  useEffect(() => setCurrent(saved), [saved]);
+  const commit = () => {
+    if (current !== saved) onChange(current);
+  };
+  const text = current === 0 ? "0 (no minimum)" : `${current} ${meta.unit ?? ""}`.trim();
+  return (
+    <span className="inline-flex items-center gap-3">
+      <input
+        aria-label={meta.label}
+        aria-valuetext={text}
+        type="range"
+        className="gl-range w-[180px]"
+        value={current}
+        min={min}
+        max={max}
+        step={1}
+        disabled={disabled}
+        onChange={(e) => setCurrent(Number(e.target.value))}
+        onPointerUp={commit}
+        onKeyUp={commit}
+        onBlur={commit}
+      />
+      <span className="w-[110px] text-[12.5px] text-muted tabular-nums">{text}</span>
+    </span>
+  );
+}
+
 /** A text whose default has line breaks stays a multi-line box when it is emptied. */
 export function isMultilineDefault(meta: SettingMeta): boolean {
   return typeof meta.default === "string" && meta.default.includes("\n");
@@ -753,6 +790,7 @@ export function SettingControl({ meta, value, onChange, locked, placeholder }: {
       return <Toggle checked={Boolean(value)} onChange={onChange} disabled={disabled} label={meta.label} />;
     case "int":
     case "float":
+      if (meta.widget === "slider") return <SliderField meta={meta} value={value} onChange={onChange} disabled={disabled} />;
       return <NumberField meta={meta} value={value} onChange={onChange} disabled={disabled} />;
     case "choice": {
       const opts = choicePairs(meta.choices ?? []);

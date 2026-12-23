@@ -6,6 +6,8 @@ export interface SettingMeta {
   tooltip: string;
   type: string;
   widget?: string;
+  /** The word after a slider's number ("characters"). */
+  unit?: string;
   managed_by?: string;
   default: unknown;
   choices: unknown[] | null;
