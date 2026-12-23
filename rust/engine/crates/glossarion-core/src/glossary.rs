@@ -1416,7 +1416,9 @@ impl GlossaryStore {
 
     /// Make `file` the book's glossary, as PySide6's run copies it into the output folder: its entries
     /// replace the stored ones, its trackers go with it, and `glossary.csv` (for a JSON file,
-    /// `glossary.json` beside a `glossary.csv` with the entries) is the file as it is.
+    /// `glossary.json` beside a `glossary.csv` with the entries) is the file as it is. The aliases and the
+    /// Auto-inject switch the user gave a name stay with it, and entries that go are backed up first
+    /// ([`auto_backup_glossary_file`]).
     pub fn load_book_file(
         &self,
         book_id: &str,
@@ -1424,7 +1426,25 @@ impl GlossaryStore {
         terms: &[NewGlossaryTerm],
         output_folder: &Path,
     ) -> Result<usize> {
-        let loaded = self.replace_all(book_id, terms)?;
+        let old = self.list(book_id)?;
+        let mut terms = terms.to_vec();
+        let key = |raw: &str| raw.trim().to_lowercase();
+        let own: HashMap<String, &GlossaryTerm> =
+            old.iter().filter(|t| !t.auto_inject || !t.aliases.is_empty()).map(|t| (key(&t.source), t)).collect();
+        for term in &mut terms {
+            let Some(own) = own.get(&key(&term.source)) else { continue };
+            term.auto_inject &= own.auto_inject;
+            let missing: Vec<String> = own.aliases.iter().filter(|a| !term.aliases.contains(a)).cloned().collect();
+            term.aliases.extend(missing);
+        }
+        let cells = |t: &NewGlossaryTerm| {
+            [&t.source, &t.translation, &t.category, &t.gender, &t.note].map(|s| s.trim().to_string())
+        };
+        let new: HashSet<[String; 5]> = terms.iter().map(cells).collect();
+        if old.iter().any(|t| !new.contains(&cells(&t.into()))) {
+            auto_backup_glossary_file(self, book_id, output_folder, "before_save");
+        }
+        let loaded = self.replace_all(book_id, &terms)?;
         let json = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
         let name = if json { "glossary.json" } else { "glossary.csv" };
         crate::tracker_files::carry(file, &output_folder.join("glossary.csv"));

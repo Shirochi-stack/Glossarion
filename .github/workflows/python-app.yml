@@ -197,6 +197,7 @@ jobs:
           tests/test_multi_instance_backend.py \
           tests/test_unified_glossary_lock.py \
           tests/test_glossary_request_parity.py \
+          tests/test_glossary_request_paths.py \
           tests/test_glossary_dedup_parity.py \
           tests/test_tracker_parity.py \
           tests/test_key_instance_column.py \

@@ -1348,7 +1348,8 @@ where
     // deduplicated with the whole glossary after every batch (Minimal: once, at the end).
     let run_start = glossary.last_id(&book.id)?;
     let mut failed: Option<anyhow::Error> = None;
-    let deduplicate = |order: RowOrder, since: i64, chapter: Option<i64>, context: Option<String>| {
+    // `counted`: the new entries reported so far, for the glossary event.
+    let deduplicate = |order: RowOrder, since: i64, counted: usize, chapter: Option<i64>, context: Option<String>| {
         let info = context.map(|c| PassInfo::dedup(dedup_op, format!("{history_source} – {c}")));
         // Minimal's passes know no gender tracker; "Skip frequency check" leaves the duplicates of a
         // single request
@@ -1370,7 +1371,8 @@ where
         };
         let total = saved.map(|(n, _, _)| n).unwrap_or(report.after.len());
         if report.removed > 0 {
-            bus.emit_glossary_updated(job_id, &book.id, report.added, report.merged, total, Vec::new());
+            let added = if since == run_start { report.added.saturating_sub(counted) } else { report.added };
+            bus.emit_glossary_updated(job_id, &book.id, added, report.merged, total, Vec::new());
         }
         bus.log_stage(
             job_id,
@@ -1740,8 +1742,9 @@ where
             // one request at a time: the glossary keeps the order the entries came in, as PySide6's list
             let since = if concurrency > 1 { wave_start } else { run_start };
             let chapter = chapter.filter(|_| concurrency == 1);
-            let report = deduplicate(RowOrder::Run, since, chapter, Some(context))?;
-            total_added += report.added;
+            let report = deduplicate(RowOrder::Run, since, total_added, chapter, Some(context))?;
+            // a pass over the whole run counts the entries of the batches before it again
+            total_added = if since == run_start { report.added } else { total_added + report.added };
             total_merged += report.merged;
         }
         let mut history_changed = false;
@@ -1802,10 +1805,11 @@ where
     if is_minimal && glossary.last_id(&book.id)? > run_start {
         let report = if is_minimal_prepass {
             // the pass's own entries first, then both glossaries
-            let pass = deduplicate(RowOrder::NewOnly, run_start, None, None)?;
+            let pass = deduplicate(RowOrder::NewOnly, run_start, 0, None, None)?;
+            total_merged += pass.merged;
             let existing = glossary.list(&book.id)?.len() - pass.after.len();
             let context = format!("merge dedup ({} pass entries into {existing} existing)", pass.after.len());
-            deduplicate(RowOrder::File, run_start, None, Some(context))?
+            deduplicate(RowOrder::File, run_start, pass.added, None, Some(context))?
         } else {
             let context = match total_batches {
                 1 => "dedup (single request)".to_string(),
@@ -1813,9 +1817,9 @@ where
             };
             let chapter = pending_chapters.as_slice();
             let chapter = if let [only] = chapter { Some(places[&only.key].num) } else { None };
-            deduplicate(RowOrder::NewFirst, run_start, chapter, Some(context))?
+            deduplicate(RowOrder::NewFirst, run_start, 0, chapter, Some(context))?
         };
-        total_added += report.added;
+        total_added = report.added;
         total_merged += report.merged;
     }
     if is_minimal && run_ended && total_batches <= 1 {
@@ -4050,6 +4054,14 @@ mod diff_history_tests {
 
     /// Extract three small chapters with `mode`; `reply` answers each request. Returns the run's folder.
     async fn extract(mode: &str, extra: serde_json::Value, reply: crate::refinement::tests::Reply) -> crate::refinement::tests::Env {
+        extract_and_count(mode, extra, reply).await.0
+    }
+
+    async fn extract_and_count(
+        mode: &str,
+        extra: serde_json::Value,
+        reply: crate::refinement::tests::Reply,
+    ) -> (crate::refinement::tests::Env, ExtractionSummary) {
         let server = crate::refinement::tests::server(reply, None).await;
         let mut settings = json!({
             "glossary_enable_relations_tracker": true, "custom_glossary_fields": ["relations"],
@@ -4065,13 +4077,27 @@ mod diff_history_tests {
             std::fs::write(&file, format!("<html><body><p>{text}</p></body></html>")).unwrap();
             chapters.push(chapter(&format!("{}", i + 1), i as i64, file.to_string_lossy().into_owned()));
         }
-        run_glossary_extraction(
+        let summary = run_glossary_extraction(
             &e.config, &e.glossary, &e.providers, &e.bus, "job", &e.book, &chapters, mode,
             &CancellationToken::new(), &AtomicBool::new(false), |_, _| {},
         )
         .await
         .unwrap();
-        e
+        (e, summary)
+    }
+
+    #[tokio::test]
+    async fn a_run_counts_each_new_entry_once() {
+        let reply = |index: usize, _: &serde_json::Value| {
+            let name = ["하린,Harin", "도윤,Doyun", "서연,Seoyeon"][index % 3];
+            format!("type,raw_name,translated_name,gender\ncharacter,{name},\ncharacter,마루,Maru,")
+        };
+        for batch in [false, true] {
+            let settings = json!({"batch_translation": batch, "batch_size": 3, "glossary_request_merge_count": 1});
+            let (_e, counted) = extract_and_count("balanced", settings, Arc::new(reply)).await;
+            let seen = (counted.total_terms, counted.terms_added, counted.terms_merged);
+            assert_eq!(seen, (4, 4, 2), "parallel requests: {batch}");
+        }
     }
 
     fn tracker(e: &crate::refinement::tests::Env, name: &str) -> serde_json::Value {

@@ -468,6 +468,41 @@ mod tests {
         assert_eq!(run(true, None), ["Gate"]);
     }
 
+    /// The aliases and the Auto-inject switch are only in this app: the changed file does not take them away.
+    #[test]
+    fn a_changed_glossary_file_keeps_typed_aliases_and_switches_and_leaves_a_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, out) = (tmp.path().join("mine.csv"), tmp.path().join("Book"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&mine, "=== TERMS ===\n* 성문 = Gate\n* 탑 = Tower\n").unwrap();
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let path = json!(mine.to_string_lossy());
+        store.settings().patch(&[("manual_glossary_path".into(), path)].into_iter().collect()).unwrap();
+        let book: BookRecord = serde_json::from_value(json!({
+            "id": "b1", "title": "Book", "translated_title": null, "author": "", "cover_href": null, "accent": "",
+            "source_path": tmp.path().join("Book.epub").to_string_lossy(), "output_folder": out.to_string_lossy(),
+            "total_chapters": 0, "completed_chapters": 0, "status": "", "created_at": 0, "updated_at": 0,
+        }))
+        .unwrap();
+        let apply = || apply_run_glossary(&store.settings(), &store, &EventBus::new(4), "j", &book, "off_no_automap");
+        assert_eq!(apply(), AppliedGlossary::Loaded(mine.clone(), 2));
+        let id = |raw: &str| store.list("b1").unwrap().iter().find(|t| t.source == raw).unwrap().id;
+        store.update(id("성문"), &[("aliases".into(), json!(["큰문"]))].into_iter().collect()).unwrap();
+        store.update(id("탑"), &[("auto_inject".into(), json!(false))].into_iter().collect()).unwrap();
+        assert!(!out.join("Backups").exists());
+
+        std::fs::write(&mine, "=== TERMS ===\n* 성문 = Great Gate\n* 탑 = Tower\n* 다리 = Bridge\n").unwrap();
+        assert_eq!(apply(), AppliedGlossary::Loaded(mine.clone(), 3));
+        let rows = store.list("b1").unwrap();
+        let row = |raw: &str| rows.iter().find(|t| t.source == raw).unwrap();
+        assert_eq!((row("성문").translation.as_str(), row("성문").aliases.clone()), ("Great Gate", vec!["큰문".to_string()]));
+        assert!(row("성문").auto_inject && !row("탑").auto_inject && row("다리").auto_inject);
+        // the entries it replaced, with "Enable Automatic Backups Before Modifications"
+        let backups = gf::editor_backup_rows(&out.join("glossary.csv"));
+        assert_eq!(backups.len(), 1);
+        assert!(std::fs::read_to_string(&backups[0].path).unwrap().contains("\"Gate\""));
+    }
+
     #[test]
     fn the_map_entry_beats_auto_mapping_and_the_manual_path() {
         let tmp = tempfile::tempdir().unwrap();
