@@ -214,7 +214,13 @@ ANSWERS_KEPT = 64  # answered questions remembered, so a repeated tap of the sam
 #: headless refusal) or, on mobile, sends the user to the Accounts screen (AuthGrok / the AuthCD CLI
 #: fallback): marker -> provider. The first one in a job sends a ``sign_in_required`` event with the
 #: provider and the slot the job's model uses (UI_SPEC §1.9 "Sign-in required for Claude #2").
+#: "<label>: sign-in needed" is ``oauth_session.SharedSignIn``'s line: a run waits for that sign-in.
 SIGN_IN_PROVIDER_MARKERS = (
+    ("AuthGPT: sign-in needed", "authgpt"),
+    ("AuthCD: sign-in needed", "authcd"),
+    ("AuthGem: sign-in needed", "authgem"),
+    ("AuthGrok: sign-in needed", "authgrok"),
+    ("NanoGPT: sign-in needed", "authnan"),
     ("AuthGPT: No valid token found", "authgpt"),
     ("AuthGPT: Session expired", "authgpt"),
     ("AuthGPT: Browser-based OAuth login is not available", "authgpt"),

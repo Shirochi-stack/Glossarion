@@ -293,6 +293,14 @@ impl KeyRotator {
             .unwrap_or(false)
     }
 
+    /// Whether a key outside `exclude_ids` can be handed out now or after its cooldown.
+    pub fn has_usable(&self, context: Option<KeyContext>, exclude_ids: &HashSet<i64>) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| !matches!(Self::scan(&guard, context, exclude_ids), Scan::Empty))
+            .unwrap_or(false)
+    }
+
     fn scan(guard: &RotatorState, context: Option<KeyContext>, exclude_ids: &HashSet<i64>) -> Scan {
         let moment = Utc::now();
         let now = moment.timestamp();

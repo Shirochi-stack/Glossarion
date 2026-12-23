@@ -54,6 +54,7 @@ pub use adapter_authgrok::{
 pub use adapter_authnan::{
     authnan_begin_login, authnan_complete, authnan_has_login, authnan_logout,
 };
+pub use auth::sign_in::{forget_sign_in_failures, sign_in_error, SignInError};
 pub use keys::{KeyContext, KeyPoolEntry, KeyRotator, PoolPick};
 pub use manifest::{AdapterKind, ProviderManifest, ProviderRegistry};
 pub use stream_guards::{

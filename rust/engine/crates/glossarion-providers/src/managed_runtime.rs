@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -269,7 +270,17 @@ fn tail_chars(text: &str, max: usize) -> String {
     text.chars().skip(count - max).collect()
 }
 
-/// Run `program args` to completion (or the timeout) and capture its combined output.
+/// Ends the process of a `run_command` whose future was dropped (Stop).
+struct EndOnDrop(Arc<AtomicBool>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Run `program args` to completion (or the timeout) and capture its combined output. The process
+/// is ended when the future is dropped.
 pub async fn run_command(
     program: &Path,
     args: &[String],
@@ -281,6 +292,8 @@ pub async fn run_command(
     let args = args.to_vec();
     let cwd = cwd.map(Path::to_path_buf);
     let envs = envs.to_vec();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let _end = EndOnDrop(abandoned.clone());
     tokio::task::spawn_blocking(move || {
         let mut command = Command::new(&program);
         command
@@ -326,8 +339,9 @@ pub async fn run_command(
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(-1),
                 Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
+                    let abandoned = abandoned.load(Ordering::SeqCst);
+                    if abandoned || Instant::now() >= deadline {
+                        timed_out = !abandoned;
                         let _ = child.kill();
                         let _ = child.wait();
                         break -1;
@@ -752,5 +766,21 @@ mod tests {
         extract_zip(&buffer.into_inner(), dir.path()).unwrap();
         let root = find_archive_root(dir.path(), "src/index.ts").unwrap();
         assert!(root.ends_with("repo-main"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_command_ends_its_process() {
+        // The Z.AI login runs as a process: Stop drops the wait for it.
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("finished");
+        let (program, args) = if cfg!(windows) {
+            ("cmd", vec!["/C".to_string(), format!("ping -n 3 127.0.0.1 >nul & echo x> \"{}\"", mark.display())])
+        } else {
+            ("sh", vec!["-c".to_string(), format!("sleep 2; echo x > '{}'", mark.display())])
+        };
+        let run = run_command(Path::new(program), &args, None, &[], Duration::from_secs(30));
+        assert!(tokio::time::timeout(Duration::from_millis(300), run).await.is_err());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!mark.exists());
     }
 }

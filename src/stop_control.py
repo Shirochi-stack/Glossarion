@@ -44,6 +44,7 @@ import functools
 import os
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 
 from instance_plan import current_instance
 # the instance processes of a desktop multi-instance run (and their helpers) are left to their
@@ -70,6 +71,7 @@ __all__ = [
     "request_stop",
     "reset_api_watchdog",
     "reset_for_new_run",
+    "run_stoppable",
     "reset_stop_env",
     "silence_http_loggers",
     "stop_epub_converter",
@@ -297,6 +299,47 @@ def apply_force_stop_flags():
             unified_api_client.UnifiedClient._global_cancelled = True
     except Exception:
         pass
+
+
+#: Seconds a force stop gives the running workers to end before the run goes on without them.
+FORCE_STOP_GRACE_SECONDS = 1.0
+
+
+def run_stoppable(tasks, work, workers, stop_requested, poll_seconds=0.1):
+    """``work(task)`` for every task on *workers* threads, as (task, finished future) in the order they end.
+
+    Any Stop drops the tasks that have not started. A graceful stop still yields the running ones, so
+    their results are saved; a force stop only waits ``FORCE_STOP_GRACE_SECONDS`` for them and then leaves
+    their threads to end by themselves (``with ThreadPoolExecutor`` would wait for every one of them).
+    """
+    def start(task):
+        if stop_requested():
+            raise CancelledError()
+        return work(task)
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending = {}
+    force_stopped_at = None
+    try:
+        for task in tasks:
+            if stop_requested():
+                break
+            pending[pool.submit(start, task)] = task
+        while pending:
+            if stop_requested():
+                for future in [future for future in pending if future.cancel()]:
+                    del pending[future]
+                if os.environ.get('GRACEFUL_STOP') != '1':
+                    force_stopped_at = force_stopped_at or time.monotonic()
+                    if time.monotonic() - force_stopped_at > FORCE_STOP_GRACE_SECONDS:
+                        return
+            done, _running = wait(pending, timeout=poll_seconds, return_when=FIRST_COMPLETED)
+            for future in done:
+                task = pending.pop(future)
+                if not isinstance(future.exception(), CancelledError):
+                    yield task, future
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def clear_own_watchdog_file():

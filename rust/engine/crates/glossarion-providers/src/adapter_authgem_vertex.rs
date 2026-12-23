@@ -10,7 +10,7 @@ use crate::adapter::{
     build_adapter, shared_auth_client, CompletionRequest, CompletionResponse, ModelEntry,
     ModelProvider, StreamCallback,
 };
-use crate::auth::oauth::{ensure_access_token, open_url};
+use crate::auth::oauth::{ensure_access_token, open_url, renew_refused_token, sign_in};
 use crate::manifest::{AdapterKind, ProviderManifest};
 use crate::provider_settings;
 use anyhow::{anyhow, bail, Result};
@@ -245,10 +245,9 @@ impl AuthGemVertexAdapter {
         &self,
         req: &CompletionRequest,
         on_delta: Option<StreamCallback>,
-        force_refresh: bool,
+        token: &str,
     ) -> Result<CompletionResponse> {
-        let token = ensure_access_token(&self.manifest, force_refresh).await?;
-        let project = resolve_project(&token).await?;
+        let project = resolve_project(token).await?;
         let location = vertex_location_for(&req.model);
 
         let mut inner = self.manifest.clone();
@@ -277,12 +276,17 @@ impl ModelProvider for AuthGemVertexAdapter {
         self.complete_stream(req, None).await
     }
 
+    async fn sign_in(&self, _req: &CompletionRequest, interactive: bool, on_delta: Option<StreamCallback>) -> Result<()> {
+        sign_in(&self.manifest, interactive, &on_delta).await
+    }
+
     async fn complete_stream(
         &self,
         req: CompletionRequest,
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
-        match self.run(&req, on_delta.clone(), false).await {
+        let token = ensure_access_token(&self.manifest, false).await?;
+        match self.run(&req, on_delta.clone(), &token).await {
             Ok(resp) => {
                 VERIFICATION_PENDING.store(false, Ordering::SeqCst);
                 Ok(resp)
@@ -291,7 +295,8 @@ impl ModelProvider for AuthGemVertexAdapter {
                 let text = err.to_string();
                 if text.contains("HTTP 401") {
                     // The access token was revoked or expired early: refresh once and retry.
-                    return self.run(&req, on_delta, true).await;
+                    let renewed = renew_refused_token(&self.manifest, &token).await?;
+                    return self.run(&req, on_delta, &renewed).await;
                 }
                 if text.contains("HTTP 403") {
                     if let Some(verification) = handle_forbidden(&text) {

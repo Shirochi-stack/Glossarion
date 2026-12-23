@@ -628,6 +628,7 @@ def run_automatic_oauth_login(timeout: int = 180, open_browser=None,
         dual_stack=False, auto_close=False, serve=False,
     )
     del sign_out_wait  # kept for callers; the redirect replaces the wait
+    cancelled_before = _cancel_event.is_set()
     try:
         if open_browser is not None:
             open_browser(session.auth_url)
@@ -635,7 +636,7 @@ def run_automatic_oauth_login(timeout: int = 180, open_browser=None,
             webbrowser.open(session.auth_url)
         deadline = time.time() + timeout
         while not session.callback_received:
-            if is_cancelled():
+            if oauth_session.sign_in_stopped(_cancel_event, cancelled_before):
                 raise RuntimeError("AuthCD: Login cancelled.")
             if time.time() > deadline:
                 raise TimeoutError("AuthCD: Login timed out waiting for the browser sign-in.")
@@ -1136,6 +1137,7 @@ class AuthCDTokenStore(oauth_session.PendingOAuthMixin):
         )
         self._account_id = account_id
         self._lock = threading.RLock()
+        self._sign_in = oauth_session.SharedSignIn("AuthCD", wait_seconds=180, account_id=account_id)
         self._tokens: Optional[Dict] = None
         self._cleared = False  # prevents fallback reload after explicit logout
         self._on_change_callbacks: List = []
@@ -1258,73 +1260,93 @@ class AuthCDTokenStore(oauth_session.PendingOAuthMixin):
 
     def get_valid_access_token(self, auto_login: bool = True) -> str:
         """Return a valid access token, refreshing or re-authenticating as needed."""
-        with self._lock:
-            tokens = self.load_tokens()
+        # Never while holding the store's lock: a request that waits here must see Stop, and the
+        # other requests of the run wait for the same refresh / sign-in (oauth_session.SharedSignIn).
+        token = self._usable_access_token()
+        if token:
+            return token
+        tokens = self.load_tokens()
+        if tokens and tokens.get("refresh_token"):
+            token = self._sign_in.refresh(self._refresh_access_token)
+            if token:
+                return token
 
-            if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
-                return tokens["access_token"]
-
-            if tokens and tokens.get("refresh_token"):
-                refreshed = self._try_refresh(tokens)
-                if refreshed and refreshed.get("access_token"):
-                    return refreshed["access_token"]
-
-            if not auto_login:
-                raise RuntimeError(
-                    "AuthCD: No valid tokens and auto_login is disabled. "
-                    "Run the OAuth login flow first."
-                )
-
-            # Detect headless environments
-            is_headless = (
-                os.environ.get("SPACE_ID") is not None
-                or os.environ.get("HF_SPACES") == "true"
-                or os.environ.get("DOCKER_CONTAINER") == "true"
-                or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        if not auto_login:
+            raise RuntimeError(
+                "AuthCD: No valid tokens and auto_login is disabled. "
+                "Run the OAuth login flow first."
             )
-            if is_headless:
-                env_access = os.environ.get("AUTHCD_ACCESS_TOKEN", "").strip()
-                env_refresh = os.environ.get("AUTHCD_REFRESH_TOKEN", "").strip()
-                # Also check CLAUDE_CODE_OAUTH_TOKEN (official Claude Code env var)
-                if not env_access:
-                    env_access = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-                if env_access:
-                    manual_tokens = {
-                        "access_token": env_access,
-                        "expires_at": time.time() + 3600,
-                    }
-                    if env_refresh:
-                        manual_tokens["refresh_token"] = env_refresh
-                    self.save_tokens(manual_tokens)
-                    return env_access
+
+        # Detect headless environments
+        is_headless = (
+            os.environ.get("SPACE_ID") is not None
+            or os.environ.get("HF_SPACES") == "true"
+            or os.environ.get("DOCKER_CONTAINER") == "true"
+            or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        )
+        if is_headless:
+            env_access = os.environ.get("AUTHCD_ACCESS_TOKEN", "").strip()
+            env_refresh = os.environ.get("AUTHCD_REFRESH_TOKEN", "").strip()
+            # Also check CLAUDE_CODE_OAUTH_TOKEN (official Claude Code env var)
+            if not env_access:
+                env_access = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+            if env_access:
+                manual_tokens = {
+                    "access_token": env_access,
+                    "expires_at": time.time() + 3600,
+                }
                 if env_refresh:
-                    try:
-                        refreshed = refresh_access_token(env_refresh)
-                        self.save_tokens(refreshed)
-                        return refreshed["access_token"]
-                    except Exception as ref_exc:
-                        raise RuntimeError(
-                            f"AuthCD: AUTHCD_REFRESH_TOKEN was set but refresh failed: {ref_exc}"
-                        )
-                raise RuntimeError(
-                    "AuthCD: Browser-based OAuth login is not available in headless environments.\n"
-                    "Set one of these environment secrets:\n"
-                    "  • AUTHCD_ACCESS_TOKEN or CLAUDE_CODE_OAUTH_TOKEN\n"
-                    "  • AUTHCD_REFRESH_TOKEN (will auto-refresh)\n"
-                    "You can obtain these by running the OAuth flow locally first."
-                )
+                    manual_tokens["refresh_token"] = env_refresh
+                self.save_tokens(manual_tokens)
+                return env_access
+            if env_refresh:
+                try:
+                    refreshed = refresh_access_token(env_refresh)
+                    self.save_tokens(refreshed)
+                    return refreshed["access_token"]
+                except Exception as ref_exc:
+                    raise RuntimeError(
+                        f"AuthCD: AUTHCD_REFRESH_TOKEN was set but refresh failed: {ref_exc}"
+                    )
+            raise RuntimeError(
+                "AuthCD: Browser-based OAuth login is not available in headless environments.\n"
+                "Set one of these environment secrets:\n"
+                "  • AUTHCD_ACCESS_TOKEN or CLAUDE_CODE_OAUTH_TOKEN\n"
+                "  • AUTHCD_REFRESH_TOKEN (will auto-refresh)\n"
+                "You can obtain these by running the OAuth flow locally first."
+            )
 
-            import shutil, subprocess
-            # In-app browser sign-in; the Claude Code CLI, when installed, is
-            # only a fallback.
-            claude_bin = shutil.which("claude")
+        return self._sign_in.sign_in(
+            self._sign_in_in_browser,
+            "your saved Claude session has expired and could not be renewed" if tokens
+            else "no Claude account is signed in",
+            signed_in=self._usable_access_token,
+        )
 
-            print("\U0001f504 AuthCD: No valid token found \u2013 opening browser for login\u2026")
-            try:
-                tokens = login_automatically(self, claude_bin=claude_bin)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                raise RuntimeError("AuthCD: Login timed out (3 min).")
+    def _usable_access_token(self) -> Optional[str]:
+        """The saved access token while it is valid, else None."""
+        tokens = self.load_tokens()
+        if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
             return tokens["access_token"]
+        return None
+
+    def _refresh_access_token(self) -> Optional[str]:
+        """A new access token from the saved refresh token, or None (runs once for all requests)."""
+        return self._usable_access_token() or (self._try_refresh(self.load_tokens() or {}) or {}).get("access_token")
+
+    def _sign_in_in_browser(self) -> str:
+        """The access token of a browser sign-in (runs once for all requests)."""
+        token = self._usable_access_token()
+        if token:
+            return token
+        import shutil, subprocess
+        # In-app browser sign-in; the Claude Code CLI, when installed, is
+        # only a fallback.
+        try:
+            tokens = login_automatically(self, claude_bin=shutil.which("claude"))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            raise RuntimeError("AuthCD: Login timed out (3 min).")
+        return tokens["access_token"]
 
     @property
     def has_tokens(self) -> bool:

@@ -7697,6 +7697,87 @@ _GTOOL_PLUGIN_CODE_ROWS = {
     "src/translator_gui.py": _gtool_plugin_code_pairs(16) + _gtool_plugin_code_pairs(12) + _GTOOL_PLUGIN_CODE_INIT,
 }
 
+# 2026-12-23 GTool: Stop and the browser sign-in (stop_control.run_stoppable, UnifiedClient.check_sign_in)
+_GTOOL_STOP_RPGMAKER = [
+    (
+        '            from concurrent.futures import ThreadPoolExecutor, as_completed\n'
+        '\n'
+        '            with ThreadPoolExecutor(max_workers=batch_size) as pool:\n'
+        '                futures = {}\n'
+        '                for chunk_info in pending_chunks:\n'
+        '                    if self.stop_requested:\n'
+        '                        break\n'
+        '                    future = pool.submit(_translate_chunk, chunk_info)\n'
+        '                    futures[future] = chunk_info[0]  # map future -> chunk index\n'
+        '\n'
+        '                for future in as_completed(futures):\n'
+        '                    if self.stop_requested:\n'
+        '                        self.append_log("⏹️ Translation stopped by user")\n'
+        '                        break\n'
+        '                    chunk_idx = futures[future]\n'
+        '                    try:\n'
+        '                        idx, parsed, total_keys = future.result()\n'
+        '                        if parsed:\n'
+        '                            with progress_lock:\n'
+        '                                progress.update(parsed)\n'
+        '                                translated_count += len(parsed)\n'
+        '                                rpgmaker_handler.save_progress(game_dir, progress)\n'
+        '                            self.append_log(\n'
+        '                                f"   ✅ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                                f"{len(parsed)}/{total_keys} translated")\n'
+        '                        else:\n'
+        '                            self.append_log(\n'
+        '                                f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                                f"no translations parsed")\n'
+        '                    except Exception as e:\n'
+        '                        self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")\n'
+        '\n',
+        '            from stop_control import run_stoppable\n'
+        '\n'
+        '            # An expired browser sign-in shows here, before the chunks are queued behind their send delays.\n'
+        "            signed_in = (not pending_chunks or not hasattr(shared_client, 'check_sign_in')\n"
+        '                         or shared_client.check_sign_in(self.append_log))\n'
+        '            for (chunk_idx, _chunk), future in run_stoppable(\n'
+        '                    pending_chunks if signed_in else [], _translate_chunk, batch_size,\n'
+        '                    lambda: self.stop_requested):\n'
+        '                try:\n'
+        '                    idx, parsed, total_keys = future.result()\n'
+        '                    if parsed:\n'
+        '                        with progress_lock:\n'
+        '                            progress.update(parsed)\n'
+        '                            translated_count += len(parsed)\n'
+        '                            rpgmaker_handler.save_progress(game_dir, progress)\n'
+        '                        self.append_log(\n'
+        '                            f"   ✅ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                            f"{len(parsed)}/{total_keys} translated")\n'
+        '                    else:\n'
+        '                        self.append_log(\n'
+        '                            f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                            f"no translations parsed")\n'
+        '                except Exception as e:\n'
+        '                    if self.stop_requested:\n'
+        '                        continue  # not a failed chunk: the next run translates it\n'
+        '                    self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")\n'
+        '            if self.stop_requested:\n'
+        '                self.append_log("⏹️ Translation stopped by user")\n'
+        '\n'),
+    ('            self.append_log(f"🎮 GTool: Translation complete!")\n',
+     '            if signed_in and not self.stop_requested:\n'
+     '                self.append_log(f"🎮 GTool: Translation complete!")\n'),
+]
+
+# 2026-12-23 Async window: its AuthGPT sign-in ends with the window's own Stop
+_ASYNC_SIGN_IN = [
+    ('                    from authgpt_auth import get_default_store\n'
+     '                    token = get_default_store().get_valid_access_token(auto_login=True)\n',
+     '                    from authgpt_auth import get_default_store\n'
+     '                    from oauth_session import sign_in_scope\n'
+     '                    # Stop flags left by an earlier translation run do not concern this window\n'
+     '                    with sign_in_scope(should_stop=self.stop_flag.is_set):\n'
+     '                        token = get_default_store().get_valid_access_token(auto_login=True)\n'),
+]
+
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9759,6 +9840,14 @@ APPROVED = (
         "what": "Check glossary names in existing output: the same names in PySide6, Flet and the Rust app (the review's "
                 "Cancel is Close, the preview headings have no counts)",
         "source": {"src/QA_Scanner_GUI.py": _NAME_CHECK_NAMING_QA_SCANNER_GUI},
+        "values": {},
+    },
+    {
+        "date": "2026-12-23",
+        "what": "GTool runs: a force stop no longer waits for every running worker, a stop keeps the replies that "
+                "still arrive and says so instead of 'Translation complete', and an account whose browser sign-in "
+                "expired is asked for before the chunks are queued; the async window's Stop ends its AuthGPT sign-in",
+        "source": {"src/translator_gui.py": _GTOOL_STOP_RPGMAKER, "src/async_api_processor.py": _ASYNC_SIGN_IN},
         "values": {},
     },
 )

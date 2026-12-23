@@ -1072,7 +1072,12 @@ async fn test_api_key(
     };
 
     let probe_res = if !model_id.trim().is_empty() {
-        adapter.complete(probe_req).await.map(|r| {
+        glossarion_providers::forget_sign_in_failures();
+        let answer = match adapter.sign_in(&probe_req, true, None).await {
+            Ok(()) => adapter.complete(probe_req).await,
+            Err(e) => Err(e),
+        };
+        answer.map(|r| {
             format!(
                 "Verified {} (reply: \"{}\")",
                 target_label,

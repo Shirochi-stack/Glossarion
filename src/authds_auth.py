@@ -20,11 +20,15 @@ from contextlib import contextmanager
 import browser_driver
 import cdp_browser
 import mobile_runtime
+import oauth_session
 
 BASE_URL = "https://chat.deepseek.com"
 POW_WORKER_URL = "https://fe-static.deepseek.com/chat/static/76608.8f2a9fa413.js"
 _cancel = threading.Event()
 _login_gate = threading.Lock()
+LOGIN_TIMEOUT_SECONDS = 300
+#: Remembers a run's failed login: its other requests fail with it instead of each opening the window again.
+_shared_login = oauth_session.SharedSignIn("AuthDS", wait_seconds=LOGIN_TIMEOUT_SECONDS)
 # A muted account fails every chat until DeepSeek lifts the mute: remembered for the session,
 # so later requests fail at once instead of opening DeepSeek again.
 _muted = {"until": 0.0, "message": ""}
@@ -331,7 +335,14 @@ def _desktop_login_token_present(page, cancel_check):
     return False
 
 
-def _wait_login(page, log_fn, cancel_check=None, timeout=300):
+def _raise_if_login_failed():
+    try:
+        _shared_login.raise_if_failed()
+    except oauth_session.SignInFailed as exc:
+        raise AuthDSError(str(exc), "auth_error") from exc
+
+
+def _wait_login(page, log_fn, cancel_check=None, timeout=LOGIN_TIMEOUT_SECONDS):
     if getattr(page, "driver", False):
         # a hidden in-app page cannot show DeepSeek's login: only an existing session counts
         if _driver_token_present(page, cancel_check):
@@ -340,15 +351,19 @@ def _wait_login(page, log_fn, cancel_check=None, timeout=300):
         _mark_session(False)
         _no_session["at"] = time.monotonic()
         raise _not_signed_in_error()
-    log_fn("AuthDS: Sign in on the DeepSeek browser window. You can choose Continue with Google; Glossarion does not receive your Google password.")
+    log_fn("AuthDS: Sign in on the DeepSeek browser window. You can choose Continue with Google; Glossarion does not receive your Google password. "
+           f"It waits up to {max(1, round(timeout / 60))} minutes for it; Stop cancels it.")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         _check(cancel_check)
         if _desktop_login_token_present(page, cancel_check):
             _mark_session(True)
+            _shared_login.forget_failure()
             return
         time.sleep(.5)
-    raise AuthDSError("AuthDS login timed out. Select DeepSeek Login and try again.", "auth_error")
+    error = AuthDSError("AuthDS login timed out. Select DeepSeek Login and try again.", "auth_error")
+    _shared_login.record_failure(error)
+    raise error
 
 
 def login(log_fn=print, cancel_check=None):
@@ -765,9 +780,12 @@ def send_chat_completion(*, messages, model="flash", timeout=300, log_fn=print,
     # Try the saved session once, then permit an interactive re-login once.
     for attempt in range(2):
         visible = not has_session() or attempt == 1
+        if visible:
+            _raise_if_login_failed()  # before another window opens
         with _open_browser(visible=visible, cancel_check=cancel_check) as page:
             if visible:
                 with _serialized(cancel_check, _login_gate):
+                    _raise_if_login_failed()  # the request before this one waited in vain
                     if attempt and _login_generation == login_generation and not getattr(page, "driver", False):
                         _clear_page_token(page)
                     _wait_login(page, log_fn, cancel_check)

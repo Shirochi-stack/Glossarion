@@ -1029,39 +1029,36 @@ class RpgMakerJobMixin:
                     return idx, parsed, len(sub_chunk["keys"])
                 return idx, {}, len(sub_chunk["keys"])
 
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from stop_control import run_stoppable
 
-            with ThreadPoolExecutor(max_workers=batch_size) as pool:
-                futures = {}
-                for chunk_info in pending_chunks:
+            # An expired browser sign-in shows here, before the chunks are queued behind their send delays.
+            signed_in = (not pending_chunks or not hasattr(shared_client, 'check_sign_in')
+                         or shared_client.check_sign_in(self.append_log))
+            for (chunk_idx, _chunk), future in run_stoppable(
+                    pending_chunks if signed_in else [], _translate_chunk, batch_size,
+                    lambda: self.stop_requested):
+                try:
+                    idx, parsed, total_keys = future.result()
+                    if parsed:
+                        with progress_lock:
+                            progress.update(parsed)
+                            translated_count += len(parsed)
+                            rpgmaker_handler.save_progress(game_dir, progress)
+                        self.append_log(
+                            f"   ✅ Chunk {idx+1}/{len(chunks)}: "
+                            f"{len(parsed)}/{total_keys} translated")
+                    else:
+                        self.append_log(
+                            f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "
+                            f"no translations parsed")
+                    game_progress.chunk_done(idx, "" if parsed else "No translations in the reply")
+                except Exception as e:
                     if self.stop_requested:
-                        break
-                    future = pool.submit(_translate_chunk, chunk_info)
-                    futures[future] = chunk_info[0]  # map future -> chunk index
-
-                for future in as_completed(futures):
-                    if self.stop_requested:
-                        self.append_log("⏹️ Translation stopped by user")
-                        break
-                    chunk_idx = futures[future]
-                    try:
-                        idx, parsed, total_keys = future.result()
-                        if parsed:
-                            with progress_lock:
-                                progress.update(parsed)
-                                translated_count += len(parsed)
-                                rpgmaker_handler.save_progress(game_dir, progress)
-                            self.append_log(
-                                f"   ✅ Chunk {idx+1}/{len(chunks)}: "
-                                f"{len(parsed)}/{total_keys} translated")
-                        else:
-                            self.append_log(
-                                f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "
-                                f"no translations parsed")
-                        game_progress.chunk_done(idx, "" if parsed else "No translations in the reply")
-                    except Exception as e:
-                        self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")
-                        game_progress.chunk_done(chunk_idx, str(e) or type(e).__name__)
+                        continue  # not a failed chunk: the next run translates it
+                    self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")
+                    game_progress.chunk_done(chunk_idx, str(e) or type(e).__name__)
+            if self.stop_requested:
+                self.append_log("⏹️ Translation stopped by user")
 
             game_progress.finish()
             self.append_log(f"\n📊 Translated {translated_count} strings total")
@@ -1094,7 +1091,8 @@ class RpgMakerJobMixin:
                     data_dir, trans_path, self.append_log, version=version,
                     game_dir=game_dir)
 
-            self.append_log(f"🎮 GTool: Translation complete!")
+            if signed_in and not self.stop_requested:
+                self.append_log(f"🎮 GTool: Translation complete!")
             self.append_log(f"💾 Translation data: {os.path.join(game_dir, 'GTool_Translation')}")
             self.append_log(f"📁 Backups: {os.path.join(game_dir, 'GTool_Translation', 'originals_backup')}")
             return translated_count > 0

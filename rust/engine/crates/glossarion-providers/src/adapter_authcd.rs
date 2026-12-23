@@ -4,7 +4,7 @@ use crate::adapter::{
 };
 use crate::auth::{
     ensure_access_token, load_any_tokens, parse_sse, read_sse_body_streaming_with_timeout,
-    token_store,
+    renew_refused_token, sign_in, token_store,
 };
 use crate::manifest::ProviderManifest;
 use anyhow::{anyhow, Result};
@@ -464,7 +464,7 @@ impl AuthClaudeAdapter {
                         "🔄 AuthCD: HTTP {status}; refreshing Claude OAuth token and retrying…"
                     )));
                 }
-                token = ensure_access_token(&self.manifest, true).await?;
+                token = renew_refused_token(&self.manifest, &token).await?;
                 force_refresh = true;
                 continue;
             }
@@ -505,6 +505,10 @@ impl AuthClaudeAdapter {
 impl ModelProvider for AuthClaudeAdapter {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
         self.complete_inner(req, None).await
+    }
+
+    async fn sign_in(&self, _req: &CompletionRequest, interactive: bool, on_delta: Option<StreamCallback>) -> Result<()> {
+        sign_in(&self.manifest, interactive, &on_delta).await
     }
 
     async fn complete_stream(

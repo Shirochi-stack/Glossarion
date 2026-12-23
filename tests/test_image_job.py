@@ -233,6 +233,7 @@ def _git_ok():
 #: spans +50.
 #: 2026-11-06: +5 lines in the legacy _process_image_file (approved per-run image progress tracker).
 #: 2026-12-22: +2 import lines (approved Enhanced refinement prompts), every span +2.
+#: 2026-12-23: -2 lines in the legacy _process_rpgmaker_game (approved GTool stop change), later spans -2.
 TG_U7_SPANS = (
     (226, 343, 2),       # U9: _fmt_bytes / _sweep_size_capped_dir -> shutdown_utils (imported under the old names)
     (347, 347, 1),       #   _sweep_large_caches docstring
@@ -263,15 +264,15 @@ TG_U7_SPANS = (
     (14907, 14921, 0),
     (19846, 19870, 0),   # U9: _rename_input_for_existing_workspace_collision moved into run_env.RunEnvMixin
     (23436, 23493, 0),   # U9: _get_pdf_range_entries_for_preview moved into the GlossaryPipelineMixin
-    (23602, 25359, 0),   # _run_generative_prompt_mode, _process_image_file, _process_rpgmaker_game moved
+    (23602, 25357, 0),   # _run_generative_prompt_mode, _process_image_file, _process_rpgmaker_game moved
     # U7 Integrate: the QA Stop handlers call the qa_scan_runtime stop helpers (tests/test_u7_tool_cores.py
     # pins them against the frozen blocks)
-    (26577, 26576, 2),   # stop_qa_scan: next_qa_stop_phase(current_phase, graceful_stop_enabled)
-    (26580, 26580, 1),   #   if next_phase == 'graceful':
-    (26586, 26597, 4),   #   apply_qa_graceful_stop_flags()
-    (26632, 26633, 2),   #   elif next_phase == 'force':
-    (26643, 26663, 5),   # _do_qa_force_stop: apply_qa_force_stop_flags()
-    (26742, 26747, 2),   # _check_qa_stop_done._delayed_flag_cleanup: clear_qa_stop_flags()
+    (26575, 26574, 2),   # stop_qa_scan: next_qa_stop_phase(current_phase, graceful_stop_enabled)
+    (26578, 26578, 1),   #   if next_phase == 'graceful':
+    (26584, 26595, 4),   #   apply_qa_graceful_stop_flags()
+    (26630, 26631, 2),   #   elif next_phase == 'force':
+    (26641, 26661, 5),   # _do_qa_force_stop: apply_qa_force_stop_flags()
+    (26740, 26745, 2),   # _check_qa_stop_done._delayed_flag_cleanup: clear_qa_stop_flags()
 )
 
 

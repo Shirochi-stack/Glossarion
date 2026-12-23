@@ -2992,11 +2992,15 @@ def filter_images_with_vision(
         log(f"🤖 All {len(entries)} images cached — {len(filtered)} have text")
         return filtered
 
+    # An expired browser sign-in shows here, not as one failed check per image
+    if hasattr(client, 'check_sign_in') and not client.check_sign_in(log, context='image_scan'):
+        return []
+
     log(f"🔍 Scanning {len(uncached)} uncached images ({len(entries) - len(uncached)} cached) "
         f"with {batch_size} worker(s)...")
 
     import threading
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from stop_control import run_stoppable
 
     cache_lock = threading.Lock()
 
@@ -3034,37 +3038,27 @@ def filter_images_with_vision(
         return entry, answer.startswith("YES")
 
     try:
-        with ThreadPoolExecutor(max_workers=batch_size) as pool:
-            futures = {}
-            for entry in uncached:
-                if stop_check and stop_check():
-                    break
-                future = pool.submit(_scan_single, entry)
-                futures[future] = entry
-
-            for future in as_completed(futures):
-                if stop_check and stop_check():
-                    log("⏹️ Image scan stopped by user")
-                    break
-                try:
-                    entry, has_text = future.result()
-                    entry.has_text = has_text
-                    with cache_lock:
-                        cache[entry.relative_path] = has_text
-                    if has_text:
-                        filtered.append(entry)
-                except Exception as e:
-                    entry = futures[future]
-                    err_str = str(e).lower()
-                    # Suppress cancel-related warnings — user hit stop
-                    if 'cancel' in err_str or (stop_check and stop_check()):
-                        continue
-                    log(f"   Warning: Vision check failed for {entry.relative_path}: {e}")
-                    # On failure, include the image (false-positive is better than miss)
-                    entry.has_text = True
+        for entry, future in run_stoppable(uncached, _scan_single, batch_size, stop_check or (lambda: False)):
+            try:
+                entry, has_text = future.result()
+                entry.has_text = has_text
+                with cache_lock:
+                    cache[entry.relative_path] = has_text
+                if has_text:
                     filtered.append(entry)
-                    with cache_lock:
-                        cache[entry.relative_path] = True
+            except Exception as e:
+                err_str = str(e).lower()
+                # Suppress cancel-related warnings — user hit stop
+                if 'cancel' in err_str or (stop_check and stop_check()):
+                    continue
+                log(f"   Warning: Vision check failed for {entry.relative_path}: {e}")
+                # On failure, include the image (false-positive is better than miss)
+                entry.has_text = True
+                filtered.append(entry)
+                with cache_lock:
+                    cache[entry.relative_path] = True
+        if stop_check and stop_check():
+            log("⏹️ Image scan stopped by user")
     finally:
         if _prev_batch:
             os.environ['BATCH_TRANSLATION'] = _prev_batch
@@ -3226,6 +3220,9 @@ def translate_game_images(
         log("✅ All text images already translated")
         return 0
 
+    if hasattr(client, 'check_sign_in') and not client.check_sign_in(log, context='image_translation'):
+        return 0
+
     log(f"🎨 Translating {len(pending)} image(s) with {batch_size} worker(s)...")
 
     # Default system prompt if none provided
@@ -3266,7 +3263,7 @@ def translate_game_images(
         os.environ['BATCH_TRANSLATION'] = '1'
 
     import threading
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from stop_control import run_stoppable
 
     progress_lock = threading.Lock()
 
@@ -3380,54 +3377,48 @@ def translate_game_images(
         return idx, translated_png, entry, response_text
 
     try:
-        with ThreadPoolExecutor(max_workers=batch_size) as pool:
-            futures = {}
-            for idx, entry in enumerate(pending, 1):
+        for (number, _entry), future in run_stoppable(
+                list(enumerate(pending, 1)), _translate_single, batch_size, stop_check or (lambda: False)):
+            try:
+                idx, translated_png, entry, response_text = future.result()
+                rel = entry.relative_path
+                if translated_png:
+                    with progress_lock:
+                        inject_translated_image(entry, translated_png, encryption_key, log)
+                        update_image_progress(game_dir, entry, "translated")
+                        translated_count += 1
+                    log(f"   ✅ {rel}: translated and injected")
+                else:
+                    log(f"   ⚠️ {rel}: no image returned from AI — skipped")
+                    log(f"   📝 Response was: {response_text[:200]}")
+                    # Dump full response to Payloads/image/skipped/ for debugging
+                    try:
+                        skipped_dir = os.path.join(instance_payloads_dir("Payloads"), "image", "skipped")
+                        os.makedirs(skipped_dir, exist_ok=True)
+                        safe_name = re.sub(r'[\\/:*?"<>|]', '_', os.path.splitext(os.path.basename(rel))[0])
+                        ts = __import__('datetime').datetime.now().strftime("%Y%m%d_%H%M%S")
+                        dump_path = os.path.join(skipped_dir, f"skipped_{safe_name}_{ts}.json")
+                        import json as _json
+                        with open(dump_path, 'w', encoding='utf-8') as df:
+                            _json.dump({
+                                "image": rel,
+                                "timestamp": ts,
+                                "response_text": response_text,
+                                "response_length": len(response_text) if response_text else 0,
+                                "had_generated_image_tag": "[GENERATED_IMAGE:" in (response_text or ""),
+                                "had_base64_prefix": (response_text or "").startswith("data:image/"),
+                            }, df, indent=2, ensure_ascii=False)
+                        log(f"   📁 Skipped debug: {dump_path}")
+                    except Exception as dump_err:
+                        log(f"   ⚠️ Failed to save skip debug: {dump_err}")
+                    with progress_lock:
+                        update_image_progress(game_dir, entry, "skipped")
+            except Exception as e:
                 if stop_check and stop_check():
-                    break
-                future = pool.submit(_translate_single, (idx, entry))
-                futures[future] = idx
-
-            for future in as_completed(futures):
-                if stop_check and stop_check():
-                    log("⏹️ Image translation stopped by user")
-                    break
-                try:
-                    idx, translated_png, entry, response_text = future.result()
-                    rel = entry.relative_path
-                    if translated_png:
-                        with progress_lock:
-                            inject_translated_image(entry, translated_png, encryption_key, log)
-                            update_image_progress(game_dir, entry, "translated")
-                            translated_count += 1
-                        log(f"   ✅ {rel}: translated and injected")
-                    else:
-                        log(f"   ⚠️ {rel}: no image returned from AI — skipped")
-                        log(f"   📝 Response was: {response_text[:200]}")
-                        # Dump full response to Payloads/image/skipped/ for debugging
-                        try:
-                            skipped_dir = os.path.join(instance_payloads_dir("Payloads"), "image", "skipped")
-                            os.makedirs(skipped_dir, exist_ok=True)
-                            safe_name = re.sub(r'[\\/:*?"<>|]', '_', os.path.splitext(os.path.basename(rel))[0])
-                            ts = __import__('datetime').datetime.now().strftime("%Y%m%d_%H%M%S")
-                            dump_path = os.path.join(skipped_dir, f"skipped_{safe_name}_{ts}.json")
-                            import json as _json
-                            with open(dump_path, 'w', encoding='utf-8') as df:
-                                _json.dump({
-                                    "image": rel,
-                                    "timestamp": ts,
-                                    "response_text": response_text,
-                                    "response_length": len(response_text) if response_text else 0,
-                                    "had_generated_image_tag": "[GENERATED_IMAGE:" in (response_text or ""),
-                                    "had_base64_prefix": (response_text or "").startswith("data:image/"),
-                                }, df, indent=2, ensure_ascii=False)
-                            log(f"   📁 Skipped debug: {dump_path}")
-                        except Exception as dump_err:
-                            log(f"   ⚠️ Failed to save skip debug: {dump_err}")
-                        with progress_lock:
-                            update_image_progress(game_dir, entry, "skipped")
-                except Exception as e:
-                    log(f"   ❌ Image {futures[future]} failed: {e}")
+                    continue
+                log(f"   ❌ Image {number} failed: {e}")
+        if stop_check and stop_check():
+            log("⏹️ Image translation stopped by user")
 
     finally:
         # Restore original env vars
