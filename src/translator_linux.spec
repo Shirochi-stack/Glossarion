@@ -1331,6 +1331,7 @@ hiddenimports = list(set(hiddenimports))
 # ============================================================================
 
 excludes = [
+    'av', 'av.*',  # PyAV: only the phone app uses it (desktop runs the ffmpeg program)
     # ============================================================================
     # MACHINE LEARNING & AI FRAMEWORKS (MAJOR SIZE REDUCTION)
     # ============================================================================

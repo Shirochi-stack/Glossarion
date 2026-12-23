@@ -1391,6 +1391,7 @@ _SLIM_UNUSED_HIDDEN = {'pytz', 'sqlite3', '_sqlite3', 'lru'}
 hiddenimports = [h for h in hiddenimports if h not in _SLIM_UNUSED_HIDDEN]
 
 excludes = [
+    'av', 'av.*',  # PyAV: only the phone app uses it (desktop runs the ffmpeg program)
     # ============================================================================
     # MACHINE LEARNING & AI FRAMEWORKS (MAJOR SIZE REDUCTION)
     # ============================================================================
