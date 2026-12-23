@@ -838,6 +838,8 @@ pub async fn translate_book_headers(
     force_retranslate: bool,
     update_html_files: bool,
     toc_per_batch: Option<i64>,
+    // the file of the chapter this job translated last, if any: whose genders the names have (PySide6)
+    last_file: &str,
     cancel: &CancellationToken,
 ) -> Result<BatchHeaderOutcome> {
     std::fs::create_dir_all(output_dir)?;
@@ -1010,10 +1012,12 @@ pub async fn translate_book_headers(
                 }
                 let titles = header_batch_json(&batch);
                 let chapter = batch.first().map(|(number, _)| RequestChapter { num: Some(*number as f64), ..Default::default() });
+                let gender_chapter = chapter.clone().map(|c| RequestChapter { file: last_file.into(), ..c });
                 let request = GlossaryRequest {
                     book_id,
                     source_text: Some(&titles),
                     chapter: chapter.as_ref(),
+                    gender_chapter: gender_chapter.as_ref(),
                     ..Default::default()
                 };
                 let (system_prompt, _) =

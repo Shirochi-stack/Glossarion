@@ -520,7 +520,7 @@ fn gender_decision(book: &Book, body: &Value) -> Result<Value, String> {
         updated += usize::from(gender != term.gender && set_term_gender(st, term.id, &gender));
     }
     if updated > 0 {
-        let _ = st.glossary.export_book_files(&book.id, &book.folder);
+        let _ = st.glossary.save_edited_files(&book.id, &book.folder);
     }
     Ok(json!({"ok": true, "decision": gt::current_gender_decision(entry.as_ref()), "updated_rows": updated}))
 }

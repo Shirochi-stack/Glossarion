@@ -527,6 +527,8 @@ pub struct JobEngine {
     state: Arc<Mutex<(Option<ActiveRun>, Vec<JobInfo>)>>,
     /// App data folder; the local manga models and fonts live under it. Empty when not set.
     data_dir: Arc<PathBuf>,
+    /// The chapter last sent for translation, with its job and book (PySide6 `CURRENT_CHAPTER_FILE`).
+    last_translated: Arc<Mutex<Option<(String, String, RequestChapter)>>>,
 }
 
 impl JobEngine {
@@ -547,6 +549,7 @@ impl JobEngine {
             bus,
             state: Arc::new(Mutex::new((None, Vec::new()))),
             data_dir: Arc::new(PathBuf::new()),
+            last_translated: Default::default(),
         }
     }
 
@@ -2208,7 +2211,7 @@ impl JobEngine {
             {
                 let fresh = self.db.get_book(&book.id).ok().flatten().unwrap_or_else(|| book.clone());
                 if let Ok(true) = crate::glossary_engine::ensure_book_title_term(&self.glossary, &fresh) {
-                    let _ = self.glossary.export_book_files(&book.id, Path::new(&book.output_folder));
+                    let _ = self.glossary.insert_title_in_file(&book.id, Path::new(&book.output_folder));
                     self.bus.log_stage(job_id, &book.id, "glossary", "info", "glossary_book_title",
                         "📑 Added the missing book title entry to the loaded glossary", None);
                 }
@@ -2686,6 +2689,8 @@ impl JobEngine {
                             chapter: Some(&request_chapter),
                             ..Default::default()
                         };
+                        *engine.last_translated.lock().unwrap() =
+                            Some((job_id.clone(), book_id.clone(), request_chapter.clone()));
                         let (prompt, inj) = crate::tsettings::system_with_glossary(
                             &engine.config,
                             &engine.glossary,
@@ -4792,6 +4797,13 @@ impl JobEngine {
         )
     }
 
+    /// The chapter this job translated last of the book: its later requests (refinement, headers) have
+    /// that chapter's genders, as in PySide6.
+    fn last_translated(&self, job_id: &str, book_id: &str) -> Option<RequestChapter> {
+        let last = self.last_translated.lock().unwrap();
+        last.as_ref().filter(|(job, book, _)| job == job_id && book == book_id).map(|(_, _, chapter)| chapter.clone())
+    }
+
     async fn translate_headers_inline(
         &self,
         job_id: &str,
@@ -4820,6 +4832,7 @@ impl JobEngine {
             &model_spec,
         );
 
+        let last_file = self.last_translated(job_id, &book.id).map(|c| c.file).unwrap_or_default();
         crate::headers::translate_book_headers(
             &self.config,
             &self.providers,
@@ -4836,6 +4849,7 @@ impl JobEngine {
             update_html_files
                 && crate::tsettings::Settings::new(&self.config).boolean("update_html_headers", true),
             toc_per_batch,
+            &last_file,
             cancel,
         )
         .await
@@ -5352,6 +5366,7 @@ impl JobEngine {
             );
             self.run_qa_scan_inline(job_id, book, &scan_mode, Some(&keys)).await?;
         }
+        let last_translated = self.last_translated(job_id, &book.id);
         run_multipass_refinement(
             &self.config,
             &self.glossary,
@@ -5365,6 +5380,7 @@ impl JobEngine {
                 chapter_keys: Some(&keys),
                 force,
                 multipass_active,
+                last_translated: last_translated.as_ref(),
                 range_active,
             },
             cancel,

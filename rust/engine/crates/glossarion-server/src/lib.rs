@@ -2887,7 +2887,7 @@ async fn add_glossary_entry(
     match st.glossary.add(&book_id, &body.entry) {
         Ok(id) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
             record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);
@@ -2954,7 +2954,7 @@ async fn patch_glossary_entry(
                 if let Some(before) = before.as_ref().filter(|_| body.fields.contains_key("gender")) {
                     relations_view::gender_edited(&st, &book_id, dir, before);
                 }
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
                 // "Update output files on save": the changed translated name in the book's files too
                 let new_translation = body.fields.get("translation").and_then(|v| v.as_str());
                 if let (Some(old), Some(new)) = (before.map(|t| t.translation), new_translation) {
@@ -3031,7 +3031,7 @@ async fn delete_glossary_entries(
             .glossary
             .clear_book_glossary(&book_id, out_dir.as_deref(), false);
     } else if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
     st.bus
@@ -3090,7 +3090,7 @@ async fn replace_glossary_entries(
     ) {
         Ok(replaced) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
             if replaced > 0 {
                 record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
@@ -3205,8 +3205,8 @@ async fn deduplicate_glossary(
         Ok(report) => report.removed,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+    if let Some(dir) = out_dir.as_ref().filter(|_| removed > 0) {
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     if removed > 0 {
         record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "deduplicate");

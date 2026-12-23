@@ -19,12 +19,11 @@ use std::sync::Mutex;
 /// The order the rows are deduplicated in (an earlier row keeps its names).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RowOrder {
-    /// The glossary as its file is sorted (type, then raw name), then the stored new rows likewise, then
-    /// the rows given.
+    /// The glossary as its file has it, then the stored new rows by type and raw name, then the rows given.
     #[default]
     File,
-    /// The list an extraction run holds between batches: the glossary sorted with the book title first,
-    /// then the new rows in the order they came.
+    /// The list an extraction run holds between batches: the glossary as its file has it, then the new
+    /// rows in the order they came.
     Run,
     /// All rows as they are stored.
     Stored,
@@ -92,6 +91,15 @@ fn new_row(book_id: &str, term: &NewGlossaryTerm, chapter: &str) -> Option<Gloss
         first_chapter: chapter.into(),
         extra: term.extra.clone(),
     })
+}
+
+/// The rows as they stand in the glossary file of `folder`, or as a run sorts them when that is not known.
+fn as_in_file(folder: Option<&Path>, mut rows: Vec<GlossaryTerm>, export: &ExportOptions) -> Vec<GlossaryTerm> {
+    if let Some(rows) = folder.and_then(|f| crate::glossary_files::in_file_order(f, &rows)) {
+        return rows.into_iter().cloned().collect();
+    }
+    rows.sort_by_cached_key(|t| export.sort_key(t));
+    rows
 }
 
 /// The aliases of a row and of the rows folded into it, without the row's own name.
@@ -177,6 +185,10 @@ impl GlossaryStore {
             tx.commit()?;
             Ok(())
         })?;
+        let folder = options.glossary_csv.clone().or_else(|| self.glossary_path(book_id));
+        if let Some(folder) = folder.as_deref().and_then(Path::parent).filter(|_| options.order == RowOrder::File) {
+            crate::glossary_files::remember_row_order(folder, &report.after);
+        }
         Ok(report)
     }
 
@@ -203,9 +215,7 @@ impl GlossaryStore {
             self.merge_terms(book_id, &[], &options)?;
         }
         if has_genders || has_relations {
-            let export = ExportOptions::from_config(&cfg);
-            let mut terms = self.list(book_id)?;
-            terms.sort_by_cached_key(|t| export.sort_key(t, false));
+            let terms = as_in_file(glossary_csv.parent(), self.list(book_id)?, &ExportOptions::from_config(&cfg));
             let names: Vec<_> =
                 terms.iter().map(|t| (t.category.clone(), t.source.clone(), t.translation.clone())).collect();
             gender_tracking::sync_tracker_file(&cfg, glossary_csv, &names)?;
@@ -268,9 +278,9 @@ impl GlossaryStore {
         let by_id: HashMap<i64, GlossaryTerm> = old.iter().chain(&new).map(|t| (t.id, t.clone())).collect();
         if options.order != RowOrder::Stored {
             let export = ExportOptions::from_config(&cfg);
-            old.sort_by_cached_key(|t| export.sort_key(t, options.order == RowOrder::Run));
+            old = as_in_file(self.glossary_path(book_id).as_deref().and_then(Path::parent), old, &export);
             if options.order == RowOrder::File {
-                new.sort_by_cached_key(|t| export.sort_key(t, false));
+                new.sort_by_cached_key(|t| export.sort_key(t));
             }
         }
 

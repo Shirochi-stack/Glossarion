@@ -130,7 +130,7 @@ async fn restore_backup(State(st): State<AppState>, headers: HeaderMap, Json(bod
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Some(dir) = out_dir.as_deref() {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     crate::record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "restore backup");
     let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);

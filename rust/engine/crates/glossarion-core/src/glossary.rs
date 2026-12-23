@@ -1333,12 +1333,53 @@ impl GlossaryStore {
         self.write_book_files(book_id, output_folder)
     }
 
+    /// Save a glossary the user edited (`save_document`): as [`Self::export_book_files`], but the entries
+    /// and sections keep their places in the file, and a table stays a table.
+    pub fn save_edited_files(&self, book_id: &str, output_folder: &Path) -> Result<()> {
+        if let Err(e) = self.settle_with_trackers(book_id, &output_folder.join("glossary.csv")) {
+            tracing::warn!("could not settle the glossary with its trackers: {e}");
+        }
+        self.write_files(book_id, output_folder, true)?;
+        Ok(())
+    }
+
+    /// Put the book title row just stored into the loaded `glossary.csv` as PySide6 does: a section of
+    /// its own right after the header, the rest of the file as it is.
+    pub fn insert_title_in_file(&self, book_id: &str, output_folder: &Path) -> Result<()> {
+        let rows = self.list(book_id)?;
+        let csv = output_folder.join("glossary.csv");
+        let text = std::fs::read_to_string(&csv).unwrap_or_default();
+        let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let header = lines.iter().position(|l| l.trim().starts_with("Glossary Columns:"));
+        let (Some(header), Some((title, others))) = (header, rows.split_last()) else {
+            return self.save_edited_files(book_id, output_folder);
+        };
+        let Some(order) = crate::glossary_files::in_file_order(output_folder, others) else {
+            return self.save_edited_files(book_id, output_folder);
+        };
+        let section = format!("=== BOOKS ===\n* {} = {}\n\n", title.source, title.translation);
+        lines.insert((header + 2).min(lines.len()), &section);
+        std::fs::write(&csv, lines.concat())?;
+        let order: Vec<&GlossaryTerm> = std::iter::once(title).chain(order).collect();
+        crate::glossary_files::remember_file_rows(output_folder, "glossary.csv", &rows, &order);
+        Ok(())
+    }
+
     /// Atomically mirror a book's SQLite glossary to `<output_folder>/glossary.csv` (and `glossary.json`
     /// with "Output legacy JSON format"), in the format the glossary settings choose.
     pub fn write_book_files(
         &self,
         book_id: &str,
         output_folder: &Path,
+    ) -> Result<(usize, std::path::PathBuf, std::path::PathBuf)> {
+        self.write_files(book_id, output_folder, false)
+    }
+
+    fn write_files(
+        &self,
+        book_id: &str,
+        output_folder: &Path,
+        edited: bool,
     ) -> Result<(usize, std::path::PathBuf, std::path::PathBuf)> {
         let terms = self.list(book_id)?;
         std::fs::create_dir_all(output_folder)?;
@@ -1353,15 +1394,48 @@ impl GlossaryStore {
         }
 
         // Write CSV atomically
-        let csv_buf = opts.render(&terms)?.into_bytes();
+        let kept = edited.then(|| crate::glossary_files::in_file_order(output_folder, &terms)).flatten();
+        let csv_buf = match &kept {
+            Some(rows) => {
+                opts.render_edited(rows, &std::fs::read_to_string(&csv_path).unwrap_or_default())?
+            }
+            None => opts.render(&terms)?,
+        }
+        .into_bytes();
         let tmp_csv = output_folder.join(format!(".glossary.csv.tmp.{}", std::process::id()));
         std::fs::write(&tmp_csv, &csv_buf)?;
         if std::fs::rename(&tmp_csv, &csv_path).is_err() {
             let _ = std::fs::remove_file(&tmp_csv);
             std::fs::write(&csv_path, &csv_buf)?;
         }
+        let order = kept.unwrap_or_else(|| opts.sorted(&terms));
+        crate::glossary_files::remember_file_rows(output_folder, "glossary.csv", &terms, &order);
 
         Ok((terms.len(), csv_path, json_path))
+    }
+
+    /// Make `file` the book's glossary, as PySide6's run copies it into the output folder: its entries
+    /// replace the stored ones, its trackers go with it, and `glossary.csv` (for a JSON file,
+    /// `glossary.json` beside a `glossary.csv` with the entries) is the file as it is.
+    pub fn load_book_file(
+        &self,
+        book_id: &str,
+        file: &Path,
+        terms: &[NewGlossaryTerm],
+        output_folder: &Path,
+    ) -> Result<usize> {
+        let loaded = self.replace_all(book_id, terms)?;
+        let json = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let name = if json { "glossary.json" } else { "glossary.csv" };
+        crate::tracker_files::carry(file, &output_folder.join("glossary.csv"));
+        let text = std::fs::read(file)?;
+        self.write_book_files(book_id, output_folder)?;
+        std::fs::write(output_folder.join(name), text)?;
+        let rows = self.list(book_id)?;
+        let mut order: Vec<&GlossaryTerm> = rows.iter().collect();
+        order.sort_by_key(|t| t.id);
+        crate::glossary_files::remember_file_rows(output_folder, name, &rows, &order);
+        Ok(loaded)
     }
 
     fn write_glossary_json(
@@ -1374,12 +1448,13 @@ impl GlossaryStore {
         let json_entries: Vec<serde_json::Value> = terms
             .iter()
             .map(|t| {
+                let (gender, note) = crate::gender_tracking::file_cells(&t.gender, &t.note);
                 serde_json::json!({
                     "type": t.category,
                     "raw_name": t.source,
                     "translated_name": t.translation,
-                    "gender": t.gender,
-                    "description": t.note,
+                    "gender": gender,
+                    "description": note,
                     "aliases": t.aliases,
                     "occurrences": t.occurrences,
                 })
@@ -1893,6 +1968,23 @@ pub fn parse_glossary_file_items_typed(
                         String::new(),
                     ));
                 }
+            } else if let Some(map) = val.get("entries").unwrap_or(&val).as_object() {
+                // the oldest format: raw name -> translated name
+                let category = crate::glossary_output::type_for_section("terms", types);
+                items.extend(map.iter().filter_map(|(raw, translated)| {
+                    let (source, translation) = (raw.trim(), translated.as_str()?.trim());
+                    let term = NewGlossaryTerm {
+                        source: source.into(),
+                        translation: translation.into(),
+                        category: category.clone(),
+                        gender: String::new(),
+                        aliases: Vec::new(),
+                        note: String::new(),
+                        auto_inject: true,
+                        extra: Default::default(),
+                    };
+                    (!source.is_empty() && !translation.is_empty()).then_some((term, String::new()))
+                }));
             }
         } else if let Some(terms) = std::fs::read_to_string(path)
             .ok()
@@ -2024,6 +2116,9 @@ pub fn parse_glossary_file_items_typed(
             for rec in records_iter {
                 push_record(&rec);
             }
+        }
+        for (term, _) in &mut items {
+            (term.gender, term.note) = crate::gender_tracking::file_cells(&term.gender, &term.note);
         }
         Ok(items)
     }
@@ -2427,7 +2522,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                row(["하린", "Harin", "character", "female", "a swordswoman (retired)", ""]),
+                row(["하린", "Harin", "character", "Female", "a swordswoman (retired)", ""]),
                 row(["카렌", "Karen", "character", "Male", "a mage", "ice, wind"]),
                 row(["마탑", "Mage Tower (north wing)", "term", "", "", ""]),
                 row(["성문", "City Gate", "term", "", "old", "3"]),

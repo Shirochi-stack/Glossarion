@@ -137,6 +137,8 @@ pub struct RefinementSummary {
     pub backups_created: usize,
 }
 
+use glossarion_core::relations_view::RequestChapter;
+
 /// What a run refines and how.
 #[derive(Debug, Clone, Default)]
 pub struct RefinementOptions<'a> {
@@ -149,6 +151,8 @@ pub struct RefinementOptions<'a> {
     /// The Multipass toggle is on (PySide6 `MULTIPASS_MODE`): QA-failed chapters whose issues are
     /// not foreign characters are left alone.
     pub multipass_active: bool,
+    /// The chapter this run translated last. PySide6's refinement requests have its genders.
+    pub last_translated: Option<&'a RequestChapter>,
     /// A chapter range is set: metadata.json / TOC / header artifacts are not added (Partial.b/b2).
     pub range_active: bool,
 }
@@ -280,6 +284,7 @@ struct Ctx<'a> {
     thinking_budget: Option<u32>,
     write_sdlxliff: bool,
     use_glossary: bool,
+    last_translated: Option<&'a RequestChapter>,
     exclude_applied_glossary: bool,
     extraction: crate::extraction::ExtractionSettings,
     emergency_image_restore: bool,
@@ -357,6 +362,7 @@ impl<'a> Ctx<'a> {
                 book_id: &self.book.id,
                 source_text: Some(&source),
                 translated_text: self.exclude_applied_glossary.then_some(html),
+                gender_chapter: self.last_translated,
                 ..Default::default()
             },
         );
@@ -1301,6 +1307,7 @@ where
         thinking_budget,
         write_sdlxliff: config.get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true),
         use_glossary: !no_glossary && ts.append_glossary,
+        last_translated: opts.last_translated,
         exclude_applied_glossary: config.get_bool_any(&["compress_glossary_multipass_exclude_matching"], true),
         extraction: crate::extraction::ExtractionSettings::load(config, &model_spec),
         emergency_image_restore: s.boolean("emergency_image_restore", false),

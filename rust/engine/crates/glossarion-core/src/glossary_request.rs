@@ -11,6 +11,7 @@ use crate::glossary::{load_extension_terms, GlossaryInjection, GlossaryStore, Gl
 use crate::glossary_compressor::{
     compress_prepared, count_entries, drop_covered_names, merge_glossary_texts, CompressOptions, Compressed, Piece,
 };
+use crate::glossary_files::file_with_rows;
 use crate::glossary_matching::{Prepared, TranslatedText};
 use crate::glossary_output::ExportOptions;
 use crate::glossary_rules::CompressionSettings;
@@ -35,6 +36,9 @@ pub struct GlossaryRequest<'a> {
     pub translated_text: Option<&'a str>,
     /// The chapter of the request, whose genders and relations the Relations & Gender Tracker gives.
     pub chapter: Option<&'a RequestChapter>,
+    /// The chapter whose genders the request has, when that is another one: refinement and headers have
+    /// those of the chapter translated last. It gives no relations.
+    pub gender_chapter: Option<&'a RequestChapter>,
     /// The text was read by OCR, which drops most Korean word spaces (manga pages).
     pub ocr_source: bool,
     /// Without the extension and the unified glossary (manga pages, async batch).
@@ -65,6 +69,14 @@ impl GlossaryStore {
         let path = self.glossary_path(req.book_id);
 
         let mut own = self.list(req.book_id)?;
+        // The file's own text while it holds these rows; edited or switched-off ones are written out.
+        let file_text = path
+            .as_deref()
+            .filter(|_| own.iter().all(|t| t.auto_inject))
+            .and_then(|p| file_with_rows(p.parent()?, &own))
+            .and_then(|p| py_text::read_text(&p))
+            .filter(|text| !(settings.compress && is_json(text)));
+        let in_file = own.len();
         if req.book_id != "global" {
             let names: HashSet<String> = own.iter().map(|t| py_text::nfc_casefold(py_text::strip(&t.source))).collect();
             let global = self.list("global").unwrap_or_default();
@@ -74,7 +86,11 @@ impl GlossaryStore {
             // No glossary of its own: PySide6 sends the companions only after a book glossary.
             return Ok(GlossaryInjection::default());
         }
-        let mut sent = raw_names(&own);
+        let stored = own.len();
+        let mut sent = match &file_text {
+            Some(text) => names_read(text, &own),
+            None => raw_names(&own),
+        };
         // The editor's "Auto-inject" switch keeps an entry out of every request.
         let rows: Vec<GlossaryTerm> = own.into_iter().filter(|t| t.auto_inject && !t.source.trim().is_empty()).collect();
         let aliases: HashMap<String, Vec<String>> = rows
@@ -84,7 +100,11 @@ impl GlossaryStore {
             .collect();
 
         let mut sources = vec![Source {
-            text: if rows.is_empty() { String::new() } else { export.render(&rows)? },
+            text: match file_text {
+                Some(text) if stored == in_file => text,
+                _ if rows.is_empty() => String::new(),
+                _ => export.render(&rows)?,
+            },
             path: path.clone(),
             exclude: HashSet::new(),
             aliases: Some(&aliases),
@@ -101,7 +121,8 @@ impl GlossaryStore {
                         aliases: None,
                         max_whole_chars: None,
                     });
-                    sent.extend(raw_names(&load_extension_terms(&file)));
+                    let terms = load_extension_terms(&file);
+                    sent.extend(py_text::read_text(&file).map(|t| names_read(&t, &terms)).unwrap_or_default());
                 }
             }
             if let Some(file) = crate::unified_glossary::prompt_glossary_path(&cfg, self, req.book_id) {
@@ -124,7 +145,7 @@ impl GlossaryStore {
         let mut texts: Vec<String> = Vec::new();
         for (n, s) in sources.iter().enumerate() {
             // each glossary's genders are those of the tracker beside it
-            let genders = s.path.as_deref().and_then(|p| GenderContext::for_request(&cfg, p, req.chapter));
+            let genders = s.path.as_deref().and_then(|p| GenderContext::for_request(&cfg, p, req.gender_chapter.or(req.chapter)));
             let opts = CompressOptions {
                 glossary_path: s.path.as_deref(),
                 exclude_raw_names: Some(&s.exclude),
@@ -203,6 +224,23 @@ fn raw_names(terms: &[GlossaryTerm]) -> HashSet<String> {
         .collect()
 }
 
+/// The raw names PySide6 finds in a glossary file (`glossary_raw_names`), so that the next glossaries
+/// leave them out: none in one it does not know (a table without column names, a list with a byte order
+/// mark, a JSON object), whose names are then sent again.
+fn names_read(text: &str, terms: &[GlossaryTerm]) -> HashSet<String> {
+    let first = text.lines().map(py_text::strip).find(|l| !l.is_empty()).unwrap_or_default();
+    let known = first.starts_with('[')
+        || first.to_lowercase().starts_with("glossary columns:")
+        || first.starts_with("===")
+        || first.starts_with("* ")
+        || first.split(',').any(|column| column.trim_matches('"') == "raw_name");
+    if known { raw_names(terms) } else { HashSet::new() }
+}
+
+fn is_json(text: &str) -> bool {
+    matches!(py_text::strip(text).chars().next(), Some('{' | '['))
+}
+
 /// "Add Additional Glossary" with "Additional Glossary Path".
 fn extension_path(cfg: &crate::config::ConfigStore) -> Option<PathBuf> {
     if !cfg.get_bool_any(&["add_additional_glossary"], false) {
@@ -217,7 +255,7 @@ fn extension_text(file: &Path, export: &ExportOptions) -> Result<Option<String>>
     let Some(text) = py_text::read_text(file) else {
         return Ok(None);
     };
-    if matches!(py_text::strip(&text).chars().next(), Some('{' | '[')) {
+    if is_json(&text) {
         let terms = load_extension_terms(file);
         return if terms.is_empty() { Ok(None) } else { export.render(&terms).map(Some) };
     }
@@ -294,6 +332,132 @@ mod tests {
         assert_eq!(block(&store, Some("nothing")).lines().filter(|l| l.starts_with("* ")).count(), 900);
     }
 
+    const OWN_FILE: &str = "Glossary Columns: translated_name, raw_name, gender, description\n\n\
+        === TERMS ===\n* Frost Blade (서리검) [Male]: a sword\n* Gate (성문)\n\n\
+        === CHARACTERS ===\n* Mina (미나) [Female]: a guard\n* Aron (아론) [Male]\n";
+
+    /// Loads `text` as the book's glossary, as a run and "Load Glossary" do.
+    fn load(dir: &tempfile::TempDir, store: &GlossaryStore, name: &str, text: &str) -> PathBuf {
+        let (file, folder) = (dir.path().join(name), dir.path().join("Book"));
+        std::fs::write(&file, text).unwrap();
+        let items = crate::glossary::parse_glossary_file_items(&file).unwrap();
+        let terms: Vec<_> = items.into_iter().map(|(t, _)| t).collect();
+        store.load_book_file("b1", &file, &terms, &folder).unwrap();
+        folder
+    }
+
+    /// PySide6 sends the lines of the glossary file, not a file of its own making.
+    #[test]
+    fn a_loaded_glossary_is_sent_as_its_file_has_it() {
+        let (dir, store) = store(&[]);
+        store.add("b1", &term("옛것", "Old Thing", "term", "")).unwrap();
+        let folder = load(&dir, &store, "mine.csv", OWN_FILE);
+        assert_eq!(std::fs::read_to_string(folder.join("glossary.csv")).unwrap(), OWN_FILE);
+        let sent = block(&store, Some("미나와 아론이 서리검을 들고 성문에 섰다. 옛것."));
+        assert_eq!(sent, OWN_FILE.trim());
+        // a switched-off row is left out of the text written from the rows
+        let id = store.list("b1").unwrap().iter().find(|t| t.source == "성문").unwrap().id;
+        store.update(id, &[("auto_inject".into(), json!(false))].into_iter().collect()).unwrap();
+        let sent = block(&store, Some("미나와 아론이 서리검을 들고 성문에 섰다."));
+        assert!(!sent.contains("성문") && sent.contains("* 미나 = Mina [Female]: a guard"), "{sent}");
+    }
+
+    /// The text `glossary_document.write_token_csv` gives for the same edits.
+    #[test]
+    fn an_edited_glossary_keeps_the_order_of_its_file() {
+        let (dir, store) = store(&[("custom_glossary_fields", json!(["description", "rank"]))]);
+        let folder = load(&dir, &store, "mine.csv", OWN_FILE);
+        let id = |raw: &str| store.list("b1").unwrap().iter().find(|t| t.source == raw).unwrap().id;
+        store.update(id("아론"), &[("translation".into(), json!("Aaron"))].into_iter().collect()).unwrap();
+        store.update(id("미나"), &[("extra".into(), json!({"rank": "A"}))].into_iter().collect()).unwrap();
+        store.add("b1", &term("탑", "Tower", "terms", "")).unwrap();
+        store.save_edited_files("b1", &folder).unwrap();
+        let edited = "Glossary Columns: raw_name, translated_name, gender, description, description, rank\n\n\
+            === TERMS ===\n* 서리검 = Frost Blade [Male]: a sword\n* 성문 = Gate\n* 탑 = Tower\n\n\
+            === CHARACTERS ===\n* 미나 = Mina [Female]: a guard | rank: A\n* 아론 = Aaron [Male]\n";
+        assert_eq!(std::fs::read_to_string(folder.join("glossary.csv")).unwrap(), edited);
+        store.settings().patch(&[("compress_glossary_prompt".into(), json!(false))].into_iter().collect()).unwrap();
+        assert_eq!(block(&store, Some("미나")), edited.trim());
+        // an extraction writes it sorted again
+        store.write_book_files("b1", &folder).unwrap();
+        let text = std::fs::read_to_string(folder.join("glossary.csv")).unwrap();
+        assert!(text.find("CHARACTERS").unwrap() < text.find("TERMS").unwrap());
+    }
+
+    /// The file `GlossaryDocument.remove_duplicates` leaves: the order and the sections of the file, genders
+    /// with a capital, and a gender and a description that stood in each other's place put right.
+    #[test]
+    fn removing_duplicates_keeps_the_order_and_the_sections_of_the_file() {
+        let (dir, store) = store(&[]);
+        let text = "Glossary Columns: raw_name, translated_name, gender, description\n\n=== ABILITYS ===\n* 불꽃 = Flame\n\n\
+            === CHARACTERS ===\n* 서린 = Seorin [female]\n* 민호 = Minho [male]: A guard\n\
+            * 수아 = Sua [A quiet girl who sells flowers at the gate]\n* 민호님 = Minho [male]\n\
+            * 하준 = Hajun: male,A boatman\n";
+        let folder = load(&dir, &store, "mine.csv", text);
+        assert_eq!(store.deduplicate("b1").unwrap().removed, 1);
+        store.save_edited_files("b1", &folder).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("glossary.csv")).unwrap(),
+            "Glossary Columns: raw_name, translated_name, gender, description, description\n\n=== ABILITYS ===\n* 불꽃 = Flame\n\n\
+             === CHARACTERS ===\n* 서린 = Seorin [Female]\n* 민호 = Minho [Male]: A guard\n\
+             * 수아 = Sua: A quiet girl who sells flowers at the gate\n* 하준 = Hajun [Male]: A boatman\n"
+        );
+    }
+
+    /// PySide6 always uses the glossary in the book's output folder.
+    #[test]
+    fn a_glossary_another_program_left_in_the_output_folder_is_found() {
+        use crate::glossary_files::unread_book_file;
+        let (dir, store) = store(&[]);
+        let folder = dir.path().join("Book");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("glossary.csv");
+        assert_eq!(unread_book_file(&folder, false), None);
+        std::fs::write(&file, OWN_FILE).unwrap();
+        assert_eq!(unread_book_file(&folder, false), Some(file.clone()));
+        // entries of an older version of this app, with nothing known about the file
+        assert_eq!(unread_book_file(&folder, true), None);
+        load(&dir, &store, "Book/glossary.csv", OWN_FILE);
+        assert_eq!(unread_book_file(&folder, true), None);
+        store.add("b1", &term("탑", "Tower", "terms", "")).unwrap();
+        store.save_edited_files("b1", &folder).unwrap();
+        assert_eq!(unread_book_file(&folder, true), None);
+        std::fs::write(&file, OWN_FILE).unwrap();
+        assert_eq!(unread_book_file(&folder, true), Some(file));
+    }
+
+    #[test]
+    fn a_table_stays_a_table_and_the_book_title_goes_on_top() {
+        let (dir, store) = store(&[]);
+        let table = "type,raw_name,translated_name,gender\nterms,성문,Gate,\ncharacter,미나,Mina,Female\n";
+        let folder = load(&dir, &store, "table.csv", table);
+        let id = store.list("b1").unwrap()[0].id;
+        store.update(id, &[("translation".into(), json!("Great Gate"))].into_iter().collect()).unwrap();
+        store.save_edited_files("b1", &folder).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("glossary.csv")).unwrap(),
+            "type,raw_name,translated_name,gender,description\nterms,성문,Great Gate,,\ncharacter,미나,Mina,Female,\n"
+        );
+        load(&dir, &store, "mine.csv", OWN_FILE);
+        store.add("b1", &term("푸른 탑", "Blue Tower", "book", "")).unwrap();
+        store.insert_title_in_file("b1", &folder).unwrap();
+        let with_title = OWN_FILE.replacen("\n\n", "\n\n=== BOOKS ===\n* 푸른 탑 = Blue Tower\n\n", 1);
+        assert_eq!(std::fs::read_to_string(folder.join("glossary.csv")).unwrap(), with_title);
+        assert_eq!(block(&store, None), with_title.trim());
+    }
+
+    /// Without compression a JSON glossary goes out as it is; compressed, its entries do.
+    #[test]
+    fn a_json_glossary_is_sent_as_it_is_only_uncompressed() {
+        let (dir, store) = store(&[]);
+        let json_text = "{\n  \"성문\": \"Gate\",\n  \"미나\": \"Mina\"\n}";
+        let folder = load(&dir, &store, "old.json", json_text);
+        assert!(std::fs::read_to_string(folder.join("glossary.csv")).unwrap().contains("* 성문 = Gate"));
+        assert!(block(&store, Some("성문")).ends_with("* 성문 = Gate"));
+        store.settings().patch(&[("compress_glossary_prompt".into(), json!(false))].into_iter().collect()).unwrap();
+        assert_eq!(block(&store, Some("성문")), json_text);
+    }
+
     #[test]
     fn the_auto_inject_switch_and_typed_aliases_keep_working() {
         let (_dir, store) = store(&[]);
@@ -336,10 +500,11 @@ mod tests {
         let genders = json!({"entries": {"하린": {"raw_name": "하린", "decision": "auto", "genders": {},
             "occurrences": [seen(1, "gender", "male"), seen(4, "gender", "female")]}}});
         std::fs::write(folder.join("gender_gender_tracker.json"), genders.to_string()).unwrap();
-        let send = |chapter: Option<&RequestChapter>| {
-            let req = GlossaryRequest { book_id: "b1", source_text: Some("하린, 서연, 도윤"), chapter, ..Default::default() };
-            store.request_block(&req).unwrap()
+        let request = |chapter: Option<&RequestChapter>, gender_chapter: Option<&RequestChapter>| {
+            let source_text = Some("하린, 서연, 도윤");
+            store.request_block(&GlossaryRequest { book_id: "b1", source_text, chapter, gender_chapter, ..Default::default() })
         };
+        let send = |chapter: Option<&RequestChapter>| request(chapter, None).unwrap();
         let at = |n: i64| RequestChapter { num: Some(n as f64), file: format!("c{n}.xhtml"), ..Default::default() };
         let early = send(Some(&at(1)));
         assert!(early.prompt_block.contains("* 하린 = Harin [Male]"), "{}", early.prompt_block);
@@ -348,6 +513,9 @@ mod tests {
         assert!(early.relations_log.unwrap().contains("up to Ch. 1"));
         let late = send(Some(&at(4))).prompt_block;
         assert!(late.contains("하린 = Harin [Female]") && late.contains("Friend"), "{late}");
+        // refinement: the genders of the chapter translated last, no relations
+        let refined = request(None, Some(&at(1))).unwrap().prompt_block;
+        assert!(refined.contains("하린 = Harin [Male]") && !refined.contains("Rival"), "{refined}");
         // no chapter, or the book title: no relations
         let title = RequestChapter { whole_book: true, ..Default::default() };
         for chapter in [None, Some(&title)] {

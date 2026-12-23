@@ -17,6 +17,7 @@ use crate::glossary::GlossaryTerm;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -586,6 +587,89 @@ pub fn glossary_already_loaded(output_folder: &Path, path: &Path) -> bool {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .is_some_and(|saved| saved == now)
+}
+
+const ROWS_SIDECAR: &str = ".glossary_rows";
+
+/// The rows a glossary file was written from, as one digest.
+fn rows_digest(terms: &[GlossaryTerm]) -> String {
+    let mut hash = Sha1::new();
+    for t in terms {
+        let extra = t.extra.iter().flat_map(|(k, v)| [k, v]);
+        for text in [&t.source, &t.translation, &t.category, &t.gender, &t.note].into_iter().chain(extra) {
+            hash.update(text.as_bytes());
+            hash.update([0x1f]);
+        }
+        hash.update([0x1e]);
+    }
+    hex(hash.finalize().as_slice())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Remember that the book's glossary file (`glossary.csv`, or the `glossary.json` it was loaded from)
+/// holds these rows, and `order`, the rows as they stand in it.
+pub fn remember_file_rows(output_folder: &Path, file: &str, terms: &[GlossaryTerm], order: &[&GlossaryTerm]) {
+    let ids: Vec<String> = order.iter().map(|t| t.id.to_string()).collect();
+    let text = file_digest(&output_folder.join("glossary.csv")).unwrap_or_default();
+    let saved = format!("{}\n{}\n{file}\n{text}", rows_digest(terms), ids.join(" "));
+    let _ = std::fs::write(output_folder.join(ROWS_SIDECAR), saved);
+}
+
+fn file_digest(path: &Path) -> Option<String> {
+    Some(hex(Sha1::digest(std::fs::read(path).ok()?).as_slice()))
+}
+
+/// The glossary PySide6, or the user by hand, left in the book's output folder: a file this app has
+/// not written or loaded as it is, or any glossary there when the book has no entries (it was removed
+/// from the library and added again). A run uses it, as PySide6's run does. A book that has entries
+/// and a file nothing is known about keeps its entries.
+pub fn unread_book_file(output_folder: &Path, has_entries: bool) -> Option<PathBuf> {
+    let file = ["csv", "md", "txt", "json"]
+        .iter()
+        .map(|ext| output_folder.join(format!("glossary.{ext}")))
+        .find(|p| has_glossary_data(p))?;
+    let saved = std::fs::read_to_string(output_folder.join(ROWS_SIDECAR)).ok();
+    let unread = match saved.as_deref().and_then(|s| s.lines().nth(3)) {
+        _ if !has_entries => true,
+        Some(known) => file.ends_with("glossary.csv") && file_digest(&file)? != known,
+        None => false,
+    };
+    unread.then_some(file)
+}
+
+/// The order of the rows after a change to them; the file has them so once it is saved
+/// ([`crate::glossary::GlossaryStore::save_edited_files`]).
+pub fn remember_row_order(output_folder: &Path, rows: &[GlossaryTerm]) {
+    let path = output_folder.join(ROWS_SIDECAR);
+    let Ok(saved) = std::fs::read_to_string(&path) else { return };
+    let mut lines: Vec<&str> = saved.lines().collect();
+    if lines.len() < 2 {
+        return;
+    }
+    let ids = rows.iter().map(|t| t.id.to_string()).collect::<Vec<_>>().join(" ");
+    lines[1] = &ids;
+    let _ = std::fs::write(path, lines.join("\n"));
+}
+
+/// The rows as they stand in the book's `glossary.csv`, new ones last; None when their order is not known.
+pub fn in_file_order<'a>(output_folder: &Path, terms: &'a [GlossaryTerm]) -> Option<Vec<&'a GlossaryTerm>> {
+    let saved = std::fs::read_to_string(output_folder.join(ROWS_SIDECAR)).ok()?;
+    let ids = saved.lines().nth(1)?.split(' ').enumerate();
+    let place: std::collections::HashMap<i64, usize> = ids.filter_map(|(n, id)| Some((id.parse().ok()?, n))).collect();
+    let mut rows: Vec<&GlossaryTerm> = terms.iter().collect();
+    rows.sort_by_key(|t| (place.get(&t.id).copied().unwrap_or(usize::MAX), t.id));
+    Some(rows)
+}
+
+/// The book's glossary file while it holds these rows. Then a request sends the file's own text, as
+/// PySide6 does: its order and its lines, whatever the glossary format settings say now.
+pub fn file_with_rows(output_folder: &Path, terms: &[GlossaryTerm]) -> Option<PathBuf> {
+    let saved = std::fs::read_to_string(output_folder.join(ROWS_SIDECAR)).ok()?;
+    let mut lines = saved.lines();
+    (lines.next()? == rows_digest(terms)).then(|| output_folder.join(lines.nth(1).unwrap_or("glossary.csv")))
 }
 
 #[cfg(test)]

@@ -74,6 +74,39 @@ pub fn display_gender(value: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
+/// `looks_like_gender_value`: what a gender column can hold.
+fn looks_like_gender(value: &str) -> bool {
+    matches!(
+        normalize_gender(value).as_str(),
+        "male" | "female" | "unknown" | "nonbinary" | "non-binary" | "ambiguous" | "mixed" | "various" | "n/a" | "na"
+            | "none" | "-" | "other" | "neutral" | "both" | "genderless" | "androgynous" | "?"
+    )
+}
+
+/// `normalize_entries_gender` for one row: the gender and the description as a glossary file has them.
+/// Prose in the gender column goes to the description, `male,A guard` in the description back to the
+/// gender column, and the gender starts with a capital.
+pub fn file_cells(gender: &str, description: &str) -> (String, String) {
+    let (mut gender, mut note) = (gender.trim().to_string(), description.trim().to_string());
+    let prose = gender.chars().count() > 30 || gender.split_whitespace().count() >= 5;
+    if prose && !looks_like_gender(&gender) {
+        note = format!("{gender} {note}").trim_end().to_string();
+        gender.clear();
+    }
+    if gender.is_empty() {
+        let glued = note.split_once(',').filter(|(word, rest)| {
+            word.len() <= 12
+                && looks_like_gender(word)
+                && word.chars().all(|c| c.is_ascii_alphabetic() || "/-?".contains(c))
+                && rest.chars().next().is_some_and(|c| !c.is_whitespace())
+        });
+        if let Some((word, rest)) = glued {
+            (gender, note) = (word.to_string(), rest.to_string());
+        }
+    }
+    (display_gender(&gender), note)
+}
+
 /// `tracker_key`: the raw name, trimmed and case-folded.
 pub fn tracker_key(raw_name: &str) -> String {
     py_text::casefold(py_text::strip(raw_name))
