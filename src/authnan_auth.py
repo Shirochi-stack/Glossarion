@@ -53,6 +53,11 @@ class OAuthSession(oauth_session.LoopbackOAuthSession):
                 _sessions.discard(self)
 
 
+def _sign_in_cancelled(session):
+    """Whether *session*'s sign-in must end: its run was stopped, or a Stop came after it began."""
+    return oauth_session.sign_in_stopped(_cancel_event, getattr(session, "cancelled_before", False))
+
+
 def is_cancelled():
     return _cancel_event.is_set() or os.environ.get("TRANSLATION_CANCELLED") == "1"
 
@@ -161,6 +166,7 @@ def begin_oauth(store=None, account_id=None, timeout=300, persist=True, auto_clo
                            redirect_uri, store=store, account_id=account_id,
                            timeout=timeout, provider="authnan",
                            extra={"expires_at": time.time() + timeout, "new_account": bool(new_account)})
+    session.cancelled_before = _cancel_event.is_set()  # a Stop before this sign-in does not end it
     session._add_server(server)
     try:
         if persist and store is not None:
@@ -191,11 +197,11 @@ def complete_from_redirect(session_or_saved_state=None, redirect_url_or_code=Non
             expires_at = float(done.pending.get("created_at", 0)) + 300
         if time.time() >= float(expires_at):
             raise RuntimeError("NanoGPT sign-in expired; start sign-in again")
-        if is_cancelled():
-            raise RuntimeError("NanoGPT sign-in cancelled")
+        if _sign_in_cancelled(session):
+            raise oauth_session.SignInCancelled("NanoGPT sign-in cancelled")
         tokens = exchange_code_for_tokens(done.code, done.pending["code_verifier"])
-        if is_cancelled():
-            raise RuntimeError("NanoGPT sign-in cancelled")
+        if _sign_in_cancelled(session):
+            raise oauth_session.SignInCancelled("NanoGPT sign-in cancelled")
         with _completion_lock:
             if done.pending.get("new_account") and tokens.get("user_id"):
                 target_slot = done.pending.get("account_id")
@@ -260,8 +266,6 @@ def _fresh_account_browser(auth_url):
         process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with _fresh_browsers_lock:
             _fresh_browsers[process] = (directory, temporary_root)
-        if is_cancelled():
-            raise RuntimeError("NanoGPT sign-in cancelled")
         yield process
     finally:
         _close_fresh_account_browser(process, directory, temporary_root)
@@ -302,8 +306,8 @@ def _close_fresh_account_browser(process, directory, temporary_root):
 def run_oauth_flow(timeout=300, store=None, account_id=None, open_browser=None, new_account=False):
     session = begin_oauth(store=store, account_id=account_id, timeout=timeout, new_account=new_account)
     try:
-        if is_cancelled():
-            raise RuntimeError("NanoGPT sign-in cancelled")
+        if _sign_in_cancelled(session):
+            raise oauth_session.SignInCancelled("NanoGPT sign-in cancelled")
         print("🔐 Opening browser for NanoGPT approval…")
         fresh_browser = _fresh_account_browser(session.auth_url) if new_account and open_browser is None else nullcontext()
         with fresh_browser as process:
@@ -312,13 +316,13 @@ def run_oauth_flow(timeout=300, store=None, account_id=None, open_browser=None, 
                     raise RuntimeError("Could not open the browser for NanoGPT login")
             deadline = time.monotonic() + timeout
             while not session.callback_received:
-                if is_cancelled():
-                    raise RuntimeError("NanoGPT sign-in cancelled")
+                if _sign_in_cancelled(session):
+                    raise oauth_session.SignInCancelled("NanoGPT sign-in cancelled")
                 if process is not None and process.poll() is not None:
                     raise RuntimeError("NanoGPT sign-in window was closed")
                 if session.closed or time.monotonic() >= deadline:
                     raise RuntimeError("NanoGPT login timed out")
-                session.wait_for_callback(0.2)
+                session.wait_for_callback(oauth_session.SIGN_IN_POLL_SECONDS)
             return complete_from_redirect(session)
     finally:
         session.close()
@@ -335,8 +339,9 @@ class AuthNanTokenStore(oauth_session.PendingOAuthMixin):
         self._token_file = token_file or os.environ.get("AUTHNAN_TOKEN_FILE") or _DEFAULT_TOKEN_FILE
         self._account_id = int(account_id or 0)
         self._lock = threading.RLock()
-        self._login_lock = threading.RLock()
+        self._sign_in = oauth_session.SharedSignIn("NanoGPT", account_id=self._account_id)
         self._tokens = None
+        self._key_refused = False  # the server refused the saved key (it is cleared then)
         self._on_change_callbacks = []
         self._load_from_disk()
 
@@ -408,22 +413,27 @@ class AuthNanTokenStore(oauth_session.PendingOAuthMixin):
                 return self._tokens["access_token"]
         if not auto_login:
             raise RuntimeError(f"Sign in with NanoGPT for account slot #{self._account_id}")
-        # Serialize login without holding the credential lock during browser
+        # One login for every waiting request, without holding the credential lock during browser
         # interaction. Other slots can inspect identity metadata concurrently.
-        with self._login_lock:
-            with self._lock:
-                if self.has_tokens:
-                    return self._tokens["access_token"]
-            tokens = run_oauth_flow(store=self)
-            return tokens["access_token"]
+        return self._sign_in.sign_in(
+            self._sign_in_in_browser,
+            "your saved NanoGPT key has expired or was refused" if self.load_tokens() or self._key_refused
+            else "no NanoGPT account is signed in",
+        )
+
+    def _sign_in_in_browser(self):
+        with self._lock:
+            if self.has_tokens:
+                return self._tokens["access_token"]
+        return run_oauth_flow(store=self)["access_token"]
 
     def recover_from_unauthorized(self, rejected_access_token, auto_login=True):
-        with self._login_lock:
-            with self._lock:
-                tokens = self.load_tokens()
-                if tokens and tokens['access_token'] == rejected_access_token:
-                    self.clear_tokens()
-            return self.get_valid_access_token(auto_login=auto_login)
+        with self._lock:
+            tokens = self.load_tokens()
+            if tokens and tokens['access_token'] == rejected_access_token:
+                self.clear_tokens()
+                self._key_refused = True
+        return self.get_valid_access_token(auto_login=auto_login)
 
 
 def get_store(account_id=None):

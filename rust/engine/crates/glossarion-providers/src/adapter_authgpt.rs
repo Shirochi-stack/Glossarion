@@ -2,7 +2,9 @@ use crate::adapter::{
     strip_thinking_tags, CompletionRequest, CompletionResponse, ModelEntry, ModelProvider,
     StreamCallback, StreamDelta,
 };
-use crate::auth::{ensure_access_token, parse_sse, read_sse_body_streaming_with_timeout};
+use crate::auth::{
+    ensure_access_token, parse_sse, read_sse_body_streaming_with_timeout, renew_refused_token, sign_in,
+};
 use crate::manifest::ProviderManifest;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -174,7 +176,7 @@ impl AuthGptAdapter {
                         "🔄 AuthGPT: HTTP {status}; refreshing Codex OAuth token and retrying…"
                     )));
                 }
-                token = ensure_access_token(&self.manifest, true).await?;
+                token = renew_refused_token(&self.manifest, &token).await?;
                 force_refresh = true;
                 continue;
             }
@@ -192,6 +194,10 @@ impl AuthGptAdapter {
 impl ModelProvider for AuthGptAdapter {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
         self.complete_inner(req, None).await
+    }
+
+    async fn sign_in(&self, _req: &CompletionRequest, interactive: bool, on_delta: Option<StreamCallback>) -> Result<()> {
+        sign_in(&self.manifest, interactive, &on_delta).await
     }
 
     async fn complete_stream(

@@ -141,6 +141,8 @@ from reasoning_compatibility import (
 import json
 from request_parameters import normalize_request_parameters
 import requests
+import oauth_session
+import request_schedule
 from key_contexts import key_enabled_for_context, route_key_context, current_key_context
 from instance_plan import current_instance as _current_instance
 from instance_plan import key_scope as _key_scope, scope_keys as _scope_keys, scoped_env as _scoped_env
@@ -1804,7 +1806,7 @@ try:
     from glm_proxy import reset_cancel as _authza_reset_cancel
     from glm_proxy import capture_cancel_generation as _authza_capture_cancel_generation
     from glm_proxy import is_cancel_generation_cancelled as _authza_generation_cancelled
-    from glm_proxy import open_login as _authza_open_login
+    from glm_proxy import renew_login as _authza_renew_login
     from glm_proxy import claim_free_plan as _authza_claim_free_plan
     from glm_proxy import uses_general_api as _authza_uses_general_api
     from glm_proxy import ensure_proxy_running as _authza_ensure_running
@@ -1817,7 +1819,7 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
     _authza_reset_cancel = None
     _authza_capture_cancel_generation = None
     _authza_generation_cancelled = None
-    _authza_open_login = None
+    _authza_renew_login = None
     _authza_claim_free_plan = None
     _authza_uses_general_api = None
     _authza_ensure_running = None
@@ -5503,6 +5505,7 @@ class UnifiedClient:
     @classmethod
     def for_key_test(cls, **kwargs):
         """Create a single-key probe without reloading the shared translation pool."""
+        oauth_session.forget_sign_in_failures()  # the user asks again: the browser may open again
         return cls(**kwargs, _skip_multi_key_setup=True)
 
     def __init__(self, api_key: str, model: str, output_dir: str = "Output", _skip_cancel_reset: bool = False, _skip_multi_key_setup: bool = False):
@@ -6843,6 +6846,151 @@ class UnifiedClient:
                 break
             self._handle_rate_limit_for_thread(error_code=None)
         return True
+
+    # -- browser sign-in of the auth routes ------------------------------
+
+    #: route -> (name, hint of a failed sign-in); their token stores open the sign-in themselves
+    _SIGN_IN_ROUTES = {
+        'authgpt': ('AuthGPT', "Make sure you have a ChatGPT Plus/Pro subscription and try again."),
+        'authcd': ('AuthCD', "Make sure you have a Claude Pro/Max subscription and try again."),
+        'authgem-vertex': ('AuthGem-Vertex', "Make sure you have a Google account and try again."),
+        'authgrok': ('AuthGrok', "Sign in to xAI in the browser (Google sign-in is supported) "
+                                 "and make sure the account can use Grok."),
+        'authnan': ('NanoGPT', "Sign in to NanoGPT in the browser and try again."),
+    }
+
+    def _sign_in_route(self, model: str):
+        """(route, account id, token store) of a model whose account signs in through the browser, or
+        None (an API key, an account pool, a web chat that handles its own login)."""
+        match = re.match(r'^(authgpt|authcd|authgem-vertex|authgrok|authnan)(\d{0,4})(?:/|$)', str(model or ''), re.I)
+        if not match:
+            return None
+        route, digits = match.group(1).lower(), match.group(2)
+        if route in ('authgrok', 'authnan') and digits and int(digits) == 0:
+            return None  # the pool of all signed-in accounts never opens a sign-in
+        if route == 'authnan':
+            account_id = int(digits or 0)
+            return (route, account_id, _authnan_auth.get_store(account_id)) if _authnan_auth is not None else None
+        get_store, get_store_by_id, saved_id = {
+            'authgpt': (_authgpt_get_store, _authgpt_get_store_by_id, '_authgpt_account_id'),
+            'authcd': (_authcd_get_store, _authcd_get_store_by_id, '_authcd_account_id'),
+            'authgem-vertex': (_authgem_get_store, _authgem_get_store_by_id, '_authgem_account_id'),
+            'authgrok': (_authgrok_get_store, _authgrok_get_store_by_id, '_authgrok_account_id'),
+        }[route]
+        account_id = int(digits) if digits else (getattr(self, saved_id, None) or 0)
+        if account_id and get_store_by_id is not None:
+            return route, account_id, get_store_by_id(account_id)
+        return (route, 0, get_store()) if get_store is not None else None
+
+    def _sign_in_scope(self):
+        """Sign-ins opened inside this block end with this request: any Stop, its own timeout, a newer run."""
+        return oauth_session.sign_in_scope(lambda: self._should_abort_retry() or self._is_stale_request_run(), print)
+
+    def _may_open_sign_in(self) -> bool:
+        """Whether a route may open its browser sign-in while it sends. Not in a key pool, where another
+        entry can work (:meth:`_ensure_signed_in` decides), nor for a fallback key with others after it."""
+        return not getattr(self, '_multi_key_mode', False) and getattr(self, '_sign_in_allowed', True)
+
+    def _sign_in_error(self, route: str, account_id: Optional[int], exc: Exception) -> UnifiedClientError:
+        """The error of a request whose account has no usable sign-in: final, a retry would only ask again."""
+        name, hint = self._SIGN_IN_ROUTES[route]
+        account = f" (Account #{account_id})" if account_id else ""
+        if isinstance(exc, oauth_session.SignInCancelled) or self._should_abort_retry():
+            return UnifiedClientError(f"{name}{account}: sign-in cancelled, translation stopped by user",
+                                      error_type="cancelled")
+        error = UnifiedClientError(f"{name}{account} authentication failed: {exc}\n{hint}", error_type="auth_error")
+        error.sign_in_failed = True
+        error.sign_in_reported = isinstance(exc, oauth_session.SignInFailed)  # the log already says so
+        return error
+
+    def _missing_sign_in(self, model: str, auto_login: bool) -> Optional[UnifiedClientError]:
+        """None when *model*'s account is signed in (or needs no sign-in), else the request's error."""
+        route = self._sign_in_route(model)
+        if route is None:
+            return None
+        name, account_id, store = route
+        try:
+            store.get_valid_access_token(auto_login=auto_login)
+        except Exception as exc:
+            return self._sign_in_error(name, account_id, exc)
+        return None
+
+    def _ensure_signed_in(self) -> None:
+        """Have this request's account signed in before it is queued and announced as an API call.
+
+        In a key pool an entry without a usable sign-in passes the request to the next one. Only when
+        no entry works the browser sign-in opens, for the first of them: the same account for every
+        request, so all of them wait for one sign-in."""
+        with self._sign_in_scope(), request_schedule.WAITER.other_wait():
+            if not self._multi_key_mode or not self._get_active_key_pool():
+                error = self._missing_sign_in(self._get_active_request_model(), self._may_open_sign_in())
+                if error is not None:
+                    raise error
+                return
+            signed_out = {}  # pool index -> model
+            asked = False
+            while True:
+                model = self._get_active_request_model()
+                error = self._missing_sign_in(model, False)
+                if error is None:
+                    return
+                if error.error_type == "cancelled":
+                    raise error
+                signed_out[self._thread_key_index() or 0] = model
+                if any(i not in signed_out for i in self._available_key_indexes()):
+                    print(f"🔑 {self._get_active_request_key_identifier() or model}: its account is not signed in; "
+                          "using the next key of the pool")
+                    if self._rotate_key_after_server_error(set(signed_out)):
+                        continue
+                    raise error
+                if self._resting_key_indexes(signed_out):
+                    error.error_type = "rate_limit"  # a working entry comes back after its cooldown
+                    raise error
+                if asked:
+                    raise error
+                asked = True
+                error = self._missing_sign_in(signed_out[min(signed_out)], True)
+                if error is not None:
+                    raise error
+                signed_out.clear()
+
+    def _resting_key_indexes(self, excluded) -> List[int]:
+        """Enabled pool keys outside *excluded* that only rest for a while (not muted for the session)."""
+        available = self._available_key_indexes()
+        return [i for i, key in enumerate(self._get_active_key_pool().keys)
+                if i not in excluded and i not in available and key_enabled_for_context(key)
+                and getattr(key, 'cooldown', 60) != float('inf')]
+
+    #: request context -> the switches of the key pools that send it instead of the main keys
+    _CONTEXT_POOL_SWITCHES = {
+        'glossary': ('USE_GLOSSARY_KEYS',),
+        'refinement': ('USE_GLOSSARY_REFINEMENT_KEYS',),
+        'image_scan': ('USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'),
+        'image_translation': ('USE_INPAINTER_KEYS', 'USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'),
+    }
+
+    def check_sign_in(self, log=print, context: Optional[str] = None) -> bool:
+        """At the start of a run, before its work is queued: an account that needs a browser sign-in asks
+        for it now (a key pool only when none of its entries can work). False, with the reason in *log*,
+        when the run cannot send anything."""
+        if any(_key_pool_env(switch, '0') == '1' for switch in self._CONTEXT_POOL_SWITCHES.get(context, ())):
+            return True  # another key pool sends this run's requests
+        pool = self._get_active_key_pool() if self._multi_key_mode else None
+        models = [key.model for key in pool.keys if key_enabled_for_context(key, context)] if pool else [self.model]
+        error = None
+        with self._sign_in_scope():
+            for model in models:
+                error = self._missing_sign_in(model, not pool)
+                if error is None or error.error_type == "cancelled":
+                    break
+            else:
+                if pool and models:
+                    error = self._missing_sign_in(models[0], True)
+        if error is None:
+            return True
+        if error.error_type != "cancelled":
+            log(f"❌ {error}")
+        return False
 
     def _mark_key_success(self):
         """Mark the current key as successful (thread-safe)"""
@@ -11760,6 +11908,7 @@ class UnifiedClient:
         
         # Handle refactored mode with disabled internal retry
         if getattr(self, '_disable_internal_retry', False):
+            self._ensure_signed_in()
             t0 = time.time()
             
             # For image requests, prepare messages with embedded image
@@ -11928,6 +12077,8 @@ class UnifiedClient:
                     self._cancelled = True
                     raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                 
+                self._ensure_signed_in()
+
                 # For image requests, prepare messages with embedded image BEFORE validation
                 if image_data:
                     messages = self._prepare_image_messages(messages, image_data)
@@ -12697,6 +12848,12 @@ class UnifiedClient:
                     raise
                 if getattr(e, "key_refused", False):
                     raise  # another instance's key (_refuse_foreign_key): no retry with it, the caller moves on
+                if getattr(e, "sign_in_failed", False):
+                    if e.error_type == "auth_error" and self._multi_key_mode and attempt < internal_retries - 1:
+                        continue  # refused while sending: _ensure_signed_in moves on to the next entry
+                    if not getattr(e, "sign_in_reported", False):
+                        print(f"UnifiedClient error: {e}")
+                    raise
                 if e.error_type == "no_keys" and _glossary_refinement_overridden:
                     return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
                 
@@ -13660,6 +13817,7 @@ class UnifiedClient:
 
                     # Mark this client as a retry client to prevent recursive fallbacks
                     temp_client._is_retry_client = True
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     # Disable internal retries for fallback attempts to avoid getting stuck
                     temp_client._max_retries = 0
                     temp_client.max_retries = 0
@@ -14062,6 +14220,7 @@ class UnifiedClient:
                     # CRITICAL: Mark this client as a retry client BEFORE setup to prevent recursive fallback
                     # This flag tells _send_internal to NOT attempt fallback keys if it hits prohibited content
                     temp_client._is_retry_client = True
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     
                     # NOTE: Do NOT propagate _per_key_api_delay to temp_client here.
                     # We already waited for the cooldown above, so _apply_api_call_stagger
@@ -14357,6 +14516,7 @@ class UnifiedClient:
                     # CRITICAL: Mark this client as a retry client BEFORE setup to prevent recursive fallback
                     temp_client._is_retry_client = True
                     
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     # CRITICAL: Disable retries for glossary keys - they should only try once
                     temp_client._max_retries = 1
                     temp_client._retry_count = 0
@@ -20970,7 +21130,8 @@ class UnifiedClient:
     def _get_response(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
         """Retry one temperature-related HTTP 400, then keep it off for this model."""
         try:
-            return self._get_response_once(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
+            with self._sign_in_scope():
+                return self._get_response_once(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
         except Exception as exc:
             status = self._extract_http_status_from_exception(exc)
             response = getattr(exc, 'response', None)
@@ -20984,7 +21145,8 @@ class UnifiedClient:
                 raise
             remember_temperature_rejection(model)
             print(f"🌡️ {model} returned HTTP 400 mentioning temperature; retrying without it (cached for this session)")
-            return self._get_response_once(messages, None, max_tokens, max_completion_tokens, response_name, request_id)
+            with self._sign_in_scope():
+                return self._get_response_once(messages, None, max_tokens, max_completion_tokens, response_name, request_id)
 
     def _get_response_once(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
         """Route to appropriate AI provider and get response.
@@ -29577,13 +29739,9 @@ class UnifiedClient:
             else:
                 store = _authgpt_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthGPT{acct_label if 'acct_label' in dir() else ''} authentication failed: {exc}\n"
-                "Make sure you have a ChatGPT Plus/Pro subscription and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authgpt', account_id, exc) from exc
 
         # Send the request through the ChatGPT backend adapter
         max_retries = self._get_max_retries()
@@ -29596,22 +29754,19 @@ class UnifiedClient:
         image_output = self._authgpt_image_output(actual_model)
 
         def _relogin_after_unauthorized(rejected_token: str) -> str:
-            print(f"🔐 {label}: 401 received – opening browser login…")
+            print(f"🔐 {label}: 401 received, the session is no longer accepted")
             try:
                 recover = getattr(store, 'recover_from_unauthorized', None)
                 if callable(recover):
                     return recover(
                         rejected_access_token=rejected_token,
-                        auto_login=True,
+                        auto_login=self._may_open_sign_in(),
                     )
                 # Compatibility for custom/older token stores.
                 store.clear_tokens()
-                return store.get_valid_access_token(auto_login=True)
+                return store.get_valid_access_token(auto_login=self._may_open_sign_in())
             except Exception as login_exc:
-                raise UnifiedClientError(
-                    f"{label}: Session expired and re-login failed: {login_exc}",
-                    error_type="auth_error",
-                ) from login_exc
+                raise self._sign_in_error('authgpt', account_id, login_exc) from login_exc
 
         for attempt in range(max_retries):
             # Check stop flag before each attempt
@@ -29850,7 +30005,8 @@ class UnifiedClient:
             slot_id, candidate_store = account_candidates[candidate_position % len(account_candidates)]
             candidate_position += 1
             current_candidate = (slot_id, candidate_store)
-            access_token = candidate_store.get_valid_access_token(auto_login=not pool_mode)
+            access_token = candidate_store.get_valid_access_token(
+                auto_login=not pool_mode and self._may_open_sign_in())
             if pool_mode:
                 try:
                     account_info = candidate_store.account_info
@@ -29867,14 +30023,8 @@ class UnifiedClient:
         try:
             _select_candidate()
         except Exception as exc:
-            if not pool_mode:
-                account_label = f" (Account #{account_id})" if account_id else ""
-                raise UnifiedClientError(
-                    f"AuthGrok{account_label} authentication failed: {exc}\n"
-                    "Sign in to xAI in the browser (Google sign-in is supported) "
-                    "and make sure the account can use Grok.",
-                    error_type="auth_error",
-                )
+            if not pool_mode or isinstance(exc, oauth_session.SignInCancelled):
+                raise self._sign_in_error('authgrok', account_id, exc) from exc
             last_error = exc
             last_error_type = "auth_error"
             attempt += 1
@@ -29984,12 +30134,14 @@ class UnifiedClient:
                     refreshed_candidates.add(candidate_key)
                     try:
                         access_token = store.get_valid_access_token(
-                            auto_login=not pool_mode,
+                            auto_login=not pool_mode and self._may_open_sign_in(),
                             force_refresh=True,
                         )
                         print(f"🔄 {label}: OAuth token refreshed; retrying request…")
                         continue
                     except Exception as refresh_exc:
+                        if not pool_mode or isinstance(refresh_exc, oauth_session.SignInCancelled):
+                            raise self._sign_in_error('authgrok', slot_id, refresh_exc) from refresh_exc
                         if pool_mode:
                             last_error = refresh_exc
                             last_error_type = "auth_error"
@@ -30089,13 +30241,9 @@ class UnifiedClient:
             else:
                 store = _authcd_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthCD{acct_label if 'acct_label' in dir() else ''} authentication failed: {exc}\n"
-                "Make sure you have a Claude Pro/Max subscription and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authcd', account_id, exc) from exc
 
         max_retries = self._get_max_retries()
         last_error = None
@@ -30180,10 +30328,10 @@ class UnifiedClient:
                 if "401" in error_str and attempt == 0:
                     print("\U0001f504 AuthCD: 401 received, attempting token refresh\u2026")
                     try:
-                        access_token = store.get_valid_access_token(auto_login=True)
+                        access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                         continue
-                    except Exception:
-                        pass
+                    except Exception as login_exc:
+                        raise self._sign_in_error('authcd', account_id, login_exc) from login_exc
 
                 # On 429, surface rate limit
                 if "429" in error_str:
@@ -30388,10 +30536,10 @@ class UnifiedClient:
                 if "401" in error_str and attempt == 0 and store is not None:
                     print(f"🔄 {label}: 401 received, attempting token refresh…")
                     try:
-                        access_token_holder[0] = store.get_valid_access_token(auto_login=True)
+                        access_token_holder[0] = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                         continue
-                    except Exception:
-                        pass
+                    except Exception as login_exc:
+                        raise self._sign_in_error('authgem-vertex', store._account_id, login_exc) from login_exc
 
                 # 403 — verification or permissions issue (OAuth routes): refresh the token.
                 if "403" in error_str:
@@ -30404,10 +30552,10 @@ class UnifiedClient:
                     if store is not None and attempt < max_retries - 1:
                         print(f"🔄 {label}: 403 received, resetting setup and refreshing token…")
                         try:
-                            access_token_holder[0] = store.get_valid_access_token(auto_login=True)
+                            access_token_holder[0] = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                             continue
-                        except Exception:
-                            pass
+                        except Exception as login_exc:
+                            raise self._sign_in_error('authgem-vertex', store._account_id, login_exc) from login_exc
 
                 # 429 rate limit
                 if "429" in error_str:
@@ -30710,13 +30858,9 @@ class UnifiedClient:
             else:
                 store = _authgem_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthGem-Vertex authentication failed: {exc}\n"
-                "Make sure you have a Google account and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authgem-vertex', account_id, exc) from exc
 
         _http_tuning_on = os.getenv("ENABLE_HTTP_TUNING", "0") == "1"
         _connect_timeout = float(os.getenv("CONNECT_TIMEOUT", "30")) if _http_tuning_on else None
@@ -32311,6 +32455,7 @@ class UnifiedClient:
         )
 
         # Send the request through the account's local OpenAI-compatible proxy.
+        signed_in_since = time.monotonic()  # a login completed after this one's credential was read counts
         max_retries = self._get_max_retries()
         last_error = None
         label = f"AuthZA{acct_label}" if acct_label else "AuthZA"
@@ -32366,10 +32511,12 @@ class UnifiedClient:
                 should_stop=authza_operation_cancelled,
             )
         except Exception as exc:
-            raise UnifiedClientError(
+            error = UnifiedClientError(
                 f"AuthZA GLM proxy could not be started: {exc}",
                 error_type="config_error",
-            ) from exc
+            )
+            error.sign_in_failed = error.sign_in_reported = isinstance(exc, oauth_session.SignInFailed)
+            raise error from exc
         if proxy_status.get("cancelled"):
             if _authza_cancel_stream is not None:
                 _authza_cancel_stream()
@@ -32596,18 +32743,25 @@ class UnifiedClient:
 
                 # The selected upstream credential can expire or be revoked.
                 if "401" in error_str or "403" in error_str or "expired" in error_lower:
-                    print(f"🔄 {label}: Z.AI credential rejected — re-opening browser login…")
+                    print(f"🔄 {label}: Z.AI credential rejected")
                     try:
-                        if _authza_open_login is None:
+                        if _authza_renew_login is None:
                             raise RuntimeError("GLM proxy login helper is unavailable")
-                        _authza_open_login(log_fn=print, account_id=proxy_account_id)
+                        _authza_renew_login(log_fn=print, account_id=proxy_account_id,
+                                            should_stop=authza_operation_cancelled, since=signed_in_since)
+                        signed_in_since = time.monotonic()
                         print(f"✅ {label}: Re-login successful, retrying request…")
                         continue
                     except Exception as relogin_exc:
-                        raise UnifiedClientError(
+                        if authza_operation_cancelled():
+                            raise UnifiedClientError("AuthZA: Translation stopped by user",
+                                                     error_type="cancelled") from relogin_exc
+                        error = UnifiedClientError(
                             f"AuthZA{acct_label}: Z.AI credential was rejected and re-login failed: {relogin_exc}",
                             error_type="auth_error"
                         )
+                        error.sign_in_failed = True
+                        raise error from relogin_exc
 
                 # 400 Bad Request: retry with staggered delay
                 if "400" in error_str or "bad request" in error_lower:
@@ -32703,11 +32857,12 @@ class UnifiedClient:
                 if self._should_abort_retry() or _authnan_auth.is_cancelled():
                     raise UnifiedClientError('NanoGPT request cancelled', error_type='cancelled')
                 try:
-                    key = store.get_valid_access_token(auto_login=not pool_mode)
+                    key = store.get_valid_access_token(auto_login=not pool_mode and self._may_open_sign_in())
                 except Exception as exc:
                     if self._should_abort_retry() or _authnan_auth.is_cancelled():
                         raise UnifiedClientError('NanoGPT sign-in cancelled', error_type='cancelled') from exc
                     last_error = UnifiedClientError(f'NanoGPT account #{account_id}: {exc}', error_type='auth_error')
+                    last_error.sign_in_failed = not pool_mode
                     if pool_mode:
                         break
                     raise last_error from exc
@@ -32736,12 +32891,15 @@ class UnifiedClient:
                         raise
                     if status == 401:
                         try:
-                            store.recover_from_unauthorized(key, auto_login=not pool_mode and not recovered)
+                            store.recover_from_unauthorized(
+                                key, auto_login=not pool_mode and not recovered and self._may_open_sign_in())
                         except Exception as login_exc:
                             if self._should_abort_retry() or _authnan_auth.is_cancelled():
                                 raise UnifiedClientError('NanoGPT sign-in cancelled', error_type='cancelled') from login_exc
                             if not pool_mode:
-                                raise UnifiedClientError(f'NanoGPT reauthentication failed: {login_exc}', error_type='auth_error', http_status=401) from login_exc
+                                error = UnifiedClientError(f'NanoGPT reauthentication failed: {login_exc}', error_type='auth_error', http_status=401)
+                                error.sign_in_failed = True
+                                raise error from login_exc
                         if pool_mode or recovered:
                             break
                         recovered = True
@@ -35667,6 +35825,8 @@ def set_stop_flag(value: bool = True):
     """
     global global_stop_flag
     global_stop_flag = bool(value)
+    if not value:
+        oauth_session.forget_sign_in_failures()
     try:
         from authds_auth import cancel_stream as ds_cancel, reset_cancel as ds_reset
         ds_cancel() if value else ds_reset()

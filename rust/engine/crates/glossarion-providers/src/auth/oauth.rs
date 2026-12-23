@@ -9,18 +9,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
-use crate::manifest::{AuthConfig, ProviderManifest};
+use crate::adapter::StreamCallback;
+use crate::manifest::{AdapterKind, AuthConfig, ProviderManifest};
 
+use super::sign_in::{credential_refused, refuse_credential, sign_in_once, SignInError, SignInText, SIGN_IN_WAIT};
 use super::token_store::{self, load_any_tokens, load_valid_tokens, TokenFile};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PendingOAuth {
     verifier: String,
     state: String,
     redirect_uri: String,
     manual_redirect_uri: String,
     created: Instant,
+    /// The task that waits for the browser's callback. Ending it frees the callback port.
+    listener: JoinHandle<()>,
 }
 
 static PENDING: OnceLock<Mutex<HashMap<String, PendingOAuth>>> = OnceLock::new();
@@ -29,6 +35,29 @@ static REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>
 
 fn pending() -> &'static Mutex<HashMap<String, PendingOAuth>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// End the pending sign-in of a provider (only the one with `state`, when given).
+fn take_pending(provider_id: &str, state: Option<&str>) -> Option<PendingOAuth> {
+    let mut pending = pending().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.is_some_and(|state| pending.get(provider_id).map(|p| p.state.as_str()) != Some(state)) {
+        return None;
+    }
+    pending.remove(provider_id)
+}
+
+/// The sign-in a run waits for: its listener closes with the wait (Stop, timeout or success).
+struct WaitedLogin<'a> {
+    provider_id: &'a str,
+    state: String,
+}
+
+impl Drop for WaitedLogin<'_> {
+    fn drop(&mut self) {
+        if let Some(login) = take_pending(self.provider_id, Some(&self.state)) {
+            login.listener.abort();
+        }
+    }
 }
 
 fn refresh_lock(provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -109,7 +138,17 @@ fn build_auth_url(
 /// Start an OAuth login. Returns the URL to open immediately; the callback
 /// listener runs in a background task and saves tokens when it completes.
 pub async fn start_login(manifest: &ProviderManifest) -> Result<AuthUrl> {
+    Ok(begin_login(manifest).await?.0)
+}
+
+/// [`start_login`], with the outcome of its callback.
+async fn begin_login(manifest: &ProviderManifest) -> Result<(AuthUrl, oneshot::Receiver<Result<()>>)> {
     let auth = auth_config(manifest)?;
+    // A sign-in still open for this provider holds the callback port.
+    if let Some(old) = take_pending(&manifest.id, None) {
+        old.listener.abort();
+        let _ = old.listener.await;
+    }
     let (verifier, challenge) = generate_pkce();
     let state = random_state();
 
@@ -149,26 +188,14 @@ pub async fn start_login(manifest: &ProviderManifest) -> Result<AuthUrl> {
         None
     };
 
-    {
-        let mut store = pending().lock().unwrap();
-        store.retain(|_, p| p.created.elapsed() < Duration::from_secs(3600));
-        store.insert(
-            manifest.id.clone(),
-            PendingOAuth {
-                verifier: verifier.clone(),
-                state: state.clone(),
-                redirect_uri: redirect_uri.clone(),
-                manual_redirect_uri: manual_redirect,
-                created: Instant::now(),
-            },
-        );
-    }
-
+    let provider_id = manifest.id.clone();
     let manifest = manifest.clone();
     let auth = auth.clone();
+    let listener_verifier = verifier.clone();
+    let (outcome_tx, outcome) = oneshot::channel();
     let expected_state = state.clone();
     let expected_redirect = redirect_uri.clone();
-    tokio::spawn(async move {
+    let listener = tokio::spawn(async move {
         let result = async {
             let (code, returned_state) =
                 accept_callback(listener, Duration::from_secs(300)).await?;
@@ -180,29 +207,53 @@ pub async fn start_login(manifest: &ProviderManifest) -> Result<AuthUrl> {
                 &client,
                 &auth,
                 &code,
-                &verifier,
+                &listener_verifier,
                 &expected_redirect,
                 &expected_state,
             )
             .await
         }
         .await;
-        if let Ok(tokens) = result {
-            if let Ok(path) = token_store::token_path(&manifest, &auth) {
-                let lock = refresh_lock(&manifest.id);
-                let _guard = lock.lock().await;
-                let _ = token_store::write_tokens(&path, &tokens);
+        let result = match result {
+            Ok(tokens) => {
+                let saved = async {
+                    let path = token_store::token_path(&manifest, &auth)?;
+                    let lock = refresh_lock(&manifest.id);
+                    let _guard = lock.lock().await;
+                    token_store::write_tokens(&path, &tokens)
+                }
+                .await;
+                take_pending(&manifest.id, Some(&expected_state));
+                saved
             }
-            pending().lock().unwrap().remove(&manifest.id);
-        }
+            Err(error) => Err(error),
+        };
+        let _ = outcome_tx.send(result);
     });
 
-    Ok(AuthUrl {
+    {
+        let mut store = pending().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.retain(|_, p| p.created.elapsed() < Duration::from_secs(3600));
+        store.insert(
+            provider_id,
+            PendingOAuth {
+                verifier,
+                state: state.clone(),
+                redirect_uri: redirect_uri.clone(),
+                manual_redirect_uri: manual_redirect,
+                created: Instant::now(),
+                listener,
+            },
+        );
+    }
+
+    let start = AuthUrl {
         auth_url,
         manual_url,
         state,
         redirect_uri,
-    })
+    };
+    Ok((start, outcome))
 }
 
 pub(crate) async fn accept_callback(
@@ -349,6 +400,9 @@ async fn refresh_tokens_inner(manifest: &ProviderManifest, auth: &AuthConfig) ->
         payload.insert("scope".into(), json!(auth.refresh_scope.trim()));
     }
 
+    if credential_refused(&refresh) {
+        bail!("The saved session was refused");
+    }
     let result = post_token_request(&client, auth, payload.clone()).await;
     let tokens = match result {
         Ok(tokens) => tokens,
@@ -358,6 +412,9 @@ async fn refresh_tokens_inner(manifest: &ProviderManifest, auth: &AuthConfig) ->
                 payload.remove("scope");
                 post_token_request(&client, auth, payload).await?
             } else {
+                if ["HTTP 400", "HTTP 401", "HTTP 403"].iter().any(|code| text.contains(code)) {
+                    refuse_credential(&refresh); // the other requests need not ask again
+                }
                 return Err(err);
             }
         }
@@ -439,61 +496,133 @@ fn parse_token_response(body: &str) -> Result<TokenFile> {
     Ok(tokens)
 }
 
-/// Return a usable access token, refreshing or signing in as needed.
+/// The saved access token when it is still good for a request.
+fn usable_tokens(manifest: &ProviderManifest, auth: &AuthConfig) -> Result<Option<TokenFile>> {
+    Ok(load_valid_tokens(manifest, auth)?.filter(|tokens| !credential_refused(&tokens.access_token)))
+}
+
+/// Return a usable access token, refreshing it as needed. Never opens a browser: without a usable
+/// login it is [`SignInError::Needed`], which [`sign_in`] can fix.
 pub async fn ensure_access_token(
     manifest: &ProviderManifest,
     force_refresh: bool,
 ) -> Result<String> {
     let auth = auth_config(manifest)?;
     if !force_refresh {
-        if let Some(tokens) = load_valid_tokens(manifest, auth)? {
+        if let Some(tokens) = usable_tokens(manifest, auth)? {
             return Ok(tokens.access_token);
         }
     }
-    {
-        let lock = refresh_lock(&manifest.id);
-        let _guard = lock.lock().await;
-        if !force_refresh {
-            if let Some(tokens) = load_valid_tokens(manifest, auth)? {
-                return Ok(tokens.access_token);
-            }
+    let lock = refresh_lock(&manifest.id);
+    let _guard = lock.lock().await;
+    if !force_refresh {
+        if let Some(tokens) = usable_tokens(manifest, auth)? {
+            return Ok(tokens.access_token);
         }
-        if let Some(tokens) = load_any_tokens(manifest, auth)? {
-            if tokens
-                .refresh_token
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-            {
-                if let Ok(refreshed) = refresh_tokens_inner(manifest, auth).await {
-                    return Ok(refreshed.access_token);
-                }
+    }
+    if let Some(tokens) = load_any_tokens(manifest, auth)? {
+        if tokens
+            .refresh_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            if let Ok(refreshed) = refresh_tokens_inner(manifest, auth).await {
+                return Ok(refreshed.access_token);
             }
         }
     }
-    if auth.auto_login {
-        Ok(login_and_wait(manifest, true).await?.access_token)
-    } else {
-        bail!("Sign in required for provider '{}'", manifest.id)
-    }
+    Err(SignInError::Needed(format!("Sign in required for provider '{}'", manifest.id)).into())
 }
 
-/// Run the whole login flow and wait for the callback to save tokens.
+/// A usable access token after the server refused `refused`: the one another request got in the
+/// meantime, or a refreshed one.
+pub async fn renew_refused_token(manifest: &ProviderManifest, refused: &str) -> Result<String> {
+    refuse_credential(refused);
+    ensure_access_token(manifest, false).await
+}
+
+/// The name a provider's log lines start with, and whose account it signs in to.
+fn login_names(manifest: &ProviderManifest) -> (String, String) {
+    let (label, account) = match manifest.adapter {
+        AdapterKind::AuthGpt => ("AuthGPT", "ChatGPT"),
+        AdapterKind::AuthClaude => ("AuthCD", "Claude"),
+        AdapterKind::AuthGemVertex => ("AuthGem", "Google"),
+        _ => (manifest.name.as_str(), manifest.name.as_str()),
+    };
+    (label.to_string(), account.to_string())
+}
+
+/// Make sure a usable login is saved before anything is sent. Without one, and with
+/// `interactive`, the browser opens once for every request that needs this account and they all
+/// wait for it ([`sign_in_once`]); dropping the future ends the wait.
+pub async fn sign_in(
+    manifest: &ProviderManifest,
+    interactive: bool,
+    on_delta: &Option<StreamCallback>,
+) -> Result<()> {
+    let Err(needed) = ensure_access_token(manifest, false).await else {
+        return Ok(());
+    };
+    let auth = auth_config(manifest)?;
+    if !interactive || !auth.auto_login {
+        return Err(needed);
+    }
+    let (label, account) = login_names(manifest);
+    let reason = if load_any_tokens(manifest, auth)?.is_some() {
+        format!("your saved {account} session has expired and could not be renewed")
+    } else {
+        format!("no {account} account is signed in")
+    };
+    let digits = manifest.id.chars().rev().take_while(char::is_ascii_digit).count();
+    let text = SignInText {
+        label: &label,
+        account: manifest.id[manifest.id.len() - digits..].parse().unwrap_or(0),
+        reason: &reason,
+        wait: SIGN_IN_WAIT,
+    };
+    let path = token_store::token_path(manifest, auth)?;
+    sign_in_once(
+        &path.to_string_lossy(),
+        text,
+        on_delta,
+        || matches!(usable_tokens(manifest, auth), Ok(Some(_))),
+        async { login_and_wait(manifest, true).await.map(drop) },
+    )
+    .await
+}
+
+/// Run the whole login flow and wait for the callback to save tokens. Dropping the future closes
+/// the callback listener.
 pub async fn login_and_wait(manifest: &ProviderManifest, open_browser: bool) -> Result<TokenFile> {
     let auth = auth_config(manifest)?;
-    let start = start_login(manifest).await?;
+    let (start, mut outcome) = begin_login(manifest).await?;
+    let _listener = WaitedLogin {
+        provider_id: &manifest.id,
+        state: start.state.clone(),
+    };
     if open_browser {
         open_url(&start.auth_url);
     }
     let path = token_store::token_path(manifest, auth)?;
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + SIGN_IN_WAIT;
+    let mut listening = true;
     while Instant::now() < deadline {
+        // A pasted redirect URL and a sign-in from the Providers panel save the tokens too.
         if let Some(tokens) = token_store::read_tokens(&path) {
-            if tokens.is_valid(0) {
+            if tokens.is_valid(0) && !credential_refused(&tokens.access_token) {
                 return Ok(tokens);
             }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::select! {
+            result = &mut outcome, if listening => {
+                listening = false;
+                if let Ok(result) = result {
+                    result?;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
     }
     Err(anyhow!(
         "Sign-in timed out. Open the login URL manually and try again."
@@ -586,6 +715,9 @@ pub fn open_url(url: &str) {
         tracing::warn!("Refusing to open a non-http(s) URL");
         return;
     }
+    if super::sign_in::opened_by_override(url) {
+        return;
+    }
     if let Err(e) = open::that_detached(url) {
         tracing::warn!("Could not open the browser: {e}");
     }
@@ -610,5 +742,172 @@ mod open_url_tests {
         assert!(!is_browser_url("C:\\Windows\\System32\\calc.exe"));
         assert!(!is_browser_url("calc & whoami"));
         assert!(!is_browser_url("javascript:alert(1)"));
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+    use crate::auth::sign_in::{log_lines, recorded_urls, sign_in_error};
+    use std::path::Path;
+
+    /// A provider on a mock token endpoint that refuses every refresh and code, with an expired login.
+    async fn expired_login(id: &str, dir: &Path) -> ProviderManifest {
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let token_url = format!("http://{}/token", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = server.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"error":"invalid_grant"}"#;
+                let answer = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let manifest = ProviderManifest {
+            id: id.into(),
+            name: "Test".into(),
+            adapter: AdapterKind::AuthGpt,
+            auth_dir: Some(dir.to_path_buf()),
+            auth: Some(AuthConfig {
+                auth_url: "https://login.test/authorize".into(),
+                token_url,
+                auto_login: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let expired = TokenFile {
+            access_token: format!("{id}-old"),
+            refresh_token: Some(format!("{id}-refresh")),
+            expires_at: Some(1.0),
+            ..Default::default()
+        };
+        let path = token_store::token_path(&manifest, manifest.auth.as_ref().unwrap()).unwrap();
+        token_store::write_tokens(&path, &expired).unwrap();
+        manifest
+    }
+
+    /// The callback URLs of the sign-in pages opened for `id` (each manifest has its own client id).
+    fn callbacks(client: &str) -> Vec<String> {
+        let urls = recorded_urls();
+        let urls = urls.lock().unwrap();
+        urls.iter()
+            .filter_map(|url| {
+                let query: HashMap<_, _> = url::Url::parse(url).ok()?.query_pairs().into_owned().collect();
+                (query.get("client_id")? == client).then(|| query["redirect_uri"].clone())
+            })
+            .collect()
+    }
+
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out");
+    }
+
+    async fn port_is_free(callback: &str) -> bool {
+        let port = url::Url::parse(callback).unwrap().port().unwrap();
+        for _ in 0..50 {
+            if TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_wait_and_frees_the_callback_port() {
+        recorded_urls();
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = expired_login("authgpt7001", dir.path()).await;
+        manifest.auth.as_mut().unwrap().client_id = "stop".into();
+        let (callback, lines) = log_lines();
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let (manifest, callback) = (manifest.clone(), callback.clone());
+            workers.spawn(async move { sign_in(&manifest, true, &callback).await });
+        }
+        until(|| !callbacks("stop").is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(callbacks("stop").len(), 1, "one browser for five workers");
+
+        let started = Instant::now();
+        workers.shutdown().await; // what a cancelled dispatcher does: the futures are dropped
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(port_is_free(&callbacks("stop")[0]).await);
+        assert!(pending().lock().unwrap().get("authgpt7001").is_none());
+        let lines = lines.lock().unwrap();
+        assert!(lines[0].starts_with("🔐 AuthGPT: sign-in needed for account #7001: your saved ChatGPT session has expired and could not be renewed."), "{lines:?}");
+        assert_eq!(lines[1..], ["⏹️ AuthGPT: sign-in cancelled."]);
+    }
+
+    #[tokio::test]
+    async fn a_denied_sign_in_fails_at_once_for_every_worker() {
+        recorded_urls();
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = expired_login("authgpt7002", dir.path()).await;
+        manifest.auth.as_mut().unwrap().client_id = "denied".into();
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let manifest = manifest.clone();
+            workers.spawn(async move { sign_in(&manifest, true, &None).await });
+        }
+        until(|| !callbacks("denied").is_empty()).await;
+        let denied = format!("{}?error=access_denied", callbacks("denied")[0].replace("localhost", "127.0.0.1"));
+        reqwest::Client::builder().no_proxy().build().unwrap().get(denied).send().await.unwrap();
+        while let Some(result) = tokio::time::timeout(Duration::from_secs(5), workers.join_next()).await.unwrap() {
+            let error = result.unwrap().unwrap_err();
+            assert!(matches!(sign_in_error(&error), Some(SignInError::Failed(_))), "{error}");
+            assert!(error.to_string().contains("access_denied"), "{error}");
+        }
+        // A later request of the same run gets the same answer, without a browser.
+        assert!(sign_in(&manifest, true, &None).await.is_err());
+        assert_eq!(callbacks("denied").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn requests_pools_and_catalogs_never_open_the_browser() {
+        recorded_urls();
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = expired_login("authgpt7003", dir.path()).await;
+        manifest.auth.as_mut().unwrap().client_id = "silent".into();
+        for error in [
+            ensure_access_token(&manifest, false).await.unwrap_err(),
+            ensure_access_token(&manifest, true).await.unwrap_err(),
+            sign_in(&manifest, false, &None).await.unwrap_err(),
+        ] {
+            assert!(matches!(sign_in_error(&error), Some(SignInError::Needed(_))), "{error}");
+        }
+        assert!(callbacks("silent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_not_used_again_and_a_new_login_ends_the_wait() {
+        recorded_urls();
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = expired_login("authgpt7004", dir.path()).await;
+        manifest.auth.as_mut().unwrap().client_id = "refused".into();
+        let path = token_store::token_path(&manifest, manifest.auth.as_ref().unwrap()).unwrap();
+        let login = |token: &str| TokenFile { access_token: token.into(), ..Default::default() };
+        token_store::write_tokens(&path, &login("revoked")).unwrap();
+        assert_eq!(ensure_access_token(&manifest, false).await.unwrap(), "revoked");
+        assert!(renew_refused_token(&manifest, "revoked").await.is_err());
+
+        let waiting = manifest.clone();
+        let wait = tokio::spawn(async move { sign_in(&waiting, true, &None).await });
+        until(|| !callbacks("refused").is_empty()).await;
+        token_store::write_tokens(&path, &login("new")).unwrap(); // signed in from the Providers panel
+        tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap().unwrap().unwrap();
+        assert_eq!(ensure_access_token(&manifest, false).await.unwrap(), "new");
+        assert!(port_is_free(&callbacks("refused")[0]).await);
     }
 }

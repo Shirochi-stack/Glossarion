@@ -324,6 +324,8 @@ def _open_oauth_browser(auth_url: str) -> None:
     """
     if oauth_session.is_mobile():
         raise RuntimeError(_MOBILE_SIGN_IN_MESSAGE)
+    if oauth_session.sign_in_stopped():  # the run was stopped while xAI answered
+        raise oauth_session.SignInCancelled("xAI sign-in cancelled")
     if not webbrowser.open(auth_url):
         raise RuntimeError("Could not open the default browser for xAI login")
 
@@ -800,6 +802,8 @@ def poll_device_login(
         timeout = session.timeout
     store = session.store
     try:
+        if should_stop is None and oauth_session.in_shared_sign_in():
+            should_stop = oauth_session.sign_in_stopped  # a run waits for it: Stop ends the poll
         if should_stop is None:
             tokens = poll_device_code_tokens(session.device_code, timeout=timeout)
         else:
@@ -970,11 +974,16 @@ def run_oauth_flow(
     print(f"If the browser does not open, visit:\n{auth_url}")
     _open_oauth_browser(auth_url)
 
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread = threading.Thread(
+        target=server.serve_forever, args=(oauth_session.LISTENER_POLL_SECONDS,), daemon=True)
     server_thread.start()
-    server_thread.join(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while server_thread.is_alive() and time.monotonic() < deadline and not oauth_session.sign_in_stopped():
+        server_thread.join(timeout=oauth_session.SIGN_IN_POLL_SECONDS)
     server.shutdown()
     server.server_close()
+    if oauth_session.sign_in_stopped():
+        raise oauth_session.SignInCancelled("xAI sign-in cancelled")
 
     if server._error:
         raise RuntimeError("xAI OAuth authorization was denied or failed")
@@ -1089,6 +1098,7 @@ class AuthGrokTokenStore(oauth_session.PendingOAuthMixin):
         self._token_file = token_file or os.environ.get("AUTHGROK_TOKEN_FILE") or _DEFAULT_TOKEN_FILE
         self._account_id = int(account_id or 0)
         self._lock = threading.RLock()
+        self._sign_in = oauth_session.SharedSignIn("AuthGrok", account_id=self._account_id)
         self._tokens: Optional[Dict[str, Any]] = None
         self._on_change_callbacks: List[Any] = []
         self._load_from_disk()
@@ -1190,67 +1200,93 @@ class AuthGrokTokenStore(oauth_session.PendingOAuthMixin):
 
     def get_valid_access_token(self, auto_login: bool = True, force_refresh: bool = False) -> str:
         """Return a usable access token, refreshing or opening login as needed."""
+        # Never while holding the store's lock: a request that waits here must see Stop, and the
+        # other requests of the run wait for the same refresh / sign-in (oauth_session.SharedSignIn).
+        tokens = self.load_tokens()
+        if tokens and tokens.get("access_token") and not force_refresh and not self._is_token_expired(tokens):
+            return str(tokens["access_token"])
+        token = self._sign_in.refresh(lambda: self._access_token_without_browser(force_refresh))
+        if token:
+            return token
+
+        if not auto_login:
+            raise RuntimeError("AuthGrok has no valid token; run the Grok OAuth login first")
+
+        is_headless = (
+            os.environ.get("SPACE_ID") is not None
+            or os.environ.get("HF_SPACES") == "true"
+            or os.environ.get("DOCKER_CONTAINER") == "true"
+            or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        )
+        if is_headless:
+            raise RuntimeError(
+                "AuthGrok browser login is unavailable in this headless environment. "
+                "Set AUTHGROK_ACCESS_TOKEN and optionally AUTHGROK_REFRESH_TOKEN."
+            )
+        if oauth_session.is_mobile():  # the app shows the code and opens the page itself
+            raise RuntimeError(_MOBILE_SIGN_IN_MESSAGE)
+        rejected = str((tokens or {}).get("access_token") or "") if force_refresh else ""
+        return self._sign_in.sign_in(
+            lambda: self._sign_in_in_browser(rejected),
+            "your saved Grok session has expired and could not be renewed" if tokens
+            else "no Grok account is signed in",
+        )
+
+    def _access_token_without_browser(self, force_refresh: bool) -> Optional[str]:
+        """A new access token from the saved, Grok CLI or environment credentials, or None
+        (runs once for all requests)."""
         with self._lock:
             tokens = self.load_tokens()
-
-            if tokens and tokens.get("access_token") and not force_refresh and not self._is_token_expired(tokens):
-                return str(tokens["access_token"])
-            if tokens and tokens.get("refresh_token"):
-                refreshed = self._try_refresh(tokens)
-                if refreshed and refreshed.get("access_token"):
-                    return str(refreshed["access_token"])
-
-            # Default account may reuse an official Grok CLI login read-only.
-            if self._account_id == 0:
-                cli_tokens = load_grok_cli_credentials()
-                if cli_tokens:
-                    if self._is_token_expired(cli_tokens) and cli_tokens.get("refresh_token"):
-                        cli_tokens = self._try_refresh(cli_tokens) or cli_tokens
-                    if cli_tokens.get("access_token") and not self._is_token_expired(cli_tokens):
-                        self.save_tokens(cli_tokens)
-                        return str(cli_tokens["access_token"])
-
-            env_access = os.environ.get("AUTHGROK_ACCESS_TOKEN", "").strip()
-            env_refresh = os.environ.get("AUTHGROK_REFRESH_TOKEN", "").strip()
-            if env_access:
-                env_tokens: Dict[str, Any] = {
-                    "access_token": env_access,
-                    "expires_at": time.time() + 3600,
-                    "_source": "environment",
-                }
-                if env_refresh:
-                    env_tokens["refresh_token"] = env_refresh
-                self.save_tokens(env_tokens)
-                return env_access
-            if env_refresh:
-                refreshed = refresh_access_token(env_refresh)
-                if not refreshed.get("refresh_token"):
-                    refreshed["refresh_token"] = env_refresh
-                self.save_tokens(refreshed)
+        if tokens and tokens.get("access_token") and not force_refresh and not self._is_token_expired(tokens):
+            return str(tokens["access_token"])
+        if tokens and tokens.get("refresh_token"):
+            refreshed = self._try_refresh(tokens)
+            if refreshed and refreshed.get("access_token"):
                 return str(refreshed["access_token"])
 
-            if not auto_login:
-                raise RuntimeError("AuthGrok has no valid token; run the Grok OAuth login first")
+        # Default account may reuse an official Grok CLI login read-only.
+        if self._account_id == 0:
+            cli_tokens = load_grok_cli_credentials()
+            if cli_tokens:
+                if self._is_token_expired(cli_tokens) and cli_tokens.get("refresh_token"):
+                    cli_tokens = self._try_refresh(cli_tokens) or cli_tokens
+                if cli_tokens.get("access_token") and not self._is_token_expired(cli_tokens):
+                    self.save_tokens(cli_tokens)
+                    return str(cli_tokens["access_token"])
 
-            is_headless = (
-                os.environ.get("SPACE_ID") is not None
-                or os.environ.get("HF_SPACES") == "true"
-                or os.environ.get("DOCKER_CONTAINER") == "true"
-                or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
-            )
-            if is_headless:
-                raise RuntimeError(
-                    "AuthGrok browser login is unavailable in this headless environment. "
-                    "Set AUTHGROK_ACCESS_TOKEN and optionally AUTHGROK_REFRESH_TOKEN."
-                )
+        env_access = os.environ.get("AUTHGROK_ACCESS_TOKEN", "").strip()
+        env_refresh = os.environ.get("AUTHGROK_REFRESH_TOKEN", "").strip()
+        if env_access:
+            env_tokens: Dict[str, Any] = {
+                "access_token": env_access,
+                "expires_at": time.time() + 3600,
+                "_source": "environment",
+            }
+            if env_refresh:
+                env_tokens["refresh_token"] = env_refresh
+            self.save_tokens(env_tokens)
+            return env_access
+        if env_refresh:
+            refreshed = refresh_access_token(env_refresh)
+            if not refreshed.get("refresh_token"):
+                refreshed["refresh_token"] = env_refresh
+            self.save_tokens(refreshed)
+            return str(refreshed["access_token"])
+        return None
 
-            # Always clear the regular xAI website session before an interactive
-            # login. The saved OAuth token for an existing slot is independent
-            # of that browser session, and this prevents silent account reuse.
-            tokens = run_oauth_flow(force_account_selection=True)
-            validate_account_slot_tokens(self._account_id, tokens)
-            self.save_tokens(tokens)
-            return str(tokens["access_token"])
+    def _sign_in_in_browser(self, rejected: str = "") -> str:
+        """The access token of a browser sign-in (runs once for all requests)."""
+        saved = self.load_tokens()
+        if (saved and saved.get("access_token") and saved["access_token"] != rejected
+                and not self._is_token_expired(saved)):
+            return str(saved["access_token"])  # signed in between the refresh and now
+        # Always clear the regular xAI website session before an interactive
+        # login. The saved OAuth token for an existing slot is independent
+        # of that browser session, and this prevents silent account reuse.
+        tokens = run_oauth_flow(force_account_selection=True)
+        validate_account_slot_tokens(self._account_id, tokens)
+        self.save_tokens(tokens)
+        return str(tokens["access_token"])
 
     @property
     def has_tokens(self) -> bool:

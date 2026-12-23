@@ -499,7 +499,7 @@ class OAuthSession:
 
     def _serve(self, server: HTTPServer) -> None:
         try:
-            server.serve_forever()
+            server.serve_forever(poll_interval=oauth_session.LISTENER_POLL_SECONDS)
         finally:
             with self._lock:
                 self._serving -= 1
@@ -727,8 +727,8 @@ def run_oauth_flow(timeout: int = 300) -> Dict:
         print(f"   If the browser doesn't open, visit:\n   {auth_url}")
         webbrowser.open(auth_url)
 
-        # Serve until callback is received or timeout
-        session.wait(timeout)
+        # Serve until callback is received, timeout, or the waiting run is stopped
+        oauth_session.wait_for_browser(session, timeout)
     finally:
         # Cleanup
         session.close()
@@ -751,6 +751,7 @@ class AuthGPTTokenStore:
         )
         self._account_id = account_id
         self._lock = threading.RLock()
+        self._sign_in = oauth_session.SharedSignIn("AuthGPT", account_id=account_id)
         self._tokens: Optional[Dict] = None
         self._on_change_callbacks: List = []  # called after save/clear
         # Eagerly load cached tokens from disk (if any)
@@ -963,74 +964,93 @@ class AuthGPTTokenStore:
         RuntimeError
             If a valid token cannot be obtained.
         """
-        with self._lock:
-            tokens = self.load_tokens()
+        # Never while holding the store's lock: a request that waits here must see Stop, and the
+        # other requests of the run wait for the same refresh / sign-in (oauth_session.SharedSignIn).
+        token = self._usable_access_token()
+        if token:
+            return token
+        tokens = self.load_tokens()
+        if tokens and tokens.get("refresh_token"):
+            token = self._sign_in.refresh(self._refresh_access_token)
+            if token:
+                return token
 
-            # Happy path – have a valid token
-            if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
-                return tokens["access_token"]
-
-            # Try refresh
-            if tokens and tokens.get("refresh_token"):
-                refreshed = self._try_refresh(tokens)
-                if refreshed and refreshed.get("access_token"):
-                    return refreshed["access_token"]
-
-            # No usable tokens – need interactive login
-            if not auto_login:
-                raise RuntimeError(
-                    "AuthGPT: No valid tokens and auto_login is disabled. "
-                    "Run the OAuth login flow first."
-                )
-
-            # Detect headless environments (HF Spaces, Docker, etc.) where browser login is impossible
-            is_headless = (
-                os.environ.get("SPACE_ID") is not None
-                or os.environ.get("HF_SPACES") == "true"
-                or os.environ.get("DOCKER_CONTAINER") == "true"
-                or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        # No usable tokens – need interactive login
+        if not auto_login:
+            raise RuntimeError(
+                "AuthGPT: No valid tokens and auto_login is disabled. "
+                "Run the OAuth login flow first."
             )
-            if is_headless:
-                # Check for manually-provided tokens via environment variables
-                env_access = os.environ.get("AUTHGPT_ACCESS_TOKEN", "").strip()
-                env_refresh = os.environ.get("AUTHGPT_REFRESH_TOKEN", "").strip()
-                if env_access:
-                    # User provided an access token directly — save and use it
-                    manual_tokens = {
-                        "access_token": env_access,
-                        "expires_at": time.time() + 3600,  # assume 1h validity
-                    }
-                    if env_refresh:
-                        manual_tokens["refresh_token"] = env_refresh
-                    self.save_tokens(manual_tokens)
-                    logger.info("AuthGPT: Using access token from AUTHGPT_ACCESS_TOKEN env var")
-                    return env_access
-                if env_refresh:
-                    # Try refreshing with the provided refresh token
-                    try:
-                        refreshed = refresh_access_token(env_refresh)
-                        self.save_tokens(refreshed)
-                        logger.info("AuthGPT: Obtained access token via AUTHGPT_REFRESH_TOKEN env var")
-                        return refreshed["access_token"]
-                    except Exception as ref_exc:
-                        raise RuntimeError(
-                            f"AuthGPT: AUTHGPT_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
-                            "The refresh token may be expired. Please obtain a new one."
-                        )
-                raise RuntimeError(
-                    "AuthGPT: Browser-based OAuth login is not available in headless environments "
-                    "(e.g. Hugging Face Spaces, Docker containers).\n"
-                    "To use AuthGPT models, set one of these as environment secrets:\n"
-                    "  • AUTHGPT_ACCESS_TOKEN — a valid ChatGPT OAuth access token\n"
-                    "  • AUTHGPT_REFRESH_TOKEN — a ChatGPT OAuth refresh token (will auto-refresh)\n"
-                    "You can obtain these by running the OAuth flow locally first, then copying\n"
-                    "the tokens from ~/.glossarion/authgpt_tokens.json"
-                )
 
-            print("🔄 AuthGPT: No valid token found – starting browser login…")
-            new_tokens = run_oauth_flow()
-            self.save_tokens(new_tokens)
-            return new_tokens["access_token"]
+        # Detect headless environments (HF Spaces, Docker, etc.) where browser login is impossible
+        is_headless = (
+            os.environ.get("SPACE_ID") is not None
+            or os.environ.get("HF_SPACES") == "true"
+            or os.environ.get("DOCKER_CONTAINER") == "true"
+            or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        )
+        if is_headless:
+            # Check for manually-provided tokens via environment variables
+            env_access = os.environ.get("AUTHGPT_ACCESS_TOKEN", "").strip()
+            env_refresh = os.environ.get("AUTHGPT_REFRESH_TOKEN", "").strip()
+            if env_access:
+                # User provided an access token directly — save and use it
+                manual_tokens = {
+                    "access_token": env_access,
+                    "expires_at": time.time() + 3600,  # assume 1h validity
+                }
+                if env_refresh:
+                    manual_tokens["refresh_token"] = env_refresh
+                self.save_tokens(manual_tokens)
+                logger.info("AuthGPT: Using access token from AUTHGPT_ACCESS_TOKEN env var")
+                return env_access
+            if env_refresh:
+                # Try refreshing with the provided refresh token
+                try:
+                    refreshed = refresh_access_token(env_refresh)
+                    self.save_tokens(refreshed)
+                    logger.info("AuthGPT: Obtained access token via AUTHGPT_REFRESH_TOKEN env var")
+                    return refreshed["access_token"]
+                except Exception as ref_exc:
+                    raise RuntimeError(
+                        f"AuthGPT: AUTHGPT_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
+                        "The refresh token may be expired. Please obtain a new one."
+                    )
+            raise RuntimeError(
+                "AuthGPT: Browser-based OAuth login is not available in headless environments "
+                "(e.g. Hugging Face Spaces, Docker containers).\n"
+                "To use AuthGPT models, set one of these as environment secrets:\n"
+                "  • AUTHGPT_ACCESS_TOKEN — a valid ChatGPT OAuth access token\n"
+                "  • AUTHGPT_REFRESH_TOKEN — a ChatGPT OAuth refresh token (will auto-refresh)\n"
+                "You can obtain these by running the OAuth flow locally first, then copying\n"
+                "the tokens from ~/.glossarion/authgpt_tokens.json"
+            )
+
+        return self._sign_in.sign_in(
+            self._sign_in_in_browser,
+            "your saved ChatGPT session has expired and could not be renewed" if tokens
+            else "no ChatGPT account is signed in",
+        )
+
+    def _usable_access_token(self) -> Optional[str]:
+        """The saved access token while it is valid, else None."""
+        tokens = self.load_tokens()
+        if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
+            return tokens["access_token"]
+        return None
+
+    def _refresh_access_token(self) -> Optional[str]:
+        """A new access token from the saved refresh token, or None (runs once for all requests)."""
+        return self._usable_access_token() or (self._try_refresh(self.load_tokens() or {}) or {}).get("access_token")
+
+    def _sign_in_in_browser(self) -> str:
+        """The access token of a browser sign-in (runs once for all requests)."""
+        token = self._usable_access_token()
+        if token:
+            return token
+        new_tokens = run_oauth_flow()
+        self.save_tokens(new_tokens)
+        return new_tokens["access_token"]
 
     def recover_from_unauthorized(
         self,
@@ -1062,12 +1082,11 @@ class AuthGPTTokenStore:
                 "AuthGPT: Backend rejected the cached access token; forcing re-login"
             )
             self.clear_tokens()
-            if not auto_login:
-                raise RuntimeError(
-                    "AuthGPT: Access token was rejected and interactive login is disabled."
-                )
-            print("🔐 AuthGPT: Session expired – opening browser login…")
-            return self.get_valid_access_token(auto_login=True)
+        if not auto_login:
+            raise RuntimeError(
+                "AuthGPT: Access token was rejected and interactive login is disabled."
+            )
+        return self.get_valid_access_token(auto_login=True)
 
     @property
     def has_tokens(self) -> bool:

@@ -10,6 +10,7 @@ use crate::adapter::{
     StreamDelta,
 };
 use crate::auth::browser::CdpClient;
+use crate::auth::sign_in::{sign_in_once, SignInError, SignInText, SIGN_IN_WAIT};
 use crate::auth::web_session::{
     self, error_kind, list_targets, truthy, Tab, WebBrowser, WebError, WebRoute,
 };
@@ -18,7 +19,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,14 @@ static BROWSER: WebBrowser = WebBrowser::new(ROUTE);
 /// A muted account fails every chat until DeepSeek lifts the mute: remembered for the session,
 /// so later requests fail at once instead of opening DeepSeek again.
 static MUTED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// DeepSeek refused the saved session. Its token stays in the page's storage, so the next login
+/// removes it first: otherwise the login would look done at once.
+static SESSION_REFUSED: AtomicBool = AtomicBool::new(false);
+
+fn login_needed() -> anyhow::Error {
+    SignInError::Needed("Sign in required for provider 'authds' (select DeepSeek Login)".into()).into()
+}
 
 const READY: &str =
     "document.readyState !== 'loading' && location.origin === 'https://chat.deepseek.com'";
@@ -571,62 +580,31 @@ impl AuthDsAdapter {
             on_delta: &on_delta,
         };
         let auth_dir = self.manifest.auth_dir.as_deref();
-        // Try the saved session once, then permit an interactive re-login once.
-        for attempt in 0..2 {
-            let visible = !web_session::has_marker(&ROUTE, auth_dir) || attempt == 1;
-            let mut tab = BROWSER.open(visible, BASE_URL, auth_dir).await?;
-            let result = self.attempt(&mut tab, &job, visible, attempt, auth_dir).await;
-            tab.close().await;
-            match result {
-                Ok(response) => return Ok(response),
-                Err(error) => {
-                    if error_kind(&error) == Some("auth_error") && attempt == 0 {
-                        web_session::set_marker(&ROUTE, auth_dir, false);
-                        status(
-                            &on_delta,
-                            "AuthDS: Session expired. Opening DeepSeek login again.",
-                        );
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
+        if !web_session::has_marker(&ROUTE, auth_dir) {
+            return Err(login_needed());
         }
-        Err(WebError::new("auth_error", "AuthDS login failed.").into())
+        let mut tab = BROWSER.open(false, BASE_URL, auth_dir).await?;
+        let result = self.attempt(&mut tab, &job).await;
+        tab.close().await;
+        if result.as_ref().is_err_and(|error| error_kind(error) == Some("auth_error")) {
+            web_session::set_marker(&ROUTE, auth_dir, false);
+            SESSION_REFUSED.store(true, Ordering::SeqCst);
+            status(&on_delta, "AuthDS: Session expired.");
+            return Err(login_needed());
+        }
+        result
     }
 
-    async fn attempt(
-        &self,
-        tab: &mut Tab,
-        job: &Job<'_>,
-        visible: bool,
-        attempt: usize,
-        auth_dir: Option<&Path>,
-    ) -> Result<CompletionResponse> {
+    async fn attempt(&self, tab: &mut Tab, job: &Job<'_>) -> Result<CompletionResponse> {
         tab.wait_until(READY, Duration::from_secs(30), NOT_LOADED)
             .await?;
-        if visible {
-            if attempt == 1 {
-                // An expired token remains in localStorage. Remove it before interactive
-                // re-login, otherwise the presence check would pass at once.
-                web_session::set_marker(&ROUTE, auth_dir, false);
-                let _ = tab.eval(CLEAR_TOKEN).await;
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                tab.wait_until(READY, Duration::from_secs(30), NOT_LOADED)
-                    .await?;
+        // Wait for the saved session to load.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if matches!(token_in(tab).await, Ok(true)) {
+                break;
             }
-            status(job.on_delta, LOGIN_NOTICE);
-            wait_login(tab, Duration::from_secs(300)).await?;
-            web_session::set_marker(&ROUTE, auth_dir, true);
-        } else {
-            // Wait for the initial document load without opening a login window.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
-                if matches!(token_in(tab).await, Ok(true)) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let result = self.run(tab, job).await;
         let _ = tab.eval("window.__glossarionDS?.abort()").await;
@@ -761,6 +739,32 @@ impl ModelProvider for AuthDsAdapter {
         self.complete_inner(req, None).await
     }
 
+    async fn sign_in(&self, _req: &CompletionRequest, interactive: bool, on_delta: Option<StreamCallback>) -> Result<()> {
+        let auth_dir = self.manifest.auth_dir.as_deref();
+        let signed_in = || web_session::has_marker(&ROUTE, auth_dir);
+        if signed_in() {
+            return Ok(());
+        }
+        if !interactive {
+            return Err(login_needed());
+        }
+        let text = SignInText {
+            label: "AuthDS",
+            account: 0,
+            reason: if SESSION_REFUSED.load(Ordering::SeqCst) {
+                "your saved DeepSeek session has expired"
+            } else {
+                "no DeepSeek account is signed in"
+            },
+            wait: SIGN_IN_WAIT,
+        };
+        let login = async {
+            status(&on_delta, LOGIN_NOTICE);
+            authds_login(&self.manifest).await.map(drop)
+        };
+        sign_in_once("authds", text, &on_delta, signed_in, login).await
+    }
+
     async fn complete_stream(
         &self,
         req: CompletionRequest,
@@ -793,11 +797,18 @@ pub async fn authds_login(manifest: &ProviderManifest) -> Result<String> {
     let result = async {
         tab.wait_until(READY, Duration::from_secs(30), NOT_LOADED)
             .await?;
-        wait_login(&mut tab, Duration::from_secs(300)).await
+        if SESSION_REFUSED.load(Ordering::SeqCst) {
+            let _ = tab.eval(CLEAR_TOKEN).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            tab.wait_until(READY, Duration::from_secs(30), NOT_LOADED)
+                .await?;
+        }
+        wait_login(&mut tab, SIGN_IN_WAIT).await
     }
     .await;
     tab.close().await;
     result?;
+    SESSION_REFUSED.store(false, Ordering::SeqCst);
     web_session::set_marker(&ROUTE, auth_dir, true);
     Ok("DeepSeek".to_string())
 }

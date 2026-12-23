@@ -82,6 +82,7 @@ import math
 import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Callable, Iterable, NamedTuple, Optional
 
@@ -894,6 +895,7 @@ class QueueWaiter:
         self.poll = float(poll)
         self._lock = threading.Lock()
         self._waiting = {}        # thread ident -> target timestamp
+        self._other_waiting = set()  # thread idents in other_wait()
         self._totals = {}         # thread ident -> seconds waited (cumulative)
         self._episode_start = None
         self._announced = set()   # targets announced in this episode
@@ -906,7 +908,7 @@ class QueueWaiter:
     def is_waiting(self, ident=None) -> bool:
         ident = threading.get_ident() if ident is None else ident
         with self._lock:
-            return ident in self._waiting
+            return ident in self._waiting or ident in self._other_waiting
 
     def any_waiting(self) -> bool:
         with self._lock:
@@ -991,6 +993,24 @@ class QueueWaiter:
                     self._episode_start = None
                     self._announced = set()
                     self._last_log = None
+
+
+    @contextmanager
+    def other_wait(self):
+        """The calling thread waits for something else than a window (a browser sign-in): that is no
+        API call time either (:meth:`is_waiting`, :meth:`waited_seconds`), and nothing is logged."""
+        ident = threading.get_ident()
+        with self._lock:
+            self._other_waiting.add(ident)
+            self._current_start[ident] = self.clock()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._other_waiting.discard(ident)
+                started = self._current_start.pop(ident, None)
+                if started is not None:
+                    self._totals[ident] = self._totals.get(ident, 0.0) + max(0.0, self.clock() - started)
 
 
 WAITER = QueueWaiter()

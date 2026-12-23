@@ -71,12 +71,12 @@ EDITS = [("            game_dir = os.path.dirname(os.path.abspath(exe_path))\n",
           "            game_progress.begin([i for i, _chunk in pending_chunks])\n", 1),
          ("                idx, sub_chunk = chunk_info\n",
           "                idx, sub_chunk = chunk_info\n                game_progress.chunk_started(idx)\n", 1),
-         ("                                f\"no translations parsed\")\n",
-          "                                f\"no translations parsed\")\n"
-          "                        game_progress.chunk_done(idx, \"\" if parsed else \"No translations in the reply\")\n", 1),
+         ("                            f\"no translations parsed\")\n",
+          "                            f\"no translations parsed\")\n"
+          "                    game_progress.chunk_done(idx, \"\" if parsed else \"No translations in the reply\")\n", 1),
          ("Chunk {chunk_idx+1} failed: {e}\")\n",
           "Chunk {chunk_idx+1} failed: {e}\")\n"
-          "                        game_progress.chunk_done(chunk_idx, str(e) or type(e).__name__)\n", 1),
+          "                    game_progress.chunk_done(chunk_idx, str(e) or type(e).__name__)\n", 1),
          ("            self.append_log(f\"\\n📊 Translated {translated_count} strings total\")\n",
           "            game_progress.finish()\n"
           "            self.append_log(f\"\\n📊 Translated {translated_count} strings total\")\n", 1),

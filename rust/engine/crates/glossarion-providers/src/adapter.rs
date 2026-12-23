@@ -478,7 +478,14 @@ pub trait ModelProvider: Send + Sync {
         self.complete(req).await
     }
 
-    /// Setup before anything is sent (a local proxy start, a login). The dispatcher runs it
+    /// Make sure the account of a sign-in route is signed in, before anything is queued or sent. With
+    /// `interactive` a missing login opens the browser and waits for it (`auth::sign_in`); without
+    /// it, or on a failed sign-in, the error is a `SignInError`. Any Stop, graceful too, ends it.
+    async fn sign_in(&self, _req: &CompletionRequest, _interactive: bool, _on_delta: Option<StreamCallback>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Setup before anything is sent (a local proxy start). The dispatcher runs it
     /// ahead of `complete_stream`, and any Stop, graceful too, ends it: the request is not in
     /// flight yet. `complete_stream` must still work without it (it is quick once done).
     async fn prepare(&self, _req: &CompletionRequest, _on_delta: Option<StreamCallback>) -> Result<()> {

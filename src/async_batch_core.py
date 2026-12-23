@@ -1251,7 +1251,10 @@ class AsyncAPIProcessor:
             if model.lower().startswith('authgpt/'):
                 try:
                     from authgpt_auth import get_default_store
-                    token = get_default_store().get_valid_access_token(auto_login=True)
+                    from oauth_session import sign_in_scope
+                    # Stop flags left by an earlier translation run do not concern this window
+                    with sign_in_scope(should_stop=self.stop_flag.is_set):
+                        token = get_default_store().get_valid_access_token(auto_login=True)
                     if token:
                         return token
                 except Exception as e:

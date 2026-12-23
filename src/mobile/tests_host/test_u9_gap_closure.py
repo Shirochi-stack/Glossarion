@@ -561,6 +561,7 @@ def test_sign_in_lines_of_every_provider_name_the_slot():
     assert sign_in_provider("🔄 AuthGem: No valid token found – starting browser login…") == "authgem"
     assert sign_in_provider("AuthGrok: sign in to Grok from Glossarion's Accounts screen (the app ...)") == "authgrok"
     assert sign_in_provider("🔄 AuthGPT: No valid token found – starting browser login…") == "authgpt"
+    assert sign_in_provider("🔐 AuthGPT: sign-in needed for account #2: your saved ChatGPT session has expired") == "authgpt"
     assert sign_in_provider("Translated chapter 3") is None
     assert "AuthGPT: Session expired" in SIGN_IN_MARKERS
     assert sign_in_event("authcd2/claude-sonnet-4", "authcd")["account_id"] == 2

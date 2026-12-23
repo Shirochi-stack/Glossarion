@@ -1856,6 +1856,58 @@ def test_a_lost_chatgpt_login_sends_one_sign_in_event(tmp_path):
     service.close()
 
 
+def test_stop_ends_a_job_that_waits_for_a_browser_sign_in(tmp_path, monkeypatch):
+    """The shared backend's wait (oauth_session.SharedSignIn), the job service's own Stop: the job ends at
+    once, the callback listener is closed, and the login prompt names the route."""
+    monkeypatch.syspath_prepend(str(MOBILE_DIR.parent))
+    import oauth_session
+
+    shared = oauth_session.SharedSignIn("NanoGPT", account_id=2)
+    closed = threading.Event()
+
+    class Listener:
+        def wait(self, timeout):
+            time.sleep(timeout)
+            return False
+
+    def browser_sign_in():
+        try:
+            oauth_session.wait_for_browser(Listener(), 60)
+        finally:
+            closed.set()
+
+    ended = []
+
+    def worker(owner, request):
+        def request_api():
+            with oauth_session.sign_in_scope(owner.host.is_stop_requested, owner.host.log):
+                try:
+                    shared.sign_in(browser_sign_in, "your saved NanoGPT key has expired or was refused")
+                except oauth_session.SignInCancelled:
+                    ended.append("cancelled")
+
+        threads = [threading.Thread(target=request_api) for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    service, backend = make_service(tmp_path)
+    backend.behavior = worker
+    events = []
+    service.on_event(lambda job_id, kind, data: events.append((kind, dict(data or {}))))
+    job_id = service.submit(JobSpec("translate", "Book", (epub(tmp_path),)))
+    assert wait_for(lambda: any(kind == "sign_in_required" for kind, _data in events))
+    started = time.monotonic()
+    service.request_stop(job_id, force=True)
+    assert service.wait_idle(TIMEOUT)
+    assert time.monotonic() - started < 2.0
+    assert ended == ["cancelled"] * 5 and closed.is_set()
+    prompts = [data for kind, data in events if kind == "sign_in_required"]
+    assert len(prompts) == 1 and prompts[0]["provider"] == "authnan"
+    service.close()
+
+
 def test_background_transitions_run_in_order():
     """A job that fails right after STARTING (Stop while starting, a missing Inbox file) must not
     leave the Android foreground service up: the transitions are handled one after another."""

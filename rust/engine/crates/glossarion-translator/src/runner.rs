@@ -776,6 +776,7 @@ impl JobEngine {
                 answer_tx: answer_tx.clone(),
             });
         }
+        glossarion_providers::forget_sign_in_failures();
         self.bus.publish(
             "state",
             &info.id,
