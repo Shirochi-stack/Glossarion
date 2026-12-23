@@ -30,6 +30,7 @@ sha2.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
 tracing.workspace = true
+unicode-normalization = "0.1"
 uuid.workspace = true
 webp = { version = "0.3", default-features = false }
 zip.workspace = true

@@ -733,6 +733,9 @@ pub struct GenderContext {
     pub bias: String,
     pub chapter_num: Option<f64>,
     pub chapter_file: String,
+    /// The book title and metadata belong to no chapter: the gender seen most often counts
+    /// (`use_storage_gender`).
+    pub use_storage: bool,
 }
 
 impl GenderContext {
@@ -745,7 +748,20 @@ impl GenderContext {
             bias: tracking_bias(config),
             chapter_num,
             chapter_file: basename(chapter_file),
+            use_storage: false,
         })
+    }
+
+    /// The tracker for the book title and metadata.
+    pub fn for_book(config: &ConfigStore, glossary_path: &Path) -> Option<Self> {
+        Some(Self { use_storage: true, ..Self::for_chapter(config, glossary_path, None, "")? })
+    }
+
+    fn chapter_gender(&self, entry: Option<&Value>) -> Option<String> {
+        if self.use_storage {
+            return Some(resolved_storage_gender(entry, "")).filter(|g| !g.is_empty());
+        }
+        automatic_chapter_gender(entry, self.chapter_num, &self.chapter_file, self.threshold, &self.bias)
     }
 
     /// glossary_compressor `_gender_variant_allowed`: whether a row with this gender is sent, when
@@ -774,7 +790,7 @@ impl GenderContext {
         if rare_genders(entry, self.threshold, &self.bias).contains(&actual) {
             return self.bias != "none" && !available.contains(&self.bias);
         }
-        let Some(wanted) = automatic_chapter_gender(entry, self.chapter_num, &self.chapter_file, self.threshold, &self.bias) else {
+        let Some(wanted) = self.chapter_gender(entry) else {
             return true;
         };
         if !available.contains(&wanted) {
@@ -796,6 +812,10 @@ impl GenderContext {
         };
         if available.len() > 1 && normalized_decision(Some(entry)) == "auto" {
             return normalize_gender(stored);
+        }
+        if self.use_storage {
+            let gender = resolved_storage_gender(Some(entry), stored);
+            return if gender.is_empty() && !gender_excluded(Some(entry)) { normalize_gender(stored) } else { gender };
         }
         effective_gender(Some(entry), stored, self.chapter_num, &self.chapter_file, self.threshold, &self.bias)
     }
@@ -1140,12 +1160,15 @@ mod tests {
             bias: "none".into(),
             chapter_num: Some(2.0),
             chapter_file: String::new(),
+            use_storage: false,
         };
         let one = vec!["female".to_string()];
         assert!(ctx.variant_allowed("린", "female", &one));
         assert_eq!(ctx.emitted_gender("린", "female", &one), "male");
         let ctx = GenderContext { chapter_num: Some(4.0), ..ctx };
         assert_eq!(ctx.emitted_gender("린", "male", &one), "female");
+        let book = GenderContext { use_storage: true, ..ctx.clone() };
+        assert_eq!(book.emitted_gender("린", "female", &one), "female"); // a tie keeps the stored gender
         // two rows (male and female) of an Auto name: the chapter's own row is kept
         let both = vec!["male".to_string(), "female".to_string()];
         assert!(ctx.variant_allowed("린", "female", &both));
@@ -1167,6 +1190,7 @@ mod tests {
             bias: "none".into(),
             chapter_num: Some(4.0),
             chapter_file: String::new(),
+            use_storage: false,
         };
         assert!(ctx.excluded("린"));
         // the most observed gender's row carries the name

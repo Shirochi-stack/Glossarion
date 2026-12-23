@@ -680,6 +680,11 @@ pub struct CompressionSettings {
     pub scope: StrictScope,
     /// `compress_glossary_consider_translated_column`.
     pub consider_translated: bool,
+    /// `unified_glossary_exclude_gender_entries`: another novel's 루나 may be another gender.
+    pub unified_exclude_gender: bool,
+    /// A glossary in no known format is searched line by line for names (Off and Manual Glossary Only);
+    /// in the automatic modes it is sent as it is (`_should_use_raw_name_fallback`).
+    pub free_text_scan: bool,
     pub types: EntryTypes,
 }
 
@@ -690,6 +695,8 @@ impl Default for CompressionSettings {
             engine: MatchEngine::New,
             scope: StrictScope::All,
             consider_translated: false,
+            unified_exclude_gender: true,
+            free_text_scan: true,
             types: EntryTypes::default(),
         }
     }
@@ -734,6 +741,12 @@ impl CompressionSettings {
             scope: parse_strict_scope(&mode, &custom),
             consider_translated: cfg
                 .get_bool_any(&["compress_glossary_consider_translated_column"], false),
+            unified_exclude_gender: cfg
+                .get_bool_any(&["unified_glossary_exclude_gender_entries"], true),
+            free_text_scan: matches!(
+                auto_glossary_mode(cfg).unwrap_or_default().trim().to_lowercase().as_str(),
+                "" | "off" | "off_no_automap" | "off_fuzzy"
+            ),
             types: EntryTypes::from_config(cfg),
         }
     }

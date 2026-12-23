@@ -916,6 +916,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "ttf-parser",
+ "unicode-normalization",
  "uuid",
  "webp",
  "zip",

@@ -421,7 +421,7 @@ fn differs_by_qualifier(a: &str, b: &str, ka: &str, kb: &str) -> bool {
 
 /// `difflib.SequenceMatcher(None, a, b).ratio()` (no junk; the "popular element" heuristic for
 /// sequences of 200 or more items included).
-fn sequence_ratio(a: &[char], b: &[char]) -> f64 {
+pub(crate) fn sequence_ratio(a: &[char], b: &[char]) -> f64 {
     let total = a.len() + b.len();
     if total == 0 {
         return 1.0;
