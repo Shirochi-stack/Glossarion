@@ -489,6 +489,7 @@ app_files = [
     ('manga_editor_core.py', '.'),
     ('manga_models.py', '.'),
     ('hayai_ocr.py', '.'),
+    ('paddleocr_vl.py', '.'),
     ('google_vision_rest.py', '.'),
     ('azure_document_intelligence_rest.py', '.'),
     # Mobile rewrite U9: the browser-driver seam (authnd_auth / gemini_free; the mobile WebViewBridge
@@ -953,6 +954,7 @@ app_modules = [
     'manga_editor_core',
     'manga_models',
     'hayai_ocr',
+    'paddleocr_vl',
     'google_vision_rest',
     'azure_document_intelligence_rest',
     # Mobile rewrite U9: the browser-driver seam (authnd_auth / gemini_free; the mobile WebViewBridge

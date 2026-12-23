@@ -1968,21 +1968,23 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                     except Exception as e:
                         raise  # Re-raise to be caught by outer exception handler
 
-                elif provider == 'hayai-ocr':
-                    # Hayai OCR: the manga_models registry files (pinned revision, resumable,
-                    # sha256-verified) on a worker thread; Cancel / closing the dialog stops it
-                    # and keeps the partial file for the next attempt.
+                elif provider in ('hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
+                    # Hayai OCR / Qota-OCR / PP-OCRv5 Korean / PaddleOCR-VL: the manga_models registry
+                    # files (pinned revision, resumable, sha256-verified) on a worker thread; Cancel /
+                    # closing the dialog stops it and keeps the partial file for the next attempt.
                     import manga_models
-                    hayai_specs = manga_models.specs_for_ocr_provider('hayai-ocr')
+                    model_name = {'hayai-ocr': 'Hayai OCR v2.5 Nova'}.get(
+                        provider, dict(manga_models.LOCAL_MODEL_OCR_PROVIDERS).get(provider, provider))
+                    hayai_specs = manga_models.specs_for_ocr_provider(provider)
                     grand_total = max(1, sum(spec.size for spec in hayai_specs))
                     mb = 1024 * 1024
                     hayai_cancel = threading.Event()
                     cancel_btn.clicked.connect(hayai_cancel.set)
                     download_dialog.finished.connect(lambda *_: hayai_cancel.set())
                     cancel_btn.setText("Cancel")
-                    progress_label.setText("Downloading Hayai OCR model...")
-                    add_log(f"Downloading Hayai OCR v2.5 Nova ({manga_models.format_size(grand_total)}) "
-                            f"from Hugging Face ({hayai_specs[0].repo_id})")
+                    progress_label.setText(f"Downloading {model_name.split(' (')[0]} model...")
+                    add_log(f"Downloading {model_name.split(' (')[0]} ({manga_models.format_size(grand_total)}) "
+                            f"from {', '.join(dict.fromkeys(spec.repo_id for spec in hayai_specs))}")
 
                     def download_hayai():
                         done = 0
@@ -2007,7 +2009,7 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
 
                             def finished():
                                 progress_bar.setValue(100)
-                                progress_label.setText("✅ Hayai OCR downloaded")
+                                progress_label.setText(f"✅ {model_name.split(' (')[0]} downloaded")
                                 status_label.setText("Click 'Load Model' (or start a run) to use it")
                                 speed_label.setText("")
                                 add_log("✅ Model files downloaded and verified")
@@ -2434,11 +2436,14 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                 # Dependencies installed but model not loaded
                 self.provider_status_label.setText("📦 Dependencies ready")
                 self.provider_status_label.setStyleSheet("color: orange;")
-                if provider == 'hayai-ocr' and provider_instance is not None and not provider_instance.models_downloaded():
-                    self.provider_status_label.setText("📥 Model not downloaded (downloads on load)")
+                if provider in ('hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl') and provider_instance is not None and not provider_instance.models_downloaded():
+                    import manga_models
+                    size_note = dict(manga_models.LOCAL_MODEL_OCR_PROVIDERS).get(provider, '').partition(' (')[2].rstrip(')')
+                    self.provider_status_label.setText(
+                        f"📥 Model not downloaded ({size_note + ', ' if size_note else ''}downloads on load)")
                 self.provider_setup_btn.setText("Load Model")
                 self.provider_setup_btn.setVisible(True)
-                if provider in ['Qwen2-VL', 'manga-ocr', 'hayai-ocr']:
+                if provider in ['Qwen2-VL', 'manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl']:
                     self.ocr_download_model_btn.setText("Download Model")
                     self.ocr_download_model_btn.setVisible(True)
             else:
@@ -2446,10 +2451,14 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                 self.provider_status_label.setText("❌ Not installed")
                 self.provider_status_label.setStyleSheet("color: red;")
                 # Categorize providers
-                huggingface_providers = ['manga-ocr', 'hayai-ocr', 'Qwen2-VL', 'rapidocr']  # Move rapidocr here
+                huggingface_providers = ['manga-ocr', 'hayai-ocr', 'Qwen2-VL', 'rapidocr', 'qota-ocr', 'ppocrv5-korean']  # Move rapidocr here
                 pip_providers = ['easyocr', 'paddleocr', 'doctr']  # Remove rapidocr from here
 
-                if provider in huggingface_providers:
+                if provider == 'paddleocr-vl':
+                    # no llama.cpp build for this machine: say why (paddleocr_vl.available())
+                    reason = getattr(provider_instance, 'last_error', None) or "PaddleOCR-VL cannot run here"
+                    self.provider_status_label.setText(f"❌ {reason}")
+                elif provider in huggingface_providers:
                     # For HuggingFace models, show BOTH buttons
                     self.provider_setup_btn.setText("Load Model")
                     self.provider_setup_btn.setVisible(True)
@@ -2781,10 +2790,10 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                         except Exception as load_error:
                             self._log(f"Exception during default load_provider: {str(load_error)}", "error")
                             success = False
-                elif provider == 'hayai-ocr':
+                elif provider in ('hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
                     # downloads the missing model files first (manga_models), with progress here
                     success = ocr_manager.load_provider(provider, progress_callback=lambda pct, done_mb, total_mb, _speed: (
-                        update_progress(f"Downloading Hayai OCR: {done_mb:.0f}/{total_mb:.0f} MB", pct)))
+                        update_progress(f"Downloading {provider}: {done_mb:.0f}/{total_mb:.0f} MB", pct)))
                 else:
                     print(f"Loading {provider} without model_size parameter")
                     self._log(f"DEBUG: Loading {provider} without model_size parameter")
@@ -2902,6 +2911,9 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             'azure-document-intelligence': "Azure Document Intelligence - successor to Azure AI Vision (requires API key)",
             'manga-ocr': "Manga OCR - optimized for Japanese manga",
             'hayai-ocr': "Hayai OCR - local Japanese / Chinese / Korean / English bubble OCR (ONNX, no PyTorch)",
+            'qota-ocr': "Qota-OCR - local Korean + CJK line reader (about 27 MB)",
+            'ppocrv5-korean': "PP-OCRv5 Korean - local Korean line reader (about 13 MB)",
+            'paddleocr-vl': "PaddleOCR-VL 1.8 - local vision-language OCR (about 1.8 GB, slow without a GPU)",
             'rapidocr': "RapidOCR - fast local OCR with region detection",
             'Qwen2-VL': "Qwen2-VL - a big model", 
             'easyocr': "EasyOCR - multi-language support",
@@ -3649,6 +3661,9 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             ('rapidocr', '⚡ RapidOCR (Fast & Local)'),
             ('manga-ocr', '🇯🇵 Manga OCR (Japanese)'),
             ('hayai-ocr', '🌏 Hayai OCR (CJK, Local)'),
+            ('qota-ocr', 'Qota-OCR (Korean + CJK, about 27 MB)'),
+            ('ppocrv5-korean', 'PP-OCRv5 Korean (about 13 MB)'),
+            ('paddleocr-vl', 'PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)'),
             ('Qwen2-VL', '🇰🇷 Qwen2-VL (Korean)'),
             ('easyocr', '🌏 EasyOCR (Multi-lang)'),
             #('paddleocr', '🐼 PaddleOCR'),
@@ -3668,6 +3683,8 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         )
         self.provider_combo = QComboBox()
         self.provider_combo.addItems(provider_values)
+        for index, (_value, description) in enumerate(ocr_providers):
+            self.provider_combo.setItemData(index, description, Qt.ToolTipRole)
         self.provider_combo.setCurrentText(self.ocr_provider_value)
         self.provider_combo.setMinimumWidth(120)  # Reduced for better fit
         self.provider_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)

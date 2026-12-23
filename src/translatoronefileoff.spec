@@ -451,6 +451,7 @@ app_files = [
     ('manga_editor_core.py', '.'),
     ('manga_models.py', '.'),
     ('hayai_ocr.py', '.'),
+    ('paddleocr_vl.py', '.'),
     ('google_vision_rest.py', '.'),
     ('azure_document_intelligence_rest.py', '.'),
     # The local Halgakos voice (runtime package local_voice; needs pytorch or gpu)
@@ -784,6 +785,7 @@ app_modules = [
     'manga_editor_core',
     'manga_models',
     'hayai_ocr',
+    'paddleocr_vl',
     'google_vision_rest',
     'azure_document_intelligence_rest',
     # The local Halgakos voice (runtime package local_voice)

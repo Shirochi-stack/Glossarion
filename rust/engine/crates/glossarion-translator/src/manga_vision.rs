@@ -609,6 +609,10 @@ pub struct MangaModels {
     pub hayai: Option<std::sync::Arc<crate::manga_ocr_local::HayaiOcr>>,
     /// RapidOCR with the PP-OCR manga / Korean models (`rapidocr` provider).
     pub rapid: Option<std::sync::Arc<crate::manga_ocr_local::RapidOcr>>,
+    /// Qota-OCR / PP-OCRv5 Korean (`qota-ocr`, `ppocrv5-korean` providers).
+    pub line_ocr: Option<std::sync::Arc<crate::manga_ocr_local::LineOcr>>,
+    /// PaddleOCR-VL on its llama.cpp server (`paddleocr-vl` provider).
+    pub paddle_vl: Option<std::sync::Arc<crate::manga_ocr_vl::PaddleOcrVl>>,
     /// DocTR through its OnnxTR exports (`doctr` provider).
     pub doctr: Option<std::sync::Arc<crate::manga_ocr_doctr::DocTr>>,
     /// Why a model that was wanted could not be loaded (shown in the job log).

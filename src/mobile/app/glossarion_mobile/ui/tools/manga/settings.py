@@ -439,15 +439,23 @@ class SettingsTab(MangaTab):
                 row = self._download_row(f"rapidocr-{model_id}", model_id, key_prefix=self.k(f"ms-rapidocr-{model_id}"),
                                          allow_load=False, on_change=lambda entry: self.refresh())
                 out.append(row.control)
-        elif provider == "hayai-ocr":
+        elif provider in ("hayai-ocr", "qota-ocr", "ppocrv5-korean", "paddleocr-vl"):
             known = {e.id for e in self.session.models.entries()}
             for model_id in svc.ocr_model_ids(provider):
                 if model_id in known:
                     row = self._download_row(f"ocr-{model_id}", model_id, key_prefix=self.k(f"ms-{model_id}"),
                                              allow_load=False, on_change=lambda entry: self.refresh())
                     out.append(row.control)
-            out.append(hint_text("Reads each bubble the detector finds, on this device (Japanese horizontal and "
-                                 "vertical, Chinese, Korean, English). The three files download once."))
+            out.append(hint_text({
+                "hayai-ocr": "Reads each bubble the detector finds, on this device (Japanese horizontal and "
+                             "vertical, Chinese, Korean, English). The three files download once.",
+                "qota-ocr": "Reads each bubble the detector finds, line by line (Korean mixed with Japanese, "
+                            "Chinese and English; vertical text too). The files download once.",
+                "ppocrv5-korean": "Reads each bubble the detector finds, line by line (Korean). "
+                                  "The files download once.",
+                "paddleocr-vl": "Reads each bubble the detector finds with PaddleOCR-VL on a local llama.cpp "
+                                "server (about 1.8 GB, slow without a GPU). The files download once.",
+            }[provider]))
         return out
 
     def _secret_row(self, title: str, key: str, ui_key: str, cfg: dict) -> ft.Control:

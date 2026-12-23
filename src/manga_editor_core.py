@@ -3585,8 +3585,8 @@ def _run_ocr_on_regions(self, image_path: str, regions: list, ocr_config: dict) 
                 self._log(f"❌ Azure OCR failed: {str(e)}", "error")
                 return []
                 
-        elif provider in ('manga-ocr', 'hayai-ocr'):
-            # For manga-ocr / hayai-ocr (crop recognizers), process each region individually (cropped) for better accuracy
+        elif provider in ('manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
+            # For manga-ocr / hayai-ocr / the kpage models (crop recognizers), process each region individually (cropped) for better accuracy
             print(f"[OCR_REGIONS] Running {provider} OCR on cropped regions")
             try:
                 # Check if provider exists in OCRManager

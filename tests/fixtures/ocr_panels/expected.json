@@ -1,0 +1,299 @@
+{
+ "about": "Halgakos webtoon test panels for the manga OCR providers. Art: Codex gpt-6.3-astra, text-free; lettering drawn by code (webtoon-production letter.py), so every text below is exact. Boxes are [x, y, w, h] in image pixels.",
+ "panels": [
+  {
+   "file": "p1_halgakos_library.webp",
+   "size": [
+    800,
+    1200
+   ],
+   "regions": [
+    {
+     "id": "p1-1",
+     "kind": "narration_box",
+     "lang": "ko",
+     "text": "조용한 오후의 도서관",
+     "lines": [
+      "조용한 오후의 도서관"
+     ],
+     "vertical": false,
+     "bubble_box": [
+      30,
+      30,
+      330,
+      80
+     ],
+     "text_box": [
+      51,
+      60,
+      288,
+      29
+     ]
+    },
+    {
+     "id": "p1-2",
+     "kind": "bubble",
+     "lang": "ko",
+     "text": "어서 와! 여기는 내 서재야.",
+     "lines": [
+      "어서 와!",
+      "여기는 내",
+      "서재야."
+     ],
+     "vertical": false,
+     "bubble_box": [
+      410,
+      40,
+      360,
+      180
+     ],
+     "text_box": [
+      520,
+      78,
+      139,
+      112
+     ]
+    },
+    {
+     "id": "p1-3",
+     "kind": "bubble",
+     "lang": "ko",
+     "text": "오늘은 어떤 책을 번역해 볼까?",
+     "lines": [
+      "오늘은 어떤 책을",
+      "번역해 볼까?"
+     ],
+     "vertical": false,
+     "bubble_box": [
+      40,
+      190,
+      360,
+      170
+     ],
+     "text_box": [
+      79,
+      240,
+      281,
+      79
+     ]
+    }
+   ]
+  },
+  {
+   "file": "p2_halgakos_chikuwa_bakery.webp",
+   "size": [
+    800,
+    1000
+   ],
+   "regions": [
+    {
+     "id": "p2-1",
+     "kind": "bubble",
+     "lang": "ko",
+     "text": "치쿠와, 또 빵 먹어?",
+     "lines": [
+      "치쿠와,",
+      "또 빵 먹어?"
+     ],
+     "vertical": false,
+     "bubble_box": [
+      30,
+      30,
+      330,
+      160
+     ],
+     "text_box": [
+      69,
+      63,
+      254,
+      106
+     ]
+    },
+    {
+     "id": "p2-2",
+     "kind": "bubble",
+     "lang": "ko",
+     "text": "이건 세 번째 빵이야!",
+     "lines": [
+      "이건 세 번째",
+      "빵이야!"
+     ],
+     "vertical": false,
+     "bubble_box": [
+      430,
+      30,
+      340,
+      170
+     ],
+     "text_box": [
+      489,
+      77,
+      223,
+      87
+     ]
+    },
+    {
+     "id": "p2-3",
+     "kind": "narration_box",
+     "lang": "en",
+     "text": "Meanwhile, at the bakery",
+     "lines": [
+      "Meanwhile, at the bakery"
+     ],
+     "vertical": false,
+     "bubble_box": [
+      420,
+      905,
+      360,
+      70
+     ],
+     "text_box": [
+      446,
+      933,
+      308,
+      28
+     ]
+    }
+   ]
+  },
+  {
+   "file": "p3_illya_night.webp",
+   "size": [
+    800,
+    1000
+   ],
+   "regions": [
+    {
+     "id": "p3-1",
+     "kind": "bubble",
+     "lang": "ja",
+     "text": "今日もがんばろう！",
+     "lines": [
+      "今",
+      "日",
+      "も",
+      "が",
+      "ん",
+      "ば",
+      "ろ",
+      "う",
+      "！"
+     ],
+     "vertical": true,
+     "bubble_box": [
+      590,
+      5,
+      170,
+      470
+     ],
+     "text_box": [
+      662,
+      92,
+      27,
+      289
+     ]
+    },
+    {
+     "id": "p3-2",
+     "kind": "bubble",
+     "lang": "ja",
+     "text": "星がきれいだね",
+     "lines": [
+      "星",
+      "が",
+      "き",
+      "れ",
+      "い",
+      "だ",
+      "ね"
+     ],
+     "vertical": true,
+     "bubble_box": [
+      80,
+      20,
+      170,
+      370
+     ],
+     "text_box": [
+      151,
+      84,
+      28,
+      237
+     ]
+    }
+   ]
+  },
+  {
+   "file": "p4_rune_rain.webp",
+   "size": [
+    800,
+    1600
+   ],
+   "regions": [
+    {
+     "id": "p4-1",
+     "kind": "bubble",
+     "lang": "ko",
+     "text": "울지 않을 거야!",
+     "lines": [
+      "울지 않을",
+      "거야!"
+     ],
+     "vertical": false,
+     "bubble_box": [
+      400,
+      60,
+      360,
+      190
+     ],
+     "text_box": [
+      488,
+      113,
+      185,
+      94
+     ]
+    },
+    {
+     "id": "p4-2",
+     "kind": "bubble",
+     "lang": "ko",
+     "text": "비가 와도 괜찮아.",
+     "lines": [
+      "비가 와도",
+      "괜찮아."
+     ],
+     "vertical": false,
+     "bubble_box": [
+      40,
+      290,
+      330,
+      170
+     ],
+     "text_box": [
+      96,
+      326,
+      221,
+      113
+     ]
+    },
+    {
+     "id": "p4-3",
+     "kind": "sfx",
+     "lang": "ko",
+     "text": "주룩주룩",
+     "lines": [
+      "주룩주룩"
+     ],
+     "vertical": false,
+     "bubble_box": null,
+     "text_box": [
+      67,
+      80,
+      289,
+      108
+     ]
+    }
+   ]
+  }
+ ]
+}

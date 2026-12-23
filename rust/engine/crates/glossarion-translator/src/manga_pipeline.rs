@@ -8,7 +8,7 @@ use crate::events::EventBus;
 use crate::manga::{MangaBubble, MangaPageTranslation};
 use crate::manga_render as render;
 use crate::manga_settings::{MangaSettings, OCR_UNAVAILABLE_MARKER};
-use crate::manga_ocr_local::{HayaiOcr, RapidOcr};
+use crate::manga_ocr_local::{HayaiOcr, LineOcr, RapidOcr};
 use crate::manga_vision::{Detection, Detector, Inpainter, MangaModels, MangaOcr};
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -188,6 +188,17 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
             }
         }
     }
+    // PaddleOCR-VL: GGUF files on the downloaded llama.cpp server (started on the first read)
+    if crate::manga_options::uses_paddleocr_vl(s) {
+        if let Some(reason) = crate::manga_ocr_vl::unsupported_reason() {
+            models.notes.push(format!("{reason} Reading text with the vision model instead"));
+        } else {
+            match crate::manga_ocr_vl::PaddleOcrVl::load(data_dir) {
+                Ok(o) => models.paddle_vl = Some(Arc::new(o)),
+                Err(err) => models.notes.push(format!("PaddleOCR-VL not loaded: {err}; reading text with the vision model instead")),
+            }
+        }
+    }
     if !crate::manga_options::needs_runtime(s) {
         return models;
     }
@@ -236,6 +247,23 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
                 }
             } else {
                 models.notes.push("Hayai OCR is not installed; reading text with the vision model instead".into());
+            }
+        }
+        provider @ ("qota-ocr" | "ppocrv5-korean") => {
+            let ids = crate::manga_options::ocr_models(s);
+            let name = if provider == "qota-ocr" { "Qota-OCR" } else { "PP-OCRv5 Korean" };
+            if ids.iter().all(|id| installed(*id)) {
+                let loaded = if provider == "qota-ocr" {
+                    LineOcr::load_qota(&path(ids[0], 0), &path(ids[1], 0), &path(ids[1], 1))
+                } else {
+                    LineOcr::load_ppocrv5_korean(&path(ids[0], 0), &path(ids[1], 0), &path(ids[1], 1))
+                };
+                match loaded {
+                    Ok(o) => models.line_ocr = Some(Arc::new(o)),
+                    Err(err) => models.notes.push(format!("{name} not loaded: {err}")),
+                }
+            } else {
+                models.notes.push(format!("{name} is not installed; reading text with the vision model instead"));
             }
         }
         "rapidocr" => {
@@ -305,7 +333,7 @@ fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
         .map(|id| format!("{id}={}", crate::manga::model_installed(data_dir, id)))
         .collect();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         data_dir.display(),
         crate::manga_options::custom_detector(s).then(|| s.custom_detector_path()).unwrap_or(""),
         s.detector_type,
@@ -313,6 +341,12 @@ fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
         s.local_inpaint_method,
         crate::manga_options::user_inpaint_model(s).unwrap_or(""),
         installed.join(","),
+        // PaddleOCR-VL also needs its llama.cpp build
+        if crate::manga_options::uses_paddleocr_vl(s) {
+            format!("llama={}", crate::manga_ocr_vl::installed_server(data_dir).is_some())
+        } else {
+            String::new()
+        },
         // YOLOv8: the runner, FP16 (quantize_models) and the detection cap are fixed at load
         if crate::manga_options::uses_yolo(s) {
             format!(
@@ -713,6 +747,8 @@ enum LocalReader {
     MangaOcr(Arc<MangaOcr>),
     Hayai(Arc<HayaiOcr>),
     Rapid(Arc<RapidOcr>),
+    Line(Arc<LineOcr>),
+    PaddleVl(Arc<crate::manga_ocr_vl::PaddleOcrVl>),
     DocTr(Arc<crate::manga_ocr_doctr::DocTr>),
 }
 
@@ -722,18 +758,25 @@ impl LocalReader {
             Self::MangaOcr(o) => o.recognize(crop),
             Self::Hayai(o) => o.recognize(crop),
             Self::Rapid(o) => o.recognize(crop),
+            Self::Line(o) => o.recognize(crop),
+            Self::PaddleVl(o) => o.recognize(crop),
             Self::DocTr(o) => o.recognize(crop),
         }
     }
 }
 
-/// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR, DocTR), a cloud OCR
+/// Read the text of every region: a local model (Manga OCR, Hayai OCR, Qota-OCR, PP-OCRv5 Korean,
+/// PaddleOCR-VL, RapidOCR, DocTR), a cloud OCR
 /// API (Google Cloud Vision, Azure) or the vision model.
 async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection], concurrency: Option<usize>, roi_enhance: bool) -> Vec<String> {
     let s = env.settings;
     let (w, h) = img.dimensions();
     let local: Option<LocalReader> = if let Some(o) = env.models.hayai.clone() {
         Some(LocalReader::Hayai(o))
+    } else if let Some(o) = env.models.line_ocr.clone() {
+        Some(LocalReader::Line(o))
+    } else if let Some(o) = env.models.paddle_vl.clone() {
+        Some(LocalReader::PaddleVl(o))
     } else if let Some(o) = env.models.rapid.clone() {
         Some(LocalReader::Rapid(o))
     } else if let Some(o) = env.models.doctr.clone() {
@@ -1826,5 +1869,159 @@ mod tests {
         assert_eq!(bands.last().unwrap().1, 4011);
         assert!(bands.len() >= 2);
         assert!(bands.iter().all(|(a, b)| b - a <= 2000));
+    }
+
+    /// The webtoon test panels (`tests/fixtures/ocr_panels`, lettering drawn by code so every text is
+    /// exact) through the page's own path: `load_models` for the settings, then `detect` (RT-DETR),
+    /// `sort_reading_order` and `read_regions`, as `translate_page` runs them. Each expected region gets
+    /// the texts of the detections whose centre lies in its bubble (its text box grown by 20 px when it
+    /// has none); a region passes when one text, or all of them in order, equal the expected text with
+    /// whitespace ignored. Returns (region id, lang, kind, expected, found, passed) per region.
+    async fn read_ocr_panels(data_dir: &Path, provider: &str) -> Vec<(String, String, String, String, Vec<String>, bool)> {
+        use glossarion_core::db::Db;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/fixtures/ocr_panels");
+        let expected: Value = serde_json::from_str(&std::fs::read_to_string(root.join("expected.json")).unwrap()).unwrap();
+        let config = ConfigStore::new(Db::open_in_memory().unwrap());
+        let mut settings = MangaSettings::load(&config);
+        settings.ocr_provider = provider.to_string();
+        let models = load_models(data_dir, &settings);
+        assert!(models.detector.is_some(), "RT-DETR not loaded: {:?}", models.notes);
+        assert!(
+            models.line_ocr.is_some() || models.paddle_vl.is_some(),
+            "{provider} not loaded: {:?}",
+            models.notes
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = Arc::new(Mutex::new(ProviderRegistry::load(tmp.path().join("providers")).unwrap()));
+        let rotators = crate::dispatch::build_context_rotators(
+            &config,
+            &providers,
+            glossarion_providers::KeyContext::Translation,
+            "test",
+        );
+        let bus = EventBus::new(256);
+        let cancel = CancellationToken::new();
+        let glossary = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let env = PageEnv {
+            config: &config,
+            providers: &providers,
+            rotators: &rotators,
+            bus: &bus,
+            cancel: &cancel,
+            glossary: &glossary,
+            job_id: "ocr-panels",
+            book_id: "ocr-panels",
+            model_spec: "test",
+            data_dir,
+            models: &models,
+            settings: &settings,
+            ram_gate: None,
+            chapter: None,
+        };
+        let squash = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let mut out = Vec::new();
+        for panel in expected["panels"].as_array().unwrap() {
+            let img = image::open(root.join(panel["file"].as_str().unwrap())).unwrap().to_rgb8();
+            let (w, h) = img.dimensions();
+            let mut dets = detect(&env, &img).await.unwrap();
+            sort_reading_order(&mut dets, w, h, settings.is_webtoon(w, h));
+            let texts = read_regions(&env, &img, &dets, None, false).await;
+            for (d, t) in dets.iter().zip(&texts) {
+                println!(
+                    "  {} class {} score {:.2} box [{:.0}, {:.0}, {:.0}, {:.0}] read {t:?}",
+                    panel["file"].as_str().unwrap(),
+                    d.class_id,
+                    d.score,
+                    d.x1,
+                    d.y1,
+                    d.x2,
+                    d.y2
+                );
+            }
+            for r in panel["regions"].as_array().unwrap() {
+                let rect = |v: &Value| -> [f32; 4] {
+                    let a: Vec<f32> = v.as_array().unwrap().iter().map(|n| n.as_f64().unwrap() as f32).collect();
+                    [a[0], a[1], a[0] + a[2], a[1] + a[3]]
+                };
+                let area = if r["bubble_box"].is_null() {
+                    let t = rect(&r["text_box"]);
+                    [t[0] - 20.0, t[1] - 20.0, t[2] + 20.0, t[3] + 20.0]
+                } else {
+                    rect(&r["bubble_box"])
+                };
+                let found: Vec<String> = dets
+                    .iter()
+                    .zip(&texts)
+                    .filter(|(d, t)| {
+                        let (cx, cy) = ((d.x1 + d.x2) / 2.0, (d.y1 + d.y2) / 2.0);
+                        !t.trim().is_empty() && cx >= area[0] && cx <= area[2] && cy >= area[1] && cy <= area[3]
+                    })
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let want = r["text"].as_str().unwrap().to_string();
+                let passed = found.iter().any(|t| squash(t) == squash(&want)) || squash(&found.concat()) == squash(&want);
+                out.push((
+                    r["id"].as_str().unwrap().to_string(),
+                    r["lang"].as_str().unwrap().to_string(),
+                    r["kind"].as_str().unwrap().to_string(),
+                    want,
+                    found,
+                    passed,
+                ));
+            }
+        }
+        println!("{provider}:");
+        println!("  {:<5} {:<3} {:<14} {:<4} {:<32} found", "id", "lng", "kind", "ok", "expected");
+        for (id, lang, kind, want, found, passed) in &out {
+            println!("  {id:<5} {lang:<3} {kind:<14} {:<4} {want:<32} {found:?}", if *passed { "yes" } else { "NO" });
+        }
+        out
+    }
+
+    /// The ids of the regions in `langs` (and not of a kind in `skip_kinds`) that were not read exactly.
+    fn misread_panels(rows: &[(String, String, String, String, Vec<String>, bool)], langs: &[&str], skip_kinds: &[&str]) -> Vec<String> {
+        rows.iter()
+            .filter(|(_, lang, kind, _, _, passed)| langs.contains(&lang.as_str()) && !skip_kinds.contains(&kind.as_str()) && !passed)
+            .map(|(id, ..)| id.clone())
+            .collect()
+    }
+
+    /// Qota-OCR and PP-OCRv5 Korean on the test panels: set GLOSSARION_TEST_ORT_LIB to the ONNX Runtime
+    /// library and GLOSSARION_TEST_MANGA_DATA to a data folder whose `models/manga` holds
+    /// `rtdetr_bubble_v1.onnx`, `ppocr_manga_det.onnx` and the two readers' files (Download dependencies
+    /// puts them there). Every Korean speech bubble must be read exactly. Not asserted: the sound effect
+    /// (Qota-OCR reads 주룩주룩 as 주묵주묵) and the narration boxes, which RT-DETR finds only as empty
+    /// bubbles (class 0), so the page never reads them (both readers read them exactly when given that box).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GLOSSARION_TEST_ORT_LIB and GLOSSARION_TEST_MANGA_DATA"]
+    async fn line_readers_read_the_test_panels() {
+        let lib = std::env::var("GLOSSARION_TEST_ORT_LIB").expect("GLOSSARION_TEST_ORT_LIB");
+        let data = PathBuf::from(std::env::var("GLOSSARION_TEST_MANGA_DATA").expect("GLOSSARION_TEST_MANGA_DATA"));
+        crate::manga_deps::load_ort_library_for_tests(Path::new(&lib)).unwrap();
+        let mut failures = Vec::new();
+        for provider in ["qota-ocr", "ppocrv5-korean"] {
+            let rows = read_ocr_panels(&data, provider).await;
+            let misread = misread_panels(&rows, &["ko"], &["sfx", "narration_box"]);
+            if !misread.is_empty() {
+                failures.push(format!("{provider} misread {misread:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// PaddleOCR-VL on the test panels: GLOSSARION_TEST_ORT_LIB (for RT-DETR) and GLOSSARION_TEST_VL_DATA,
+    /// a data folder whose `models/manga` holds `rtdetr_bubble_v1.onnx`, the two GGUF files and
+    /// `paddleocr-vl/llama.cpp-<build>`. Every Korean and Japanese speech bubble must be read exactly; the
+    /// sound effect (read as 주륙주륙) and the narration boxes (RT-DETR's empty bubbles, never read) are
+    /// only reported.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GLOSSARION_TEST_ORT_LIB and GLOSSARION_TEST_VL_DATA (1.8 GB of downloads)"]
+    async fn paddleocr_vl_reads_the_test_panels() {
+        let lib = std::env::var("GLOSSARION_TEST_ORT_LIB").expect("GLOSSARION_TEST_ORT_LIB");
+        let data = PathBuf::from(std::env::var("GLOSSARION_TEST_VL_DATA").expect("GLOSSARION_TEST_VL_DATA"));
+        crate::manga_deps::load_ort_library_for_tests(Path::new(&lib)).unwrap();
+        let rows = read_ocr_panels(&data, "paddleocr-vl").await;
+        let misread = misread_panels(&rows, &["ko", "ja"], &["sfx", "narration_box"]);
+        assert!(misread.is_empty(), "paddleocr-vl misread {misread:?}");
     }
 }

@@ -250,6 +250,33 @@ _HAYAI_IMAGERENDERER = [
     ('                import traceback\n                print(f"[OCR_REGIONS] manga-ocr OCR traceback: {traceback.format_exc()}")\n                self._log(f"❌ manga-ocr OCR failed: {str(e)}", "error")\n                return []\n',
      '                import traceback\n                print(f"[OCR_REGIONS] {provider} OCR traceback: {traceback.format_exc()}")\n                self._log(f"❌ {provider} OCR failed: {str(e)}", "error")\n                return []\n'),
 ]
+# 2026-12-20 The kpage novel OCR models as manga OCR providers ('qota-ocr', 'ppocrv5-korean',
+# 'paddleocr-vl'): the desktop manga tab lists them (item tooltips name each provider), downloads /
+# loads their registry files like Hayai OCR's, and the editor's region OCR crops for them.
+_KPAGE_OCR_MANGA_INTEGRATION = [
+    ("                elif provider == 'hayai-ocr':\n                    # Hayai OCR: the manga_models registry files (pinned revision, resumable,\n                    # sha256-verified) on a worker thread; Cancel / closing the dialog stops it\n                    # and keeps the partial file for the next attempt.\n                    import manga_models\n                    hayai_specs = manga_models.specs_for_ocr_provider('hayai-ocr')\n",
+     "                elif provider in ('hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):\n                    # Hayai OCR / Qota-OCR / PP-OCRv5 Korean / PaddleOCR-VL: the manga_models registry\n                    # files (pinned revision, resumable, sha256-verified) on a worker thread; Cancel /\n                    # closing the dialog stops it and keeps the partial file for the next attempt.\n                    import manga_models\n                    model_name = {'hayai-ocr': 'Hayai OCR v2.5 Nova'}.get(\n                        provider, dict(manga_models.LOCAL_MODEL_OCR_PROVIDERS).get(provider, provider))\n                    hayai_specs = manga_models.specs_for_ocr_provider(provider)\n"),
+    ('                    progress_label.setText("Downloading Hayai OCR model...")\n                    add_log(f"Downloading Hayai OCR v2.5 Nova ({manga_models.format_size(grand_total)}) "\n                            f"from Hugging Face ({hayai_specs[0].repo_id})")\n',
+     '                    progress_label.setText(f"Downloading {model_name.split(\' (\')[0]} model...")\n                    add_log(f"Downloading {model_name.split(\' (\')[0]} ({manga_models.format_size(grand_total)}) "\n                            f"from {\', \'.join(dict.fromkeys(spec.repo_id for spec in hayai_specs))}")\n'),
+    ('                                progress_label.setText("✅ Hayai OCR downloaded")\n',
+     '                                progress_label.setText(f"✅ {model_name.split(\' (\')[0]} downloaded")\n'),
+    ('                if provider == \'hayai-ocr\' and provider_instance is not None and not provider_instance.models_downloaded():\n                    self.provider_status_label.setText("📥 Model not downloaded (downloads on load)")\n                self.provider_setup_btn.setText("Load Model")\n                self.provider_setup_btn.setVisible(True)\n                if provider in [\'Qwen2-VL\', \'manga-ocr\', \'hayai-ocr\']:\n',
+     '                if provider in (\'hayai-ocr\', \'qota-ocr\', \'ppocrv5-korean\', \'paddleocr-vl\') and provider_instance is not None and not provider_instance.models_downloaded():\n                    import manga_models\n                    size_note = dict(manga_models.LOCAL_MODEL_OCR_PROVIDERS).get(provider, \'\').partition(\' (\')[2].rstrip(\')\')\n                    self.provider_status_label.setText(\n                        f"📥 Model not downloaded ({size_note + \', \' if size_note else \'\'}downloads on load)")\n                self.provider_setup_btn.setText("Load Model")\n                self.provider_setup_btn.setVisible(True)\n                if provider in [\'Qwen2-VL\', \'manga-ocr\', \'hayai-ocr\', \'qota-ocr\', \'ppocrv5-korean\', \'paddleocr-vl\']:\n'),
+    ("                huggingface_providers = ['manga-ocr', 'hayai-ocr', 'Qwen2-VL', 'rapidocr']  # Move rapidocr here\n                pip_providers = ['easyocr', 'paddleocr', 'doctr']  # Remove rapidocr from here\n\n                if provider in huggingface_providers:\n",
+     '                huggingface_providers = [\'manga-ocr\', \'hayai-ocr\', \'Qwen2-VL\', \'rapidocr\', \'qota-ocr\', \'ppocrv5-korean\']  # Move rapidocr here\n                pip_providers = [\'easyocr\', \'paddleocr\', \'doctr\']  # Remove rapidocr from here\n\n                if provider == \'paddleocr-vl\':\n                    # no llama.cpp build for this machine: say why (paddleocr_vl.available())\n                    reason = getattr(provider_instance, \'last_error\', None) or "PaddleOCR-VL cannot run here"\n                    self.provider_status_label.setText(f"❌ {reason}")\n                elif provider in huggingface_providers:\n'),
+    ('                elif provider == \'hayai-ocr\':\n                    # downloads the missing model files first (manga_models), with progress here\n                    success = ocr_manager.load_provider(provider, progress_callback=lambda pct, done_mb, total_mb, _speed: (\n                        update_progress(f"Downloading Hayai OCR: {done_mb:.0f}/{total_mb:.0f} MB", pct)))\n',
+     '                elif provider in (\'hayai-ocr\', \'qota-ocr\', \'ppocrv5-korean\', \'paddleocr-vl\'):\n                    # downloads the missing model files first (manga_models), with progress here\n                    success = ocr_manager.load_provider(provider, progress_callback=lambda pct, done_mb, total_mb, _speed: (\n                        update_progress(f"Downloading {provider}: {done_mb:.0f}/{total_mb:.0f} MB", pct)))\n'),
+    ('            \'hayai-ocr\': "Hayai OCR - local Japanese / Chinese / Korean / English bubble OCR (ONNX, no PyTorch)",\n',
+     '            \'hayai-ocr\': "Hayai OCR - local Japanese / Chinese / Korean / English bubble OCR (ONNX, no PyTorch)",\n            \'qota-ocr\': "Qota-OCR - local Korean + CJK line reader (about 27 MB)",\n            \'ppocrv5-korean\': "PP-OCRv5 Korean - local Korean line reader (about 13 MB)",\n            \'paddleocr-vl\': "PaddleOCR-VL 1.8 - local vision-language OCR (about 1.8 GB, slow without a GPU)",\n'),
+    ("            ('hayai-ocr', '🌏 Hayai OCR (CJK, Local)'),\n            ('Qwen2-VL', '🇰🇷 Qwen2-VL (Korean)'),\n",
+     "            ('hayai-ocr', '🌏 Hayai OCR (CJK, Local)'),\n            ('qota-ocr', 'Qota-OCR (Korean + CJK, about 27 MB)'),\n            ('ppocrv5-korean', 'PP-OCRv5 Korean (about 13 MB)'),\n            ('paddleocr-vl', 'PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)'),\n            ('Qwen2-VL', '🇰🇷 Qwen2-VL (Korean)'),\n"),
+    ('        self.provider_combo.addItems(provider_values)\n        self.provider_combo.setCurrentText(self.ocr_provider_value)\n',
+     '        self.provider_combo.addItems(provider_values)\n        for index, (_value, description) in enumerate(ocr_providers):\n            self.provider_combo.setItemData(index, description, Qt.ToolTipRole)\n        self.provider_combo.setCurrentText(self.ocr_provider_value)\n'),
+]
+_KPAGE_OCR_IMAGERENDERER = [
+    ("        elif provider in ('manga-ocr', 'hayai-ocr'):\n            # For manga-ocr / hayai-ocr (crop recognizers), process each region individually (cropped) for better accuracy\n",
+     "        elif provider in ('manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):\n            # For manga-ocr / hayai-ocr / the kpage models (crop recognizers), process each region individually (cropped) for better accuracy\n"),
+]
 
 
 # 2026-10-21 API call delay ranges: the main window's API call delay field takes a delay ("5") or a range
@@ -9751,6 +9778,18 @@ APPROVED = (
                  "self._glossary_header_cursor = HeaderResizeCursor(self.glossary_tree.header())\n"),
             ],
         },
+        "values": {},
+    },
+    {
+        "date": "2026-12-20",
+        "what": "New local OCR providers 'qota-ocr', 'ppocrv5-korean' and 'paddleocr-vl' (the kpage novel OCR "
+                "models): the manga tab's provider combo with item tooltips, their status / Download / Load "
+                "handling, and per-region crop OCR in the editor",
+        "source": {
+            "src/manga_integration.py": _KPAGE_OCR_MANGA_INTEGRATION,
+            "src/ImageRenderer.py": _KPAGE_OCR_IMAGERENDERER,
+        },
+        # new provider values: nothing recorded before they existed changes value
         "values": {},
     },
     {

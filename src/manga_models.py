@@ -103,6 +103,14 @@ __all__ = [
     "effective_inpaint_model",
     "migrate_inpaint_method",
     "specs_for_ocr_provider",
+    "CROP_OCR_PROVIDERS",
+    "LINE_OCR_PROVIDERS",
+    "LOCAL_MODEL_OCR_PROVIDERS",
+    "QOTA_OCR_PROVIDER",
+    "PPOCRV5_KOREAN_PROVIDER",
+    "PADDLEOCR_VL_PROVIDER",
+    "LLAMA_CPP_BUILD",
+    "current_machine",
     "required_models",
     "missing_models",
     "mobile_models_root",
@@ -200,6 +208,10 @@ class ModelSpec:
     phone_default: bool = False
     local_name: str = ""
     companions: tuple = ()
+    # A file that is not on Hugging Face (the llama.cpp build PaddleOCR-VL runs on): its own URL.
+    source_url: str = ""
+    # "<system>-<arch>" (current_machine()) when the file is for one machine only; "" = any.
+    machine: str = ""
 
     @property
     def size_mb(self) -> float:
@@ -207,7 +219,9 @@ class ModelSpec:
 
     def url(self, endpoint: Optional[str] = None) -> str:
         """``{HF_ENDPOINT}/{repo}/resolve/{revision}/{filename}`` (HF_ENDPOINT honoured like
-        bubble_detector.hf_urllib_download)."""
+        bubble_detector.hf_urllib_download), or ``source_url`` when the file has one."""
+        if self.source_url:
+            return self.source_url
         base = endpoint
         if base is None:
             base = os.environ.get("HF_ENDPOINT", "").strip() or HF_ENDPOINT_DEFAULT
@@ -223,6 +237,9 @@ _RTDETR_REPO = "ogkalu/comic-text-and-bubble-detector"
 _RTDETR_REVISION = "16e8a622f91fabc6b5b65c96d32d1183f8843546"
 _PPOCR_MANGA_REPO = "Kellenok/PP-OCRv6_manga"
 _PPOCR_MANGA_REVISION = "b3b65cbd29cd0240a6b471e49373eb5a80abacee"
+# The repository was rewritten and the revision above is gone; the detector is pinned to a
+# revision that exists (det/manga_det.onnx there).
+_PPOCR_MANGA_DET_REVISION = "d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a"
 _PPOCR_KOREAN_REPO = "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx"
 _PPOCR_KOREAN_REVISION = "5c6f574b8e2230adf4287b33e736d71b9fabd28e"
 _HAYAI_REPO = "bixii/hayai-ocr-v2.5-nova-onnx"
@@ -232,6 +249,30 @@ _NER_REVISION = "8e892123e8b7c2c0c2bd1dcb598b7d244c4e53aa"
 NER_MODEL_KEY = "bert_base_ner_int8"
 #: The OCR provider value (``manga_ocr_provider``) whose models are the KIND_OCR specs below.
 HAYAI_OCR_PROVIDER = "hayai-ocr"
+_QOTA_REPO = "atonlee/Qota-OCR"
+_QOTA_REVISION = "b3e644a61b307b55d82839016576cbee03670d58"
+_PADDLEOCR_VL_REPO = "PaddlePaddle/PaddleOCR-VL-1.8-GGUF"
+_PADDLEOCR_VL_REVISION = "160d75aebaf1c56c6bd3b8b195e14d2a2b9b52a2"
+#: The llama.cpp CPU build whose llama-server runs PaddleOCR-VL (GitHub release assets).
+LLAMA_CPP_BUILD = "b13526"
+_LLAMA_CPP_URL = "https://github.com/ggml-org/llama.cpp/releases/download/" + LLAMA_CPP_BUILD + "/{}"
+
+#: The local OCR models also offered for page-image novels (kpage), as manga OCR providers:
+#: (``manga_ocr_provider`` value, dropdown label). Qota-OCR and PP-OCRv5 Korean are line
+#: recognizers run on RapidOCR's engine behind the PP-OCRv6 manga text detector
+#: (``LINE_OCR_PROVIDERS``); PaddleOCR-VL is a vision-language model served by llama.cpp.
+#: All three read each detected bubble crop, like Hayai OCR.
+QOTA_OCR_PROVIDER = "qota-ocr"
+PPOCRV5_KOREAN_PROVIDER = "ppocrv5-korean"
+PADDLEOCR_VL_PROVIDER = "paddleocr-vl"
+LOCAL_MODEL_OCR_PROVIDERS = (
+    (QOTA_OCR_PROVIDER, "Qota-OCR (Korean + CJK, about 27 MB)"),
+    (PPOCRV5_KOREAN_PROVIDER, "PP-OCRv5 Korean (about 13 MB)"),
+    (PADDLEOCR_VL_PROVIDER, "PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)"),
+)
+#: OCR providers that read a bubble crop each (the run and the editor crop RT-DETR regions for them).
+CROP_OCR_PROVIDERS = ("manga-ocr", HAYAI_OCR_PROVIDER, QOTA_OCR_PROVIDER, PPOCRV5_KOREAN_PROVIDER,
+                      PADDLEOCR_VL_PROVIDER)
 
 # Sizes and sha256 are the Hugging Face LFS metadata (api/models/<repo>/tree/<revision>)
 # of the pinned revisions (the small non-LFS dict / yml files: sha256 of the file at that
@@ -325,14 +366,14 @@ _SPECS = (
         kind=KIND_OCR,
         title="Manga text detector (PP-OCRv6)",
         repo_id=_PPOCR_MANGA_REPO,
-        filename="det/manga_det_v0.2.onnx",
-        revision=_PPOCR_MANGA_REVISION,
-        sha256="d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978",
-        size=1816954,
+        filename="det/manga_det.onnx",
+        revision=_PPOCR_MANGA_DET_REVISION,
+        sha256="97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172",
+        size=1816958,
         cache_env="ONNX_CACHE_DIR",
         selector="rapidocr",
         description="Finds the text lines for RapidOCR's Japanese, Chinese and Korean readers.",
-        local_name="rapidocr/PP-OCRv6_manga/det/manga_det_v0.2.onnx",
+        local_name="rapidocr/PP-OCRv6_manga/det/manga_det.onnx",
     ),
     ModelSpec(
         key="ppocr_manga_rec",
@@ -433,6 +474,92 @@ _SPECS = (
         selector=HAYAI_OCR_PROVIDER,
         description="Hayai OCR (Japanese, Chinese, Korean, English bubble text): tokenizer.",
     ),
+    # Qota-OCR (the 'qota-ocr' OCR provider): a PP-OCRv6_small_rec line recognizer with Korean
+    # added (Korean, Japanese, Chinese, English; Korean vertical text too), read behind the
+    # PP-OCRv6 manga detector. Its characters are preprocessor_config.json's character_list.
+    ModelSpec(
+        key="qota_ocr_rec",
+        kind=KIND_OCR,
+        title="Qota-OCR reader",
+        repo_id=_QOTA_REPO,
+        filename="onnx/model.onnx",
+        revision=_QOTA_REVISION,
+        sha256="27ccd15d20a753652273a49e36b75530477687738dd503edce5f4e2b819a4d36",
+        size=26743431,
+        cache_env="ONNX_CACHE_DIR",
+        selector=QOTA_OCR_PROVIDER,
+        description="Qota-OCR text recognition: Korean mixed with Japanese, Chinese and English.",
+        local_name="rapidocr/Qota-OCR/model.onnx",
+        companions=("qota_ocr_characters",),
+    ),
+    ModelSpec(
+        key="qota_ocr_characters",
+        kind=KIND_OCR,
+        title="Qota-OCR characters",
+        repo_id=_QOTA_REPO,
+        filename="preprocessor_config.json",
+        revision=_QOTA_REVISION,
+        sha256="fffcd60e1d556f2529efeb026797bbea269951c0f633812852c2aa33aa42e460",
+        size=333099,
+        cache_env="ONNX_CACHE_DIR",
+        selector=QOTA_OCR_PROVIDER,
+        local_name="rapidocr/Qota-OCR/preprocessor_config.json",
+    ),
+    # PaddleOCR-VL 1.8 (the 'paddleocr-vl' OCR provider, paddleocr_vl.py): the 0.9B model and
+    # its vision projector as GGUF, run by llama.cpp's llama-server (CPU build, one per machine).
+    ModelSpec(
+        key="paddleocr_vl_model",
+        kind=KIND_OCR,
+        title="PaddleOCR-VL 1.8 · model",
+        repo_id=_PADDLEOCR_VL_REPO,
+        filename="PaddleOCR-VL-1.8-GGUF.gguf",
+        revision=_PADDLEOCR_VL_REVISION,
+        sha256="01583c92c074f87c87b6b79f40097848fdc79c752eb312dd77dfed4af61414ac",
+        size=935768736,
+        cache_env="ONNX_CACHE_DIR",
+        selector=PADDLEOCR_VL_PROVIDER,
+        description="PaddleOCR-VL 1.8 vision-language OCR model (GGUF).",
+        local_name="paddleocr-vl/PaddleOCR-VL-1.8-GGUF.gguf",
+    ),
+    ModelSpec(
+        key="paddleocr_vl_mmproj",
+        kind=KIND_OCR,
+        title="PaddleOCR-VL 1.8 · vision projector",
+        repo_id=_PADDLEOCR_VL_REPO,
+        filename="PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+        revision=_PADDLEOCR_VL_REVISION,
+        sha256="7562bdda11508e21e988791409a01b2e65a7e7dd97d8ecd5baec475ec76ab567",
+        size=881770560,
+        cache_env="ONNX_CACHE_DIR",
+        selector=PADDLEOCR_VL_PROVIDER,
+        description="PaddleOCR-VL 1.8 vision projector (GGUF mmproj).",
+        local_name="paddleocr-vl/PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+    ),
+    *(ModelSpec(
+        key=f"llama_cpp_{machine.lower().replace('-', '_')}",
+        kind=KIND_OCR,
+        title=f"llama.cpp {LLAMA_CPP_BUILD} (runs PaddleOCR-VL)",
+        repo_id="ggml-org/llama.cpp",
+        filename=name,
+        revision=LLAMA_CPP_BUILD,
+        sha256=sha256,
+        size=size,
+        cache_env="ONNX_CACHE_DIR",
+        selector=PADDLEOCR_VL_PROVIDER,
+        description="llama.cpp's llama-server (CPU build), which serves PaddleOCR-VL.",
+        local_name=f"paddleocr-vl/{name}",
+        source_url=_LLAMA_CPP_URL.format(name),
+        machine=machine,
+    ) for machine, name, size, sha256 in (
+        ("Windows-x64", "llama-b13526-bin-win-cpu-x64.zip", 27726376,
+         "143ba3c139075cff930f65b2a8a042e4fdfbb1494df7d594e785d2d8a5477be2"),
+        ("Darwin-arm64", "llama-b13526-bin-macos-arm64.tar.gz", 17859127,
+         "4e5908c1dcbea76e7465485be630e2799a56dab5015f1fbed447546a7f7c40d5"),
+        ("Linux-x64", "llama-b13526-bin-ubuntu-x64.tar.gz", 24795142,
+         "517848f4ca9a4cee721bbfda48c410cc899716a2832d7dfb4edb7f57fdddde96"),
+        ("Linux-arm64", "llama-b13526-bin-ubuntu-arm64.tar.gz", 20202897,
+         "1c2bbfd50c50816ebc8e88f0639c0c8e45bf71399c29a9ffbb97a41476ef0bbb"),
+    )),
     ModelSpec(
         key=NER_MODEL_KEY,
         kind=KIND_NER,
@@ -568,8 +695,11 @@ _COMPANION_KEYS = frozenset(key for spec in _SPECS for key in spec.companions)
 RAPIDOCR_MODELS: Dict[str, tuple] = {
     "manga": ("ppocr_manga_det", "ppocr_manga_rec"),
     "korean": ("ppocr_manga_det", "ppocr_korean_rec"),
+    "qota": ("ppocr_manga_det", "qota_ocr_rec"),
 }
 RAPIDOCR_BUILTIN = "builtin"
+#: The line-recognizer OCR providers -> their RAPIDOCR_MODELS set (detector, recognizer).
+LINE_OCR_PROVIDERS: Dict[str, str] = {QOTA_OCR_PROVIDER: "qota", PPOCRV5_KOREAN_PROVIDER: "korean"}
 
 MOBILE_DETECTOR_KEY = "rtdetr_v4_s_int8"
 MOBILE_INPAINTER_KEY = "aot_onnx"
@@ -665,8 +795,11 @@ def get_spec(model: ModelRef) -> ModelSpec:
 
 def specs(kind: Optional[str] = None) -> List[ModelSpec]:
     """Registered models in display order, optionally only one kind (companion files are
-    part of the model that lists them)."""
-    return [spec for spec in _SPECS if (kind is None or spec.kind == kind) and spec.key not in _COMPANION_KEYS]
+    part of the model that lists them; a file for another machine, ``ModelSpec.machine``, is not
+    listed)."""
+    machine = current_machine()
+    return [spec for spec in _SPECS if (kind is None or spec.kind == kind) and spec.key not in _COMPANION_KEYS
+            and spec.machine in ("", machine)]
 
 
 def find_spec(repo_id: str, filename: str) -> Optional[ModelSpec]:
@@ -800,7 +933,19 @@ def specs_for_ocr_provider(provider: str) -> List[ModelSpec]:
     name = str(provider or "").strip().lower()
     if name == "rapidocr":
         return []
+    if name in LINE_OCR_PROVIDERS:  # the manga detector and the provider's recognizer
+        return [get_spec(key) for key in RAPIDOCR_MODELS[LINE_OCR_PROVIDERS[name]]]
     return [spec for spec in specs(KIND_OCR) if spec.selector == name]
+
+
+def current_machine() -> str:
+    """This machine as a ModelSpec.machine value: "<platform.system()>-<x64|arm64|...>"."""
+    import platform
+    arch = platform.machine().lower()
+    arch = "arm64" if arch in ("arm64", "aarch64") else "x64" if arch in ("amd64", "x86_64") else arch
+    if mobile_runtime.is_mobile():  # Android reports "Linux": no desktop build runs there
+        return f"Mobile-{arch}"
+    return f"{platform.system()}-{arch}"
 
 
 # =========================================================================== phone defaults
