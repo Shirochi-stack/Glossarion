@@ -17,6 +17,7 @@ import csv
 import time
 import threading
 import unicodedata
+from bisect import bisect_left
 from contextvars import ContextVar
 from io import StringIO
 from gender_tracking import (
@@ -36,6 +37,10 @@ from gender_tracking import (
     tracker_path_for_glossary as _shared_tracker_path_for_glossary,
 )
 from glossary_matching import (
+    _CJK_SCRIPTS,
+    _DESPACE_RE,
+    TIER_DESPACED,
+    TIER_EXACT,
     TIER_HONORIFIC,
     TIER_WEAK,
     MatchConfig,
@@ -43,12 +48,15 @@ from glossary_matching import (
     NO_STRICT_SCOPE,
     ScopedMatcher,
     allowlist_path_for,
+    build_term_pattern,
     is_gender_entry_type,
     legacy_text_contains_term,
     match_term,
     normalize_override_terms,
     parse_strict_scope,
     prepare_source_text,
+    term_script,
+    term_variants,
 )
 from glossary_usage import (
     _output_contains_term_prepared,
@@ -794,13 +802,18 @@ def compress_glossary(
     )
     match_token = _ACTIVE_MATCH_CONTEXT.set(ctx)
     try:
-        return _compress_glossary_impl(
+        result = _compress_glossary_impl(
             glossary_content,
             source_text,
             glossary_format=glossary_format,
             glossary_path=glossary_path,
             chapter_ref=chapter_ref,
         )
+        if source_text and not ctx.keep_all:
+            result = drop_covered_names(
+                [result], source_text, glossary_paths=[glossary_path], settings=settings,
+            )[0]
+        return result
     except GlossaryCompressionCancelled:
         # The request this was for is being aborted. "" is what compression
         # returns for "no matching entries", which every caller already
@@ -1345,6 +1358,197 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
         return filtered_list
     
     return json_data
+
+
+# ─── Names that only appear inside longer names ──────────────────────────────
+
+_NO_GENDER_HINT = frozenset({"", "unknown", "n/a", "na", "none", "-"})
+
+
+def _compressed_rows(text):
+    """``(key, raw_name, translated_name, gender)`` of every entry of one compressed glossary.
+
+    The key is the line number, or the JSON key / list index. Free text has no
+    known raw-name column and yields nothing.
+    """
+    if isinstance(text, (dict, list)):
+        container = text.get("entries", text) if isinstance(text, dict) else text
+        items = container.items() if isinstance(container, dict) else enumerate(container)
+        rows = []
+        for key, value in items:
+            if key == "metadata" or not isinstance(value, (dict, str)):
+                continue
+            if isinstance(value, str):
+                if isinstance(container, dict):
+                    rows.append((key, str(key), value, ""))
+                continue
+            raw = value.get("raw_name") or value.get("original_name") or value.get("original") or (
+                key if isinstance(container, dict) else "")
+            translated = (value.get("translated_name") or value.get("translation")
+                          or value.get("translated") or value.get("name") or "")
+            rows.append((key, str(raw), str(translated), str(value.get("gender") or "")))
+        return rows
+    if not isinstance(text, str) or not text.strip():
+        return []
+    lines = text.split("\n")
+    if any(line.strip().startswith("===") or line.strip().lower().startswith("glossary columns:")
+           for line in lines):
+        rows = []
+        for index, line in enumerate(lines):
+            if line.strip().startswith("* "):
+                raw, translated, gender = _token_entry_identity(line)
+                rows.append((index, raw, translated, gender))
+        return rows
+    header = [part.strip().lower() for part in lines[0].split(_gsep(lines[0]))]
+    if "raw_name" not in header and GLOSSARY_SEP not in text:
+        return []
+    raw_idx = header.index("raw_name") if "raw_name" in header else 1
+    translated_idx = header.index("translated_name") if "translated_name" in header else 2
+    gender_idx = header.index("gender") if "gender" in header else 3
+    sep = _gsep("\n".join(lines[:5]))
+    rows = []
+    for index, line in enumerate(lines):
+        parts = [part.strip() for part in line.split(sep)]
+        if len(parts) < 3 or (index == 0 and "raw_name" in header):
+            continue
+        rows.append((index, parts[raw_idx] if len(parts) > raw_idx else "",
+                     parts[translated_idx] if len(parts) > translated_idx else "",
+                     parts[gender_idx] if len(parts) > gender_idx else ""))
+    return rows
+
+
+def _without_rows(text, dropped):
+    """One compressed glossary without the rows whose keys are in `dropped`."""
+    if isinstance(text, list):
+        return [entry for index, entry in enumerate(text) if index not in dropped]
+    if isinstance(text, dict):
+        if "entries" in text:
+            result = text.copy()
+            result["entries"] = {k: v for k, v in text["entries"].items() if k not in dropped}
+            return result
+        return {k: v for k, v in text.items() if k not in dropped}
+    kept = [line for index, line in enumerate(text.split("\n")) if index not in dropped]
+    result = []
+    for index, line in enumerate(kept):
+        if line.strip().startswith("==="):
+            # a section that lost its last entry loses its header too
+            following = next((l.strip() for l in kept[index + 1:] if l.strip()), "")
+            if not following.startswith("* "):
+                continue
+        result.append(line)
+    return "\n".join(result)
+
+
+def _name_spans(name, norm, despaced, offsets, cfg):
+    """``(start, end)`` in the normalized text of every appearance of the whole name.
+
+    The forms are the matcher's own whole-term forms (width / case, spacing,
+    minus an honorific); a part of a name is not an appearance of it.
+    """
+    spans = set()
+
+    def find_all(hay, variant, mapping=None):
+        if not variant or variant not in hay:
+            return
+        plain = term_script(variant) in _CJK_SCRIPTS
+        pattern = None if plain else build_term_pattern(variant)
+        start = 0
+        while True:
+            if plain:
+                index = hay.find(variant, start)
+            else:
+                found = pattern.search(hay, start)
+                index = found.start() if found else -1
+            if index < 0:
+                return
+            end = index + len(variant)
+            spans.add((index, end) if mapping is None else (mapping[index], mapping[end - 1] + 1))
+            start = index + 1
+
+    for variant, tier in term_variants(name, cfg):
+        if tier < TIER_HONORIFIC or (tier == TIER_EXACT and cfg.nfkc):
+            continue
+        find_all(norm, variant)
+        if tier == TIER_DESPACED:
+            find_all(despaced, variant, offsets)
+    return spans
+
+
+def drop_covered_names(texts, source_text, glossary_paths=None, settings=None):
+    """Leave out a short name that this chapter only has as a piece of longer sent names.
+
+    ``texts`` are the compressed glossaries of ONE request (book glossary,
+    extension, unified glossary), so the longer name may come from any of
+    them. 利奥 = Leo is dropped when every 利奥 in the text lies inside
+    埃利奥特 = Elliot and that row is being sent; one 利奥 standing on its own
+    keeps it. Overlapping longer names all count. A row whose gender would be
+    lost (no longer row around it carries one) stays, and so does a name on
+    the glossary's always-keep list.
+
+    Part of Precise Term Matching: with it off, or while only logging the
+    differences, the texts are returned as they are.
+    """
+    texts = list(texts)
+    paths = list(glossary_paths or ())
+    token = _ACTIVE_GLOSSARY_SETTINGS.set(settings)
+    try:
+        if not source_text or _match_engine() != "new":
+            return texts
+        cfg = MatchConfig.from_getter(_setting)
+        consider_translated = _consider_translated_column_enabled()
+        rows = []
+        for piece, text in enumerate(texts):
+            always_keep = _load_match_allowlist(paths[piece])[0] if piece < len(paths) else frozenset()
+            for key, raw, translated, gender in _compressed_rows(text):
+                rows.append((piece, key, raw, translated, _normal_gender(gender) not in _NO_GENDER_HINT,
+                             raw.strip().casefold() in always_keep))
+        if len(rows) < 2:
+            return texts
+        prepared = prepare_source_text(source_text, cfg)
+        norm = prepared["norm"]
+        offsets = [i for i, ch in enumerate(norm) if not _DESPACE_RE.match(ch)]
+        row_spans = []
+        for _yield_idx, (_piece, _key, raw, translated, _gendered, _pinned) in enumerate(rows):
+            _gil_yield(_yield_idx)
+            spans = _name_spans(raw, norm, prepared["despaced"], offsets, cfg)
+            if consider_translated and translated and translated != raw:
+                spans |= _name_spans(translated, norm, prepared["despaced"], offsets, cfg)
+            row_spans.append(spans)
+
+        def cover_test(indexes):
+            """``covered(span)``: does a strictly longer span of these rows contain it?"""
+            longest = {}
+            for index in indexes:
+                for start, end in row_spans[index]:
+                    if end > longest.get(start, 0):
+                        longest[start] = end
+            starts = sorted(longest)
+            reach, best = [], 0
+            for start in starts:
+                best = max(best, longest[start])
+                reach.append(best)
+
+            def covered(span):
+                start, end = span
+                before = bisect_left(starts, start)
+                return (before > 0 and reach[before - 1] >= end) or longest.get(start, 0) > end
+            return covered
+
+        covered = cover_test(range(len(rows)))
+        covered_by_gender = cover_test([i for i, row in enumerate(rows) if row[4]])
+        dropped = {}
+        for index, (piece, key, _raw, _translated, gendered, pinned) in enumerate(rows):
+            spans = row_spans[index]
+            if pinned or not spans or not all(covered(span) for span in spans):
+                continue
+            if gendered and not any(covered_by_gender(span) for span in spans):
+                continue
+            dropped.setdefault(piece, set()).add(key)
+        for piece, keys in dropped.items():
+            texts[piece] = _without_rows(texts[piece], keys)
+        return texts
+    finally:
+        _ACTIVE_GLOSSARY_SETTINGS.reset(token)
 
 
 # ─── Format-agnostic fallback ────────────────────────────────────────────────

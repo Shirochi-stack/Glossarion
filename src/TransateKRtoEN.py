@@ -24106,6 +24106,7 @@ def build_system_prompt(
             # The book glossary, the extension and the unified glossary are merged into one
             # block (one header, each section once) and appended after the append prompt below.
             glossary_pieces = []
+            glossary_piece_paths = []
             relations_log = relations_field = None
             # Skip appending if compression returned empty (0 matching entries)
             if glossary_text and glossary_text.strip():
@@ -24114,6 +24115,7 @@ def build_system_prompt(
                     glossary_text, actual_glossary_path, chapter_ref=chapter_ref, settings=settings,
                 )
                 glossary_pieces.append(glossary_text)
+                glossary_piece_paths.append(actual_glossary_path)
                 if not glossary_compression_logged:
                     glossary_log_parts.append(f"✅ Glossary appended ({len(glossary_text):,} characters)")
             else:
@@ -24231,6 +24233,7 @@ def build_system_prompt(
                     "", additional_glossary_path, "Glossary Extension",
                     exclude_raw_names=sent_raw_names,
                 ))
+                glossary_piece_paths.append(additional_glossary_path)
                 try:
                     sent_raw_names = sent_raw_names | unified_glossary.glossary_raw_names(
                         additional_glossary_path
@@ -24248,8 +24251,16 @@ def build_system_prompt(
                     max_uncompressed_chars=200_000,
                     exclude_raw_names=sent_raw_names,
                 ))
+                glossary_piece_paths.append(unified_glossary_path)
 
-            from glossary_compressor import merge_glossary_texts
+            from glossary_compressor import drop_covered_names, merge_glossary_texts
+            if compress_glossary_enabled and compression_source_text and len(glossary_pieces) > 1:
+                # A short name that is only there inside a longer name another of these
+                # glossaries sends (compress_glossary checked each glossary on its own).
+                glossary_pieces = drop_covered_names(
+                    glossary_pieces, compression_source_text,
+                    glossary_paths=glossary_piece_paths, settings=settings,
+                )
             if relations_field:
                 # The book glossary's header gained the relations column; the
                 # extension / unified glossary still share it.
