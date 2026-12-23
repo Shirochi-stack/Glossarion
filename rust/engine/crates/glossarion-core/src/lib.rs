@@ -31,6 +31,7 @@ pub mod pdf_writer;
 pub mod profiles;
 pub mod progress;
 pub mod py_text;
+pub mod relations_layout;
 pub mod relations_settings;
 pub mod relations_tracking;
 pub mod relations_view;

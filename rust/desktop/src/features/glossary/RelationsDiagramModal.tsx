@@ -44,6 +44,7 @@ export function RelationsDiagramModal({ api, bookRef, onClose }: { api: Api; boo
 
   // the newest request wins: the slider asks faster than a big book answers
   const asked = useRef(0);
+  const loadedUnlisted = useRef(false);
   const load = useCallback(async (): Promise<RelationsGraph | null> => {
     const mine = (asked.current += 1);
     try {
@@ -51,6 +52,7 @@ export function RelationsDiagramModal({ api, bookRef, onClose }: { api: Api; boo
         folder: bookRef, window: windowId, chapter, show_unlisted: showUnlisted, show_former: showFormer,
       });
       if (mine !== asked.current) return null;
+      loadedUnlisted.current = showUnlisted;
       setGraph(next);
       setError("");
       return next;
@@ -494,13 +496,16 @@ export function RelationsDiagramModal({ api, bookRef, onClose }: { api: Api; boo
               <div className="min-w-0 flex-1">
                 <RelationsCanvas
                   ref={canvas}
+                  api={api}
                   graph={graph}
+                  unlisted={loadedUnlisted.current}
                   focus={focus}
                   selected={selected}
                   onSelect={select}
                   onNodeMenu={nodeMenu}
                   onEdgeMenu={edgeMenu}
                   onEdgeOpen={(e) => void editRelation(e.a, e.b)}
+                  onError={(e) => setNotice(errorText(e))}
                 />
               </div>
               <aside className="w-[340px] shrink-0 overflow-y-auto border-l border-hairline bg-card p-4 text-[12.5px] leading-relaxed text-fg">

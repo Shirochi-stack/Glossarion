@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Api, RelationsGraph, RelationsHistory } from "../../lib/api";
+import type { Api, RelationsArrangement, RelationsGraph, RelationsHistory } from "../../lib/api";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
 
 const name = (id: string, label: string, listed = true) => ({ id, raw_name: id, label, listed });
@@ -35,9 +35,15 @@ const history: RelationsHistory = {
   }],
 };
 
+type LayoutBody = Parameters<Api["relationsLayout"]>[0];
+
 function mount(over: Partial<RelationsGraph> = {}) {
   const api = {
-    relationsGraph: vi.fn(async () => ({ ...graph, ...over })),
+    relationsGraph: vi.fn(async (): Promise<RelationsGraph> => ({ ...graph, ...over })),
+    // the names in a row, further down with a focus
+    relationsLayout: vi.fn(async ({ names, lines, focus }: LayoutBody): Promise<RelationsArrangement> => ({
+      positions: names.map((_, i) => [200 * i, focus === null ? 0 : 500]), spots: lines.map(() => 0.5), capped: false,
+    })),
     relationsHistory: vi.fn(async () => history),
     relationsLabels: vi.fn(async () => ({ ab: "Rival", ba: "" })),
     relationsStamp: vi.fn(async () => ({ stamp: "1" })),
@@ -48,6 +54,8 @@ function mount(over: Partial<RelationsGraph> = {}) {
   return api;
 }
 const node = (id: string) => document.querySelector(`[data-node="${id}"]`)!;
+const top = (id: string) => node(id).querySelector("rect")!.getAttribute("y");
+const drawn = () => waitFor(() => expect(node("하린")).toBeTruthy());
 const lastEdit = (api: ReturnType<typeof mount>) => (api.relationsEdit.mock.calls as unknown[][]).at(-1)?.[0];
 
 afterEach(cleanup);
@@ -70,7 +78,8 @@ describe("Relations & Gender Tracker window", () => {
 
   it("shows a clicked name's gender, descriptions, other names and relations", async () => {
     mount();
-    await screen.findByText(/^2 characters, 1 relations ·/);
+    expect(await screen.findByText(/^2 characters, 1 relations ·/)).toBeTruthy();
+    await drawn();
     fireEvent.click(node("하린"));
     const panel = within(screen.getByRole("complementary"));
     expect(await panel.findByText("Harin (하린)")).toBeTruthy();
@@ -85,7 +94,7 @@ describe("Relations & Gender Tracker window", () => {
 
   it("adds a relation from a name's menu", async () => {
     const api = mount();
-    await screen.findByText(/^2 characters/);
+    await drawn();
     fireEvent.contextMenu(node("하린"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Add relation…" }));
     const dialog = within(screen.getByRole("dialog", { name: "Add relation" }));
@@ -101,7 +110,7 @@ describe("Relations & Gender Tracker window", () => {
 
   it("asks before a cleared side of a relation is deleted, and leaves the other side out", async () => {
     const api = mount();
-    await screen.findByText(/^2 characters/);
+    await drawn();
     fireEvent.doubleClick(document.querySelector("[data-edge]")!);
     const dialog = within(await screen.findByRole("dialog", { name: "Edit relation" }));
     fireEvent.change(dialog.getByLabelText("What Doyun is to Harin:"), { target: { value: "" } });
@@ -115,7 +124,7 @@ describe("Relations & Gender Tracker window", () => {
 
   it("links two names as one character, with the main name picked in the menu", async () => {
     const api = mount();
-    await screen.findByText(/^2 characters/);
+    await drawn();
     fireEvent.contextMenu(document.querySelector("[data-edge]")!);
     fireEvent.click(screen.getByRole("menuitem", { name: "Mark as same character (main name: Doyun)" }));
     await waitFor(() => expect(lastEdit(api)).toMatchObject({ op: "same_character", raw_name: "도윤", other: "하린", linked: true }));
@@ -123,7 +132,7 @@ describe("Relations & Gender Tracker window", () => {
 
   it("sets a gender for one chapter or for all", async () => {
     const api = mount();
-    await screen.findByText(/^2 characters/);
+    await drawn();
     fireEvent.contextMenu(node("하린"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Set gender…" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Set gender" }));
@@ -134,11 +143,43 @@ describe("Relations & Gender Tracker window", () => {
 
   it("hides a name and takes it back with Ctrl+Z", async () => {
     const api = mount({ undo: "hide 1 name(s)" });
-    await screen.findByText(/^2 characters/);
+    await drawn();
     fireEvent.contextMenu(node("도윤"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Hide from view" }));
     await waitFor(() => expect(lastEdit(api)).toMatchObject({ op: "set_view", what: "hide 1 name(s)", hidden: ["도윤"] }));
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
     expect(await screen.findByText("Undone: hide 1 name(s)")).toBeTruthy();
+  });
+
+  it("keeps every name in its place after an edit, and arranges them for another Focus once", async () => {
+    const api = mount();
+    await drawn();
+    const before = top("하린");
+    const edited = { ...graph, stamp: "2", arrange: { ...graph.arrange, edges: [{ a: "하린", b: "도윤", text: "Sworn Rival" }] } };
+    api.relationsGraph.mockResolvedValue(edited);
+    fireEvent.click(screen.getByLabelText("Show former relations"));
+    await waitFor(() => expect(api.relationsGraph).toHaveBeenCalledTimes(2));
+    expect(api.relationsLayout).toHaveBeenCalledTimes(1);
+
+    const pick = async (name: string) => {
+      fireEvent.click(screen.getByRole("button", { name: "Focus" }));
+      fireEvent.click(await screen.findByRole("option", { name }));
+    };
+    await pick("Doyun (도윤)");
+    await waitFor(() => expect(top("하린")).not.toBe(before));
+    expect(api.relationsLayout).toHaveBeenLastCalledWith(expect.objectContaining({ focus: 1 }));
+    await pick("All characters");
+    await waitFor(() => expect(top("하린")).toBe(before));
+    expect(api.relationsLayout).toHaveBeenCalledTimes(2);
+  });
+
+  it("arranges the names again when one came", async () => {
+    const api = mount();
+    await drawn();
+    const more = [...NAMES, name("민서", "Minseo")];
+    api.relationsGraph.mockResolvedValue({ ...graph, stamp: "2", arrange: { ...graph.arrange, nodes: more.map(({ id, label }) => ({ id, label })) } });
+    fireEvent.click(screen.getByLabelText("Show former relations"));
+    await waitFor(() => expect(api.relationsLayout).toHaveBeenCalledTimes(2));
+    expect(node("하린")).toBeTruthy();
   });
 });

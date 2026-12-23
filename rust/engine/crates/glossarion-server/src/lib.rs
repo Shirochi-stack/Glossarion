@@ -5,6 +5,7 @@ mod glossary_files_routes;
 mod interactive_images_routes;
 mod parity;
 mod payload_images;
+mod relations_layout_route;
 mod relations_view;
 mod runtime_deps;
 mod sdlxliff_review;
@@ -364,6 +365,7 @@ pub fn build_router(state: AppState) -> Router {
     let router = runtime_deps::attach(router);
     // The Interactive Images editors (references, prompts, styles)
     let router = interactive_images_routes::attach(router);
+    let router = relations_layout_route::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)

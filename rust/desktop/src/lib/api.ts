@@ -545,6 +545,14 @@ export interface RelationsEdge {
   main: string | null;
 }
 
+/** Where the names stand and where along its line each label has room, in the order asked. */
+export interface RelationsArrangement {
+  positions: [number, number][];
+  spots: (number | null)[];
+  /** Too many lines to make room for every label: only those of the Focus character have a spot. */
+  capped: boolean;
+}
+
 /** The Relations & Gender Tracker window at a chapter (`/api/relations/graph`). */
 export interface RelationsGraph {
   found: boolean;
@@ -1764,6 +1772,12 @@ export class Api {
   /** `window` names the open window: its Undo list is its own. */
   relationsGraph = (body: { folder: string; window: string; chapter: number | null; show_unlisted: boolean; show_former: boolean }) =>
     this.relations<RelationsGraph>("graph", body);
+  /** Every name's box, and every line's two names (their places in `names`) and label. */
+  relationsLayout = (body: {
+    names: [string, [number, number]][];
+    lines: [number, number, [number, number] | null][];
+    focus: number | null;
+  }) => this.relations<RelationsArrangement>("layout", body);
   relationsHistory = (body: { folder: string; raw_name: string; chapter: number | null }) =>
     this.relations<RelationsHistory>("history", body);
   /** What b is to a, and what a is to b. */
