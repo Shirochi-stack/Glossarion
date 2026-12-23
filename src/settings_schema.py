@@ -348,7 +348,7 @@ SECTION_PATTERNS = (
     (r"_dialog_(size|pos)$|^(main_)?window_(size|pos)$|_tree_heights$|_column_order$", "internal.state"),
     (r"^(_|config_version$|migrated_|.*_migrated$|.*_migration_done$|.*_dialog_shown$)", "internal.state"),
     (r"^(use_)?(multi_api|fallback|glossary|glossary_refinement|metadata|qa_scan|rolling_summary|"
-     r"truncation_retry|ai_truncation_detection|inpainter|tts|vision_ocr)_keys$|^use_main_key_fallback$|"
+     r"truncation_retry|ai_truncation_detection|inpainter|tts)_keys$|^use_main_key_fallback$|"
      r"^fallback_key_shuffle$|^force_key_rotation$|^rotation_frequency$", "keys.pools"),
     (r"^review_", "tools.review"),
     (r"^async_", "tools.async"),
