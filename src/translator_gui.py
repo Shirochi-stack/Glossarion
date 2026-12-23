@@ -169,6 +169,7 @@ if __name__ == '__main__':
 import sys
 import os
 from subtitle_processor import SUBTITLE_EXTENSIONS, SUBTITLE_FILE_PATTERNS
+from video_subtitle_job import AUDIO_FILE_PATTERNS, MEDIA_EXTENSIONS, VIDEO_FILE_PATTERNS
 import tempfile
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
@@ -11194,7 +11195,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             paths = []
             supported_extensions = {'.epub', '.zip', '.cbz', '.pdf', '.txt', '.json', '.sdlxliff', *SUBTITLE_EXTENSIONS,
                                     '.html', '.htm', '.xhtml', '.csv', '.md', '.png', '.jpg', '.jpeg', '.gif',
-                                    '.bmp', '.webp', '.mp4'}
+                                    '.bmp', '.webp', *MEDIA_EXTENSIONS}
             for url in urls:
                 local = url.toLocalFile()
                 if not local:
@@ -26914,7 +26915,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             '.epub', '.zip', '.cbz', '.pdf', '.txt', '.json', '.csv', '.md',
             '.html', '.htm', '.xhtml',
             '.sdlxliff', *SUBTITLE_EXTENSIONS, '.png', '.jpg', '.jpeg', '.gif',
-            '.bmp', '.webp', '.mp4',
+            '.bmp', '.webp', *MEDIA_EXTENSIONS,
         }
         for url in urls:
             local = url.toLocalFile()
@@ -27483,7 +27484,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
     def browse_files(self):
         """Select one or more files - automatically handles single/multiple selection"""
         file_filter = (
-            f"Supported files (*.epub *.zip *.cbz *.pdf *.html *.htm *.xhtml *.txt *.json *.csv *.md *.sdlxliff {SUBTITLE_FILE_PATTERNS} *.png *.jpg *.jpeg *.gif *.bmp *.webp *.mp4 *.exe);;"
+            f"Supported files (*.epub *.zip *.cbz *.pdf *.html *.htm *.xhtml *.txt *.json *.csv *.md *.sdlxliff {SUBTITLE_FILE_PATTERNS} *.png *.jpg *.jpeg *.gif *.bmp *.webp {VIDEO_FILE_PATTERNS} {AUDIO_FILE_PATTERNS} *.exe);;"
             "EPUB/ZIP/CBZ (*.epub *.zip *.cbz);;"
             "EPUB files (*.epub);;"
             "ZIP files (*.zip);;"
@@ -27501,7 +27502,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
             "GIF files (*.gif);;"
             "BMP files (*.bmp);;"
             "WebP files (*.webp);;"
-            "Video files (*.mp4);;"
+            f"Video files ({VIDEO_FILE_PATTERNS});;"
+            f"Audio files ({AUDIO_FILE_PATTERNS});;"
             "RPG Maker Game (*.exe);;"
             "All files (*.*)"
         )
@@ -27523,7 +27525,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
         )
         if folder_path:
             # Find all supported files in the folder
-            supported_extensions = {'.epub', '.zip', '.cbz', '.pdf', '.html', '.htm', '.xhtml', '.txt', '.json', '.csv', '.md', '.sdlxliff', *SUBTITLE_EXTENSIONS, '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.mp4', '.exe'}
+            supported_extensions = {'.epub', '.zip', '.cbz', '.pdf', '.html', '.htm', '.xhtml', '.txt', '.json', '.csv', '.md', '.sdlxliff', *SUBTITLE_EXTENSIONS, '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', *MEDIA_EXTENSIONS, '.exe'}
             files = []
             
             # Recursively find files if deep scan is enabled
@@ -27547,7 +27549,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 self.append_log(f"📁 Found {len(files)} supported files in: {os.path.basename(folder_path)}")
             else:
                 QMessageBox.warning(self, "No Files Found", 
-                                     f"No supported files found in:\n{folder_path}\n\nSupported formats: EPUB, HTML, HTM, XHTML, SDLXLIFF, SRT, ASS, SSA, VTT, SBV, LRC, TXT, MD, PNG, JPG, JPEG, GIF, BMP, WebP, MP4")
+                                     f"No supported files found in:\n{folder_path}\n\nSupported formats: EPUB, HTML, HTM, XHTML, SDLXLIFF, SRT, ASS, SSA, VTT, SBV, LRC, TXT, MD, PNG, JPG, JPEG, GIF, BMP, WebP, video and audio files")
 
     def clear_file_selection(self):
         """Clear all selected files"""

@@ -27,6 +27,15 @@ pub struct BookRecord {
     pub updated_at: i64,
 }
 
+/// One output language of a video is a book of its own (its batches), `<video's book id>::<language tag>`. The library
+/// lists only the video.
+pub const LANGUAGE_BOOK_MARK: &str = "::";
+
+/// `(the video's book id, the language's tag)` when `book_id` is one output language of a video.
+pub fn language_book_parts(book_id: &str) -> Option<(&str, &str)> {
+    book_id.split_once(LANGUAGE_BOOK_MARK)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobLogEntry {
     pub id: i64,
@@ -521,6 +530,7 @@ impl Db {
                        cover_href, accent, total_chapters, completed_chapters, status,
                        created_at, updated_at
                 FROM books
+                WHERE instr(id, '::') = 0
                 ORDER BY updated_at DESC
                 "#,
             )?;
@@ -603,7 +613,19 @@ impl Db {
         })
     }
 
+    /// The language books of a video.
+    pub fn language_books(&self, id: &str) -> Result<Vec<String>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT id FROM books WHERE substr(id, 1, length(?1) + 2) = ?1 || '::'")?;
+            let ids = stmt.query_map(params![id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        })
+    }
+
     pub fn delete_book(&self, id: &str) -> Result<bool> {
+        for language in self.language_books(id)? {
+            self.delete_book(&language)?;
+        }
         self.with_conn(|c| {
             let n = c.execute("DELETE FROM books WHERE id = ?1", params![id])?;
             let _ = c.execute("DELETE FROM chapters WHERE book_id = ?1", params![id]);

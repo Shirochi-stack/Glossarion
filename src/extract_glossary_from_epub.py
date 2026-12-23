@@ -9917,6 +9917,10 @@ def main(log_callback=None, stop_callback=None):
     
     _prime_glossary_source_script_from_chapters(chapters_to_process)
 
+    # An expired browser sign-in shows here, before the chapters are queued behind their send delays.
+    if chapters_to_process and hasattr(client, 'check_sign_in') and not client.check_sign_in(context='glossary'):
+        return
+
     # Get chunk timeout (respect RETRY_TIMEOUT toggle)
     retry_timeout_enabled = os.getenv("RETRY_TIMEOUT", "0") == "1"
     chunk_timeout = int(os.getenv("CHUNK_TIMEOUT", "1800")) if retry_timeout_enabled else None

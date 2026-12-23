@@ -92,6 +92,7 @@ from run_env import RunEnvMixin
 from settings_rules import delay_log_value
 from stop_control import clear_client_cancellation, make_run_id, prepare_glossary_stop_file, reset_stop_env
 from title_tag_translation import DEFAULT_IMAGE_ONLY_TITLE_TAG_SYSTEM_PROMPT
+from video_subtitle_job import MEDIA_EXTENSIONS, VideoSubtitleMixin
 
 __all__ = [
     "GlossaryPipelineMixin",
@@ -128,7 +129,7 @@ UNSHARED_UI_REQUESTS = {
 #: extension is checked for EPUB content by ``_windows_supported_input_path``.
 SUPPORTED_INPUT_EXTENSIONS = frozenset({
     '.epub', '.zip', '.cbz', '.pdf', '.html', '.htm', '.xhtml', '.txt', '.json', '.csv', '.md',
-    '.sdlxliff', '.xliff', *SUBTITLE_EXTENSIONS, *IMAGE_ATTACHMENT_EXTENSIONS, '.mp4', '.exe',
+    '.sdlxliff', '.xliff', *SUBTITLE_EXTENSIONS, *IMAGE_ATTACHMENT_EXTENSIONS, *MEDIA_EXTENSIONS, '.exe',
 })
 
 
@@ -3248,12 +3249,13 @@ Important rules:
         return copied
 
 
-class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJobMixin):
+class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJobMixin, VideoSubtitleMixin):
     """The translation run (set-up, worker, run_translation_direct) and QA-failure /
     multipass refinement planning (moved verbatim; see the module docstring).
 
-    The image / video, generative-only and RPG Maker runners ``run_translation_direct``
-    dispatches to come from ``ImageJobMixin`` / ``RpgMakerJobMixin`` (U7)."""
+    The image, generative-only and RPG Maker runners ``run_translation_direct`` dispatches to
+    come from ``ImageJobMixin`` / ``RpgMakerJobMixin`` (U7), the video and audio one from
+    ``VideoSubtitleMixin``."""
 
     def _clear_automatic_glossary_for_non_epub_selection(self, input_paths):
         """Drop a stale auto-selected glossary when switching away from EPUB input."""
@@ -3994,7 +3996,11 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 self._resolve_zip_inputs_for_translation()
                 if self.stop_requested:
                     return False
-            
+
+            # Videos and audio files: their subtitles (or their speech) take their place for this run
+            if not getattr(self, '_metadata_only_run', False) and not self._prepare_video_inputs():
+                return False
+
             # Check for large EPUBs and set optimization parameters
             epub_files = (
                 []
@@ -4454,6 +4460,7 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
             self._metadata_worker_processes = set()
             os.environ.pop('METADATA_ONLY', None)
 
+            self._restore_video_inputs()
             self._clear_translation_run_overrides()
             self._single_qa_resolution_request = None
             # Reset stop flags ONCE, at the true end of the (possibly
@@ -4675,6 +4682,9 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
             total_files = len(self.selected_files)
             successful = 0
             failed = 0
+            if self._video_sources is not None:  # videos that could not be read or transcribed
+                failed = self._video_inputs_failed
+                total_files += failed
 
             # Honor OUTPUT_DIRECTORY override globally for this run
             try:
@@ -4698,9 +4708,7 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 return self._run_parallel_metadata_files(self.selected_files)
             
             # Check if we're processing multiple images - if so, create a combined output folder
-            image_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)
-            video_extensions = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}
-            media_extensions = image_extensions | video_extensions
+            media_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)
             image_files = [f for f in self.selected_files if os.path.splitext(f)[1].lower() in media_extensions]
             
             combined_image_output_dir = None
@@ -4804,8 +4812,14 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 ext = os.path.splitext(file_path)[1].lower()
                 
                 try:
-                    if ext in media_extensions:
-                        # Process as image/video with combined output directory if applicable
+                    if self._video_source_info(file_path):
+                        # A video or audio file: one subtitle run per language, then the output
+                        if self._process_video_source(file_path):
+                            successful += 1
+                        else:
+                            failed += 1
+                    elif ext in media_extensions:
+                        # Process as image with combined output directory if applicable
                         if self._process_image_file(file_path, combined_image_output_dir):
                             successful += 1
                         else:

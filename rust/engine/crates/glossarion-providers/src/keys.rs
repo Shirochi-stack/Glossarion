@@ -19,6 +19,10 @@ pub enum KeyContext {
     TruncationRetry,
     /// Image gen / edit requests (manga cleaning through an image-edit model, image output).
     Inpainter,
+    /// Speech to timed subtitles (transcription.rs).
+    Transcription,
+    /// The pictures of a video's subtitles (subtitle_ocr.rs).
+    SubtitleOcr,
     Fallback,
 }
 
@@ -35,6 +39,8 @@ impl KeyContext {
             Self::RollingSummary => "rolling_summary",
             Self::TruncationRetry => "truncation_retry",
             Self::Inpainter => "inpainter",
+            Self::Transcription => "transcription",
+            Self::SubtitleOcr => "subtitle_ocr",
             Self::Fallback => "fallback",
         }
     }
@@ -51,6 +57,8 @@ impl KeyContext {
             Self::RollingSummary => "rolling_summary",
             Self::TruncationRetry => "truncation_retry",
             Self::Inpainter => "inpainter",
+            Self::Transcription => "transcription",
+            Self::SubtitleOcr => "qa_scan",
             Self::Fallback => "fallback",
         }
     }
@@ -282,6 +290,14 @@ impl KeyRotator {
         self.inner
             .lock()
             .map(|guard| matches!(Self::scan(&guard, context, exclude_ids), Scan::Ready { .. }))
+            .unwrap_or(false)
+    }
+
+    /// Whether a key outside `exclude_ids` can be handed out now or after its cooldown.
+    pub fn has_usable(&self, context: Option<KeyContext>, exclude_ids: &HashSet<i64>) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| !matches!(Self::scan(&guard, context, exclude_ids), Scan::Empty))
             .unwrap_or(false)
     }
 

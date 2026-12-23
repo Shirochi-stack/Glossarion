@@ -1009,6 +1009,7 @@ dependencies = [
  "glossarion-providers",
  "glossarion-qa",
  "glossarion-translator",
+ "image",
  "rand 0.9.5",
  "regex",
  "reqwest",

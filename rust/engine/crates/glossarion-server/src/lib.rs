@@ -9,6 +9,7 @@ mod relations_view;
 mod runtime_deps;
 mod sdlxliff_review;
 mod sdlxliff_text;
+mod video_routes;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -364,6 +365,7 @@ pub fn build_router(state: AppState) -> Router {
     let router = runtime_deps::attach(router);
     // The Interactive Images editors (references, prompts, styles)
     let router = interactive_images_routes::attach(router);
+    let router = video_routes::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)
@@ -1781,7 +1783,7 @@ fn make_chapter_row(
 /// The extensions Glossarion's Select Folder picks up (`browse_folder`).
 const FOLDER_IMPORT_EXTENSIONS: &[&str] = &[
     "epub", "zip", "cbz", "pdf", "html", "htm", "xhtml", "txt", "json", "csv", "md", "sdlxliff",
-    "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp4", "exe",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "exe",
 ];
 
 /// The supported files of a dropped / picked folder, sorted: its own files, or with `deep_scan` ("include
@@ -1791,6 +1793,7 @@ fn folder_import_files(dir: &Path, deep_scan: bool) -> Vec<String> {
         let ext = glossarion_core::book_formats::ext_of(p);
         FOLDER_IMPORT_EXTENSIONS.contains(&ext.as_str())
             || glossarion_core::subtitle_formats::SUBTITLE_EXTENSIONS.contains(&ext.as_str())
+            || glossarion_translator::video_job::is_media(p)
     }
     fn walk(dir: &Path, deep: bool, out: &mut Vec<String>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -1863,12 +1866,12 @@ async fn import_library(
         }
     }
 
-    // Picture and video files (single image / .mp4 input, PySide6's image job): one file is a book of
+    // Picture files (single image input, PySide6's image job): one file is a book of
     // its own; several picked together are one book named after their folder, as PySide6 runs them
     // into one combined output folder (with an `images/` subfolder for covers and skipped pictures).
     let (media_paths, all_paths): (Vec<String>, Vec<String>) = all_paths.into_iter().partition(|p| {
         let p = Path::new(p);
-        p.is_file() && glossarion_translator::image_job::is_media_path(p)
+        p.is_file() && glossarion_translator::image_job::is_image_path(p)
     });
     let media_files: Vec<std::path::PathBuf> = media_paths.iter().map(std::path::PathBuf::from).collect();
     if let Some(plan) = glossarion_translator::image_job::plan_import(&media_files) {
@@ -2081,6 +2084,38 @@ async fn import_library(
                 }
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
+        } else if glossarion_translator::video_job::is_media(p) {
+            // A video or audio file: its subtitles or its speech are translated (`video_job.rs`)
+            if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
+                selected_path = Some(existing.source_path);
+                skipped.push(raw_path);
+                continue;
+            }
+            let out_folder = extras::output_folder_for(&st, p);
+            let row = glossarion_translator::video_job::import_row(&Uuid::new_v4().to_string(), p);
+            let record = BookRecord {
+                id: row.book_id.clone(),
+                title: row.title.clone(),
+                translated_title: None,
+                author: String::new(),
+                source_path: raw_path.clone(),
+                output_folder: out_folder.to_string_lossy().to_string(),
+                cover_href: None,
+                accent: "#f59e0b".into(),
+                total_chapters: 1,
+                completed_chapters: 0,
+                status: "ready".into(),
+                created_at: now,
+                updated_at: now,
+            };
+            if let Err(e) = st.db.upsert_book(&record) {
+                errors.push(e.to_string());
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&out_folder);
+            let _ = st.progress.upsert_chapter(&row);
+            selected_path = Some(raw_path.clone());
+            imported.push(raw_path);
         } else if ext == "pdf" {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
                 selected_path = Some(existing.source_path);
@@ -3759,6 +3794,11 @@ async fn reset_progress(
     }
     let mut reset = 0usize;
     let mut deleted_files = 0usize;
+    let video = video_routes::is_video(&st, &book);
+    if video {
+        // its row is the finished output: its languages are translated again
+        let _ = st.jobs.retranslate_video(&book.id, None);
+    }
     let reset_all = body.keys.is_empty();
     let reset_meta = reset_all || body.keys.iter().any(|k| k == "metadata.json");
     if reset_meta {
@@ -3776,7 +3816,7 @@ async fn reset_progress(
         .into_iter()
         .filter(|k| k != "metadata.json")
         .collect();
-    if !ch_keys.is_empty() || reset_all {
+    if !video && (!ch_keys.is_empty() || reset_all) {
         let (ch_reset, ch_deleted) = st
             .progress
             .reset_chapters_and_files_detailed(
@@ -3788,6 +3828,7 @@ async fn reset_progress(
             .unwrap_or((0, 0));
         reset += ch_reset;
         deleted_files += ch_deleted;
+        let _ = st.jobs.language_batches_reset(&book.id);
     }
     match st.progress.list_chapters(&book.id) {
         Ok((summary, chapters)) => {
@@ -3943,7 +3984,9 @@ async fn submit_job(
                 .submit_refinement_job(target, mode, chapter_keys, force)
         }
         "retranslate" => {
-            if let Ok(Some(book)) = st.db.get_book(&target) {
+            if let Some(job) = video_routes::retranslate_picked(&st, &target, chapter_keys.as_deref()) {
+                job
+            } else if let Ok(Some(book)) = st.db.get_book(&target) {
                 let keys_to_reset = if let Some(ref k) = chapter_keys {
                     k.clone()
                 } else {
@@ -4584,7 +4627,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pools["pools"].as_array().unwrap().len(), 12);
+        assert_eq!(pools["pools"].as_array().unwrap().len(), 13);
 
         let qa: serde_json::Value = client
             .get(format!("{base}/api/qa/chapters"))
@@ -4620,6 +4663,47 @@ mod tests {
             .unwrap();
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_transcription_pool_gets_its_local_entry_and_a_remembered_gpu_answer() {
+        use glossarion_providers::download_confirm as confirm;
+        let tmp = tempfile::tempdir().unwrap();
+        let token = "tok".to_string();
+        let (addr, server_task) =
+            start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone()).await.expect("start_server");
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: Value| {
+            let request = client.post(format!("{base}{path}")).bearer_auth(&token).json(&body);
+            async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        for _ in 0..2 {
+            let view = post("/api/keys/pools/transcription/local-entry", json!({})).await;
+            let pool = view["pools"].as_array().unwrap().iter().find(|p| p["id"] == "transcription").unwrap();
+            assert_eq!((pool["enabled"].clone(), pool["entries"].as_array().unwrap().len()), (json!(true), 1));
+            assert_eq!(pool["entries"][0]["model"], glossarion_translator::transcription::LOCAL_MODEL);
+        }
+        // the key test is a chat request: these keys are not sent one
+        let tested = post("/api/keys/test", json!({"pool_id": "transcription", "index": 0})).await;
+        assert!(tested["ok"] == false && tested["message"].as_str().unwrap().contains("audio request"));
+
+        let choice = |id: &str| confirm::Choice { id: id.into(), label: id.into() };
+        let choices = vec![choice("gpu"), choice("cpu"), choice("api")];
+        let asked = tokio::spawn(async move { confirm::ask_choice("GPU?", "text", choices, "remember").await });
+        let id = loop {
+            if let Some(q) = confirm::pending().into_iter().find(|q| q.title == "GPU?") {
+                break q.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let answered = post("/api/download-confirm/answer", json!({"id": id, "choice": "cpu", "remember": true})).await;
+        assert_eq!(answered, json!({"ok": true, "saved": {"transcription_local_device": "cpu"}}));
+        assert_eq!(asked.await.unwrap(), "cpu");
+        let config: Value =
+            client.get(format!("{base}/api/config")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(config["config"]["transcription_local_device"], "cpu");
         server_task.abort();
     }
 

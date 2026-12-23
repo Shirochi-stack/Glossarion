@@ -6760,8 +6760,6 @@ class ProgressManager:
                 if (
                     status_l
                     in ("completed", "completed_empty", "completed_image_only")
-                    and final_subtitle
-                    and os.path.isfile(final_subtitle)
                     and not hash_matches
                 ):
                     return True, None, None
@@ -29156,6 +29154,12 @@ def main(log_callback=None, stop_callback=None):
                 "❌ Translation force-stopped during chunk preflight."
             )
         return
+
+    # An expired browser sign-in shows here, before the chapters are queued behind their send delays.
+    # (Audio output reads the chapters aloud: another model.)
+    if (total_chunks_needed > 0 and config.OUTPUT_MODE != "audio" and hasattr(client, 'check_sign_in')
+            and not client.check_sign_in(context="refinement" if config.OUTPUT_MODE == "refinement" else None)):
+        return False
             
     # Print range skip summary if any chapters were skipped
     if hasattr(config, '_range_skipped_chapters') and config._range_skipped_chapters:

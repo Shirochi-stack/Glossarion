@@ -110,6 +110,18 @@ app_files = [
     ('chrome_for_testing.py', '.'),
     ('tts_reasoning.py', '.'),
     ('verified_download.py', '.'),
+    ('ffmpeg_deps.py', '.'),
+    ('video_media.py', '.'),
+    ('whisper_on_device.py', '.'),
+    ('transcription_core.py', '.'),
+    ('subtitle_settings.py', '.'),
+    ('subtitle_ocr.py', '.'),
+    ('ppocr_engine.py', '.'),
+    ('manga_models.py', '.'),
+    ('subtitle_style.py', '.'),
+    ('subtitle_style_dialog.py', '.'),
+    ('video_subtitle_job.py', '.'),
+    ('video_subtitle_dialogs.py', '.'),
     ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
     
@@ -453,6 +465,18 @@ app_modules = [
     'chrome_for_testing',
     'tts_reasoning',
     'verified_download',
+    'ffmpeg_deps',
+    'video_media',
+    'whisper_on_device',
+    'transcription_core',
+    'subtitle_settings',
+    'subtitle_ocr',
+    'ppocr_engine',
+    'manga_models',
+    'subtitle_style',
+    'subtitle_style_dialog',
+    'video_subtitle_job',
+    'video_subtitle_dialogs',
     'gguf_shards',
     'google_free_translate',
     'chapter_splitter',
@@ -1300,6 +1324,7 @@ hiddenimports = list(set(hiddenimports))
 hiddenimports.append('websocket')
 
 excludes = [
+    'av', 'av.*',  # PyAV: only the phone app uses it (desktop runs the ffmpeg program)
     # POE (no longer needed; imports guarded by try/except)
     'poe_api_wrapper', 'poe_api_wrapper.*',
     'ballyregan', 'ballyregan.*',

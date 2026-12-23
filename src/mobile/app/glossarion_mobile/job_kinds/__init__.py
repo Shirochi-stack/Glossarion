@@ -172,6 +172,11 @@ def compiled_outputs(folders: Iterable[Optional[str]]) -> list:
     for folder in folders:
         if not folder or not os.path.isdir(folder):
             continue
+        if os.path.isfile(os.path.join(folder, "video_job.json")):  # a video or audio input
+            from video_subtitle_job import result_files
+
+            found += [path for path in result_files(folder) if path not in found]
+            continue
         try:
             names = sorted(os.listdir(folder))
         except OSError:

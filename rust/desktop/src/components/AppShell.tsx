@@ -11,6 +11,7 @@ import { CommandPalette } from "../features/command-palette/CommandPalette";
 import { DependencyWelcome } from "../features/deps/DependencyWelcome";
 import { GlossaryNamesDialogHost } from "../features/glossary-names/GlossaryNameCheck";
 import { DownloadConfirm } from "../features/deps/DownloadConfirm";
+import { VideoQuestions } from "../features/video/VideoQuestions";
 import { EpubStudioWorkspace } from "../features/epub-studio/EpubStudioWorkspace";
 import { GlossaryWorkspace } from "../features/glossary/GlossaryWorkspace";
 import { LibraryWorkspace } from "../features/library/LibraryWorkspace";
@@ -151,6 +152,7 @@ export function AppShell() {
         />
         <CommandPalette />
         <DependencyWelcome />
+        <VideoQuestions />
         <DownloadConfirm />
       </>
     );
@@ -267,6 +269,7 @@ export function AppShell() {
 
       <CommandPalette />
       <DependencyWelcome />
+      <VideoQuestions />
       <DownloadConfirm />
       <GlossaryNamesDialogHost />
     </div>

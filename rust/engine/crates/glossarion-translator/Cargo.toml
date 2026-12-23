@@ -33,7 +33,7 @@ libloading = "0.8"
 md-5 = "0.10"
 rand.workspace = true
 regex.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
 # FxHashMap: the map type tiktoken-rs's CoreBPE::new takes (tables load from downloaded files)
 rustc-hash = "1.1"
 # FFT for Advanced Watermark Removal (watermark.rs: numpy.fft in image_translator.py)

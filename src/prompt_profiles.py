@@ -83,6 +83,7 @@ FALLBACK_PROTECTED_PROFILES = frozenset({
     "Japanese_html2text",
     "Chinese_html2text",
     "Subtitle Translation",
+    "Transcription",
 })
 
 #: Name pattern of new empty profiles (TranslatorGUI._quick_new_profile, the prefill dialog).

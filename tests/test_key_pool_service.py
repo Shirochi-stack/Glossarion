@@ -89,11 +89,12 @@ def test_imports_without_qt_and_parses_as_python_310():
     assert data.count(b"\r\n") in (0, data.count(b"\n")), "mixed line endings"
 
 
-def test_pool_specs_cover_all_eleven_pools():
+def test_pool_specs_cover_every_pool():
     from key_contexts import POOL_CONTEXTS
 
     assert kps.POOL_IDS == ('main', 'fallback', 'glossary', 'glossary_refinement', 'qa_scan', 'metadata',
-                            'ai_truncation_detection', 'rolling_summary', 'truncation_retry', 'inpainter', 'tts')
+                            'ai_truncation_detection', 'rolling_summary', 'truncation_retry', 'inpainter', 'tts',
+                            'transcription')
     assert set(kps.POOL_IDS) == set(POOL_CONTEXTS)
     for pool, spec in kps.POOL_SPECS.items():
         for field in ('title', 'label', 'config_key', 'toggle_key', 'description', 'use_envs', 'keys_envs'):
@@ -266,7 +267,7 @@ def test_build_test_request_variants():
     # dedicated pools set the endpoint attributes even with the endpoint toggle off (desktop behaviour)
     assert [a for step in dedicated['steps'] for a in step['attrs']] == [
         ('current_key_azure_endpoint', 'https://e'), ('current_key_azure_api_version', 'v')]
-    for pool in ('tts', 'inpainter'):
+    for pool in ('tts', 'inpainter', 'transcription'):
         req = kps.build_test_request({'api_key': 'k', 'model': 'm'}, pool, timeout=5)
         assert not req['testable'] and req['reason']
     assert kps.build_test_request({'api_key': 'k', 'model': 'm'}, 'main', timeout=1, api_key='o', model='p')[
@@ -333,7 +334,7 @@ def test_run_key_test_timeout_and_untestable_pools(monkeypatch):
     assert time.monotonic() - started < 0.9  # the hung probe is left on its daemon thread
     assert result == {'ok': False, 'status': 'timeout', 'message': 'Timed out (0.1s)', 'last_test_result': 'timeout'}
     assert _ProbeClient.instances[0]._cancelled is True and _ProbeClient.instances[0].closed and resets == [1]
-    for pool in ('tts', 'inpainter'):
+    for pool in ('tts', 'inpainter', 'transcription'):
         res = kps.run_key_test({'api_key': 'k', 'model': 'm'}, pool, client_cls=_ProbeClient)
         assert res['ok'] is None and res['status'] == 'untestable' and res['message']
 
@@ -414,6 +415,19 @@ def load_modules():
         else:
             os.environ["GLOSSARION_HEADLESS_KEY_MANAGER"] = saved
     assert legacy.HAS_GUI == live.HAS_GUI
+    # approved 2026-12-22: the Transcription pool, last of the dedicated pools; the Vision Keys description also names
+    # picture subtitles
+    legacy_specs = legacy.MultiAPIKeyDialog._dedicated_pool_specs
+
+    def approved_specs(self):
+        specs = legacy_specs(self)
+        text = specs['qa_scan']['description']
+        specs['qa_scan']['description'] = text.replace("vision OCR and image scan calls.",
+                                                       "vision OCR, image scan calls and picture subtitles.")
+        assert specs['qa_scan']['description'] != text
+        return {**specs, 'transcription': kps.dedicated_pool_specs()['transcription']}
+
+    legacy.MultiAPIKeyDialog._dedicated_pool_specs = approved_specs
     return legacy, live
 
 
@@ -1346,7 +1360,7 @@ def _every_pool_config():
 
 def test_desktop_export_import_every_pool_round_trips(tmp_path, monkeypatch):
     """A user's export had no glossary keys ("its like the only one that isnt in the json"): the
-    desktop export now writes all eleven pools, and its import restores them all."""
+    desktop export now writes all twelve pools, and its import restores them all."""
     pytest.importorskip("PySide6")
     import multi_api_key_manager as mkm
 

@@ -23,6 +23,8 @@ behaviour of authgpt's U1 code:
 * :func:`make_mobile_loopback_server` / :func:`send_page_quietly` - Glossarion
   Mobile's callback listeners (a thread per connection, a read timeout) and
   callback answers that tolerate a browser tab closed in the meantime;
+* :class:`SharedSignIn` / :func:`sign_in_scope` - the sign-in a running job waits for:
+  one for all its workers, ended at once by Stop, announced in the run log;
 * :func:`default_token_dir` - ``~/.glossarion``, or ``GLOSSARION_TOKEN_DIR``;
 * :func:`is_mobile`.
 
@@ -32,15 +34,17 @@ paths are unchanged.
 
 Stdlib only (``token_encryption`` is imported lazily); Python 3.10; no Qt.
 """
+import contextlib
 import logging
 import os
 import socket
 import sys
 import threading
 import time
+import weakref
 from html import escape as _html_escape
 from http.server import HTTPServer, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs
 
 logger = logging.getLogger(__name__)
@@ -50,8 +54,13 @@ __all__ = [
     "Completion",
     "LoopbackOAuthSession",
     "PendingOAuthMixin",
+    "SharedSignIn",
+    "SignInCancelled",
+    "SignInFailed",
     "default_token_dir",
     "finish_completion",
+    "forget_sign_in_failures",
+    "in_shared_sign_in",
     "is_mobile",
     "make_ipv6_loopback_server",
     "make_mobile_loopback_server",
@@ -63,11 +72,28 @@ __all__ = [
     "resolve_completion",
     "send_page_quietly",
     "session_of",
+    "sign_in_scope",
+    "sign_in_stop_check",
+    "sign_in_stopped",
+    "wait_for_browser",
 ]
 
 PENDING_OAUTH_MAX_AGE_SECONDS = 3600  # saved PKCE/state for the paste fallback
 #: Glossarion Mobile listeners: seconds a connection may take to send its request line.
 MOBILE_REQUEST_TIMEOUT = 15.0
+#: Seconds a loopback listener may take to notice close(): a stopped sign-in frees its port this soon.
+LISTENER_POLL_SECONDS = 0.1
+#: Seconds between two checks of Stop while a run waits for a sign-in.
+SIGN_IN_POLL_SECONDS = 0.1
+#: How long a stopped run waits for its cancelled sign-in to free the callback port.
+SIGN_IN_CLOSE_SECONDS = 1.0
+#: Seconds between the "still waiting" lines of a sign-in.
+SIGN_IN_NOTE_SECONDS = 60.0
+#: Seconds between two looks for a login saved by another sign-in (the app's own login button).
+SIGNED_IN_LOOK_SECONDS = 1.0
+#: A failed sign-in answers the later requests of its run at once. This long after the last of them the
+#: browser may open again: a run id outlives its run (a chat, an API key test).
+SIGN_IN_FAILURE_SECONDS = 120.0
 
 
 # ===========================================================================
@@ -453,7 +479,7 @@ class LoopbackOAuthSession:
 
     def _serve(self, server: HTTPServer) -> None:
         try:
-            server.serve_forever()
+            server.serve_forever(poll_interval=LISTENER_POLL_SECONDS)
         finally:
             with self._lock:
                 self._serving -= 1
@@ -572,6 +598,310 @@ def finish_completion(completion: Completion, tokens: Dict) -> Dict:
     if completion.session is not None and not completion.use_loopback:
         completion.session.close()
     return tokens
+
+
+# ===========================================================================
+# The sign-in a running job waits for
+# ===========================================================================
+
+class SignInCancelled(RuntimeError):
+    """Stop ended the wait for a sign-in (or for a token refresh)."""
+
+
+class SignInFailed(RuntimeError):
+    """The browser sign-in failed or timed out. Final for the run: a retry would only ask again."""
+
+
+#: ``should_stop`` / ``log``: the waiting request's (:func:`sign_in_scope`); ``attempt``: set on the
+#: thread that runs a shared sign-in, whose cancel :func:`sign_in_stopped` reports.
+_sign_in_local = threading.local()
+_shared_sign_ins: "weakref.WeakSet[SharedSignIn]" = weakref.WeakSet()
+
+
+def _run_stop_flags() -> bool:
+    """The process-wide Stop flags, for callers without a :func:`sign_in_scope`."""
+    return os.environ.get("TRANSLATION_CANCELLED") == "1" or os.environ.get("GRACEFUL_STOP") == "1"
+
+
+def _later_run_stop() -> Callable[[], bool]:
+    """:func:`_run_stop_flags`, without a Stop that came before now: its flags stay set until the next run
+    starts, and polling the models or the Google projects in between must still renew an expired token."""
+    earlier = [_run_stop_flags()]
+
+    def check() -> bool:
+        stopped = _run_stop_flags()
+        earlier[0] = earlier[0] and stopped
+        return stopped and not earlier[0]
+
+    return check
+
+
+@contextlib.contextmanager
+def sign_in_scope(should_stop: Optional[Callable[[], bool]] = None, log: Optional[Callable[[str], None]] = None):
+    """Sign-ins this thread waits for inside the block check *should_stop* and report to *log*."""
+    previous = (getattr(_sign_in_local, "should_stop", None), getattr(_sign_in_local, "log", None))
+    _sign_in_local.should_stop, _sign_in_local.log = should_stop, log
+    try:
+        yield
+    finally:
+        _sign_in_local.should_stop, _sign_in_local.log = previous
+
+
+def in_shared_sign_in() -> bool:
+    """Whether this thread runs a sign-in that a run's requests wait for (:class:`SharedSignIn`)."""
+    return getattr(_sign_in_local, "attempt", None) is not None
+
+
+def sign_in_stopped(cancel_event: Optional[threading.Event] = None, cancelled_before: bool = False) -> bool:
+    """For a sign-in flow: whether the run that asked for it was stopped.
+
+    A sign-in the user started from a login button belongs to no run: only a provider
+    *cancel_event* set after it began (it was not set yet: *cancelled_before*) ends that one,
+    never the Stop flags of an earlier run.
+    """
+    attempt = getattr(_sign_in_local, "attempt", None)
+    if attempt is not None:
+        return attempt.stopped()
+    return cancel_event is not None and cancel_event.is_set() and not cancelled_before
+
+
+def sign_in_stop_check() -> Callable[[], bool]:
+    """:func:`sign_in_stopped` of this thread's sign-in, callable from the threads that sign-in starts."""
+    attempt = getattr(_sign_in_local, "attempt", None)
+    return attempt.stopped if attempt is not None else sign_in_stopped
+
+
+def wait_for_browser(session: Any, timeout: float) -> bool:
+    """``session.wait(timeout)`` of a browser sign-in, ended with :class:`SignInCancelled` by a stopped run."""
+    if not in_shared_sign_in():
+        return session.wait(timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if session.wait(max(0.0, min(SIGN_IN_POLL_SECONDS, remaining))):
+            return True
+        if sign_in_stopped():
+            raise SignInCancelled("Sign-in cancelled.")
+        if remaining <= 0:
+            return False
+
+
+def forget_sign_in_failures() -> None:
+    """A new run (or an API key test) starts: its first request may open the browser again."""
+    for shared in list(_shared_sign_ins):
+        shared.forget_failure()
+
+
+class _Attempt:
+    """One refresh or browser sign-in and the requests waiting for it."""
+
+    def __init__(self):
+        self.waiters = 0
+        self.cancel = threading.Event()
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: Optional[BaseException] = None
+        self.should_stop: Optional[Callable[[], bool]] = None  # only when it runs on the caller's thread
+        self.checks: list = []  # a sign-in's waiting requests' Stop checks
+        self.signed_in: Optional[Callable[[], Any]] = None  # the login another sign-in saved, if any
+        self.saved: Any = None  # what it returned: the answer of this sign-in then
+        self._next_look = 0.0
+
+    def stopped(self) -> bool:
+        """Every request waiting for it was stopped; true before they noticed it themselves, so a sign-in
+        that gets a lock or a download just then goes no further. True too when the account was signed in
+        another way meanwhile (the app's login button): the browser is not needed any more."""
+        if self.cancel.is_set() or (self.should_stop is not None and self.should_stop()):
+            return True
+        checks = list(self.checks)
+        if checks and all(check() for check in checks):
+            return True
+        now = time.monotonic()
+        if self.signed_in is not None and now >= self._next_look:
+            self._next_look = now + SIGNED_IN_LOOK_SECONDS
+            self.saved = self.signed_in()
+            if self.saved:
+                self.cancel.set()
+                return True
+        return False
+
+
+class SharedSignIn:
+    """The sign-in of one account (token store, browser profile, proxy login) for all its requests.
+
+    A run's workers used to queue on the store's lock while the first one waited minutes for the
+    browser: Stop reached none of them, and each then opened a browser of its own. Here the work runs
+    on a thread of its own and every request only waits for it, checking Stop:
+
+    * :meth:`refresh` - one token refresh at a time. A stopped request leaves it at once; the refresh
+      itself finishes and saves, so a rotated refresh token is never lost;
+    * :meth:`sign_in` - one browser sign-in for everybody. It ends when the last waiting request was
+      stopped, and a failure answers every other request of the run (:class:`SignInFailed`).
+    """
+
+    def __init__(self, label: str, wait_seconds: float = 300, account_id: Optional[int] = None):
+        self.label = label
+        self.account_id = int(account_id or 0)
+        self.wait_seconds = float(wait_seconds)
+        self._lock = threading.Lock()
+        self._attempts: Dict[str, _Attempt] = {}
+        self._failure: Optional[Tuple[str, float, str]] = None  # run id, last use, message
+        self._signed_in_at: Optional[float] = None
+        _shared_sign_ins.add(self)
+
+    # -- the run's failed sign-in ----------------------------------------
+
+    def forget_failure(self) -> None:
+        with self._lock:
+            self._failure = None
+
+    def record_failure(self, message: Any) -> None:
+        """A sign-in of this run failed (for a route that runs its own sign-in window)."""
+        with self._lock:
+            self._record_failure(message)
+
+    def _record_failure(self, message: Any) -> None:
+        self._failure = (os.environ.get("GLOSSARION_RUN_ID", ""), time.monotonic(), str(message))
+
+    def raise_if_failed(self) -> None:
+        """:class:`SignInFailed` when this run's sign-in already failed."""
+        with self._lock:
+            self._raise_if_failed()
+
+    def _raise_if_failed(self) -> None:
+        if self._failure is None:
+            return
+        run_id, used_at, message = self._failure
+        now = time.monotonic()
+        if run_id != os.environ.get("GLOSSARION_RUN_ID", "") or now - used_at > SIGN_IN_FAILURE_SECONDS:
+            self._failure = None
+            return
+        self._failure = (run_id, now, message)
+        raise SignInFailed(message)
+
+    # -- shared work -----------------------------------------------------
+
+    def refresh(self, work: Callable[[], Any]) -> Any:
+        """The result of *work* (a token refresh), shared with every request asking for it now."""
+        return self._share("refresh", work)
+
+    def sign_in(self, work: Callable[[], Any], reason: str = "there is no saved sign-in",
+                since: Optional[float] = None, signed_in: Optional[Callable[[], Any]] = None) -> Any:
+        """The result of *work*, the browser sign-in; *reason* tells the user why it is needed.
+
+        *signed_in* returns the credential of a login saved in the meantime (the app's own login button,
+        a pasted redirect), else None: it ends the wait for the browser and is the result then.
+
+        *since* (``time.monotonic()``): a sign-in that succeeded after that moment is enough (None is
+        returned without a new one), for a request whose credential was refused in the meantime.
+        """
+        minutes = max(1, round(self.wait_seconds / 60))
+        account = f" for account #{self.account_id}" if self.account_id else ""
+        # Glossarion Mobile recognises "<label>: sign-in needed" (services.jobs.SIGN_IN_PROVIDER_MARKERS)
+        announce = (f"🔐 {self.label}: sign-in needed{account}: {reason}. A browser window is opening, sign in "
+                    f"there. The run waits up to {minutes} minutes for it; press Stop to cancel.")
+        return self._share("sign-in", work, announce=announce, since=since, signed_in=signed_in)
+
+    def _share(self, kind: str, work: Callable[[], Any], announce: str = "", since: Optional[float] = None,
+               signed_in: Optional[Callable[[], Any]] = None) -> Any:
+        should_stop = (getattr(_sign_in_local, "should_stop", None)
+                       or (_run_stop_flags if announce else _later_run_stop()))
+        log = getattr(_sign_in_local, "log", None) or print
+        attempt = None
+        while attempt is None:
+            if should_stop():
+                raise SignInCancelled(f"{self.label}: sign-in cancelled")
+            mine = False
+            with self._lock:
+                if announce:
+                    if since is not None and self._signed_in_at is not None and self._signed_in_at >= since:
+                        return None
+                    self._raise_if_failed()
+                current = self._attempts.get(kind)
+                if current is None:
+                    attempt = self._attempts[kind] = _Attempt()
+                    attempt.signed_in = signed_in
+                    mine = True
+                elif not current.cancel.is_set():
+                    attempt = current
+                if attempt is not None:
+                    attempt.waiters += 1
+                    if announce:
+                        attempt.checks.append(should_stop)
+            if attempt is None:  # a stopped run's sign-in is still closing its listener
+                current.done.wait(SIGN_IN_POLL_SECONDS)
+        try:
+            if mine:
+                if announce:
+                    log(announce)
+                self._start(kind, attempt, work, should_stop)
+            self._wait(attempt, should_stop, log if mine and announce else None)
+        except SignInCancelled:
+            if mine and announce:
+                log(f"⏹️ {self.label}: sign-in cancelled.")
+            raise
+        finally:
+            with self._lock:
+                attempt.waiters -= 1
+                abandoned = bool(announce) and attempt.waiters <= 0 and not attempt.done.is_set()
+                if abandoned:
+                    attempt.cancel.set()
+                if announce:
+                    attempt.checks.remove(should_stop)
+            if abandoned:
+                attempt.done.wait(SIGN_IN_CLOSE_SECONDS)
+        if attempt.error is not None:
+            if should_stop():  # Stop closed the listener under the flow
+                raise SignInCancelled(f"{self.label}: sign-in cancelled") from attempt.error
+            if mine and announce:
+                log(f"❌ {self.label}: sign-in failed: {attempt.error}")
+            raise (SignInFailed if announce else RuntimeError)(str(attempt.error)) from attempt.error
+        if mine and announce:
+            log(f"✅ {self.label}: signed in, the run continues.")
+        return attempt.result
+
+    def _wait(self, attempt: _Attempt, should_stop: Callable[[], bool], log: Optional[Callable[[str], None]]) -> None:
+        started = time.monotonic()
+        next_note = SIGN_IN_NOTE_SECONDS
+        while not attempt.done.wait(SIGN_IN_POLL_SECONDS):
+            if should_stop():
+                raise SignInCancelled(f"{self.label}: sign-in cancelled")
+            waited = time.monotonic() - started
+            if log is not None and waited >= next_note:
+                next_note += SIGN_IN_NOTE_SECONDS
+                left = max(1, round((self.wait_seconds - waited) / 60))
+                log(f"⏳ {self.label}: still waiting for the browser sign-in ({left} min left; Stop cancels it).")
+
+    def _start(self, kind: str, attempt: _Attempt, work: Callable[[], Any], should_stop: Callable[[], bool]) -> None:
+        thread = threading.Thread(
+            target=self._run, args=(kind, attempt, work), daemon=True, name=f"{self.label} {kind}"
+        )
+        try:
+            thread.start()
+        except RuntimeError:  # no daemon threads here (a mobile instance's own interpreter)
+            attempt.should_stop = should_stop
+            self._run(kind, attempt, work)
+
+    def _run(self, kind: str, attempt: _Attempt, work: Callable[[], Any]) -> None:
+        _sign_in_local.attempt = attempt
+        try:
+            attempt.result = work()
+        except BaseException as exc:
+            attempt.error = exc
+        finally:
+            _sign_in_local.attempt = None
+        if attempt.error is not None and attempt.saved:
+            attempt.result, attempt.error = attempt.saved, None
+        with self._lock:
+            if attempt.error is None:
+                if attempt.result:
+                    self._failure = None
+                if kind == "sign-in":
+                    self._signed_in_at = time.monotonic()
+            elif kind == "sign-in" and not attempt.stopped():
+                self._record_failure(attempt.error)
+            self._attempts.pop(kind, None)
+        attempt.done.set()
 
 
 # ===========================================================================

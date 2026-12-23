@@ -141,6 +141,8 @@ from reasoning_compatibility import (
 import json
 from request_parameters import normalize_request_parameters
 import requests
+import oauth_session
+import request_schedule
 from key_contexts import key_enabled_for_context, route_key_context, current_key_context
 from instance_plan import current_instance as _current_instance
 from instance_plan import key_scope as _key_scope, scope_keys as _scope_keys, scoped_env as _scoped_env
@@ -1138,6 +1140,7 @@ _IN_MEMORY_POOL_KEYS = {
     'truncation_retry': '_in_memory_truncation_retry_keys',
     'inpainter': '_in_memory_inpainter_keys',
     'tts': '_in_memory_tts_keys',
+    'transcription': '_in_memory_transcription_keys',
 }
 
 
@@ -1804,7 +1807,7 @@ try:
     from glm_proxy import reset_cancel as _authza_reset_cancel
     from glm_proxy import capture_cancel_generation as _authza_capture_cancel_generation
     from glm_proxy import is_cancel_generation_cancelled as _authza_generation_cancelled
-    from glm_proxy import open_login as _authza_open_login
+    from glm_proxy import renew_login as _authza_renew_login
     from glm_proxy import claim_free_plan as _authza_claim_free_plan
     from glm_proxy import uses_general_api as _authza_uses_general_api
     from glm_proxy import ensure_proxy_running as _authza_ensure_running
@@ -1817,7 +1820,7 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
     _authza_reset_cancel = None
     _authza_capture_cancel_generation = None
     _authza_generation_cancelled = None
-    _authza_open_login = None
+    _authza_renew_login = None
     _authza_claim_free_plan = None
     _authza_uses_general_api = None
     _authza_ensure_running = None
@@ -4883,7 +4886,7 @@ class UnifiedClient:
         """Validate/decrypt a key list and load it into one dedicated APIKeyPool.
 
         Shared by dedicated pools whose keys use the standard key shape
-        (Image gen/edit, Audio / TTS).
+        (Image gen/edit, Audio / TTS, Transcription).
         """
         keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with getattr(cls, lock_attr):
@@ -5002,33 +5005,106 @@ class UnifiedClient:
             logged_attr='_tts_pool_logged',
         )
 
-    def _resolve_tts_key_pool(self):
-        """Return (pool, key_data_list) when the Audio / TTS pool applies, else (None, None)."""
-        if _key_pool_env('USE_TTS_KEYS', '0') != '1':
+    def _resolve_audio_key_pool(self, name, label, empty_message):
+        """Return (pool, key_data_list) when the ``name`` ('tts' / 'transcription') pool applies, else (None, None)."""
+        env = name.upper()
+        if _key_pool_env(f'USE_{env}_KEYS', '0') != '1':
             return None, None
         cls = self.__class__
-        pool = cls._tts_key_pool
+        pool = getattr(cls, f'_{name}_key_pool')
         if not pool or not getattr(pool, 'keys', []):
-            keys_json = _key_pool_env('TTS_API_KEYS', '[]')
+            keys_json = _key_pool_env(f'{env}_API_KEYS', '[]')
             if keys_json and keys_json != '[]':
                 try:
                     keys_list = json.loads(keys_json)
                     if keys_list:
-                        cls.set_in_memory_tts_keys(keys_list)
-                        pool = cls._tts_key_pool
+                        getattr(cls, f'set_in_memory_{name}_keys')(keys_list)
+                        pool = getattr(cls, f'_{name}_key_pool')
                 except Exception:
                     pass
         if not (pool and any(getattr(k, 'enabled', True) for k in getattr(pool, 'keys', []) or [])):
-            raise UnifiedClientError(
-                "Audio / TTS key pool is enabled for this context but has no enabled keys; refusing fallback to another pool",
-                error_type="no_keys",
-            )
-        with cls._in_memory_tts_keys_lock:
-            key_data_list = cls._in_memory_tts_keys or []
-        if not getattr(cls, '_tts_pool_logged', False):
-            print(f"[TTS KEYS] Using Audio / TTS key pool ({len(pool.keys)} keys)")
-            cls._tts_pool_logged = True
+            raise UnifiedClientError(empty_message, error_type="no_keys")
+        with getattr(cls, f'_in_memory_{name}_keys_lock'):
+            key_data_list = getattr(cls, f'_in_memory_{name}_keys') or []
+        if not getattr(cls, f'_{name}_pool_logged', False):
+            print(f"[{env} KEYS] Using {label} key pool ({len(pool.keys)} keys)")
+            setattr(cls, f'_{name}_pool_logged', True)
         return pool, key_data_list
+
+    def _resolve_tts_key_pool(self):
+        """Return (pool, key_data_list) when the Audio / TTS pool applies, else (None, None)."""
+        return self._resolve_audio_key_pool(
+            'tts', 'Audio / TTS',
+            "Audio / TTS key pool is enabled for this context but has no enabled keys; refusing fallback to another pool")
+
+    # Transcription dedicated key pool (requests with context "transcription"). A run uses one side of it:
+    # "local" (koboldpull/ entries), "api" (the others) or None (all): set_transcription_backend.
+    _transcription_key_pool: Optional[APIKeyPool] = None
+    _transcription_pool_lock = threading.Lock()
+    _in_memory_transcription_keys = None
+    _in_memory_transcription_keys_lock = RLock()
+    _transcription_backend = None
+    _all_transcription_keys = None
+
+    @classmethod
+    def set_in_memory_transcription_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Configure Transcription key mode without storing the full key list in environment variables."""
+        import transcription_core
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
+        with cls._in_memory_transcription_keys_lock:
+            cls._all_transcription_keys = keys_list
+            keys_list = transcription_core.entries_for(keys_list, cls._transcription_backend)
+            cls._in_memory_transcription_keys = keys_list
+            with cls._transcription_pool_lock:
+                cls._transcription_key_pool = None
+            if not keys_list:
+                return False
+            try:
+                return bool(cls.setup_transcription_key_pool(
+                    keys_list, force_rotation=force_rotation, rotation_frequency=rotation_frequency))
+            except Exception as e:
+                cls._last_transcription_pool_setup_status = f"error: {e}"
+                print(f"🔑 Transcription key pool setup failed: {e}")
+                return False
+
+    @classmethod
+    def clear_in_memory_transcription_keys(cls):
+        """Clear in-memory Transcription key configuration."""
+        with cls._in_memory_transcription_keys_lock:
+            cls._in_memory_transcription_keys = cls._all_transcription_keys = None
+        with cls._transcription_pool_lock:
+            cls._transcription_key_pool = None
+
+    @classmethod
+    def set_transcription_backend(cls, backend=None):
+        """Use only the pool's local entries (``"local"``), only its API entries (``"api"``), or all (None)."""
+        with cls._in_memory_transcription_keys_lock:
+            if backend == cls._transcription_backend:
+                return
+            cls._transcription_backend = backend
+            if cls._all_transcription_keys:
+                cls.set_in_memory_transcription_keys(cls._all_transcription_keys)
+
+    @classmethod
+    def setup_transcription_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Setup the shared Transcription API key pool."""
+        return cls._setup_named_dedicated_key_pool(
+            keys_list,
+            pool_attr='_transcription_key_pool',
+            lock_attr='_transcription_pool_lock',
+            label='Transcription key pool',
+            status_attr='_last_transcription_pool_setup_status',
+            logged_attr='_transcription_pool_logged',
+        )
+
+    def _resolve_transcription_key_pool(self):
+        """Return (pool, key_data_list) when the Transcription pool applies, else (None, None)."""
+        import transcription_core
+        backend = self.__class__._transcription_backend
+        return self._resolve_audio_key_pool(
+            'transcription', 'Transcription',
+            {'api': transcription_core.NO_API_KEYS, 'local': transcription_core.NO_LOCAL}.get(
+                backend, "Transcription Keys is on but has no enabled keys."))
 
     # In-memory truncation-retry key configuration.
     _in_memory_truncation_retry_keys = None
@@ -5503,6 +5579,7 @@ class UnifiedClient:
     @classmethod
     def for_key_test(cls, **kwargs):
         """Create a single-key probe without reloading the shared translation pool."""
+        oauth_session.forget_sign_in_failures()  # the user asks again: the browser may open again
         return cls(**kwargs, _skip_multi_key_setup=True)
 
     def __init__(self, api_key: str, model: str, output_dir: str = "Output", _skip_cancel_reset: bool = False, _skip_multi_key_setup: bool = False):
@@ -6844,6 +6921,151 @@ class UnifiedClient:
             self._handle_rate_limit_for_thread(error_code=None)
         return True
 
+    # -- browser sign-in of the auth routes ------------------------------
+
+    #: route -> (name, hint of a failed sign-in); their token stores open the sign-in themselves
+    _SIGN_IN_ROUTES = {
+        'authgpt': ('AuthGPT', "Make sure you have a ChatGPT Plus/Pro subscription and try again."),
+        'authcd': ('AuthCD', "Make sure you have a Claude Pro/Max subscription and try again."),
+        'authgem-vertex': ('AuthGem-Vertex', "Make sure you have a Google account and try again."),
+        'authgrok': ('AuthGrok', "Sign in to xAI in the browser (Google sign-in is supported) "
+                                 "and make sure the account can use Grok."),
+        'authnan': ('NanoGPT', "Sign in to NanoGPT in the browser and try again."),
+    }
+
+    def _sign_in_route(self, model: str):
+        """(route, account id, token store) of a model whose account signs in through the browser, or
+        None (an API key, an account pool, a web chat that handles its own login)."""
+        match = re.match(r'^(authgpt|authcd|authgem-vertex|authgrok|authnan)(\d{0,4})(?:/|$)', str(model or ''), re.I)
+        if not match:
+            return None
+        route, digits = match.group(1).lower(), match.group(2)
+        if route in ('authgrok', 'authnan') and digits and int(digits) == 0:
+            return None  # the pool of all signed-in accounts never opens a sign-in
+        if route == 'authnan':
+            account_id = int(digits or 0)
+            return (route, account_id, _authnan_auth.get_store(account_id)) if _authnan_auth is not None else None
+        get_store, get_store_by_id, saved_id = {
+            'authgpt': (_authgpt_get_store, _authgpt_get_store_by_id, '_authgpt_account_id'),
+            'authcd': (_authcd_get_store, _authcd_get_store_by_id, '_authcd_account_id'),
+            'authgem-vertex': (_authgem_get_store, _authgem_get_store_by_id, '_authgem_account_id'),
+            'authgrok': (_authgrok_get_store, _authgrok_get_store_by_id, '_authgrok_account_id'),
+        }[route]
+        account_id = int(digits) if digits else (getattr(self, saved_id, None) or 0)
+        if account_id and get_store_by_id is not None:
+            return route, account_id, get_store_by_id(account_id)
+        return (route, 0, get_store()) if get_store is not None else None
+
+    def _sign_in_scope(self):
+        """Sign-ins opened inside this block end with this request: any Stop, its own timeout, a newer run."""
+        return oauth_session.sign_in_scope(lambda: self._should_abort_retry() or self._is_stale_request_run(), print)
+
+    def _may_open_sign_in(self) -> bool:
+        """Whether a route may open its browser sign-in while it sends. Not in a key pool, where another
+        entry can work (:meth:`_ensure_signed_in` decides), nor for a fallback key with others after it."""
+        return not getattr(self, '_multi_key_mode', False) and getattr(self, '_sign_in_allowed', True)
+
+    def _sign_in_error(self, route: str, account_id: Optional[int], exc: Exception) -> UnifiedClientError:
+        """The error of a request whose account has no usable sign-in: final, a retry would only ask again."""
+        name, hint = self._SIGN_IN_ROUTES[route]
+        account = f" (Account #{account_id})" if account_id else ""
+        if isinstance(exc, oauth_session.SignInCancelled) or self._should_abort_retry():
+            return UnifiedClientError(f"{name}{account}: sign-in cancelled, translation stopped by user",
+                                      error_type="cancelled")
+        error = UnifiedClientError(f"{name}{account} authentication failed: {exc}\n{hint}", error_type="auth_error")
+        error.sign_in_failed = True
+        error.sign_in_reported = isinstance(exc, oauth_session.SignInFailed)  # the log already says so
+        return error
+
+    def _missing_sign_in(self, model: str, auto_login: bool) -> Optional[UnifiedClientError]:
+        """None when *model*'s account is signed in (or needs no sign-in), else the request's error."""
+        route = self._sign_in_route(model)
+        if route is None:
+            return None
+        name, account_id, store = route
+        try:
+            store.get_valid_access_token(auto_login=auto_login)
+        except Exception as exc:
+            return self._sign_in_error(name, account_id, exc)
+        return None
+
+    def _ensure_signed_in(self) -> None:
+        """Have this request's account signed in before it is queued and announced as an API call.
+
+        In a key pool an entry without a usable sign-in passes the request to the next one. Only when
+        no entry works the browser sign-in opens, for the first of them: the same account for every
+        request, so all of them wait for one sign-in."""
+        with self._sign_in_scope(), request_schedule.WAITER.other_wait():
+            if not self._multi_key_mode or not self._get_active_key_pool():
+                error = self._missing_sign_in(self._get_active_request_model(), self._may_open_sign_in())
+                if error is not None:
+                    raise error
+                return
+            signed_out = {}  # pool index -> model
+            asked = False
+            while True:
+                model = self._get_active_request_model()
+                error = self._missing_sign_in(model, False)
+                if error is None:
+                    return
+                if error.error_type == "cancelled":
+                    raise error
+                signed_out[self._thread_key_index() or 0] = model
+                if any(i not in signed_out for i in self._available_key_indexes()):
+                    print(f"🔑 {self._get_active_request_key_identifier() or model}: its account is not signed in; "
+                          "using the next key of the pool")
+                    if self._rotate_key_after_server_error(set(signed_out)):
+                        continue
+                    raise error
+                if self._resting_key_indexes(signed_out):
+                    error.error_type = "rate_limit"  # a working entry comes back after its cooldown
+                    raise error
+                if asked:
+                    raise error
+                asked = True
+                error = self._missing_sign_in(signed_out[min(signed_out)], True)
+                if error is not None:
+                    raise error
+                signed_out.clear()
+
+    def _resting_key_indexes(self, excluded) -> List[int]:
+        """Enabled pool keys outside *excluded* that only rest for a while (not muted for the session)."""
+        available = self._available_key_indexes()
+        return [i for i, key in enumerate(self._get_active_key_pool().keys)
+                if i not in excluded and i not in available and key_enabled_for_context(key)
+                and getattr(key, 'cooldown', 60) != float('inf')]
+
+    #: request context -> the switches of the key pools that send it instead of the main keys
+    _CONTEXT_POOL_SWITCHES = {
+        'glossary': ('USE_GLOSSARY_KEYS',),
+        'refinement': ('USE_GLOSSARY_REFINEMENT_KEYS',),
+        'image_scan': ('USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'),
+        'image_translation': ('USE_INPAINTER_KEYS', 'USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'),
+    }
+
+    def check_sign_in(self, log=print, context: Optional[str] = None) -> bool:
+        """At the start of a run, before its work is queued: an account that needs a browser sign-in asks
+        for it now (a key pool only when none of its entries can work). False, with the reason in *log*,
+        when the run cannot send anything."""
+        if any(_key_pool_env(switch, '0') == '1' for switch in self._CONTEXT_POOL_SWITCHES.get(context, ())):
+            return True  # another key pool sends this run's requests
+        pool = self._get_active_key_pool() if self._multi_key_mode else None
+        models = [key.model for key in pool.keys if key_enabled_for_context(key, context)] if pool else [self.model]
+        error = None
+        with self._sign_in_scope():
+            for model in models:
+                error = self._missing_sign_in(model, not pool)
+                if error is None or error.error_type == "cancelled":
+                    break
+            else:
+                if pool and models:
+                    error = self._missing_sign_in(models[0], True)
+        if error is None:
+            return True
+        if error.error_type != "cancelled":
+            log(f"❌ {error}")
+        return False
+
     def _mark_key_success(self):
         """Mark the current key as successful (thread-safe)"""
         # Check both instance and class-level cancellation
@@ -7766,6 +7988,7 @@ class UnifiedClient:
             'manga_ocr',
             'image_ocr',
             'vision_ocr',
+            'subtitle_ocr',
             'image_scan',
             'qa_truncation',
             'truncation',
@@ -8523,7 +8746,7 @@ class UnifiedClient:
         """Send one request through a dedicated pool without mutating this shared client.
 
         ``send_fn(temp_client)`` replaces the chat send for non-chat calls
-        (Audio / TTS) that still need the pool's key selection and rotation.
+        (Audio / TTS, Transcription) that still need the pool's key selection and rotation.
 
         Vision/OCR workers often share a UnifiedClient instance. The older
         dedicated-pool override swapped self.api_key/self.model for the duration
@@ -8539,17 +8762,35 @@ class UnifiedClient:
         self._refresh_rotation_settings_from_environment()
 
         max_attempts = max(1, len(getattr(pool, 'keys', []) or []))
+        # Transcription and subtitle pictures go on to the next entry after any failure (the entries are different
+        # services), as the Rust app does: ``failed`` entries are out for this request; a rate-limited one rests once
+        # and comes back.
+        failover = context in ('transcription', 'subtitle_ocr')
+        failed, rested = set(), set()
+        if context == 'subtitle_ocr':   # entries whose model can't read pictures, or that Settings didn't choose
+            import subtitle_ocr
+            failed.update(subtitle_ocr.unusable_entries(pool.keys, self._subtitle_ocr_model))
+            if len(failed) == len(pool.keys):
+                raise UnifiedClientError(
+                    subtitle_ocr.no_entry_message(self._subtitle_ocr_model) if key_prefix == 'VisionKey'
+                    else subtitle_ocr.vision_refusal(pool.keys[0].model), error_type="no_keys")
+        no_text, unfinished = None, False   # subtitle pictures: an entry saw no text; one did not finish with the picture
+        if failover:
+            max_attempts *= 2
         last_error = None
         for _attempt in range(max_attempts):
             if self._is_stop_requested():
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
             # ⏳ Request Queue: every usable key of this pool in its window -> wait before sending
             self._wait_for_request_queue(pool=pool, request_id=request_id)
+            if failover and not self._wait_for_a_resting_key(pool, failed, label):
+                break
 
             try:
                 key_info = pool.get_key_for_request(
                     force_rotation=getattr(self, '_force_rotation', True),
                     rotation_frequency=getattr(self, '_rotation_frequency', 1),
+                    **({'exclude': failed} if failover else {}),
                 ) if hasattr(pool, 'get_key_for_request') else pool.get_key_for_thread(
                     force_rotation=False,
                     rotation_frequency=getattr(self, '_rotation_frequency', 1),
@@ -8557,6 +8798,8 @@ class UnifiedClient:
             except Exception as exc:
                 raise UnifiedClientError(f"{label} key pool selection failed: {exc}", error_type="no_keys")
             if not key_info:
+                if failover:
+                    continue  # another part has just taken the free key's turn
                 raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
 
             key_entry, key_idx = key_info[0], key_info[1]
@@ -8569,6 +8812,7 @@ class UnifiedClient:
 
             import copy as _copy
             temp = _copy.copy(self)
+            temp._failed_key_indexes = failed
             temp._thread_local = threading.local()
             temp._model_lock = threading.RLock()
             temp._sequential_send_lock = threading.Lock()
@@ -8666,9 +8910,9 @@ class UnifiedClient:
                 if getattr(temp, 'current_key_use_individual_endpoint', False) and getattr(temp, 'current_key_azure_endpoint', None):
                     temp.client_type = 'openai'
                     temp._apply_individual_key_endpoint_if_needed()
-                elif context == 'tts':
-                    # Text-to-speech speaks plain HTTP (_dispatch_tts_request): any voice model id works
-                    # (inworld-tts-2, kokoro, ...), also ones no chat SDK route knows.
+                elif context in ('tts', 'transcription'):
+                    # Speech and transcription speak plain HTTP (_dispatch_tts_request, _dispatch_transcription):
+                    # any model id works (inworld-tts-2, whisper-1, ...), also ones no chat SDK route knows.
                     try:
                         temp._setup_client()
                     except ValueError:
@@ -8693,6 +8937,8 @@ class UnifiedClient:
                         request_id=request_id,
                         image_data=image_data,
                     )
+                    if context == 'subtitle_ocr' and not self._picture_text(result):
+                        no_text = result
                 try:
                     pool.mark_key_success(key_idx)
                 except Exception:
@@ -8708,11 +8954,17 @@ class UnifiedClient:
                     )
                 except Exception:
                     pass
+                if no_text is result:
+                    failed.add(key_idx)   # the next entry looks at the picture too
+                    continue
                 return result
             except Exception as exc:
                 last_error = exc
+                details = getattr(exc, 'details', None)
+                if getattr(exc, 'error_type', None) == 'prohibited_content' or (
+                        isinstance(details, dict) and details.get('unfinished')):
+                    unfinished = True
                 try:
-                    details = getattr(exc, 'details', None)
                     retry_after = details.get('retry_after_seconds') if isinstance(details, dict) else None
                     if self._is_rate_limit_error(exc):
                         retry_after = self._server_retry_after(exc) or retry_after
@@ -8720,7 +8972,20 @@ class UnifiedClient:
                                         cooldown=retry_after)
                 except Exception:
                     pass
-                if not self._is_rate_limit_error(exc):
+                if failover:
+                    error_type = getattr(exc, 'error_type', None)
+                    # "Use an API key instead" starts the request again with the API entries, once
+                    if error_type == 'cancelled' or (
+                            error_type == 'use_api' and self.__class__._transcription_backend != 'api'):
+                        raise
+                    may_rest = self._is_rate_limit_error(exc) if context == 'subtitle_ocr' else (
+                        isinstance(details, dict) and details.get('other_key_free'))
+                    if may_rest and key_idx not in rested:
+                        rested.add(key_idx)
+                    else:
+                        failed.add(key_idx)
+                    print(f"⚠️ {label} with {temp.model} failed: {exc}")
+                elif not self._is_rate_limit_error(exc):
                     raise
             finally:
                 try:
@@ -8728,9 +8993,21 @@ class UnifiedClient:
                 except Exception:
                     pass
 
+        if no_text is not None and not unfinished:
+            return no_text   # every entry that answered saw no text
         if last_error:
             raise last_error
         raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
+
+    def _wait_for_a_resting_key(self, pool, failed, label) -> bool:
+        """Wait until a key of ``pool`` outside ``failed`` (indexes) can be used; False when none is left."""
+        while True:
+            wait = pool.seconds_until_ready(failed)
+            if not wait:
+                return wait is not None
+            print(f"⏳ {label}: every key is resting, waiting {wait:.0f}s")
+            if not self._sleep_with_cancel(wait, 0.1):
+                raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
 
     def activate_refinement_key_pool_for_batch(self):
         """Bind the refinement key pool for a whole batch without per-request override locking."""
@@ -8991,7 +9268,7 @@ class UnifiedClient:
         _vision_parallel_request = (
             context_norm in _vision_parallel_contexts
             and (_key_pool_env('USE_VISION_KEYS', '0') == '1' or _key_pool_env('USE_QA_SCAN_KEYS', '0') == '1')
-        )
+        ) or context_norm == 'subtitle_ocr'   # "Pictures at once" says how many
         _qa_truncation_parallel_request = context_norm == 'qa_truncation'
         _serialize_send = (not batch_mode) and (not _vision_parallel_request) and (not _qa_truncation_parallel_request)
         watchdog_started = False
@@ -9280,8 +9557,15 @@ class UnifiedClient:
                         raise
                     print(f"[ROLLING SUMMARY KEYS] Failed to apply rolling summary key override: {e}")
 
+            # Subtitle pictures while Vision Keys is off: the rotating main keys, each checked and tried like an entry of
+            # that pool
+            if context_norm == 'subtitle_ocr' and not self._vision_keys_on() and self._main_key_pool():
+                return self._send_with_isolated_dedicated_key(
+                    self._main_key_pool(), None, 'Main keys', 'MainKey', messages, temperature, max_tokens,
+                    max_completion_tokens, context, image_data=image_data, request_id=request_id)
+
             # VISION KEY OVERRIDE: shared pool for vision OCR/image scans.
-            _vision_key_contexts = {'truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'image_translation'}
+            _vision_key_contexts = {'truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'subtitle_ocr', 'image_translation'}
             _is_qa_scan_context = context_norm in _vision_key_contexts or (not context and 'truncation' in threading.current_thread().name.lower())
             if not _qa_scan_overridden and _is_qa_scan_context:
                 try:
@@ -10538,7 +10822,7 @@ class UnifiedClient:
             except Exception:
                 _ctx = ''
                 _scope = ''
-            if _ctx not in ('manga_ocr', 'vision_ocr', 'image_ocr', 'image_scan') and _scope not in ('VisionKey', 'ImageGenEditKey'):
+            if _ctx not in ('manga_ocr', 'vision_ocr', 'subtitle_ocr', 'image_ocr', 'image_scan') and _scope not in ('VisionKey', 'ImageGenEditKey'):
                 logger.info("Vertex AI Model Garden will initialize on demand")
         
         elif self.client_type == 'authgpt':
@@ -11022,6 +11306,16 @@ class UnifiedClient:
         if not text.strip():
             raise UnifiedClientError("TTS input text is empty", error_type="validation")
 
+        def synthesize(client, request_id, pool_key_active):
+            return client._dispatch_tts_request(text, output_path, voice, audio_format, request_id,
+                                                pool_key_active=pool_key_active, instructions=instructions)
+
+        return self._run_audio_request("tts", "TTS", os.path.basename(output_path) or "audio", synthesize)
+
+    def _run_audio_request(self, context, name, item, call):
+        """One speech or transcription request (``context``: ``tts`` / ``transcription``) with the life of a normal
+        send: delays, Stop, watchdog, statistics, and a key of its dedicated pool when that is on.
+        ``call(client, request_id, pool_key_active)`` sends it with the client's current key."""
         batch_mode = os.getenv("BATCH_TRANSLATION", "0") == "1"
         watchdog_started = False
         request_id = None
@@ -11038,65 +11332,283 @@ class UnifiedClient:
                 self._cancelled = True
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
             if os.environ.get("GRACEFUL_STOP") == "1":
-                raise UnifiedClientError("Graceful stop active - not starting new TTS call", error_type="cancelled")
+                raise UnifiedClientError(f"Graceful stop active - not starting new {name} call", error_type="cancelled")
 
             request_id = str(uuid.uuid4())[:8]
-            label = f"TTS {os.path.basename(output_path) or 'audio'}"
+            label = f"{name} {item}"
             try:
                 tls = self._get_thread_local_client()
                 tls.current_request_id = request_id
                 tls.current_request_label = label
-                tls.current_request_context = "tts"
+                tls.current_request_context = context
             except Exception:
                 pass
 
-            _api_watchdog_started("tts", model=getattr(self, "model", None), request_id=request_id, label=label, queued=True)
+            _api_watchdog_started(context, model=getattr(self, "model", None), request_id=request_id, label=label, queued=True)
             watchdog_started = True
 
-            # TTS must participate in multi-key/per-key-delay setup just like
+            # Audio must participate in multi-key/per-key-delay setup just like
             # translation calls. Without this, it can skip key rotation and the
             # individual key's API call delay.
-            if getattr(self, "_multi_key_mode", False) and _key_pool_env("USE_TTS_KEYS", "0") != "1":
-                self._ensure_thread_client()
-                _api_watchdog_update_model(getattr(self, "model", None), request_id)
+            pool, key_list = getattr(self, f"_resolve_{context}_key_pool")()
+            if pool is None and getattr(self, "_multi_key_mode", False):
+                if context == "transcription" and self._main_key_pool():
+                    pool = self._main_key_pool()  # the main keys, with the Transcription pool's failover
+                else:
+                    self._ensure_thread_client()
+                    _api_watchdog_update_model(getattr(self, "model", None), request_id)
 
-            tts_pool, tts_key_list = self._resolve_tts_key_pool()
-            if tts_pool is None:
-                # ⏳ Request Queue (main key / main pool): wait before synthesizing
+            if pool is None:
+                # ⏳ Request Queue (main key / main pool): wait before sending
                 self._wait_for_request_queue(request_id=request_id)
-            if tts_pool is not None:
-                # Isolated one-shot client per call: batch TTS workers keep
+                result = call(self, request_id, False)
+            else:
+                # Isolated one-shot client per call: batch workers keep
                 # running in parallel instead of serializing on a shared
                 # key override.
                 result = self._send_with_isolated_dedicated_key(
-                    tts_pool,
-                    tts_key_list,
-                    'TTS',
-                    'TTSKey',
+                    pool,
+                    key_list,
+                    name,
+                    f'{name}Key',
                     None,
-                    context='tts',
+                    context=context,
                     request_id=request_id,
-                    send_fn=lambda temp: temp._dispatch_tts_request(
-                        text, output_path, voice, audio_format, request_id,
-                        pool_key_active=True, instructions=instructions,
-                    ),
+                    send_fn=lambda temp: call(temp, request_id, True),
                 )
-            else:
-                result = self._dispatch_tts_request(text, output_path, voice, audio_format, request_id,
-                                                    instructions=instructions)
 
-            self._track_stats("tts", True, None, time.time() - start_time)
+            self._track_stats(context, True, None, time.time() - start_time)
             self._mark_key_success()
             self._update_stagger_timestamp()
             return result
         except Exception as exc:
-            self._track_stats("tts", False, exc, time.time() - start_time)
+            self._track_stats(context, False, exc, time.time() - start_time)
             raise
         finally:
             if watchdog_started:
-                _api_watchdog_finished("tts", model=getattr(self, "model", None), request_id=request_id)
+                _api_watchdog_finished(context, model=getattr(self, "model", None), request_id=request_id)
             if not batch_mode:
                 self._sequential_send_lock.release()
+
+    @route_key_context
+    def transcribe_audio(self, path: str, language: Optional[str] = None, prompt: Optional[str] = None,
+                         glossary_terms=()):
+        """The speech in the audio file ``path`` as timed cues (``transcription_core.Cue``, counted from the file's
+        start; ``transcription_core.merge_parts`` joins the parts of a longer recording).
+
+        ``language``: the spoken language as a code or name, empty to detect it. ``prompt``: the text of the
+        "Transcription" prompt profile (None: the built-in one); ``glossary_terms`` fills its placeholder. A service
+        without times raises instead of returning untimed text.
+        """
+        import transcription_core
+        template = transcription_core.DEFAULT_PROMPT if prompt is None else prompt
+
+        def transcribe(client, request_id, pool_key_active):
+            return client._dispatch_transcription(path, language or "", template, glossary_terms, request_id,
+                                                  pool_key_active)
+
+        item = os.path.basename(path)
+        try:
+            return self._run_audio_request("transcription", "Transcription", item, transcribe)
+        except UnifiedClientError as exc:
+            if exc.error_type != "use_api":
+                raise
+        # The GPU question was answered with "Use an API key instead": the rest of this run too.
+        print("🎙️ Transcription: using the API entries of Transcription Keys")
+        self.__class__.set_transcription_backend("api")
+        return self._run_audio_request("transcription", "Transcription", item, transcribe)
+
+    @route_key_context
+    def read_subtitle_picture(self, picture: bytes, system_prompt: str, user_prompt: str, key_model: str = "") -> str:
+        """The text in one subtitle picture (PNG bytes), read by the next entry of Vision Keys that can (``key_model``:
+        only the entries of that model), or by the main keys while the pool is off. The two prompts are sent as they
+        are."""
+        import subtitle_ocr
+        self._subtitle_ocr_model = key_model
+        if not self._vision_keys_on() and not self._main_key_pool():
+            refusal = subtitle_ocr.vision_refusal(self.model)
+            if refusal:
+                raise UnifiedClientError(refusal, error_type="validation")
+        return self._picture_text(self.send_image(
+            subtitle_ocr.messages(system_prompt, user_prompt), picture, context='subtitle_ocr'))
+
+    #: The model of the Vision Keys entries that read subtitle pictures; "" for every entry.
+    _subtitle_ocr_model = ""
+
+    @staticmethod
+    def _vision_keys_on() -> bool:
+        return '1' in (_key_pool_env('USE_VISION_KEYS', '0'), _key_pool_env('USE_QA_SCAN_KEYS', '0'))
+
+    def _main_key_pool(self):
+        """The main keys as a pool while they rotate (Multi-Key mode), else None."""
+        return self._api_key_pool if self._multi_key_mode and getattr(self._api_key_pool, "keys", None) else None
+
+    @staticmethod
+    def _picture_text(result) -> str:
+        """The text of a subtitle picture's answer, "" for one without text; an unfinished or refused one is a
+        failure."""
+        import subtitle_ocr
+        try:
+            return subtitle_ocr.answer(result)
+        except subtitle_ocr.OcrError as exc:
+            raise UnifiedClientError(f"The picture was not read: {exc}", error_type="api_error",
+                                     details={"unfinished": isinstance(exc, subtitle_ocr.Unfinished)}) from exc
+
+    @staticmethod
+    def _is_picture_without_text(context, finish_reason, response=None) -> bool:
+        """An empty answer to this request means that the subtitle picture has no text: the model ended by itself (not
+        with "Empty response = safety filter" turned on, which counts every empty answer as a block)."""
+        if context != 'subtitle_ocr' or os.getenv('DISABLE_EMPTY_SAFETY_HEURISTIC', '1') != '1':
+            return False
+        import subtitle_ocr
+        return subtitle_ocr.finished(finish_reason) and not getattr(response, 'error_details', None)
+
+    def _dispatch_transcription(self, path, language, template, glossary_terms, request_id, pool_key_active):
+        """Transcribe one file with this client's current key."""
+        import transcription_core
+        endpoint = ""
+        if pool_key_active and getattr(self, "current_key_use_individual_endpoint", False):
+            endpoint = str(getattr(self, "current_key_azure_endpoint", None) or "")
+        try:
+            route = transcription_core.pick_route(self.model, endpoint, os.getenv("GROQ_API_URL", ""))
+        except transcription_core.TranscriptionError as exc:
+            raise UnifiedClientError(str(exc), error_type="validation") from exc
+        api_key = "" if self.api_key == "dummy-key-for-dedicated-endpoint" else str(self.api_key or "")
+        # Multi-instance: never another instance's key (every transcription request passes here)
+        self._refuse_foreign_key(api_key)
+
+        self._apply_api_call_stagger()
+        if os.environ.get("GRACEFUL_STOP") == "1":
+            raise UnifiedClientError("Graceful stop active - not starting new Transcription call", error_type="cancelled")
+        if self._should_abort_retry():
+            self._cancelled = True
+            raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+        _api_watchdog_mark_in_flight(request_id, getattr(self, "model", None))
+
+        with open(path, "rb") as source:
+            audio = source.read()
+        print(f"🎙️ [{threading.current_thread().name}] Transcription route={route.kind} model={self.model} "
+              f"audio={len(audio) / 1e6:.1f} MB")
+        try:
+            if route.kind == "gemini":
+                instructions = transcription_core.render_prompt(template, language, glossary_terms)
+                return self._transcribe_gemini(route, api_key, audio, instructions)
+            fields = transcription_core.request_fields(
+                route, language, transcription_core.whisper_hint(template, glossary_terms))
+            if route.kind == "koboldpull":
+                return self._transcribe_koboldpull(route, path, audio, fields)
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            data = self._transcription_post(route.url, headers, data=fields,
+                                            files={"file": (os.path.basename(path), audio, "audio/wav")})
+            return transcription_core.parse_response(data, route.model)
+        except transcription_core.TranscriptionError as exc:
+            raise UnifiedClientError(str(exc), error_type="api_error") from exc
+
+    def _transcribe_koboldpull(self, route, path, audio, fields):
+        """Whisper in the managed KoboldCpp (koboldpull/): installed on first use, after asking. On a phone without the
+        address of a KoboldCpp it runs inside the app."""
+        import koboldpull
+        import transcription_core
+        try:
+            with koboldpull.transcription_turn(self._should_abort_retry):
+                if koboldpull.on_device():
+                    told = dict(fields)
+                    return transcription_core.parse_response(koboldpull.transcribe_here(
+                        route.model, path, language=told.get("language", ""), hint=told.get("prompt", ""),
+                        should_stop=self._should_abort_retry), route.model)
+                url = koboldpull.ensure_ready(route.model, "stt", should_stop=self._should_abort_retry)
+                try:
+                    data = self._transcription_post(
+                        f"{url}/v1/audio/transcriptions", {}, timeout=(10, self._koboldpull_read_timeout()),
+                        data=fields, files={"file": (os.path.basename(path), audio, "audio/wav")})
+                except UnifiedClientError as exc:
+                    if exc.error_type == "cancelled" and not koboldpull.remote_url():
+                        koboldpull.stop_server()   # it would go on with a part nobody waits for
+                    raise
+        except koboldpull.KoboldPullUseApi as exc:
+            raise UnifiedClientError(str(exc), error_type="use_api") from exc
+        except koboldpull.KoboldPullCancelled as exc:
+            raise UnifiedClientError(str(exc), error_type="cancelled") from exc
+        except koboldpull.KoboldPullError as exc:
+            raise UnifiedClientError(str(exc), error_type="api_error") from exc
+        try:
+            return transcription_core.parse_response(data, route.model)
+        except transcription_core.TranscriptionError as exc:
+            raise transcription_core.TranscriptionError(
+                f"{exc} KoboldCpp gives times from version 1.127 with a Whisper .bin model (--transcribemodel).") from exc
+
+    def _transcribe_gemini(self, route, api_key, audio, instructions):
+        """Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing)."""
+        import transcription_core
+        if not api_key:
+            raise UnifiedClientError("Gemini transcription needs a Gemini API key", error_type="validation")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{route.model}:generateContent"
+        parts = [{"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(audio).decode("ascii")}}]
+        if instructions:
+            parts.append({"text": instructions})
+        data = self._transcription_post(url, {"x-goog-api-key": api_key}, json={"contents": [{"parts": parts}]})
+        candidates = data.get("candidates") or []
+        candidate = candidates[0] if candidates else {}
+        reason = str(candidate.get("finishReason") or (data.get("promptFeedback") or {}).get("blockReason") or "")
+        if reason not in ("", "STOP"):   # a cut-off or refused answer would leave part of the audio without subtitles
+            raise UnifiedClientError(f"{route.model} did not finish the transcription ({reason})", error_type="api_error")
+        text = "".join(str(part.get("text") or "") for part in (candidate.get("content") or {}).get("parts") or ()
+                       if not part.get("thought"))
+        return transcription_core.parse_lines(text, route.model)
+
+    def _transcription_post(self, url, headers, timeout=None, **body):
+        """POST one transcription request and return its JSON; retried after a 429, a server error or a lost
+        connection. ``body``: ``requests`` arguments (``json`` or ``data`` with ``files``)."""
+        timeout = timeout or self._get_tts_timeout()
+        max_retries = max(1, self._get_max_retries())
+        for attempt in range(max_retries):
+            last = attempt >= max_retries - 1
+            response = None
+            try:
+                response = self._audio_post(url, headers, timeout, "Transcription", **body)
+                if response.status_code in (200, 201):
+                    data = response.json()
+                    if isinstance(data, dict):
+                        return data
+                    raise UnifiedClientError("Transcription: the server sent no JSON object", error_type="api_error")
+                problem = f"HTTP {response.status_code}: {self._audio_error_text(response)}"
+            except UnifiedClientError:
+                raise
+            except Exception as exc:
+                problem = str(exc)
+            status = response.status_code if response is not None else None
+            retry = status in (None, 200, 201, 408, 429) or status >= 500
+            given_up = getattr(self, "_failed_key_indexes", ())
+            other_key_free = status == 429 and self._multi_key_mode and any(
+                index != self.current_key_index and index not in given_up and key.is_available()
+                for index, key in enumerate(getattr(self._api_key_pool, "keys", None) or ()))
+            if last or not retry or other_key_free:   # the pool rests this key and takes the free one
+                raise UnifiedClientError(
+                    f"Transcription failed: {problem}", http_status=status,
+                    error_type="rate_limit" if status == 429 else "api_error",
+                    details={"retry_after_seconds": self._server_retry_after(response=response),
+                             "other_key_free": other_key_free} if status == 429 else None)
+            wait = min(2 ** attempt + random.uniform(0, 1), 30)
+            if status == 429:
+                wait = self._respect_retry_after_wait(wait, response=response, label="Transcription")
+            print(f"⏳ Transcription failed ({problem[:200]}), retrying in {wait:.1f}s")
+            if not self._sleep_with_cancel(wait, 0.1):
+                raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+
+    @staticmethod
+    def _audio_error_text(response) -> str:
+        """The message of a speech or transcription server's error answer."""
+        text = response.text[:500]
+        try:
+            data = response.json()
+        except Exception:
+            return text
+        if not isinstance(data, dict):
+            return text
+        error = data.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message", text))
+        return str(error or data.get("detail") or data.get("message") or text)
 
     def _dispatch_tts_request(self, text, output_path, voice, audio_format, request_id,
                               pool_key_active=False, instructions=None):
@@ -11262,17 +11774,7 @@ class UnifiedClient:
                         raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                     continue
                 if resp.status_code not in (200, 201):
-                    err = resp.text[:500]
-                    try:
-                        data = resp.json()
-                        if isinstance(data, dict):
-                            if isinstance(data.get("error"), dict):
-                                err = data.get("error", {}).get("message", err)
-                            else:
-                                err = data.get("error") or data.get("detail") or data.get("message") or err
-                    except Exception:
-                        pass
-                    err_text = str(err)
+                    err = err_text = self._audio_error_text(resp)
                     if "voice" in err_text.lower() and not os.getenv("TTS_VOICE", "").strip():
                         err = f"{err_text} Set TTS_VOICE / TTS Voice File to a voice file or speaker name your local server recognizes."
                     raise UnifiedClientError(f"TTS API error ({resp.status_code}): {err}", error_type="api_error", http_status=resp.status_code)
@@ -11483,10 +11985,15 @@ class UnifiedClient:
         return self._is_stop_requested()
 
     def _tts_post_json(self, url: str, payload: dict, headers: dict, timeout):
-        """POST JSON for TTS with immediate client-side force-stop.
+        """POST JSON for TTS with immediate client-side force-stop."""
+        return self._audio_post(url, headers, timeout, "TTS", json=payload)
+
+    def _audio_post(self, url, headers, timeout, name, **body):
+        """POST a speech / transcription request (``body``: json, or data and files) with immediate client-side
+        force-stop.
 
         requests.post() can block inside socket I/O even after another thread
-        closes a shared Session. For TTS we run the blocking call in a daemon
+        closes a shared Session. For audio we run the blocking call in a daemon
         helper and poll the force-stop flag here; on force stop we close the
         request session and return cancellation immediately.
         """
@@ -11518,7 +12025,7 @@ class UnifiedClient:
 
         def _send():
             try:
-                result["response"] = session.post(url, json=payload, headers=headers, timeout=timeout)
+                result["response"] = session.post(url, headers=headers, timeout=timeout, **body)
             except Exception as exc:
                 result["exception"] = exc
             finally:
@@ -11533,7 +12040,7 @@ class UnifiedClient:
                 except Exception:
                     pass
 
-        sender = threading.Thread(target=_send, name=f"{threading.current_thread().name}-TTSHTTP", daemon=True)
+        sender = threading.Thread(target=_send, name=f"{threading.current_thread().name}-{name}HTTP", daemon=True)
         sender.start()
 
         wait_started = time.time()
@@ -11548,7 +12055,7 @@ class UnifiedClient:
             now = time.time()
             if now >= next_wait_log:
                 print(
-                    f"🔊 [{threading.current_thread().name}] Waiting for TTS HTTP response "
+                    f"🔊 [{threading.current_thread().name}] Waiting for {name} HTTP response "
                     f"({now - wait_started:.0f}s elapsed)"
                 )
                 next_wait_log = now + 10.0
@@ -11760,6 +12267,7 @@ class UnifiedClient:
         
         # Handle refactored mode with disabled internal retry
         if getattr(self, '_disable_internal_retry', False):
+            self._ensure_signed_in()
             t0 = time.time()
             
             # For image requests, prepare messages with embedded image
@@ -11928,6 +12436,8 @@ class UnifiedClient:
                     self._cancelled = True
                     raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                 
+                self._ensure_signed_in()
+
                 # For image requests, prepare messages with embedded image BEFORE validation
                 if image_data:
                     messages = self._prepare_image_messages(messages, image_data)
@@ -12060,7 +12570,7 @@ class UnifiedClient:
                             and not getattr(response, "content", "").strip()
                             and self._normalize_finish_reason(getattr(response, "finish_reason", None)) in ("error", "incomplete", "length")
                         )
-                        if not _empty_unified_response:
+                        if not (_empty_unified_response or self._is_picture_without_text(context, finish_reason, response)):
                             # Log the response structure for debugging
                             self._save_failed_request(messages, "Extraction failed", context, response)
                         
@@ -12170,6 +12680,13 @@ class UnifiedClient:
                         provider_content=extracted_content,
                         failure_reason='error',
                     ), 'error'
+
+                # A subtitle picture without text: an answer like any other
+                if is_empty_response and self._is_picture_without_text(context, original_finish, response):
+                    self._track_stats(context, True, None, time.time() - start_time)
+                    self._mark_key_success()
+                    self._attach_usage_to_last_payload(usage)
+                    return "", 'stop'
 
                 # Handle empty responses
                 if is_empty_response:
@@ -12697,6 +13214,12 @@ class UnifiedClient:
                     raise
                 if getattr(e, "key_refused", False):
                     raise  # another instance's key (_refuse_foreign_key): no retry with it, the caller moves on
+                if getattr(e, "sign_in_failed", False):
+                    if e.error_type == "auth_error" and self._multi_key_mode and attempt < internal_retries - 1:
+                        continue  # refused while sending: _ensure_signed_in moves on to the next entry
+                    if not getattr(e, "sign_in_reported", False):
+                        print(f"UnifiedClient error: {e}")
+                    raise
                 if e.error_type == "no_keys" and _glossary_refinement_overridden:
                     return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
                 
@@ -13660,6 +14183,7 @@ class UnifiedClient:
 
                     # Mark this client as a retry client to prevent recursive fallbacks
                     temp_client._is_retry_client = True
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     # Disable internal retries for fallback attempts to avoid getting stuck
                     temp_client._max_retries = 0
                     temp_client.max_retries = 0
@@ -14062,6 +14586,7 @@ class UnifiedClient:
                     # CRITICAL: Mark this client as a retry client BEFORE setup to prevent recursive fallback
                     # This flag tells _send_internal to NOT attempt fallback keys if it hits prohibited content
                     temp_client._is_retry_client = True
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     
                     # NOTE: Do NOT propagate _per_key_api_delay to temp_client here.
                     # We already waited for the cooldown above, so _apply_api_call_stagger
@@ -14357,6 +14882,7 @@ class UnifiedClient:
                     # CRITICAL: Mark this client as a retry client BEFORE setup to prevent recursive fallback
                     temp_client._is_retry_client = True
                     
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     # CRITICAL: Disable retries for glossary keys - they should only try once
                     temp_client._max_retries = 1
                     temp_client._retry_count = 0
@@ -15173,8 +15699,8 @@ class UnifiedClient:
             else:
                 return "[IMAGE TRANSLATION FAILED]"
                 
-        elif context in ('manga', 'manga_ocr'):
-            # Manga regions should stay empty when an API request fails.
+        elif context in ('manga', 'manga_ocr', 'subtitle_ocr'):
+            # Manga regions and subtitle pictures should stay empty when an API request fails.
             return ""
             
         elif context == 'metadata':
@@ -17895,6 +18421,8 @@ class UnifiedClient:
                                 finish_reason='length',
                                 raw_response=response
                             )
+                        if self._is_picture_without_text(self.context, finish_reason):
+                            return UnifiedResponse(content="", finish_reason='stop', raw_response=response)
                         raise UnifiedClientError(
                             "Empty response from Vertex AI Gemini - likely safety filter",
                             error_type="prohibited_content"
@@ -18763,6 +19291,7 @@ class UnifiedClient:
             'glossary_refinement',
             'manga_ocr',
             'vision_ocr',
+            'subtitle_ocr',
             'image_ocr',
             'image_scan',
             'image_translation',
@@ -20970,7 +21499,8 @@ class UnifiedClient:
     def _get_response(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
         """Retry one temperature-related HTTP 400, then keep it off for this model."""
         try:
-            return self._get_response_once(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
+            with self._sign_in_scope():
+                return self._get_response_once(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
         except Exception as exc:
             status = self._extract_http_status_from_exception(exc)
             response = getattr(exc, 'response', None)
@@ -20984,7 +21514,8 @@ class UnifiedClient:
                 raise
             remember_temperature_rejection(model)
             print(f"🌡️ {model} returned HTTP 400 mentioning temperature; retrying without it (cached for this session)")
-            return self._get_response_once(messages, None, max_tokens, max_completion_tokens, response_name, request_id)
+            with self._sign_in_scope():
+                return self._get_response_once(messages, None, max_tokens, max_completion_tokens, response_name, request_id)
 
     def _get_response_once(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
         """Route to appropriate AI provider and get response.
@@ -22442,7 +22973,8 @@ class UnifiedClient:
                         content = "[CONTENT BLOCKED BY OPENAI]"
                     else:
                         print(f"Empty content with finish_reason: {finish_reason}")
-                        content = f"[EMPTY - Reason: {finish_reason}]"
+                        if not self._is_picture_without_text(self.context, finish_reason):
+                            content = f"[EMPTY - Reason: {finish_reason}]"
                 
                 # Get finish reason (with fallback)
                 finish_reason = getattr(choice, 'finish_reason', 'stop')
@@ -29577,13 +30109,9 @@ class UnifiedClient:
             else:
                 store = _authgpt_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthGPT{acct_label if 'acct_label' in dir() else ''} authentication failed: {exc}\n"
-                "Make sure you have a ChatGPT Plus/Pro subscription and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authgpt', account_id, exc) from exc
 
         # Send the request through the ChatGPT backend adapter
         max_retries = self._get_max_retries()
@@ -29596,22 +30124,19 @@ class UnifiedClient:
         image_output = self._authgpt_image_output(actual_model)
 
         def _relogin_after_unauthorized(rejected_token: str) -> str:
-            print(f"🔐 {label}: 401 received – opening browser login…")
+            print(f"🔐 {label}: 401 received, the session is no longer accepted")
             try:
                 recover = getattr(store, 'recover_from_unauthorized', None)
                 if callable(recover):
                     return recover(
                         rejected_access_token=rejected_token,
-                        auto_login=True,
+                        auto_login=self._may_open_sign_in(),
                     )
                 # Compatibility for custom/older token stores.
                 store.clear_tokens()
-                return store.get_valid_access_token(auto_login=True)
+                return store.get_valid_access_token(auto_login=self._may_open_sign_in())
             except Exception as login_exc:
-                raise UnifiedClientError(
-                    f"{label}: Session expired and re-login failed: {login_exc}",
-                    error_type="auth_error",
-                ) from login_exc
+                raise self._sign_in_error('authgpt', account_id, login_exc) from login_exc
 
         for attempt in range(max_retries):
             # Check stop flag before each attempt
@@ -29850,7 +30375,8 @@ class UnifiedClient:
             slot_id, candidate_store = account_candidates[candidate_position % len(account_candidates)]
             candidate_position += 1
             current_candidate = (slot_id, candidate_store)
-            access_token = candidate_store.get_valid_access_token(auto_login=not pool_mode)
+            access_token = candidate_store.get_valid_access_token(
+                auto_login=not pool_mode and self._may_open_sign_in())
             if pool_mode:
                 try:
                     account_info = candidate_store.account_info
@@ -29867,14 +30393,8 @@ class UnifiedClient:
         try:
             _select_candidate()
         except Exception as exc:
-            if not pool_mode:
-                account_label = f" (Account #{account_id})" if account_id else ""
-                raise UnifiedClientError(
-                    f"AuthGrok{account_label} authentication failed: {exc}\n"
-                    "Sign in to xAI in the browser (Google sign-in is supported) "
-                    "and make sure the account can use Grok.",
-                    error_type="auth_error",
-                )
+            if not pool_mode or isinstance(exc, oauth_session.SignInCancelled):
+                raise self._sign_in_error('authgrok', account_id, exc) from exc
             last_error = exc
             last_error_type = "auth_error"
             attempt += 1
@@ -29984,12 +30504,14 @@ class UnifiedClient:
                     refreshed_candidates.add(candidate_key)
                     try:
                         access_token = store.get_valid_access_token(
-                            auto_login=not pool_mode,
+                            auto_login=not pool_mode and self._may_open_sign_in(),
                             force_refresh=True,
                         )
                         print(f"🔄 {label}: OAuth token refreshed; retrying request…")
                         continue
                     except Exception as refresh_exc:
+                        if not pool_mode or isinstance(refresh_exc, oauth_session.SignInCancelled):
+                            raise self._sign_in_error('authgrok', slot_id, refresh_exc) from refresh_exc
                         if pool_mode:
                             last_error = refresh_exc
                             last_error_type = "auth_error"
@@ -30089,13 +30611,9 @@ class UnifiedClient:
             else:
                 store = _authcd_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthCD{acct_label if 'acct_label' in dir() else ''} authentication failed: {exc}\n"
-                "Make sure you have a Claude Pro/Max subscription and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authcd', account_id, exc) from exc
 
         max_retries = self._get_max_retries()
         last_error = None
@@ -30180,10 +30698,10 @@ class UnifiedClient:
                 if "401" in error_str and attempt == 0:
                     print("\U0001f504 AuthCD: 401 received, attempting token refresh\u2026")
                     try:
-                        access_token = store.get_valid_access_token(auto_login=True)
+                        access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                         continue
-                    except Exception:
-                        pass
+                    except Exception as login_exc:
+                        raise self._sign_in_error('authcd', account_id, login_exc) from login_exc
 
                 # On 429, surface rate limit
                 if "429" in error_str:
@@ -30388,10 +30906,10 @@ class UnifiedClient:
                 if "401" in error_str and attempt == 0 and store is not None:
                     print(f"🔄 {label}: 401 received, attempting token refresh…")
                     try:
-                        access_token_holder[0] = store.get_valid_access_token(auto_login=True)
+                        access_token_holder[0] = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                         continue
-                    except Exception:
-                        pass
+                    except Exception as login_exc:
+                        raise self._sign_in_error('authgem-vertex', store._account_id, login_exc) from login_exc
 
                 # 403 — verification or permissions issue (OAuth routes): refresh the token.
                 if "403" in error_str:
@@ -30404,10 +30922,10 @@ class UnifiedClient:
                     if store is not None and attempt < max_retries - 1:
                         print(f"🔄 {label}: 403 received, resetting setup and refreshing token…")
                         try:
-                            access_token_holder[0] = store.get_valid_access_token(auto_login=True)
+                            access_token_holder[0] = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                             continue
-                        except Exception:
-                            pass
+                        except Exception as login_exc:
+                            raise self._sign_in_error('authgem-vertex', store._account_id, login_exc) from login_exc
 
                 # 429 rate limit
                 if "429" in error_str:
@@ -30710,13 +31228,9 @@ class UnifiedClient:
             else:
                 store = _authgem_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthGem-Vertex authentication failed: {exc}\n"
-                "Make sure you have a Google account and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authgem-vertex', account_id, exc) from exc
 
         _http_tuning_on = os.getenv("ENABLE_HTTP_TUNING", "0") == "1"
         _connect_timeout = float(os.getenv("CONNECT_TIMEOUT", "30")) if _http_tuning_on else None
@@ -32311,6 +32825,7 @@ class UnifiedClient:
         )
 
         # Send the request through the account's local OpenAI-compatible proxy.
+        signed_in_since = time.monotonic()  # a login completed after this one's credential was read counts
         max_retries = self._get_max_retries()
         last_error = None
         label = f"AuthZA{acct_label}" if acct_label else "AuthZA"
@@ -32366,10 +32881,12 @@ class UnifiedClient:
                 should_stop=authza_operation_cancelled,
             )
         except Exception as exc:
-            raise UnifiedClientError(
+            error = UnifiedClientError(
                 f"AuthZA GLM proxy could not be started: {exc}",
                 error_type="config_error",
-            ) from exc
+            )
+            error.sign_in_failed = error.sign_in_reported = isinstance(exc, oauth_session.SignInFailed)
+            raise error from exc
         if proxy_status.get("cancelled"):
             if _authza_cancel_stream is not None:
                 _authza_cancel_stream()
@@ -32596,18 +33113,25 @@ class UnifiedClient:
 
                 # The selected upstream credential can expire or be revoked.
                 if "401" in error_str or "403" in error_str or "expired" in error_lower:
-                    print(f"🔄 {label}: Z.AI credential rejected — re-opening browser login…")
+                    print(f"🔄 {label}: Z.AI credential rejected")
                     try:
-                        if _authza_open_login is None:
+                        if _authza_renew_login is None:
                             raise RuntimeError("GLM proxy login helper is unavailable")
-                        _authza_open_login(log_fn=print, account_id=proxy_account_id)
+                        _authza_renew_login(log_fn=print, account_id=proxy_account_id,
+                                            should_stop=authza_operation_cancelled, since=signed_in_since)
+                        signed_in_since = time.monotonic()
                         print(f"✅ {label}: Re-login successful, retrying request…")
                         continue
                     except Exception as relogin_exc:
-                        raise UnifiedClientError(
+                        if authza_operation_cancelled():
+                            raise UnifiedClientError("AuthZA: Translation stopped by user",
+                                                     error_type="cancelled") from relogin_exc
+                        error = UnifiedClientError(
                             f"AuthZA{acct_label}: Z.AI credential was rejected and re-login failed: {relogin_exc}",
                             error_type="auth_error"
                         )
+                        error.sign_in_failed = True
+                        raise error from relogin_exc
 
                 # 400 Bad Request: retry with staggered delay
                 if "400" in error_str or "bad request" in error_lower:
@@ -32703,11 +33227,12 @@ class UnifiedClient:
                 if self._should_abort_retry() or _authnan_auth.is_cancelled():
                     raise UnifiedClientError('NanoGPT request cancelled', error_type='cancelled')
                 try:
-                    key = store.get_valid_access_token(auto_login=not pool_mode)
+                    key = store.get_valid_access_token(auto_login=not pool_mode and self._may_open_sign_in())
                 except Exception as exc:
                     if self._should_abort_retry() or _authnan_auth.is_cancelled():
                         raise UnifiedClientError('NanoGPT sign-in cancelled', error_type='cancelled') from exc
                     last_error = UnifiedClientError(f'NanoGPT account #{account_id}: {exc}', error_type='auth_error')
+                    last_error.sign_in_failed = not pool_mode
                     if pool_mode:
                         break
                     raise last_error from exc
@@ -32736,12 +33261,15 @@ class UnifiedClient:
                         raise
                     if status == 401:
                         try:
-                            store.recover_from_unauthorized(key, auto_login=not pool_mode and not recovered)
+                            store.recover_from_unauthorized(
+                                key, auto_login=not pool_mode and not recovered and self._may_open_sign_in())
                         except Exception as login_exc:
                             if self._should_abort_retry() or _authnan_auth.is_cancelled():
                                 raise UnifiedClientError('NanoGPT sign-in cancelled', error_type='cancelled') from login_exc
                             if not pool_mode:
-                                raise UnifiedClientError(f'NanoGPT reauthentication failed: {login_exc}', error_type='auth_error', http_status=401) from login_exc
+                                error = UnifiedClientError(f'NanoGPT reauthentication failed: {login_exc}', error_type='auth_error', http_status=401)
+                                error.sign_in_failed = True
+                                raise error from login_exc
                         if pool_mode or recovered:
                             break
                         recovered = True
@@ -35667,6 +36195,8 @@ def set_stop_flag(value: bool = True):
     """
     global global_stop_flag
     global_stop_flag = bool(value)
+    if not value:
+        oauth_session.forget_sign_in_failures()
     try:
         from authds_auth import cancel_stream as ds_cancel, reset_cancel as ds_reset
         ds_cancel() if value else ds_reset()

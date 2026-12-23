@@ -46,6 +46,7 @@ pub mod taxonomy;
 pub mod tracker_files;
 pub mod txt;
 pub mod unified_glossary;
+pub mod vision_models;
 
 use std::path::{Path, PathBuf};
 

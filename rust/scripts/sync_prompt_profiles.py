@@ -3,7 +3,7 @@
 Glossarion Rust ships PySide6's built-in prompt texts word for word. This script reads them from the Python
 code itself (never retyped) and writes the JSON the Rust engine embeds with include_str!:
 
-  - the 20 built-in translation prompt profiles, their order, the protected names and the default active
+  - the 21 built-in translation prompt profiles, their order, the protected names and the default active
     profile (prompt_profiles.profile_state_from_config on an empty config);
   - the glossary prompt defaults: Balanced/Full (extract_glossary_from_epub.DEFAULT_GLOSSARY_PROMPT) and
     Minimal (DEFAULT_AUTO_GLOSSARY_PROMPT), plus the built-in "On-device" profile (glossary_document);

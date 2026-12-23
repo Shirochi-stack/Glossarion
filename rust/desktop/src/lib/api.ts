@@ -6,6 +6,8 @@ export interface SettingMeta {
   tooltip: string;
   type: string;
   widget?: string;
+  /** The word after a slider's number ("characters"). */
+  unit?: string;
   managed_by?: string;
   default: unknown;
   choices: unknown[] | null;
@@ -194,7 +196,8 @@ export interface JobInfo {
   created: number;
   started: number | null;
   finished: number | null;
-  question: { type?: string; path?: string } | null;
+  /** What a "waiting" job asks: about its videos (`isVideoQuestion`), or the glossary review (`path`). */
+  question: ({ type?: string; path?: string; kind?: string } & Record<string, unknown>) | null;
 }
 
 export interface JobsSnapshot {
@@ -1387,7 +1390,7 @@ export interface TorchStatus {
   progress: MangaDepsProgress;
 }
 
-/** ffmpeg, an optional runtime download (engine ffmpeg_deps.rs): a pinned static build, never bundled. */
+/** ffmpeg and ffprobe, an optional runtime download (engine ffmpeg_deps.rs): pinned static builds, never bundled. */
 export interface FfmpegStatus {
   version: string;
   supported: boolean;
@@ -1631,6 +1634,9 @@ export class Api {
     this.request<ModelsView>("/api/models/restore", { method: "POST", body: JSON.stringify({}) });
 
   keyPools = () => this.request<KeyPoolsView>("/api/keys/pools");
+  /** Opening the Transcription pool: adds the free local Whisper entry when it has none. */
+  ensureLocalTranscription = () =>
+    this.request<KeyPoolsView>("/api/keys/pools/transcription/local-entry", { method: "POST", body: JSON.stringify({}) });
   toggleKeyPool = (poolId: string, enabled: boolean) =>
     this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/toggle`, { method: "PATCH", body: JSON.stringify({ enabled }) });
   addPoolKey = (poolId: string, payload: Record<string, unknown>) =>
@@ -2103,6 +2109,26 @@ export class Api {
   answerJob = (jobId: string, answer: unknown) =>
     this.request<{ ok: boolean }>(`/api/jobs/${jobId}/answer`, { method: "POST", body: JSON.stringify({ answer }) });
 
+  /** A video's page of the Progress manager (engine video_routes.rs). */
+  videoProgress = (book: string) => this.request<VideoProgress>(`/api/video/progress?book=${encodeURIComponent(book)}`);
+  videoBackends = () => this.request<{ backends: Array<[string, string]>; api_entry: string }>("/api/video/backends");
+  retranslateVideo = (book: string, tag: string) =>
+    this.request<{ ok: boolean }>("/api/video/retranslate", { method: "POST", body: JSON.stringify({ book, tag }) });
+  retranscribeVideo = (book: string, parts: number[]) =>
+    this.request<{ ok: boolean }>("/api/video/retranscribe", { method: "POST", body: JSON.stringify({ book, parts }) });
+  rereadVideo = (book: string) => this.request<{ ok: boolean }>("/api/video/reread", { method: "POST", body: JSON.stringify({ book }) });
+  /** What can read picture subtitles, `[video_ocr_model, label]`. */
+  videoOcrModels = () => this.request<{ models: Array<[string, string]> }>("/api/video/ocr/models");
+  /** The `video_ocr_model` of a Hugging Face model the user typed. */
+  videoOcrCustom = (id: string) => this.request<{ model: string }>("/api/video/ocr/custom", { method: "POST", body: JSON.stringify({ id }) });
+  /** The styles of an .ass or .ssa file as `[name, style line]`. */
+  subtitleStyles = (path: string) =>
+    this.request<{ styles: Array<[string, string]> }>("/api/video/style/load", { method: "POST", body: JSON.stringify({ path }) });
+  /** The name a font file has in a style, and the file (base64) for the preview. */
+  subtitleFont = (path: string) =>
+    this.request<{ font: string; data: string }>("/api/video/style/font", { method: "POST", body: JSON.stringify({ path }) });
+  videoOutput = (book: string) => this.request<JobInfo>("/api/video/output", { method: "POST", body: JSON.stringify({ book }) });
+
   logs = (params?: {
     job_id?: string;
     book?: string;
@@ -2353,9 +2379,87 @@ export class Api {
   downloadQuestions = () => this.request<{ questions: DownloadQuestion[] }>("/api/download-confirm");
   answerDownload = (id: number, accept: boolean) =>
     this.request<{ ok: boolean }>("/api/download-confirm/answer", { method: "POST", body: JSON.stringify({ id, accept }) });
+  /** One of a question's own buttons ("" = closed); `saved`: the setting "Don't ask again" kept. */
+  answerQuestion = (id: number, choice: string, remember: boolean) =>
+    this.request<{ ok: boolean; saved: Record<string, unknown> }>("/api/download-confirm/answer", {
+      method: "POST",
+      body: JSON.stringify({ id, choice, remember }),
+    });
   /** Put the local Halgakos voice first in the Audio / TTS pool (its model downloads when it first speaks). */
   setupLocalVoice = (model = "") =>
     this.request<TtsState>("/api/extras/tts/local-voice", { method: "POST", body: JSON.stringify({ model }) });
+}
+
+/** One step of a video (engine `video_job::stage_rows`). */
+export interface VideoStage {
+  kind: "source" | "pictures" | "part" | "language" | "output";
+  key: string | number;
+  label: string;
+  status: string;
+  text: string;
+  detail: string;
+  /** The file of the step, when it is there. */
+  path?: string;
+  /** A language's own book: its batches. */
+  book_id?: string;
+}
+
+export interface VideoProgress {
+  book_id: string;
+  title: string;
+  folder: string;
+  stages: VideoStage[];
+}
+
+/** "Subtitles found" (engine `video_job::source_question`). */
+export interface VideoSourceQuestion {
+  kind: "video_source";
+  title: string;
+  text: string;
+  /** `choice` null: picture subtitles nothing here can read. */
+  rows: Array<{ label: string; choice: { kind: string; index: number; path: string } | null }>;
+  transcribe: string;
+  selected: { kind: string; index: number; path: string };
+  others: boolean;
+  others_before: string;
+  others_after: string;
+  other_languages: Array<[string, string]>;
+  other_language: string;
+  dont_ask: string;
+}
+
+/** "Video translation" (engine `video_job::options_question`). */
+export interface VideoOptionsQuestion {
+  kind: "video_options";
+  title: string;
+  /** Show the transcription part. */
+  transcribe: boolean;
+  backend_text: string;
+  backends: Array<[string, string]>;
+  backend: string;
+  /** The API entry a transcription uses, "" for none; `no_api_entry`: what to say then. */
+  api_entry: string;
+  no_api_entry: string;
+  keys: string;
+  audio_language_text: string;
+  audio_languages: Array<[string, string]>;
+  audio_language: string;
+  output_text: string;
+  output_modes: Array<[string, string]>;
+  output_mode: string;
+  languages_text: string;
+  languages_tip: string;
+  no_language: string;
+  languages: Array<[string, boolean]>;
+  /** The config keys of the style editor, and the format the style is for. */
+  style: Record<string, unknown>;
+  output_format: string;
+  dont_ask: string;
+}
+
+/** A waiting job's question that VideoQuestions shows; any other one is the glossary review (kind "glossary_review"). */
+export function isVideoQuestion(question: { kind?: unknown } | null | undefined): boolean {
+  return question?.kind === "video_source" || question?.kind === "video_options";
 }
 
 /** A one-time download the engine asks about before it starts (engine download_confirm.rs). */
@@ -2366,6 +2470,10 @@ export interface DownloadQuestion {
   items: Array<{ label: string; size: number; source: string }>;
   total: number;
   folder: string;
+  /** The question's own buttons, instead of Download / Cancel. */
+  choices?: Array<{ id: string; label: string }>;
+  /** The text of its "Don't ask again" checkbox. */
+  remember?: string;
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */

@@ -31,6 +31,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import types
 import tarfile
 import zipfile
 from pathlib import Path
@@ -724,7 +725,9 @@ def test_real_manifest_matches_pins_lock_and_recipes():
     project = cmw.load_project(cmw.DEFAULT_PYPROJECT)
     assert cmw.check_manifest_pins(manifest, project, MOBILE / "uv.lock") == []
     assert {w.name: w.version for w in manifest.wheels} == {"cryptography": "50.0.2", "pillow": "13.0.0",
-                                                            "llama-cpp-python": "0.3.37"}
+                                                            "llama-cpp-python": "0.3.37",
+                                                            "flet-libffmpeg": "8.1.3", "av": "19.0.2",
+                                                            "pywhispercpp": "1.5.1"}
     assert manifest.build_tag > 11, "must outrank pypi.flet.dev's build tags"
     crypto = manifest.wheel("cryptography")
     assert set(crypto.targets) == set(ANDROID + IOS), "serious_python installs all three iOS slices"
@@ -778,6 +781,58 @@ def test_llama_wheel_is_device_only_with_mtmd_and_per_platform_requires():
     shared.common = list(project.common) + [r for r in project.android if r.key == "llama-cpp-python"]
     assert any("sdist_url is only for device-only pins" in e
                for e in cmw.check_manifest_pins(manifest, shared, MOBILE / "uv.lock"))
+
+
+#: Subtitles for videos: FFmpeg's libraries, PyAV (built after them, against them) and Whisper.
+VIDEO_WHEELS = ["flet-libffmpeg", "av", "pywhispercpp"]
+
+
+def test_video_wheels_are_device_only_lgpl_and_patched():
+    manifest = cmw.load_wheelhouse_manifest(cmw.DEFAULT_WHEELHOUSE_MANIFEST)
+    project = cmw.load_project(cmw.DEFAULT_PYPROJECT)
+    names = [w.name for w in manifest.wheels]
+    assert names[-3:] == VIDEO_WHEELS
+    for name in VIDEO_WHEELS:
+        wheel = manifest.wheel(name)
+        assert set(wheel.targets) == set(ANDROID + IOS) and not [r for r in project.common if r.key == name]
+        assert [r.key for r in project.android].count(name) == [r.key for r in project.ios].count(name) == 1
+    assert "flet-libffmpeg==8.1.3" in manifest.wheel("av").requires_for("arm64-v8a")
+    recipes = MOBILE / "ci" / "wheels" / "recipes"
+    build = (recipes / "flet-libffmpeg" / "build.sh").read_text(encoding="utf-8")
+    arguments = build[build.index('COMMON_ARGS="'):build.index("# Glossarion")]
+    assert not re.search(r"--enable-(gpl|nonfree|version3|lib)", arguments)
+    assert "--disable-encoders" in arguments and "--disable-network" in arguments
+    for package, patches in (("av", {"mobile.patch", "glossarion.patch"}), ("pywhispercpp", {"mobile.patch"})):
+        folder = recipes / package
+        assert {p.name for p in (folder / "patches").iterdir()} == patches
+        text = (folder / "meta.yaml").read_text(encoding="utf-8")
+        for patch in patches:
+            assert f"  - {patch}" in text and b"\r\n" not in (folder / "patches" / patch).read_bytes()
+
+
+def test_a_phone_only_c_library_needs_no_pypi_wheel_for_the_ci_host():
+    project = cmw.load_project(cmw.DEFAULT_PYPROJECT)
+    alone = cmw.Project.__new__(cmw.Project)
+    alone.__dict__.update(project.__dict__)
+    alone.common, alone.ios, alone.android_archs, alone.ios_archs = [], [], [], []
+    alone.android = [r for r in project.android if r.key in ("flet-libffmpeg", "psutil")]
+    index = types.SimpleNamespace(flet_projects=lambda: None, prefetch=lambda *a: None, files=lambda name: [])
+    result = cmw.run_check(alone, index, transitive=False)
+    assert result.host["flet-libffmpeg"]["host-linux"] == ("n/a (phones only)", "")
+    assert result.errors and all(error.startswith("psutil") for error in result.errors)   # an app's package needs one
+
+
+def test_ffmpeg_libraries_must_be_the_lgpl_build():
+    good = b"\0--disable-encoders --enable-shared\0libavutil license: LGPL version 2.1 or later\0"
+    assert wh.lgpl_errors("libavutil.so", good) == []
+    errors = wh.lgpl_errors("libavutil.so", b"\0--enable-shared --enable-gpl\0license: GPL version 2 or later\0")
+    assert len(errors) == 2 and "--enable-gpl" in errors[0]
+
+
+def test_only_av_may_link_the_ffmpeg_frameworks():
+    for name in wh.FFMPEG_LIBS:
+        assert wh.AV_DYLIB.match(f"@rpath/{name}.dylib") and not wh.IOS_ALLOWED_DYLIB.match(f"@rpath/{name}.dylib")
+    assert not wh.AV_DYLIB.match("@rpath/libssl.dylib") and not wh.AV_DYLIB.match("/opt/homebrew/lib/libavutil.dylib")
 
 
 def _render_recipe(path: Path, sdk: str, arch: str = "arm64") -> dict:
@@ -1887,7 +1942,7 @@ def test_env_exports(proj, capsys):
     assert "forge_host=iOS" in out and "iphoneos_deployment_target" not in out and "openssl_static" not in out
     assert "rust_targets=aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios" in out
     assert wh.main(base + ["packages", "--platform", "ios"]) == 0
-    assert capsys.readouterr().out.split() == ["cryptography", "llama-cpp-python"]
+    assert capsys.readouterr().out.split() == ["cryptography", "llama-cpp-python", "flet-libffmpeg", "av", "pywhispercpp"]
     assert wh.main(["--manifest", str(root / "wheelhouse.toml"), "recipe", "--platform", "ios", "pillow"]) == 1
     assert "not built for ios" in capsys.readouterr().err
 
@@ -2526,8 +2581,8 @@ def test_real_manifest_retags_pypi_official_ios_pillow():
         assert url.endswith("/" + pillow.official_filename(t)) and re.fullmatch(r"[0-9a-f]{64}", sha)
     assert all(w.retag == () for w in manifest.wheels if w.name != "pillow")
     android, ios = wh.Ctx(cmw.DEFAULT_WHEELHOUSE_MANIFEST, "android"), wh.Ctx(cmw.DEFAULT_WHEELHOUSE_MANIFEST, "ios")
-    assert android.retagged() == [] and [w.name for w in android.wheels()] == ["cryptography", "pillow", "llama-cpp-python"]
-    assert [w.name for w in ios.wheels()] == ["cryptography", "llama-cpp-python"]
+    assert android.retagged() == [] and [w.name for w in android.wheels()] == ["cryptography", "pillow", "llama-cpp-python"] + VIDEO_WHEELS
+    assert [w.name for w in ios.wheels()] == ["cryptography", "llama-cpp-python"] + VIDEO_WHEELS
     assert [(w.name, t) for w, t in ios.retagged()] == [("pillow", t) for t in IOS]
     assert android.targets() == ANDROID and ios.targets() == IOS
 

@@ -3,8 +3,8 @@ use anyhow::{anyhow, Result};
 use glossarion_core::config::ConfigStore;
 use glossarion_core::profiles;
 use glossarion_providers::{
-    build_adapter, detect_refusal, AdapterKind, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
-    KeyRotator, ModelProvider, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
+    build_adapter, detect_refusal, sign_in_error, AdapterKind, CompletionRequest, CompletionResponse, KeyContext,
+    KeyPoolEntry, KeyRotator, ModelProvider, PoolPick, ProviderRegistry, SignInError, StreamCallback, StreamDelta,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -361,6 +361,33 @@ async fn intercept_generated_media(
     }
 }
 
+/// A saved key-pool entry as the rotator takes it.
+pub(crate) fn pool_entry(item: profiles::RawPoolEntry, id: i64) -> KeyPoolEntry {
+    KeyPoolEntry {
+        id,
+        keyless: glossarion_providers::keys::is_keyless_provider(&item.provider),
+        name: item.name,
+        provider: item.provider,
+        api_key: item.api_key,
+        model: item.model,
+        custom_endpoint: item.custom_endpoint,
+        enabled: item.enabled,
+        cooldown_until: 0,
+        temperature: item.temperature,
+        reasoning_effort: item.reasoning_effort,
+        thinking_budget: item.thinking_budget,
+        max_output_tokens: item.max_output_tokens,
+        cooldown_secs: item.cooldown_secs,
+        api_call_delay_ms: item.api_call_delay_ms,
+        api_call_delay_max_ms: item.api_call_delay_max_ms,
+        disabled_contexts: item.disabled_contexts,
+        request_parameters: item.request_parameters,
+        disable_schedule: item.disable_schedule,
+        queue_schedule: item.queue_schedule,
+        ..Default::default()
+    }
+}
+
 fn raw_entries_to_pool(
     raw: Vec<profiles::RawPoolEntry>,
     start_id: &mut i64,
@@ -368,30 +395,7 @@ fn raw_entries_to_pool(
 ) -> Vec<KeyPoolEntry> {
     let mut out = Vec::new();
     for item in raw {
-        let keyless = glossarion_providers::keys::is_keyless_provider(&item.provider);
-        let entry = KeyPoolEntry {
-            id: *start_id,
-            name: item.name,
-            provider: item.provider,
-            api_key: item.api_key,
-            model: item.model,
-            custom_endpoint: item.custom_endpoint,
-            enabled: item.enabled,
-            cooldown_until: 0,
-            temperature: item.temperature,
-            reasoning_effort: item.reasoning_effort,
-            thinking_budget: item.thinking_budget,
-            max_output_tokens: item.max_output_tokens,
-            cooldown_secs: item.cooldown_secs,
-            api_call_delay_ms: item.api_call_delay_ms,
-            api_call_delay_max_ms: item.api_call_delay_max_ms,
-            disabled_contexts: item.disabled_contexts,
-            request_parameters: item.request_parameters,
-            disable_schedule: item.disable_schedule,
-            queue_schedule: item.queue_schedule,
-            keyless,
-            ..Default::default()
-        };
+        let entry = pool_entry(item, *start_id);
         if entry.is_eligible_for(context) {
             out.push(entry);
             *start_id += 1;
@@ -545,6 +549,8 @@ pub fn build_context_rotators(
         KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],
         KeyContext::Translation => vec!["multi"],
         KeyContext::Inpainter => vec!["inpainter", "multi"],
+        KeyContext::Transcription => vec!["transcription", "multi"],
+        KeyContext::SubtitleOcr => vec!["qa_scan", "multi"],
         KeyContext::Fallback => vec!["fallback"],
     };
 
@@ -685,14 +691,22 @@ pub fn is_retryable_error(msg: &str) -> bool {
 /// The primary pool's next key, skipping the keys in `failed_ids` (keys that already failed this
 /// request in the current round). When none of the others can be picked the round is over: the
 /// set empties and the pick is made from the whole pool.
-fn pick_untried_primary(rot: &KeyRotator, context: KeyContext, failed_ids: &mut HashSet<i64>) -> PoolPick {
+///
+/// `signed_out_ids`: keys whose account is not signed in, skipped for the whole request.
+fn pick_untried_primary(
+    rot: &KeyRotator,
+    context: KeyContext,
+    failed_ids: &mut HashSet<i64>,
+    signed_out_ids: &HashSet<i64>,
+) -> PoolPick {
     if !failed_ids.is_empty() {
-        if let PoolPick::Ready(entry) = rot.pick_for(Some(context), failed_ids) {
+        let skip: HashSet<i64> = failed_ids.union(signed_out_ids).copied().collect();
+        if let PoolPick::Ready(entry) = rot.pick_for(Some(context), &skip) {
             return PoolPick::Ready(entry);
         }
         failed_ids.clear();
     }
-    rot.pick_for(Some(context), &HashSet::new())
+    rot.pick_for(Some(context), signed_out_ids)
 }
 
 /// After a retryable failure on primary key `failed_id`: whether another key this request has not
@@ -1111,7 +1125,32 @@ impl std::fmt::Display for SetupStopped {
 
 impl std::error::Error for SetupStopped {}
 
-/// The provider's setup (`prepare`: a local proxy start, a login), then the request. A graceful
+/// Run `work`, which sends nothing yet (a sign-in, a local proxy start), unless a graceful stop
+/// (`soft_stop`) ends it with [`SetupStopped`]. The stop is checked before every step of the work:
+/// a request that waited for another one's sign-in never starts its own after a stop.
+pub async fn until_soft_stop(
+    work: impl std::future::Future<Output = Result<()>>,
+    soft_stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let stopped = || soft_stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    tokio::pin!(work);
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let step = std::future::poll_fn(|cx| {
+            if stopped() {
+                return std::task::Poll::Ready(Err(anyhow::Error::new(SetupStopped)));
+            }
+            work.as_mut().poll(cx)
+        });
+        tokio::select! {
+            result = step => return result,
+            _ = poll.tick(), if soft_stop.is_some() => {}
+        }
+    }
+}
+
+/// The provider's setup (`prepare`: a local proxy start), then the request. A graceful
 /// stop (`soft_stop`) ends the setup with [`SetupStopped`]: the request is not in flight yet.
 /// Once it is sent only a hard stop (the caller's cancel token) ends it.
 pub async fn send_after_setup(
@@ -1120,28 +1159,48 @@ pub async fn send_after_setup(
     on_delta: Option<StreamCallback>,
     soft_stop: Option<&AtomicBool>,
 ) -> Result<CompletionResponse> {
-    let stopped = || soft_stop.is_some_and(|s| s.load(Ordering::SeqCst));
-    if stopped() {
-        return Err(anyhow::Error::new(SetupStopped));
-    }
-    let setup = adapter.prepare(req, on_delta.clone());
-    tokio::pin!(setup);
-    let mut poll = tokio::time::interval(Duration::from_millis(100));
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            r = &mut setup => {
-                r?;
-                break;
-            }
-            _ = poll.tick(), if soft_stop.is_some() => {
-                if stopped() {
-                    return Err(anyhow::Error::new(SetupStopped));
-                }
-            }
-        }
-    }
+    until_soft_stop(adapter.prepare(req, on_delta.clone()), soft_stop).await?;
     adapter.complete_stream(req.clone(), on_delta).await
+}
+
+/// A request took longer than "Timeout After".
+#[derive(Debug)]
+pub struct RequestTimedOut(Duration);
+
+impl std::fmt::Display for RequestTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "API call timed out after {} seconds", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for RequestTimedOut {}
+
+/// [`send_after_setup`] for an account that is signed in, ended by `time_limit` with
+/// [`RequestTimedOut`]. When the server refuses the login and it cannot be renewed, nothing is in
+/// flight any more: sign in again (stoppable) and send once more. The time the user needs for that
+/// does not count.
+pub async fn send_signed_in(
+    adapter: &dyn ModelProvider,
+    req: &CompletionRequest,
+    on_delta: Option<StreamCallback>,
+    soft_stop: Option<&AtomicBool>,
+    may_open_browser: bool,
+    time_limit: Option<Duration>,
+) -> Result<CompletionResponse> {
+    let send = || async {
+        let request = send_after_setup(adapter, req, on_delta.clone(), soft_stop);
+        match time_limit {
+            Some(limit) => tokio::time::timeout(limit, request).await.unwrap_or_else(|_| Err(RequestTimedOut(limit).into())),
+            None => request.await,
+        }
+    };
+    match send().await {
+        Err(e) if may_open_browser && matches!(sign_in_error(&e), Some(SignInError::Needed(_))) => {
+            until_soft_stop(adapter.sign_in(req, true, on_delta.clone()), soft_stop).await?;
+            send().await
+        }
+        result => result,
+    }
 }
 
 /// A safety block or refusal: the error message plus the text the provider did return, which
@@ -1219,6 +1278,8 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     // Primary keys that failed this request in the current round with a retryable error that is no
     // rate limit (5xx, empty answer, dropped stream): skipped until every usable key had its turn.
     let mut failed_primary_ids: HashSet<i64> = HashSet::new();
+    // Primary keys whose account is not signed in: another key of the pool answers instead.
+    let mut signed_out_ids: HashSet<i64> = HashSet::new();
     let mut trunc_retries_used = 0usize;
     let max_trunc_retries = ctx
         .config
@@ -1328,6 +1389,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     &ctx.rotators.primary,
                     ctx.rotators.context,
                     &mut failed_primary_ids,
+                    &signed_out_ids,
                 ) {
                     PoolPick::Ready(e) => (&ctx.rotators.primary_pool_name, false, false, e),
                     PoolPick::AllCoolingDown { wait_secs, soonest } => {
@@ -1816,7 +1878,54 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             "thinking disabled".into()
         };
 
-        if let Some(eb) = ctx.bus {
+        // Always build callback when EventBus is present so adapter status telemetry
+        // (route resolution, captcha flow, HTTP status, queue/prefill wait, first token)
+        // streams live into the UI log even when token streaming is disabled!
+        let stream_cb: Option<StreamCallback> = ctx.bus.map(|eb| {
+            let bus_c = eb.clone();
+            let jid = ctx.job_id.to_string();
+            let bid = ctx.book_id.to_string();
+            let stg = ctx.stage.to_string();
+            let ckey = ctx.chapter_key.to_string();
+            let emit_tokens = req.stream && stream_logs_on;
+            let send_think = stream_thinking_logs;
+            Arc::new(move |delta: StreamDelta| match delta {
+                StreamDelta::Content(s) => {
+                    if emit_tokens {
+                        bus_c.emit_stream_delta(&jid, &ckey, "content", &s, false);
+                    }
+                }
+                StreamDelta::Thinking(s) => {
+                    if emit_tokens && send_think {
+                        bus_c.emit_stream_delta(&jid, &ckey, "thinking", &s, false);
+                    }
+                }
+                StreamDelta::Status(msg) => {
+                    bus_c.log_stage(&jid, &bid, &stg, "info", "adapter_status", msg, None);
+                }
+            }) as StreamCallback
+        });
+
+        // The account's sign-in comes first: while the browser is waited for no API call is in
+        // progress. A pool never waits for an expired account while another key can answer.
+        let mut others: HashSet<i64> = HashSet::from([chosen_entry.id]);
+        let may_open_browser = if is_fallback {
+            others.extend(&tried_fallback_ids);
+            !ctx.rotators.fallback.has_usable(Some(ctx.rotators.context), &others)
+        } else if is_trunc {
+            pool_tag != "truncation_retry" && ctx.rotators.primary.len() <= 1
+        } else {
+            others.extend(&signed_out_ids);
+            !ctx.rotators.primary.has_usable(Some(ctx.rotators.context), &others)
+                && (ctx.rotators.primary.len() <= 1 || ctx.rotators.fallback.is_empty())
+        };
+        let signed_in = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(anyhow!("Cancelled")),
+            r = until_soft_stop(adapter.sign_in(&req, may_open_browser, stream_cb.clone()), ctx.soft_stop) => r,
+        };
+
+        if let Some(eb) = ctx.bus.filter(|_| signed_in.is_ok()) {
             eb.log_stage(
                 ctx.job_id,
                 ctx.book_id,
@@ -1851,66 +1960,28 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             }
         }
 
-        // Always build callback when EventBus is present so adapter status telemetry
-        // (route resolution, captcha flow, HTTP status, queue/prefill wait, first token)
-        // streams live into the UI log even when token streaming is disabled!
-        let stream_cb: Option<StreamCallback> = ctx.bus.map(|eb| {
-            let bus_c = eb.clone();
-            let jid = ctx.job_id.to_string();
-            let bid = ctx.book_id.to_string();
-            let stg = ctx.stage.to_string();
-            let ckey = ctx.chapter_key.to_string();
-            let emit_tokens = req.stream && stream_logs_on;
-            let send_think = stream_thinking_logs;
-            Arc::new(move |delta: StreamDelta| match delta {
-                StreamDelta::Content(s) => {
-                    if emit_tokens {
-                        bus_c.emit_stream_delta(&jid, &ckey, "content", &s, false);
-                    }
-                }
-                StreamDelta::Thinking(s) => {
-                    if emit_tokens && send_think {
-                        bus_c.emit_stream_delta(&jid, &ckey, "thinking", &s, false);
-                    }
-                }
-                StreamDelta::Status(msg) => {
-                    bus_c.log_stage(&jid, &bid, &stg, "info", "adapter_status", msg, None);
-                }
-            }) as StreamCallback
-        });
-
         let call_t0 = std::time::Instant::now();
-        // The provider's setup (a local proxy start, a login) sends nothing, so a graceful stop
-        // ends it too; only the request it then sends is in flight.
-        let fut = send_after_setup(adapter.as_ref(), &req, stream_cb, ctx.soft_stop);
+        // The provider's setup (a local proxy start) sends nothing, so a graceful stop ends it too;
+        // only the request it then sends is in flight.
+        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
+        // long, then it is abandoned and sent again (Timeout Attempts).
+        let fut = send_signed_in(adapter.as_ref(), &req, stream_cb, ctx.soft_stop, may_open_browser, chunk_timeout);
         tokio::pin!(fut);
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(90),
             Duration::from_secs(90),
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
-        // long, then it is abandoned and sent again (Timeout Attempts).
-        let request_deadline = async move {
-            match chunk_timeout {
-                Some(limit) => tokio::time::sleep(limit).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(request_deadline);
-        let mut request_timed_out = false;
 
+        let mut sign_in_failure = signed_in.err();
         let res = loop {
+            if let Some(e) = sign_in_failure.take() {
+                break Err(e);
+            }
             tokio::select! {
+                biased;
                 _ = ctx.cancel.cancelled() => break Err(anyhow!("Cancelled")),
                 r = &mut fut => break r,
-                _ = &mut request_deadline => {
-                    request_timed_out = true;
-                    break Err(anyhow!(
-                        "API call timed out after {} seconds",
-                        chunk_timeout.map(|d| d.as_secs()).unwrap_or(0)
-                    ));
-                }
                 _ = heartbeat.tick() => {
                     if let Some(eb) = ctx.bus {
                         let secs = call_t0.elapsed().as_secs();
@@ -1930,6 +2001,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             }
         };
+        let request_timed_out = res.as_ref().is_err_and(|e| e.is::<RequestTimedOut>());
         if res.as_ref().is_err_and(|e| e.is::<SetupStopped>()) {
             if let Some(eb) = ctx.bus {
                 eb.log_stage(
@@ -2063,8 +2135,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     return Err(last_err);
                 }
 
-                // 2. Empty response -> treat as retryable
-                if resp.text.trim().is_empty() {
+                // 2. Empty response -> treat as retryable. A subtitle picture can have no text: subtitle_ocr.rs decides.
+                let reason = resp.finish_reason.as_deref();
+                let ended = crate::subtitle_ocr::finished(reason) || is_truncated_finish_reason(reason);
+                if resp.text.trim().is_empty() && !(ctx.stage == "subtitle_ocr" && ended) {
                     let msg = format!(
                         "Provider returned an empty response (finish_reason={})",
                         resp.finish_reason.as_deref().unwrap_or("unknown")
@@ -2295,7 +2369,30 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     ctx.rotators.primary.record_error(chosen_entry.id, &msg);
                 }
 
-                if is_fatal_auth_error(&msg) {
+                let signed_out = sign_in_error(&last_err).is_some();
+                if signed_out && is_trunc {
+                    escalate_to_truncation = false;
+                    continue;
+                }
+                if signed_out && !is_fallback {
+                    signed_out_ids.insert(chosen_entry.id);
+                    if ctx.rotators.primary.has_usable(Some(ctx.rotators.context), &signed_out_ids) {
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                "api",
+                                "warn",
+                                "auth_failover",
+                                format!("🔑 [{}] {key_label}: its account is not signed in; using the next key of the pool", ctx.tag),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                }
+
+                if signed_out || is_fatal_auth_error(&msg) {
                     // Try fallback pool if primary key is unauthorized and fallback pool exists
                     if !is_fallback && !ctx.rotators.fallback.is_empty() {
                         escalate_to_fallback = true;
@@ -2586,6 +2683,99 @@ mod setup_stop_tests {
         let res = send_after_setup(&adapter, &CompletionRequest::default(), None, None).await;
         assert_eq!(res.unwrap().text, "ok");
     }
+
+    /// A sign-in route whose workers wait for one login (`auth::sign_in::sign_in_once`).
+    struct SignInRoute {
+        turn: tokio::sync::Mutex<()>,
+        signed_in: AtomicBool,
+        opened: AtomicUsize,
+        sent: AtomicUsize,
+        refuse_first: AtomicBool,
+    }
+
+    fn sign_in_route() -> SignInRoute {
+        SignInRoute {
+            turn: tokio::sync::Mutex::new(()),
+            signed_in: AtomicBool::new(false),
+            opened: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            refuse_first: AtomicBool::new(false),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SignInRoute {
+        async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_first.swap(false, Ordering::SeqCst) {
+                self.signed_in.store(false, Ordering::SeqCst);
+                return Err(SignInError::Needed("Sign in required".into()).into());
+            }
+            Ok(CompletionResponse { text: "ok".into(), ..Default::default() })
+        }
+
+        async fn sign_in(&self, _req: &CompletionRequest, interactive: bool, _cb: Option<StreamCallback>) -> Result<()> {
+            let _turn = self.turn.lock().await;
+            if self.signed_in.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if !interactive {
+                return Err(SignInError::Needed("Sign in required".into()).into());
+            }
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            while !self.signed_in.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
+
+        async fn list_models(&self, _api_key: &str, _base: Option<&str>) -> Result<Vec<ModelEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_ends_every_wait_for_a_sign_in_and_none_starts_another() {
+        let route = sign_in_route();
+        let soft = AtomicBool::new(false);
+        let req = CompletionRequest::default();
+        let waits = (0..5).map(|_| until_soft_stop(route.sign_in(&req, true, None), Some(&soft)));
+        let all = futures::future::join_all(waits);
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            soft.store(true, Ordering::SeqCst);
+            Instant::now()
+        };
+        let (results, stopped) = tokio::join!(all, stop);
+        assert!(stopped.elapsed() < Duration::from_secs(1));
+        assert!(results.into_iter().all(|r| r.unwrap_err().is::<SetupStopped>()));
+        assert_eq!(route.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_login_refused_by_the_server_is_renewed_once_and_the_request_sent_again() {
+        let route = sign_in_route();
+        route.refuse_first.store(true, Ordering::SeqCst);
+        let req = CompletionRequest::default();
+        // The user takes longer than "Timeout After" allows a request.
+        let send = send_signed_in(&route, &req, None, None, true, Some(Duration::from_millis(100)));
+        let user = async {
+            while route.opened.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            route.signed_in.store(true, Ordering::SeqCst);
+        };
+        let (answer, ()) = tokio::join!(send, user);
+        assert_eq!(answer.unwrap().text, "ok");
+        assert_eq!((route.sent.load(Ordering::SeqCst), route.opened.load(Ordering::SeqCst)), (2, 1));
+
+        // An entry of a pool with other keys fails instead.
+        route.refuse_first.store(true, Ordering::SeqCst);
+        let error = send_signed_in(&route, &req, None, None, false, None).await.unwrap_err();
+        assert!(sign_in_error(&error).is_some());
+        assert_eq!(route.opened.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[cfg(test)]
@@ -2620,7 +2810,7 @@ mod tests {
         let mut failed = HashSet::new();
         let (mut order, mut backoffs) = (Vec::new(), Vec::new());
         for n in 0..sends {
-            let id = picked(pick_untried_primary(rot, ctx, &mut failed));
+            let id = picked(pick_untried_primary(rot, ctx, &mut failed, &HashSet::new()));
             order.push(id);
             if !another_untried_primary_ready(rot, ctx, &mut failed, id, true) {
                 backoffs.push(n);
@@ -2659,11 +2849,11 @@ mod tests {
         let rot = rotator(&[1, 2], true, 1);
         let ctx = KeyContext::Translation;
         let mut failed = HashSet::new();
-        let first = picked(pick_untried_primary(&rot, ctx, &mut failed));
+        let first = picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new()));
         rot.mark_cooldown(first, 60);
         assert!(another_untried_primary_ready(&rot, ctx, &mut failed, first, false));
         assert!(failed.is_empty());
-        let second = picked(pick_untried_primary(&rot, ctx, &mut failed));
+        let second = picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new()));
         assert_ne!(first, second);
         // the rested key stays out; the other one failing too means waiting
         assert!(!another_untried_primary_ready(&rot, ctx, &mut failed, second, false));
@@ -2674,10 +2864,10 @@ mod tests {
         let rot = rotator(&[1, 2, 3], true, 1);
         let ctx = KeyContext::Translation;
         let mut failed = HashSet::new();
-        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed)), 1);
+        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new())), 1);
         assert!(another_untried_primary_ready(&rot, ctx, &mut failed, 1, true));
         // the probe did not move the cursor past key 2
-        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed)), 2);
+        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new())), 2);
     }
 
     fn checks_cfg(entries: &[(&str, Value)]) -> ConfigStore {
@@ -2833,6 +3023,168 @@ mod tests {
         let mut got = seen.lock().unwrap().clone();
         got.sort_by(|a, b| a.1.cmp(&b.1));
         (got, lines)
+    }
+
+    /// Pages the sign-ins of these tests opened (no real browser), by the client id in their URL.
+    fn opened_pages(client: &str) -> usize {
+        static URLS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        let urls = URLS.get_or_init(|| {
+            glossarion_providers::auth::set_url_opener(Some(Arc::new(|url: &str| {
+                URLS.get().unwrap().lock().unwrap().push(url.to_string());
+            })));
+            Mutex::default()
+        });
+        let query = format!("client_id={client}&");
+        urls.lock().unwrap().iter().filter(|url| url.contains(&query)).count()
+    }
+
+    /// Point `authgpt` at `dir` without a saved login, on a free callback port.
+    fn signed_out_authgpt(registry: &mut ProviderRegistry, client: &str, dir: &std::path::Path) {
+        let mut manifest = registry.get("authgpt").unwrap().clone();
+        manifest.auth_dir = Some(dir.to_path_buf());
+        let auth = manifest.auth.as_mut().unwrap();
+        auth.client_id = client.into();
+        auth.callback_port = None;
+        auth.token_url = "http://127.0.0.1:9/token".into();
+        auth.token_file = dir.join("tokens.json").to_string_lossy().into_owned();
+        registry.save_manifest(manifest).unwrap();
+        let saved = registry.get("authgpt").unwrap().auth.clone().unwrap();
+        assert!(saved.callback_port.is_none() && saved.auto_login && saved.client_id == client);
+    }
+
+    /// Owner's report: five workers on an expired AuthGPT login, then Stop.
+    #[tokio::test]
+    async fn stop_ends_a_run_that_waits_for_the_browser_sign_in() {
+        assert_eq!(opened_pages("dispatch-stop"), 0);
+        for graceful in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+            signed_out_authgpt(&mut registry, "dispatch-stop", dir.path());
+            let cfg = checks_cfg(&[("model", json!("authgpt/gpt-6")), ("delay", json!(0)), ("api_key", json!(""))]);
+            let providers = Arc::new(Mutex::new(registry));
+            let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "authgpt/gpt-6");
+            let bus = EventBus::new(64);
+            let mut events = bus.subscribe();
+            let base_req = CompletionRequest {
+                messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: "text".into() }],
+                ..Default::default()
+            };
+            let (cancel, soft_stop) = (CancellationToken::new(), AtomicBool::new(false));
+            let before = opened_pages("dispatch-stop");
+            let calls = futures::future::join_all((0..5).map(|_| {
+                dispatch_completion(DispatchContext {
+                    config: &cfg,
+                    providers: &providers,
+                    rotators: &rotators,
+                    default_model_spec: "authgpt/gpt-6",
+                    base_req: &base_req,
+                    max_retries: 3,
+                    cancel: &cancel,
+                    soft_stop: Some(&soft_stop),
+                    bus: Some(&bus),
+                    job_id: "job",
+                    book_id: "book",
+                    stage: "translate",
+                    tag: "ch",
+                    chapter_key: "ch",
+                    allow_streaming: false,
+                    check_refusals: false,
+                    retry_truncated: false,
+                })
+            }));
+            let stop = async {
+                for _ in 0..200 {
+                    if opened_pages("dispatch-stop") > before {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                if graceful {
+                    soft_stop.store(true, Ordering::SeqCst);
+                } else {
+                    cancel.cancel();
+                }
+                Instant::now()
+            };
+            let (results, stopped) = tokio::join!(calls, stop);
+            println!("graceful={graceful}: workers ended after {:.3} s", stopped.elapsed().as_secs_f64());
+            assert!(stopped.elapsed() < Duration::from_secs(1));
+            for result in results {
+                assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+            }
+            assert_eq!(opened_pages("dispatch-stop") - before, 1, "one browser, and none after the stop");
+            let mut log = String::new();
+            while let Ok(frame) = events.try_recv() {
+                log += &frame.data.to_string();
+            }
+            assert_eq!(log.matches("AuthGPT: sign-in needed: no ChatGPT account is signed in").count(), 1, "{log}");
+            assert_eq!(log.matches("AuthGPT: sign-in cancelled").count(), 1);
+            assert!(!log.contains("API call in progress"), "{log}");
+        }
+    }
+
+    /// A pool entry whose account is signed out does not hold up the run.
+    #[tokio::test]
+    async fn a_signed_out_pool_key_leaves_the_request_to_the_next_key() {
+        assert_eq!(opened_pages("dispatch-pool"), 0);
+        let (base, seen) = gemini_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+        signed_out_authgpt(&mut registry, "dispatch-pool", dir.path());
+        let mut gemini = registry.get("gemini").unwrap().clone();
+        gemini.base_url = base;
+        registry.save_manifest(gemini).unwrap();
+        let cfg = checks_cfg(&[
+            ("model", json!("gemini-helium")),
+            ("use_multi_api_keys", json!(true)),
+            ("multi_api_keys", json!([
+                {"name": "K1", "api_key": "", "provider": "authgpt", "model": "authgpt/gpt-6"},
+                {"name": "K2", "api_key": "fake-2", "provider": "gemini", "model": "gemini-helium"},
+            ])),
+            ("use_main_key_fallback", json!(false)),
+            ("use_fallback_keys", json!(false)),
+            ("enable_streaming", json!(false)),
+            ("delay", json!(0)),
+        ]);
+        let providers = Arc::new(Mutex::new(registry));
+        let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "gemini-helium");
+        let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
+        let base_req = CompletionRequest {
+            messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: "text".into() }],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let answer = dispatch_completion(DispatchContext {
+                config: &cfg,
+                providers: &providers,
+                rotators: &rotators,
+                default_model_spec: "gemini-helium",
+                base_req: &base_req,
+                max_retries: 1,
+                cancel: &CancellationToken::new(),
+                soft_stop: None,
+                bus: Some(&bus),
+                job_id: "job",
+                book_id: "book",
+                stage: "translate",
+                tag: "ch",
+                chapter_key: "ch",
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+            .await
+            .unwrap();
+            assert!(answer.key_label.ends_with(":K2"), "{}", answer.key_label);
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(opened_pages("dispatch-pool"), 0);
+        let mut log = String::new();
+        while let Ok(frame) = events.try_recv() {
+            log += &frame.data.to_string();
+        }
+        assert!(log.contains("K1: its account is not signed in; using the next key of the pool"), "{log}");
     }
 
     fn levels(got: &[(String, String, Value)]) -> Vec<(String, String, String)> {

@@ -10,12 +10,12 @@
 //! - `POST /api/runtime-deps/torch/download` `{"device": "cpu"|"gpu"}`: save the choice, download that libtorch
 //! - `POST /api/runtime-deps/torch/cancel`   stop the libtorch download (it resumes later)
 //! - `POST /api/runtime-deps/torch/check`    open the installed libtorch once and report whether it loads
-//! - `POST /api/runtime-deps/ffmpeg/download` download the pinned ffmpeg (`ffmpeg_deps`, never bundled)
+//! - `POST /api/runtime-deps/ffmpeg/download` download the pinned ffmpeg and ffprobe (`ffmpeg_deps`, never bundled)
 //! - `POST /api/runtime-deps/ffmpeg/cancel`   stop the ffmpeg download (it resumes later)
 //! - `POST /api/runtime-deps/pdfium/download` download the PDF page renderer (PDFium)
 //! - `POST /api/runtime-deps/pdfium/cancel`   stop the PDFium download (it resumes later)
 //! - `GET  /api/download-confirm`        the one-time download questions waiting for an answer
-//! - `POST /api/download-confirm/answer` `{"id": n, "accept": bool}`
+//! - `POST /api/download-confirm/answer` `{"id": n, "accept": bool}`, or `{"id", "choice", "remember"}`
 //! - `GET  /api/packages`                Settings > About & Updates > Packages (`glossarion_translator::packages`)
 //! - `POST /api/packages/install`        `{"id": "manga"}`: start that package's download
 //! - `POST /api/packages/cancel`         `{"id": "manga"}`: stop it (it resumes later)
@@ -119,7 +119,8 @@ async fn confirm_pending_route(State(st): State<AppState>, headers: HeaderMap) -
     Json(json!({ "questions": glossarion_providers::download_confirm::pending() })).into_response()
 }
 
-/// `{"id": n, "accept": bool}`.
+/// `{"id": n, "accept": bool}`, or for a question with its own buttons `{"id": n, "choice": id,
+/// "remember": bool}` ("Don't ask again": the answer's setting is saved and returned in `saved`).
 async fn confirm_answer_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -128,10 +129,24 @@ async fn confirm_answer_route(State(st): State<AppState>, headers: HeaderMap, Js
         return err_resp(StatusCode::BAD_REQUEST, "id is required");
     };
     let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
-    if !glossarion_providers::download_confirm::answer(id, accept) {
+    let choice = body.get("choice").and_then(Value::as_str);
+    let found = match choice {
+        Some(c) => glossarion_providers::download_confirm::answer_choice(id, c),
+        None => glossarion_providers::download_confirm::answer(id, accept),
+    };
+    if !found {
         return err_resp(StatusCode::NOT_FOUND, "That question was already answered");
     }
-    Json(json!({ "ok": true })).into_response()
+    let mut saved = serde_json::Map::new();
+    if body.get("remember").and_then(Value::as_bool).unwrap_or(false) {
+        if let Some((key, value)) = glossarion_providers::local_models::remember_gpu_answer(choice.unwrap_or("")) {
+            saved.insert(key.into(), json!(value));
+            if let Err(e) = st.config.patch(&saved) {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+    }
+    Json(json!({ "ok": true, "saved": saved })).into_response()
 }
 
 fn welcome_path(data_dir: &Path) -> PathBuf {
@@ -379,7 +394,7 @@ mod tests {
         let (code, v) = body_of(packages_route(State(st.clone()), HeaderMap::new()).await).await;
         assert_eq!(code, StatusCode::OK);
         let ids: Vec<&str> = v["packages"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, vec!["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos"]);
+        assert_eq!(ids, vec!["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos", "ffmpeg"]);
         assert_eq!(v["packages"][0]["label"], json!("Built in"));
         assert_eq!(v["groups"][0], json!(["mandatory", "Mandatory"]));
         assert_eq!(v["busy"], Value::Null);
@@ -398,7 +413,7 @@ mod tests {
         let (code, v) = body_of(packages_remove_route(State(st.clone()), HeaderMap::new(), Json(json!({"id": "qa_truncation"}))).await).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(v["removed"], json!({"removed": "qa_truncation", "restart_required": false}));
-        assert_eq!(v["packages"].as_array().unwrap().len(), 7);
+        assert_eq!(v["packages"].as_array().unwrap().len(), 8);
     }
 
     #[test]

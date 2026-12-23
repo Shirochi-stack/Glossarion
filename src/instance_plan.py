@@ -108,6 +108,8 @@ POOLS = {
                          ("USE_TRUNCATION_RETRY_KEYS",), ("TRUNCATION_RETRY_API_KEYS",)),
     "inpainter": ("inpainter_keys", "use_inpainter_keys", ("USE_INPAINTER_KEYS",), ("INPAINTER_API_KEYS",)),
     "tts": ("tts_keys", "use_tts_keys", ("USE_TTS_KEYS",), ("TTS_API_KEYS",)),
+    "transcription": ("transcription_keys", "use_transcription_keys", ("USE_TRANSCRIPTION_KEYS",),
+                      ("TRANSCRIPTION_API_KEYS",)),
 }
 
 #: The main GUI key (instance 1's): config.json's key and "Use Main GUI Key as Fallback #1".

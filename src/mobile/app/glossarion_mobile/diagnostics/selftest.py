@@ -515,6 +515,59 @@ def check_llama_engine(ctx: Context) -> dict[str, Any]:
     return engine_check()
 
 
+#: what a video's sound and picture subtitles are read with
+VIDEO_DECODERS = ("aac", "ac3", "eac3", "dca", "flac", "mp3", "opus", "vorbis", "pgssub", "dvdsub", "ass", "srt",
+                  "mov_text", "webvtt")
+
+
+def check_video_engines(ctx: Context) -> dict[str, Any]:
+    """Subtitles for videos on a phone: whisper.cpp loads, and PyAV writes a file with sound and a subtitle track,
+    lists its tracks and takes both out again, through ``video_media``. Off a phone the ffmpeg program does this."""
+    import runtime_packages
+
+    if not runtime_packages.on_phone():
+        raise CheckSkipped("only phones read videos with PyAV and transcribe in the app")
+    av = ctx.need("av")
+    ctx.need("_pywhispercpp")
+    import math
+    import shutil
+    import wave
+
+    import transcription_core
+    import video_media
+    import whisper_on_device
+
+    missing = [name for name in VIDEO_DECODERS if name not in av.codecs_available]
+    if missing:
+        raise AssertionError(f"FFmpeg has no {', '.join(missing)}")
+    work = fixtures.scratch_dir(ctx.paths.temp if ctx.paths is not None else None) / f"video-{os.getpid()}"
+    try:
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        tone, subtitle, video = work / "tone.wav", work / "tone.srt", work / "tone.mka"
+        with wave.open(str(tone), "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(16000)
+            target.writeframes(b"".join(int(8000 * math.sin(n / 6)).to_bytes(2, "little", signed=True)
+                                        for n in range(48000)))
+        subtitle.write_text(transcription_core.to_srt([transcription_core.Cue(500, 2000, "안녕하세요")]), encoding="utf-8")
+        video_media.mux(video_media.probe(str(tone)),
+                        [video_media.MuxTrack(str(subtitle), "ko", "Korean")], str(video))
+        info = video_media.probe(str(video))
+        tracks = [f"{stream.kind}:{stream.codec}:{stream.language}" for stream in info.streams]
+        taken = video_media.extract_subtitle(info, info.subtitles[0], str(work / "taken"))
+        if "안녕하세요" not in Path(taken).read_text(encoding="utf-8"):
+            raise AssertionError(f"the subtitle track of {tracks} reads differently")
+        video_media.extract_audio(info, str(work / "taken.wav"))
+        seconds = video_media.wav_seconds(str(work / "taken.wav"))
+        if abs(seconds - 3.0) > 0.05:
+            raise AssertionError(f"3 seconds of sound came back as {seconds}")
+        return {"av": av.__version__, "tracks": tracks, "whisper": whisper_on_device.describe()[:300]}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def check_llama_suite(ctx: Context) -> dict[str, Any]:
     """Suite ``llama``: download (or reuse) the GLOSSARION_LLAMA_SUITE_PRESET model, load it, generate
     through the ``local/`` route, unload; prints the GLOSSARION_LLAMA line."""
@@ -768,6 +821,7 @@ SUITES: dict[str, tuple[tuple[str, Callable[[Context], dict[str, Any]]], ...]] =
         ("scan_interpreters", check_scan_interpreters),
         ("share_link_crypto", check_share_link_crypto),
         ("llama_engine", check_llama_engine),
+        ("video_engines", check_video_engines),
     ),
     "e2e": _e2e_checks(),
     "llama": (("llama_download_generate", check_llama_suite), ("llama_vision_describe", check_llama_vision)),

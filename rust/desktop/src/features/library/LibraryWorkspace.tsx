@@ -10,7 +10,7 @@ import { BookDetailsModal } from "./BookDetailsModal";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import type { BookCard } from "../../lib/api";
 import { libraryCardPreset, libraryCoverAspect, libraryGridStyle, normalizeSort, sortBooks, type LibrarySort } from "../../lib/librarySettings";
-import { revealPath, toggleFloatingPill } from "../../lib/platform";
+import { isVideoOrAudio, revealPath, toggleFloatingPill } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
 
 type Tab = "all" | "translating" | "completed" | "manga";
@@ -449,14 +449,16 @@ export function LibraryWorkspace() {
           >
             <Languages size={13} className="text-muted" /> Open in Translate
           </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => openInWorkspace(menuState.book, "epub")}
-            className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-fg hover:bg-[var(--hairline)]"
-          >
-            <BookOpen size={13} className="text-muted" /> Open in EPUB Studio
-          </button>
+          {!isVideoOrAudio(menuState.book.source_path || menuState.book.path) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => openInWorkspace(menuState.book, "epub")}
+              className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-fg hover:bg-[var(--hairline)]"
+            >
+              <BookOpen size={13} className="text-muted" /> Open in EPUB Studio
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

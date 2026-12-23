@@ -345,6 +345,32 @@ def test_authza_request_stops_while_proxy_start_waits_for_lock(mode, tmp_path, m
     assert sends == [] and launched == []
 
 
+@pytest.mark.parametrize("module", [antigravity_proxy, glm_proxy], ids=["antigravity", "authza"])
+def test_a_stopped_start_does_not_go_on_when_the_next_run_clears_the_stop(module, tmp_path, monkeypatch):
+    """The start waits for the launch lock when Stop comes; the flags are clear again before it gets the lock."""
+    monkeypatch.setattr(module, "check_proxy_health", lambda *_a: {"healthy": False, "error": "down"})
+    if module is glm_proxy:
+        monkeypatch.setattr(glm_proxy, "_external_proxy_url", lambda _account: None)
+        monkeypatch.setattr(glm_proxy, "has_credentials", lambda *_a: True)
+    else:
+        monkeypatch.setattr(antigravity_proxy, "_ensure_proxy_config", lambda: str(tmp_path))
+    launched = _forbid_launch(monkeypatch, module)
+    before = set(threading.enumerate())
+    held = _HeldLock(module._proxy_launch_lock)
+    stop = threading.Event()
+    try:
+        _later(0.3, stop.set)
+        status = module.ensure_proxy_running(log_fn=lambda _m: None, should_stop=stop.is_set)
+        stop.clear()
+    finally:
+        held.done()
+    assert status["cancelled"] is True
+    for thread in set(threading.enumerate()) - before:
+        thread.join(5)
+        assert not thread.is_alive()
+    assert launched == []
+
+
 def test_arena_stream_stops_while_proxy_start_blocks(monkeypatch):
     unblock = threading.Event()
     monkeypatch.setattr(autharena_proxy, "ensure_proxy_running",

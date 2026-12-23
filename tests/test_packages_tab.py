@@ -79,7 +79,7 @@ def test_rows_are_grouped_with_purpose_state_size_and_their_own_buttons(make_pan
     assert backend.calls and all(thread != main for name, thread, _ in backend.calls if name == 'statuses')
     assert group_ids(panel, 'mandatory') == ['app']
     assert group_ids(panel, 'recommended') == ['manga', 'pytorch', 'gpu']
-    assert group_ids(panel, 'optional') == ['huggingface', 'qa_truncation', 'argos', 'local_voice']
+    assert group_ids(panel, 'optional') == ['huggingface', 'qa_truncation', 'argos', 'local_voice', 'ffmpeg']
     titles = [panel.findChild(QGroupBox, f'packages_group_{g}').title() for g in rp.GROUPS]
     assert titles == ['Mandatory', 'Recommended', 'Optional']
     assert text_of(panel, 'packages_intro') == rp.PACKAGES_INTRO

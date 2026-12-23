@@ -1109,7 +1109,7 @@ impl GlossaryStore {
     pub fn book_ids(&self) -> Result<Vec<String>> {
         self.db.with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT DISTINCT book_id FROM glossary_terms ORDER BY book_id",
+                "SELECT DISTINCT book_id FROM glossary_terms WHERE instr(book_id, '::') = 0 ORDER BY book_id",
             )?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
@@ -1456,6 +1456,28 @@ impl GlossaryStore {
         order.sort_by_key(|t| t.id);
         crate::glossary_files::remember_file_rows(output_folder, name, &rows, &order);
         Ok(loaded)
+    }
+
+    /// Give book `to` the glossary of book `from` (each an id with its output folder): the file itself, as
+    /// PySide6 hands it from one language of a video to the next, or the entries when the file no longer
+    /// holds them. Nothing when `from` has no entries.
+    pub fn copy_book(&self, from: (&str, &Path), to: (&str, &Path)) -> Result<()> {
+        let rows = self.list(from.0)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let order = crate::glossary_files::in_file_order(from.1, &rows).unwrap_or_else(|| rows.iter().collect());
+        let terms: Vec<NewGlossaryTerm> = order.into_iter().map(Into::into).collect();
+        self.replace_all(to.0, &terms)?;
+        match crate::glossary_files::file_with_rows(from.1, &rows).filter(|f| f.is_file()) {
+            Some(file) => {
+                self.load_book_file(to.0, &file, &terms, to.1)?;
+            }
+            None => {
+                self.export_book_files(to.0, to.1)?;
+            }
+        }
+        Ok(())
     }
 
     fn write_glossary_json(
@@ -3015,6 +3037,36 @@ mod tests {
         // PySide6 seeds the description column on a fresh config (custom_glossary_fields)
         assert!(text.starts_with("type,raw_name,translated_name,gender,description\n"), "{text}");
         assert!(dir.path().join("glossary.json").is_file());
+    }
+
+    #[test]
+    fn a_copied_glossary_is_the_file_itself() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["a", "b", "c"].map(|name| dir.path().join(name));
+        folders.iter().for_each(|f| std::fs::create_dir_all(f).unwrap());
+        // terms before characters: not the order this app writes
+        let text = "Glossary Columns: translated_name, gender\n\n=== TERMS ===\n* 검 = Sword\n\n=== CHARACTERS ===\n* 린 = Lin [Female]\n";
+        let loaded = dir.path().join("mine.csv");
+        std::fs::write(&loaded, text).unwrap();
+        let terms = [g2_term("term", "검", "Sword", ""), g2_term("character", "린", "Lin", "Female")];
+        store.load_book_file("a", &loaded, &terms, &folders[0]).unwrap();
+        let first = store.list("a").unwrap()[0].id;
+        store.update(first, serde_json::json!({"aliases": ["칼"], "auto_inject": false}).as_object().unwrap()).unwrap();
+
+        store.copy_book(("a", &folders[0]), ("b", &folders[1])).unwrap();
+        assert_eq!(std::fs::read_to_string(folders[1].join("glossary.csv")).unwrap(), text);
+        let rows = store.list("b").unwrap();
+        assert_eq!((rows.len(), &*rows[0].source, rows[0].auto_inject), (2, "검", false));
+        assert_eq!(rows[0].aliases, ["칼"]);
+        assert!(crate::glossary_files::file_with_rows(&folders[1], &rows).is_some());
+
+        // entries the file does not have: the copy is written from them
+        store.add("b", &g2_term("term", "성", "Castle", "")).unwrap();
+        store.copy_book(("b", &folders[1]), ("c", &folders[2])).unwrap();
+        assert!(std::fs::read_to_string(folders[2].join("glossary.csv")).unwrap().contains("* 성 = Castle"));
+        store.copy_book(("nothing", &folders[1]), ("c", &folders[2])).unwrap();
+        assert_eq!(store.list("c").unwrap().len(), 3);
     }
 
     #[test]

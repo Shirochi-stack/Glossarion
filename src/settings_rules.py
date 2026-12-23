@@ -138,11 +138,12 @@ ENABLED_KEY_POOL_TOGGLES = {
     'truncation_retry_keys': 'use_truncation_retry_keys',
     'inpainter_keys': 'use_inpainter_keys',
     'tts_keys': 'use_tts_keys',
+    'transcription_keys': 'use_transcription_keys',
 }
 
 #: The six pools the login-route scans read (TranslatorGUI._has_authgpt_in_key_pools,
 #: _has_authgem_in_key_pools, _has_authgem_vertex_in_key_pools, _has_authcd_in_key_pools,
-#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS.
+#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS/transcription.
 LOGIN_KEY_POOL_TOGGLES = {
     'multi_api_keys': 'use_multi_api_keys',
     'fallback_keys': 'use_fallback_keys',
@@ -2485,6 +2486,17 @@ def _extraction_method_rule(method):
     return predicate
 
 
+def _subtitle_ocr_rule(part):
+    # Subtitles > Picture subtitles (OCR): the language is for the automatic model, the detector for the models on this
+    # computer, the prompts, "Pictures at once" and the delay for Vision Keys
+    def predicate(config):
+        import subtitle_ocr
+
+        settings = subtitle_ocr.load(config)
+        return {'auto': settings.model == 'auto', 'local': not settings.uses_keys, 'keys': settings.uses_keys}[part]
+    return predicate
+
+
 def _glossary_append_prompt(config):
     # update_append_prompt_state: the append format prompt follows the Append Glossary toggle
     return _flag(config, 'append_glossary')
@@ -2504,7 +2516,10 @@ for _rule_id, _predicate in (
         ('glossary:targeted_extraction', _glossary_targeted),
         ('glossary:append_prompt', _glossary_append_prompt),
         ('extraction:standard', _extraction_method_rule('standard')),
-        ('extraction:enhanced', _extraction_method_rule('enhanced'))):
+        ('extraction:enhanced', _extraction_method_rule('enhanced')),
+        ('subtitle_ocr:auto', _subtitle_ocr_rule('auto')),
+        ('subtitle_ocr:local', _subtitle_ocr_rule('local')),
+        ('subtitle_ocr:keys', _subtitle_ocr_rule('keys'))):
     register_visibility_rule(_rule_id, _predicate)
 del _rule_id, _predicate
 

@@ -167,6 +167,16 @@ def test_phones_use_the_pc_server(monkeypatch):
     assert kp.ensure_ready("koboldpull/hf.co/koboldcpp/tts/Kokoro_no_espeak_Q4.gguf", "tts") == "http://192.168.1.5:5001"
 
 
+def test_the_flet_app_on_a_computer_starts_koboldcpp_itself(monkeypatch):
+    # every Flet run sets the mobile switches; GLOSSARION_PLATFORM says what the device really is
+    monkeypatch.setenv("GLOSSARION_MOBILE", "1")
+    monkeypatch.setenv("GLOSSARION_NO_PROCESSES", "1")
+    monkeypatch.setenv("GLOSSARION_PLATFORM", "desktop")
+    assert not kp._phone()
+    monkeypatch.setenv("GLOSSARION_PLATFORM", "ios")
+    assert kp._phone()
+
+
 def test_the_api_client_routes_koboldpull_without_a_key():
     from unified_api_client import UnifiedClient
 

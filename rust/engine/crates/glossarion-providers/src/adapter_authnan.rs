@@ -10,6 +10,7 @@ use crate::adapter::{
     StreamCallback, StreamDelta,
 };
 use crate::auth::oauth::{accept_callback, generate_pkce, open_url, random_state, AuthUrl};
+use crate::auth::sign_in::{sign_in_once, SignInError, SignInText};
 use crate::auth::token_store::{self, TokenFile};
 use crate::manifest::{AdapterKind, AuthConfig, ProviderManifest};
 use anyhow::{anyhow, bail, Context, Result};
@@ -150,6 +151,16 @@ struct Pending {
     state: String,
     created: Instant,
     cancel: Arc<AtomicBool>,
+    /// The task that waits for the browser's callback.
+    listener: tokio::task::AbortHandle,
+}
+
+impl Pending {
+    /// Close the callback listener; a key exchange already under way is discarded.
+    fn end(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.listener.abort();
+    }
 }
 
 fn pending_map() -> &'static Mutex<HashMap<String, Pending>> {
@@ -174,32 +185,20 @@ pub async fn authnan_begin_login(manifest: &ProviderManifest) -> Result<AuthUrl>
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     let auth_url = build_auth_url(&challenge, &state, &redirect_uri);
     let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let mut map = pending_map().lock().unwrap_or_else(|p| p.into_inner());
-        map.retain(|_, p| p.created.elapsed() < Duration::from_secs(3600));
-        if let Some(old) = map.insert(
-            manifest.id.clone(),
-            Pending {
-                verifier: verifier.clone(),
-                state: state.clone(),
-                created: Instant::now(),
-                cancel: cancel.clone(),
-            },
-        ) {
-            old.cancel.store(true, Ordering::SeqCst);
-        }
-    }
+    let id = manifest.id.clone();
     let manifest = manifest.clone();
+    let code_verifier = verifier.clone();
+    let finished = cancel.clone();
     let expected = state.clone();
-    tokio::spawn(async move {
+    let listener = tokio::spawn(async move {
         let result: Result<()> = async {
             let (code, returned) =
                 accept_callback(listener, Duration::from_secs(PENDING_SECONDS)).await?;
             if returned != expected {
                 bail!("NanoGPT OAuth state mismatch; start sign-in again");
             }
-            let tokens = exchange_code(&code, &verifier).await?;
-            if cancel.load(Ordering::SeqCst) {
+            let tokens = exchange_code(&code, &code_verifier).await?;
+            if finished.load(Ordering::SeqCst) {
                 bail!("NanoGPT sign-in cancelled");
             }
             let _guard = write_lock().lock().await;
@@ -211,13 +210,30 @@ pub async fn authnan_begin_login(manifest: &ProviderManifest) -> Result<AuthUrl>
             let mut map = pending_map().lock().unwrap_or_else(|p| p.into_inner());
             if map
                 .get(&manifest.id)
-                .map(|p| Arc::ptr_eq(&p.cancel, &cancel))
+                .map(|p| Arc::ptr_eq(&p.cancel, &finished))
                 .unwrap_or(false)
             {
                 map.remove(&manifest.id);
             }
         }
-    });
+    })
+    .abort_handle();
+    {
+        let mut map = pending_map().lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, p| p.created.elapsed() < Duration::from_secs(3600));
+        if let Some(old) = map.insert(
+            id,
+            Pending {
+                verifier,
+                state: state.clone(),
+                created: Instant::now(),
+                cancel,
+                listener,
+            },
+        ) {
+            old.end();
+        }
+    }
     Ok(AuthUrl {
         auth_url,
         manual_url: None,
@@ -262,7 +278,7 @@ pub async fn authnan_complete(manifest: &ProviderManifest, input: &str) -> Resul
     if pending.created.elapsed() > Duration::from_secs(PENDING_SECONDS) {
         bail!("NanoGPT sign-in expired; start sign-in again");
     }
-    pending.cancel.store(true, Ordering::SeqCst); // the loopback listener is no longer needed
+    pending.end(); // the loopback listener is no longer needed
     let (code, state) = parse_completion_input(input)?;
     if !state.is_empty() && state != pending.state {
         bail!("NanoGPT OAuth state mismatch; start sign-in again");
@@ -280,7 +296,7 @@ pub fn authnan_logout(manifest: &ProviderManifest) -> Result<bool> {
         .unwrap_or_else(|p| p.into_inner())
         .remove(&manifest.id)
     {
-        pending.cancel.store(true, Ordering::SeqCst);
+        pending.end();
     }
     token_store::remove_tokens(&token_file(manifest)?)
 }
@@ -289,50 +305,64 @@ pub fn authnan_logout(manifest: &ProviderManifest) -> Result<bool> {
 // The key
 // ---------------------------------------------------------------------------
 
-fn login_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    &LOCK
+/// NanoGPT refused the saved key (it is removed then): the reason of the next sign-in.
+static KEY_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// The saved key. Never opens a browser: without one it is [`SignInError::Needed`].
+fn saved_key(manifest: &ProviderManifest) -> Result<String> {
+    token_store::read_tokens(&token_file(manifest)?)
+        .filter(usable)
+        .map(|tokens| tokens.access_token)
+        .ok_or_else(|| {
+            SignInError::Needed("Sign in required for provider 'authnan' (sign in with NanoGPT first)".into()).into()
+        })
 }
 
-/// The saved key. With `auto_login`, a missing key opens the browser approval and waits for it.
-async fn access_token(manifest: &ProviderManifest, auto_login: bool) -> Result<String> {
-    let path = token_file(manifest)?;
-    if let Some(tokens) = token_store::read_tokens(&path).filter(usable) {
-        return Ok(tokens.access_token);
+/// The approval a run waits for: its listener closes with the wait (Stop, timeout or success).
+struct WaitedApproval<'a> {
+    id: &'a str,
+    state: String,
+}
+
+impl Drop for WaitedApproval<'_> {
+    fn drop(&mut self) {
+        let mut map = pending_map().lock().unwrap_or_else(|p| p.into_inner());
+        if map.get(self.id).is_some_and(|pending| pending.state == self.state) {
+            if let Some(pending) = map.remove(self.id) {
+                pending.end();
+            }
+        }
     }
-    if !auto_login {
-        bail!("Sign in required for provider 'authnan' (sign in with NanoGPT first)");
-    }
-    // Serialize the login: one approval at a time, others take its key.
-    let _guard = login_lock().lock().await;
-    if let Some(tokens) = token_store::read_tokens(&path).filter(usable) {
-        return Ok(tokens.access_token);
-    }
+}
+
+/// Open the approval page and wait until its key is saved.
+async fn approve_in_browser(manifest: &ProviderManifest) -> Result<()> {
     let start = authnan_begin_login(manifest).await?;
+    let _listener = WaitedApproval { id: &manifest.id, state: start.state };
     open_url(&start.auth_url);
     let deadline = Instant::now() + Duration::from_secs(PENDING_SECONDS);
     while Instant::now() < deadline {
-        if let Some(tokens) = token_store::read_tokens(&path).filter(usable) {
-            return Ok(tokens.access_token);
+        if saved_key(manifest).is_ok() {
+            KEY_REFUSED.store(false, Ordering::SeqCst);
+            return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     bail!("NanoGPT login timed out or no authorization code was received")
 }
 
-/// A key after NanoGPT rejected `rejected`: the saved one is dropped when it is still the
-/// rejected one, then the login runs again.
-async fn recover_from_unauthorized(manifest: &ProviderManifest, rejected: &str) -> Result<String> {
-    {
-        let _guard = write_lock().lock().await;
-        let path = token_file(manifest)?;
-        if let Some(tokens) = token_store::read_tokens(&path) {
-            if tokens.access_token == rejected {
-                token_store::remove_tokens(&path)?;
-            }
+/// NanoGPT refused `rejected`: the saved key is dropped when it is still that one. The key another
+/// request got in the meantime, else [`SignInError::Needed`].
+async fn key_after_refusal(manifest: &ProviderManifest, rejected: &str) -> Result<String> {
+    let _guard = write_lock().lock().await;
+    let path = token_file(manifest)?;
+    if let Some(tokens) = token_store::read_tokens(&path) {
+        if tokens.access_token == rejected {
+            token_store::remove_tokens(&path)?;
+            KEY_REFUSED.store(true, Ordering::SeqCst);
         }
     }
-    access_token(manifest, true).await
+    saved_key(manifest)
 }
 
 fn chat_manifest(manifest: &ProviderManifest) -> ProviderManifest {
@@ -375,7 +405,7 @@ impl AuthNanAdapter {
             bail!("Enter a model name after authnan/");
         }
         let chat = build_adapter(chat_manifest(&self.manifest));
-        let mut key = access_token(&self.manifest, true).await?;
+        let mut key = saved_key(&self.manifest)?;
         let mut recovered = false;
         loop {
             let mut attempt = req.clone();
@@ -387,17 +417,12 @@ impl AuthNanAdapter {
                     if !text.contains("http 401") || recovered {
                         return Err(error);
                     }
-                    // One reauthentication does not consume a retry.
                     if let Some(callback) = on_delta.as_ref() {
                         callback(StreamDelta::Status(
-                            "🔄 AuthNan: NanoGPT rejected the key (HTTP 401); signing in again…".into(),
+                            "🔄 AuthNan: NanoGPT rejected the key (HTTP 401)".into(),
                         ));
                     }
-                    key = recover_from_unauthorized(&self.manifest, &key)
-                        .await
-                        .map_err(|e| {
-                            anyhow!("NanoGPT reauthentication failed: {e} (HTTP 401)")
-                        })?;
+                    key = key_after_refusal(&self.manifest, &key).await?;
                     recovered = true;
                 }
             }
@@ -409,6 +434,28 @@ impl AuthNanAdapter {
 impl ModelProvider for AuthNanAdapter {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
         self.complete_inner(req, None).await
+    }
+
+    async fn sign_in(&self, _req: &CompletionRequest, interactive: bool, on_delta: Option<StreamCallback>) -> Result<()> {
+        let Err(needed) = saved_key(&self.manifest) else {
+            return Ok(());
+        };
+        if !interactive {
+            return Err(needed);
+        }
+        let path = token_file(&self.manifest)?;
+        let text = SignInText {
+            label: "NanoGPT",
+            account: 0,
+            reason: if path.is_file() || KEY_REFUSED.load(Ordering::SeqCst) {
+                "your saved NanoGPT key has expired or was refused"
+            } else {
+                "no NanoGPT account is signed in"
+            },
+            wait: Duration::from_secs(PENDING_SECONDS),
+        };
+        let signed_in = || saved_key(&self.manifest).is_ok();
+        sign_in_once(&path.to_string_lossy(), text, &on_delta, signed_in, approve_in_browser(&self.manifest)).await
     }
 
     async fn complete_stream(
@@ -424,7 +471,7 @@ impl ModelProvider for AuthNanAdapter {
         _api_key: &str,
         base_url_override: Option<&str>,
     ) -> Result<Vec<ModelEntry>> {
-        let key = access_token(&self.manifest, false).await?;
+        let key = saved_key(&self.manifest)?;
         let chat = chat_manifest(&self.manifest);
         let base = base_url_override
             .map(str::trim)
@@ -583,5 +630,35 @@ mod tests {
         assert_eq!(chat.adapter, AdapterKind::OpenaiCompatible);
         assert!(chat.requires_api_key && chat.auth.is_none());
         assert_eq!(chat.base_url, SUBSCRIPTION_BASE_URL);
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_approval_wait_and_frees_its_port() {
+        use crate::auth::sign_in::{log_lines, recorded_urls};
+        let urls = recorded_urls();
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = ProviderManifest {
+            id: "authnan-stop-test".into(),
+            adapter: AdapterKind::AuthNan,
+            auth: Some(AuthConfig::default()),
+            auth_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let adapter = AuthNanAdapter { manifest };
+        let req = CompletionRequest { model: "authnan/x".into(), ..Default::default() };
+        // The request itself never opens a browser.
+        assert!(adapter.complete(req.clone()).await.unwrap_err().to_string().contains("Sign in required"));
+
+        let (callback, lines) = log_lines();
+        let wait = adapter.sign_in(&req, true, callback);
+        assert!(tokio::time::timeout(Duration::from_millis(500), wait).await.is_err());
+        let page = urls.lock().unwrap().iter().find(|url| url.starts_with(AUTH_URL)).cloned().unwrap();
+        let query: HashMap<_, _> = url::Url::parse(&page).unwrap().query_pairs().into_owned().collect();
+        let port = url::Url::parse(&query["callback_url"]).unwrap().port().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok(), "the callback port is still held");
+        let lines = lines.lock().unwrap();
+        assert!(lines[0].starts_with("🔐 NanoGPT: sign-in needed: no NanoGPT account is signed in."), "{lines:?}");
+        assert_eq!(lines[1..], ["⏹️ NanoGPT: sign-in cancelled."]);
     }
 }

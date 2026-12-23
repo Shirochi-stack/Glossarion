@@ -1049,15 +1049,30 @@ class APIKeyPool:
             logger.error(f"[Thread-{thread_name}] No keys available at all")
             return None
 
-    def get_key_for_request(self, force_rotation: bool = False,
-                            rotation_frequency: int = 1, context=None) -> Optional[Tuple[APIKeyEntry, int, str]]:
+    def seconds_until_ready(self, exclude=(), context=None) -> Optional[float]:
+        """How long until a key can take a request: 0 when one can now, None when only keys in ``exclude`` (indexes),
+        disabled ones or ones in their Request Queue window are left."""
+        with self.key_selection_lock:
+            waits = []
+            for index, key in enumerate(self.keys):
+                if index in exclude or key.queue_deferred(context) or not key_enabled_for_context(key, context):
+                    continue
+                rest = self._rate_limit_cache.get_remaining_cooldown(f"Key#{index+1} ({key.model})")
+                if key.is_cooling_down and key.last_error_time:
+                    cooldown = getattr(key, 'error_cooldown', None) or key.cooldown
+                    rest = max(rest, cooldown - (time.time() - key.last_error_time))
+                waits.append(max(0.0, rest))
+            return min(waits, default=None)
+
+    def get_key_for_request(self, force_rotation: bool = False, rotation_frequency: int = 1, context=None,
+                            exclude=()) -> Optional[Tuple[APIKeyEntry, int, str]]:
         """Select a key for a stateless request while respecting rotation frequency.
 
         Dedicated batch/parallel requests use a fresh temporary client for each
         call, so thread assignments cannot carry their request count. This
         pool-level selector keeps one count shared by those calls. A key that
         enters cooldown is replaced immediately, regardless of the configured
-        frequency.
+        frequency. ``exclude``: indexes of keys this request has given up on.
         """
         if self._is_stop_requested():
             logger.info("Stop requested during request key selection, returning None")
@@ -1075,7 +1090,7 @@ class APIKeyPool:
 
             current_index = self._request_rotation_index
             current_available = False
-            if current_index is not None and 0 <= current_index < len(self.keys):
+            if current_index is not None and 0 <= current_index < len(self.keys) and current_index not in exclude:
                 current_key = self.keys[current_index]
                 current_key_id = f"Key#{current_index+1} ({current_key.model})"
                 with self.key_locks.get(current_index, threading.Lock()):
@@ -1100,6 +1115,9 @@ class APIKeyPool:
 
                 key_index = self._rotation_index
                 self._rotation_index = (self._rotation_index + 1) % len(self.keys)
+                if key_index in exclude:
+                    attempts += 1
+                    continue
                 key = self.keys[key_index]
                 key_id = f"Key#{key_index+1} ({key.model})"
 
@@ -2496,6 +2514,7 @@ class MultiAPIKeyDialog(QDialog):
         else:
             dialog = getattr(translator_gui, dialog_attr)
             try:
+                dialog._add_local_transcription_entry(preview_pool)
                 dialog._refresh_visible_key_pool_views()
             except Exception:
                 pass
@@ -3998,6 +4017,15 @@ class MultiAPIKeyDialog(QDialog):
             self.translator_gui.config['use_tts_keys'] = use_tts
             self.translator_gui.use_tts_keys_var = use_tts
 
+            # Save Transcription keys toggle
+            use_transcription = (
+                self.use_transcription_keys_checkbox.isChecked()
+                if hasattr(self, 'use_transcription_keys_checkbox')
+                else bool(self.translator_gui.config.get('use_transcription_keys', False))
+            )
+            self.translator_gui.config['use_transcription_keys'] = use_transcription
+            self.translator_gui.use_transcription_keys_var = use_transcription
+
             # Save config
             self.translator_gui.save_config(show_message=False)
 
@@ -4219,6 +4247,7 @@ class MultiAPIKeyDialog(QDialog):
         if self.preview_pool == 'fallback':
             self._create_fallback_section(scrollable_layout)
         else:
+            self._add_local_transcription_entry(self.preview_pool)
             self._create_dedicated_key_pool_section(scrollable_layout, self.preview_pool)
         scrollable_layout.addStretch(1)
         self._create_button_bar(dialog_layout)
@@ -4245,6 +4274,7 @@ class MultiAPIKeyDialog(QDialog):
             ('qa_scan', self._create_qa_scan_section),
             ('inpainter', self._create_inpainter_section),
             ('tts', self._create_tts_section),
+            ('transcription', self._create_transcription_section),
         )
 
     def _prepare_deferred_key_pool_sections(self, parent_layout):
@@ -9082,6 +9112,8 @@ class MultiAPIKeyDialog(QDialog):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(region_entry)
+        if pool == 'transcription':   # the search lists GGUF models; Whisper files are not among them
+            return container
         button = QPushButton("🤗 Search Hugging Face")
         button.setToolTip("Find a GGUF model on Hugging Face and put it in this pool's model field "
                           "(Ollama runs it through ollamapull/)")
@@ -11815,6 +11847,17 @@ class MultiAPIKeyDialog(QDialog):
         except Exception:
             pass
 
+    def _add_local_transcription_entry(self, pool_name: Optional[str]) -> bool:
+        """The user opened the Transcription Keys view or turned the pool on: add the free local entry when it has
+        none. Building the section is not enough, the full manager builds every pool's."""
+        if pool_name != 'transcription':
+            return False
+        import transcription_core
+        added = transcription_core.ensure_local_transcription_entry(self.translator_gui.config)
+        if added:
+            self._schedule_key_pool_config_flush(pool_name, refresh_keys=True, refresh_parent=False)
+        return added
+
     def _create_dedicated_key_pool_section(self, parent_layout, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)
         container = QWidget()
@@ -11972,11 +12015,55 @@ class MultiAPIKeyDialog(QDialog):
             setattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), voice_entry)
             add_grid.addWidget(voice_entry, 4, 4)
 
+        if pool_name == 'transcription':
+            endpoint_entry.setPlaceholderText("http://localhost:8000/v1/audio/transcriptions (your own server; key optional)")
+            frame_layout.addWidget(self._transcription_run_row())
+
         self._create_dedicated_key_pool_list(frame_layout, pool_name)
         container_layout.addWidget(frame)
         parent_layout.addWidget(container)
         self._dedicated_load_keys(pool_name)
         self._dedicated_toggle_section(pool_name)
+
+    def _transcription_run_row(self):
+        """Which entries transcribe and what koboldpull/ runs on; also where "Don't ask again" of the GPU question is
+        undone."""
+        import transcription_core
+        config = self.translator_gui.config
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 10)
+        layout.setSpacing(8)
+        layout.addWidget(QLabel("Transcribe with:"))
+        self.transcription_backend_combo = QComboBox()
+        for backend, label in transcription_core.BACKENDS:
+            self.transcription_backend_combo.addItem(label, backend)
+        self.transcription_backend_combo.setCurrentIndex(max(
+            0, self.transcription_backend_combo.findData(config.get('video_transcribe_backend', 'ask'))))
+        self.transcription_backend_combo.setToolTip(transcription_core.BACKEND_TIP)
+        layout.addWidget(self.transcription_backend_combo)
+        layout.addSpacing(16)
+        layout.addWidget(QLabel("koboldpull/ transcribes on:"))
+        self.transcription_device_combo = QComboBox()
+        for device, label in transcription_core.DEVICES:
+            self.transcription_device_combo.addItem(label, device)
+        self.transcription_device_combo.setCurrentIndex(max(
+            0, self.transcription_device_combo.findData(config.get('transcription_local_device', 'ask'))))
+        self.transcription_device_combo.setToolTip(transcription_core.DEVICE_TIP)
+        layout.addWidget(self.transcription_device_combo)
+        layout.addStretch()
+
+        def save(key, combo):
+            config[key] = combo.currentData()
+            self._schedule_key_pool_config_flush('transcription', refresh_parent=False)
+
+        for key, combo in ((transcription_core.BACKEND_KEY, self.transcription_backend_combo),
+                           (transcription_core.DEVICE_KEY, self.transcription_device_combo)):
+            combo.setMinimumWidth(150)
+            self._apply_combobox_icon(combo)
+            self._disable_combobox_mousewheel(combo)
+            combo.currentIndexChanged.connect(lambda _index, k=key, c=combo: save(k, c))
+        return row
 
     def _create_dedicated_key_pool_list(self, parent_layout, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)
@@ -12194,7 +12281,17 @@ class MultiAPIKeyDialog(QDialog):
         tree = self._dedicated_widget(pool_name, 'tree')
         return [tree.indexOfTopLevelItem(item) for item in tree.selectedItems()]
 
+    def _dedicated_untestable(self, pool_name: str) -> bool:
+        """The chat key test can't check Transcription keys (a koboldpull/ entry would be downloaded and started as a
+        chat model): say so, send nothing and keep no result."""
+        if pool_name != 'transcription':
+            return False
+        QMessageBox.information(self, "Not testable", key_pool_service.UNTESTABLE_POOLS[pool_name])
+        return True
+
     def _dedicated_test_selected(self, pool_name: str):
+        if self._dedicated_untestable(pool_name):
+            return
         spec = self._dedicated_pool_spec(pool_name)
         indices = self._dedicated_selected_indices(pool_name)
         if not indices:
@@ -12207,6 +12304,8 @@ class MultiAPIKeyDialog(QDialog):
             QTimer.singleShot(100, lambda p=pool_name, kd=keys[index], i=index: self._dedicated_test_single_key(p, kd, i))
 
     def _dedicated_test_all(self, pool_name: str):
+        if self._dedicated_untestable(pool_name):
+            return
         spec = self._dedicated_pool_spec(pool_name)
         keys = self._dedicated_keys(pool_name)
         if not keys:
@@ -12362,6 +12461,8 @@ class MultiAPIKeyDialog(QDialog):
         setattr(self.translator_gui, f"use_{pool_name}_keys_var", enabled)
         self._on_pool_enabled_changed(pool_name)
         live_updates = self._can_emit_live_key_pool_updates()
+        if live_updates and enabled and self._add_local_transcription_entry(pool_name):
+            self._dedicated_load_keys(pool_name)
         if live_updates:
             self._broadcast_key_pool_config_changed(pool_name, refresh_keys=False)
             self._dedicated_set_env(pool_name, enabled)
@@ -12713,6 +12814,9 @@ class MultiAPIKeyDialog(QDialog):
 
     def _create_tts_section(self, parent_layout):
         self._create_dedicated_key_pool_section(parent_layout, 'tts')
+
+    def _create_transcription_section(self, parent_layout):
+        self._create_dedicated_key_pool_section(parent_layout, 'transcription')
 
     def _save_and_close(self):
         """Save configuration"""

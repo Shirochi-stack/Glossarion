@@ -38,7 +38,7 @@ pub struct ModelFile {
 pub struct ModelSpec {
     pub id: &'static str,
     pub name: &'static str,
-    /// `detector`, `inpaint` or `ocr`.
+    /// `detector`, `inpaint` or `ocr`; `subtitle_ocr`: reads a video's picture subtitles.
     pub role: &'static str,
     /// The PySide6 setting value that selects the model (see [`MangaModelInfo::variant`]).
     pub variant: &'static str,
@@ -335,6 +335,316 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
                 url: "https://github.com/felixdittrich92/OnnxTR/releases/download/v0.7.1/crnn_vgg16_bn-743599aa.onnx",
                 size: 63_213_845,
                 sha256: "743599aa33cb4d254e14f3fe013f1c2a49eaff1329a7ec451844a0caa4f84bc5",
+            },
+        ],
+    },
+    // Picture subtitles (subtitle_ocr.rs): the models of ocrrr, as `manga_models._SUBTITLE_OCR_ROWS` pins them.
+    ModelSpec {
+        id: "subocr_detector",
+        name: "PP-OCRv5 text detector for subtitles",
+        role: "subtitle_ocr",
+        variant: "detector",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5_mobile_det.onnx",
+                url: "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/d19f569c677b3b883276a901a2cefe1aaf0e36a6/ppocrv5_det_infer.onnx",
+                size: 4_826_518,
+                sha256: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_qota",
+        name: "Qota-OCR: Korean + Chinese/Japanese/English",
+        role: "subtitle_ocr",
+        variant: "qota",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/qota/rec.onnx",
+                url: "https://huggingface.co/atonlee/Qota-OCR/resolve/b3e644a61b307b55d82839016576cbee03670d58/onnx/model.onnx",
+                size: 26_743_431,
+                sha256: "27ccd15d20a753652273a49e36b75530477687738dd503edce5f4e2b819a4d36",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/qota/characters.json",
+                url: "https://huggingface.co/atonlee/Qota-OCR/resolve/b3e644a61b307b55d82839016576cbee03670d58/preprocessor_config.json",
+                size: 333_099,
+                sha256: "fffcd60e1d556f2529efeb026797bbea269951c0f633812852c2aa33aa42e460",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-korean",
+        name: "PP-OCRv5 Korean",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-korean",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-korean/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/rec.onnx",
+                size: 13_401_252,
+                sha256: "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-korean/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt",
+                size: 47_451,
+                sha256: "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-chinese",
+        name: "PP-OCRv5 Chinese + Japanese + English",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-chinese",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-chinese/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/chinese/rec.onnx",
+                size: 84_468_836,
+                sha256: "26fa4f47060f58e25962b9af6beaee05c8182b90e026c4ecc6db165d9dfdc38a",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-chinese/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/chinese/dict.txt",
+                size: 74_012,
+                sha256: "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-chinese-mobile",
+        name: "PP-OCRv5 mobile Chinese + Japanese + English",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-chinese-mobile",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-chinese-mobile/rec.onnx",
+                url: "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/d19f569c677b3b883276a901a2cefe1aaf0e36a6/ppocrv5_rec_infer.onnx",
+                size: 16_534_782,
+                sha256: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-chinese-mobile/characters.txt",
+                url: "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/d19f569c677b3b883276a901a2cefe1aaf0e36a6/ppocrv5_dict.txt",
+                size: 92_395,
+                sha256: "1ea29636956177e400af712d9782e7693f3fb25f98617bed10479d2965a836fd",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv4-japan",
+        name: "PP-OCRv4 Japanese",
+        role: "subtitle_ocr",
+        variant: "ppocrv4-japan",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv4-japan/rec.onnx",
+                url: "https://huggingface.co/cycloneboy/japan_PP-OCRv4_rec_infer/resolve/8b74c9c49566cda5dee25c719bb85890363f1d49/model.onnx",
+                size: 9_735_983,
+                sha256: "bb0f23444c059d27a615c1a426414240bbd02d3658900d0455e007dc47d3e4a4",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv4-japan/characters.txt",
+                url: "https://huggingface.co/cycloneboy/japan_PP-OCRv4_rec_infer/resolve/8b74c9c49566cda5dee25c719bb85890363f1d49/japan_dict.txt",
+                size: 21_731,
+                sha256: "2a0842e81ef31d6a99d811a36fc12c33e37aa9406667ef1bd9b468f9108a66bf",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-english",
+        name: "PP-OCRv5 English",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-english",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-english/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/english/rec.onnx",
+                size: 7_830_888,
+                sha256: "4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-english/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/english/dict.txt",
+                size: 1_416,
+                sha256: "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-latin",
+        name: "PP-OCRv5 Latin: French, German, Spanish...",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-latin",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-latin/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/latin/rec.onnx",
+                size: 7_862_832,
+                sha256: "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-latin/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/latin/dict.txt",
+                size: 1_634,
+                sha256: "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-cyrillic",
+        name: "PP-OCRv5 Cyrillic: Russian, Ukrainian...",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-cyrillic",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-cyrillic/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/eslav/rec.onnx",
+                size: 7_870_092,
+                sha256: "dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-cyrillic/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/eslav/dict.txt",
+                size: 1_663,
+                sha256: "3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-arabic",
+        name: "PP-OCRv5 Arabic",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-arabic",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-arabic/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/arabic/rec.onnx",
+                size: 8_978_664,
+                sha256: "7982d371612785238fd99080cff36354deaec84fdc6ff7da9c82af4243fa0c9a",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-arabic/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/arabic/dict.txt",
+                size: 405,
+                sha256: "637c27c88512c22089bef927b34ada08f748dc132ac70facd68d8202384c2726",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-greek",
+        name: "PP-OCRv5 Greek",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-greek",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-greek/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/greek/rec.onnx",
+                size: 7_791_200,
+                sha256: "13373f736dbb229e96945fc41c2573403d91503b0775c7b7294839e0c5f3a7a3",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-greek/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/greek/dict.txt",
+                size: 1_103,
+                sha256: "31defc62c0c3ad3674a82da6192226a2ba98ef4ff014a7045cb88d59f9c3de31",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-thai",
+        name: "PP-OCRv5 Thai",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-thai",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-thai/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/thai/rec.onnx",
+                size: 7_873_480,
+                sha256: "2b6e56b1872200349e227574c25aeb0e0f9af9b8356e9ff5f75ac543a535669a",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-thai/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/thai/dict.txt",
+                size: 1_767,
+                sha256: "57f5406f94bb6688fb7077f7be65f08bbd71cecf48c01ea26c522cb5c4836b7a",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-devanagari",
+        name: "PP-OCRv5 Devanagari: Hindi, Marathi...",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-devanagari",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-devanagari/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/hindi/rec.onnx",
+                size: 8_980_224,
+                sha256: "43df175fa3c877fbf7bcc4e5bd1e203e24ec450cd3ea96c9e802c86e39a4d4cf",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-devanagari/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/hindi/dict.txt",
+                size: 508,
+                sha256: "b5f1be6d8bbff1a19fb96c5d4ca96a423380234bb7d2ce0e07b5838adb4d18ea",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-tamil",
+        name: "PP-OCRv5 Tamil",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-tamil",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-tamil/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/tamil/rec.onnx",
+                size: 8_970_084,
+                sha256: "fba9a00af746c8f3ef4f091cf966880222cd7245a60f6a953670593630c0ca4f",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-tamil/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/tamil/dict.txt",
+                size: 352,
+                sha256: "e93e694814afd9ff1e918b6f4bb4267fb4c65a9344ee5d7464f9135b90c0a270",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "subocr_ppocrv5-telugu",
+        name: "PP-OCRv5 Telugu",
+        role: "subtitle_ocr",
+        variant: "ppocrv5-telugu",
+        description: "Reads picture subtitles (Settings > Subtitles).",
+        files: &[
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-telugu/rec.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/telugu/rec.onnx",
+                size: 8_976_064,
+                sha256: "669946d9ad4de93e8d1b13f7e72c59cc2cc2de91bb24e22aad7503a6cc5757ee",
+            },
+            ModelFile {
+                filename: "subtitle_ocr/ppocrv5-telugu/characters.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/telugu/dict.txt",
+                size: 429,
+                sha256: "ee9946a60d7701977474e89883694a4ca20eaa3868a23334bf7940dcd008f0f9",
             },
         ],
     },
@@ -1020,7 +1330,7 @@ mod tests {
         for spec in MANGA_MODEL_CATALOG {
             assert!(ids.insert(spec.id), "duplicate id {}", spec.id);
             assert!(!spec.files.is_empty(), "{} has no files", spec.id);
-            assert!(matches!(spec.role, "detector" | "inpaint" | "ocr"), "{}: role {}", spec.id, spec.role);
+            assert!(matches!(spec.role, "detector" | "inpaint" | "ocr" | "subtitle_ocr"), "{}: role {}", spec.id, spec.role);
             for f in spec.files {
                 assert!(f.size > 0, "{}: {} has no size", spec.id, f.filename);
                 assert_eq!(f.sha256.len(), 64, "{}: {} has no sha256", spec.id, f.filename);
