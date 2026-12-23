@@ -69,8 +69,10 @@ jobs:
         # tests/conftest.py (which puts src/ on sys.path locally) is not tracked.
         PYTHONPATH: ${{ github.workspace }}/src
         QT_QPA_PLATFORM: offscreen
+        # test_video_media.py: also install the pinned ffmpeg / ffprobe and run them on generated videos.
+        GLOSSARION_FFMPEG_E2E: '1'
       run: |
-        pip install --no-cache-dir pytest
+        pip install --no-cache-dir pytest av==19.0.2
         # Own process: this file's UnifiedClient tests and the tests of the list
         # below change shared client state for each other.
         python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic -rs --junitxml=build/test-results/ocagy.xml \
@@ -78,6 +80,7 @@ jobs:
         python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic -rs --junitxml=build/test-results/python.xml \
           tests/test_anti_duplicate_wire.py \
           tests/test_mobile_runtime.py \
+          tests/test_proxy_start_stop.py \
           tests/test_safe_image.py \
           tests/test_cv2_decode_gate.py \
           tests/test_mobile_compat_patches_core.py \
@@ -95,6 +98,7 @@ jobs:
           tests/test_text_jobs.py \
           tests/test_translation_pipeline.py \
           tests/test_epub_extension_detect.py \
+          tests/test_epub_output_version.py \
           tests/test_direct_text_core.py \
           tests/test_settings_rules.py \
           tests/test_model_catalog_core.py \
@@ -113,6 +117,13 @@ jobs:
           tests/test_multipass_keeps_refined_rows.py \
           tests/test_qa_stop_instant.py \
           tests/test_subtitle_formats.py \
+          tests/test_video_media.py \
+          tests/test_transcription.py \
+          tests/test_whisper_on_device.py \
+          tests/test_subtitle_style.py \
+          tests/test_subtitle_ocr.py \
+          tests/test_video_subtitle_job.py \
+          tests/test_video_subtitle_dialogs.py \
           tests/test_block_other_scripts.py \
           tests/test_ollamapull_batch_readiness.py \
           tests/test_hf_search_core.py \
@@ -163,6 +174,9 @@ jobs:
           tests/test_sdlxliff_review_core.py \
           tests/test_image_job.py \
           tests/test_rpgmaker_job.py \
+          tests/test_rpgmaker_all_text.py \
+          tests/test_rpgmaker_plugin_code.py \
+          tests/test_rpgmaker_progress.py \
           tests/test_async_batch_core.py \
           tests/test_review_run_core.py \
           tests/test_u7_tool_cores.py \
@@ -185,6 +199,7 @@ jobs:
           tests/test_gemini_free_ai_mode.py \
           tests/test_schema_p5b.py \
           tests/test_other_settings_streaming_texts.py \
+          tests/test_async_translator_in_other_settings.py \
           tests/test_respect_retry_after.py \
           tests/test_api_delay_range.py \
           tests/test_empty_tag_cleanup.py \
@@ -192,6 +207,12 @@ jobs:
           tests/test_instance_plan.py \
           tests/test_multi_instance_backend.py \
           tests/test_unified_glossary_lock.py \
+          tests/test_glossary_entry_loss.py \
+          tests/test_glossary_request_parity.py \
+          tests/test_glossary_request_paths.py \
+          tests/test_glossary_dedup_parity.py \
+          tests/test_tracker_parity.py \
+          tests/test_relations_layout_parity.py \
           tests/test_key_instance_column.py \
           tests/test_instance_worker.py \
           tests/test_instance_runs.py \
@@ -217,6 +238,10 @@ jobs:
           tests/test_auth_pool_dropdowns.py \
           tests/test_image_pool_config_persistence.py \
           tests/test_gemini_future_and_br_chapters.py \
+          tests/test_gemini_system_instruction_and_levels.py \
+          tests/test_gemini_thinking_levels_poll.py \
+          tests/test_multikey_thinking_level.py \
+          tests/test_gemini_thinking_off_routes.py \
           tests/test_gemini_long_decode.py \
           tests/test_webtoon_run_fixes.py \
           tests/test_console_window.py \
@@ -229,18 +254,30 @@ jobs:
           tests/test_placeholder_conditions.py \
           tests/test_placeholder_links.py \
           tests/test_refinement_relations_linking.py \
+          tests/test_refinement_enhanced_prompts.py \
           tests/test_same_character_links.py \
           tests/test_custom_endpoint_discovery.py \
           tests/test_custom_image_references.py \
           tests/test_interactive_images_style_reference.py \
           tests/test_interactive_images_style_reference_gui.py \
           tests/test_interactive_images_pick_characters.py \
+          tests/test_interactive_images_pick_frequency.py \
           tests/test_interactive_images_priority_outfits.py \
           tests/test_interactive_images_additional_art.py \
           tests/test_interactive_images_sheet_tools.py \
           tests/test_interactive_images_sheet_tools_gui.py \
+          tests/test_interactive_images_versions.py \
+          tests/test_interactive_images_versions_gui.py \
+          tests/test_interactive_images_regenerate_image.py \
           tests/test_interactive_images_auto_expand.py \
           tests/test_interactive_images_auto_expand_gui.py \
+          tests/test_description_tracking.py \
+          tests/test_description_tracker_gui.py \
+          tests/test_interactive_images_not_visible_comment.py \
+          tests/test_interactive_images_previous_descriptions.py \
+          tests/test_interactive_images_profile_type.py \
+          tests/test_interactive_images_art_no_tts_pool.py \
+          tests/test_auth_sign_in_stop.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \
@@ -303,6 +340,11 @@ jobs:
             "relations_tracking",
             # a 404 on a custom prefix searches the real endpoint (desktop and mobile share it)
             "custom_endpoint_discovery",
+            # video and audio files for the subtitle feature (tracks, sidecar files, mux) and the ffmpeg pins
+            "video_media", "ffmpeg_deps", "transcription_core", "subtitle_settings", "subtitle_style", "video_subtitle_job",
+            "whisper_on_device",
+            # picture subtitles read into text
+            "subtitle_ocr", "ppocr_engine",
         )
         failed = []
         for name in SHARED:

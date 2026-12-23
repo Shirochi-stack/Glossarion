@@ -354,64 +354,6 @@ pub fn apply_custom_replacements(
     text
 }
 
-/// Build a confident Character Gender & Relations context block from matched glossary terms
-/// when `include_gender_context`, `enable_gender_nuance`, or `glossary_enable_relations_tracker`
-/// is enabled (and respects `glossary_skip_gender_tracking` & `unified_glossary_exclude_gender_entries`).
-pub fn build_gender_and_relations_context(
-    config: &glossarion_core::config::ConfigStore,
-    matched_terms: &[glossarion_core::glossary::GlossaryTerm],
-) -> String {
-    let skip_gender = config.get_bool_any(
-        &[
-            "glossary_skip_gender_tracking",
-            "unified_glossary_exclude_gender_entries",
-        ],
-        false,
-    );
-    let include_gender = !skip_gender
-        && config.get_bool_any(&["include_gender_context", "enable_gender_nuance"], true);
-    let include_relations = config.get_bool_any(
-        &[
-            "glossary_enable_relations_tracker",
-            "glossary_minimal_include_relations",
-        ],
-        false,
-    );
-    if !include_gender && !include_relations {
-        return String::new();
-    }
-
-    let mut lines = Vec::new();
-    for t in matched_terms {
-        let is_char = t.category.eq_ignore_ascii_case("character");
-        let g = t.gender.trim();
-        let note = t.note.trim();
-        let has_confident_gender = include_gender
-            && is_char
-            && !g.is_empty()
-            && !matches!(
-                g.to_ascii_lowercase().as_str(),
-                "unknown" | "n/a" | "none" | "?"
-            );
-        let has_relation_note = include_relations && !note.is_empty();
-        if has_confident_gender || has_relation_note {
-            let mut line = format!("- {} ({})", t.translation, t.source);
-            if has_confident_gender {
-                line.push_str(&format!(" [Gender: {g}]"));
-            }
-            if has_relation_note {
-                line.push_str(&format!(" — {note}"));
-            }
-            lines.push(line);
-        }
-    }
-    if lines.is_empty() {
-        return String::new();
-    }
-    // Glossarion sends gender/relations as glossary entry fields, with no instruction text of its own.
-    format!("\n\n{}\n", lines.join("\n"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn applies_custom_regex_and_gender_relations_context() {
+    fn applies_custom_regex_replacements() {
         let db = glossarion_core::db::Db::open_in_memory().unwrap();
         let cfg = glossarion_core::config::ConfigStore::new(db);
         let mut map = serde_json::Map::new();
@@ -445,34 +387,9 @@ mod tests {
                 { "pattern": "disabled_word", "replacement": "NOPE", "enabled": false }
             ]),
         );
-        map.insert("include_gender_context".into(), serde_json::json!(true));
-        map.insert(
-            "glossary_enable_relations_tracker".into(),
-            serde_json::json!(true),
-        );
         cfg.patch(&map).unwrap();
 
         let out = apply_custom_replacements(&cfg, "<p>Mr. Gu said disabled_word.</p>", "post");
         assert_eq!(out, "<p>Master Gu said disabled_word.</p>");
-
-        let terms = vec![glossarion_core::glossary::GlossaryTerm {
-            id: 1,
-            book_id: "b1".into(),
-            source: "顾旭".into(),
-            translation: "Gu Xu".into(),
-            category: "Character".into(),
-            gender: "Male".into(),
-            aliases: vec![],
-            note: "Protagonist, clerk of Exorcism Bureau".into(),
-            auto_inject: true,
-            occurrences: 5,
-            first_chapter: "1".into(),
-            extra: Default::default(),
-        }];
-        let gr = build_gender_and_relations_context(&cfg, &terms);
-        assert!(!gr.contains("CHARACTER GENDER"));
-        assert!(gr.contains("Gu Xu"));
-        assert!(gr.contains("[Gender: Male]"));
-        assert!(gr.contains("Exorcism Bureau"));
     }
 }

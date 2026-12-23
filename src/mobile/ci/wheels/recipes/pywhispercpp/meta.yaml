@@ -1,0 +1,75 @@
+# whisper.cpp for phones: the on-device entries of the Transcription pool (src/whisper_on_device.py). Written for
+# Glossarion (flet-dev/mobile-forge has no such recipe; its ncnn and duckdb recipes are the model).
+#
+# pywhispercpp 1.5.1's binding over the whisper.cpp 1.8.5 its sdist carries, as ONE extension module with ggml linked in
+# statically: llama-cpp-python ships its own libggml*.so of another version, and Gradle merges every library of the app
+# into one folder. The same ggml settings as ../llama-cpp-python's CPU build: GGML_NATIVE, OpenMP, llamafile, BLAS and
+# Accelerate off, 16 KB pages on Android, no GPU backend.
+#
+# arm64 phones get the module twice (PYWHISPERCPP_FAST_ARCH, patches/mobile.patch): _pywhispercpp runs on every armv8.0
+# phone, _pywhispercpp_fast uses dotprod and fp16, which make Whisper several times faster and which every phone since
+# about 2018 has. whisper_on_device.py asks the CPU which one to load. The emulator and simulators have the first only.
+package:
+  name: pywhispercpp
+  version: "1.5.1"
+
+build:
+  number: 1000
+  script_env:
+    _PYTHON_SYSCONFIGDATA_NAME: '{sysconfigdata_name}'
+    # the sdist is unpacked inside forge's own git checkout
+    SETUPTOOLS_SCM_PRETEND_VERSION: "1.5.1"
+# {% if arch == 'arm64-v8a' or sdk == 'iphoneos' %}
+    PYWHISPERCPP_FAST_ARCH: armv8.2-a+dotprod+fp16
+# {% endif %}
+# {% if sdk == 'android' %}
+    CMAKE_ARGS: >-
+      -DCMAKE_TOOLCHAIN_FILE={NDK_ROOT}/build/cmake/android.toolchain.cmake
+      -DANDROID_ABI={ANDROID_ABI}
+      -DANDROID_NATIVE_API_LEVEL={ANDROID_API_LEVEL}
+      -DANDROID_STL=c++_static
+      -DCMAKE_MODULE_LINKER_FLAGS=-Wl,-z,max-page-size=16384
+      -DPYBIND11_FINDPYTHON=NEW
+      -DPython_EXECUTABLE={CROSS_VENV_PYTHON}
+      -DPython_INCLUDE_DIR={HOST_PYTHON_HOME}/include/python{py_version_short}
+      -DPython_LIBRARY={HOST_PYTHON_HOME}/lib/libpython{py_version_short}.so
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      -DBUILD_SHARED_LIBS=OFF
+      -DGGML_NATIVE=OFF
+      -DGGML_OPENMP=OFF
+      -DGGML_LLAMAFILE=OFF
+      -DGGML_BLAS=OFF
+      -DGGML_ACCELERATE=OFF
+      -DGGML_CCACHE=OFF
+# {% else %}
+    # The `ninja` pip package crashes importing on the iOS crossenv python; with a generator set setup.py leaves it out.
+    CMAKE_GENERATOR: Unix Makefiles
+    IPHONEOS_DEPLOYMENT_TARGET: '13.0'
+    CMAKE_ARGS: >-
+      -DCMAKE_SYSTEM_NAME=iOS
+      -DCMAKE_OSX_SYSROOT={{ sdk }}
+      -DCMAKE_OSX_DEPLOYMENT_TARGET={{ sdk_version }}
+      -DCMAKE_OSX_ARCHITECTURES={{ arch }}
+      -DPYBIND11_FINDPYTHON=NEW
+      -DPython_EXECUTABLE={CROSS_VENV_PYTHON}
+      -DPython_INCLUDE_DIR={HOST_PYTHON_HOME}/include/python{py_version_short}
+      -DPython_LIBRARY={HOST_PYTHON_HOME}/lib/libpython{py_version_short}.dylib
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      -DBUILD_SHARED_LIBS=OFF
+      -DGGML_NATIVE=OFF
+      -DGGML_OPENMP=OFF
+      -DGGML_LLAMAFILE=OFF
+      -DGGML_BLAS=OFF
+      -DGGML_ACCELERATE=OFF
+      -DGGML_METAL=OFF
+      -DGGML_CCACHE=OFF
+# {% endif %}
+
+requirements:
+  build:
+    # setup.py runs CMake itself; with forge's --no-isolation it must be in the build venv
+    - cmake
+    - ninja
+
+patches:
+  - mobile.patch

@@ -13,7 +13,7 @@
       "macos"
     ],
     "approx_size": 0,
-    "recommended_with_nvidia": false,
+    "variant_of": "",
     "delegate": "app"
   },
   {
@@ -30,14 +30,14 @@
       "macos"
     ],
     "approx_size": 125829120,
-    "recommended_with_nvidia": false,
+    "variant_of": "",
     "delegate": ""
   },
   {
     "id": "gpu",
-    "title": "NVIDIA GPU acceleration",
+    "title": "PyTorch (GPU)",
     "purpose": "CUDA PyTorch and onnxruntime-gpu, so the manga models and the local voice run on an NVIDIA card.",
-    "group": "optional",
+    "group": "recommended",
     "needs_any": [],
     "conflicts": [],
     "replaces": [
@@ -48,14 +48,14 @@
       "linux"
     ],
     "approx_size": 3145728000,
-    "recommended_with_nvidia": true,
+    "variant_of": "pytorch",
     "delegate": ""
   },
   {
     "id": "pytorch",
     "title": "PyTorch (CPU)",
     "purpose": "For the PyTorch bubble detector and inpainter models.",
-    "group": "optional",
+    "group": "recommended",
     "needs_any": [],
     "conflicts": [
       "gpu"
@@ -67,7 +67,7 @@
       "macos"
     ],
     "approx_size": 262144000,
-    "recommended_with_nvidia": false,
+    "variant_of": "",
     "delegate": ""
   },
   {
@@ -87,7 +87,7 @@
       "macos"
     ],
     "approx_size": 62914560,
-    "recommended_with_nvidia": false,
+    "variant_of": "",
     "delegate": ""
   },
   {
@@ -107,7 +107,7 @@
       "macos"
     ],
     "approx_size": 83886080,
-    "recommended_with_nvidia": false,
+    "variant_of": "",
     "delegate": ""
   },
   {
@@ -127,7 +127,7 @@
       "macos"
     ],
     "approx_size": 62914560,
-    "recommended_with_nvidia": false,
+    "variant_of": "",
     "delegate": ""
   },
   {
@@ -147,7 +147,24 @@
       "macos"
     ],
     "approx_size": 157286400,
-    "recommended_with_nvidia": false,
+    "variant_of": "",
     "delegate": "local_voice"
+  },
+  {
+    "id": "ffmpeg",
+    "title": "Video subtitles (ffmpeg)",
+    "purpose": "Reads video and audio files and adds translated subtitles to them (ffmpeg and ffprobe).",
+    "group": "optional",
+    "needs_any": [],
+    "conflicts": [],
+    "replaces": [],
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "approx_size": 58720256,
+    "variant_of": "",
+    "delegate": "ffmpeg"
   }
 ]

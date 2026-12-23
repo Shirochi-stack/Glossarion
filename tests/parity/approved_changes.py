@@ -7280,6 +7280,558 @@ _STREAMING_DIALOG = [(f"os.environ.get('{env}', '0')", f"os.environ.get('{env}',
      '"tokens and reasoning in the log during batch mode. On by default.</p></qt>"'),
 ]
 
+
+# 2026-12-20 Description tracker (glossary_description_tracker / GLOSSARY_DESCRIPTION_TRACKER, off;
+# glossary_description_tracker_mode / GLOSSARY_DESCRIPTION_TRACKER_MODE, characters;
+# glossary_description_tracker_custom_types / GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES, []): the three env rows go
+# right after the "Reopen completed types" row of each env list; (row + next row's start) -> (row + new rows + next
+# row's start), so it applies once and is a no-op where the rows exist.
+def _description_tracker_pairs(indent, dict_style, follower):
+    pad = " " * indent
+    reopen_value = ("'1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0'")
+    rows = (
+        ("GLOSSARY_DESCRIPTION_TRACKER", "'1' if self.config.get('glossary_description_tracker', False) else '0'"),
+        ("GLOSSARY_DESCRIPTION_TRACKER_MODE", "self.config.get('glossary_description_tracker_mode', 'characters')"),
+        ("GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES",
+         "','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])"),
+    )
+
+    def line(name, value):
+        return f"{pad}'{name}': {value},\n" if dict_style else f"{pad}('{name}', {value}),\n"
+
+    reopen = line("GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE", reopen_value)
+    return (reopen + pad + follower, reopen + "".join(line(n, v) for n, v in rows) + pad + follower)
+
+
+_DESCRIPTION_TRACKER_PAIRS = [
+    _description_tracker_pairs(12, True, "'APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_pairs(12, False, "('APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_pairs(16, False, "('GLOSSARY_DISABLE_HONORIFICS_FILTER'"),
+]
+_DESCRIPTION_TRACKER_ROWS = {"src/run_env.py": _DESCRIPTION_TRACKER_PAIRS,
+                             "src/translator_gui.py": _DESCRIPTION_TRACKER_PAIRS}
+
+
+# 2026-12-20 Max previous descriptions (glossary_description_tracker_max / GLOSSARY_DESCRIPTION_TRACKER_MAX, 3): its
+# env row goes right after the Description tracker's custom-types row (applied after the rows above; a no-op where
+# it exists).
+def _description_tracker_max_pairs(indent, dict_style, follower):
+    pad = " " * indent
+    custom = ("GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES",
+              "','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])")
+    new = ("GLOSSARY_DESCRIPTION_TRACKER_MAX", "str(self.config.get('glossary_description_tracker_max', 3))")
+
+    def line(name, value):
+        return f"{pad}'{name}': {value},\n" if dict_style else f"{pad}('{name}', {value}),\n"
+
+    return (line(*custom) + pad + follower, line(*custom) + line(*new) + pad + follower)
+
+
+_DESCRIPTION_TRACKER_MAX_PAIRS = [
+    _description_tracker_max_pairs(12, True, "'APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_max_pairs(12, False, "('APPEND_GLOSSARY_PROMPT'"),
+    _description_tracker_max_pairs(16, False, "('GLOSSARY_DISABLE_HONORIFICS_FILTER'"),
+]
+_DESCRIPTION_TRACKER_MAX_ROWS = {"src/run_env.py": _DESCRIPTION_TRACKER_MAX_PAIRS,
+                                 "src/translator_gui.py": _DESCRIPTION_TRACKER_MAX_PAIRS}
+
+# 2026-12-21 the batch header prompt default (batch_header_prompt / BATCH_HEADER_PROMPT): its line "- Preserve the
+# chapter number format exactly as shown." now ends "entirely in {target_lang}." (it kept source chapter numbers
+# untranslated); a saved copy of the exact old default is upgraded on config load
+# (metadata_defaults.upgrade_old_batch_header_prompt).
+_HEADER_NUMBER_LINE_PAIRS = [('"- Preserve the chapter number format exactly as shown.\\n"',
+                              '"- Preserve the chapter number format exactly as shown entirely in {target_lang}.\\n"')]
+_HEADER_NUMBER_LINE_ROWS = {path: _HEADER_NUMBER_LINE_PAIRS for path in (
+    "src/translator_gui.py", "src/run_env.py", "src/metadata_batch_translator.py", "src/metadata_defaults.py")}
+_OLD_BATCH_HEADER_PROMPT = (
+    "Translate these chapter titles to {target_lang}.\n"
+    "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
+    "- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n"
+    "- Preserve the chapter number format exactly as shown.\n"
+    "Return ONLY a JSON object with chapter numbers as keys.\n"
+    "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"
+)
+_NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace(
+    "- Preserve the chapter number format exactly as shown.\n",
+    "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
+
+# 2026-12-22 Transcription key pool (transcription_keys / use_transcription_keys, USE_TRANSCRIPTION_KEYS /
+# TRANSCRIPTION_API_KEYS) and the built-in "Transcription" prompt profile (video and audio files to subtitles).
+_TRANSCRIPTION_PROMPT = (
+    "Transcribe all speech in this audio in its original language ({source_lang}). Do not translate.\n"
+    "Write one line per sentence or short phrase, in this format:\n"
+    "[MM:SS.mmm --> MM:SS.mmm] text\n"
+    "Times count from the start of this audio. Skip music and sounds that are not speech.\n"
+    "Names and terms that may be spoken: {glossary_terms}\n")
+_TRANSCRIPTION_VAR_ROW = _after("        self.use_tts_keys_var = self.config.get('use_tts_keys', False)",
+                                "        self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)")
+_TRANSCRIPTION_PROFILE_LIST_ROW = _after('            "Subtitle Translation",', '            "Transcription",')
+_TRANSCRIPTION_DEFAULT_PROMPT_ROW = _after(
+    '            "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,',
+    f'            "Transcription": {_TRANSCRIPTION_PROMPT!r},')
+
+
+def _transcription_pool(indent, config):
+    """key_pools.export_key_pool_env / apply_key_pools_to_runtime (translator_gui before U1): the pool after Audio/TTS."""
+    pad = " " * indent
+    return [
+        _after(pad + f"os.environ['TTS_API_KEYS'] = json.dumps({config}.get('tts_keys', []))",
+               pad + f"os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if {config}.get('use_transcription_keys', False) else '0'",
+               pad + f"os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps({config}.get('transcription_keys', []))"),
+        (pad + "    UnifiedClient.clear_in_memory_tts_keys()\n" + pad[4:] + "except Exception:\n",
+         pad + "    UnifiedClient.clear_in_memory_tts_keys()\n"
+         + pad + f"if {config}.get('use_transcription_keys', False) and {config}.get('transcription_keys', []):\n"
+         + pad + "    UnifiedClient.set_in_memory_transcription_keys(\n"
+         + pad + f"        {config}.get('transcription_keys', []),\n"
+         + pad + f"        force_rotation={config}.get('force_key_rotation', True),\n"
+         + pad + f"        rotation_frequency={config}.get('rotation_frequency', 1),\n"
+         + pad + "    )\n"
+         + pad + "else:\n"
+         + pad + "    UnifiedClient.clear_in_memory_transcription_keys()\n"
+         + pad[4:] + "except Exception:\n"),
+    ]
+
+
+# 2026-12-21 Glossary name check is NER only: 'Use Named Entity Recognition model (NER)'
+# (glossary_name_check_use_ner / GLOSSARY_NAME_CHECK_USE_NER) is removed, Glossary Name Check Mode
+# defaults to Review first, and load_config migrates a saved Auto-fix once
+# (glossary_name_check.migrate_config, recorded in glossary_name_check_migrations). The QA files and the
+# generated schema data are the real diff; the settings rows apply where a pinned source has them.
+_NER_ONLY_ROWS = [
+    (
+        "\n            ('glossary_name_check_use_ner', ['glossary_name_check_use_ner_var'], True, bool),\n",
+        '\n',
+    ),
+    (
+        "\n            ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True),\n",
+        '\n',
+    ),
+    (
+        '\n            \'GLOSSARY_NAME_CHECK_USE_NER\': "1" if getattr(self, \'glossary_name_check_use_ner_var\', True) else "0",\n',
+        '\n',
+    ),
+    (
+        "            ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'auto', str),\n",
+        "            ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'review', str),\n",
+    ),
+    (
+        "            ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'auto'),\n",
+        "            ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'review'),\n",
+    ),
+    (
+        "            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'auto')),\n",
+        "            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'review')),\n",
+    ),
+    (
+        "\n                ('glossary_name_check_use_ner', ['glossary_name_check_use_ner_var'], True, bool),\n",
+        '\n',
+    ),
+    (
+        "\n                ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True),\n",
+        '\n',
+    ),
+    (
+        '\n                \'GLOSSARY_NAME_CHECK_USE_NER\': "1" if getattr(self, \'glossary_name_check_use_ner_var\', True) else "0",\n',
+        '\n',
+    ),
+    (
+        "                ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'auto', str),\n",
+        "                ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'review', str),\n",
+    ),
+    (
+        "                ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'auto'),\n",
+        "                ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'review'),\n",
+    ),
+    (
+        "                'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'auto')),\n",
+        "                'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'review')),\n",
+    ),
+]
+_NER_ONLY_MIGRATE = [
+    (
+        "        self.config.pop('max_images_per_chapter', None)\n        # Legacy header-derived output filenames are intentionally disabled.\n",
+        '        self.config.pop(\'max_images_per_chapter\', None)\n        # Glossary name check (owner 2026-12-21): the "Use NER" setting is gone (NER only) and Review first\n        # is the default mode; a saved Auto-fix becomes Review first once (recorded, so a later pick stays)\n        try:\n            import glossary_name_check\n            glossary_name_check.migrate_config(self.config)\n        except Exception:\n            pass\n        # Legacy header-derived output filenames are intentionally disabled.\n',
+    ),
+]
+_NER_ONLY_QA_SCANNER_GUI = [
+    (
+        '        def lines(snippets, color):\n            if not snippets:\n                return "<p style=\'color:#888\'>None found.</p>"\n            return "".join(\n                f"<p style=\'margin:4px 0 8px 0\'>{_html.escape(before)}"\n',
+        '        def lines(snippets, color):\n            if not snippets:\n                return "<p style=\'color:#888\'>No matching text found.</p>"  # Flet and the Rust app say the same\n            return "".join(\n                f"<p style=\'margin:4px 0 8px 0\'>{_html.escape(before)}"\n',
+    ),
+    (
+        '                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, \'#f0ad4e\')}")\n        if output_file not in name_check.TITLE_FILES:\n            body += f"<h4>In the source chapter ({len(source)})</h4>{lines(source, \'#5a9fd4\')}"\n        dialog = QDialog(parent)\n        dialog.setWindowTitle(f"Preview — {output_file}")\n',
+        '                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, \'#f0ad4e\')}")\n        if output_file not in name_check.TITLE_FILES:\n            body += f"<h4>In the raw source chapter ({len(source)})</h4>{lines(source, \'#5a9fd4\')}"\n        dialog = QDialog(parent)\n        dialog.setWindowTitle(f"Preview — {output_file}")\n',
+    ),
+    (
+        '        return [folder] if folder else []\n\n    def _glossary_name_review_with_progress(self, parent, title, folders, use_ner):\n        """``review_folder`` for each folder on a worker thread behind a progress dialog (the NER model\n        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n',
+        '        return [folder] if folder else []\n\n    def _glossary_name_review_with_progress(self, parent, title, folders):\n        """``review_folder`` for each folder on a worker thread behind a progress dialog (the NER model\n        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n',
+    ),
+    (
+        '                             maximum=total)\n\n            ner = name_check.resolve_ner(use_ner, logs.append, progress=on_download, cancel=cancelled, retry=True)\n            workers = name_check.chapter_workers(ner, chosen=name_check.workers_from_config(\n                {"glossary_name_check_workers": getattr(self, \'glossary_name_check_workers_var\',\n',
+        '                             maximum=total)\n\n            ner = name_check.resolve_ner(logs.append, progress=on_download, cancel=cancelled, retry=True)\n            workers = name_check.chapter_workers(ner, chosen=name_check.workers_from_config(\n                {"glossary_name_check_workers": getattr(self, \'glossary_name_check_workers_var\',\n',
+    ),
+    (
+        '        if not folders:\n            return\n        use_ner = bool(getattr(self, \'glossary_name_check_use_ner_var\',\n                               self.config.get(\'glossary_name_check_use_ner\', True)))\n        if use_ner:\n            import ner_names\n            if ner_names.runtime_available() and not ner_names.model_installed():\n                answer = self._glossary_name_message(\n                    parent, title,\n                    "The glossary name check finds names with an English named-entity model (NER, 104 MB).\\n"\n                    "Download it now? No uses the capitalization heuristic this time.",\n                    QMessageBox.Question, QMessageBox.Yes | QMessageBox.No)\n                use_ner = answer == QMessageBox.Yes\n        try:\n            reviews = self._glossary_name_review_with_progress(parent, title, folders, use_ner)\n        except Exception as e:\n            self._glossary_name_message(parent, title, f"The glossary name check failed:\\n{e}", QMessageBox.Warning)\n',
+        '        if not folders:\n            return\n        # NER only (owner 2026-12-21): without it nothing is checked, so it is installed first\n        if name_check.ner_status() != name_check.NER_READY:\n            from other_settings import offer_glossary_name_ner_install\n            offer_glossary_name_ner_install(self, parent)\n            state = name_check.ner_status()\n            if state != name_check.NER_READY:\n                self._glossary_name_message(parent, title, name_check.NO_NER.format(\n                    status=name_check.NER_STATUS_TEXTS[state]))\n                return\n        try:\n            reviews = self._glossary_name_review_with_progress(parent, title, folders)\n        except Exception as e:\n            self._glossary_name_message(parent, title, f"The glossary name check failed:\\n{e}", QMessageBox.Warning)\n',
+    ),
+    (
+        '            detection_layout.addWidget(check_glossary_checkbox)\n\n            # the label says whether NER does the check (owner 2026-10-27: ✓ when its model is installed); it\n            # follows "Use Named Entity Recognition model (NER)" below as that changes (owner 2026-10-28)\n            import glossary_name_check as name_check\n            ner_labels = name_check.NER_TOGGLE_LABELS  # mobile\'s QA Scanner Settings tile shows the same text\n            check_glossary_names_checkbox = self._create_styled_checkbox(ner_labels["installed"])\n            check_glossary_names_checkbox.setChecked(qa_settings.get(\'check_glossary_names\', False))\n            check_glossary_names_checkbox.setToolTip(\n                "Flags chapters where a glossary name from the source chapter was translated with a\\n"\n                "different spelling (e.g. \'Walter Argent\' for glossary \'Valter Argent\').\\n"\n                "Names are found with a named-entity recognition model (NER, 104 MB, downloaded on\\n"\n                "first use); \\"Use Named Entity Recognition model (NER)\\" below turns it off for a\\n"\n                "capitalization heuristic (builds without ONNX Runtime always use the heuristic).\\n"\n                "The settings below are the same as the name check\'s in Other Settings (a change in\\n"\n                "either shows in both). Flagged chapters count as QA failures like other issues.")\n            check_glossary_names_row = QWidget()\n            check_glossary_names_layout = QHBoxLayout(check_glossary_names_row)\n            check_glossary_names_layout.setContentsMargins(0, 0, 0, 0)\n            check_glossary_names_layout.addWidget(check_glossary_names_checkbox)\n            ner_installed_icon = QLabel("✓")\n            ner_installed_icon.setStyleSheet("color: #4caf50; font-weight: bold; font-size: 12pt;")\n            ner_installed_icon.setToolTip("The named-entity model (NER) is installed")\n            check_glossary_names_layout.addWidget(ner_installed_icon)\n            check_glossary_names_layout.addStretch()\n            detection_layout.addWidget(check_glossary_names_row)\n\n            def _refresh_ner_label(_checked=None):\n                state = name_check.ner_status(bool(getattr(self, \'glossary_name_check_use_ner_var\',\n                                                           self.config.get(\'glossary_name_check_use_ner\', True))))\n                check_glossary_names_checkbox.setText(ner_labels[state])\n                ner_installed_icon.setVisible(state == "installed")\n            _refresh_ner_label()\n\n            # Other Settings\' name check settings, one setting each (a change in either dialog shows in both):\n            # entry types, Auto-fix strength, Chapters checked at once, Names keep their numbers, plural / tense\n            # exclusion (and the types they skip) and Use NER\n            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,\n                                        glossary_name_inflection_types_row, glossary_name_ner_row,\n                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,\n                                        glossary_name_workers_row)\n            for glossary_names_setting_row in (glossary_entry_types_row(self, lambda: dialog),\n                                               glossary_name_autofix_row(self), glossary_name_workers_row(self),\n                                               glossary_name_numbers_row(self), glossary_name_plural_row(self),\n                                               glossary_name_tense_row(self),\n                                               glossary_name_inflection_types_row(self, lambda: dialog),\n                                               glossary_name_ner_row(self, on_change=_refresh_ner_label)):\n                detection_layout.addWidget(glossary_names_setting_row)\n                glossary_names_setting_row.setVisible(check_glossary_names_checkbox.isChecked())\n',
+        '            detection_layout.addWidget(check_glossary_checkbox)\n\n            # the label says the check uses NER and its status sits beside it (owner 2026-12-21: no "Use NER"\n            # toggle, no heuristic); turning it on offers the install when NER is missing\n            import glossary_name_check as name_check\n            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,\n                                        glossary_name_inflection_types_row, glossary_name_ner_status_label,\n                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,\n                                        glossary_name_workers_row, offer_glossary_name_ner_install)\n            check_glossary_names_checkbox = self._create_styled_checkbox(name_check.QA_TOGGLE_LABEL)\n            check_glossary_names_checkbox.setChecked(qa_settings.get(\'check_glossary_names\', False))\n            check_glossary_names_checkbox.setToolTip(name_check.QA_TOGGLE_TOOLTIP)\n            check_glossary_names_row = QWidget()\n            check_glossary_names_layout = QHBoxLayout(check_glossary_names_row)\n            check_glossary_names_layout.setContentsMargins(0, 0, 0, 0)\n            check_glossary_names_layout.setSpacing(10)\n            check_glossary_names_layout.addWidget(check_glossary_names_checkbox)\n            check_glossary_names_layout.addWidget(glossary_name_ner_status_label(self))\n            check_glossary_names_layout.addStretch()\n            detection_layout.addWidget(check_glossary_names_row)\n            check_glossary_names_checkbox.clicked.connect(\n                lambda checked: checked and offer_glossary_name_ner_install(self, dialog))\n\n            # Other Settings\' name check settings, one setting each (a change in either dialog shows in both):\n            # entry types, Auto-fix strength, Chapters checked at once, Names keep their numbers, plural / tense\n            # exclusion (and the types they skip)\n            for glossary_names_setting_row in (glossary_entry_types_row(self, lambda: dialog),\n                                               glossary_name_autofix_row(self), glossary_name_workers_row(self),\n                                               glossary_name_numbers_row(self), glossary_name_plural_row(self),\n                                               glossary_name_tense_row(self),\n                                               glossary_name_inflection_types_row(self, lambda: dialog)):\n                detection_layout.addWidget(glossary_names_setting_row)\n                glossary_names_setting_row.setVisible(check_glossary_names_checkbox.isChecked())\n',
+    ),
+    (
+        '            glossary_names_fix_layout = QHBoxLayout(glossary_names_fix_row)\n            glossary_names_fix_layout.setContentsMargins(20, 0, 0, 5)\n            glossary_names_fix_btn = QPushButton("Check glossary names in existing output…")\n            glossary_names_fix_btn.setStyleSheet(\n                "background-color: #3a5f8a; color: white; padding: 4px 8px; border-radius: 3px;")\n',
+        '            glossary_names_fix_layout = QHBoxLayout(glossary_names_fix_row)\n            glossary_names_fix_layout.setContentsMargins(20, 0, 0, 5)\n            glossary_names_fix_btn = QPushButton(name_check.FIX_BUTTON_LABEL)\n            glossary_names_fix_btn.setStyleSheet(\n                "background-color: #3a5f8a; color: white; padding: 4px 8px; border-radius: 3px;")\n',
+    ),
+]
+_NER_ONLY_QA_SCAN_RUNTIME = [
+    (
+        '\n    if settings.get("check_glossary_names"):\n        # Glossary name check: Emergency Glossary Compliance\'s entry types, its own minimum length / NER\n        try:\n            from glossary_name_check import (layer_settings_from_config, settings_from_config, use_ner_from_config,\n                                             workers_from_config)\n            settings["_glossary_name_scope"] = settings_from_config(live_config)\n            settings["_glossary_name_use_ner"] = use_ner_from_config(live_config)\n            settings["_glossary_name_workers"] = workers_from_config(live_config)  # 0 = Auto\n            # the glossaries a request adds (Add Additional Glossary / Enable Unified Glossary)\n',
+        '\n    if settings.get("check_glossary_names"):\n        # Glossary name check: Emergency Glossary Compliance\'s entry types, its own minimum length\n        try:\n            from glossary_name_check import layer_settings_from_config, settings_from_config, workers_from_config\n            settings["_glossary_name_scope"] = settings_from_config(live_config)\n            settings["_glossary_name_workers"] = workers_from_config(live_config)  # 0 = Auto\n            # the glossaries a request adds (Add Additional Glossary / Enable Unified Glossary)\n',
+    ),
+]
+_NER_ONLY_SCAN_HTML_FOLDER = [
+    (
+        '        origin for _path, origin in name_check.glossary_layers(glossary_path, layer_settings)[1:]])\n    log(f"\\n📖 Glossary name check (experimental): {len(entries.entries)} entries from {sources}")\n    use_ner = qa_settings.get("_glossary_name_use_ner")\n    ner = name_check.resolve_ner(name_check.use_ner_from_env() if use_ner is None else use_ner, log)\n    workers = name_check.chapter_workers(ner, chosen=qa_settings.get("_glossary_name_workers") or 0)\n    log(f"   🔎 Names found with "\n        + (f"the named-entity model (NER), {workers} chapter(s) at once" if ner is not None\n           else "the capitalization heuristic"))\n    # progress: a line every tenth of the chapters (at most every 15 s apart) and the last one\n    shown = {"done": 0, "at": time.monotonic()}\n',
+        '        origin for _path, origin in name_check.glossary_layers(glossary_path, layer_settings)[1:]])\n    log(f"\\n📖 Glossary name check (experimental): {len(entries.entries)} entries from {sources}")\n    ner = name_check.resolve_ner(log)\n    if ner is None:\n        return 0  # NER only: resolve_ner logged why no names are checked\n    workers = name_check.chapter_workers(ner, chosen=qa_settings.get("_glossary_name_workers") or 0)\n    log(f"   🔎 Names found with the named-entity model (NER), {workers} chapter(s) at once")\n    # progress: a line every tenth of the chapters (at most every 15 s apart) and the last one\n    shown = {"done": 0, "at": time.monotonic()}\n',
+    ),
+]
+_NER_ONLY_SETTINGS_SCHEMA_DATA = [
+    (
+        " 'payload_summary_auto_update',\n 'payload_summary_decode_images',\n 'glossary_name_check_use_ner',\n 'glossary_name_check_match_numbers',\n 'glossary_name_check_workers',\n",
+        " 'payload_summary_auto_update',\n 'payload_summary_decode_images',\n 'glossary_name_check_match_numbers',\n 'glossary_name_check_workers',\n",
+    ),
+    (
+        "  ('safe_int', 3, 0, 10, 'max_min')),\n ('glossary_name_check', ('glossary_name_check_var',), ('value', False), ('bool',)),\n ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'auto'), ('str',)),\n ('glossary_name_check_min_chars',\n  ('glossary_name_check_min_chars_var',),\n",
+        "  ('safe_int', 3, 0, 10, 'max_min')),\n ('glossary_name_check', ('glossary_name_check_var',), ('value', False), ('bool',)),\n ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'review'), ('str',)),\n ('glossary_name_check_min_chars',\n  ('glossary_name_check_min_chars_var',),\n",
+    ),
+    (
+        "  ('value', False),\n  ('bool',)),\n ('glossary_name_check_use_ner', ('glossary_name_check_use_ner_var',), ('value', True), ('bool',)),\n ('glossary_name_check_match_numbers',\n  ('glossary_name_check_match_numbers_var',),\n",
+        "  ('value', False),\n  ('bool',)),\n ('glossary_name_check_match_numbers',\n  ('glossary_name_check_match_numbers_var',),\n",
+    ),
+    (
+        " ('emergency_glossary_compliance_var', 'emergency_glossary_compliance', ('value', False)),\n ('glossary_name_check_var', 'glossary_name_check', ('value', False)),\n ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', ('value', True)),\n ('glossary_name_check_match_numbers_var', 'glossary_name_check_match_numbers', ('value', True)),\n ('glossary_name_check_plural_exclusion_var',\n",
+        " ('emergency_glossary_compliance_var', 'emergency_glossary_compliance', ('value', False)),\n ('glossary_name_check_var', 'glossary_name_check', ('value', False)),\n ('glossary_name_check_match_numbers_var', 'glossary_name_check_match_numbers', ('value', True)),\n ('glossary_name_check_plural_exclusion_var',\n",
+    ),
+    (
+        "  'emergency_glossary_compliance_mode',\n  ('value', 'characters')),\n ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'auto')),\n ('gemini_safety_threshold_var', 'gemini_safety_threshold', ('value', 'BLOCK_NONE')))\n\n",
+        "  'emergency_glossary_compliance_mode',\n  ('value', 'characters')),\n ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'review')),\n ('gemini_safety_threshold_var', 'gemini_safety_threshold', ('value', 'BLOCK_NONE')))\n\n",
+    ),
+    (
+        '     \'env\': ((\'GLOSSARY_NAME_CHECK\', \'translation\', False),),\n     \'init_default\': False,\n     \'label\': \'Glossary Name Check After Translation (Experimental)\',\n     \'origins\': (\'settings_map\', \'init\', \'dialog\', \'env\'),\n     \'save_default\': False,\n     \'tooltip\': \'<b>Glossary Name Check After Translation (Experimental)</b><br><br>After each \'\n                \'chapter is saved, every glossary name found in the source chapter is looked up in \'\n                \'the translation. When it is missing, the translation is searched for a close \'\n                \'spelling the model used instead (e.g. <i>Walter Argent</i> for glossary <i>Valter \'\n                \'Argent</i>, <i>Gang Si-hyeon</i> for <i>Kang \'\n                \'Si-hyeon</i>).<br><br><b>Auto-fix</b> replaces what <i>Auto-fix strength</i> \'\n                \'allows (default: exactly one close spelling of a <i>character</i> name); anything \'\n                \'less certain is only logged.<br><b>Review first</b> only logs what it finds; fix \'\n                \'chapters later with QA Scanner settings → <i>Check glossary names in existing \'\n                \'output…</i><br><br>Every finding is also listed in \'\n                "<i>glossary_name_check/report.html</i> in the book\'s output folder (fixed / to "\n                \'review, with context); the end of the run logs its path.<br><br>Uses the entry \'\n                \'types set here for Emergency Glossary Compliance (it works without turning that \'\n                \'on) and its own minimum raw entry length (default 2; 0 = every length).\',\n     \'type\': \'bool\',\n     \'ui_group\': \'Processing Options\',\n',
+        "     'env': (('GLOSSARY_NAME_CHECK', 'translation', False),),\n     'init_default': False,\n     'origins': ('settings_map', 'init', 'dialog', 'env'),\n     'save_default': False,\n     'type': 'bool',\n     'ui_group': 'Processing Options',\n",
+    ),
+    (
+        "     'var_names': ('glossary_name_check_min_chars_var',)},\n    'glossary_name_check_mode': {'converter': ('str',),\n     'default': 'auto',\n     'default_source': 'init',\n     'dialog_default': 'auto',\n     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'auto'),),\n     'init_default': 'auto',\n     'origins': ('settings_map', 'init', 'dialog', 'env'),\n     'save_default': 'auto',\n     'type': 'str',\n     'ui_group': 'Processing Options',\n",
+        "     'var_names': ('glossary_name_check_min_chars_var',)},\n    'glossary_name_check_mode': {'converter': ('str',),\n     'default': 'review',\n     'default_source': 'init',\n     'dialog_default': 'review',\n     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'review'),),\n     'init_default': 'review',\n     'origins': ('settings_map', 'init', 'dialog', 'env'),\n     'save_default': 'review',\n     'type': 'str',\n     'ui_group': 'Processing Options',\n",
+    ),
+    (
+        '     \'ui_sites\': (\'other.processing\',),\n     \'var_names\': (\'glossary_name_check_tense_exclusion_var\',)},\n    \'glossary_name_check_use_ner\': {\'converter\': (\'bool\',),\n     \'default\': True,\n     \'default_source\': \'init\',\n     \'dialog_default\': True,\n     \'env\': ((\'GLOSSARY_NAME_CHECK_USE_NER\', \'translation\', True),),\n     \'init_default\': True,\n     \'origins\': (\'settings_map\', \'init\', \'dialog\', \'env\'),\n     \'save_default\': True,\n     \'tooltip\': \'Flags chapters where a glossary name from the source chapter was translated with \'\n                \'a\\n\'\n                "different spelling (e.g. \'Walter Argent\' for glossary \'Valter Argent\').\\n"\n                \'Names are found with a named-entity recognition model (NER, 104 MB, downloaded \'\n                \'on\\n\'\n                \'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\\n\'\n                \'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\\n\'\n                "The settings below are the same as the name check\'s in Other Settings (a change "\n                \'in\\n\'\n                \'either shows in both). Flagged chapters count as QA failures like other issues.\',\n     \'type\': \'bool\',\n     \'ui_group\': \'Processing Options\',\n     \'ui_sites\': (\'other.processing\', \'qa\'),\n     \'var_names\': (\'glossary_name_check_use_ner_var\',)},\n    \'glossary_name_check_workers\': {\'converter\': (\'safe_int\', 0, 0, 32, \'max_min\'),\n     \'default\': 0,\n',
+        "     'ui_sites': ('other.processing',),\n     'var_names': ('glossary_name_check_tense_exclusion_var',)},\n    'glossary_name_check_workers': {'converter': ('safe_int', 0, 0, 32, 'max_min'),\n     'default': 0,\n",
+    ),
+    (
+        '                "most 4 each).<br><b>Auto</b> (default): the QA Scanner\'s <i>Maximum parallel "\n                \'workers</i> ÷ 4 (2 with 8 workers, 4 with 16 or All cores).<br>More is faster \'\n                \'until the CPU is busy. The capitalization heuristic checks one chapter at a time, \'\n                \'and the check after each translated chapter is not affected.\',\n     \'type\': \'int\',\n     \'ui_group\': \'Processing Options\',\n',
+        '                "most 4 each).<br><b>Auto</b> (default): the QA Scanner\'s <i>Maximum parallel "\n                \'workers</i> ÷ 4 (2 with 8 workers, 4 with 16 or All cores).<br>More is faster \'\n                \'until the CPU is busy. The check after each translated chapter is not affected.\',\n     \'type\': \'int\',\n     \'ui_group\': \'Processing Options\',\n',
+    ),
+    (
+        '     \'origins\': (\'nested\', \'dialog\', \'env\'),\n     \'parent\': \'qa_scanner_settings\',\n     \'tooltip\': \'Flags chapters where a glossary name from the source chapter was translated with \'\n                \'a\\n\'\n                "different spelling (e.g. \'Walter Argent\' for glossary \'Valter Argent\').\\n"\n                \'Names are found with a named-entity recognition model (NER, 104 MB, downloaded \'\n                \'on\\n\'\n                \'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\\n\'\n                \'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\\n\'\n                "The settings below are the same as the name check\'s in Other Settings (a change "\n                \'in\\n\'\n                \'either shows in both). Flagged chapters count as QA failures like other issues.\',\n     \'type\': \'bool\',\n     \'ui_group\': \'Detection Options\',\n',
+        "     'origins': ('nested', 'dialog', 'env'),\n     'parent': 'qa_scanner_settings',\n     'type': 'bool',\n     'ui_group': 'Detection Options',\n",
+    ),
+]
+
+# 2026-12-22 Check glossary names in existing output: Stop keeps the names found and the review says the check
+# was stopped early (glossary_name_check.STOPPED_EARLY), as Flet and the Rust app do. The real diff.
+_NAME_CHECK_STOPPED_QA_SCANNER_GUI = [
+    (
+        '        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n'
+        '        so the window keeps responding. Returns the ``FolderReview`` list; None when cancelled."""\n'
+        '        import glossary_name_check as name_check\n',
+        '        download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),\n'
+        '        so the window keeps responding. Returns the ``FolderReview`` list; after a Stop, the folders it\n'
+        '        did not finish are ``stopped``."""\n'
+        '        import glossary_name_check as name_check\n',
+    ),
+    (
+        '                if cancelled():\n'
+        '                    break\n'
+        '                if len(folders) > 1:\n',
+        '                if cancelled():\n'
+        '                    reviews.append(name_check.FolderReview(folder=folder, stopped=True))\n'
+        '                    continue\n'
+        '                if len(folders) > 1:\n',
+    ),
+    (
+        '        return run_with_progress(parent, title, work, text="Checking glossary names...", on_tick=flush_logs,\n'
+        '                                 thread_name="GlossaryNameReview")\n'
+        '\n',
+        '        return run_with_progress(parent, title, work, text="Checking glossary names...", on_tick=flush_logs,\n'
+        '                                 thread_name="GlossaryNameReview", partial=True)\n'
+        '\n',
+    ),
+    (
+        '        if not any(r.chapters for r in reviews):\n'
+        '            lines = [r.problem or name_check.ALL_MATCH for r in reviews]\n'
+        '            if len(reviews) > 1:\n',
+        '        if not any(r.chapters for r in reviews):\n'
+        '            if any(r.stopped for r in reviews):\n'
+        '                return  # stopped with nothing to review yet\n'
+        '            lines = [r.nothing_text for r in reviews]\n'
+        '            if len(reviews) > 1:\n',
+    ),
+    (
+        '            else:\n'
+        '                text = _html.escape(folder_review.problem or name_check.ALL_MATCH)\n'
+        '                label = f"{os.path.basename(folder_review.folder)} — {\'not checked\' if folder_review.problem else \'all match\'}"\n'
+        '            intro = QLabel(text)\n',
+        '            else:\n'
+        '                text = _html.escape(folder_review.nothing_text)\n'
+        '                label = (f"{os.path.basename(folder_review.folder)} — "\n'
+        '                         f"{\'not checked\' if folder_review.problem else \'nothing found\' if folder_review.stopped else \'all match\'}")\n'
+        '            if folder_review.stopped:\n'
+        '                text = f"<b style=\'color:#f0ad4e\'>{_html.escape(name_check.STOPPED_EARLY)}</b><br>{text}"\n'
+        '                label += ", stopped early"\n'
+        '            intro = QLabel(text)\n',
+    ),
+]
+
+
+# 2026-12-22 Check glossary names in existing output: the same names in all 3 GUIs (the review closes with Close, the
+# preview headings carry no counts, the title is glossary_name_check.DIALOG_TITLE). The real diff.
+_NAME_CHECK_NAMING_QA_SCANNER_GUI = [
+    (
+        '        except OSError as e:\n'
+        '            self._glossary_name_message(parent, "Preview", str(e), QMessageBox.Warning)\n'
+        '            return\n',
+        '        except OSError as e:\n'
+        '            self._glossary_name_message(parent, "Preview", f"Could not open the preview: {e}", QMessageBox.Warning)\n'
+        '            return\n',
+    ),
+    (
+        '                f"<b style=\'color:#5a9fd4\'>{_html.escape(finding.expected)}</b> "\n'
+        '                f"<span style=\'color:#888\'>({_html.escape(finding.raw)}, {_html.escape(finding.entry_type)}, "\n'
+        '                f"{_html.escape(origin)})</span></p>"\n'
+        '                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, \'#f0ad4e\')}")\n'
+        '        if output_file not in name_check.TITLE_FILES:\n',
+        '                f"<b style=\'color:#5a9fd4\'>{_html.escape(finding.expected)}</b> "\n'
+        '                f"<span style=\'color:#888\'>{_html.escape(finding.raw)} · {_html.escape(finding.entry_type)} · "\n'
+        '                f"{_html.escape(origin)}</span></p>"\n'
+        '                f"<h4>In the translation</h4>{lines(translated, \'#f0ad4e\')}")\n'
+        '        if output_file not in name_check.TITLE_FILES:\n',
+    ),
+    (
+        '        if output_file not in name_check.TITLE_FILES:\n'
+        '            body += f"<h4>In the raw source chapter ({len(source)})</h4>{lines(source, \'#5a9fd4\')}"\n'
+        '        dialog = QDialog(parent)\n',
+        '        if output_file not in name_check.TITLE_FILES:\n'
+        '            body += f"<h4>In the raw source chapter</h4>{lines(source, \'#5a9fd4\')}"\n'
+        '        dialog = QDialog(parent)\n',
+    ),
+    (
+        '        parent = parent or self\n'
+        '        title = "Check Glossary Names"\n'
+        '        folders = self._glossary_name_fix_folders(parent)\n',
+        '        parent = parent or self\n'
+        '        title = name_check.DIALOG_TITLE\n'
+        '        folders = self._glossary_name_fix_folders(parent)\n',
+    ),
+    (
+        '        apply_btn.setStyleSheet("background-color: #28a745; color: white; padding: 4px 12px;")\n'
+        '        cancel_btn = QPushButton("Cancel")\n'
+        '        for button in (check_all, uncheck_all):\n',
+        '        apply_btn.setStyleSheet("background-color: #28a745; color: white; padding: 4px 12px;")\n'
+        '        close_btn = QPushButton("Close")\n'
+        '        for button in (check_all, uncheck_all):\n',
+    ),
+    (
+        '        buttons.addWidget(apply_btn)\n'
+        '        buttons.addWidget(cancel_btn)\n'
+        '        layout.addLayout(buttons)\n',
+        '        buttons.addWidget(apply_btn)\n'
+        '        buttons.addWidget(close_btn)\n'
+        '        layout.addLayout(buttons)\n',
+    ),
+    (
+        '        uncheck_all.clicked.connect(lambda: _set_shown(Qt.Unchecked))\n'
+        '        cancel_btn.clicked.connect(review.reject)\n'
+        '\n',
+        '        uncheck_all.clicked.connect(lambda: _set_shown(Qt.Unchecked))\n'
+        '        close_btn.clicked.connect(review.reject)\n'
+        '\n',
+    ),
+]
+
+
+# 2026-12-22 the Enhanced (html2text) refinement texts are two editable prompts (refinement_enhanced_system_prompt /
+# REFINEMENT_ENHANCED_SYSTEM_PROMPT and refinement_enhanced_user_prefix / REFINEMENT_ENHANCED_USER_PREFIX): their rows
+# go right after the raw footer prompt's in every table; (footer row + next row's start) -> (footer row + new rows +
+# next row's start), so each applies once and is a no-op where the rows exist.
+_ENHANCED_KEYS = ("refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix")
+
+
+def _enhanced_prompt_rows():
+    footer = "refinement_full_with_raw_raw_footer"
+    follower = "refinement_failed_system_prompt"
+    pairs = []
+
+    def after_footer(line, next_start):
+        pairs.append((line(footer) + next_start, line(footer) + "".join(line(k) for k in _ENHANCED_KEYS) + next_start))
+
+    pairs.append((
+        "from refinement_prompts import (\n    DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,\n",
+        "from refinement_prompts import (\n    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,\n"
+        "    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,\n    DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,\n"))
+    after_footer(lambda k: f"        self.default_{k} = DEFAULT_{k.upper()}\n", f"        self.default_{follower} = ")
+    raw_init = ("            self.refinement_full_with_raw_raw_footer = getattr(\n"
+                "                self, 'default_refinement_full_with_raw_raw_footer', ''\n            )\n")
+    next_init = f"        self.{follower} = self.config.get(\n"
+    pairs.append((raw_init + next_init, raw_init + "".join(
+        f"        if '{k}' in self.config:\n"
+        f"            self.{k} = str(self.config.get('{k}', '') or '')\n"
+        "        else:\n"
+        f"            self.{k} = getattr(self, 'default_{k}', '')\n" for k in _ENHANCED_KEYS) + next_init))
+    for indent in (12, 16):
+        pad = " " * indent
+        after_footer(lambda k: f"{pad}('{k}', ['{k}'], getattr(self, 'default_{k}', ''), str),\n",
+                     f"{pad}('{follower}', [")
+        after_footer(lambda k: f"{pad}'{k.upper()}': _explicit_blank_prompt_value('{k}', '{k}', 'default_{k}'),\n",
+                     f"{pad}'{follower.upper()}'")
+        after_footer(lambda k: f"{pad}('{k.upper()}', _explicit_blank_prompt_value('{k}', '{k}', 'default_{k}')),\n",
+                     f"{pad}('{follower.upper()}'")
+    return {path: pairs for path in ("src/translator_gui.py", "src/owner_state.py", "src/settings_persistence.py",
+                                     "src/run_env.py")}
+
+
+_ENHANCED_PROMPT_ROWS = _enhanced_prompt_rows()
+
+# 2026-12-22 GTool plugin code (gtool_translate_plugin_code, on): its settings_map row goes between the fuzzy OCR
+# dedupe and the batching rows, its init row after the smart chunking one (a no-op where the rows exist; the first
+# pair ends in the start of the blank line, which carries spaces at some pins).
+def _gtool_plugin_code_pairs(indent):
+    pad = " " * indent
+    dedupe = f"{pad}('vision_ocr_fuzzy_chunk_dedupe', ['vision_ocr_fuzzy_chunk_dedupe_var'], False, bool),\n"
+    new = f"{pad}('gtool_translate_plugin_code', ['gtool_translate_plugin_code_var'], True, bool),\n"
+    return [(f"{dedupe}{blank}\n{pad}# Batching", f"{dedupe}{new}{blank}\n{pad}# Batching") for blank in ("", pad)]
+
+
+_GTOOL_PLUGIN_CODE_INIT = [
+    (f"        self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)\n{blank}\n",
+     "        self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)\n"
+     f"        self.gtool_translate_plugin_code_var = self.config.get('gtool_translate_plugin_code', True)\n{blank}\n")
+    for blank in ("", " " * 8)
+]
+_GTOOL_PLUGIN_CODE_ROWS = {
+    "src/settings_persistence.py": _gtool_plugin_code_pairs(12),
+    "src/owner_state.py": _GTOOL_PLUGIN_CODE_INIT,
+    "src/translator_gui.py": _gtool_plugin_code_pairs(16) + _gtool_plugin_code_pairs(12) + _GTOOL_PLUGIN_CODE_INIT,
+}
+
+# 2026-12-23 GTool: Stop and the browser sign-in (stop_control.run_stoppable, UnifiedClient.check_sign_in)
+_GTOOL_STOP_RPGMAKER = [
+    (
+        '            from concurrent.futures import ThreadPoolExecutor, as_completed\n'
+        '\n'
+        '            with ThreadPoolExecutor(max_workers=batch_size) as pool:\n'
+        '                futures = {}\n'
+        '                for chunk_info in pending_chunks:\n'
+        '                    if self.stop_requested:\n'
+        '                        break\n'
+        '                    future = pool.submit(_translate_chunk, chunk_info)\n'
+        '                    futures[future] = chunk_info[0]  # map future -> chunk index\n'
+        '\n'
+        '                for future in as_completed(futures):\n'
+        '                    if self.stop_requested:\n'
+        '                        self.append_log("⏹️ Translation stopped by user")\n'
+        '                        break\n'
+        '                    chunk_idx = futures[future]\n'
+        '                    try:\n'
+        '                        idx, parsed, total_keys = future.result()\n'
+        '                        if parsed:\n'
+        '                            with progress_lock:\n'
+        '                                progress.update(parsed)\n'
+        '                                translated_count += len(parsed)\n'
+        '                                rpgmaker_handler.save_progress(game_dir, progress)\n'
+        '                            self.append_log(\n'
+        '                                f"   ✅ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                                f"{len(parsed)}/{total_keys} translated")\n'
+        '                        else:\n'
+        '                            self.append_log(\n'
+        '                                f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                                f"no translations parsed")\n'
+        '                    except Exception as e:\n'
+        '                        self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")\n'
+        '\n',
+        '            from stop_control import run_stoppable\n'
+        '\n'
+        '            # An expired browser sign-in shows here, before the chunks are queued behind their send delays.\n'
+        "            signed_in = (not pending_chunks or not hasattr(shared_client, 'check_sign_in')\n"
+        '                         or shared_client.check_sign_in(self.append_log))\n'
+        '            for (chunk_idx, _chunk), future in run_stoppable(\n'
+        '                    pending_chunks if signed_in else [], _translate_chunk, batch_size,\n'
+        '                    lambda: self.stop_requested):\n'
+        '                try:\n'
+        '                    idx, parsed, total_keys = future.result()\n'
+        '                    if parsed:\n'
+        '                        with progress_lock:\n'
+        '                            progress.update(parsed)\n'
+        '                            translated_count += len(parsed)\n'
+        '                            rpgmaker_handler.save_progress(game_dir, progress)\n'
+        '                        self.append_log(\n'
+        '                            f"   ✅ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                            f"{len(parsed)}/{total_keys} translated")\n'
+        '                    else:\n'
+        '                        self.append_log(\n'
+        '                            f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "\n'
+        '                            f"no translations parsed")\n'
+        '                except Exception as e:\n'
+        '                    if self.stop_requested:\n'
+        '                        continue  # not a failed chunk: the next run translates it\n'
+        '                    self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")\n'
+        '            if self.stop_requested:\n'
+        '                self.append_log("⏹️ Translation stopped by user")\n'
+        '\n'),
+    ('            self.append_log(f"🎮 GTool: Translation complete!")\n',
+     '            if signed_in and not self.stop_requested:\n'
+     '                self.append_log(f"🎮 GTool: Translation complete!")\n'),
+]
+
+# 2026-12-23 Async window: its AuthGPT sign-in ends with the window's own Stop
+_ASYNC_SIGN_IN = [
+    ('                    from authgpt_auth import get_default_store\n'
+     '                    token = get_default_store().get_valid_access_token(auto_login=True)\n',
+     '                    from authgpt_auth import get_default_store\n'
+     '                    from oauth_session import sign_in_scope\n'
+     '                    # Stop flags left by an earlier translation run do not concern this window\n'
+     '                    with sign_in_scope(should_stop=self.stop_flag.is_set):\n'
+     '                        token = get_default_store().get_valid_access_token(auto_login=True)\n'),
+]
+
+
+# 2026-12-24 Async Batch reads a glossary of any format. The real diff.
+_ASYNC_GLOSSARY_FORMATS = [
+    ("class AsyncAPIStatus(Enum):\n",
+     "def _read_glossary_text(path):\n"
+     "    with open(path, 'r', encoding='utf-8') as f:\n"
+     "        text = f.read()\n"
+     "    try:\n"
+     "        return json.dumps(json.loads(text), ensure_ascii=False, indent=2)\n"
+     "    except ValueError:\n"
+     "        return text\n\n\n"
+     "class AsyncAPIStatus(Enum):\n"),
+    ("                        with open(glossary_path, 'r', encoding='utf-8') as f:\n"
+     "                            glossary_data = json.load(f)\n",
+     "                        glossary_text = _read_glossary_text(glossary_path)\n"),
+    ("            env_vars.get('APPEND_GLOSSARY') == '1' and \n"
+     "            env_vars.get('DISABLE_GLOSSARY_TRANSLATION') != '1'):\n",
+     "            env_vars.get('APPEND_GLOSSARY') == '1'):\n"),
+    ("                with open(glossary_path, 'r', encoding='utf-8') as f:\n"
+     "                    glossary_data = json.load(f)\n",
+     "                glossary_text = _read_glossary_text(glossary_path)\n"),
+    ("                glossary_text = json.dumps(glossary_data, ensure_ascii=False, indent=2)\n", ""),
+    ("            except json.JSONDecodeError:\n"
+     "                print(f\"Invalid JSON in glossary file\")\n", ""),
+    ("            elif env_vars.get('DISABLE_GLOSSARY_TRANSLATION') == '1':\n"
+     "                logger.info(\"Glossary translation is disabled\")\n", ""),
+]
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9238,6 +9790,137 @@ APPROVED = (
             "src/ImageRenderer.py": _KPAGE_OCR_IMAGERENDERER,
         },
         # new provider values: nothing recorded before they existed changes value
+        "values": {},
+    },
+    {
+        "date": "2026-12-20",
+        "what": "New Glossary Refinement setting 'Description tracker' (glossary_description_tracker, off) with its "
+                "entry types (glossary_description_tracker_mode, characters; glossary_description_tracker_custom_types, "
+                "[]): the descriptions dedup, merges and refinement replace are kept in a *_description_tracker.json "
+                "sidecar; refinement gets them as a previous_descriptions column, Generate profile in its context",
+        "source": _DESCRIPTION_TRACKER_ROWS,
+        "values": {},
+    },
+    {
+        "date": "2026-12-20",
+        "what": "New Glossary Refinement setting 'Max previous descriptions' (glossary_description_tracker_max / "
+                "GLOSSARY_DESCRIPTION_TRACKER_MAX, 3; -1 = all, 0 = none): how many of the Description tracker's "
+                "earlier descriptions (the newest) refinement and Generate profile get",
+        "source": _DESCRIPTION_TRACKER_MAX_ROWS,
+        "values": {},
+    },
+    {
+        "date": "2026-12-21",
+        "what": "Batch header prompt default (batch_header_prompt / BATCH_HEADER_PROMPT): the line '- Preserve the "
+                "chapter number format exactly as shown.' now ends 'entirely in {target_lang}.' (it kept source "
+                "chapter numbers untranslated)",
+        "source": _HEADER_NUMBER_LINE_ROWS,
+        "values": {"batch_header_prompt": (_OLD_BATCH_HEADER_PROMPT, _NEW_BATCH_HEADER_PROMPT)},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New Transcription key pool (transcription_keys / use_transcription_keys, off): exported and set up like "
+                "the other dedicated pools; its page's 'Transcribe with' (video_transcribe_backend, ask) and "
+                "'koboldpull/ transcribes on' (transcription_local_device, ask), written only there and by \"Don't ask "
+                "again\" on the GPU question; new built-in 'Transcription' prompt profile after 'Subtitle Translation' "
+                "(always included, cannot be deleted)",
+        "source": {
+            "src/owner_state.py": [_TRANSCRIPTION_VAR_ROW, _TRANSCRIPTION_PROFILE_LIST_ROW,
+                                   _TRANSCRIPTION_DEFAULT_PROMPT_ROW],
+            "src/translator_gui.py": [_TRANSCRIPTION_VAR_ROW, _TRANSCRIPTION_PROFILE_LIST_ROW,
+                                      _TRANSCRIPTION_DEFAULT_PROMPT_ROW, *_transcription_pool(12, "self.config")],
+            "src/key_pools.py": _transcription_pool(8, "config"),
+        },
+        "values": {},
+        "inserts": [
+            {"parents": ("default_prompts", "prompt_profiles"), "after": "Subtitle Translation",
+             "key": "Transcription", "value": _TRANSCRIPTION_PROMPT},
+        ],
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New Other Settings section 'Subtitles' (row 6, the sections below move down one row) for video and audio "
+                "files: video_subtitle_ask_again (on; moved from the Transcription Keys page), video_subtitle_source "
+                "(ask), video_subtitle_source_language (auto), video_output_mode (mux), video_output_container (same), "
+                "video_output_languages ([]: the output language), video_subtitle_output_format (same), and the style "
+                "editor's video_subtitle_style_mode (keep), video_subtitle_style (''), video_subtitle_override_styles "
+                "(off) and video_subtitle_font_file (''). Written only by this section and by a run's questions "
+                "(self.config), read by subtitle_settings.load: no variable, no environment variable",
+        "source": {},
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New group 'Picture subtitles (OCR)' at the end of Other Settings > Subtitles, read on this computer or "
+                "with the Vision Keys pool, whose description names them: video_ocr_model (auto), video_ocr_language (auto), video_ocr_use_detector (on), "
+                "video_ocr_flatten_to_white (on), video_ocr_skip_pinyin_lines (on), video_ocr_skip_romanization_lines (on), "
+                "video_ocr_system_prompt and video_ocr_user_prompt (the owner's ocrrr texts), video_ocr_workers (4) and "
+                "video_ocr_api_delay (0). Written only by this group (self.config), read by subtitle_ocr.load",
+        "source": {},
+        "values": {},
+    },
+    {
+        "date": "2026-12-21",
+        "what": "Glossary name check is NER only (owner): the capitalization fallback and the 'Use Named Entity "
+                "Recognition model (NER)' setting (glossary_name_check_use_ner / GLOSSARY_NAME_CHECK_USE_NER) are "
+                "removed; Glossary Name Check Mode defaults to Review first (glossary_name_check_mode / "
+                "GLOSSARY_NAME_CHECK_MODE 'review') and load_config turns a saved Auto-fix into Review first once, "
+                "recorded in glossary_name_check_migrations (glossary_name_check.migrate_config)",
+        "source": {
+            "src/translator_gui.py": _NER_ONLY_ROWS + _NER_ONLY_MIGRATE,
+            "src/owner_state.py": _NER_ONLY_ROWS + _NER_ONLY_MIGRATE,
+            "src/settings_persistence.py": _NER_ONLY_ROWS,
+            "src/run_env.py": _NER_ONLY_ROWS,
+            "src/QA_Scanner_GUI.py": _NER_ONLY_QA_SCANNER_GUI,
+            "src/qa_scan_runtime.py": _NER_ONLY_QA_SCAN_RUNTIME,
+            "src/scan_html_folder.py": _NER_ONLY_SCAN_HTML_FOLDER,
+            "src/settings_schema_data.py": _NER_ONLY_SETTINGS_SCHEMA_DATA,
+        },
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "Check glossary names in existing output: the progress window's Cancel is Stop, a stop shows the names "
+                "found until then, and the review says the check was stopped early, as Flet and the Rust app do",
+        "source": {"src/QA_Scanner_GUI.py": _NAME_CHECK_STOPPED_QA_SCANNER_GUI},
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "The two fixed Enhanced (html2text) refinement texts are editable prompts "
+                "(refinement_enhanced_system_prompt / REFINEMENT_ENHANCED_SYSTEM_PROMPT, refinement_enhanced_user_prefix "
+                "/ REFINEMENT_ENHANCED_USER_PREFIX); the defaults are the former texts, blank sends nothing. Owner rule: "
+                "no fixed text is added to a model request",
+        "source": _ENHANCED_PROMPT_ROWS,
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New GTool setting 'translate menu text in plugin code' (gtool_translate_plugin_code, on): the menu "
+                "and UI words in js/plugins/*.js of an RPG Maker MV / MZ game are extracted and patched too",
+        "source": _GTOOL_PLUGIN_CODE_ROWS,
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "Check glossary names in existing output: the same names in PySide6, Flet and the Rust app (the review's "
+                "Cancel is Close, the preview headings have no counts)",
+        "source": {"src/QA_Scanner_GUI.py": _NAME_CHECK_NAMING_QA_SCANNER_GUI},
+        "values": {},
+    },
+    {
+        "date": "2026-12-23",
+        "what": "GTool runs: a force stop no longer waits for every running worker, a stop keeps the replies that "
+                "still arrive and says so instead of 'Translation complete', and an account whose browser sign-in "
+                "expired is asked for before the chunks are queued; the async window's Stop ends its AuthGPT sign-in",
+        "source": {"src/translator_gui.py": _GTOOL_STOP_RPGMAKER, "src/async_api_processor.py": _ASYNC_SIGN_IN},
+        "values": {},
+    },
+    {
+        "date": "2026-12-24",
+        "what": "Async Batch sends a glossary of any format (it only read JSON), also with automatic glossary "
+                "generation off, and its cost estimate counts the glossary",
+        "source": {"src/async_api_processor.py": _ASYNC_GLOSSARY_FORMATS},
         "values": {},
     },
 )

@@ -6,7 +6,7 @@ use crate::dispatch::{
 use crate::eta::EtaEstimator;
 use crate::events::EventBus;
 use crate::glossary_engine::{
-    build_single_pass_system_prompt, harvest_and_sync_glossary_recorded, run_auto_glossary_extraction,
+    build_single_pass_system_prompt, harvest_and_sync_glossary, run_auto_glossary_extraction,
     run_glossary_extraction, run_glossary_refinement, split_single_pass_response,
 };
 use crate::refinement::run_multipass_refinement;
@@ -15,7 +15,9 @@ use chrono::Utc;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db};
 use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html};
+use glossarion_core::relations_view::RequestChapter;
 use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_core::progress::{compute_budget_fingerprint, wrap_chunk_html, ProgressStore};
 use glossarion_providers::{
     ChatMessage, CompletionRequest, KeyContext, ProviderRegistry,
@@ -31,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Crash-safe atomic file write: writes to a sibling `.tmp.<pid>` file then renames into place.
-fn atomic_write(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -87,7 +89,7 @@ pub fn chapter_in_ranges(one_based_index: usize, ranges: &[(usize, usize)]) -> b
 
 /// The chapter numbers of a book's run (`chapter_numbers.rs`): file-name numbering with the offset
 /// and 0-based detection, and the number each chapter range is matched against.
-fn book_chapter_numbers(
+pub(crate) fn book_chapter_numbers(
     cfg: &ConfigStore,
     book: &BookRecord,
     chapters: &[glossarion_core::progress::ChapterProgress],
@@ -96,6 +98,22 @@ fn book_chapter_numbers(
     crate::chapter_numbers::number_book_chapters(cfg, chapters, book_is_epub(&book.source_path), |c| {
         read_chapter_source(&source, &c.source_href).unwrap_or_default()
     })
+}
+
+/// The chapter a request is for, as the Relations & Gender Tracker is asked about it.
+fn request_chapter(number: i64, source_href: &str) -> RequestChapter {
+    RequestChapter { num: Some(number as f64), file: crate::chapter_numbers::base_name(source_href), ..Default::default() }
+}
+
+/// `_single_pass_chapter_refs`: where Single Pass files a chapter's answer. In an EPUB that is its
+/// place in the spine; elsewhere its chapter number.
+fn single_pass_place(
+    book: &BookRecord,
+    ch: &glossarion_core::progress::ChapterProgress,
+    number: i64,
+) -> crate::glossary_engine::ChapterPlace {
+    let num = if book_is_epub(&book.source_path) { ch.spine_index.max(0) + 1 } else { number };
+    crate::glossary_engine::ChapterPlace { index: num - 1, num, file: crate::chapter_numbers::base_name(&ch.source_href) }
 }
 
 fn book_is_epub(source_path: &str) -> bool {
@@ -156,6 +174,23 @@ fn write_chapter_sidecars(cfg: &ConfigStore, output_folder: &str, output_file: &
         if let Err(e) = glossarion_core::sidecar::write_sidecars(Path::new(output_folder), output_file, html, do_md, do_txt) {
             tracing::warn!("MD/TXT sidecars of {output_file} failed: {e}");
         }
+    }
+}
+
+/// A page PySide6 copies instead of translating: `image_only` (cover / picture pages) or `empty`
+/// (blank and, with smart filtering while merging, near-empty pages).
+fn non_text_kind(raw_html: &str, extraction: &crate::extraction::ExtractionSettings) -> Option<&'static str> {
+    glossarion_qa::classify_non_text_html(raw_html).or_else(|| extraction.skips_as_empty(raw_html).then_some("empty"))
+}
+
+/// The progress status and model of a copied page, as PySide6 records them: an empty page is
+/// `completed_empty` with no model; an image-only page is `completed` with `COPIED`, or with the
+/// model that translated its <title> / pictures.
+fn copied_chapter_status<'a>(kind: &str, worked_model: Option<&'a str>) -> (&'static str, &'a str) {
+    if kind == "empty" {
+        ("completed_empty", "")
+    } else {
+        ("completed", worked_model.unwrap_or(glossarion_core::progress::COPIED_MODEL))
     }
 }
 
@@ -466,27 +501,37 @@ enum CardWork {
     /// Add additional art (`sheet` None) or Regenerate sheet (from...) of one card.
     Sheets { name: String, sheet: Option<(String, Option<String>)> },
     /// Generate profile / Generate art / Add additional art of one or several (the selected) cards.
-    References { names: Vec<String>, step: crate::interactive_images::CardStep },
+    /// `versions` above 1 with Generate art: that many new versions of each card's art (Regenerate art ▾).
+    References { names: Vec<String>, step: crate::interactive_images::CardStep, versions: usize },
+    /// 🔄 Regenerate image of one chapter picture (the gallery's viewer).
+    Picture { file: String },
+    /// 🛠 Fix this image… of one chapter picture with the Fix window's text.
+    Fix { file: String, prompt: String },
 }
+
+/// Where the answer to the question of a waiting run goes ([`JobEngine::ask_question`]).
+pub(crate) type AnswerSlot = Arc<Mutex<Option<oneshot::Sender<Value>>>>;
 
 struct ActiveRun {
     info: JobInfo,
     cancel: CancellationToken,
     soft_stop: Arc<AtomicBool>,
-    answer_tx: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+    answer_tx: AnswerSlot,
 }
 
 #[derive(Clone)]
 pub struct JobEngine {
-    db: Db,
-    config: ConfigStore,
-    glossary: GlossaryStore,
-    progress: ProgressStore,
-    providers: Arc<Mutex<ProviderRegistry>>,
-    bus: EventBus,
+    pub(crate) db: Db,
+    pub(crate) config: ConfigStore,
+    pub(crate) glossary: GlossaryStore,
+    pub(crate) progress: ProgressStore,
+    pub(crate) providers: Arc<Mutex<ProviderRegistry>>,
+    pub(crate) bus: EventBus,
     state: Arc<Mutex<(Option<ActiveRun>, Vec<JobInfo>)>>,
     /// App data folder; the local manga models and fonts live under it. Empty when not set.
-    data_dir: Arc<PathBuf>,
+    pub(crate) data_dir: Arc<PathBuf>,
+    /// The chapter last sent for translation, with its job and book (PySide6 `CURRENT_CHAPTER_FILE`).
+    last_translated: Arc<Mutex<Option<(String, String, RequestChapter)>>>,
 }
 
 impl JobEngine {
@@ -507,6 +552,7 @@ impl JobEngine {
             bus,
             state: Arc::new(Mutex::new((None, Vec::new()))),
             data_dir: Arc::new(PathBuf::new()),
+            last_translated: Default::default(),
         }
     }
 
@@ -525,8 +571,10 @@ impl JobEngine {
         }
     }
 
-    /// Answer an interactive job prompt (e.g. Glossary Review Gate).
-    pub fn answer_question(&self, job_id: &str, answer: bool) -> Result<bool> {
+    /// Answer an interactive job prompt: true / false for the Glossary Review Gate, an object for the questions about
+    /// videos (null: closed).
+    pub fn answer_question(&self, job_id: &str, answer: Value) -> Result<bool> {
+        let goes_on = !matches!(answer, Value::Null | Value::Bool(false));
         let tx_opt = {
             let mut guard = self.state.lock().unwrap();
             let Some(run) = guard.0.as_mut() else {
@@ -536,7 +584,7 @@ impl JobEngine {
                 return Ok(false);
             }
             run.info.question = None;
-            run.info.state = if answer { "running" } else { "stopping" }.into();
+            run.info.state = if goes_on { "running" } else { "stopping" }.into();
             let info = run.info.clone();
             let tx = run.answer_tx.lock().ok().and_then(|mut g| g.take());
             self.bus.publish(
@@ -562,7 +610,7 @@ impl JobEngine {
             // Unblock any pending review gate immediately on stop
             if let Ok(mut ans) = run.answer_tx.lock() {
                 if let Some(tx) = ans.take() {
-                    let _ = tx.send(false);
+                    let _ = tx.send(Value::Null);
                 }
             }
             if force || already_stopping {
@@ -695,7 +743,7 @@ impl JobEngine {
             .collect()
     }
 
-    fn update_job_phase(&self, job_id: &str, phase: &str) {
+    pub(crate) fn update_job_phase(&self, job_id: &str, phase: &str) {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(run) = guard.0.as_mut() {
                 if run.info.id == job_id {
@@ -721,7 +769,7 @@ impl JobEngine {
         );
     }
 
-    fn push_job_output(&self, job_id: &str, output_path: String) {
+    pub(crate) fn push_job_output(&self, job_id: &str, output_path: String) {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(run) = guard.0.as_mut() {
                 if run.info.id == job_id && !run.info.outputs.contains(&output_path) {
@@ -731,14 +779,7 @@ impl JobEngine {
         }
     }
 
-    fn register_run(
-        &self,
-        info: JobInfo,
-    ) -> Result<(
-        CancellationToken,
-        Arc<AtomicBool>,
-        Arc<Mutex<Option<oneshot::Sender<bool>>>>,
-    )> {
+    pub(crate) fn register_run(&self, info: JobInfo) -> Result<(CancellationToken, Arc<AtomicBool>, AnswerSlot)> {
         let cancel = CancellationToken::new();
         let soft_stop = Arc::new(AtomicBool::new(false));
         let answer_tx = Arc::new(Mutex::new(None));
@@ -754,12 +795,45 @@ impl JobEngine {
                 answer_tx: answer_tx.clone(),
             });
         }
+        glossarion_providers::forget_sign_in_failures();
         self.bus.publish(
             "state",
             &info.id,
             json!({ "state": "running", "job": info }),
         );
         Ok((cancel, soft_stop, answer_tx))
+    }
+
+    /// Show a question of the run and wait for its answer; null when the run is stopped.
+    pub(crate) async fn ask_question(
+        &self,
+        job_id: &str,
+        book_id: &str,
+        phase: &str,
+        question: Value,
+        slot: &AnswerSlot,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let (tx, rx) = oneshot::channel::<Value>();
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(tx);
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(run) = guard.0.as_mut() {
+                run.info.state = "waiting".into();
+                run.info.phase = phase.into();
+                run.info.question = Some(question.clone());
+                let info = run.info.clone();
+                self.bus.publish("state", job_id, json!({ "state": "waiting", "job": info }));
+            }
+        }
+        let mut frame = question;
+        frame["book_id"] = json!(book_id);
+        self.bus.publish("question", job_id, frame);
+        tokio::select! {
+            _ = cancel.cancelled() => Value::Null,
+            answer = rx => answer.unwrap_or_default(),
+        }
     }
 
     /// Submit a translation pipeline job (supporting single or multi-file queues & full PipelineOptions).
@@ -841,6 +915,13 @@ impl JobEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             let mut overall: Result<()> = Ok(());
+            // Videos and audio files: their subtitles (or their speech) are what is translated (`video_job.rs`)
+            let (videos, mut video_errors) =
+                match engine.prepare_videos(&job_id, &books, &cancel, &soft_stop, &answer_tx).await {
+                    Ok(Some(prepared)) => prepared,
+                    Ok(None) => return engine.finish_job(&job_id, Ok(())),
+                    Err(e) => return engine.finish_job(&job_id, Err(e)),
+                };
             for (idx, book) in books.iter().enumerate() {
                 if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                     break;
@@ -861,14 +942,29 @@ impl JobEngine {
                         None,
                     );
                 }
-                if let Err(e) = engine
-                    .run_pipeline_for_book(
-                        &job_id, &book.id, &options, &cancel, &soft_stop, &answer_tx,
-                    )
-                    .await
-                {
-                    overall = Err(e);
-                    break;
+                let result = if let Some(video) = videos.get(&book.id) {
+                    let whole = PipelineOptions { chapter_keys: None, ..options.clone() };
+                    engine.run_video_book(&job_id, book, video, &whole, &cancel, &soft_stop, &answer_tx).await
+                } else if glossarion_core::db::language_book_parts(&book.id).is_some() {
+                    engine.run_language_book(&job_id, book, &options, &cancel, &soft_stop, &answer_tx).await
+                } else if crate::video_job::is_media(Path::new(&book.source_path)) && book.total_chapters <= 1 {
+                    continue; // a video that could not be prepared: its reason is in `video_errors`
+                } else {
+                    engine
+                        .run_pipeline_for_book(&job_id, &book.id, &options, &cancel, &soft_stop, &answer_tx)
+                        .await
+                        .map(|_| true)
+                };
+                if matches!(result, Ok(false)) && !cancel.is_cancelled() && !soft_stop.load(Ordering::SeqCst) {
+                    video_errors.push(format!("{}: not every language is finished", book.title));
+                }
+                match result {
+                    Err(e) if videos.contains_key(&book.id) => video_errors.push(e.to_string()), // the others go on
+                    Err(e) => {
+                        overall = Err(e);
+                        break;
+                    }
+                    Ok(_) => {}
                 }
             }
             if cancel.is_cancelled() {
@@ -876,20 +972,23 @@ impl JobEngine {
                     let _ = engine.progress.restore_in_progress_to_previous(&b.id);
                 }
             }
+            if let (Ok(()), Some(error)) = (&overall, video_errors.first()) {
+                overall = Err(anyhow!(error.clone()));
+            }
             engine.finish_job(&job_id, overall);
         });
 
         Ok(info)
     }
 
-    async fn run_pipeline_for_book(
+    pub(crate) async fn run_pipeline_for_book(
         &self,
         job_id: &str,
         book_id: &str,
         options: &PipelineOptions,
         cancel: &CancellationToken,
         soft_stop: &Arc<AtomicBool>,
-        answer_tx: &Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+        answer_tx: &AnswerSlot,
     ) -> Result<()> {
         let book = self
             .db
@@ -936,14 +1035,17 @@ impl JobEngine {
 
         // The glossary the user loaded for this file, or the one Auto-Mapping finds in a Glossary
         // folder (manual_glossary_map / append_glossary_auto_load / manual_glossary_path).
-        crate::glossary_files::apply_run_glossary(
-            &self.config,
-            &self.glossary,
-            &self.bus,
-            job_id,
-            &book,
-            &auto_glossary_mode,
-        );
+        // One language of a video has the video's, which `video_job.rs` put in.
+        if glossarion_core::db::language_book_parts(book_id).is_none() {
+            crate::glossary_files::apply_run_glossary(
+                &self.config,
+                &self.glossary,
+                &self.bus,
+                job_id,
+                &book,
+                &auto_glossary_mode,
+            );
+        }
         // Non-extracting modes fold the book into the unified glossary at the start of the run
         // (Balanced / Full / Minimal do it inside the extraction).
         let extraction_merges = !translate_only
@@ -952,20 +1054,16 @@ impl JobEngine {
         if !no_glossary && !extraction_merges {
             crate::glossary_engine::sync_unified_glossary(&self.config, &self.glossary, &self.bus, job_id, &book, "start");
         }
-        let multipass_enabled = !translate_only
-            && !options.skip_multipass
-            && (self
+        // the Multipass toggle (PySide6 `MULTIPASS_MODE`)
+        let multipass_toggle = self
+            .config
+            .get_bool_any(&["multipass_mode", "enable_multipass"], false)
+            || self
                 .config
-                .get_bool_any(&["multipass_mode", "enable_multipass"], false)
-                || self
-                    .config
-                    .get_str("multipass_mode")
-                    .map(|s| {
-                        !s.trim().is_empty()
-                            && !s.eq_ignore_ascii_case("off")
-                            && !s.eq_ignore_ascii_case("false")
-                    })
-                    .unwrap_or(false));
+                .get_str("multipass_mode")
+                .map(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+        let multipass_enabled = !translate_only && !options.skip_multipass && multipass_toggle;
 
         let (_, all_chapters) = self.progress.list_chapters(book_id)?;
         let chapter_range_raw = self.config.get_str("chapter_range").unwrap_or_default();
@@ -1197,31 +1295,13 @@ impl JobEngine {
             ) && !cancel.is_cancelled()
                 && !soft_stop.load(Ordering::SeqCst)
             {
-                let (tx, rx) = oneshot::channel::<bool>();
-                if let Ok(mut g) = answer_tx.lock() {
-                    *g = Some(tx);
-                }
-                let q_payload = json!({
+                let question = json!({
                     "kind": "glossary_review",
                     "book_id": book.id,
                     "terms": summary_g.total_terms,
                     "path": Path::new(&book.output_folder).join("glossary.csv").to_string_lossy(),
                     "message": format!("Extracted {} glossary terms. Review them in the Glossary tab and approve to begin translation.", summary_g.total_terms),
                 });
-                if let Ok(mut guard) = self.state.lock() {
-                    if let Some(run) = guard.0.as_mut() {
-                        run.info.state = "waiting".into();
-                        run.info.phase = "Awaiting Glossary Approval".into();
-                        run.info.question = Some(q_payload.clone());
-                        let info = run.info.clone();
-                        self.bus.publish(
-                            "state",
-                            job_id,
-                            json!({ "state": "waiting", "job": info }),
-                        );
-                    }
-                }
-                self.bus.publish("question", job_id, q_payload);
                 self.bus.log_stage(
                     job_id,
                     book_id,
@@ -1235,11 +1315,9 @@ impl JobEngine {
                     None,
                 );
 
-                let approved = tokio::select! {
-                    _ = cancel.cancelled() => false,
-                    res = rx => res.unwrap_or(false),
-                };
-                if !approved {
+                let answer =
+                    self.ask_question(job_id, book_id, "Awaiting Glossary Approval", question, answer_tx, cancel).await;
+                if answer != json!(true) {
                     self.bus.log_stage(
                         job_id,
                         book_id,
@@ -1282,26 +1360,19 @@ impl JobEngine {
                     None,
                 );
                 self.update_job_phase(job_id, "Refinement");
-                run_multipass_refinement(
-                    &self.config,
-                    &self.glossary,
-                    &self.progress,
-                    &self.providers,
-                    &self.bus,
+                // the configured multipass mode only while the Multipass toggle is on, else Full
+                let mode = crate::refinement::refinement_output_mode(&self.config, multipass_toggle);
+                self.run_refinement(
                     job_id,
                     &book,
-                    None,
+                    &mode,
                     options.chapter_keys.as_deref(),
+                    true,
+                    multipass_toggle,
                     options.force_refine,
+                    false,
                     cancel,
                     soft_stop,
-                    |done, total, failed| {
-                        let pct = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
-                        self.update_job_progress(
-                            job_id,
-                            JobProgress { completed: done, total, failed, percent: pct, eta_seconds: None },
-                        );
-                    },
                 )
                 .await?;
                 return Ok(());
@@ -1346,36 +1417,17 @@ impl JobEngine {
                 .or_else(|| self.config.get_str("multipass_refinement_mode"))
                 .unwrap_or_else(|| "full".into());
             self.update_job_phase(job_id, &format!("Multipass Refinement ({mp_mode})"));
-            run_multipass_refinement(
-                &self.config,
-                &self.glossary,
-                &self.progress,
-                &self.providers,
-                &self.bus,
+            self.run_refinement(
                 job_id,
                 &book,
-                Some(&mp_mode),
+                &mp_mode,
                 options.chapter_keys.as_deref(),
+                true,
+                true,
                 options.force_refine,
+                true,
                 cancel,
                 soft_stop,
-                |done, total, failed| {
-                    let pct = if total > 0 {
-                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
-                    } else {
-                        100.0
-                    };
-                    self.update_job_progress(
-                        job_id,
-                        JobProgress {
-                            completed: done,
-                            total,
-                            failed,
-                            percent: pct,
-                            eta_seconds: None,
-                        },
-                    );
-                },
             )
             .await?;
         }
@@ -1395,7 +1447,7 @@ impl JobEngine {
                 .config
                 .get_str("scan_phase_mode")
                 .unwrap_or_else(|| "quick-scan".into());
-            self.run_qa_scan_inline(job_id, &book, &mode_str).await?;
+            self.run_qa_scan_inline(job_id, &book, &mode_str, None).await?;
         }
 
         if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
@@ -1560,6 +1612,11 @@ impl JobEngine {
         self.update_job_phase(job_id, "Translating Images");
         let combined = rows.len() > 1;
         let mut rows = rows;
+        // a book made when pictures and videos were still translated together
+        for row in rows.extract_if(.., |r| crate::video_job::is_media(Path::new(&r.source_href))) {
+            let line = format!("⚠️ {}: add this file on its own to translate its subtitles or audio.", row.subtitle);
+            self.bus.log_stage(job_id, &book.id, "translate", "warn", "image_job", line, None);
+        }
         let picked = options.chapter_keys.as_ref().filter(|k| !k.is_empty());
         if let Some(keys) = picked {
             rows.retain(|r| keys.iter().any(|k| k == &r.key));
@@ -1695,8 +1752,9 @@ impl JobEngine {
         book_id_or_path: String,
         names: Vec<String>,
         step: crate::interactive_images::CardStep,
+        versions: usize,
     ) -> Result<JobInfo> {
-        self.submit_card_art_job(book_id_or_path, CardWork::References { names, step })
+        self.submit_card_art_job(book_id_or_path, CardWork::References { names, step, versions })
     }
 
     /// **Regenerate sheet** (from…) of one card picture as its own job: the drawn sheet `rel` of
@@ -1709,6 +1767,18 @@ impl JobEngine {
         parent_rel: Option<String>,
     ) -> Result<JobInfo> {
         self.submit_card_art_job(book_id_or_path, CardWork::Sheets { name, sheet: Some((rel, parent_rel)) })
+    }
+
+    /// **🔄 Regenerate image** of one chapter picture (`file` in `Interactive_Images/`) as its own job: drawn again from
+    /// its own record, the old picture kept as a version; Stop cancels it like any job (the picture stays unchanged).
+    pub fn submit_regenerate_image_job(&self, book_id_or_path: String, file: String) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, CardWork::Picture { file })
+    }
+
+    /// **🛠 Fix this image…** of one chapter picture (`file` in `Interactive_Images/`) as its own job: sent back to the
+    /// image model with `prompt` and replaced by the result; Stop cancels it like any job (the picture stays unchanged).
+    pub fn submit_fix_image_job(&self, book_id_or_path: String, file: String, prompt: String) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, CardWork::Fix { file, prompt })
     }
 
     /// A card's art job: Add additional art, Regenerate sheet, or Generate profile / art of the selected cards.
@@ -1727,6 +1797,8 @@ impl JobEngine {
                 CardWork::Sheets { sheet: Some(_), .. } => "interactive_images_regenerate_sheet",
                 CardWork::Sheets { sheet: None, .. } => "interactive_images_additional_art",
                 CardWork::References { .. } => "interactive_images_references",
+                CardWork::Picture { .. } => "interactive_images_regenerate_image",
+                CardWork::Fix { .. } => "interactive_images_fix_image",
             }
             .into(),
             state: "running".into(),
@@ -1737,8 +1809,10 @@ impl JobEngine {
                 CardWork::Sheets { name, sheet: None } => {
                     format!("{}: {name}", crate::interactive_images::ADDITIONAL_ART_LABEL)
                 }
-                CardWork::References { names, step } if names.len() == 1 => format!("{}: {}", step.label(), names[0]),
-                CardWork::References { names, step } => format!("{}: {} entries", step.label(), names.len()),
+                CardWork::References { names, step, .. } if names.len() == 1 => format!("{}: {}", step.label(), names[0]),
+                CardWork::References { names, step, .. } => format!("{}: {} entries", step.label(), names.len()),
+                CardWork::Picture { file } => format!("{}: {file}", crate::interactive_images_art::REGENERATE_IMAGE_TITLE),
+                CardWork::Fix { file, .. } => format!("Fix this image: {file}"),
             },
             inputs: vec![book.output_folder.clone()],
             progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
@@ -1774,9 +1848,11 @@ impl JobEngine {
                 CardWork::Sheets { name, sheet: None } => {
                     crate::interactive_images::build_additional_art(&env, &name, progress).await
                 }
-                CardWork::References { names, step } => {
-                    crate::interactive_images::build_card_references(&env, &names, step, progress).await
+                CardWork::References { names, step, versions } => {
+                    crate::interactive_images::build_card_references(&env, &names, step, versions, progress).await
                 }
+                CardWork::Picture { file } => crate::interactive_images::regenerate_picture(&env, &file, progress).await,
+                CardWork::Fix { file, prompt } => crate::interactive_images::fix_picture(&env, &file, &prompt, progress).await,
             }
             .and_then(|r| if r.no_image_model.is_empty() { Ok(()) } else { Err(anyhow!(r.no_image_model)) });
             engine.finish_job(&job_id, res);
@@ -1987,6 +2063,34 @@ impl JobEngine {
         let chunk_budget = crate::tsettings::chunk_budget_tokens(&self.config);
         // Settings > Engine & Filtering: what the model gets for a chapter and how its answer comes back
         let extraction = Arc::new(crate::extraction::ExtractionSettings::load(&self.config, &model_spec));
+        // Batch translation: empty and image-only pages that need no request are copied now, as
+        // PySide6's batch queue pass copies them before the first chapter goes out; one at a time
+        // (PySide6's sequential path) they are copied when the run reaches them.
+        let copied_up_front = if concurrency > 1 {
+            self.copy_non_text_chapters_up_front(
+                job_id,
+                book,
+                &pending,
+                &merged_sections,
+                &extraction,
+                translate_title_tags,
+                cancel,
+            )
+        } else {
+            Default::default()
+        };
+        if !copied_up_front.is_empty() {
+            pending.retain(|c| !copied_up_front.contains(&c.key));
+            self.bus.log_stage(
+                job_id,
+                book_id,
+                "translate",
+                "info",
+                "copied_up_front",
+                format!("📸 Preserved {} image-only / empty page(s) without a request", copied_up_front.len()),
+                None,
+            );
+        }
         let budget_fingerprint = {
             let fp = compute_budget_fingerprint(chunk_budget, max_tokens);
             // chunks cached under another extraction method are not reused
@@ -1995,10 +2099,6 @@ impl JobEngine {
                 None => fp,
             }
         };
-        let fuzzy_threshold = self
-            .config
-            .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
-            .clamp(0.70, 1.0);
         let context_mode = ts.context_mode.clone();
         let (reasoning_effort, thinking_budget) =
             resolve_thinking_params(&self.config, &manifest.id);
@@ -2092,7 +2192,7 @@ impl JobEngine {
             })),
         );
 
-        let initial_done = chapters.iter().filter(|c| c.is_done()).count();
+        let initial_done = chapters.iter().filter(|c| c.is_done() || copied_up_front.contains(&c.key)).count();
         let initial_failed = chapters.iter().filter(|c| c.status == "failed").count();
         let total = chapters.len();
         self.update_job_progress(
@@ -2155,7 +2255,7 @@ impl JobEngine {
             {
                 let fresh = self.db.get_book(&book.id).ok().flatten().unwrap_or_else(|| book.clone());
                 if let Ok(true) = crate::glossary_engine::ensure_book_title_term(&self.glossary, &fresh) {
-                    let _ = self.glossary.export_book_files(&book.id, Path::new(&book.output_folder));
+                    let _ = self.glossary.insert_title_in_file(&book.id, Path::new(&book.output_folder));
                     self.bus.log_stage(job_id, &book.id, "glossary", "info", "glossary_book_title",
                         "📑 Added the missing book title entry to the loaded glossary", None);
                 }
@@ -2270,6 +2370,7 @@ impl JobEngine {
                     json!({ "in_flight": cur_flight, "backlog": 0, "waiting": 0, "last_model": model_spec }),
                 );
 
+                let request_chapter = request_chapter(chapter_number, &ch.source_href);
                 let raw_html = match read_chapter_source(Path::new(&book_clone.source_path), &ch.source_href) {
                     Ok(h) => h,
                     Err(err) => {
@@ -2314,17 +2415,15 @@ impl JobEngine {
 
                 // Passthrough pure image-only / cover / empty non-text pages as COPIED (matches Legacy)
                 // (Smart filtering also skips near-empty documents while chapter merging is on.)
-                let non_text = glossarion_qa::classify_non_text_html(&raw_html)
-                    .or_else(|| extraction.skips_as_empty(&raw_html).then_some("empty"));
-                if let Some(non_text_kind) = non_text {
-                    let passthrough_html = if non_text_kind == "image_only" {
+                if let Some(non_text_kind) = non_text_kind(&raw_html, &extraction) {
+                    let (passthrough_html, images_translated) = if non_text_kind == "image_only" {
                         engine
-                            .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, Some(ch.spine_index.max(0) as usize + 1), &cancel)
+                            .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, ch.spine_index.max(0) as usize + 1, &request_chapter, &cancel)
                             .await
-                            .0
                     } else {
-                        raw_html.clone()
+                        (raw_html.clone(), 0)
                     };
+                    let mut title_applied = false;
                     // Image-only page with title tag translation on: its <title> alone goes out with the
                     // image-only title prompt and comes back into the untouched page (title_tag_translation.py)
                     let mut passthrough_html = passthrough_html;
@@ -2353,6 +2452,7 @@ impl JobEngine {
                             base_req: &req,
                             max_retries,
                             cancel: &cancel,
+                            soft_stop: None,
                             bus: Some(&engine.bus),
                             job_id: &job_id,
                             book_id: &book_id,
@@ -2366,7 +2466,10 @@ impl JobEngine {
                         .await
                         {
                             match crate::chapter_prep::restore_translated_title_tags(&passthrough_html, &res.response.text) {
-                                Some(restored) => passthrough_html = restored,
+                                Some(restored) => {
+                                    passthrough_html = restored;
+                                    title_applied = true;
+                                }
                                 None => {
                                     engine.bus.log_stage(
                                         &job_id,
@@ -2381,26 +2484,10 @@ impl JobEngine {
                             }
                         }
                     }
-                    let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
-                    if atomic_write(&out_path, &passthrough_html).is_ok() {
-                        write_chapter_sidecars(&engine.config, &book_clone.output_folder, &ch.output_file, &passthrough_html);
-                    }
-                    let _ = engine.progress.mark_status(&book_id, &ch.key, "completed", "COPIED");
-                    engine.bus.emit_chapter_updated(&job_id, &book_id, &ch.key, "completed", "", false, "COPIED", 1);
-                    let kind_label = if non_text_kind == "image_only" {
-                        "image-only / cover page"
-                    } else {
-                        "empty / non-text page"
-                    };
-                    engine.bus.log_stage(
-                        &job_id,
-                        &book_id,
-                        "translate",
-                        "info",
-                        "copied",
-                        format!("⏭️ {} ({kind_label}) — marked COPIED untouched", ch.title),
-                        None,
-                    );
+                    // PySide6 records the model that worked on the page when its <title> or its images
+                    // went out, and COPIED only for an untouched copy.
+                    let worked = (title_applied || images_translated > 0).then_some(model_spec.as_str());
+                    engine.record_copied_chapter(&job_id, &book_clone, &ch, &passthrough_html, non_text_kind, worked);
                     if let Ok((sum, _)) = engine.progress.list_chapters(&book_id) {
                         let eta_sec = eta.lock().ok().and_then(|mut e| e.update(sum.completed, total));
                         let pct = if total > 0 {
@@ -2424,64 +2511,14 @@ impl JobEngine {
                     return;
                 }
 
-                // Dynamic per-chapter glossary matching (re-reads SQLite LIVE so Single Pass Ch 1 terms feed Ch 2!)
-                let mut prompt = system_prompt.clone();
-                if !no_glossary {
-                    // The Relations & Gender Tracker's gender for this chapter ("Ignore Rare Gender
-                    // Flips", "Bias"), when the book has a tracker.
-                    let gender_ctx = glossarion_core::gender_tracking::GenderContext::for_chapter(
-                        &engine.config,
-                        &Path::new(&book_clone.output_folder).join("glossary.csv"),
-                        Some((ch.spine_index + 1) as f64),
-                        &ch.source_href,
-                    );
-                    if let Ok(inj) = engine.glossary.format_glossary_prompt_with_genders(
-                        &book_id,
-                        &raw_html,
-                        None,
-                        16_000,
-                        true,
-                        gender_ctx.as_ref(),
-                    ) {
-                        if ts.append_glossary && !inj.prompt_block.is_empty() {
-                            prompt.push_str(&crate::tsettings::apply_append_glossary_prompt(
-                                &inj.prompt_block,
-                                &ts.append_glossary_prompt,
-                            ));
-                        }
-                        if !ts.append_glossary {
-                            // Append Glossary is off: no glossary text of any kind is sent.
-                        } else if let Ok((matched, _, _)) =
-                            engine.glossary.match_terms_for_text(&book_id, &raw_html, true)
-                        {
-                            let terms_only: Vec<_> = matched.into_iter().map(|m| m.term).collect();
-                            let gr_block = crate::postprocess::build_gender_and_relations_context(
-                                &engine.config,
-                                &terms_only,
-                            );
-                            if !gr_block.is_empty() {
-                                prompt.push_str(&gr_block);
-                            }
-                        }
-                        let relax_hint = if inj.relaxed { " (relaxed fallback)" } else { "" };
-                        engine.bus.log_stage(
-                            &job_id,
-                            &book_id,
-                            "glossary",
-                            "info",
-                            "glossary_match",
-                            format!(
-                                "🔍 [{}] Glossary: {}/{} terms matched → {} injected ({} tok){relax_hint}",
-                                ch.title,
-                                inj.matched_count,
-                                inj.total_in_glossary,
-                                inj.injected_count,
-                                count_tokens(&inj.prompt_block)
-                            ),
-                            None,
-                        );
-                    }
-                } else {
+                // With the Vision OCR source prepass the glossary is matched against the chapter's OCR text.
+                let ocr_source = crate::vision_prepass::read_ocr_chapter(
+                    &engine.config,
+                    Path::new(&book_clone.output_folder),
+                    ch.spine_index,
+                )
+                .map(|html| glossarion_core::glossary::strip_html_to_text(&html));
+                if no_glossary {
                     engine.bus.log_stage(
                         &job_id,
                         &book_id,
@@ -2542,7 +2579,6 @@ impl JobEngine {
                 let live_heading = extract_live_heading(&raw_html).unwrap_or_else(|| ch.title.clone());
                 let content_hash = compute_content_hash(&raw_html);
                 let src_tokens = count_tokens(&raw_html);
-                let sys_tokens = count_tokens(&prompt);
                 let send_html = chapter_filters.apply(&raw_html);
                 let (model_source, heading_origins) = extraction.source_for_model_with_headings(&send_html);
                 let mut chunks = extraction.split_chunks(&model_source, chunk_budget, ts.break_split_count);
@@ -2686,6 +2722,48 @@ impl JobEngine {
                         None => chunk,
                     };
                     let chunk_tok = count_tokens(&chunk);
+                    // The glossary this chunk needs, matched against the text that is sent. It is read
+                    // again each time, so the entries of the chapters before (Single Pass) are in it.
+                    let prompt = if no_glossary {
+                        system_prompt.clone()
+                    } else {
+                        let request = GlossaryRequest {
+                            book_id: &book_id,
+                            source_text: Some(ocr_source.as_deref().unwrap_or(&chunk)),
+                            chapter: Some(&request_chapter),
+                            ..Default::default()
+                        };
+                        *engine.last_translated.lock().unwrap() =
+                            Some((job_id.clone(), book_id.clone(), request_chapter.clone()));
+                        let (prompt, inj) = crate::tsettings::system_with_glossary(
+                            &engine.config,
+                            &engine.glossary,
+                            &system_prompt,
+                            &request,
+                        );
+                        if ts.append_glossary {
+                            let relax_hint = if inj.relaxed { " (relaxed fallback)" } else { "" };
+                            engine.bus.log_stage(
+                                &job_id,
+                                &book_id,
+                                "glossary",
+                                "info",
+                                "glossary_match",
+                                format!(
+                                    "🔍 [{tag}] Glossary: {} entries, {} injected ({} tok){relax_hint}",
+                                    inj.total_in_glossary,
+                                    inj.injected_count,
+                                    count_tokens(&inj.prompt_block)
+                                ),
+                                None,
+                            );
+                        }
+                        if let Some(line) = inj.relations_log {
+                            engine.bus.log_stage(&job_id, &book_id, "glossary", "info", "relations", line, None);
+                        }
+                        prompt
+                    };
+                    let sys_tokens = count_tokens(&prompt);
                     let mut messages = prior_turns.clone();
                     let parts = crate::tsettings::build_chunk_prompt_parts(
                         &ts,
@@ -2759,6 +2837,7 @@ impl JobEngine {
                             base_req: &attempt_req,
                             max_retries,
                             cancel: &cancel,
+                            soft_stop: Some(&*soft_stop),
                             bus: Some(&engine.bus),
                             job_id: &job_id,
                             book_id: &book_id,
@@ -2800,6 +2879,7 @@ impl JobEngine {
                         base_req: &base_req,
                         max_retries,
                         cancel: &cancel,
+                        soft_stop: Some(&*soft_stop),
                         bus: Some(&engine.bus),
                         job_id: &job_id,
                         book_id: &book_id,
@@ -2919,15 +2999,15 @@ impl JobEngine {
                                         format!("Single Pass glossary – {tag} dedup"),
                                     )
                                     .chunk(c_idx + 1, total_chunks);
-                                    harvest_and_sync_glossary_recorded(
+                                    harvest_and_sync_glossary(
                                         &engine.glossary,
                                         &engine.bus,
                                         &job_id,
                                         &book_clone,
                                         &tag,
                                         &gb,
-                                        fuzzy_threshold,
                                         &history,
+                                        &single_pass_place(&book_clone, &ch, chapter_number),
                                     );
                                 }
                                 body
@@ -2966,6 +3046,7 @@ impl JobEngine {
                                     &last_model_used,
                                     &last_key_used,
                                 );
+                                let _ = engine.progress.save_chunk_source(&book_id, &ch.key, c_idx, &chunk);
                             }
                             out_parts.push(chunk_html);
                         }
@@ -3150,7 +3231,7 @@ impl JobEngine {
 
                     // Images inside the chapter (enable_image_translation)
                     let combined = engine
-                        .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &combined, Some(ch.spine_index.max(0) as usize + 1), &cancel)
+                        .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &combined, ch.spine_index.max(0) as usize + 1, &request_chapter, &cancel)
                         .await
                         .0;
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
@@ -3282,6 +3363,7 @@ impl JobEngine {
                                 base_req: &sum_req,
                                 max_retries: 2,
                                 cancel: &cancel,
+                                soft_stop: None,
                                 bus: Some(&engine.bus),
                                 job_id: &job_id,
                                 book_id: &book_id,
@@ -3435,13 +3517,14 @@ impl JobEngine {
         }
         let Some((settings, entries)) = self.name_check_entries(book_id) else { return };
         let log = self.name_check_log(job_id, book_id, "translate");
-        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        // without NER no names are checked (resolve_ner logged why once); the record stays as it was
+        let Some(ner) = crate::name_check::resolve_ner(&self.data_dir, 1, &log, cancel, false).await else { return };
         let path = out_path.to_path_buf();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let source = glossarion_qa::glossary_name_check::html_to_text(source_html);
         let auto_fix = settings.auto_fix;
         let checked = tokio::task::spawn_blocking(move || {
-            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            let tagger: Option<&dyn glossarion_qa::glossary_name_check::NameTagger> = Some(ner.as_ref());
             glossarion_qa::glossary_name_check::check_and_fix_file(&path, &source, &entries, auto_fix, tagger, true)
                 .map_err(|e| e.to_string())
         })
@@ -3463,11 +3546,11 @@ impl JobEngine {
     async fn glossary_name_check_titles(&self, job_id: &str, book: &BookRecord, cancel: &CancellationToken) {
         let Some((settings, entries)) = self.name_check_entries(&book.id) else { return };
         let log = self.name_check_log(job_id, &book.id, "compile");
-        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        let Some(ner) = crate::name_check::resolve_ner(&self.data_dir, 1, &log, cancel, false).await else { return };
         let folder = PathBuf::from(&book.output_folder);
         let auto_fix = settings.auto_fix;
         let checked = tokio::task::spawn_blocking(move || {
-            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            let tagger: Option<&dyn glossarion_qa::glossary_name_check::NameTagger> = Some(ner.as_ref());
             glossarion_qa::glossary_name_check::check_and_fix_titles(
                 &folder,
                 &entries,
@@ -3605,6 +3688,16 @@ impl JobEngine {
         }
         log(format!("🛠️ Repaired image links in {repaired} file(s), pictures back in their links in {relinked} file(s)"));
     }
+    /// The Stop flags of the run `job_id` (fresh ones when it is not the active run): a graceful
+    /// stop sets the flag, a force stop cancels.
+    fn run_stop_flags(&self, job_id: &str) -> (CancellationToken, Arc<AtomicBool>) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.0.as_ref().filter(|run| run.info.id == job_id) {
+            Some(run) => (run.cancel.clone(), run.soft_stop.clone()),
+            None => (CancellationToken::new(), Arc::new(AtomicBool::new(false))),
+        }
+    }
+
     /// The QA scanner's "Check glossary names" (`qa_scanner_settings.check_glossary_names`): names in
     /// the output that drifted from the glossary become `glossary_name_variant (...)` (the
     /// automatic-fix cases) or `glossary_name_mismatch (...)` issues. Runs on a blocking thread.
@@ -3634,32 +3727,39 @@ impl JobEngine {
             crate::name_check::layer_names(&rows)
         ));
         let cores = crate::name_check::cores();
-        let budget = self.config.get_u64_any(&["ai_hunter_config.ai_hunter_max_workers"], 0) as usize;
+        let budget = crate::name_check::scan_max_workers(&self.config);
         let ner_workers = gnc::chapter_workers(true, settings.workers, budget, cores);
+        let (cancel, soft_stop) = self.run_stop_flags(job_id);
         let ner = tokio::runtime::Handle::current().block_on(crate::name_check::resolve_ner(
             &self.data_dir,
-            settings.use_ner,
             ner_workers,
             &log,
-            &CancellationToken::new(),
+            &cancel,
             false,
         ));
-        let workers = gnc::chapter_workers(ner.is_some(), settings.workers, budget, cores);
-        log(format!(
-            "   🔎 Names found with {}",
-            if ner.is_some() {
-                format!("the named-entity model (NER), {workers} chapter(s) at once")
-            } else {
-                "the capitalization heuristic".to_string()
-            }
-        ));
+        let Some(ner) = ner else { return }; // no NER: no names are checked (resolve_ner logged why)
+        let workers = gnc::chapter_workers(true, settings.workers, budget, cores);
+        log(format!("   🔎 Names found with the named-entity model (NER), {workers} chapter(s) at once"));
         let pairs: Vec<(String, String, String)> = inputs
             .iter()
             .map(|i| (gnc::html_to_text(&i.source_html), i.translated_html.clone(), i.id.clone()))
             .collect();
-        let tagger = ner.as_deref().map(|t| t as &dyn gnc::NameTagger);
+        let tagger: Option<&dyn gnc::NameTagger> = Some(ner.as_ref());
         let mut flagged = 0;
-        for (_, result) in gnc::check_pairs(&pairs, &entries, tagger, workers, &|| false) {
+        let shown = gnc::ScanProgress::new();
+        let stop = || cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst);
+        let progress = |index: usize, total: usize| {
+            if let Some(line) = shown.line(index, total) {
+                log(line);
+            }
+        };
+        let results = gnc::check_pairs_progress(&pairs, &entries, tagger, workers, &stop, &progress);
+        if let Some(e) = tagger.and_then(|t| t.take_error()) {
+            // the model failed: no chapter is flagged for it (Python's scan reports the error)
+            log(format!("   ⚠️ Glossary name check failed: the NER model failed: {e}"));
+            return;
+        }
+        for (_, result) in results {
             let known: Vec<String> = report
                 .chapters
                 .iter()
@@ -3802,9 +3902,18 @@ impl JobEngine {
                 thinking_budget: meta_thinking_budget,
                 ..Default::default()
             };
-            let send = |system: String, user: String, tag: &'static str| {
+            // The glossary, matched against the original text; no chapter, so the gender seen most often
+            let whole_book = RequestChapter { whole_book: true, ..Default::default() };
+            let send = |system: String, user: String, source: String, tag: &'static str| {
                 let mut req = base_req.clone();
-                req.system_prompt = system;
+                let request = GlossaryRequest {
+                    book_id: &book.id,
+                    source_text: Some(&source),
+                    chapter: Some(&whole_book),
+                    ..Default::default()
+                };
+                req.system_prompt =
+                    crate::tsettings::system_with_glossary(&self.config, &self.glossary, &system, &request).0;
                 req.messages = vec![ChatMessage { role: "user".into(), content: user }];
                 let rotators = &rotators;
                 let model_spec = &model_spec;
@@ -3817,6 +3926,7 @@ impl JobEngine {
                         base_req: &req,
                         max_retries: 2,
                         cancel,
+                        soft_stop: None,
                         bus: Some(&self.bus),
                         job_id,
                         book_id: &book.id,
@@ -3838,7 +3948,7 @@ impl JobEngine {
             // 1. metadata_separate / parallel: the title on its own, with the book title prompts
             if title_needs_llm && !together {
                 let (system, user) = crate::metadata::title_request(&self.config, &target_lang, &book.title);
-                match send(system, user, "book_title").await {
+                match send(system, user, book.title.clone(), "book_title").await {
                     Ok((text, secs)) => {
                         elapsed += secs;
                         match crate::metadata::clean_title_response(&text) {
@@ -3858,7 +3968,7 @@ impl JobEngine {
                     }
                     let (system, user) =
                         crate::metadata::field_request(&self.config, &target_lang, "description", &json!(orig_desc));
-                    Some(send(system, user, "metadata description").await)
+                    Some(send(system, user, orig_desc.clone(), "metadata description").await)
                 };
                 let subj_fut = async {
                     if !subjects_need_llm {
@@ -3866,7 +3976,7 @@ impl JobEngine {
                     }
                     let (system, user) =
                         crate::metadata::field_request(&self.config, &target_lang, "subject", &json!(orig_subjects));
-                    Some(send(system, user, "metadata subject").await)
+                    Some(send(system, user, serde_json::to_string_pretty(&orig_subjects).unwrap_or_default(), "metadata subject").await)
                 };
                 let (desc_res, subj_res) = tokio::join!(desc_fut, subj_fut);
                 match desc_res {
@@ -3909,7 +4019,7 @@ impl JobEngine {
                     let (system_prompt, user_message) =
                         glossarion_core::profiles::metadata_batch_request(&self.config, &target_lang, &fields);
                     let title_in_batch = fields.contains_key("title");
-                    match send(system_prompt, user_message, "metadata").await {
+                    match send(system_prompt, user_message, serde_json::to_string_pretty(&fields).unwrap_or_default(), "metadata").await {
                         Ok((text, secs)) => {
                             elapsed += secs;
                             let raw = text.trim();
@@ -4161,6 +4271,7 @@ impl JobEngine {
                 base_req: &req,
                 max_retries: 3,
                 cancel: &cancel,
+                soft_stop: None,
                 bus: Some(&self.bus),
                 job_id,
                 book_id: &book.id,
@@ -4359,6 +4470,7 @@ impl JobEngine {
                         base_req: &req,
                         max_retries: 3,
                         cancel: &cancel,
+                        soft_stop: None,
                         bus: Some(&self.bus),
                         job_id,
                         book_id: &book.id,
@@ -4545,6 +4657,7 @@ impl JobEngine {
         job_id: &str,
         book: &BookRecord,
         mode_str: &str,
+        only: Option<&[String]>,
     ) -> Result<glossarion_qa::QaScanReport> {
         let mode = glossarion_qa::QaScanMode::from_str_loose(mode_str);
         let mut opts = build_qa_options(&self.config, mode);
@@ -4557,8 +4670,12 @@ impl JobEngine {
         let eng = self.clone();
         let b = book.clone();
         let jid = job_id.to_string();
+        let only: Option<Vec<String>> = only.map(|k| k.to_vec());
         let report = tokio::task::spawn_blocking(move || -> Result<glossarion_qa::QaScanReport> {
-            let (_, chs) = eng.progress.list_chapters(&b.id)?;
+            let (_, mut chs) = eng.progress.list_chapters(&b.id)?;
+            if let Some(keys) = &only {
+                chs.retain(|c| keys.iter().any(|k| k == &c.key));
+            }
             let source_epub = Path::new(&b.source_path);
             let out_dir = Path::new(&b.output_folder);
             if opts.file_checks.warn_name_mismatch && opts.file_checks.check_word_count_ratio {
@@ -4724,6 +4841,13 @@ impl JobEngine {
         )
     }
 
+    /// The chapter this job translated last of the book: its later requests (refinement, headers) have
+    /// that chapter's genders, as in PySide6.
+    fn last_translated(&self, job_id: &str, book_id: &str) -> Option<RequestChapter> {
+        let last = self.last_translated.lock().unwrap();
+        last.as_ref().filter(|(job, book, _)| job == job_id && book == book_id).map(|(_, _, chapter)| chapter.clone())
+    }
+
     async fn translate_headers_inline(
         &self,
         job_id: &str,
@@ -4741,10 +4865,6 @@ impl JobEngine {
         })
         .await?;
 
-        let mut glossary = self.glossary.list(&book.id).unwrap_or_default();
-        if glossary.is_empty() {
-            glossary = self.glossary.list("global").unwrap_or_default();
-        }
         let model_spec = self
             .config
             .get_str("model")
@@ -4756,6 +4876,7 @@ impl JobEngine {
             &model_spec,
         );
 
+        let last_file = self.last_translated(job_id, &book.id).map(|c| c.file).unwrap_or_default();
         crate::headers::translate_book_headers(
             &self.config,
             &self.providers,
@@ -4765,13 +4886,14 @@ impl JobEngine {
             &book.id,
             Path::new(&book.output_folder),
             &spine,
-            &glossary,
+            &self.glossary,
             &model_spec,
             force_retranslate,
             // `update_html_headers`: off keeps the translated headers in translated_headers.txt only
             update_html_files
                 && crate::tsettings::Settings::new(&self.config).boolean("update_html_headers", true),
             toc_per_batch,
+            &last_file,
             cancel,
         )
         .await
@@ -4836,7 +4958,7 @@ impl JobEngine {
         );
     }
 
-    async fn compile_book_output_inline(
+    pub(crate) async fn compile_book_output_inline(
         &self,
         job_id: &str,
         book: &BookRecord,
@@ -5233,6 +5355,88 @@ impl JobEngine {
     }
 
     /// Standalone Multipass Refinement job (`kind = "refine"` — Refine Only without re-translating!).
+    /// Multipass Refinement / the Refinement output mode on a book: the run's chapter selection and
+    /// (`apply_range`) chapter range, then (`prescan`) a QA scan of those chapters with the
+    /// configured scan mode and QA settings (PySide6 scans before it picks QA-failed targets).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_refinement(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        mode: &str,
+        chapter_keys: Option<&[String]>,
+        apply_range: bool,
+        multipass_active: bool,
+        force: bool,
+        prescan: bool,
+        cancel: &CancellationToken,
+        soft_stop: &AtomicBool,
+    ) -> Result<crate::refinement::RefinementSummary> {
+        let (_, chapters) = self.progress.list_chapters(&book.id)?;
+        let mut selected: Vec<&glossarion_core::progress::ChapterProgress> = chapters.iter().collect();
+        if let Some(keys) = chapter_keys.filter(|k| !k.is_empty()) {
+            selected.retain(|c| keys.iter().any(|k| k == &c.key));
+        }
+        let mut range_active = false;
+        if apply_range {
+            let raw = self.config.get_str("chapter_range").unwrap_or_default();
+            if let Some(ranges) = parse_chapter_range(&raw) {
+                range_active = true;
+                let numbers = book_chapter_numbers(&self.config, book, &chapters);
+                let before = selected.len();
+                selected.retain(|c| numbers.in_ranges(c, &ranges));
+                self.bus.log_stage(
+                    job_id,
+                    &book.id,
+                    "refine",
+                    "info",
+                    "chapter_range",
+                    format!("🎯 Chapter range filter '{raw}' active: {} of {before} chapters selected for refinement", selected.len()),
+                    None,
+                );
+            }
+        }
+        let keys: Vec<String> = selected.iter().map(|c| c.key.clone()).collect();
+        if prescan && !keys.is_empty() && !(cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst)) {
+            let scan_mode = self.config.get_str("scan_phase_mode").unwrap_or_else(|| "quick-scan".into());
+            self.bus.log_stage(
+                job_id,
+                &book.id,
+                "refine",
+                "info",
+                "refine_prescan",
+                format!("🔍 QA scan ({scan_mode}) of {} chapter(s) before refinement", keys.len()),
+                None,
+            );
+            self.run_qa_scan_inline(job_id, book, &scan_mode, Some(&keys)).await?;
+        }
+        let last_translated = self.last_translated(job_id, &book.id);
+        run_multipass_refinement(
+            &self.config,
+            &self.glossary,
+            &self.progress,
+            &self.providers,
+            &self.bus,
+            job_id,
+            book,
+            crate::refinement::RefinementOptions {
+                mode_override: Some(mode),
+                chapter_keys: Some(&keys),
+                force,
+                multipass_active,
+                last_translated: last_translated.as_ref(),
+                range_active,
+            },
+            cancel,
+            soft_stop,
+            |done, total, failed| {
+                let pct = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
+                self.update_job_progress(job_id, JobProgress { completed: done, total, failed, percent: pct, eta_seconds: None });
+            },
+        )
+        .await
+    }
+
     pub fn submit_refinement_job(
         &self,
         book_id_or_path: String,
@@ -5295,40 +5499,22 @@ impl JobEngine {
 
         let engine = self.clone();
         let jid = job_id.clone();
+        let (books, chapter_keys) = match self.video_language_books(&book)? {
+            Some(languages) => (languages, None),
+            None => (vec![book], chapter_keys),
+        };
         tokio::spawn(async move {
-            let res = run_multipass_refinement(
-                &engine.config,
-                &engine.glossary,
-                &engine.progress,
-                &engine.providers,
-                &engine.bus,
-                &jid,
-                &book,
-                mode_override.as_deref(),
-                chapter_keys.as_deref(),
-                force,
-                &cancel,
-                &soft_stop,
-                |done, total, failed| {
-                    let pct = if total > 0 {
-                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
-                    } else {
-                        100.0
-                    };
-                    engine.update_job_progress(
-                        &jid,
-                        JobProgress {
-                            completed: done,
-                            total,
-                            failed,
-                            percent: pct,
-                            eta_seconds: None,
-                        },
-                    );
-                },
-            )
-            .await
-            .map(|_| ());
+            let mut res = Ok(());
+            for book in &books {
+                let engine = engine.for_book(book);
+                res = engine
+                    .run_refinement(&jid, book, &norm_mode, chapter_keys.as_deref(), false, true, force, true, &cancel, &soft_stop)
+                    .await
+                    .map(|_| ());
+                if res.is_err() || cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
             engine.finish_job(&job_id, res);
         });
         Ok(info)
@@ -5638,12 +5824,16 @@ impl JobEngine {
             .get_book(&book_id_or_path)?
             .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
         let job_id = Uuid::new_v4().to_string();
-        let (_, chapters) = self.progress.list_chapters(&book.id)?;
-        let out_dir = Path::new(&book.output_folder);
-        let scannable_count = chapters
-            .iter()
-            .filter(|c| !c.output_file.is_empty() && out_dir.join(&c.output_file).is_file())
-            .count();
+        let books = self.video_language_books(&book)?.unwrap_or_else(|| vec![book.clone()]);
+        let mut scannable_count = 0;
+        for book in &books {
+            let (_, chapters) = self.progress.list_chapters(&book.id)?;
+            let out_dir = Path::new(&book.output_folder);
+            scannable_count += chapters
+                .iter()
+                .filter(|c| !c.output_file.is_empty() && out_dir.join(&c.output_file).is_file())
+                .count();
+        }
         let info = JobInfo {
             id: job_id.clone(),
             kind: "qa".into(),
@@ -5667,32 +5857,204 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let res = match engine.run_qa_scan_inline(&jid, &book, &mode_str).await {
-                Ok(report) => {
-                    engine.update_job_progress(
-                        &jid,
-                        JobProgress {
-                            completed: report.total_chapters,
-                            total: report.total_chapters,
-                            failed: report.flagged_count,
-                            percent: 100.0,
-                            eta_seconds: None,
-                        },
-                    );
-                    let out_dir = Path::new(&book.output_folder);
-                    for name in ["qa_report.html", "qa_report.json"] {
-                        let p = out_dir.join(name);
-                        if p.is_file() {
-                            engine.push_job_output(&jid, p.to_string_lossy().into_owned());
+            let mut res = Ok(());
+            let (mut scanned, mut flagged) = (0, 0);
+            for book in &books {
+                match engine.for_book(book).run_qa_scan_inline(&jid, book, &mode_str, None).await {
+                    Ok(report) => {
+                        scanned += report.total_chapters;
+                        flagged += report.flagged_count;
+                        engine.update_job_progress(
+                            &jid,
+                            JobProgress {
+                                completed: scanned,
+                                total: scanned.max(scannable_count),
+                                failed: flagged,
+                                percent: 100.0,
+                                eta_seconds: None,
+                            },
+                        );
+                        let out_dir = Path::new(&book.output_folder);
+                        for name in ["qa_report.html", "qa_report.json"] {
+                            let p = out_dir.join(name);
+                            if p.is_file() {
+                                engine.push_job_output(&jid, p.to_string_lossy().into_owned());
+                            }
                         }
                     }
-                    Ok(())
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
                 }
-                Err(e) => Err(e),
-            };
+            }
             engine.finish_job(&job_id, res);
         });
         Ok(info)
+    }
+
+    /// "Check glossary names in existing output…": a job that checks the book's saved chapters and
+    /// its title files with NER (progress + Stop), records the findings in the book's report and,
+    /// in any mode, changes nothing (fixes wait for the dialog's "Apply checked"). The result is
+    /// saved for the review dialog (`glossary_name_check/review.json`, [`Self::glossary_name_review`]).
+    pub fn submit_glossary_name_review(&self, book_id_or_path: String) -> Result<JobInfo> {
+        let book = self
+            .db
+            .get_book(&book_id_or_path)?
+            .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "glossary_names".into(),
+            state: "running".into(),
+            phase: "Checking glossary names".into(),
+            inputs: vec![book.output_folder.clone()],
+            progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, _soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let res = engine.glossary_name_review_inline(&jid, &book, &cancel).await;
+            engine.finish_job(&job_id, res);
+        });
+        Ok(info)
+    }
+
+    async fn glossary_name_review_inline(&self, job_id: &str, book: &BookRecord, cancel: &CancellationToken) -> Result<()> {
+        use glossarion_qa::glossary_name_check as gnc;
+        let folder = PathBuf::from(&book.output_folder);
+        let log = self.name_check_log(job_id, &book.id, "qa");
+        let settings = crate::name_check::settings(&self.config);
+        let mut empty = serde_json::json!({
+            "folder": book.output_folder, "mode": if settings.auto_fix { "auto" } else { "review" },
+            "problem": "", "files": [], "report": "", "stopped": false,
+        });
+        let save = |review: &mut serde_json::Value| {
+            review["book_id"] = serde_json::Value::String(book.id.clone());
+            crate::name_check::save_review(&folder, review);
+        };
+        let rows = crate::name_check::glossary_rows(&self.glossary, &self.config, &book.id);
+        let entries = gnc::build_entries(&rows, &settings.scope);
+        if rows.is_empty() || entries.is_empty() {
+            let problem = if rows.is_empty() { crate::name_check::NO_GLOSSARY } else { crate::name_check::NO_ENTRIES };
+            log(format!("   ⏭️ Glossary name check: {problem}"));
+            empty["problem"] = problem.into();
+            save(&mut empty);
+            return Ok(());
+        }
+        log(format!(
+            "📖 Glossary name check (experimental): {} entries from {}",
+            entries.entries.len(),
+            crate::name_check::layer_names(&rows)
+        ));
+        let budget = crate::name_check::scan_max_workers(&self.config);
+        let workers = gnc::chapter_workers(true, settings.workers, budget, crate::name_check::cores());
+        // the dialog asked for this check: a load that failed before is tried again
+        let Some(ner) = crate::name_check::resolve_ner(&self.data_dir, workers, &log, cancel, true).await else {
+            if cancel.is_cancelled() {
+                // stopped while the model was downloading: nothing failed
+                empty["stopped"] = true.into();
+                save(&mut empty);
+                return Ok(());
+            }
+            empty["problem"] = crate::name_check::no_ner_text(&crate::name_check::ner_status(&self.data_dir).text).into();
+            save(&mut empty);
+            return Ok(());
+        };
+        let (_, chs) = self.progress.list_chapters(&book.id)?;
+        let source_epub = PathBuf::from(&book.source_path);
+        let mut chapters = Vec::new();
+        for ch in &chs {
+            let out_path = if ch.output_file.is_empty() {
+                folder.join(format!("chapter_{:04}.html", ch.spine_index + 1))
+            } else {
+                let p = PathBuf::from(&ch.output_file);
+                if p.is_absolute() { p } else { folder.join(p) }
+            };
+            if !out_path.is_file() {
+                continue;
+            }
+            let source_html = crate::vision_prepass::read_ocr_chapter(&self.config, &folder, ch.spine_index)
+                .unwrap_or_else(|| read_chapter_source(&source_epub, &ch.source_href).unwrap_or_default());
+            if source_html.trim().is_empty() {
+                continue;
+            }
+            chapters.push((gnc::html_to_text(&source_html), out_path));
+        }
+        log(format!("   🔎 Checking {} chapter(s) with the named-entity model (NER), {workers} at once", chapters.len()));
+        let engine = self.clone();
+        let jid = job_id.to_string();
+        let stop = cancel.clone();
+        let mode = if settings.auto_fix { "auto" } else { "review" };
+        let dir = folder.clone();
+        let mut review = tokio::task::spawn_blocking(move || {
+            let tagger: Option<&dyn gnc::NameTagger> = Some(ner.as_ref());
+            let progress = |done: usize, total: usize| {
+                let percent = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
+                engine.update_job_progress(&jid, JobProgress { completed: done, total, failed: 0, percent, eta_seconds: None });
+            };
+            crate::name_check::review_folder(&dir, &chapters, &entries, tagger, mode, workers, &|| stop.is_cancelled(), &progress)
+        })
+        .await
+        .map_err(|e| anyhow!("glossary name check failed: {e}"))?;
+        let files = review["files"].as_array().map(Vec::len).unwrap_or(0);
+        log(format!("   ✅ Glossary name check: {files} file(s) with names that differ from the glossary"));
+        save(&mut review);
+        if let Some(report) = review["report"].as_str().filter(|r| !r.is_empty()) {
+            self.push_job_output(job_id, report.to_string());
+        }
+        Ok(())
+    }
+
+    /// The last "Check glossary names in existing output…" result of a book, if any.
+    pub fn glossary_name_review(&self, book_id_or_path: &str) -> Result<Option<serde_json::Value>> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        Ok(crate::name_check::load_review(Path::new(&book.output_folder)))
+    }
+
+    /// "Apply checked" in the review dialog (see [`crate::name_check::apply_checked`]).
+    pub fn apply_glossary_name_fixes(&self, book_id_or_path: &str, items: &[serde_json::Value]) -> Result<serde_json::Value> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        crate::name_check::apply_checked(Path::new(&book.output_folder), items)
+    }
+
+    /// The dialog's Preview of one finding (`item`: `{file, raw, variants, ...}`): the translation's
+    /// snippets and, for a chapter, the source chapter's (see [`crate::name_check::preview`]).
+    pub fn glossary_name_preview(&self, book_id_or_path: &str, item: &serde_json::Value) -> Result<serde_json::Value> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let folder = PathBuf::from(&book.output_folder);
+        let file = item.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut source_text = String::new();
+        if !glossarion_qa::glossary_name_check::TITLE_FILES.contains(&file.as_str()) {
+            let (_, chs) = self.progress.list_chapters(&book.id)?;
+            let chapter = chs.iter().find(|ch| {
+                let out = if ch.output_file.is_empty() {
+                    format!("chapter_{:04}.html", ch.spine_index + 1)
+                } else {
+                    ch.output_file.clone()
+                };
+                Path::new(&out).file_name().map(|n| n.to_string_lossy() == file).unwrap_or(false)
+            });
+            if let Some(ch) = chapter {
+                let source_html = crate::vision_prepass::read_ocr_chapter(&self.config, &folder, ch.spine_index)
+                    .unwrap_or_else(|| read_chapter_source(Path::new(&book.source_path), &ch.source_href).unwrap_or_default());
+                source_text = glossarion_qa::glossary_name_check::html_to_text(&source_html);
+            }
+        }
+        crate::name_check::preview(&folder, item, &source_text)
+    }
+
+    /// The book's glossary_name_check/report.html, if it was written.
+    pub fn glossary_name_report(&self, book_id_or_path: &str) -> Result<Option<String>> {
+        let book = self.db.get_book(book_id_or_path)?.ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let path = glossarion_qa::glossary_name_check::report_path(Path::new(&book.output_folder));
+        Ok(std::fs::read_to_string(path).ok())
     }
 
     pub fn submit_compile_epub(
@@ -5704,6 +6066,9 @@ impl JobEngine {
             .db
             .get_book(&book_id_or_path)?
             .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        if self.video_language_books(&book)?.is_some() || glossarion_core::db::language_book_parts(&book.id).is_some() {
+            return self.submit_video_output(&book.id);
+        }
         let job_id = Uuid::new_v4().to_string();
         let (_, chapters) = self.progress.list_chapters(&book.id)?;
         let info = JobInfo {
@@ -5893,6 +6258,7 @@ impl JobEngine {
                     base_req: &req,
                     max_retries: 2,
                     cancel: &cancel,
+                    soft_stop: None,
                     bus: Some(&engine.bus),
                     job_id: &job_id,
                     book_id: &book_id,
@@ -6253,13 +6619,19 @@ impl JobEngine {
                         read_chapter_source(Path::new(&book.source_path), &ch.source_href)
                     {
                         if !glossarion_qa::split_paragraphs(&raw).is_empty() {
-                            let mut sys = sys_base.clone();
-                            if let Ok(inj) = engine
-                                .glossary
-                                .format_glossary_prompt(&book.id, &raw, None, 12_000, true)
-                            {
-                                sys.push_str(&inj.prompt_block);
-                            }
+                            // the book's glossary only, like PySide6's batch
+                            let request = GlossaryRequest {
+                                book_id: &book.id,
+                                source_text: Some(&raw),
+                                book_only: true,
+                                ..Default::default()
+                            };
+                            let (sys, _) = crate::tsettings::system_with_glossary(
+                                &engine.config,
+                                &engine.glossary,
+                                &sys_base,
+                                &request,
+                            );
                             items.push(crate::batch::BatchItem {
                                 custom_id: ch.key.clone(),
                                 system_prompt: sys,
@@ -6381,6 +6753,80 @@ impl JobEngine {
 
     /// Translate the images of one chapter's HTML when image translation is on
     /// (`enable_image_translation`). Returns the HTML and how many images got a translation.
+    /// Save a page PySide6 copies instead of translating and record it the way PySide6 does
+    /// (`TransateKRtoEN.py` image-only / empty paths): an image-only or cover page is `completed`
+    /// with model `COPIED` (or the model that translated its <title> or pictures, `worked_model`),
+    /// an empty page is `completed_empty` with no model.
+    fn record_copied_chapter(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        ch: &glossarion_core::progress::ChapterProgress,
+        html: &str,
+        kind: &str,
+        worked_model: Option<&str>,
+    ) {
+        let out_path = Path::new(&book.output_folder).join(&ch.output_file);
+        if atomic_write(&out_path, html).is_ok() {
+            write_chapter_sidecars(&self.config, &book.output_folder, &ch.output_file, html);
+        }
+        let (status, model) = copied_chapter_status(kind, worked_model);
+        let _ = self.progress.mark_copied(&book.id, &ch.key, status, model);
+        self.bus.emit_chapter_updated(job_id, &book.id, &ch.key, status, "", false, model, 1);
+        let message = if kind == "empty" {
+            format!("📄 {}: empty page — preserved as it is", ch.title)
+        } else if model == glossarion_core::progress::COPIED_MODEL {
+            format!("📸 {}: image-only page — preserved as it is (COPIED)", ch.title)
+        } else {
+            format!("📸 {}: image-only page — saved with its translated title / pictures", ch.title)
+        };
+        self.bus.log_stage(job_id, &book.id, "translate", "info", "copied", message, None);
+    }
+
+    /// PySide6's queue pass (`translation_queue` image-only / empty handling in batch mode): pages
+    /// that need no request at all — empty pages, and image-only pages with no <title> to translate
+    /// and no picture translation — are copied before the first chapter is sent, so they never stay
+    /// Pending while the run works on the rest. Returns the keys copied.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_non_text_chapters_up_front(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        pending: &[glossarion_core::progress::ChapterProgress],
+        merged_sections: &std::collections::HashMap<String, String>,
+        extraction: &crate::extraction::ExtractionSettings,
+        translate_title_tags: bool,
+        cancel: &CancellationToken,
+    ) -> std::collections::HashSet<String> {
+        let mut copied = std::collections::HashSet::new();
+        let images_on = crate::image_translate::ImageSettings::load(&self.config).enabled;
+        for ch in pending {
+            if cancel.is_cancelled() {
+                break;
+            }
+            // a chapter that gets a section merged in front of it is decided after the merge
+            if merged_sections.contains_key(&ch.source_href) {
+                continue;
+            }
+            let Ok(raw) = read_chapter_source(Path::new(&book.source_path), &ch.source_href) else {
+                continue;
+            };
+            let Some(kind) = non_text_kind(&raw, extraction) else {
+                continue;
+            };
+            if kind == "image_only" {
+                let needs_title = translate_title_tags && !crate::chapter_prep::title_tag_payload(&raw).is_empty();
+                let needs_images = images_on && raw.to_ascii_lowercase().contains("<img");
+                if needs_title || needs_images {
+                    continue;
+                }
+            }
+            self.record_copied_chapter(job_id, book, ch, &raw, kind, None);
+            copied.insert(ch.key.clone());
+        }
+        copied
+    }
+
     async fn translate_html_images(
         &self,
         job_id: &str,
@@ -6388,7 +6834,8 @@ impl JobEngine {
         chapter_href: &str,
         title: &str,
         html: &str,
-        chapter_num: Option<usize>,
+        chapter_num: usize,
+        chapter: &RequestChapter,
         cancel: &CancellationToken,
     ) -> (String, usize) {
         let mut img_settings = crate::image_translate::ImageSettings::load(&self.config);
@@ -6415,6 +6862,7 @@ impl JobEngine {
             models: &models,
             settings: &settings,
             ram_gate: None,
+            chapter: Some(chapter),
         };
         let source = PathBuf::from(&book.source_path);
         let out_dir = PathBuf::from(&book.output_folder);
@@ -6424,7 +6872,7 @@ impl JobEngine {
         if img_settings.vision_mode {
             crate::image_translate::ensure_ocr_cache(Path::new(&book.output_folder), &img_settings);
         }
-        match crate::image_translate::translate_chapter_images(&env, &img_settings, html, title, chapter_num, read).await {
+        match crate::image_translate::translate_chapter_images(&env, &img_settings, html, title, Some(chapter_num), read).await {
             Ok((out, n)) => {
                 if n > 0 {
                     self.bus.log_stage(
@@ -6503,6 +6951,7 @@ impl JobEngine {
             models: &models,
             settings: &settings,
             ram_gate: None,
+            chapter: None,
         };
         let workers = if self.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true) {
             self.config.get_u64_any(&["batch_size"], 5).clamp(1, 64) as usize
@@ -6777,6 +7226,7 @@ impl JobEngine {
                             models: page_models,
                             settings,
                             ram_gate,
+                            chapter: None,
                         };
                         let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                         log("info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, total));
@@ -6873,6 +7323,7 @@ impl JobEngine {
             models: &models,
             settings: &settings,
             ram_gate: ram_gate.as_ref(),
+            chapter: None,
         };
         let outcome = crate::manga_pipeline::translate_page(&env, page_path, &out_dir).await;
         crate::manga_pipeline::release_models(&settings);
@@ -6890,8 +7341,16 @@ impl JobEngine {
         Ok(parsed)
     }
 
+    /// A game's library book with a row per file with text (see `rpg_progress`).
+    pub fn open_rpgmaker_game(&self, path: &Path) -> Result<BookRecord> {
+        crate::rpg_progress::open_game(&self.db, &self.progress, &self.config, path)
+    }
+
+    /// Translate a game's files (`discover_rpg_files`). `folder`: the game folder, its `data` folder or `Game.exe`.
     pub fn submit_rpgmaker_job(&self, folder: String) -> Result<JobInfo> {
-        let files = crate::rpgmaker::discover_rpg_json_files(Path::new(&folder))?;
+        use crate::rpg_progress as rpg_rows;
+        let root = rpg_rows::game_folder(Path::new(&folder));
+        let (files, references) = crate::rpgmaker::discover_rpg_files(&root, rpg_rows::translate_plugin_code(&self.config))?;
         if files.is_empty() {
             return Err(anyhow!("No RPG Maker JSON files found in {folder}"));
         }
@@ -6919,12 +7378,17 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
+            let mut game_id = String::new();
             let res: Result<()> = async {
                 // Output mode Image (image translation on): the game's image assets only (PySide6
                 // `rpgmaker_job`, `translate_game_images`).
                 if engine.config.get_bool_any(&["enable_image_translation"], false) {
-                    return engine.run_rpgmaker_images(&jid, &folder, &cancel, &soft_stop).await;
+                    return engine.run_rpgmaker_images(&jid, &root.to_string_lossy(), &cancel, &soft_stop).await;
                 }
+                let book = engine.open_rpgmaker_game(Path::new(&folder))?;
+                game_id = book.id.clone();
+                let rows = rpg_rows::GameRows { progress: &engine.progress, bus: &engine.bus, job_id: &jid, book_id: &book.id };
+                let translated_before = rows.done_files();
                 let model_spec = engine.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
                 let rotators = build_context_rotators(
                     &engine.config,
@@ -6932,11 +7396,11 @@ impl JobEngine {
                     KeyContext::Translation,
                     &model_spec,
                 );
-                let out_dir = Path::new(&folder).join("translated_data");
+                let out_dir = rpg_rows::output_dir(&root);
                 std::fs::create_dir_all(&out_dir)?;
 
-                // Target language, prompt, temperature, token limits and glossary come from the same
-                // settings as the book translator.
+                // Target language, prompt, temperature and token limits come from the same settings as the
+                // book translator. PySide6 sends no glossary with a game.
                 let language = engine.config.get_str("output_language").unwrap_or_else(|| "English".into());
                 let base_prompt = glossarion_core::profiles::fill_translation_system_prompt(
                     &glossarion_core::profiles::active_system_prompt(&engine.config),
@@ -6947,63 +7411,72 @@ impl JobEngine {
                 // `rpgmaker_job`: the Output Token Limit (default 128000) on every request, chunks of
                 // max(500, (limit - 200) / compression factor) tokens (factor 3.0 when not positive).
                 let max_out = crate::tsettings::max_output_tokens(&engine.config) as usize;
-                let compression = Some(engine.config.get_f64_any(&["compression_factor"], 3.0))
-                    .filter(|f| *f > 0.0)
-                    .unwrap_or(3.0);
-                let budget = (((max_out as f64 - 200.0) / compression) as usize).max(500);
-                let glossary_book = engine
-                    .db
-                    .get_book(&folder)
-                    .ok()
-                    .flatten()
-                    .map(|b| b.id)
-                    .unwrap_or_else(|| "global".to_string());
-                let use_glossary = !engine.config.get_bool_any(&["rpgmaker_no_glossary", "no_glossary"], false);
+                let budget = rpg_rows::chunk_budget(&engine.config);
 
                 let mut failed_files = 0usize;
                 for (idx, file) in files.iter().enumerate() {
                     if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let raw = std::fs::read_to_string(file)?;
-                    let mut doc: Value = serde_json::from_str(&raw)?;
-                    let slots = crate::rpgmaker::extract_rpg_strings(&doc);
+                    // `Actors.json`, or the path from the game folder: `scenario/Scenario.json`
+                    let name = file.output.clone();
+                    let out_path = out_dir.join(&name);
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let (mut doc, before, after) = match file.read() {
+                        Ok(parts) => parts,
+                        Err(e) => {
+                            failed_files += 1;
+                            engine.bus.log_stage(&jid, "", "translate", "error", "rpg_error", format!("❌ {name}: could not be read: {e}"), None);
+                            continue;
+                        }
+                    };
+                    let slots = crate::rpgmaker::extract_rpg_file_strings(file, &doc, &references);
                     if slots.is_empty() {
-                        let _ = std::fs::write(out_dir.join(&name), raw);
+                        let _ = std::fs::copy(&file.path, &out_path);
+                        continue;
+                    }
+                    if translated_before.contains(&name) {
+                        engine.bus.log_stage(&jid, "", "translate", "info", "rpg_done", format!("⏭️ [{}/{}] {name} is already translated", idx + 1, files.len()), None);
+                        let pct = ((idx + 1) as f64 / files.len().max(1) as f64) * 100.0;
+                        engine.update_job_progress(&jid, JobProgress { completed: idx + 1, total: files.len(), failed: failed_files, percent: pct, eta_seconds: None });
                         continue;
                     }
                     let texts: Vec<String> = slots.iter().map(|s| s.original.clone()).collect();
                     let keys: Vec<String> = slots.iter().map(|s| s.id.clone()).collect();
-                    let groups = crate::rpg_translate::build_chunks(&texts, budget, |t| count_tokens(t) as usize);
+                    let groups = rpg_rows::chunk_groups(&slots, budget);
+                    let total_chunks = groups.len();
                     let mut translated_map = std::collections::HashMap::new();
                     let mut chunk_failures = 0usize;
-                    for group in groups {
+                    rows.file(&name, "in_progress", &model_spec, total_chunks);
+                    for (chunk_idx, group) in groups.into_iter().enumerate() {
                         if cancel.is_cancelled() {
                             break;
                         }
-                        let chunk_keys: Vec<String> = group.iter().map(|&i| keys[i].clone()).collect();
-                        let chunk_texts: Vec<String> = group.iter().map(|&i| texts[i].clone()).collect();
-                        let chunk = crate::rpg_translate::format_chunk(chunk_keys, &chunk_texts);
-                        if chunk.prompt.trim().is_empty() {
-                            translated_map.extend(crate::rpg_translate::parse_chunk("", &chunk));
+                        let fingerprint = rpg_rows::strings_fingerprint(group.iter().map(|&i| &slots[i]));
+                        let row = rpg_rows::GameChunk { file: &name, index: chunk_idx, total: total_chunks, fingerprint: &fingerprint };
+                        // what an earlier run brought is kept; only the rest is sent
+                        let (mut saved, saved_model) = rows.saved(&row);
+                        let to_send: Vec<usize> = group.iter().copied().filter(|&i| !saved.contains_key(&keys[i])).collect();
+                        if to_send.is_empty() {
+                            rows.chunk(&row, "completed", &saved, &saved_model);
+                            translated_map.extend(saved);
                             continue;
                         }
-                        let mut system = base_prompt.clone();
-                        if use_glossary {
-                            if let Ok(inj) = engine.glossary.format_glossary_prompt(
-                                &glossary_book,
-                                &chunk_texts.join("\n"),
-                                None,
-                                12_000,
-                                true,
-                            ) {
-                                system.push_str(&inj.prompt_block);
-                            }
+                        let chunk_keys: Vec<String> = to_send.iter().map(|&i| keys[i].clone()).collect();
+                        let chunk_texts: Vec<String> = to_send.iter().map(|&i| texts[i].clone()).collect();
+                        let chunk = crate::rpg_translate::format_chunk(chunk_keys, &chunk_texts);
+                        if chunk.prompt.trim().is_empty() {
+                            saved.extend(crate::rpg_translate::parse_chunk("", &chunk));
+                            rows.chunk(&row, "completed", &saved, &saved_model);
+                            translated_map.extend(saved);
+                            continue;
                         }
+                        rows.chunk(&row, "in_progress", &saved, &model_spec);
                         let req = CompletionRequest {
                             model: model_spec.clone(),
-                            system_prompt: system,
+                            system_prompt: base_prompt.clone(),
                             messages: vec![ChatMessage {
                                 role: "user".into(),
                                 content: chunk.prompt.clone(),
@@ -7020,6 +7493,7 @@ impl JobEngine {
                             base_req: &req,
                             max_retries: 3,
                             cancel: &cancel,
+                            soft_stop: None,
                             bus: Some(&engine.bus),
                             job_id: &jid,
                             book_id: "",
@@ -7034,19 +7508,32 @@ impl JobEngine {
                         {
                             Ok(res) => {
                                 let reply = glossarion_providers::adapter::strip_thinking_tags(&res.response.text);
-                                translated_map.extend(crate::rpg_translate::parse_chunk(&reply, &chunk));
+                                saved.extend(crate::rpg_translate::parse_chunk(&reply, &chunk));
+                                let missing = to_send.iter().filter(|&&i| !saved.contains_key(&keys[i])).count();
+                                if missing > 0 {
+                                    chunk_failures += 1;
+                                    engine.bus.log_stage(&jid, "", "translate", "warn", "rpg_error", format!("⚠️ {name}: {missing} of {} strings came back without a translation", to_send.len()), None);
+                                }
+                                rows.chunk(&row, if missing > 0 { "failed" } else { "completed" }, &saved, &model_spec);
                             }
+                            // stopped: the request did not fail, it is sent again next time
+                            Err(_) if cancel.is_cancelled() => rows.chunk(&row, "pending", &saved, &saved_model),
                             Err(e) => {
                                 chunk_failures += 1;
                                 engine.bus.log_stage(&jid, "", "translate", "error", "rpg_error", format!("❌ {name}: request failed: {e}"), None);
+                                rows.chunk(&row, "failed", &saved, &model_spec);
                             }
                         }
+                        translated_map.extend(saved);
                     }
                     if chunk_failures > 0 {
                         failed_files += 1;
                     }
                     let applied = crate::rpgmaker::apply_rpg_translations(&mut doc, &translated_map);
-                    let _ = atomic_write(&out_dir.join(&name), serde_json::to_string_pretty(&doc)?);
+                    let _ = atomic_write(&out_path, file.render(&doc, &before, &after)?);
+                    if !cancel.is_cancelled() {
+                        rows.file(&name, if chunk_failures > 0 { "failed" } else { "completed" }, &model_spec, total_chunks);
+                    }
                     engine.bus.log_stage(&jid, "", "translate", "info", "rpg_done", format!("💾 [{}/{}] Saved {name} ({applied}/{} strings)", idx + 1, files.len(), slots.len()), None);
                     let done = idx + 1;
                     let pct = (done as f64 / files.len().max(1) as f64) * 100.0;
@@ -7055,6 +7542,10 @@ impl JobEngine {
                 Ok(())
             }
             .await;
+            // a stopped or broken run leaves no file or chunk in progress
+            if !game_id.is_empty() {
+                let _ = engine.progress.restore_in_progress_to_previous(&game_id);
+            }
             engine.finish_job(&job_id, res);
         });
         Ok(info)
@@ -7170,6 +7661,7 @@ impl JobEngine {
                             base_req: &req,
                             max_retries: 3,
                             cancel,
+                            soft_stop: None,
                             bus: Some(&self.bus),
                             job_id,
                             book_id: "",
@@ -7336,7 +7828,7 @@ impl JobEngine {
         Ok(())
     }
 
-    fn finish_job(&self, job_id: &str, result: Result<()>) {
+    pub(crate) fn finish_job(&self, job_id: &str, result: Result<()>) {
         let mut guard = self.state.lock().unwrap();
         if let Some(mut run) = guard.0.take() {
             let cancelled = run.cancel.is_cancelled() || run.soft_stop.load(Ordering::SeqCst);
@@ -7432,8 +7924,29 @@ fn parse_metadata_json_response(raw: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chapter_in_ranges, parse_chapter_range, parse_metadata_json_response};
+    use super::{chapter_in_ranges, copied_chapter_status, non_text_kind, parse_chapter_range, parse_metadata_json_response};
     use crate::dispatch::{is_retryable_error, parse_retry_after_secs};
+
+    /// The statuses PySide6 records for the pages it copies (`TransateKRtoEN.py`): image-only /
+    /// cover `completed` + `COPIED` (the model when its <title> or pictures were translated), empty
+    /// `completed_empty` with no model.
+    #[test]
+    fn copied_pages_get_pyside6_statuses() {
+        let cfg = glossarion_core::config::ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        let ex = crate::extraction::ExtractionSettings::load(&cfg, "gpt-4o");
+        let cover = r#"<html><head><title>Cover</title></head><body><div><img src="../Images/cover.jpg" alt="cover"/></div></body></html>"#;
+        let svg_cover = r#"<html><body><svg><image xlink:href="cover.jpg"/></svg></body></html>"#;
+        let blank = "<html><head><title></title></head><body><p> </p></body></html>";
+        let text = "<html><body><p>林风走进了天剑宗的大门。</p></body></html>";
+        assert_eq!(non_text_kind(cover, &ex), Some("image_only"));
+        assert_eq!(non_text_kind(svg_cover, &ex), Some("image_only"));
+        assert_eq!(non_text_kind(blank, &ex), Some("empty"));
+        assert_eq!(non_text_kind(text, &ex), None);
+        assert_eq!(copied_chapter_status("image_only", None), ("completed", "COPIED"));
+        assert_eq!(copied_chapter_status("image_only", Some("gpt-4o")), ("completed", "gpt-4o"));
+        assert_eq!(copied_chapter_status("empty", None), ("completed_empty", ""));
+        assert_eq!(copied_chapter_status("empty", Some("gpt-4o")), ("completed_empty", ""));
+    }
 
     #[test]
     fn the_thinking_preamble_check_runs_inside_the_ai_artifacts_check() {
@@ -7492,5 +8005,36 @@ mod tests {
         let wrapped = "Here is the translated metadata:\n{\"title\": \"Sanatorium Love\", \"description\": \"\", \"subjects\": []}\nHope this helps!";
         let v2 = parse_metadata_json_response(wrapped).expect("should parse embedded JSON");
         assert_eq!(v2["title"], "Sanatorium Love");
+    }
+}
+
+#[cfg(test)]
+mod refinement_scope_tests {
+    use super::*;
+    use crate::refinement::tests::{env, server, user_text, KO};
+
+    fn engine(e: &crate::refinement::tests::Env) -> JobEngine {
+        JobEngine::new(e.db.clone(), e.config.clone(), e.glossary.clone(), e.progress.clone(), e.providers.clone(), e.bus.clone())
+    }
+
+    // B1 / B2: the multipass phase keeps to the chapter range, and its QA pre-scan (configured scan
+    // mode) is what makes a chapter with leftover foreign text a Partial target.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipass_applies_chapter_range_and_prescans() {
+        let srv = server(std::sync::Arc::new(|_, _: &Value| "<p>Fixed.</p>".to_string()), None).await;
+        let mut e = env(&srv.base, json!({"chapter_range": "2", "scan_phase_mode": "quick-scan"}));
+        e.book.source_path = e.out.parent().unwrap().join("book.txt").to_string_lossy().into_owned();
+        for n in 1..=3 {
+            // translated and not yet scanned: only the pre-scan finds the Korean text
+            e.chapter(n, &format!("<html><body><p>Chapter {n} English.</p><p>{n}장 {KO}</p></body></html>"), "completed", &[]);
+        }
+        let eng = engine(&e);
+        let (cancel, soft) = (CancellationToken::new(), AtomicBool::new(false));
+        eng.run_refinement("job", &e.book, "partial", None, true, true, false, true, &cancel, &soft).await.unwrap();
+        let seen = srv.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "only the chapter in range");
+        assert!(user_text(&seen[0]).contains(&format!("2장 {KO}")), "{}", user_text(&seen[0]));
+        assert!(e.read(2).contains("<p>Fixed.</p>"));
+        assert!(e.read(1).contains(KO) && e.read(3).contains(KO));
     }
 }

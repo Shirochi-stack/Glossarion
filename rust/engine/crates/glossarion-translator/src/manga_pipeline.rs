@@ -15,6 +15,7 @@ use base64::Engine as _;
 use futures::StreamExt;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::{ChatMessage, CompletionRequest, ImageAttachment, ProviderRegistry};
 use image::{GrayImage, ImageEncoder, Luma, Rgb, RgbImage};
 use serde_json::Value;
@@ -39,6 +40,8 @@ pub struct PageEnv<'a> {
     pub settings: &'a MangaSettings,
     /// Advanced > RAM cap: the gate before reading, mask creation and inpainting.
     pub ram_gate: Option<&'a crate::manga_ram::RamGate>,
+    /// The book chapter the page belongs to.
+    pub chapter: Option<&'a glossarion_core::relations_view::RequestChapter>,
 }
 
 impl PageEnv<'_> {
@@ -100,6 +103,7 @@ impl PageEnv<'_> {
             base_req: &req,
             max_retries: self.settings.ocr_max_retries.max(1),
             cancel: self.cancel,
+            soft_stop: None,
             bus: Some(self.bus),
             job_id: self.job_id,
             book_id: self.book_id,
@@ -984,9 +988,25 @@ async fn cloud_read(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> Ve
     out
 }
 
+/// The entries of the page's glossary (the book's own only) that `text`, read by OCR, needs. The page's
+/// file name stands for the chapter, as in PySide6, so the known relations are in it.
+fn page_glossary(glossary: &GlossaryStore, book_id: &str, page: &Path, text: &str) -> String {
+    let file = page.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let chapter = glossarion_core::relations_view::RequestChapter { file, ..Default::default() };
+    let request = GlossaryRequest {
+        book_id,
+        source_text: Some(text),
+        chapter: Some(&chapter),
+        ocr_source: true,
+        book_only: true,
+        ..Default::default()
+    };
+    glossary.request_block(&request).map(|g| g.prompt_block).unwrap_or_default()
+}
+
 /// Translate the read texts. With full page context all segments go in one request (optionally with the
 /// page image); otherwise each segment is its own request.
-async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -> Result<Vec<String>> {
+async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, file: &Path, texts: &[String]) -> Result<Vec<String>> {
     let s = env.settings;
     let max_tokens = s.output_token_limit(env.config);
     let language = s.target_language.as_str();
@@ -994,11 +1014,10 @@ async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -
     let glossary_block = if env.config.get_bool_any(&["manga_no_glossary", "no_glossary"], false) {
         String::new()
     } else {
-        env.glossary
-            .format_glossary_prompt(env.book_id, &joined, None, 12_000, true)
-            .map(|g| g.prompt_block)
-            .unwrap_or_default()
+        page_glossary(env.glossary, env.book_id, file, &joined)
     };
+    let append_prompt = crate::tsettings::Settings::new(env.config).prompt("append_glossary_prompt", "");
+    let with_glossary = |system: String| crate::tsettings::with_glossary(&system, &glossary_block, &append_prompt);
     let main_prompt = glossarion_core::profiles::apply_split_marker_instruction(
         &glossarion_core::profiles::active_system_prompt(env.config),
         "",
@@ -1009,7 +1028,7 @@ async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -
             system.push_str("\n\n");
             system.push_str(&apply_language(&main_prompt, language));
         }
-        system.push_str(&glossary_block);
+        let system = with_glossary(system);
         let user = texts
             .iter()
             .enumerate()
@@ -1028,8 +1047,7 @@ async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -
         }
         return Ok(parsed.into_iter().map(|p| p.unwrap_or_default()).collect());
     }
-    let mut system = apply_language(&main_prompt, language);
-    system.push_str(&glossary_block);
+    let system = with_glossary(apply_language(&main_prompt, language));
     let mut out = Vec::with_capacity(texts.len());
     for (i, t) in texts.iter().enumerate() {
         if env.cancel.is_cancelled() {
@@ -1581,7 +1599,7 @@ pub async fn translate_page(env: &PageEnv<'_>, page: &Path, out_dir: &Path) -> R
         });
     }
     let sources: Vec<String> = regions.iter().map(|r| r.source.clone()).collect();
-    let translated = translate_texts(env, &img, &sources).await?;
+    let translated = translate_texts(env, &img, page, &sources).await?;
     for (r, t) in regions.iter_mut().zip(translated.into_iter()) {
         r.translation = t;
     }
@@ -1641,6 +1659,33 @@ pub async fn translate_page(env: &PageEnv<'_>, page: &Path, out_dir: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_gets_the_relations_of_its_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open_in_memory().unwrap();
+        let book: glossarion_core::db::BookRecord = serde_json::from_value(serde_json::json!({
+            "id": "b1", "title": "Comic", "translated_title": null, "author": "", "source_path": "",
+            "output_folder": tmp.path().to_string_lossy(), "cover_href": null, "accent": "", "total_chapters": 0,
+            "completed_chapters": 0, "status": "", "created_at": 0, "updated_at": 0
+        }))
+        .unwrap();
+        db.upsert_book(&book).unwrap();
+        let store = GlossaryStore::new(db);
+        let file = tmp.path().join("glossary.csv");
+        std::fs::write(&file, "=== CHARACTERS ===\n* 하린 = Harin [Female]\n* 서연 = Seoyeon\n").unwrap();
+        store.import_file("b1", &file).unwrap();
+        let friend = serde_json::json!({"target_raw": "서연", "target_translated": "Seoyeon", "occurrences": [
+            {"chapter_index": 0, "chapter_num": 1, "chapter_file": "001.png", "label": "Friend"}]});
+        let tracker = serde_json::json!({"version": 1, "entries": {"하린": {"raw_name": "하린",
+            "translated_name": "Harin", "relations": {"서연": friend}}}});
+        std::fs::write(tmp.path().join("relations_tracker.json"), tracker.to_string()).unwrap();
+        let sent = || page_glossary(&store, "b1", Path::new("pages/007.png"), "하린아! 서연이가 왔어.");
+        assert!(!sent().contains("Friend"));
+        let on = [("glossary_enable_relations_tracker".to_string(), serde_json::json!(true))];
+        store.settings().patch(&on.into_iter().collect()).unwrap();
+        assert!(sent().contains("(relations: Seoyeon: Friend)"), "{}", sent());
+    }
 
     #[test]
     fn concise_logs_keep_emoji_lines_warnings_and_api_steps() {

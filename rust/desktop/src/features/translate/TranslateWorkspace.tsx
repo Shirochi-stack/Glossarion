@@ -10,6 +10,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { isWheelLocked, SelectDropdown, Toggle, useWheelSelect } from "../../components/controls";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
+import { isVideoQuestion } from "../../lib/api";
 import { pickGlossaryFile, revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { configModel, DEFAULT_DELAY, DEFAULT_DELAY_MAX, DEFAULT_TEMPERATURE, postQaScanEnabled } from "../../lib/defaults";
@@ -17,6 +18,7 @@ import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { Modal } from "../../components/Modal";
 import { ReviewModal } from "../review/ReviewModal";
+import { CHECK_EXISTING_LABEL, useGlossaryNamesDialog } from "../glossary-names/GlossaryNameCheck";
 
 type PillKey = "lang" | "chunk" | "context" | "glossary" | "temp" | "multipass" | "batch" | "run_menu" | "run_opts" | "log_menu" | null;
 
@@ -305,6 +307,7 @@ export function TranslateWorkspace() {
   const programmaticScrollRef = useRef(false);
   const [logReady, setLogReady] = useState(false);
 
+  const showGlossaryNames = useGlossaryNamesDialog((s) => s.show);
   const activeBook = useMemo(() => {
     if (!activeBookPath) return undefined;
     const base = activeBookPath.split(/[\\/]/).pop()?.toLowerCase() ?? "";
@@ -775,6 +778,14 @@ export function TranslateWorkspace() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => { setOpenPill(null); showGlossaryNames(activeBook?.id); }}
+                      className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+                    >
+                      <span>{CHECK_EXISTING_LABEL}</span>
+                      <span className="text-[11px] text-muted">NER</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => { setOpenPill(null); void runJob("async_batch"); }}
                       className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
                     >
@@ -815,7 +826,7 @@ export function TranslateWorkspace() {
         )}
 
         {/* Glossary Review Gate Banner */}
-        {currentJob?.state === "waiting" && (
+        {currentJob?.state === "waiting" && !isVideoQuestion(currentJob.question) && (
           <div className="flex items-center justify-between gap-4 rounded-[10px] border border-warn/40 bg-warn/10 px-5 py-3">
             <div>
               <div className="text-[13.5px] font-semibold text-fg">Glossary extraction ready for review</div>

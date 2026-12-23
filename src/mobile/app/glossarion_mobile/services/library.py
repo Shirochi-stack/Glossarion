@@ -252,6 +252,12 @@ def book_identity(book: Mapping[str, Any]) -> str:
     return os.path.abspath(path) if path else ""
 
 
+def game_folder_of(folder: str) -> str:
+    """The RPG Maker game whose ``GTool_Translation`` workspace ``folder`` is, "" for a book's output folder."""
+    parent, name = os.path.split(os.path.normpath(folder)) if folder else ("", "")
+    return parent if name == "GTool_Translation" and os.path.isdir(parent) else ""
+
+
 def book_key(book: Mapping[str, Any]) -> str:
     """Stable key for list reconciliation (normalised identity path)."""
     identity = book_identity(book)
@@ -766,7 +772,7 @@ class LibraryService:
         whole run root was deleted. A run-root workspace still on disk keeps its row (a chat card's Progress / Resume
         of that run; a Library run adopts it first), and so does a live chat run's workspace that does not exist yet
         (its glossary stage). Returns ``book`` itself when nothing changes."""
-        from glossarion_mobile.services.workspace_sync import points_elsewhere, run_root_of
+        from glossarion_mobile.services.workspace_sync import has_progress, points_elsewhere, run_root_of
 
         folder = str(book.get("output_folder") or "")
         run_root = run_root_of(folder) if folder else ""
@@ -774,7 +780,7 @@ class LibraryService:
         if not roots:
             return book
         candidate = os.path.join(str(roots[0]), os.path.basename(os.path.normpath(folder)))
-        moved = not os.path.isdir(folder) and os.path.isfile(os.path.join(candidate, "translation_progress.json"))
+        moved = not os.path.isdir(folder) and has_progress(candidate)
         if not os.path.isdir(candidate) or not (moved or not os.path.isdir(run_root)):
             return book
         if points_elsewhere(candidate, book.get("raw_source_path")):
@@ -806,15 +812,12 @@ class LibraryService:
         name = os.path.basename(os.path.normpath(str(path))) if path else ""
         if not name:
             return ""
-        from glossarion_mobile.services.workspace_sync import named_after
+        from glossarion_mobile.services.workspace_sync import has_progress as holds_book, named_after
 
         names = [name]
         stem, extension = os.path.splitext(name)
         if stem and extension.lower() in self.core.value("library_core", "RAW_IMPORT_EXTENSIONS", default=RAW_EXTENSIONS):
             names.append(stem)
-
-        def holds_book(folder: str) -> bool:
-            return os.path.isfile(os.path.join(folder, "translation_progress.json"))
 
         roots: list = []
         for root in [*self.output_roots(), os.path.dirname(os.path.abspath(str(path)))]:
@@ -838,7 +841,8 @@ class LibraryService:
     @staticmethod
     def _synthesise(identity: str) -> Optional[dict]:
         if os.path.isdir(identity):
-            name = os.path.basename(os.path.normpath(identity))
+            game = game_folder_of(identity)
+            name = os.path.basename(os.path.normpath(game or identity))
             progress = os.path.join(identity, "translation_progress.json")
             return {"name": name, "folder_name": name, "path": identity, "output_folder": identity,
                     "type": "in_progress", "is_in_progress": True, "in_library": False,
@@ -1301,7 +1305,8 @@ class LibraryService:
         candidates = [r for r in rows if str(r.get("output_folder") or "") and os.path.isdir(str(r.get("output_folder")))]
         if not target_root or not candidates:
             return out
-        from glossarion_mobile.services.workspace_sync import DIFFERENT_BOOK, adopt_workspace, run_root_of, same_dir
+        from glossarion_mobile.services.workspace_sync import (DIFFERENT_BOOK, adopt_workspace, is_video_folder,
+                                                               run_root_of, same_dir)
 
         pending = [r for r in candidates if not same_dir(os.path.dirname(os.path.abspath(str(r["output_folder"]))),
                                                          target_root)]
@@ -1316,7 +1321,8 @@ class LibraryService:
             for row in pending:
                 folder = str(row["output_folder"])
                 name = str(row.get("name") or os.path.basename(folder))
-                if os.path.basename(os.path.dirname(os.path.abspath(folder))).casefold() == "attachments":
+                if (os.path.basename(os.path.dirname(os.path.abspath(folder))).casefold() == "attachments"
+                        and not is_video_folder(folder)):
                     # a chat's attachment workspace: the chat's own Migrate moves it (and its links)
                     out["kept"].append((name, "a chat attachment"))
                     continue
@@ -1619,8 +1625,11 @@ class LibraryService:
         snapshot at job start). ``chat_cid``: the chat that started it, whose model a later Resume follows."""
         from glossarion_mobile.services.jobs import JobSpec
 
+        import video_subtitle_job
+
         resolved = list(sources) if sources is not None else [self.raw_source(b) for b in books]
-        inputs = tuple(s for s in resolved if s)
+        # one language of a video: the run is the video's (it does the languages that have something left)
+        inputs = tuple(video_subtitle_job.video_of(s) or s for s in resolved if s)
         if not inputs:
             raise ValueError("No raw source file resolves for the selection")
         first = books[0]
@@ -1706,6 +1715,13 @@ class LibraryService:
         path = str(book.get("raw_source_path") or "")
         if path and os.path.isfile(path):
             return path
+        folder = str(book.get("output_folder") or "")
+        if folder:
+            import video_subtitle_job
+
+            video = video_subtitle_job.raw_of(folder)
+            if video:
+                return video
         self.ensure_env()
         resolvers = [("resolve_book_source_file", dict(book))]
         if book.get("output_folder"):
@@ -1721,6 +1737,20 @@ class LibraryService:
             if resolved and os.path.isfile(str(resolved)):
                 return str(resolved)
         return ""
+
+    def game_folder(self, book: Mapping[str, Any]) -> str:
+        """The RPG Maker game this row's workspace belongs to (:func:`game_folder_of`), "" for a book."""
+        return game_folder_of(str(book.get("output_folder") or ""))
+
+    def translate_game_spec(self, book: Mapping[str, Any]) -> Any:
+        """The ``rpgmaker`` job that continues a game (Tools › RPG Maker on the game's own folder)."""
+        from glossarion_mobile.services.jobs import JobSpec
+
+        game = self.game_folder(book)
+        if not game:
+            raise ValueError("This is not an RPG Maker game")
+        return JobSpec(kind="rpgmaker", title=str(book.get("name") or os.path.basename(game)), inputs=(game,),
+                       params={}, origin=self.origin_for(book))
 
     async def submit(self, spec: Any, *, instance: Optional[int] = None) -> Optional[str]:
         """Queue ``spec``; ``instance``: the job of a multi-instance run for that instance

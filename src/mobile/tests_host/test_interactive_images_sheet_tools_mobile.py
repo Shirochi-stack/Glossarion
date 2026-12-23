@@ -4,7 +4,7 @@ the sheet_outfit_bare text):
 
 * a card's pictures are a horizontal ReorderableListView in card order with a ⋯ menu per picture (the shared
   ``book_pictures.picture_menu_items``); dragging saves the order (one art undo step) that Sheets sent per character
-  uses; ↶ Undo art / ↷ Redo art say what they restore;
+  uses; ◀ Previous version / Next version ▶ say which version they show;
 * Rename (an empty name brings the label back), Delete sheet… (the file goes to the art history; undo brings it
   back), Regenerate sheet (from…) submit the card's job with ``sheets``; the job kind passes it to the runner;
 * the viewer (the gallery's ``ImageViewer``): fitted on open, zoom buttons and keys, ← / → through the character's
@@ -123,9 +123,11 @@ def test_the_card_strip_reorders_with_undo_and_its_menu_follows_the_sheet(tmp_pa
             assert isinstance(strip, ft.ReorderableListView) and strip.horizontal and strip.height == STRIP_HEIGHT
             order = _pictures(screen)
             assert [t.key for t in strip.controls] == [f"ix-ref-thumb-Mira-{os.path.basename(r)}" for r in order]
-            # nothing changed yet: the undo buttons are off and say so
-            assert card.undo_art_button.disabled and card.undo_art_button.tooltip == "Nothing to undo"
-            assert card.redo_art_button.disabled and card.redo_art_button.tooltip == "Nothing to redo"
+            # one version yet: ◀ / ▶ are off and say so, "v1 / 1" and View versions are shown
+            assert card.undo_art_button.content == "◀ Previous version" and card.redo_art_button.content == "Next version ▶"
+            assert card.undo_art_button.disabled and card.undo_art_button.tooltip == "This is the first version"
+            assert card.redo_art_button.disabled and card.redo_art_button.tooltip == "This is the last version"
+            assert card.version_text.value == "v1 / 1" and card.versions_button.visible
             # the first sheet's menu: no "from…" (it is drawn from the art style); the second offers the first
             first_menu = _chars()._find(strip.controls[0], f"ix-ref-thumb-menu-Mira-{os.path.basename(order[0])}")
             keys = [i.key for i in first_menu.items if i.key]
@@ -148,19 +150,22 @@ def test_the_card_strip_reorders_with_undo_and_its_menu_follows_the_sheet(tmp_pa
             assert _pictures(screen) == [order[2], order[0], order[1]]
             assert core.load_references(str(folder))[core.PICTURE_ORDER_KEY]["Mira"] == [order[2], order[0], order[1]]
             assert [t.key for t in card.pictures.controls][0].endswith(os.path.basename(order[2]))
-            assert not card.undo_art_button.disabled
-            assert card.undo_art_button.tooltip.startswith("Undo Reorder pictures: restore the 3 sheets from ")
+            # a reorder edits the version: still one
+            assert card.undo_art_button.disabled and card.version_text.value == "v1 / 1"
             # the order is what "Sheets sent per character" takes (the first ones)
             assert [rel for _name, rel in core.select_references(screen.refs, ["Mira"], 5, 1)] == [order[2]]
-            # Move right from the menu, then undo twice and redo once
+            # Move right from the menu (in place), then a deleted sheet is v2; ◀ shows v1 again, ▶ v2
             assert await screen.picture_action("Mira", order[2], "right")
             assert _pictures(screen) == [order[0], order[2], order[1]]
-            assert await screen.undo_art("Mira") == core.ART_STEP_REORDER
-            assert await screen.undo_art("Mira") == core.ART_STEP_REORDER
-            assert _pictures(screen) == order and card.undo_art_button.disabled and not card.redo_art_button.disabled
-            assert card.redo_art_button.tooltip.startswith("Redo Reorder pictures")
-            assert await screen.redo_art("Mira") == core.ART_STEP_REORDER
-            assert _pictures(screen) == [order[2], order[0], order[1]]
+            assert await screen.pictures.delete([("Mira", order[1])], ask=False) == 1
+            assert card.version_text.value == "v2 / 2" and not card.undo_art_button.disabled
+            assert card.undo_art_button.tooltip.startswith("Show v1 (First art, 3 sheets")
+            assert await screen.undo_art("Mira") == core.ART_STEP_DELETE
+            assert _pictures(screen) == [order[0], order[2], order[1]] and card.version_text.value == "v1 / 2"
+            assert card.undo_art_button.disabled and not card.redo_art_button.disabled
+            assert card.redo_art_button.tooltip.startswith(f"Show v2 ({core.ART_STEP_DELETE}, 2 sheets")
+            assert await screen.redo_art("Mira") == core.ART_STEP_DELETE
+            assert _pictures(screen) == [order[0], order[2]]
             assert plan  # (the plan's three sheets)
         finally:
             screen.dispose()
@@ -205,7 +210,7 @@ def test_rename_delete_and_undo_bring_the_sheet_and_its_file_back(tmp_path):
             # a deleted drawn sheet counts as missing again (Add additional art may draw it)
             assert [s["id"] for s in core.additional_sheets(screen.refs, "Mira", screen.character_settings())] == \
                 [plan[2]["id"]]
-            assert card.undo_art_button.tooltip.startswith("Undo Delete sheet: restore the 3 sheets from ")
+            assert card.undo_art_button.tooltip.startswith("Show v1 (First art, 3 sheets")
             assert await screen.undo_art("Mira") == core.ART_STEP_DELETE
             assert gone.exists() and _pictures(screen) == order
             # while a job draws, nothing changes (the menu says why)
@@ -388,7 +393,7 @@ def test_the_gallery_lists_reference_sheets_under_their_own_chapter_item(tmp_pat
         _answers(ctx, True)
         assert await gallery.delete_selected() == 1
         asked = ctx.extras.get("asked") or []
-        assert "↶ Undo art on Mira's card brings it back." in asked[-1][-1]
+        assert "◀ Previous version on Mira's card brings it back." in asked[-1][-1]
         refs = core.load_references(str(folder))
         assert len(core.character_pictures(refs, "Mira")) == 2 and core.can_undo_art(refs, "Mira")
         assert gallery.count_text.value == "2 of 5 images"
@@ -408,13 +413,17 @@ def test_long_tooltips_wrap_at_the_theme_width():
 
 
 def test_the_sheet_outfit_bare_default_is_the_accessories_text_and_the_old_one_migrates():
-    new = ("{outfit}, with only the accessories this character wears in the attached art-style pictures: "
+    new = ("{outfit}, with only the accessories this character wears in the attached pictures: "
            "no other mask, goggles, glasses, headband, hat or jewellery.")
     assert core.placeholder_default("sheet_outfit_bare") == new
     config = {core.PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": core.OLD_SHEET_OUTFIT_BARE_TEXT}}
     assert core.migrate_placeholder_texts(config) is True
     assert config[core.PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"] == new
     assert core.SHEET_ACCESSORIES_MIGRATION in config[core.PROMPT_MIGRATIONS_KEY]
+    assert core.SHEET_ATTACHED_PICTURES_MIGRATION in config[core.PROMPT_MIGRATIONS_KEY]
+    # the 2026-12-18 text ("in the attached art-style pictures") migrates to it too
+    mid = {core.PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": core.ART_STYLE_SHEET_OUTFIT_BARE_TEXT}}
+    assert core.migrate_placeholder_texts(mid) is True and mid[core.PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"] == new
     assert core.migrate_placeholder_texts(config) is False   # once
     edited = {core.PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": "{outfit}, my own words."}}
     core.migrate_placeholder_texts(edited)

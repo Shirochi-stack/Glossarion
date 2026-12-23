@@ -4,6 +4,7 @@ from safe_image import open_image
 # -*- coding: utf-8 -*-
 import json
 import logging
+import filecmp
 import shutil
 import threading
 import queue
@@ -286,6 +287,7 @@ import re
 import time
 import request_schedule
 from glossary_matching import is_entry_type_token
+from glossary_usage import split_head_desc
 from history_manager import HistoryManager
 SUBTITLE_FILE_HISTORY_PREFIX = "translation_history_subtitle_file_"
 from chapter_splitter import ChapterSplitter
@@ -349,6 +351,8 @@ from translation_artifacts import (
     translation_artifact_target_fragment,
 )
 from refinement_prompts import (
+    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,
+    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,
     DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_HEADER,
@@ -1986,6 +1990,8 @@ class TranslationConfig:
         _full_with_raw_user = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_USER_PROMPT")
         _full_with_raw_raw_header = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_RAW_HEADER")
         _full_with_raw_raw_footer = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_RAW_FOOTER")
+        _enhanced_system = _prompt_env_raw("REFINEMENT_ENHANCED_SYSTEM_PROMPT")
+        _enhanced_user_prefix = _prompt_env_raw("REFINEMENT_ENHANCED_USER_PREFIX")
         _partial_system = _prompt_env_raw("REFINEMENT_PARTIAL_SYSTEM_PROMPT")
         _partial_user = _prompt_env_raw("REFINEMENT_PARTIAL_USER_PROMPT")
         _partial_b_system = _prompt_env_raw("REFINEMENT_PARTIAL_B_SYSTEM_PROMPT")
@@ -2041,6 +2047,17 @@ class TranslationConfig:
             DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER
             if _full_with_raw_raw_footer is None
             else str(_full_with_raw_raw_footer)
+        )
+        # Blank on purpose sends nothing; only an unset variable means the default.
+        self.REFINEMENT_ENHANCED_SYSTEM_PROMPT = (
+            DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT
+            if _enhanced_system is None
+            else str(_enhanced_system).strip()
+        )
+        self.REFINEMENT_ENHANCED_USER_PREFIX = (
+            DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX
+            if _enhanced_user_prefix is None
+            else str(_enhanced_user_prefix)
         )
         self.REFINEMENT_PARTIAL_SYSTEM_PROMPT = partial_system_prompt
         self.REFINEMENT_PARTIAL_USER_PROMPT = partial_user_prompt
@@ -6745,8 +6762,6 @@ class ProgressManager:
                 if (
                     status_l
                     in ("completed", "completed_empty", "completed_image_only")
-                    and final_subtitle
-                    and os.path.isfile(final_subtitle)
                     and not hash_matches
                 ):
                     return True, None, None
@@ -13875,29 +13890,51 @@ def _is_relations_tracker_file(name):
     return relations_tracking.is_tracker_file(name)
 
 
-def _copy_relations_tracker_with_glossary(source_glossary, target_glossary):
-    """Copy the Relations Tracker sidecar of ``source_glossary`` next to its copy.
-
-    Does nothing when the source has no tracker or the copy already has one.
-    """
+def _is_description_tracker_file(name):
+    """True for a Description tracker sidecar (never a glossary)."""
     try:
+        from glossary_paths import is_description_tracker_file
+    except Exception:
+        return False
+    return is_description_tracker_file(name)
+
+
+def _copy_relations_tracker_with_glossary(source_glossary, target_glossary):
+    """Copy the Relations Tracker and Description tracker sidecars of ``source_glossary`` next to its copy.
+
+    Does nothing for a sidecar the source does not have or the copy already has. Returns the copied
+    relations tracker's path (None when it was not copied).
+    """
+    copied = {}
+
+    def _relations():
         import relations_tracking
-        source_tracker = relations_tracking.tracker_path_for_glossary(source_glossary)
-        target_tracker = relations_tracking.tracker_path_for_glossary(target_glossary)
-        if (
-            not source_tracker
-            or not target_tracker
-            or not os.path.isfile(source_tracker)
-            or os.path.exists(target_tracker)
-            or os.path.abspath(source_tracker) == os.path.abspath(target_tracker)
-        ):
-            return None
-        shutil.copy(source_tracker, target_tracker)
-        print(f"📑 Copied relations tracker to output: {os.path.basename(target_tracker)}")
-        return target_tracker
-    except Exception as e:
-        print(f"⚠️ Failed to copy relations tracker: {e}")
-        return None
+        return relations_tracking
+
+    def _descriptions():
+        import description_tracking
+        return description_tracking
+
+    for label, module_name, load in (("relations tracker", "relations_tracking", _relations),
+                                     ("description tracker", "description_tracking", _descriptions)):
+        try:
+            module = load()
+            source_tracker = module.tracker_path_for_glossary(source_glossary)
+            target_tracker = module.tracker_path_for_glossary(target_glossary)
+            if (
+                not source_tracker
+                or not target_tracker
+                or not os.path.isfile(source_tracker)
+                or os.path.exists(target_tracker)
+                or os.path.abspath(source_tracker) == os.path.abspath(target_tracker)
+            ):
+                continue
+            shutil.copy(source_tracker, target_tracker)
+            print(f"📑 Copied {label} to output: {os.path.basename(target_tracker)}")
+            copied[module_name] = target_tracker
+        except Exception as e:
+            print(f"⚠️ Failed to copy {label}: {e}")
+    return copied.get("relations_tracking")
 
 
 def _merged_chapter_num_end(chapter_nums):
@@ -13920,20 +13957,52 @@ def _multipass_exclude_applied_glossary_entries():
     )
 
 
+_GLOSSARY_EXTENSION_FORMATS = (".csv", ".md", ".txt", ".json")
+
+
+def glossary_extension_path(glossary_dir, settings=None):
+    """The glossary extension a request sends: the file chosen for Add Additional Glossary, or the
+    copy in ``glossary_dir`` when that file is gone or is not text (a PDF)."""
+    source = str(_request_glossary_setting(settings, "ADDITIONAL_GLOSSARY_PATH", "") or "").strip()
+    if os.path.splitext(source)[1].lower() in _GLOSSARY_EXTENSION_FORMATS and os.path.isfile(source):
+        return source
+    for ext in _GLOSSARY_EXTENSION_FORMATS:
+        copy_path = os.path.join(glossary_dir, f"glossary_extension{ext}")
+        if os.path.isfile(copy_path):
+            return copy_path
+    return None
+
+
+def _copy_glossary_extension(output_dir):
+    """Put a copy of the chosen glossary extension into the output folder. A copy that is already
+    there is left alone; requests read the chosen file itself (glossary_extension_path)."""
+    if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') != '1':
+        return
+    source = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
+    if not source or not os.path.exists(source):
+        return
+    target = os.path.join(output_dir, f"glossary_extension{os.path.splitext(source)[1]}")
+    try:
+        if not os.path.exists(target):
+            shutil.copy(source, target)
+            print(f"📑 Copied glossary extension: {os.path.basename(source)}")
+        elif filecmp.cmp(source, target, shallow=False):
+            print("📑 Using existing glossary extension in output folder")
+        else:
+            print(f"📑 Using glossary extension: {source} (the copy in the output folder is different)")
+    except Exception as e:
+        print(f"⚠️ Failed to copy glossary extension: {e}")
+
+
 def secondary_glossary_paths(actual_glossary_path, settings=None):
     """The glossaries sent after the book glossary, in priority order: the glossary
-    extension next to it (Add Additional Glossary) and the cross-novel unified
+    extension (Add Additional Glossary, glossary_extension_path) and the cross-novel unified
     glossary (Enable Unified Glossary); None when switched off or missing. A raw
     name is taken from the first of book glossary > extension > unified that has
     it. Shared by the request builder and the glossary name check."""
     extension_path = unified_path = None
     if str(_request_glossary_setting(settings, "ADD_ADDITIONAL_GLOSSARY", "0")) == "1":
-        glossary_dir = os.path.dirname(actual_glossary_path)
-        for ext in ['.csv', '.md', '.txt', '.json']:
-            candidate = os.path.join(glossary_dir, f"glossary_extension{ext}")
-            if os.path.exists(candidate):
-                extension_path = candidate
-                break
+        extension_path = glossary_extension_path(os.path.dirname(actual_glossary_path), settings)
     if str(_request_glossary_setting(settings, "ENABLE_UNIFIED_GLOSSARY", "0")) == "1":
         try:
             import unified_glossary
@@ -13973,6 +14042,7 @@ def find_glossary_file(
                 and not stem_cf.endswith("_gender_tracker")
                 and not stem_cf.endswith("_glossary_history")
                 and not _is_relations_tracker_file(path)
+                and not _is_description_tracker_file(path)
             )
         except Exception:
             return False
@@ -14016,6 +14086,7 @@ def find_glossary_file(
                         or stem_cf.endswith("_gender_tracker")
                         or stem_cf.endswith("_glossary_history")
                         or _is_relations_tracker_file(name)
+                        or _is_description_tracker_file(name)
                     ):
                         continue
                     if preferred and stem_cf in preferred:
@@ -14960,22 +15031,7 @@ def _prepare_emergency_glossary_compliance(
         current_type = "term"
 
         def _token_entry_head(entry_text):
-            paren_depth = 0
-            bracket_depth = 0
-            split_idx = -1
-            for idx, ch in enumerate(entry_text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    split_idx = idx
-                    break
-            head = entry_text[:split_idx] if split_idx != -1 else entry_text
+            head = split_head_desc(entry_text)[0]
 
             def _strip_custom_tails(text):
                 while True:
@@ -15163,7 +15219,8 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
     """Glossary Name Check After Translation (experimental, GLOSSARY_NAME_CHECK).
 
     Auto-fix mode rewrites the saved chapter when exactly one close spelling of a
-    character name replaced the glossary name; Review first mode only logs.
+    character name replaced the glossary name; Review first mode (the default) only logs.
+    Names are found with the NER model only; without it nothing is checked.
     """
     try:
         import glossary_name_check as name_check
@@ -15178,7 +15235,9 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
         if not entries:
             return
         auto_fix = name_check.auto_fix_from_env()
-        ner = name_check.resolve_ner(name_check.use_ner_from_env(), print)
+        ner = name_check.resolve_ner(print)
+        if ner is None:
+            return  # NER only: resolve_ner logged why no names are checked
         result, replaced = name_check.check_and_fix_file(
             output_path, name_check.html_to_text(source_html), entries, auto_fix=auto_fix, ner=ner,
             record=True)
@@ -21276,14 +21335,13 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
             qa_issues_text=qa_issues_text,
         ).strip()
         if enhanced:
-            enhanced_system = (
-                "For this request, the input is the translated chapter converted through the Enhanced "
-                "html2text extraction path, so it may be markdown/plain text with preserved HTML snippets "
-                "such as images or ruby. Refine that markdown/plain text directly, preserve its structure "
-                "and any embedded valid HTML snippets, and return only the refined markdown/plain text. "
-                "Do not wrap it in a full HTML document."
-            )
-            refine_system = f"{refine_system}\n\n{enhanced_system}"
+            enhanced_system = _format_refinement_prompt(
+                getattr(config, "REFINEMENT_ENHANCED_SYSTEM_PROMPT", DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT),
+                None,
+                qa_issues_text=qa_issues_text,
+            ).strip()
+            if enhanced_system:
+                refine_system = f"{refine_system}\n\n{enhanced_system}"
         refine_system = refine_system.strip()
 
         # Append glossary (with compression) to the refinement system prompt,
@@ -21325,11 +21383,11 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
             qa_issues_text=qa_issues_text,
         )
         if enhanced:
-            refine_user = (
-                "Refine only this enhanced extraction markdown/plain text. "
-                "Return only the refined markdown/plain text.\n\n"
-                f"{refine_user}"
-            )
+            refine_user = _format_refinement_prompt(
+                getattr(config, "REFINEMENT_ENHANCED_USER_PREFIX", DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX),
+                None,
+                qa_issues_text=qa_issues_text,
+            ) + refine_user
 
         messages = []
         if refine_system:
@@ -24065,6 +24123,7 @@ def build_system_prompt(
             # The book glossary, the extension and the unified glossary are merged into one
             # block (one header, each section once) and appended after the append prompt below.
             glossary_pieces = []
+            glossary_piece_paths = []
             relations_log = relations_field = None
             # Skip appending if compression returned empty (0 matching entries)
             if glossary_text and glossary_text.strip():
@@ -24073,13 +24132,14 @@ def build_system_prompt(
                     glossary_text, actual_glossary_path, chapter_ref=chapter_ref, settings=settings,
                 )
                 glossary_pieces.append(glossary_text)
+                glossary_piece_paths.append(actual_glossary_path)
                 if not glossary_compression_logged:
                     glossary_log_parts.append(f"✅ Glossary appended ({len(glossary_text):,} characters)")
             else:
                 glossary_log_parts.append("ℹ️ Glossary skipped for this chapter (no matching entries after compression)")
 
             def _append_secondary_glossary(system_text, path, label, max_uncompressed_chars=None,
-                                           exclude_raw_names=None):
+                                           exclude_raw_names=None, companion_path=None):
                 """Read, optionally compress, and append a companion glossary.
 
                 Shared by the glossary extension and the unified glossary so
@@ -24095,6 +24155,8 @@ def build_system_prompt(
                 append a huge glossary that did not get compressed.
                 ``exclude_raw_names`` leaves out entries another glossary in
                 this request already carries, compressed or not.
+                ``companion_path`` names the file whose neighbours (gender tracker,
+                match allowlist) apply, when that is not ``path`` itself.
                 """
                 nonlocal glossary_token_encoder
                 # The request is being aborted; do not start seconds of work.
@@ -24115,7 +24177,7 @@ def build_system_prompt(
                                 secondary_text,
                                 compression_source_text,
                                 glossary_format='auto',
-                                glossary_path=path,
+                                glossary_path=companion_path or path,
                                 chapter_ref=chapter_ref,
                                 settings=settings,
                                 exclude_raw_names=exclude_raw_names,
@@ -24137,7 +24199,7 @@ def build_system_prompt(
                                 from glossary_compressor import compress_glossary
                                 secondary_text = compress_glossary(
                                     secondary_text, " ", glossary_format='auto',
-                                    glossary_path=path, chapter_ref=chapter_ref, settings=settings,
+                                    glossary_path=companion_path or path, chapter_ref=chapter_ref, settings=settings,
                                     exclude_raw_names=exclude_raw_names, keep_all=True,
                                 )
                             except Exception as e:
@@ -24186,10 +24248,15 @@ def build_system_prompt(
                 actual_glossary_path, settings
             )
             if additional_glossary_path:
+                # wherever the extension is, the book glossary's gender tracker applies to it
+                extension_companion = os.path.join(
+                    os.path.dirname(actual_glossary_path), "glossary_extension.csv"
+                )
                 glossary_pieces.append(_append_secondary_glossary(
                     "", additional_glossary_path, "Glossary Extension",
-                    exclude_raw_names=sent_raw_names,
+                    exclude_raw_names=sent_raw_names, companion_path=extension_companion,
                 ))
+                glossary_piece_paths.append(extension_companion)
                 try:
                     sent_raw_names = sent_raw_names | unified_glossary.glossary_raw_names(
                         additional_glossary_path
@@ -24207,8 +24274,16 @@ def build_system_prompt(
                     max_uncompressed_chars=200_000,
                     exclude_raw_names=sent_raw_names,
                 ))
+                glossary_piece_paths.append(unified_glossary_path)
 
-            from glossary_compressor import merge_glossary_texts
+            from glossary_compressor import drop_covered_names, merge_glossary_texts
+            if compress_glossary_enabled and compression_source_text and len(glossary_pieces) > 1:
+                # A short name that is only there inside a longer name another of these
+                # glossaries sends (compress_glossary checked each glossary on its own).
+                glossary_pieces = drop_covered_names(
+                    glossary_pieces, compression_source_text,
+                    glossary_paths=glossary_piece_paths, settings=settings,
+                )
             if relations_field:
                 # The book glossary's header gained the relations column; the
                 # extension / unified glossary still share it.
@@ -27497,21 +27572,7 @@ def main(log_callback=None, stop_callback=None):
                 print("📑 Using existing glossary:", config.MANUAL_GLOSSARY)
             
             # Copy glossary extension if configured
-            if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                if additional_glossary_path and os.path.exists(additional_glossary_path):
-                    # Preserve original extension
-                    ext = os.path.splitext(additional_glossary_path)[1]
-                    additional_target = os.path.join(out, f"glossary_extension{ext}")
-                    # Only copy if target doesn't already exist
-                    if not os.path.exists(additional_target):
-                        try:
-                            shutil.copy(additional_glossary_path, additional_target)
-                            print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                        except Exception as e:
-                            print(f"⚠️ Failed to copy glossary extension: {e}")
-                    else:
-                        print(f"📑 Using existing glossary extension in output folder")
+            _copy_glossary_extension(out)
         # If existing glossaries in output are empty, delete them so they don't block auto-gen
         if os.path.exists(existing_glossary_csv) and not _has_glossary_data(existing_glossary_csv):
             try:
@@ -27615,21 +27676,7 @@ def main(log_callback=None, stop_callback=None):
             # ----------------------------------------------
 
             # Copy glossary extension if configured
-            if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                if additional_glossary_path and os.path.exists(additional_glossary_path):
-                    # Preserve original extension
-                    ext = os.path.splitext(additional_glossary_path)[1]
-                    additional_target = os.path.join(out, f"glossary_extension{ext}")
-                    # Only copy if target doesn't already exist
-                    if not os.path.exists(additional_target):
-                        try:
-                            shutil.copy(additional_glossary_path, additional_target)
-                            print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                        except Exception as e:
-                            print(f"⚠️ Failed to copy glossary extension: {e}")
-                    else:
-                        print(f"📑 Using existing glossary extension in output folder")
+            _copy_glossary_extension(out)
         elif os.getenv("ENABLE_AUTO_GLOSSARY", "0") == "1":
             model = os.getenv("MODEL", "gpt-4")
             if is_traditional_translation_api(model):
@@ -27675,6 +27722,8 @@ def main(log_callback=None, stop_callback=None):
                         'GLOSSARY_GENDER_NOISE_THRESHOLD', 'GLOSSARY_GENDER_TRACKING_BIAS',
                         'GLOSSARY_ENABLE_RELATIONS_TRACKER', 'GLOSSARY_RELATIONS_HISTORY_MODE', 'GLOSSARY_RELATIONS_FIELD', 'GLOSSARY_PLACEHOLDER_TEXTS',
                         'GLOSSARY_MINIMAL_INCLUDE_RELATIONS',
+                        'GLOSSARY_DESCRIPTION_TRACKER', 'GLOSSARY_DESCRIPTION_TRACKER_MODE',
+                        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES',
                         'GLOSSARY_PARTIAL_RATIO_GENDER_ONLY', 'GLOSSARY_ALIAS_AWARE_NAME_MATCHING',
                         'GLOSSARY_ALIAS_AWARE_GENDER_ONLY',
                         # Match GUI batching settings
@@ -28145,21 +28194,7 @@ def main(log_callback=None, stop_callback=None):
                         return
                     
                     # Copy glossary extension if configured (after auto-glossary generation)
-                    if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                        additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                        if additional_glossary_path and os.path.exists(additional_glossary_path):
-                            # Preserve original extension
-                            ext = os.path.splitext(additional_glossary_path)[1]
-                            additional_target = os.path.join(out, f"glossary_extension{ext}")
-                            # Only copy if target doesn't already exist
-                            if not os.path.exists(additional_target):
-                                try:
-                                    shutil.copy(additional_glossary_path, additional_target)
-                                    print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                                except Exception as e:
-                                    print(f"⚠️ Failed to copy glossary extension: {e}")
-                            else:
-                                print(f"📑 Using existing glossary extension in output folder")
+                    _copy_glossary_extension(out)
                     
                     # Handle deferred glossary appending
                     if os.getenv('DEFER_GLOSSARY_APPEND') == '1':
@@ -28275,6 +28310,7 @@ def main(log_callback=None, stop_callback=None):
                                     or stem_lower.endswith('_gender_tracker')
                                     or stem_lower.endswith('_glossary_history')
                                     or _is_relations_tracker_file(fn)
+                                    or _is_description_tracker_file(fn)
                                 ):
                                     continue
                                 if _preextracted_glossary_matches_input(fp, input_path):
@@ -28325,22 +28361,7 @@ def main(log_callback=None, stop_callback=None):
                     is_token_efficient = "=== " in raw_glossary_text and "* " in raw_glossary_text
                     if is_token_efficient:
                         def _token_entry_head(entry_text):
-                            paren_depth = 0
-                            bracket_depth = 0
-                            split_idx = -1
-                            for idx, ch in enumerate(entry_text):
-                                if ch == '(' and bracket_depth == 0:
-                                    paren_depth += 1
-                                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                                    paren_depth -= 1
-                                elif ch == '[' and paren_depth == 0:
-                                    bracket_depth += 1
-                                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                                    bracket_depth -= 1
-                                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                                    split_idx = idx
-                                    break
-                            head = entry_text[:split_idx] if split_idx != -1 else entry_text
+                            head = split_head_desc(entry_text)[0]
 
                             def _strip_custom_tails(text):
                                 while True:
@@ -28435,13 +28456,7 @@ def main(log_callback=None, stop_callback=None):
                 
                 # Check for glossary extension (after all glossary types)
                 if add_additional_enabled:
-                    # Check for extension with any supported format
-                    additional_glossary = None
-                    for ext in ['.csv', '.md', '.txt', '.json']:
-                        candidate = os.path.join(out, f"glossary_extension{ext}")
-                        if os.path.exists(candidate):
-                            additional_glossary = candidate
-                            break
+                    additional_glossary = glossary_extension_path(os.path.dirname(glossary_file))
                     
                     if additional_glossary:
                         try:
@@ -29101,6 +29116,12 @@ def main(log_callback=None, stop_callback=None):
                 "❌ Translation force-stopped during chunk preflight."
             )
         return
+
+    # An expired browser sign-in shows here, before the chapters are queued behind their send delays.
+    # (Audio output reads the chapters aloud: another model.)
+    if (total_chunks_needed > 0 and config.OUTPUT_MODE != "audio" and hasattr(client, 'check_sign_in')
+            and not client.check_sign_in(context="refinement" if config.OUTPUT_MODE == "refinement" else None)):
+        return False
             
     # Print range skip summary if any chapters were skipped
     if hasattr(config, '_range_skipped_chapters') and config._range_skipped_chapters:

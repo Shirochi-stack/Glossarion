@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2, ChevronLeft, ChevronRight, Copy, Download, HardDrive,
   Play, RefreshCw, Save, Sparkles, Trash2, X, ZoomIn, ZoomOut,
@@ -15,6 +15,9 @@ import { BRUSH_DEFAULT, StrokeLayer, StrokeToolbar, experimentalToolsOn, type St
 import { useWorkspace } from "../../state/workspace";
 
 /** The Manga tab: the studio, or the dependency download screen until the settings' local dependencies are installed. */
+/** The role of the models that read picture subtitles of videos (engine `manga.rs`). */
+const SUBTITLE_OCR = "subtitle_ocr";
+
 export function MangaWorkspace() {
   return (
     <MangaDepsGate>
@@ -45,6 +48,7 @@ function MangaStudio() {
   const modelsPanelRef = useRef<HTMLDivElement>(null);
   useDismiss(modelsOpen, () => setModelsOpen(false), [modelsBtnRef, modelsPanelRef]);
   const [modelsView, setModelsView] = useState<MangaModelsView | null>(null);
+  const models = modelsView?.models ?? [];
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [modelErr, setModelErr] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
@@ -365,10 +369,13 @@ function MangaStudio() {
             <div className="mb-2 rounded-[6px] bg-danger/10 px-3 py-1.5 text-[12px] text-danger">{modelErr}</div>
           )}
           <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-            {(modelsView?.models ?? []).map((m) => {
+            {[...models.filter((m) => m.role !== SUBTITLE_OCR), ...models.filter((m) => m.role === SUBTITLE_OCR)].map((m, i, all) => {
               const busy = busyModelId === m.id;
+              const heading = m.role === SUBTITLE_OCR && all[i - 1]?.role !== SUBTITLE_OCR;
               return (
-                <div key={m.id} className="flex items-start justify-between gap-2 rounded-[9px] border border-hairline bg-canvas p-3">
+                <Fragment key={m.id}>
+                {heading && <div className="mt-1 text-[12px] font-semibold text-fg md:col-span-3">Picture subtitles</div>}
+                <div className="flex items-start justify-between gap-2 rounded-[9px] border border-hairline bg-canvas p-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-fg">
                       <span className="truncate">{m.name}</span>
@@ -410,6 +417,7 @@ function MangaStudio() {
                     )}
                   </div>
                 </div>
+                </Fragment>
               );
             })}
           </div>

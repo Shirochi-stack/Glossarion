@@ -138,6 +138,8 @@ MOVED_BODIES = {
         ("not getattr(self, 'manual_glossary_manually_loaded', False)", "not manually_loaded"),
         # Relations Tracker: the relations sidecar is deleted with its glossary
         ("re", r'( *)f"\{base\}_gender_tracker\.json",\n', r'\g<0>\1f"{base}_relations_tracker.json",\n'),
+        # 2026-12-20 Description tracker: its sidecar goes with its glossary too
+        ("re", r'( *)f"\{base\}_relations_tracker\.json",\n', r'\g<0>\1f"{base}_description_tracker.json",\n'),
         (_APPEND, "return all_files"),
     ]),
     ("glossary_files", "glossary_delete_display"): ([(TG, 19580, 19589)], [

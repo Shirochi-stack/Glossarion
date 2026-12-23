@@ -46,7 +46,60 @@ pub struct ChapterProgress {
     pub qa_ignored: bool,
 }
 
+/// What a copied chapter shows in the model column (PySide6 `model_name="COPIED"`).
+pub const COPIED_MODEL: &str = "COPIED";
+
+/// What a newly planned chunk has from the requests of an earlier plan.
+#[derive(Debug, Clone, Default)]
+pub struct CarriedChunk {
+    /// Nothing is missing.
+    pub complete: bool,
+    pub result: String,
+    pub model: String,
+}
+
+/// PySide6's completed statuses: `completed`, and the copies it records without a request —
+/// `completed_empty` (an empty page) and the older `completed_image_only`. All three count as
+/// completed, show as Completed and are skipped on resume (`check_chapter_status`).
+pub fn is_completed_status(status: &str) -> bool {
+    matches!(status, "completed" | "completed_empty" | "completed_image_only")
+}
+
 impl ChapterProgress {
+    /// Completed, including the copied variants (see [`is_completed_status`]).
+    pub fn is_completed(&self) -> bool {
+        is_completed_status(&self.status)
+    }
+
+    /// The row's current result is a copy made without a request: an image-only / cover page
+    /// (`model = COPIED`, or the older `completed_image_only`) or an empty page (`completed_empty`).
+    pub fn is_copied(&self) -> bool {
+        matches!(self.status.as_str(), "completed_empty" | "completed_image_only")
+            || (self.status == "completed" && self.model.eq_ignore_ascii_case(COPIED_MODEL))
+    }
+
+    /// The status the progress view shows (PySide6 `_progress_display_status`): the copied variants
+    /// are Completed.
+    pub fn display_status(&self) -> &str {
+        if self.is_completed() {
+            "completed"
+        } else {
+            &self.status
+        }
+    }
+
+    /// The model the progress view shows (PySide6 `_progress_entry_model_for_display`): `COPIED` for
+    /// an image-only copy, nothing for a chapter that has not started.
+    pub fn display_model(&self) -> &str {
+        if self.status == "completed_image_only" {
+            return COPIED_MODEL;
+        }
+        if matches!(self.status.trim().to_ascii_lowercase().as_str(), "pending" | "queued" | "not_started" | "not_translated") {
+            return "";
+        }
+        &self.model
+    }
+
     /// An ignored QA failure: still `qa_failed`, but the user chose to accept it. Only honoured while
     /// the status is `qa_failed`; any new translation result or a QA scan that passes clears the flag.
     pub fn is_qa_ignored(&self) -> bool {
@@ -55,7 +108,7 @@ impl ChapterProgress {
 
     /// Done for every "skip completed" decision: completed, or a QA failure the user ignored.
     pub fn is_done(&self) -> bool {
-        self.status == "completed" || self.is_qa_ignored()
+        self.is_completed() || self.is_qa_ignored()
     }
 
     /// Flagged by QA and not ignored: what retry passes, "failed" refinement and Fix QA pick up.
@@ -76,6 +129,9 @@ pub struct ChunkRecord {
     pub qa_failed: bool,
     pub qa_issues: Vec<String>,
     pub refinement_status: String,
+    /// The source the chunk was translated from ('' for chunks saved before it was stored).
+    #[serde(default)]
+    pub source_html: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,7 +365,7 @@ impl ProgressStore {
                 summary.qa_failed += 1;
             }
             match ch.status.as_str() {
-                "completed" => summary.completed += 1,
+                "completed" | "completed_empty" | "completed_image_only" => summary.completed += 1,
                 "failed" | "error" => summary.failed += 1,
                 "qa_failed" => {}
                 "in_progress" | "running" | "translating" => summary.in_progress += 1,
@@ -354,7 +410,7 @@ impl ProgressStore {
                     UPDATE chapters
                     SET status = ?1,
                         qa_ignored = 0,
-                        previous_status = CASE WHEN ?1 IN ('completed', 'failed', 'pending', 'qa_failed') THEN ?1 ELSE previous_status END,
+                        previous_status = CASE WHEN ?1 IN ('completed', 'completed_empty', 'completed_image_only', 'failed', 'pending', 'qa_failed') THEN ?1 ELSE previous_status END,
                         model_name = CASE WHEN ?2 != '' THEN ?2 ELSE model_name END,
                         key_identifier = CASE WHEN ?3 != '' THEN ?3 ELSE key_identifier END,
                         updated_at = ?4
@@ -363,6 +419,27 @@ impl ProgressStore {
                     params![status, model, key_identifier, now, book_id, key],
                 )?;
             }
+            Ok(())
+        })?;
+        self.sync_book_counts(book_id)
+    }
+
+    /// A chapter copied without a request (PySide6's image-only / empty page paths): `status` with
+    /// exactly `model` (empty for `completed_empty`, like PySide6 which records no model for it), no
+    /// key, no QA result.
+    pub fn mark_copied(&self, book_id: &str, key: &str, status: &str, model: &str) -> Result<()> {
+        let now = Utc::now().timestamp();
+        self.db.with_conn(|c| {
+            c.execute(
+                r#"
+                UPDATE chapters
+                SET status = ?1, previous_status = ?1, model_name = ?2, key_identifier = '',
+                    chunks = 1, qa_failed = 0, qa_ignored = 0, qa_issues_json = '[]', qa_issue_previews_json = '[]',
+                    updated_at = ?3
+                WHERE book_id = ?4 AND chapter_key = ?5
+                "#,
+                params![status, model, now, book_id, key],
+            )?;
             Ok(())
         })?;
         self.sync_book_counts(book_id)
@@ -404,6 +481,10 @@ impl ProgressStore {
                     updated_at = ?1
                 WHERE book_id = ?2 AND (status = 'in_progress' OR refinement_status = 'in_progress')
                 "#,
+                params![now, book_id],
+            )?;
+            c.execute(
+                "UPDATE chapter_chunks SET status = 'pending', updated_at = ?1 WHERE book_id = ?2 AND status = 'in_progress'",
                 params![now, book_id],
             )?;
             Ok(changed)
@@ -656,6 +737,9 @@ impl ProgressStore {
         let mut files_deleted = 0usize;
         if delete_files {
             if let Ok((_, chapters)) = self.list_chapters(book_id) {
+                // another row's own file (a game's `Map001.json` next to `scenario/Map001.json`)
+                let own: std::collections::HashSet<String> =
+                    chapters.iter().map(|c| c.output_file.clone()).collect();
                 let mut seen_paths = std::collections::HashSet::new();
                 let mut remove_if_exists = |p: std::path::PathBuf| {
                     if !seen_paths.insert(p.clone()) {
@@ -677,7 +761,7 @@ impl ProgressStore {
                         } else {
                             candidates.push(output_folder.join(raw));
                         }
-                        if let Some(fname) = raw.file_name() {
+                        if let Some(fname) = raw.file_name().filter(|n| !own.contains(n.to_string_lossy().as_ref())) {
                             candidates.push(output_folder.join(fname));
                         }
                     }
@@ -791,6 +875,85 @@ impl ProgressStore {
         })
     }
 
+    /// One chunk's state with what it brought so far (`pending`, `in_progress`, `failed` or
+    /// `completed`); `save_chunk_v2` is the completed-only form the book translator uses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_chunk(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        chunk_index: usize,
+        total_chunks: usize,
+        status: &str,
+        result: &str,
+        fingerprint: &str,
+        model_name: &str,
+    ) -> Result<()> {
+        self.save_chunk_v2(book_id, chapter_key, chunk_index, total_chunks, result, fingerprint, model_name, "")?;
+        if status == "completed" {
+            return Ok(());
+        }
+        self.db.with_conn(|c| {
+            c.execute(
+                "UPDATE chapter_chunks SET status = ?1 WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4",
+                params![status, book_id, chapter_key, chunk_index as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The chunk records of a chapter that is about to be translated in `fingerprints.len()` requests:
+    /// a record of the same text stays, every other one becomes a new one with what `carry` has for it
+    /// (completed when that is all of it, else pending).
+    pub fn plan_chunks(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        fingerprints: &[String],
+        carry: impl Fn(usize) -> CarriedChunk,
+    ) -> Result<()> {
+        let total = fingerprints.len();
+        let old = self.list_chapter_chunks(book_id, chapter_key)?;
+        for (idx, print) in fingerprints.iter().enumerate() {
+            let same = old
+                .iter()
+                .any(|c| c.chunk_index == idx && c.total_chunks == total && c.budget_fingerprint == *print);
+            if !same {
+                let kept = carry(idx);
+                let status = if kept.complete { "completed" } else { "pending" };
+                self.set_chunk(book_id, chapter_key, idx, total, status, &kept.result, print, &kept.model)?;
+            }
+        }
+        self.db.with_conn(|c| {
+            c.execute(
+                "DELETE FROM chapter_chunks WHERE book_id = ?1 AND chapter_key = ?2 AND chunk_index >= ?3",
+                params![book_id, chapter_key, total as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Send only this chunk of the chapter again: its result is dropped, the chapter is pending and
+    /// keeps its other chunks. False when there is no such chunk.
+    pub fn reset_chunk(&self, book_id: &str, chapter_key: &str, chunk_index: usize) -> Result<bool> {
+        let now = Utc::now().timestamp();
+        let changed = self.db.with_conn(|c| {
+            Ok(c.execute(
+                r#"
+                UPDATE chapter_chunks
+                SET status = 'pending', result_html = '', model_name = '', key_identifier = '',
+                    qa_failed = 0, qa_issues_json = '[]', refinement_status = '', updated_at = ?1
+                WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4
+                "#,
+                params![now, book_id, chapter_key, chunk_index as i64],
+            )?)
+        })?;
+        if changed > 0 {
+            self.mark_status(book_id, chapter_key, "pending", "")?;
+        }
+        Ok(changed > 0)
+    }
+
     pub fn load_completed_chunks(
         &self,
         book_id: &str,
@@ -851,7 +1014,8 @@ impl ProgressStore {
             let mut stmt = c.prepare(
                 r#"
                 SELECT chunk_index, total_chunks, result_html, status, budget_fingerprint,
-                       model_name, key_identifier, qa_failed, qa_issues_json, refinement_status
+                       model_name, key_identifier, qa_failed, qa_issues_json, refinement_status,
+                       source_html
                 FROM chapter_chunks
                 WHERE book_id = ?1 AND chapter_key = ?2
                 ORDER BY chunk_index ASC
@@ -871,6 +1035,7 @@ impl ProgressStore {
                     qa_failed: qa_flag != 0,
                     qa_issues: serde_json::from_str(&issues_raw).unwrap_or_default(),
                     refinement_status: r.get(9)?,
+                    source_html: r.get(10)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -878,6 +1043,60 @@ impl ProgressStore {
                 out.push(r?);
             }
             Ok(out)
+        })
+    }
+
+    /// Put a chapter row back exactly as `snapshot` had it (status, QA state and refinement state):
+    /// PySide6's `_restore_interrupted_refinement_snapshot` after a stopped refinement.
+    pub fn restore_refinement_snapshot(&self, snapshot: &ChapterProgress) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let issues_json = serde_json::to_string(&snapshot.qa_issues)?;
+        let previews_json = serde_json::to_string(&snapshot.qa_issue_previews)?;
+        self.db.with_conn(|c| {
+            c.execute(
+                r#"
+                UPDATE chapters
+                SET status = ?1, qa_failed = ?2, qa_issues_json = ?3, qa_issue_previews_json = ?4,
+                    qa_ignored = ?5, refinement_status = ?6, refined_at = ?7, refinement_error = ?8,
+                    unrefined_backup_file = ?9, refinement_model = ?10, updated_at = ?11
+                WHERE book_id = ?12 AND chapter_key = ?13
+                "#,
+                params![
+                    snapshot.status,
+                    if snapshot.qa_failed { 1i64 } else { 0i64 },
+                    issues_json,
+                    previews_json,
+                    if snapshot.qa_ignored { 1i64 } else { 0i64 },
+                    snapshot.refinement_status,
+                    snapshot.refined_at,
+                    snapshot.refinement_error,
+                    snapshot.unrefined_backup_file,
+                    snapshot.refinement_model,
+                    now,
+                    snapshot.book_id,
+                    snapshot.key
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.sync_book_counts(&snapshot.book_id)
+    }
+
+    /// Store the source a chunk was translated from (PySide6 keeps it in the chunk ledger as
+    /// `source`): Full + raw refinement sends it and the glossary is compressed against it.
+    pub fn save_chunk_source(
+        &self,
+        book_id: &str,
+        chapter_key: &str,
+        chunk_index: usize,
+        source: &str,
+    ) -> Result<()> {
+        self.db.with_conn(|c| {
+            c.execute(
+                "UPDATE chapter_chunks SET source_html = ?1 WHERE book_id = ?2 AND chapter_key = ?3 AND chunk_index = ?4",
+                params![source, book_id, chapter_key, chunk_index as i64],
+            )?;
+            Ok(())
         })
     }
 
@@ -951,6 +1170,40 @@ mod tests {
         let parsed2 = extract_marked_chunks(&replaced);
         assert_eq!(parsed2[0].2, "<p>One</p>");
         assert_eq!(parsed2[1].2, "<p>Two Refined</p>");
+    }
+
+    #[test]
+    fn chunk_states_are_planned_reset_and_restored() {
+        let db = Db::open_in_memory().unwrap();
+        let store = ProgressStore::new(db.clone());
+        let prints = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let states = || -> Vec<(String, String)> {
+            let rows = store.list_chapter_chunks("b1", "Map001.json").unwrap();
+            rows.into_iter().map(|c| (c.status, c.result_html)).collect()
+        };
+        let state = |s: &str, r: &str| (s.to_string(), r.to_string());
+        let nothing = |_: usize| CarriedChunk::default();
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"]), nothing).unwrap();
+        assert_eq!(states(), vec![state("pending", ""); 3]);
+        store.set_chunk("b1", "Map001.json", 0, 3, "completed", "one", "a", "m").unwrap();
+        store.set_chunk("b1", "Map001.json", 1, 3, "failed", "part", "b", "m").unwrap();
+        store.set_chunk("b1", "Map001.json", 2, 3, "in_progress", "", "c", "m").unwrap();
+        // the same plan keeps every record
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "b", "c"]), nothing).unwrap();
+        assert_eq!(states(), [state("completed", "one"), state("failed", "part"), state("in_progress", "")]);
+        // a stopped run leaves nothing in progress
+        store.restore_in_progress_to_previous("b1").unwrap();
+        assert_eq!(states()[2], state("pending", ""));
+        // one chunk again: the others stay
+        assert!(store.reset_chunk("b1", "Map001.json", 0).unwrap());
+        assert!(!store.reset_chunk("b1", "Map001.json", 9).unwrap());
+        assert_eq!(states(), [state("pending", ""), state("failed", "part"), state("pending", "")]);
+        // the text of the second one changed, and the file has one chunk less
+        let carry = |idx: usize| CarriedChunk { complete: idx == 0, result: format!("kept {idx}"), model: "m".into() };
+        store.plan_chunks("b1", "Map001.json", &prints(&["a", "x"]), carry).unwrap();
+        assert_eq!(states(), [state("completed", "kept 0"), state("pending", "kept 1")]);
+        store.plan_chunks("b1", "Map001.json", &prints(&["y"]), nothing).unwrap();
+        assert_eq!(states(), [state("pending", "")]);
     }
 
     #[test]
@@ -1184,6 +1437,55 @@ mod tests {
         let two = chapter(&store, "2");
         assert_eq!(two.status, "pending");
         assert!(!two.qa_ignored);
+    }
+
+    /// PySide6's copied entries: an image-only copy (`completed` + `COPIED`), an empty page
+    /// (`completed_empty`, no model) and the older `completed_image_only` count and show as Completed,
+    /// are done for resume, and go back to Pending on Retranslate.
+    #[test]
+    fn copied_statuses_count_and_show_as_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        store.set_chapter_qa("b1", "1", false, &[]).unwrap();
+        store.set_chapter_qa("b1", "2", false, &[]).unwrap();
+        store.mark_status("b1", "1", "in_progress", "model-x").unwrap();
+        store.mark_copied("b1", "1", "completed", COPIED_MODEL).unwrap();
+        store.mark_status("b1", "2", "in_progress", "model-x").unwrap();
+        store.mark_copied("b1", "2", "completed_empty", "").unwrap();
+        store.mark_copied("b1", "3", "completed_image_only", "").unwrap();
+
+        let (summary, _) = store.list_chapters("b1").unwrap();
+        assert_eq!((summary.total, summary.completed, summary.pending), (3, 3, 0));
+        let one = chapter(&store, "1");
+        assert!(one.is_done() && one.is_copied());
+        assert_eq!((one.display_status(), one.display_model()), ("completed", "COPIED"));
+        let two = chapter(&store, "2");
+        assert_eq!(two.status, "completed_empty");
+        assert!(two.is_done() && two.is_copied());
+        // the in-progress model is not kept: PySide6 records no model for an empty page
+        assert_eq!((two.display_status(), two.display_model()), ("completed", ""));
+        let three = chapter(&store, "3");
+        assert!(three.is_done() && three.is_copied());
+        assert_eq!((three.display_status(), three.display_model()), ("completed", "COPIED"));
+
+        // what the runner queues on resume: none of them
+        let (_, chapters) = store.list_chapters("b1").unwrap();
+        assert!(chapters.iter().all(|c| c.is_done()));
+        // an interrupted retry of a copied page comes back as it was
+        store.mark_status("b1", "2", "in_progress", "model-x").unwrap();
+        store.restore_in_progress_to_previous("b1").unwrap();
+        assert_eq!(chapter(&store, "2").status, "completed_empty");
+
+        // Retranslate Selected: Pending, no model
+        store.reset_chapters("b1", &keys(&["1", "2"])).unwrap();
+        for k in ["1", "2"] {
+            let c = chapter(&store, k);
+            assert_eq!((c.status.as_str(), c.display_model()), ("pending", ""));
+            assert!(!c.is_copied());
+        }
+        // a copied page whose output went missing is translated again
+        std::fs::remove_file(tmp.path().join("chapter_0003.html")).unwrap();
+        assert_eq!(store.reconcile_missing_outputs("b1", tmp.path()).unwrap(), keys(&["3"]));
     }
 
     #[test]

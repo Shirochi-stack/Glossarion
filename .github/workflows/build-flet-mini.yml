@@ -244,7 +244,7 @@ jobs:
 
       # The runtime packages manifest of Flet Mini for Windows (runtime_packages, target cp313-win_amd64): every
       # package resolved against the versions the build bundles (src/mobile/build/site-packages; those wheels are
-      # left out), with the .sha256.json sidecar update_core verifies. No self-test here (the PySide6 Base build
+      # left out). No .sha256.json sidecar: on GitHub update_core checks the asset's own digest. No self-test here (the PySide6 folder build
       # tests the packages, .github/workflows/build-windows-base.yml).
       - name: Set up Python 3.13 (package manifest)
         uses: actions/setup-python@v5
@@ -258,8 +258,6 @@ jobs:
           python tools/base_package_test.py pins src/mobile/build/site-packages --out packages-manifest/Glossarion_packages_base_cp313-win_amd64.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python src/build_packages_manifest.py --target cp313-win_amd64 --base packages-manifest/Glossarion_packages_base_cp313-win_amd64.txt --out packages-manifest/
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/generate_update_metadata.py packages-manifest/Glossarion_packages_manifest_cp313-win_amd64.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload the package manifest

@@ -110,3 +110,68 @@ describe("Progress Manager: ignore QA failure", () => {
     unmount();
   });
 });
+
+describe("Progress Manager: an RPG Maker game", () => {
+  beforeEach(() => {
+    useSettings.setState({ config: {}, state: {} });
+  });
+
+  const chunk = (number: number, status: string) => ({
+    key: `Map001.json::chunk_${number}`,
+    number,
+    total: 3,
+    status,
+    model: status === "completed" ? "gpt-test" : "",
+  });
+  const file = (key: string, status: string, extra: Partial<ProgressChapter> = {}) =>
+    chapter(key, status, { title: key, output_file: key, ...extra });
+
+  it("lists the data files with their chunk rows and retranslates the selected ones", async () => {
+    const game: ProgressView = {
+      folder: "/games/one/translated_data",
+      game: true,
+      summary: { total: 2, completed: 1, failed: 1, in_progress: 0, pending: 0, qa_failed: 0 },
+      chapters: [
+        file("js/plugins.js", "completed"),
+        file("Map001.json", "failed", {
+          chunks: 3,
+          chunk_rows: [chunk(1, "completed"), chunk(2, "in_progress"), chunk(3, "failed")],
+        }),
+      ],
+    };
+    const resetProgress = vi.fn(async () => game);
+    const getProgressFile = vi.fn(async () => ({ content: "var $plugins = [];", segments: [] }));
+    useWorkspace.setState({
+      api: { progress: vi.fn(async () => game), resetProgress, getProgressFile } as unknown as Api,
+      books: [
+        { path: "/games/one/Game.exe", source_path: "/games/one/Game.exe", output_folder: "/games/one/translated_data" },
+      ] as never,
+      progressBookPath: "/games/one/Game.exe",
+      activeBookPath: "/games/one/Game.exe",
+    });
+
+    const { unmount } = render(<ProgressWorkspace />);
+    await waitFor(() => expect(screen.getAllByText("Map001.json").length).toBeGreaterThan(0));
+    expect(screen.getByText("1 / 2 game files completed (50%) · 1 failed")).toBeTruthy();
+    const row = (n: number) => screen.getByText(`Chunk ${n}/3`).closest("label")!.parentElement!;
+    expect(row(1).textContent).toContain("Done");
+    expect(row(2).textContent).toContain("In Progress");
+    expect(row(3).textContent).toContain("Failed");
+    // what works on a book's HTML output is not offered
+    for (const name of [/Refine Selected/, /SDLXLIFF/, /Find & Replace/]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+
+    fireEvent.click(row(3));
+    fireEvent.click(screen.getByLabelText("Chunk 1/3"));
+    fireEvent.click(screen.getByLabelText("Chunk 1/3"));
+    fireEvent.click(screen.getByRole("button", { name: "Retranslate Selected (1)" }));
+    await waitFor(() =>
+      expect(resetProgress).toHaveBeenCalledWith("/games/one/translated_data", ["Map001.json::chunk_3"], true),
+    );
+    // a game file opens as it is, js/plugins.js too: it has no pages to review
+    fireEvent.click(screen.getAllByTitle("Open the translated file")[0]);
+    await waitFor(() => expect(getProgressFile).toHaveBeenCalledWith("/games/one/translated_data", "js/plugins.js"));
+    unmount();
+  });
+});

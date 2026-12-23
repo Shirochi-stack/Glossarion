@@ -20,7 +20,7 @@ def test_installer_catalog_matches_runtime_packages():
     expected = [{"id": p.id, "title": p.title, "purpose": p.purpose, "group": p.group,
                  "needs_any": list(p.needs_any), "conflicts": list(p.conflicts), "replaces": list(p.replaces),
                  "platforms": list(p.platforms), "approx_size": p.approx_size,
-                 "recommended_with_nvidia": p.recommended_with_nvidia, "delegate": p.delegate}
+                 "variant_of": p.variant_of, "delegate": p.delegate}
                 for p in rp.CATALOG]
     assert shipped == expected, ("rust/engine/crates/glossarion-setup/src/catalog.json is out of date: regenerate it "
                                  "from runtime_packages.CATALOG")

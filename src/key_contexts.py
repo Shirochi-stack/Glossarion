@@ -26,6 +26,7 @@ CONTEXT_LABELS = {
     'image_ocr': '🔤 Image OCR',
     'vision_ocr': '👁️ Vision OCR',
     'manga_ocr': '💬 Manga OCR',
+    'subtitle_ocr': '🎞️ Subtitle OCR',
     'image_translation': '🖼️ Image translation',
     'image': '🎨 Image',
     'image_generation': '🖌️ Image generation / rendering',
@@ -34,18 +35,19 @@ CONTEXT_LABELS = {
     'custom_image_edit': '🎭 Custom image edit',
     'manga_image_edit': '🗯️ Manga image edit',
     'tts': '🔊 Audio / TTS',
+    'transcription': '🎙️ Transcription',
     'other': '🧩 Other contexts',
 }
 
-_CHAT_CONTEXTS = tuple(c for c in CONTEXT_LABELS if c != 'tts')
+_CHAT_CONTEXTS = tuple(c for c in CONTEXT_LABELS if c not in ('tts', 'transcription'))
 POOL_CONTEXTS = {
-    # Without a dedicated audio pool, speech requests also rotate main keys.
+    # Without a dedicated audio pool, speech and transcription requests also rotate main keys.
     'main': tuple(CONTEXT_LABELS),
     'fallback': _CHAT_CONTEXTS,
     'glossary': ('glossary', 'glossary_refinement'),
     'glossary_refinement': ('refinement', 'glossary_refinement'),
     'metadata': ('book_title', 'metadata', 'batch_toc_translation', 'batch_header_translation'),
-    'qa_scan': ('truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'image_translation'),
+    'qa_scan': ('truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'subtitle_ocr', 'image_translation'),
     'ai_truncation_detection': ('qa_truncation',),
     'rolling_summary': ('summary',),
     # A truncation retry retains the context of the original request.
@@ -53,6 +55,7 @@ POOL_CONTEXTS = {
     'inpainter': ('image', 'image_translation', 'image_generation', 'inpainter',
                   'image_edit', 'custom_image_edit', 'manga_image_edit'),
     'tts': ('tts',),
+    'transcription': ('transcription',),
 }
 
 _REQUEST_CONTEXT = ContextVar('api_key_request_context', default=None)
@@ -123,6 +126,10 @@ def key_request_context(context):
         _REQUEST_CONTEXT.reset(token)
 
 
+#: UnifiedClient methods with one fixed context.
+_METHOD_CONTEXTS = {'text_to_speech': 'tts', 'transcribe_audio': 'transcription', 'read_subtitle_picture': 'subtitle_ocr'}
+
+
 def route_key_context(method):
     """Bind routes across nested sends/retries without shared-client state races."""
     method_signature = signature(method)
@@ -130,7 +137,8 @@ def route_key_context(method):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         arguments = method_signature.bind(self, *args, **kwargs).arguments
-        context = 'tts' if method.__name__ == 'text_to_speech' else arguments.get('context') or _REQUEST_CONTEXT.get()
+        context = (_METHOD_CONTEXTS.get(method.__name__) or arguments.get('context')
+                   or _REQUEST_CONTEXT.get())
         if not context:
             context = getattr(self, 'context', None)
             # Match _send_core's legacy inheritance rules. A previous image

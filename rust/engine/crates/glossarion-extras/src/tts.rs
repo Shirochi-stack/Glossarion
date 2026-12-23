@@ -470,7 +470,8 @@ fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
-fn error_message(body: &Value, fallback: &str) -> String {
+/// The message of a speech or transcription server's error answer.
+pub fn error_message(body: &Value, fallback: &str) -> String {
     if let Some(e) = body.get("error") {
         if let Some(m) = e.get("message").and_then(|v| v.as_str()) {
             return m.to_string();
@@ -487,7 +488,8 @@ fn error_message(body: &Value, fallback: &str) -> String {
     fallback.chars().take(500).collect()
 }
 
-fn retry_wait(attempt: u32) -> Duration {
+/// The wait before retry number `attempt` (from 0) when the server asked for none.
+pub fn retry_wait(attempt: u32) -> Duration {
     let base = 2u64.pow(attempt.min(5)).min(30);
     Duration::from_millis(base * 1000 + (attempt as u64 * 137) % 1000)
 }

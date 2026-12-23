@@ -1,0 +1,232 @@
+{
+  "version": 1,
+  "entries": {
+    "민호": {
+      "raw_name": "민호",
+      "translated_name": "Minho",
+      "aliases": [],
+      "relations": {
+        "이 수아": {
+          "target_raw": "이 수아",
+          "target_translated": "Lee Sua",
+          "occurrences": [
+            {
+              "label": "Younger Sister",
+              "chapter_index": 0,
+              "chapter_num": 1,
+              "chapter_file": "ch001.xhtml"
+            },
+            {
+              "label": "Younger Sister",
+              "chapter_index": 1,
+              "chapter_num": 2,
+              "chapter_file": "ch002.xhtml",
+              "wording": "Younger sister"
+            },
+            {
+              "label": "Older Brother",
+              "chapter_index": 2,
+              "chapter_num": 3,
+              "chapter_file": "ch003.xhtml"
+            }
+          ],
+          "changes": [
+            {
+              "from": "Younger Sister",
+              "to": "Older Brother",
+              "chapter_index": 2,
+              "chapter_num": 3,
+              "chapter_file": "ch003.xhtml"
+            }
+          ],
+          "aliases": [
+            "수아"
+          ]
+        },
+        "하준": {
+          "target_raw": "하준",
+          "target_translated": "Hajun",
+          "occurrences": [
+            {
+              "label": "Customer",
+              "chapter_index": 3,
+              "chapter_num": 4,
+              "chapter_file": "ch004.xhtml"
+            },
+            {
+              "label": "Best friend",
+              "chapter_index": 4,
+              "chapter_num": 5,
+              "chapter_file": "ch005.xhtml"
+            }
+          ],
+          "changes": [
+            {
+              "from": "Customer",
+              "to": "Best friend",
+              "chapter_index": 4,
+              "chapter_num": 5,
+              "chapter_file": "ch005.xhtml"
+            }
+          ],
+          "same_character": true
+        }
+      },
+      "descriptions": [
+        {
+          "text": "A blacksmith",
+          "chapter_index": 0,
+          "chapter_num": 1,
+          "chapter_file": "ch001.xhtml"
+        },
+        {
+          "text": "By hand",
+          "chapter_index": 1,
+          "chapter_num": 2,
+          "chapter_file": "ch002.xhtml",
+          "edited": true
+        },
+        {
+          "text": "A blacksmith who lost his forge",
+          "chapter_index": 2,
+          "chapter_num": 3,
+          "chapter_file": "ch003.xhtml"
+        }
+      ]
+    },
+    "이 수아": {
+      "raw_name": "이 수아",
+      "translated_name": "Lee Sua",
+      "aliases": [
+        "수아"
+      ],
+      "relations": {
+        "민호": {
+          "target_raw": "민호",
+          "target_translated": "Minho",
+          "occurrences": [
+            {
+              "label": "Guardian",
+              "chapter_index": 0,
+              "chapter_num": 1,
+              "chapter_file": "ch001.xhtml"
+            },
+            {
+              "label": "Guardian",
+              "chapter_index": 1,
+              "chapter_num": 2,
+              "chapter_file": "ch002.xhtml"
+            },
+            {
+              "label": "Guardian",
+              "chapter_index": 3,
+              "chapter_num": 4,
+              "chapter_file": "ch004.xhtml"
+            },
+            {
+              "label": "Guardian",
+              "chapter_index": 5,
+              "chapter_num": 6,
+              "chapter_file": "ch006.xhtml"
+            }
+          ],
+          "changes": []
+        }
+      },
+      "descriptions": [
+        {
+          "text": "His sister",
+          "chapter_index": 0,
+          "chapter_num": 1,
+          "chapter_file": "ch001.xhtml"
+        }
+      ]
+    },
+    "하준": {
+      "raw_name": "하준",
+      "translated_name": "Hajun",
+      "aliases": [],
+      "relations": {
+        "민호": {
+          "target_raw": "민호",
+          "target_translated": "Minho",
+          "occurrences": [
+            {
+              "label": "Friend",
+              "chapter_index": 0,
+              "chapter_num": 1,
+              "chapter_file": "ch001.xhtml"
+            },
+            {
+              "label": "Rival",
+              "chapter_index": 2,
+              "chapter_num": 3,
+              "chapter_file": "ch003.xhtml"
+            },
+            {
+              "label": "Rival",
+              "chapter_index": 3,
+              "chapter_num": 4,
+              "chapter_file": "ch004.xhtml"
+            }
+          ],
+          "changes": [
+            {
+              "from": "Friend",
+              "to": "Rival",
+              "chapter_index": 2,
+              "chapter_num": 3,
+              "chapter_file": "ch003.xhtml"
+            }
+          ]
+        }
+      },
+      "descriptions": [
+        {
+          "text": "A traveller",
+          "chapter_index": 0,
+          "chapter_num": 1,
+          "chapter_file": "ch001.xhtml"
+        },
+        {
+          "text": "A swordsman",
+          "chapter_index": 3,
+          "chapter_num": 4,
+          "chapter_file": "ch004.xhtml"
+        }
+      ]
+    }
+  },
+  "source_path": "book.epub",
+  "glossary_path": "glossary.csv",
+  "updated_at": "2026-01-01 00:00:00",
+  "edits": {
+    "corrections": [
+      {
+        "entry": "이 수아",
+        "target": "민호",
+        "from": "Older brother",
+        "to": "Guardian"
+      }
+    ],
+    "removed": [
+      "서린"
+    ]
+  },
+  "view": {
+    "hidden": [
+      "이 수아"
+    ],
+    "show_relations": true,
+    "show_gender": false
+  },
+  "other": {
+    "kept": [
+      1.5,
+      null,
+      true,
+      [],
+      {}
+    ]
+  }
+}

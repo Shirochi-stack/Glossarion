@@ -178,7 +178,8 @@ _POOL_SLUGS: dict = {}
 
 #: Number settings whose schema has no minimum (the desktop control is a free text field) but whose mobile
 #: tiles never go below one (owner: a batch of 0 requests is no batch): the stepper, a typed value, apply.
-MOBILE_MINIMUMS: dict = {"batch_size": 1}
+#: Max previous descriptions: the desktop spin box's own minimum (-1 = all).
+MOBILE_MINIMUMS: dict = {"batch_size": 1, "glossary_description_tracker_max": -1}
 
 #: Keys the desktop writes together with another one (other_settings ``_on_use_toc_ncx_toggle``:
 #: translate_toc_ncx always mirrors use_toc_ncx; ``_on_skip_title_tag_toggle`` keeps the inverse
@@ -277,6 +278,10 @@ class SettingTile:
         self.path = config_path(spec)  # nested settings live inside their parent object
         self.label = label_for(spec)
         self.help = help_line(spec)
+        if "this computer" in self.help:  # "this device" on a phone
+            import transcription_core
+
+            self.help = transcription_core.here(self.help)
         self.config = config if config is not None else EffectiveConfig(ctx.store)
         self.include_dependencies = include_dependencies
         self.available, self.unavailable_reason = ctx.schema.availability(self.key)
@@ -1032,6 +1037,149 @@ class DropdownTile(_ChoiceTile):
             self.choose(int(value))
 
 
+class VideoLanguageTile(DropdownTile):
+    """Subtitles › Video language: the list of the run's questions."""
+
+    def options(self) -> list[tuple[Any, str]]:
+        from subtitle_settings import audio_languages
+
+        return list(audio_languages())
+
+    def summary(self) -> str:
+        return dict(self.options()).get(self.value()) or super().summary()
+
+
+class VideoContainerTile(DropdownTile):
+    """Subtitles › Output container: "Same as input" says what an MP4 or WebM does to the style."""
+
+    def _badge_controls(self) -> list[ft.Control]:
+        import video_media
+
+        out = super()._badge_controls()
+        if self.value() == "same" and self.store.effective(("video_output_mode",)) != "files":
+            color = semantic("warning", False)
+            out.append(ft.Text("⚠️ " + video_media.STYLE_WARNING, theme_style=ft.TextThemeStyle.BODY_SMALL, color=color,
+                               key="container-style-warning"))
+        return out
+
+
+class SubtitleOcrModelTile(DropdownTile):
+    """Subtitles › Read with: the models of ``subtitle_ocr``; its last row asks for one from Hugging Face."""
+
+    inline_capable = False
+    CUSTOM = "custom"
+
+    def options(self) -> list[tuple[Any, str]]:
+        import subtitle_ocr
+
+        return subtitle_ocr.model_choices(self.config) + [(self.CUSTOM, subtitle_ocr.CUSTOM_LABEL)]
+
+    def summary(self) -> str:
+        return dict(self.options()).get(self.value() or "auto") or super().summary()
+
+    def build_editor_row(self) -> Optional[ft.Control]:
+        import subtitle_ocr
+
+        row = super().build_editor_row()
+        self.custom_field = commit_on_blur(
+            ft.TextField(color=ft.Colors.ON_SURFACE, value="", dense=True, visible=False, key="video-ocr-custom",
+                         hint_text=subtitle_ocr.CUSTOM_HINT, border_radius=tokens.RADII["field"]),
+            lambda _text: self.use_custom())
+        return ft.Column([row, self.custom_field], spacing=6, tight=True)
+
+    def refresh_value(self) -> None:
+        super().refresh_value()
+        self.custom_field.visible = False
+
+    def choose(self, index: int) -> bool:
+        import subtitle_ocr
+
+        options = self.options()
+        if not 0 <= index < len(options) or options[index][0] != self.CUSTOM:
+            return super().choose(index)
+        value, prefix = str(self.value() or ""), subtitle_ocr.CUSTOM_PREFIX
+        self.custom_field.value = value[len(prefix):] if value.startswith(prefix) else ""
+        self.custom_field.visible = True
+        self.ctx.push(self.control)
+        return False
+
+    def use_custom(self) -> bool:
+        import subtitle_ocr
+
+        text = str(self.custom_field.value or "").strip()
+        if not self.custom_field.visible:
+            return False
+        if not text:   # nothing typed: the choice of before
+            self.refresh()
+            return False
+        try:
+            return self.apply(subtitle_ocr.custom_choice(text))
+        except subtitle_ocr.OcrError as exc:
+            self.set_error(str(exc))
+            self.ctx.push(self.control)
+            return False
+
+
+class VideoLanguagesTile(SettingTile):
+    """Subtitles › Translate into: the languages to tick and drag into order, as in the "Video translation" question."""
+
+    kind = "list"
+
+    def summary(self) -> str:
+        from subtitle_settings import languages_summary
+
+        return languages_summary(self.config)
+
+    def activate(self) -> Any:
+        import subtitle_settings as ss
+        from glossarion_mobile.ui.settings.subtitle_style_editor import VideoLanguagesEditor
+
+        self.editor = VideoLanguagesEditor(
+            self.ctx, title=self.label, languages=ss.language_choices(ss.load(self.config).languages),
+            on_save=lambda ticked: self.save_from_editor(ss.kept_languages(self.config, ticked))).show()
+        return self.editor
+
+
+class SubtitleStyleTile(SettingTile):
+    """Subtitles › Style: opens the style editor, which writes the four style settings together."""
+
+    def values(self) -> dict:
+        import subtitle_settings as ss
+
+        return ss.style_values(ss.load(self.config))
+
+    def summary(self) -> str:
+        from subtitle_settings import style_summary
+
+        return style_summary(self.values())
+
+    @property
+    def stored(self) -> bool:
+        return any(self.store.has((key,)) for key in self.values())
+
+    def activate(self) -> Any:
+        from glossarion_mobile.ui.settings.subtitle_style_editor import SubtitleStyleEditor
+
+        self.editor = SubtitleStyleEditor(
+            self.ctx, values=self.values(), output_format=str(self.config.get("video_subtitle_output_format") or "same"),
+            on_save=self.save_values).show()
+        return self.editor
+
+    def save_values(self, values: dict) -> None:
+        self.store.set_many(values)
+        self.refresh()
+
+    def reset(self) -> bool:
+        if not self.editable or not self.stored:
+            return False
+        old = {key: value for key, value in self.values().items() if self.store.has((key,))}
+        for key in old:
+            self.store.unset((key,))
+        self.refresh()
+        self.ctx.say(f"{self.label} reset to default", "Undo", lambda: self.save_values(old))
+        return True
+
+
 class ContextModeTile(DropdownTile):
     """U9: the desktop Context Mode combo (Off · Contextual History · Rolling Summary (Replace) · Rolling
     Summary (Append)): not a config key - it shows ``settings_rules.context_mode`` of the stored flags and
@@ -1261,46 +1409,63 @@ class StreamingTile(SwitchTile):
         return "\n\n".join(line.strip() for line in lines if line.strip())
 
 
-#: QA Scanner Settings › "Check glossary names" (nested under qa_scanner_settings) and the NER toggle it follows
+#: the glossary name check switches: QA Scanner Settings › "Check glossary names with NER" (nested under
+#: qa_scanner_settings) and Other Settings' "Glossary Name Check with NER After Translation"
 GLOSSARY_NAMES_KEY = "qa_scanner_settings.check_glossary_names"
-_USE_NER_KEY = "glossary_name_check_use_ner"
+GLOSSARY_NAME_CHECK_KEY = "glossary_name_check"
+GLOSSARY_NAME_SWITCH_KEYS = (GLOSSARY_NAMES_KEY, GLOSSARY_NAME_CHECK_KEY)
 
 
 class GlossaryNamesTile(SwitchTile):
-    """"Check glossary names": the desktop QA Scanner settings' text for whether NER does the check
-    (``glossary_name_check.ner_toggle_label``: with NER / not installed / not supported / off, following
-    "Use Named Entity Recognition model (NER)"), and switching it on while the NER model is not on the
-    device asks to download it (``qa_glossary_names.offer_ner_download``, the manga model question)."""
+    """A glossary name check switch (owner 2026-12-21: NER only, no "Use NER" switch): the desktop's label
+    (``glossary_name_check.QA_TOGGLE_LABEL`` / ``TRANSLATION_TOGGLE_LABEL``) with the NER status line under it
+    ("NER installed" / "NER model not installed" / ...: ``NER_STATUS_TEXTS``, the PySide6 and Rust words);
+    switching it on without NER offers the install (``qa_glossary_names.offer_ner_install``: the model with
+    progress and Cancel, or ONNX Runtime through Packages on a computer build without it; never PyTorch)."""
 
-    def use_ner(self) -> bool:
-        value = self.store.effective((_USE_NER_KEY,))
-        return True if value is None else bool(value)
+    ner_state = ""
 
     def refresh(self, push: bool = True) -> None:
         try:
             import glossary_name_check as name_check
 
-            self.label = name_check.ner_toggle_label(self.use_ner())
+            self.label = (name_check.QA_TOGGLE_LABEL if self.key == GLOSSARY_NAMES_KEY
+                          else name_check.TRANSLATION_TOGGLE_LABEL)
+            self.ner_state = name_check.ner_status()
         except Exception:
             log.debug("NER status for the glossary name check failed", exc_info=True)
         self.title_text.value = self.label
         super().refresh(push=push)
 
+    def _badge_controls(self) -> list:
+        out = super()._badge_controls()
+        try:
+            import glossary_name_check as name_check
+
+            text = name_check.NER_STATUS_TEXTS[self.ner_state]
+        except Exception:
+            return out
+        ready = self.ner_state == "ready"
+        color = semantic("success" if ready else "warning", False)
+        out.insert(0, ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE if ready else ft.Icons.INFO_OUTLINE, size=14, color=color),
+                              ft.Text(text, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=color,
+                                      key=f"gn-ner-status-{self.key}")], spacing=4, tight=True))
+        return out
+
     def apply(self, raw: Any) -> bool:
         turned_on = bool(raw) and not bool(self.value())
         applied = super().apply(raw)
-        if applied and turned_on and self.use_ner():
-            from glossarion_mobile.ui.tools.qa_glossary_names import ner_needs_download, offer_ner_download
+        if applied and turned_on and self.ner_state in ("no_model", "no_runtime"):
+            from glossarion_mobile.ui.tools.qa_glossary_names import offer_ner_install
 
-            if ner_needs_download():
-                self.ctx.spawn(self._offer_download(offer_ner_download))
+            self.ctx.spawn(self._offer_install(offer_ner_install))
         return applied
 
-    async def _offer_download(self, offer: Any) -> None:
+    async def _offer_install(self, offer: Any) -> None:
         try:
             await offer(self.ctx)
         except Exception:
-            log.exception("the NER model download question failed")
+            log.exception("the NER install question failed")
         self.refresh()
 
 
@@ -1591,7 +1756,8 @@ ENTRY_TYPES_KEY = "custom_entry_types"
 ENTRY_TYPE_PICKER_KEYS = frozenset({"glossary_refinement_selected_types", "emergency_glossary_compliance_custom_types",
                                     "compress_glossary_strict_matching_custom_types",
                                     "interactive_images_reference_custom_types",
-                                    "interactive_images_auto_expand_custom_types"})
+                                    "interactive_images_auto_expand_custom_types",
+                                    "glossary_description_tracker_custom_types"})
 CUSTOM_FIELDS_KEY = "custom_glossary_fields"
 
 
@@ -1707,6 +1873,12 @@ TILE_CLASSES: dict[str, type] = {
 }
 
 
+#: Subtitles: the settings with a tile of their own
+VIDEO_TILES = {"video_subtitle_source_language": VideoLanguageTile, "video_output_container": VideoContainerTile,
+               "video_output_languages": VideoLanguagesTile, "video_subtitle_style": SubtitleStyleTile,
+               "video_ocr_model": SubtitleOcrModelTile}
+
+
 def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
               include_dependencies: bool = True) -> SettingTile:
     key = str(spec_attr(spec, "key", ""))
@@ -1726,7 +1898,7 @@ def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
         cls = ContextModeTile
     elif key == STREAMING_KEY and getattr(spec, "virtual", "") == "streaming":
         cls = StreamingTile
-    elif key == GLOSSARY_NAMES_KEY:
+    elif key in GLOSSARY_NAME_SWITCH_KEYS:
         cls = GlossaryNamesTile
     elif key == PROFILE_KEY and len(config_path(spec)) == 1:
         cls = ProfileTile
@@ -1736,6 +1908,8 @@ def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
         cls = CountRangeTile
     elif key == MODEL_KEY and len(config_path(spec)) == 1:
         cls = ModelTile
+    elif key in VIDEO_TILES:
+        cls = VIDEO_TILES[key]
     else:
         cls = TILE_CLASSES.get(tile_kind(spec, ctx.store.get(config_path(spec))), TextTile)
     return cls(spec, ctx, config=config, include_dependencies=include_dependencies)

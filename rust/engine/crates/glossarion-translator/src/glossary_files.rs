@@ -106,6 +106,7 @@ pub fn glossary_dir_candidates(dir: &Path) -> Vec<(String, usize, PathBuf)> {
                 || stem.ends_with("glossary_progress")
                 || stem.ends_with("_gender_tracker")
                 || is_relations_tracker_file(&name)
+                || glossarion_core::description_tracker::is_tracker_file(&name)
                 || stem.ends_with("_glossary_history")
             {
                 continue;
@@ -296,11 +297,31 @@ pub fn apply_run_glossary(
     book: &BookRecord,
     mode: &str,
 ) -> AppliedGlossary {
-    let Some((path, source, fuzzy_pct)) = resolve_run_glossary(cfg, &book.source_path, mode) else {
-        return AppliedGlossary::None;
-    };
+    let out_dir = Path::new(&book.output_folder);
     let log = |text: String| {
         bus.log_stage(job_id, &book.id, "glossary", "info", "glossary_mapping", text, None);
+    };
+    let load = |path: &Path| {
+        let types = glossarion_core::glossary_output::custom_entry_types(cfg);
+        let items = glossarion_core::glossary::parse_glossary_file_items_typed(path, &types)
+            .inspect_err(|e| {
+                let text = format!("⚠️ Could not load glossary {}: {e}", path.display());
+                bus.log_stage(job_id, &book.id, "glossary", "warn", "glossary_mapping", text, None);
+            })
+            .ok()?;
+        let terms: Vec<_> = items.into_iter().map(|(t, _)| t).collect();
+        Some(store.load_book_file(&book.id, path, &terms, out_dir).unwrap_or(0))
+    };
+    let has_entries = store.list(&book.id).is_ok_and(|rows| !rows.is_empty());
+    let load_left = || {
+        let path = gf::unread_book_file(out_dir, has_entries)?;
+        let n = load(&path)?;
+        log(format!("📑 Using existing glossary: {}", path.display()));
+        Some(AppliedGlossary::Loaded(path, n))
+    };
+    let Some((path, source, fuzzy_pct)) = resolve_run_glossary(cfg, &book.source_path, mode) else {
+        let left = if norm_mode(mode) == "no_glossary" { None } else { load_left() };
+        return left.unwrap_or(AppliedGlossary::None);
     };
     if source == GlossarySource::AutoMapped {
         let name = path
@@ -316,34 +337,16 @@ pub fn apply_run_glossary(
         log("📑 Manual glossary is empty; ignoring to allow automatic generation.".into());
         return AppliedGlossary::Empty(path);
     }
-    let out_dir = Path::new(&book.output_folder);
-    if gf::glossary_already_loaded(out_dir, &path) {
+    if !has_entries && gf::glossary_already_loaded(out_dir, &path) {
+        // the book was removed from the library and added again: its own copy has the edits made since
+        if let Some(loaded) = load_left() {
+            return loaded;
+        }
+    } else if gf::glossary_already_loaded(out_dir, &path) {
         log(format!("📑 Using existing glossary: {}", path.display()));
         return AppliedGlossary::AlreadyLoaded(path);
     }
-    let types = glossarion_core::glossary_output::custom_entry_types(cfg);
-    let items = match glossarion_core::glossary::parse_glossary_file_items_typed(&path, &types) {
-        Ok(items) => items,
-        Err(e) => {
-            bus.log_stage(
-                job_id,
-                &book.id,
-                "glossary",
-                "warn",
-                "glossary_mapping",
-                format!("⚠️ Could not load glossary {}: {e}", path.display()),
-                None,
-            );
-            return AppliedGlossary::None;
-        }
-    };
-    let terms: Vec<_> = items.into_iter().map(|(t, _)| t).collect();
-    if terms.is_empty() {
-        log("📑 Manual glossary is empty; ignoring to allow automatic generation.".into());
-        return AppliedGlossary::Empty(path);
-    }
-    let n = store.replace_all(&book.id, &terms).unwrap_or(0);
-    let _ = store.export_book_files(&book.id, out_dir);
+    let Some(n) = load(&path) else { return AppliedGlossary::None };
     gf::remember_loaded_glossary(out_dir, &path);
     log(format!(
         "📑 Using {} glossary from: {}",
@@ -414,6 +417,90 @@ mod tests {
         assert!(hit.fuzzy_pct.unwrap() >= 80);
         assert!(find_glossary_in_dir(g, "Something Else", true, 0.8).is_none());
         assert_eq!(fuzzy_threshold(&cfg_with(&[("fuzzy_auto_mapping_threshold", json!(65))])), 0.65);
+    }
+
+    /// A book removed from the library and added again has no entries, but its output folder still says
+    /// that the glossary is loaded.
+    #[test]
+    fn a_book_added_again_gets_its_glossary_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, out) = (tmp.path().join("mine.csv"), tmp.path().join("Book"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&mine, "=== TERMS ===\n* 성문 = Gate\n").unwrap();
+        let run = |manual: bool, rename: Option<&str>| {
+            let db = Db::open_in_memory().unwrap();
+            let store = GlossaryStore::new(db.clone());
+            if manual {
+                let path = json!(mine.to_string_lossy());
+                store.settings().patch(&[("manual_glossary_path".into(), path)].into_iter().collect()).unwrap();
+            }
+            let book = BookRecord {
+                id: "b1".into(),
+                title: "Book".into(),
+                output_folder: out.to_string_lossy().into(),
+                source_path: tmp.path().join("Book.epub").to_string_lossy().into(),
+                translated_title: None,
+                author: String::new(),
+                cover_href: None,
+                accent: String::new(),
+                total_chapters: 0,
+                completed_chapters: 0,
+                status: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            };
+            db.upsert_book(&book).unwrap();
+            let apply =
+                || apply_run_glossary(&store.settings(), &store, &EventBus::new(4), "j", &book, "off_no_automap");
+            apply();
+            if let Some(name) = rename {
+                let id = store.list("b1").unwrap()[0].id;
+                store.update(id, &[("translation".into(), json!(name))].into_iter().collect()).unwrap();
+                store.save_edited_files("b1", &out).unwrap();
+                assert!(!matches!(apply(), AppliedGlossary::Loaded(..)));
+            }
+            store.list("b1").unwrap().iter().map(|t| t.translation.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(true, Some("Great Gate")), ["Great Gate"]);
+        assert_eq!(run(true, None), ["Great Gate"]);
+        assert_eq!(run(false, None), ["Great Gate"]);
+        std::fs::remove_file(out.join("glossary.csv")).unwrap();
+        assert_eq!(run(true, None), ["Gate"]);
+    }
+
+    /// The aliases and the Auto-inject switch are only in this app: the changed file does not take them away.
+    #[test]
+    fn a_changed_glossary_file_keeps_typed_aliases_and_switches_and_leaves_a_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, out) = (tmp.path().join("mine.csv"), tmp.path().join("Book"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&mine, "=== TERMS ===\n* 성문 = Gate\n* 탑 = Tower\n").unwrap();
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let path = json!(mine.to_string_lossy());
+        store.settings().patch(&[("manual_glossary_path".into(), path)].into_iter().collect()).unwrap();
+        let book: BookRecord = serde_json::from_value(json!({
+            "id": "b1", "title": "Book", "translated_title": null, "author": "", "cover_href": null, "accent": "",
+            "source_path": tmp.path().join("Book.epub").to_string_lossy(), "output_folder": out.to_string_lossy(),
+            "total_chapters": 0, "completed_chapters": 0, "status": "", "created_at": 0, "updated_at": 0,
+        }))
+        .unwrap();
+        let apply = || apply_run_glossary(&store.settings(), &store, &EventBus::new(4), "j", &book, "off_no_automap");
+        assert_eq!(apply(), AppliedGlossary::Loaded(mine.clone(), 2));
+        let id = |raw: &str| store.list("b1").unwrap().iter().find(|t| t.source == raw).unwrap().id;
+        store.update(id("성문"), &[("aliases".into(), json!(["큰문"]))].into_iter().collect()).unwrap();
+        store.update(id("탑"), &[("auto_inject".into(), json!(false))].into_iter().collect()).unwrap();
+        assert!(!out.join("Backups").exists());
+
+        std::fs::write(&mine, "=== TERMS ===\n* 성문 = Great Gate\n* 탑 = Tower\n* 다리 = Bridge\n").unwrap();
+        assert_eq!(apply(), AppliedGlossary::Loaded(mine.clone(), 3));
+        let rows = store.list("b1").unwrap();
+        let row = |raw: &str| rows.iter().find(|t| t.source == raw).unwrap();
+        assert_eq!((row("성문").translation.as_str(), row("성문").aliases.clone()), ("Great Gate", vec!["큰문".to_string()]));
+        assert!(row("성문").auto_inject && !row("탑").auto_inject && row("다리").auto_inject);
+        // the entries it replaced, with "Enable Automatic Backups Before Modifications"
+        let backups = gf::editor_backup_rows(&out.join("glossary.csv"));
+        assert_eq!(backups.len(), 1);
+        assert!(std::fs::read_to_string(&backups[0].path).unwrap().contains("\"Gate\""));
     }
 
     #[test]

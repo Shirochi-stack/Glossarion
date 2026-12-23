@@ -1,6 +1,6 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
-import { ConfirmModal, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, RotateCcw, Search, Sun, Upload, X } from "lucide-react";
+import { ConfirmModal, isMultilineDefault, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
 import { CategoryIcon } from "../../components/icons";
 import type { ConfigImportRequest, SettingMeta } from "../../lib/api";
 import { isMacTauri, isTauri, openFile, pickPaths, revealPath } from "../../lib/platform";
@@ -14,14 +14,50 @@ import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
+import { ocrRowShown, SUBTITLE_CONTROLS, SUBTITLE_NOTES, SubtitlesIntro } from "../video/SubtitleSettings";
 import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
+import { CheckExistingOutputRow, NER_TOGGLE_KEYS, NerToggleExtras, QA_NAME_CHECK_KEY } from "../glossary-names/GlossaryNameCheck";
+import { CUSTOM_FIELDS_KEY, CustomGlossaryFields, RELATIONS_TOGGLE, RelationsPromptQuestion, RelationsTrackerExtras } from "./RelationsSettings";
+import { CARD_GAP, cardGridLayout } from "./settingsGrid";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
 
 function isWide(meta: SettingMeta, value: unknown): boolean {
   if (meta.widget === "tags" || meta.widget === "kv" || WIDE_TYPES.has(meta.type)) return true;
   if (meta.type === "bool" || meta.type === "int" || meta.type === "float" || meta.type === "choice") return false;
-  return /prompt|template|pattern/i.test(meta.key) || (typeof value === "string" && (value.length > 72 || value.includes("\n")));
+  return /prompt|template|pattern/i.test(meta.key) || isMultilineDefault(meta) || (typeof value === "string" && (value.length > 72 || value.includes("\n")));
+}
+
+/**
+ * A toggle with a Characters / All / Custom entry-type dropdown and its Custom types (the Glossary Compliance row):
+ * the Custom types show only while the dropdown says Custom, and the dropdown and the types are greyed while the
+ * toggle is off (PySide6 greys the types row). `defaultOn`: the toggle's default when the config has no value.
+ * `extra`: more rows greyed with the toggle (the Description tracker's Max previous descriptions).
+ */
+const TOGGLED_TYPE_ROWS: { toggle: string; mode: string; custom: string; defaultOn: boolean; extra?: string[] }[] = [
+  { toggle: "interactive_images_auto_expand", mode: "interactive_images_auto_expand_mode",
+    custom: "interactive_images_auto_expand_custom_types", defaultOn: true },
+  { toggle: "glossary_description_tracker", mode: "glossary_description_tracker_mode",
+    custom: "glossary_description_tracker_custom_types", defaultOn: false,
+    extra: ["glossary_description_tracker_max"] },
+];
+
+/** Prompt rows with a "Reset to default" button (PySide6's Refinement Prompt dialog, Enhanced tab). */
+const RESET_ROWS = new Set(["refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix"]);
+
+/** False for the Custom types row of a [`TOGGLED_TYPE_ROWS`] entry whose dropdown is not Custom. */
+function typeRowShown(key: string, config: Record<string, unknown>): boolean {
+  const row = TOGGLED_TYPE_ROWS.find((r) => r.custom === key);
+  return !row || config[row.mode] === "custom";
+}
+
+/** True for the dropdown, Custom types and `extra` rows of a [`TOGGLED_TYPE_ROWS`] entry whose toggle is off. */
+function typeRowDimmed(key: string, config: Record<string, unknown>): boolean {
+  if (key === "glossary_relations_history_mode") return !config[RELATIONS_TOGGLE];
+  const row = TOGGLED_TYPE_ROWS.find((r) => r.mode === key || r.custom === key || !!r.extra?.includes(key));
+  if (!row) return false;
+  const value = config[row.toggle];
+  return !(value === undefined || value === null ? row.defaultOn : Boolean(value));
 }
 
 /**
@@ -44,20 +80,33 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
 
   if (info && info.visible === false) return null;
   const locked = !!info?.locked;
-  const wide = stacked || isWide(meta, value);
-  return (
+  const Control = SUBTITLE_CONTROLS[meta.key] ?? SettingControl;
+  const Note = SUBTITLE_NOTES[meta.key];
+  const wide = stacked || (Control === SettingControl && isWide(meta, value));
+  const ner = NER_TOGGLE_KEYS.has(meta.key);
+  const row = (
     <div
       ref={ref}
       data-setting={meta.key}
       aria-disabled={dimmed || undefined}
       className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${dimmed ? "opacity-50" : ""} ${
-        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(240px,420px)_minmax(0,1fr)] items-center gap-x-6 gap-y-2"
+        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(160px,1fr)_auto] items-center gap-x-6 gap-y-2"
       }`}
     >
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-1.5 text-[13.5px] font-medium leading-snug tracking-[-0.01em] text-fg">
           <span className="break-words">{meta.label}</span>
           {locked && <Lock size={12} className="mt-1 shrink-0 text-warn" aria-label="Locked" />}
+          {RESET_ROWS.has(meta.key) && (
+            <button
+              type="button"
+              disabled={locked || dimmed}
+              onClick={() => setValue(meta.key, meta.default)}
+              className="ml-auto flex shrink-0 items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+            >
+              <RotateCcw size={12} /> Reset to default
+            </button>
+          )}
         </div>
         {crumb && <div className="mt-0.5 text-[11.5px] font-medium text-accent">{crumb}</div>}
         {(locked || meta.readonly || meta.tooltip) && (
@@ -65,11 +114,32 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
             {locked ? info!.locked : meta.readonly || meta.tooltip}
           </div>
         )}
+        {Note && <Note />}
+        {ner && <NerToggleExtras on={Boolean(value)} />}
       </div>
-      <div className={wide ? "w-full" : "min-w-0 justify-self-start"}>
-        <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
+      <div className={wide ? "w-full" : "justify-self-end"}>
+        {meta.key === CUSTOM_FIELDS_KEY ? (
+          <CustomGlossaryFields label={meta.label} value={value} disabled={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
+        ) : (
+          <Control meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
+        )}
       </div>
     </div>
+  );
+  if (meta.key === RELATIONS_TOGGLE) {
+    return (
+      <div>
+        {row}
+        <RelationsTrackerExtras />
+      </div>
+    );
+  }
+  if (meta.key !== QA_NAME_CHECK_KEY || !value) return row;
+  return (
+    <>
+      {row}
+      <CheckExistingOutputRow />
+    </>
   );
 });
 
@@ -79,6 +149,8 @@ function Card({
   collapsible = false,
   defaultOpen = true,
   forceOpen = false,
+  inGrid = false,
+  style,
   children,
 }: {
   title?: string;
@@ -86,13 +158,16 @@ function Card({
   collapsible?: boolean;
   defaultOpen?: boolean;
   forceOpen?: boolean;
+  /** In a [`SettingsCardGrid`]: the grid's gap spaces the cards, not a bottom margin. */
+  inGrid?: boolean;
+  style?: React.CSSProperties;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const isOpen = forceOpen || !collapsible || open;
 
   return (
-    <section className="surface-card mb-4 overflow-hidden rounded-[12px]">
+    <section className={`surface-card ${inGrid ? "min-w-0" : "mb-4"} overflow-hidden rounded-[12px]`} style={style}>
       {title && (
         collapsible ? (
           <button
@@ -121,6 +196,37 @@ function Card({
       )}
       {isOpen && <div className="divide-y divide-[var(--hairline)]">{children}</div>}
     </section>
+  );
+}
+
+/**
+ * The setting cards of a page, in reading order (left to right, then down), in as many columns as the width
+ * fits; the last card spans what its row leaves, so no column sits empty. The column count follows the
+ * container's width only, so it holds still while scrolling (rows' content-visibility heights don't matter).
+ */
+function SettingsCardGrid({ count, children }: { count: number; children: (lastSpan: number) => React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    setWidth(el.clientWidth);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const { columns, lastSpan } = cardGridLayout(width, count);
+  return (
+    <div
+      ref={ref}
+      data-testid="settings-card-grid"
+      data-columns={columns}
+      className="grid items-start"
+      style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: CARD_GAP }}
+    >
+      {children(lastSpan)}
+    </div>
   );
 }
 
@@ -433,6 +539,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
   const showCloudPanel = !results && cat.id === "general" && sub?.title === "Library & Tools";
   const showPayloadsPanel = !results && ((cat.id === "network" && sub?.title === "Payloads & Debug") || (cat.id === "output" && sub?.title === "EPUB & Diagnostics"));
   const showContextModePanel = !results && cat.id === "context" && sub?.title === "Rolling Summary";
+  const showSubtitlesIntro = !results && cat.id === "output" && sub?.title === "Subtitles";
   const showInteractivePanel = !results && cat.id === "output" && sub?.title === "Interactive Images";
   // Interactive Images: the Which Characters settings sit in the panel's settings column, left of the cards
   const whichCharacters = showInteractivePanel ? groups.find((g) => g.title === "Which Characters") : undefined;
@@ -544,7 +651,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             )}
           </div>
         </header>
-        <div className="flex-1 overflow-y-auto px-7 py-5" data-testid="settings-scroll">
+        <div className="flex-1 overflow-y-auto px-7 py-5 [scrollbar-gutter:stable]" data-testid="settings-scroll">
           <div className="w-full">
             {showAbout ? <AboutPanel /> : <>
             {showModelPanel && (
@@ -564,18 +671,14 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
               </section>
             )}
             {showPayloadsPanel && <PayloadsActionsPanel />}
+            {showSubtitlesIntro && <SubtitlesIntro />}
             {showInteractivePanel && (
               <InteractiveImagesPanel whichCharacters={whichCharacters && {
                 title: whichCharacters.title,
-                // the custom entry types of Auto Expand Profiles show only while its dropdown says Custom; both are greyed
-                // while its toggle is off (PySide6 greys the types row)
+                // Auto Expand Profiles' entry types (TOGGLED_TYPE_ROWS)
                 rows: whichCharacters.items
-                  .filter((m) => m.key !== "interactive_images_auto_expand_custom_types" || config.interactive_images_auto_expand_mode === "custom")
-                  .map((m) => (
-                    <SettingRow key={m.key} meta={m} stacked
-                      dimmed={config.interactive_images_auto_expand === false
-                        && (m.key === "interactive_images_auto_expand_mode" || m.key === "interactive_images_auto_expand_custom_types")} />
-                  )),
+                  .filter((m) => typeRowShown(m.key, config))
+                  .map((m) => <SettingRow key={m.key} meta={m} stacked dimmed={typeRowDimmed(m.key, config)} />),
               }} />
             )}
             {showContextModePanel && (
@@ -607,8 +710,8 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             {results ? (
               <SearchResults results={results} />
             ) : (
-              <div className="2xl:columns-2 2xl:gap-4 [&>section]:break-inside-avoid">
-              {shownGroups.map((g, idx) => {
+              <SettingsCardGrid count={shownGroups.length}>
+              {(lastSpan) => shownGroups.map((g, idx) => {
                 const hasFocused = !!focusKey && g.items.some((m) => m.key === focusKey);
                 return (
                   <Card
@@ -618,16 +721,22 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                     collapsible={shownGroups.length > 1 && Boolean(g.title)}
                     defaultOpen={idx < 2 || g.items.length <= 6}
                     forceOpen={hasFocused}
+                    inGrid
+                    style={idx === shownGroups.length - 1 && lastSpan > 1 ? { gridColumn: `span ${lastSpan}` } : undefined}
                   >
-                    {g.items.map((m) => <SettingRow key={m.key} meta={m} />)}
+                    {/* the Description tracker's entry types (TOGGLED_TYPE_ROWS) */}
+                    {g.items
+                      .filter((m) => typeRowShown(m.key, config) && ocrRowShown(m.key, config))
+                      .map((m) => <SettingRow key={m.key} meta={m} dimmed={typeRowDimmed(m.key, config)} />)}
                   </Card>
                 );
               })}
-              </div>
+              </SettingsCardGrid>
             )}
             </>}
           </div>
         </div>
+        <RelationsPromptQuestion />
         {!showAbout && <Footer />}
       </main>
     </div>

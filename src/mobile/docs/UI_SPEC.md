@@ -519,7 +519,10 @@ On soft keyboards, Enter inserts a newline; you send with the button.
 **Supported attachment types** (desktop 5229–5238, plus the main-window list):
 - `.txt .epub .pdf .md .markdown .html .htm .xhtml .xml .json .csv .tsv .srt .ass .ssa .lrc .vtt .sbv .log .sdlxliff .zip .cbz`
 - images: `.png .jpg .jpeg .gif .bmp .webp .tif .tiff .svg .ico .heic .heif .avif .jxl`
-- `.mp4`
+- videos: `.mp4 .mkv .webm .mov .avi .m4v .ts .m2ts .mpg .mpeg .wmv .flv .ogv .3gp`
+- audio: `.mp3 .wav .m4a .flac .ogg .opus .aac .mka .wma`
+
+A video or audio attachment always gets a Plan card and a subtitle run (`video_subtitle_job`), whatever the output mode is; the run asks "Subtitles found" and "Video translation" (§5.2 `VideoQuestions`).
 
 Unsupported files get the snackbar "Unsupported attachment".
 
@@ -1418,6 +1421,8 @@ The Book page uses this PM vocabulary everywhere. The Library-only badges ("✔ 
 
 **Empty state.** "No chapters found yet" / "Start a translation to see chapter progress." and a **Translate…** button.
 
+**Video variant** (`ui/library/video_tab.py`, for a folder with a `video_job.json`). The rows are the job's stages: the source subtitles, one row per audio part (or one for the subtitle pictures), one per language and the output, each with its status and file (Share). Tick audio parts for **Transcribe again** (picture subtitles have **Read the pictures again** instead), languages for **Retranslate language**; **Make the output again** adds the finished languages to a new copy at once. Tapping a language opens its own subtitle progress (its batches) as a page; **Run translation** there and here runs the video.
+
 **No workspace** (an "Add translation" EPUB, or an organized book whose workspace is gone): the tab lists the EPUB's own chapters from `load_book_details` (`BookDetailsModel.row_specs`, the desktop Book Details list). Header "📖 Chapters in this EPUB · N"; rows "Ch.NNN · title" / file name / desktop badge (special files included); tap opens the Reader at that chapter. Search, Show raw titles and Rows per page apply; selection and the bulk bar are off. With no chapters either: "This book has no output workspace yet". The Progress Manager is never built for such a book, so no folder is created.
 
 ### 3.8 Glossary tab (Glossary Progress parity; `glossary_progress_core`)
@@ -1860,8 +1865,8 @@ Entry points: Tools, ＋ › Manga, and the "Translate as manga" quick chip when
 ### 4.12 Multi-Key Manager (`/settings/keys`, `/settings/keys/<pool>`)
 
 - **Rotation card:** force rotation, frequency.
-- **Pool chips** (scrolling `Chip` row on phone, left list on tablet). There are 11 pools:
-  - Translation (main) · Fallback (prohibited content; use main key fallback, shuffle) · Glossary · Glossary refinement · QA/Vision · Metadata · AI truncation detection · Rolling summary · Truncation retry · Inpainter · TTS.
+- **Pool chips** (scrolling `Chip` row on phone, left list on tablet). There are 13 pools:
+  - Translation (main) · Fallback (prohibited content; use main key fallback, shuffle) · Glossary · Glossary refinement · QA/Vision (also reads picture subtitles) · Metadata · AI truncation detection · Rolling summary · Truncation retry · Inpainter · TTS · Transcription (a free local Whisper entry is added when the pool has none; computers also choose what it runs on).
   - Each pool shows an enable switch, a description and a count.
   - The route `/settings/keys/<pool>` opens a pool directly.
 - **Pool ⋯** (`PopupMenuButton`):
@@ -2128,6 +2133,7 @@ Modules live under `ui/` (Appendix A). Components used by more than one surface 
 |---|---|---|---|
 | `ActionSheet` (`components/action_sheet.py`) | Optional title + subtitle; rows of icon + label (destructive rows in the error colour); a Cancel row | open · item pressed (the sheet closes, then the action runs) · items disabled with a ReasonChip | custom: `BottomSheet(show_drag_handle=True, scrollable=True)` + `ListTile`s. On tablet the same content sits in a centered `AlertDialog` (≤ 560 dp) |
 | `ConfirmDialog` (`components/dialogs.py`) | Title, body (the verbatim desktop text when one exists), optional item list, 2–3 buttons (destructive one in the error colour) | idle · running (buttons disabled, ProgressRing) | `AlertDialog`, `TextButton`, `FilledButton` |
+| `VideoQuestions` (`services/video_questions.py`) | "Subtitles found": radio list of the tracks and files (picture tracks say "Read with OCR"), "Transcribe the audio instead", the language for the other videos · "Video translation": where to transcribe, Transcription Keys, audio language, output, the ordered language checklist (drag handles) · the style (opens `SubtitleStyleEditor`) · "Don't ask again" | tracks no OCR can read disabled with the reason · no language ticked (Start disabled) · closed (the run stops) | `AlertDialog` / full-height on phones, `RadioGroup`, `ReorderableListView` |
 | `TextPromptDialog` (`components/dialogs.py`) | Title, label, TextField, validation line, Cancel / OK | valid · invalid (OK disabled, message shown) | `AlertDialog`, `TextField(autofocus=True)` |
 | `UndoSnackBar` (`components/dialogs.py`) | Message + **Undo**, 6 s | visible · undone · committed | `SnackBar(action=…, duration=6000)`; the deferred commit is persisted in Prefs `pending_deletes` |
 | `ErrorCard` (`components/error_card.py`) | Error icon · bold title · mono `ExcType: msg` (selectable; 6 lines, then expand) · actions (Retry / Copy error / View log / fix action) | error · retrying | `Card`, `Icon`, `Text(selectable=True)`, `FilledTonalButton` |

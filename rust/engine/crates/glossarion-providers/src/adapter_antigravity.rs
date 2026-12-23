@@ -479,6 +479,11 @@ impl ModelProvider for AntigravityAdapter {
         self.complete_stream(req, None).await
     }
 
+    /// The proxy start (download, Bun, launch, health wait) sends nothing: a graceful stop ends it.
+    async fn prepare(&self, _req: &CompletionRequest, on_delta: Option<StreamCallback>) -> Result<()> {
+        ensure_proxy_running(&self.manifest, &log_to(&on_delta)).await
+    }
+
     async fn complete_stream(
         &self,
         req: CompletionRequest,

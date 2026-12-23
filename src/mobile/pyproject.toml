@@ -206,6 +206,10 @@ shared_preferences_android = "2.4.28"
 # bundles its PP-OCRv3 det/rec and v2.0 cls ONNX models (~13 MB) and reads them and config.yaml
 # through __file__, hence extract_packages on Android. check_mobile_wheels.py
 # resolves all three for every Android/iOS target.
+#
+# Video subtitles: phones cannot start the ffmpeg program, so video_media.py uses PyAV (av) over FFmpeg's LGPL libraries
+# (flet-libffmpeg), and whisper_on_device.py transcribes with whisper.cpp (pywhispercpp). All three are our own builds
+# (ci/wheels/wheelhouse.toml). Phones only: Flet Mini on a computer has the ffmpeg package and KoboldCpp.
 [tool.flet.android]
 min_sdk_version = 26
 target_arch = ["arm64-v8a", "x86_64"]          # onnxruntime has no armeabi-v7a wheel
@@ -214,6 +218,7 @@ dependencies = [
   "psutil==7.2.2",                             # Android only; every use is guarded
   "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
   "llama-cpp-python==0.3.37",                  # built-in engine (note above)
+  "av==19.0.2", "flet-libffmpeg==8.1.3", "pywhispercpp==1.5.1",   # video subtitles (note above)
 ]
 
 [tool.flet.android.permission]
@@ -245,6 +250,7 @@ export_method = "release-testing"   # used only when CI passes signing flags
 dependencies = [
   "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",   # RapidOCR, see [tool.flet.android]
   "llama-cpp-python==0.3.37",                                            # built-in engine, see [tool.flet.android]
+  "av==19.0.2", "flet-libffmpeg==8.1.3", "pywhispercpp==1.5.1",          # video subtitles, see [tool.flet.android]
 ]
 
 [tool.flet.ios.info]

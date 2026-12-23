@@ -81,6 +81,15 @@ export async function getConnection(): Promise<Connection> {
   return { baseUrl: baseUrl.replace(/\/$/, ""), token, remote: false };
 }
 
+/** The video and audio files a run takes (engine `video_media.rs`): their subtitles or their speech are translated. */
+export const VIDEO_AUDIO_EXTENSIONS = [
+  "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "mpg", "mpeg", "wmv", "flv", "ogv", "3gp", "mp3",
+  "wav", "m4a", "flac", "ogg", "opus", "aac", "mka", "wma",
+];
+
+export const isVideoOrAudio = (path: string): boolean =>
+  VIDEO_AUDIO_EXTENSIONS.includes(path.slice(path.lastIndexOf(".") + 1).toLowerCase());
+
 export async function pickFiles(): Promise<string[]> {
   if (!isTauri()) return [];
   try {
@@ -89,8 +98,10 @@ export async function pickFiles(): Promise<string[]> {
       multiple: true,
       filters: [
         { name: "Books & Glossaries", extensions: ["epub", "pdf", "txt", "md", "html", "htm", "xhtml", "zip", "cbz", "srt", "vtt", "ass", "ssa", "sbv", "lrc", "sdlxliff", "csv", "json"] },
-        // single pictures and videos (engine image_job.rs): each file is translated as one request
-        { name: "Images & Videos", extensions: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "heif", "avif", "jxl", "mp4", "mov", "avi", "mkv", "webm"] },
+        { name: "Video & Audio", extensions: VIDEO_AUDIO_EXTENSIONS },
+        // single pictures (engine image_job.rs): each file is translated as one request
+        { name: "Images", extensions: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "heif", "avif", "jxl"] },
+        { name: "RPG Maker MV / MZ game", extensions: ["exe"] },
       ],
     });
     return picked ? ([] as string[]).concat(picked) : [];

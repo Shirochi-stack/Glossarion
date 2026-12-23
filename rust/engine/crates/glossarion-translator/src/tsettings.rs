@@ -6,6 +6,8 @@
 //! (which role carries what) follow `src/TransateKRtoEN.py`.
 use crate::chunker::{strip_tags, top_level_nodes};
 use glossarion_core::config::ConfigStore;
+use glossarion_core::glossary::{GlossaryInjection, GlossaryStore};
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::ChatMessage;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -496,23 +498,38 @@ pub fn auto_compression_factor(output_tokens: i64) -> f64 {
 // Glossary block
 // ---------------------------------------------------------------------------------------------
 
-/// Put the Glossary Append Prompt in front of an injected glossary block: Glossarion sends
-/// `system + "\n\n" + append_glossary_prompt + "\n" + glossary` (the prompt text usually ends in a
-/// newline already). The block built by the glossary store starts with its own header line, which
-/// this replaces.
-pub fn apply_append_glossary_prompt(block: &str, append_prompt: &str) -> String {
-    let trimmed = block.trim_start_matches('\n');
-    if trimmed.is_empty() {
-        return String::new();
+/// Put a glossary block behind the system prompt, led by the Glossary Append Prompt
+/// (`system + "\n\n" + append_glossary_prompt + "\n" + glossary`).
+pub fn with_glossary(system: &str, block: &str, append_prompt: &str) -> String {
+    let append_prompt = append_prompt.trim();
+    if block.trim().is_empty() || append_prompt.is_empty() {
+        return system.to_string();
     }
-    let body = match trimmed.find('\n') {
-        Some(i) => &trimmed[i + 1..],
-        None => "",
-    };
-    let header = append_prompt.trim_end_matches('\n');
-    format!("\n\n{header}\n{body}")
+    let gap = if system.is_empty() { "" } else { "\n\n" };
+    format!("{system}{gap}{append_prompt}\n{block}")
 }
 
+/// `build_system_prompt`: the system prompt with the glossary this request needs. Nothing is added
+/// with "Append Glossary to System Prompt" off or in No Glossary mode.
+pub fn system_with_glossary(
+    cfg: &ConfigStore,
+    glossary: &GlossaryStore,
+    system: &str,
+    request: &GlossaryRequest,
+) -> (String, GlossaryInjection) {
+    let s = Settings::new(cfg);
+    let mode = glossarion_core::glossary_rules::auto_glossary_mode(cfg).unwrap_or_default();
+    if !s.boolean("append_glossary", true) || mode.trim().eq_ignore_ascii_case("no_glossary") {
+        return (system.to_string(), GlossaryInjection::default());
+    }
+    match glossary.request_block(request) {
+        Ok(found) => (with_glossary(system, &found.prompt_block, &s.prompt("append_glossary_prompt", "")), found),
+        Err(e) => {
+            tracing::warn!("the glossary could not be read for a request: {e}");
+            (system.to_string(), GlossaryInjection::default())
+        }
+    }
+}
 // ---------------------------------------------------------------------------------------------
 // Chunk prompt and previous-chunk context
 // ---------------------------------------------------------------------------------------------
@@ -942,6 +959,14 @@ pub fn refinement_user_message(
     format_refinement_user_prompt(&template, target_lang, html, qa_issues)
 }
 
+/// An Enhanced (html2text) refinement text (`refinement_enhanced_system_prompt` /
+/// `refinement_enhanced_user_prefix`): the saved text, else PySide6's default, with `{target_lang}` and
+/// the QA placeholders filled. Saved blank stays blank: nothing is sent for it.
+pub fn refinement_enhanced_text(cfg: &ConfigStore, key: &str, target_lang: &str, qa_issues: &str) -> String {
+    let text = Settings::new(cfg).prompt_allow_blank(key, "");
+    replace_qa_issues_placeholder(&text.replace("{target_lang}", target_lang), qa_issues)
+}
+
 /// The message that carries the raw source in Full + Raw refinement (`_refinement_raw_source_message`):
 /// header + source + footer, in the role set by Raw Prompt Role. `None` when the source is blank.
 pub fn refinement_raw_source_message(cfg: &ConfigStore, raw_source: &str) -> Option<ChatMessage> {
@@ -1083,13 +1108,38 @@ mod tests {
     }
 
     #[test]
-    fn append_prompt_replaces_the_block_header() {
-        let block = "\n\nGlossary (use these exact translations strictly):\n=== GENERAL ===\n* a = b\n";
-        let out = apply_append_glossary_prompt(block, "- Follow this glossary:\n");
-        assert_eq!(out, "\n\n- Follow this glossary:\n=== GENERAL ===\n* a = b\n");
-        assert_eq!(apply_append_glossary_prompt("", "x"), "");
+    fn the_glossary_follows_the_append_prompt() {
+        let block = "=== TERMS ===\n* a = b";
+        assert_eq!(with_glossary("Translate.", block, "- Follow this:\n"), "Translate.\n\n- Follow this:\n=== TERMS ===\n* a = b");
+        assert_eq!(with_glossary("", block, "- Follow this:\n"), "- Follow this:\n=== TERMS ===\n* a = b");
+        assert_eq!(with_glossary("Translate.", "", "- Follow this:\n"), "Translate.");
+        assert_eq!(with_glossary("Translate.", block, " \n"), "Translate.");
     }
 
+    #[test]
+    fn append_glossary_off_and_no_glossary_mode_send_none() {
+        for (key, value) in [("append_glossary", json!(false)), ("auto_glossary_mode", json!("no_glossary")), ("append_glossary", json!(true))] {
+            let store = GlossaryStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+            let cfg = store.settings();
+            cfg.patch(&[(key.to_string(), value.clone())].into_iter().collect()).unwrap();
+            let term = glossarion_core::glossary::NewGlossaryTerm {
+                source: "하린".into(),
+                translation: "Harin".into(),
+                category: "character".into(),
+                gender: "female".into(),
+                aliases: vec![],
+                note: String::new(),
+                auto_inject: true,
+                extra: Default::default(),
+            };
+            store.add("b1", &term).unwrap();
+            let request = GlossaryRequest { book_id: "b1", source_text: Some("하린이 웃었다."), ..Default::default() };
+            let (system, found) = system_with_glossary(&cfg, &store, "Translate.", &request);
+            let sent = value == json!(true);
+            assert_eq!(system.contains("* 하린 = Harin [Female]"), sent, "{key}: {system}");
+            assert_eq!(found.injected_count, usize::from(sent));
+        }
+    }
     #[test]
     fn chunk_prompt_goes_to_the_configured_role_from_the_second_chunk() {
         let cfg = cfg_with(&[

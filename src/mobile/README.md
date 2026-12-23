@@ -409,6 +409,28 @@ into llama.cpp.
   the 400 "no vision support". The chat's Vision mode and image jobs reach it through
   `UnifiedClient.send_image` and the `local/` route like any other vision model.
 
+### Subtitles for videos (PyAV, whisper.cpp)
+
+A phone cannot start the ffmpeg program or KoboldCpp, so the app carries both as libraries. Three `[[wheel]]`s of
+`ci/wheels/wheelhouse.toml`, phones only (Flet Mini on a computer uses the ffmpeg package and KoboldCpp):
+
+* `flet-libffmpeg` 8.1.3 (`recipes/flet-libffmpeg`): FFmpeg's seven shared libraries, LGPL 2.1 or later. Every
+  demuxer, muxer, parser and decoder; of the encoders the subtitle formats and PCM only (tracks are copied, never
+  encoded again); no network. `wheels.py verify-native` reads the licence and the configure line out of each library.
+* `av` 19.0.2 (`recipes/av`): PyAV, built after and against it. `patches/glossarion.patch` is ours: a copied track keeps
+  its aspect ratio and frame rates, the codecs FFmpeg calls experimental can be copied (WMV), and a picture subtitle
+  gives its palette. Without it `tests/test_video_media.py` skips the tests that need it.
+* `pywhispercpp` 1.5.1 (`recipes/pywhispercpp`): one module with whisper.cpp 1.8.5 inside, on arm64 a second time built
+  for dotprod + fp16. No library is shared with llama-cpp-python, which has another ggml.
+
+`video_media.AvBackend` does what the ffmpeg program does on a computer, from the same `MuxPlan`; the tests run on both.
+`whisper_on_device` answers like KoboldCpp, and a `koboldpull/whisper-*` entry of Transcription Keys uses it on a phone
+with no KoboldCpp address (Settings › Local AI). It loads the model for a file's audio parts and frees it before the
+translation. Models are the files KoboldCpp uses, in `<data>/models/detector/koboldcpp`.
+
+The smoke suite's `video_engines` check loads both on the emulator and the iOS simulator, writes a file with sound and a
+subtitle track, lists its tracks and reads both back.
+
 ## Building
 
 Device builds need Flutter, a JDK 17 and the Android SDK (Android) or Xcode (iOS);

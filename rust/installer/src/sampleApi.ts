@@ -10,7 +10,7 @@ const app = (id: AppChoice["id"], title: string, file: string, mb: number): AppC
 });
 
 const APPS: AppChoice[] = [
-  app("pyside6", "PySide6", "B_Glossarion_Base_v9.15.35.zip", 134),
+  app("pyside6", "PySide6", "Glossarion_v9.15.35.zip", 366),
   app("flet", "Flet", "X_Glossarion_Flet_Mini_v9.15.35_Windows_x64.zip", 96),
   app("rust", "Rust", "R_Glossarion_Rust_v9.15.35_Windows_x64.zip", 14),
 ];
@@ -25,14 +25,15 @@ function packagesFor(id: AppChoice["id"]): PackageList {
   const groups: [string, string][] = [["mandatory", "Mandatory"], ["recommended", "Recommended"], ["optional", "Optional"]];
   const base = pkg("app", "Glossarion", `The app itself (${a.title}).`, "mandatory", a.size / MB);
   if (id === "flet") {
-    return { app: id, app_size: a.size, packages: [base], groups, gpu_name: null, note: "Everything Flet can do is built in, so there is nothing to add here." };
+    return { app: id, app_size: a.size, packages: [base], groups, gpu_name: null, note: "There is nothing to add here for Flet. You can add packages such as Video subtitles (ffmpeg) later in the app, in Settings > App updates > Packages." };
   }
   const gpu = "NVIDIA GeForce RTX 4070";
   const list = [
     base,
-    pkg("manga", "Manga translation", "OCR, bubble detection and cleaning with ONNX models (onnxruntime, OpenCV, RapidOCR).", "recommended", id === "rust" ? 140 : 78),
-    pkg("gpu", "NVIDIA GPU acceleration", "CUDA PyTorch and onnxruntime-gpu, so the manga models and the local voice run on an NVIDIA card.", "recommended", id === "rust" ? 1500 : 2041, { replaces: ["pytorch"], note: gpu }),
-    pkg("pytorch", "PyTorch (CPU)", "For the PyTorch bubble detector and inpainter models.", "optional", 175, { replaces: [] }),
+    // Rust: the data folder already holds the manga files and most of CPU libtorch (an earlier Rust app)
+    pkg("manga", "Manga translation", "OCR, bubble detection and cleaning with ONNX models (onnxruntime, OpenCV, RapidOCR).", "recommended", id === "rust" ? 0 : 78, id === "rust" ? { installed: true, size_text: "" } : {}),
+    pkg("gpu", "PyTorch (GPU)", "CUDA PyTorch and onnxruntime-gpu, so the manga models and the local voice run on an NVIDIA card.", "recommended", id === "rust" ? 1500 : 2041, { replaces: ["pytorch"], note: gpu, ticked: false, variant_of: "pytorch" }),
+    pkg("pytorch", "PyTorch (CPU)", "For the PyTorch bubble detector and inpainter models.", "recommended", id === "rust" ? 0.11 : 175, { replaces: [] }),
     pkg("qa_truncation", "QA truncation check", "Finds silently cut-off chapters in QA Scan (sentence-transformers, scikit-learn).", "optional", 35, { needs_any: ["pytorch", "gpu"] }),
   ];
   if (id === "pyside6") {
@@ -42,6 +43,9 @@ function packagesFor(id: AppChoice["id"]): PackageList {
       pkg("local_voice", "Local voice engine", "Reads books aloud with the Halgakos voice on this computer.", "optional", 150, { needs_any: ["pytorch", "gpu"], approx: true }),
     );
   }
+  list.push(id === "rust"
+    ? pkg("ffmpeg", "Video subtitles (ffmpeg)", "Reads video and audio files, adds translated subtitles to them and makes Interactive Images GIFs (ffmpeg and ffprobe).", "optional", 56)
+    : pkg("ffmpeg", "Video subtitles (ffmpeg)", "Reads video and audio files and adds translated subtitles to them (ffmpeg and ffprobe).", "optional", 56, { approx: true }));
   return { app: id, app_size: a.size, packages: list, groups, gpu_name: gpu, note: "" };
 }
 
@@ -51,7 +55,7 @@ function resolve(list: PackageList, chosen: string[]): Resolution {
   const has = (i: string) => ids.includes(i);
   if (has("gpu") && has("pytorch")) {
     ids.splice(ids.indexOf("pytorch"), 1);
-    notes.push("NVIDIA GPU acceleration replaces PyTorch (CPU), so PyTorch (CPU) is left out.");
+    notes.push("PyTorch (GPU) replaces PyTorch (CPU), so PyTorch (CPU) is left out.");
   }
   for (const id of [...ids]) {
     const p = list.packages.find((x) => x.id === id)!;
@@ -72,7 +76,7 @@ let timer: ReturnType<typeof setInterval> | null = null;
 export const sampleApi: Api = {
   setupInfo: async () => ({
     version: "9.15.35", base: "C:\\Users\\You\\AppData\\Local\\Glossarion", gpu_name: "NVIDIA GeForce RTX 4070",
-    existing: [], uninstall_folder: null, test_source: false, windows: true,
+    existing: [], uninstall_folder: null, test_source: false, windows: true, os: "windows",
   }),
   listApps: async () => APPS,
   listPackages: async (id, installed) => {
@@ -108,7 +112,7 @@ export const sampleApi: Api = {
       const p: Progress = {
         stage: s, step: stage + 1, steps: stages.length,
         title: s === "download" ? `Downloading Glossarion (${request.app})` : s === "packages" ? "Installing Manga translation" : s === "extract" ? "Unpacking" : s === "shortcuts" ? "Making shortcuts" : "Looking up the release",
-        file: s === "download" ? "B_Glossarion_Base_v9.15.35.zip" : "", done: s === "release" || s === "shortcuts" ? 0 : done, total: s === "release" || s === "shortcuts" ? 0 : total,
+        file: s === "download" ? "Glossarion_v9.15.35.zip" : "", done: s === "release" || s === "shortcuts" ? 0 : done, total: s === "release" || s === "shortcuts" ? 0 : total,
         speed: 11.4 * MB, note: "", retrying: false,
       };
       progressHandlers.forEach((h) => h(p));

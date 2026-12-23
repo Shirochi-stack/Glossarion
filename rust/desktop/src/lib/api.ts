@@ -6,6 +6,8 @@ export interface SettingMeta {
   tooltip: string;
   type: string;
   widget?: string;
+  /** The word after a slider's number ("characters"). */
+  unit?: string;
   managed_by?: string;
   default: unknown;
   choices: unknown[] | null;
@@ -194,7 +196,8 @@ export interface JobInfo {
   created: number;
   started: number | null;
   finished: number | null;
-  question: { type?: string; path?: string } | null;
+  /** What a "waiting" job asks: about its videos (`isVideoQuestion`), or the glossary review (`path`). */
+  question: ({ type?: string; path?: string; kind?: string } & Record<string, unknown>) | null;
 }
 
 export interface JobsSnapshot {
@@ -416,6 +419,17 @@ export interface ProgressChapter {
   glossary_extracted?: boolean;
   glossary_terms?: number;
   glossary_model?: string;
+  /** RPG Maker game files sent in several requests: the rows below the file. */
+  chunk_rows?: ProgressChunkRow[];
+}
+
+/** One request of a game file; `key` selects it for Retranslate Selected. */
+export interface ProgressChunkRow {
+  key: string;
+  number: number;
+  total: number;
+  status: string;
+  model: string;
 }
 
 export interface LogEntry {
@@ -457,6 +471,8 @@ export interface SdlxliffPieceSummary {
   purple_count: number;
   source_count: number;
   target_count: number;
+  /** PySide6's chapter list entry, `[NNN] Ch.N | S -> T` (source units -> output units). */
+  sidebar_label?: string;
   completed: boolean;
 }
 
@@ -471,6 +487,11 @@ export interface SdlxliffRowIssue {
 export interface SdlxliffReviewRow {
   row_index: number;
   tag_label: string;
+  /** PySide6's per-entry HTML counter of each side (`p`, `p(2)`, `h2(2)`; `text(N)` for untagged text; empty when that side is missing). */
+  source_tag_label?: string;
+  target_tag_label?: string;
+  /** The translation is text outside any paragraph/heading tag (often leaked model reasoning). */
+  untagged?: boolean;
   source: string;
   target: string;
   target_original: string;
@@ -497,47 +518,111 @@ export interface SdlxliffPieceResponse {
   result?: { translated: number; error: string; message: string };
 }
 
-export interface RelationsNode {
+/** A name of the tracker; `id` is its tracker key. */
+export interface RelationsName {
   id: string;
   raw_name: string;
   label: string;
+  /** False: not (or no longer) in the glossary. */
+  listed?: boolean;
+}
+
+export interface RelationsNode extends RelationsName {
   gender: string;
   degree: number;
   listed: boolean;
   gender_only: boolean;
+  /** The description written at the shown chapter. */
+  description?: string | null;
 }
 
 export interface RelationsEdge {
   a: string;
   b: string;
-  label_ab: string;
-  label_ba: string;
-  former_ab: string[];
-  former_ba: string[];
+  /** The label as drawn, and who is what to whom. */
+  text: string;
+  lines: string[];
   changed: boolean;
-  since: number | string | null;
-  /** A same-character link: one of the two is another name of the other (`same_main`). */
+  /** One of the two is another name of the other (`main`). */
   same_character?: boolean;
-  same_main?: string | null;
+  main: string | null;
 }
 
-/** One character under several names (tracker keys). */
-export interface SameCharacterGroup {
-  main: string;
-  aliases: string[];
+/** Where the names stand and where along its line each label has room, in the order asked. */
+export interface RelationsArrangement {
+  positions: [number, number][];
+  spots: (number | null)[];
+  /** Too many lines to make room for every label: only those of the Focus character have a spot. */
+  capped: boolean;
 }
 
+/** The Relations & Gender Tracker window at a chapter (`/api/relations/graph`). */
 export interface RelationsGraph {
   found: boolean;
-  message?: string;
+  message: string;
   nodes: RelationsNode[];
   edges: RelationsEdge[];
-  same_character_groups?: SameCharacterGroup[];
-  chapters: [number | null, number | null];
-  mode?: string;
-  has_gender_tracker?: boolean;
+  /** Every chapter's names and relations: what the picture is laid out by. */
+  arrange: { nodes: { id: string; label: string }[]; edges: { a: string; b: string; text: string }[] };
+  chapters: [number, number] | null;
+  view: { hidden: string[]; show_relations: boolean; show_gender: boolean };
+  /** Every name drawn at some chapter, and every name a relation can be given to. */
+  names: RelationsName[];
+  known_names: RelationsName[];
+  /** Changes when a tracker or the glossary does. */
+  stamp: string;
+  /** The window's last edit, which Undo takes back. */
+  undo: string | null;
 }
 
+export interface TrackedDescription {
+  chapter_num: number | null;
+  chapter_file?: string;
+  text: string;
+}
+
+export interface TrackedRelation {
+  target_key: string;
+  target_raw: string;
+  target_translated: string;
+  current: string;
+  timeline: { label: string; from_chapter: number | null; to_chapter: number | null }[];
+  /** Labels seen once that the tracker ignores. */
+  blips: { label: string; chapter_num: number | null; chapter_file?: string; flip?: boolean }[];
+}
+
+/** One character up to a chapter (`/api/relations/history`). */
+export interface RelationsHistory {
+  gender_text: string;
+  gender: { current?: string; source?: string };
+  written: TrackedDescription | null;
+  earlier: TrackedDescription[];
+  /** "chapter": the description is recorded per chapter; else it is the glossary's. */
+  source: string;
+  descriptions: TrackedDescription[];
+  same_character: { is_main: boolean; others: string[] } | null;
+  relations: TrackedRelation[];
+}
+
+/** One edit of the trackers: `what` names it for Undo. */
+export interface RelationsEdit {
+  op: string;
+  what: string;
+  raw_name?: string;
+  translated?: string;
+  other?: string;
+  other_translated?: string;
+  chapter?: number | null;
+  chapter_file?: string;
+  [field: string]: unknown;
+}
+
+/** The glossary prompts that lack `{relations_instruction}`: the warning, the line to add, the question. */
+export interface RelationsPromptCheck {
+  warning: string;
+  line: string;
+  question: string;
+}
 /** The "Resolve Tracked Gender" dialog's content (`/api/relations/gender`). */
 export interface GenderResolution {
   found: boolean;
@@ -577,8 +662,13 @@ export interface InteractiveCharacter {
   narrator?: boolean;
   /** The JSON profile gives no appearance (every detail but the age is "unspecified"). */
   appearance_unspecified?: boolean;
-  /** An object entry whose profile reply was just "unspecified": "Not a visible thing", no sheet until Ask again. */
+  /** The profile's type: "Character", "Object" or "Other" ('' = an object entry not asked yet). The card shows
+   * Character and Object; Other is the "Not a visible thing" mark. */
+  profile_type?: string;
+  /** An object entry whose profile reply said it cannot be drawn (type Other): "Not a visible thing", no sheet until Ask again. */
   not_visible?: boolean;
+  /** The profile reply's "comment" of a "Not a visible thing" entry ('' when none). */
+  not_visible_comment?: string;
   /** The glossary text the requests get: the character's line plus one per same-character linked name. */
   entry?: string;
   /** The glossary gender ("Female", "Male"…), '' when none is given or the entries disagree. */
@@ -602,6 +692,12 @@ export interface InteractiveCharacter {
   can_redo?: boolean;
   undo_tip?: string;
   redo_tip?: string;
+  /** The card's art versions: "v2 / 5" ('' with no art), where it is, and ◀ Previous / Next ▶ tooltips. */
+  version_text?: string;
+  version_index?: number;
+  version_count?: number;
+  previous_version_tip?: string;
+  next_version_tip?: string;
 }
 
 /** One picture of a card (PySide6 core character_pictures and the picture menu). */
@@ -637,9 +733,55 @@ export interface InteractiveGalleryItem {
   characters: string[];
   /** "Ch. 12 · A, B", or "<character> (<sheet label>)". */
   caption: string;
-  kind: "image" | "sheet";
+  kind: "image" | "sheet" | "version";
   label: string;
   prompt: string;
+  /** "version" (View versions): the version's index, whether it is the current one, the change that made it. */
+  version?: number | null;
+  current?: boolean;
+  made?: string;
+  /** A chapter picture's versions (🔄 Regenerate image): the current one's index and how many (1 = only the picture). */
+  picture_version?: number;
+  picture_versions?: number;
+  /** A chapter picture's chapter file (📄 Go to chapter opens it). */
+  chapter_path?: string;
+}
+
+/** One preset of the Fix this image window: the built-ins first (read-only), then your own. */
+export interface InteractiveFixPreset {
+  name: string;
+  /** Its text now (a built-in you edited: your text). */
+  text: string;
+  builtin: boolean;
+  /** A built-in's own text (Reset to default puts it back); null for one of yours. */
+  default?: string | null;
+  /** A built-in whose text is yours. */
+  edited?: boolean;
+}
+
+export interface InteractiveFixPresets {
+  presets: InteractiveFixPreset[];
+  /** The preset the window opens with (the last one used, else the first built-in). */
+  last: string;
+  /** "Reset to default" and its tooltip (PySide6's). */
+  reset_label?: string;
+  reset_tip?: string;
+  /** Save as preset: the name it was saved under. */
+  saved?: string;
+}
+
+/** The gallery's 🗑 Delete of chapter pictures: how many went, from how many chapters, and the ones kept with why. */
+export interface InteractiveDeleteImagesResult {
+  deleted: number;
+  chapters: number;
+  skipped: Array<{ file: string; reason: string }>;
+}
+
+/** The viewer's 🔄 Regenerate image of a chapter picture: its label, tooltip and why a GIF cannot be. */
+export interface InteractiveRegenerateImage {
+  label: string;
+  tip: string;
+  gif: string;
 }
 
 export interface InteractiveGallery {
@@ -648,6 +790,27 @@ export interface InteractiveGallery {
   characters: string[];
   sheets_key: string;
   sheets_label: string;
+  /** View versions: the character, its Chapter filter key, where its current version is and how many there are. */
+  versions_of?: string;
+  versions_key?: string;
+  version_index?: number;
+  version_count?: number;
+  use_version_label?: string;
+  regenerate_image?: InteractiveRegenerateImage;
+  /** 🗑 Delete's question for one chapter picture. */
+  delete_question?: string;
+}
+
+/** Replace art ▾'s choices (own / book / generated), which have pictures, and the note on those that have none. */
+export interface InteractiveReplaceArt {
+  choices: Array<{ value: "own" | "book" | "generated"; label: string; tip: string }>;
+  has_book: boolean;
+  has_generated: boolean;
+  note: string;
+  /** From generated images…'s picker: each picture (inside Interactive_Images/) and its caption. */
+  generated?: Array<{ rel: string; caption: string }>;
+  /** The picker's titles (`{name}`: the character). */
+  picker_titles?: { book: string; generated: string };
 }
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
@@ -658,6 +821,16 @@ export interface InteractivePick {
   picked: boolean;
   /** The line beside the button ("Picked by you: 2 of 30 glossary entries …"). */
   state: string;
+}
+
+/** Pick characters' mention counts (PySide6 `pick_frequencies`). */
+export interface InteractivePickFrequency {
+  /** `{name: mentions}` of every entry of the list. */
+  counts: Record<string, number>;
+  /** The list's names, the most mentioned first (ties in glossary order). */
+  order: string[];
+  /** What was counted: "source" (the book's source text), "translated", or "" (no text). */
+  kind: string;
 }
 
 export interface InteractiveReferences {
@@ -672,10 +845,15 @@ export interface InteractiveReferences {
   style: string[];
   book_images: string[];
   style_book: string | null;
+  /** Art style reference › Generated image: the picture it uses (inside Interactive_Images/), null when the book has none. */
+  style_generated?: string | null;
+  /** The Generated image text when the book has no generated pictures. */
+  style_generated_none?: string;
   style_reference: string;
   style_reference_label: string;
   style_reference_options: Array<{ value: string; label: string }>;
   style_reference_hint: string;
+  replace_art?: InteractiveReplaceArt;
 }
 
 export interface InteractivePrompt {
@@ -693,23 +871,6 @@ export interface InteractiveStyles {
   class_vocabulary: string[];
   presets: Array<{ name: string; builtin: boolean; css: string; classes: string[] }>;
   warnings?: string[];
-}
-
-export interface RelationsHistory {
-  found: boolean;
-  raw_name?: string;
-  relations: Array<{
-    target: string;
-    target_raw: string;
-    target_translated: string;
-    runs: Array<{ label: string; from_chapter: number | null; to_chapter: number | null; count: number }>;
-  }>;
-  descriptions: Array<{ chapter_num: number | null; chapter_file: string; text: string }>;
-  gender: {
-    current: string;
-    source: string;
-    timeline: Array<{ gender: string; span: string; count: number }>;
-  } | null;
 }
 
 /** The Review panel's view of the selection's review files (/api/review/*). */
@@ -772,6 +933,8 @@ export interface ProgressFileData {
 
 export interface ProgressView {
   folder: string;
+  /** An RPG Maker game: the rows are its data files. */
+  game?: boolean;
   summary: {
     total: number;
     completed: number;
@@ -961,6 +1124,9 @@ export interface QaParagraph {
   source: string;
   translation: string;
   issues: QaIssue[];
+  source_tag_label?: string;
+  target_tag_label?: string;
+  untagged?: boolean;
 }
 
 export interface QaDiffData {
@@ -1112,6 +1278,8 @@ export interface PackageStatus {
   restart_required: boolean;
   reason: string | null;
   progress: MangaDepsProgress;
+  /** Another build of that package (`gpu` of `pytorch`): one "PyTorch" entry with a CPU / GPU choice. */
+  variant_of?: string | null;
 }
 
 export interface PackagesStatus {
@@ -1119,6 +1287,8 @@ export interface PackagesStatus {
   /** [id, title] in display order. */
   groups: Array<[string, string]>;
   nvidia_gpu: boolean;
+  /** The NVIDIA card's name ("NVIDIA GeForce RTX 4090"), shown beside the GPU choice. */
+  gpu_name?: string | null;
   busy: string | null;
   folder: string;
   restart_note: string;
@@ -1143,6 +1313,52 @@ export interface MangaDepsStatus {
   ort_variants?: OrtVariant[];
   /** The runtime loaded in this process and what the GPU provider did. */
   loaded?: string | null;
+}
+
+/** What the Glossary Name Check's NER needs here (engine name_check.rs): ONNX Runtime + the model, never PyTorch. */
+export type NerState = "ready" | "no_model" | "no_runtime" | "unsupported";
+
+export interface NerStatus {
+  state: NerState;
+  /** "NER installed", "NER model not installed", "NER not installed: ONNX Runtime missing", "NER not available in this build". */
+  text: string;
+  items: MangaDepItem[];
+  download_bytes: number;
+  progress: MangaDepsProgress;
+}
+
+/** One name of a "Check glossary names in existing output…" review (engine glossary_name_check.rs finding_json). */
+export interface GlossaryNameFinding {
+  raw: string;
+  expected: string;
+  variants: string[];
+  occurrences: number;
+  entry_type: string;
+  origin: string;
+  kind: string;
+  fixable: boolean;
+  /** "to review", "fixed" or "fixed (reviewed)". */
+  status: string;
+  /** [before, found, after] as translated. */
+  snippets: [string, string, string][];
+}
+
+/** A finding's Preview (PySide6 / Flet finding_snippets + source_snippets); `source` is null for a title file. */
+export interface GlossaryNamePreview {
+  file: string;
+  translation: [string, string, string][];
+  source: [string, string, string][] | null;
+}
+
+export interface GlossaryNameReview {
+  book_id?: string;
+  folder: string;
+  mode: "auto" | "review";
+  /** Why nothing was checked (no glossary, no entries in scope, no NER); empty when checked. */
+  problem: string;
+  files: Array<{ file: string; findings: GlossaryNameFinding[] }>;
+  report: string;
+  stopped: boolean;
 }
 
 /** CPU, or GPU: CUDA on Windows / Linux x64 (PyTorch + ONNX Runtime), CoreML on macOS (ONNX Runtime). */
@@ -1182,7 +1398,7 @@ export interface TorchStatus {
   progress: MangaDepsProgress;
 }
 
-/** ffmpeg, an optional runtime download (engine ffmpeg_deps.rs): a pinned static build, never bundled. */
+/** ffmpeg and ffprobe, an optional runtime download (engine ffmpeg_deps.rs): pinned static builds, never bundled. */
 export interface FfmpegStatus {
   version: string;
   supported: boolean;
@@ -1426,6 +1642,9 @@ export class Api {
     this.request<ModelsView>("/api/models/restore", { method: "POST", body: JSON.stringify({}) });
 
   keyPools = () => this.request<KeyPoolsView>("/api/keys/pools");
+  /** Opening the Transcription pool: adds the free local Whisper entry when it has none. */
+  ensureLocalTranscription = () =>
+    this.request<KeyPoolsView>("/api/keys/pools/transcription/local-entry", { method: "POST", body: JSON.stringify({}) });
   toggleKeyPool = (poolId: string, enabled: boolean) =>
     this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/toggle`, { method: "PATCH", body: JSON.stringify({ enabled }) });
   addPoolKey = (poolId: string, payload: Record<string, unknown>) =>
@@ -1554,29 +1773,29 @@ export class Api {
       method: "POST",
       body: JSON.stringify(patch),
     });
-  relationsGraph = (body: {
-    folder: string;
-    up_to_chapter?: number | null;
-    show_unlisted?: boolean;
-    show_gender?: boolean;
-    mode?: "previous" | "full" | "current";
-  }) =>
-    this.request<RelationsGraph>("/api/relations/graph", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  relationsHistory = (body: { folder: string; raw_name: string; up_to_chapter?: number | null }) =>
-    this.request<RelationsHistory>("/api/relations/history", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  /** Link `alias` as another name of `main` (tracker keys or raw names), or unlink the two. */
-  setSameCharacter = (body: { folder: string; main: string; alias: string; linked: boolean }) =>
-    this.request<{ ok: boolean; changed: boolean }>("/api/relations/same-character", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  genderStatuses = (folder: string) =>
+  private relations = <T>(what: string, body: object) =>
+    this.request<T>(`/api/relations/${what}`, { method: "POST", body: JSON.stringify(body) });
+  /** `window` names the open window: its Undo list is its own. */
+  relationsGraph = (body: { folder: string; window: string; chapter: number | null; show_unlisted: boolean; show_former: boolean }) =>
+    this.relations<RelationsGraph>("graph", body);
+  /** Every name's box, and every line's two names (their places in `names`) and label. */
+  relationsLayout = (body: {
+    names: [string, [number, number]][];
+    lines: [number, number, [number, number] | null][];
+    focus: number | null;
+  }) => this.relations<RelationsArrangement>("layout", body);
+  relationsHistory = (body: { folder: string; raw_name: string; chapter: number | null }) =>
+    this.relations<RelationsHistory>("history", body);
+  /** What b is to a, and what a is to b. */
+  relationsLabels = (body: { folder: string; a: string; b: string; chapter: number | null }) =>
+    this.relations<{ ab: string; ba: string }>("labels", body);
+  relationsStamp = (folder: string) => this.relations<{ stamp: string }>("stamp", { folder });
+  relationsEdit = (body: RelationsEdit & { folder: string; window: string }) =>
+    this.relations<{ changed: boolean }>("edit", body);
+  relationsUndo = (folder: string, window: string) =>
+    this.relations<{ undone: boolean; message: string }>("undo", { folder, window });
+  relationsPrompts = (reset = false) => this.relations<RelationsPromptCheck>("prompts", { reset });
+  /** The rows of tracked names, by row id. */  genderStatuses = (folder: string) =>
     this.request<{ found: boolean; statuses: Record<string, GenderStatus> }>("/api/relations/gender/statuses", {
       method: "POST",
       body: JSON.stringify({ folder }),
@@ -1596,13 +1815,27 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder }),
     });
+  /** Pick characters' Most frequent order: how often the book mentions each entry (counted once, cached). */
+  interactivePickFrequency = (folder: string) =>
+    this.request<InteractivePickFrequency>("/api/interactive-images/pick-frequency", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
   editInteractiveReferences = (body: {
     folder: string;
     action:
-      | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book"
+      | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book" | "set_style_generated"
       | "set_pick" | "clear_pick" | "set_narrator" | "set_priority" | "clear_not_visible"
       // the art edits (each one ↶ Undo art step)
-      | "delete_picture" | "rename_picture" | "move_picture" | "set_picture_order" | "undo_art" | "redo_art";
+      | "delete_picture" | "rename_picture" | "move_picture" | "set_picture_order" | "undo_art" | "redo_art"
+      // the art versions, and Replace art (a new version)
+      | "previous_version" | "next_version" | "use_version" | "replace_art";
+    /** use_version: the version's index (from the versions gallery). */
+    index?: number;
+    /** replace_art: where the pictures come from; `paths` (own) or `rels` (book: relative to the output folder;
+     * generated: inside Interactive_Images/). */
+    source?: "own" | "book" | "generated";
+    paths?: string[];
     /** set_pick: the ticked names. */
     names?: string[];
     /** set_priority: 0-5 (0 removes it). */
@@ -1632,10 +1865,11 @@ export class Api {
    * Generate profile / Generate art / Add additional art of one card or all the selected cards at once (one job, one
    * request per entry, in parallel with batch mode, each result saved as it arrives).
    */
-  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional") =>
+  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional", versions = 1) =>
     this.request<JobInfo>("/api/interactive-images/generate", {
       method: "POST",
-      body: JSON.stringify({ folder, names, step }),
+      // Regenerate art ▾: `versions` above 1 draws that many new versions, each kept as its own version
+      body: JSON.stringify(versions > 1 ? { folder, names, step, versions } : { folder, names, step }),
     });
   /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
   interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>
@@ -1643,12 +1877,69 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, name, rel, parent: parent ?? "" }),
     });
+  /** 🔄 Regenerate image: a chapter picture (`file` in Interactive_Images/) drawn again from its own record, as a job. */
+  interactiveRegenerateImage = (folder: string, file: string) =>
+    this.request<JobInfo>("/api/interactive-images/regenerate-image", {
+      method: "POST",
+      body: JSON.stringify({ folder, file }),
+    });
+  /** 🛠 Fix this image…: the chapter picture `file` sent back to the image model with `prompt` (the window's text as
+   *  it is), as a job; `preset` is remembered as the last one used. */
+  interactiveFixImage = (folder: string, file: string, prompt: string, preset: string) =>
+    this.request<JobInfo>("/api/interactive-images/fix-image", {
+      method: "POST",
+      body: JSON.stringify({ folder, file, prompt, preset }),
+    });
+  /** The Fix this image window's presets. */
+  interactiveFixPresets = () => this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets");
+  /** 💾 Save as preset… of the Fix window (a built-in name is refused). */
+  interactiveSaveFixPreset = (name: string, text: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/save", {
+      method: "POST",
+      body: JSON.stringify({ name, text }),
+    });
+  /** The Fix window's 💾 Save: `text` becomes preset `name`'s text (a built-in keeps it until Reset to default). */
+  interactiveSetFixPresetText = (name: string, text: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/text", {
+      method: "POST",
+      body: JSON.stringify({ name, text }),
+    });
+  /** The Fix window's Reset to default: a built-in preset's own text back. */
+  interactiveResetFixPreset = (name: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/reset", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  /** The Fix window's 🗑: one of your presets deleted. */
+  interactiveDeleteFixPreset = (name: string) =>
+    this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets/delete", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  /** 🗑 Delete of chapter pictures: their figures, files, records and versions. */
+  interactiveDeleteImages = (folder: string, items: Array<{ key: string; file: string }>) =>
+    this.request<InteractiveDeleteImagesResult>("/api/interactive-images/delete-images", {
+      method: "POST",
+      body: JSON.stringify({ folder, items }),
+    });
+  /** ◀ Previous version / Next version ▶ of a chapter picture: version `index` becomes the chapter's picture. */
+  interactivePictureVersion = (folder: string, file: string, index: number) =>
+    this.request<{ version: number; versions: number }>("/api/interactive-images/picture-version", {
+      method: "POST",
+      body: JSON.stringify({ folder, file, index }),
+    });
   /** The gallery: the chapter pictures and the characters' pictures ("Reference sheets"). */
-  interactiveGallery = (folder: string) =>
+  interactiveGallery = (folder: string, versionsOf = "") =>
     this.request<InteractiveGallery>("/api/interactive-images/gallery", {
       method: "POST",
-      body: JSON.stringify({ folder }),
+      // View versions: one character's art versions only
+      body: JSON.stringify(versionsOf ? { folder, versions_of: versionsOf } : { folder }),
     });
+  /** A picture of one of `name`'s art versions (the card's file, or kept in the art history folder). */
+  interactiveVersionPictureUrl = (folder: string, name: string, rel: string): string =>
+    this.assetUrl(
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}&version_of=${encodeURIComponent(name)}`,
+    ) ?? "";
   /**
    * A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. `version`
    * (the file's size and change time) lets the webview keep the picture until the file changes.
@@ -1832,6 +2123,26 @@ export class Api {
   answerJob = (jobId: string, answer: unknown) =>
     this.request<{ ok: boolean }>(`/api/jobs/${jobId}/answer`, { method: "POST", body: JSON.stringify({ answer }) });
 
+  /** A video's page of the Progress manager (engine video_routes.rs). */
+  videoProgress = (book: string) => this.request<VideoProgress>(`/api/video/progress?book=${encodeURIComponent(book)}`);
+  videoBackends = () => this.request<{ backends: Array<[string, string]>; api_entry: string }>("/api/video/backends");
+  retranslateVideo = (book: string, tag: string) =>
+    this.request<{ ok: boolean }>("/api/video/retranslate", { method: "POST", body: JSON.stringify({ book, tag }) });
+  retranscribeVideo = (book: string, parts: number[]) =>
+    this.request<{ ok: boolean }>("/api/video/retranscribe", { method: "POST", body: JSON.stringify({ book, parts }) });
+  rereadVideo = (book: string) => this.request<{ ok: boolean }>("/api/video/reread", { method: "POST", body: JSON.stringify({ book }) });
+  /** What can read picture subtitles, `[video_ocr_model, label]`. */
+  videoOcrModels = () => this.request<{ models: Array<[string, string]> }>("/api/video/ocr/models");
+  /** The `video_ocr_model` of a Hugging Face model the user typed. */
+  videoOcrCustom = (id: string) => this.request<{ model: string }>("/api/video/ocr/custom", { method: "POST", body: JSON.stringify({ id }) });
+  /** The styles of an .ass or .ssa file as `[name, style line]`. */
+  subtitleStyles = (path: string) =>
+    this.request<{ styles: Array<[string, string]> }>("/api/video/style/load", { method: "POST", body: JSON.stringify({ path }) });
+  /** The name a font file has in a style, and the file (base64) for the preview. */
+  subtitleFont = (path: string) =>
+    this.request<{ font: string; data: string }>("/api/video/style/font", { method: "POST", body: JSON.stringify({ path }) });
+  videoOutput = (book: string) => this.request<JobInfo>("/api/video/output", { method: "POST", body: JSON.stringify({ book }) });
+
   logs = (params?: {
     job_id?: string;
     book?: string;
@@ -1970,6 +2281,23 @@ export class Api {
   mangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps");
   downloadMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/download", { method: "POST", body: "{}" });
   cancelMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/cancel", { method: "POST", body: "{}" });
+  nerStatus = () => this.request<NerStatus>("/api/glossary-names/ner");
+  installNer = () => this.request<NerStatus>("/api/glossary-names/ner/install", { method: "POST", body: "{}" });
+  cancelNer = () => this.request<NerStatus>("/api/glossary-names/ner/cancel", { method: "POST", body: "{}" });
+  glossaryNameReview = (bookId: string) =>
+    this.request<{ review: GlossaryNameReview | null }>(`/api/glossary-names/review?book_id=${encodeURIComponent(bookId)}`);
+  applyGlossaryNames = (bookId: string, items: Array<GlossaryNameFinding & { file: string }>) =>
+    this.request<{ changed: Array<{ file: string; replaced: number }>; report: string }>("/api/glossary-names/apply", {
+      method: "POST",
+      body: JSON.stringify({ book_id: bookId, items }),
+    });
+  glossaryNamePreview = (bookId: string, item: GlossaryNameFinding & { file: string }) =>
+    this.request<GlossaryNamePreview>("/api/glossary-names/preview", {
+      method: "POST",
+      body: JSON.stringify({ book_id: bookId, item }),
+    });
+  glossaryNameReport = (bookId: string) =>
+    this.request<{ html: string }>(`/api/glossary-names/report?book_id=${encodeURIComponent(bookId)}`);
   packages = () => this.request<PackagesStatus>("/api/packages");
   installPackage = (id: string) =>
     this.request<PackagesStatus>("/api/packages/install", { method: "POST", body: JSON.stringify({ id }) });
@@ -2065,9 +2393,87 @@ export class Api {
   downloadQuestions = () => this.request<{ questions: DownloadQuestion[] }>("/api/download-confirm");
   answerDownload = (id: number, accept: boolean) =>
     this.request<{ ok: boolean }>("/api/download-confirm/answer", { method: "POST", body: JSON.stringify({ id, accept }) });
+  /** One of a question's own buttons ("" = closed); `saved`: the setting "Don't ask again" kept. */
+  answerQuestion = (id: number, choice: string, remember: boolean) =>
+    this.request<{ ok: boolean; saved: Record<string, unknown> }>("/api/download-confirm/answer", {
+      method: "POST",
+      body: JSON.stringify({ id, choice, remember }),
+    });
   /** Put the local Halgakos voice first in the Audio / TTS pool (its model downloads when it first speaks). */
   setupLocalVoice = (model = "") =>
     this.request<TtsState>("/api/extras/tts/local-voice", { method: "POST", body: JSON.stringify({ model }) });
+}
+
+/** One step of a video (engine `video_job::stage_rows`). */
+export interface VideoStage {
+  kind: "source" | "pictures" | "part" | "language" | "output";
+  key: string | number;
+  label: string;
+  status: string;
+  text: string;
+  detail: string;
+  /** The file of the step, when it is there. */
+  path?: string;
+  /** A language's own book: its batches. */
+  book_id?: string;
+}
+
+export interface VideoProgress {
+  book_id: string;
+  title: string;
+  folder: string;
+  stages: VideoStage[];
+}
+
+/** "Subtitles found" (engine `video_job::source_question`). */
+export interface VideoSourceQuestion {
+  kind: "video_source";
+  title: string;
+  text: string;
+  /** `choice` null: picture subtitles nothing here can read. */
+  rows: Array<{ label: string; choice: { kind: string; index: number; path: string } | null }>;
+  transcribe: string;
+  selected: { kind: string; index: number; path: string };
+  others: boolean;
+  others_before: string;
+  others_after: string;
+  other_languages: Array<[string, string]>;
+  other_language: string;
+  dont_ask: string;
+}
+
+/** "Video translation" (engine `video_job::options_question`). */
+export interface VideoOptionsQuestion {
+  kind: "video_options";
+  title: string;
+  /** Show the transcription part. */
+  transcribe: boolean;
+  backend_text: string;
+  backends: Array<[string, string]>;
+  backend: string;
+  /** The API entry a transcription uses, "" for none; `no_api_entry`: what to say then. */
+  api_entry: string;
+  no_api_entry: string;
+  keys: string;
+  audio_language_text: string;
+  audio_languages: Array<[string, string]>;
+  audio_language: string;
+  output_text: string;
+  output_modes: Array<[string, string]>;
+  output_mode: string;
+  languages_text: string;
+  languages_tip: string;
+  no_language: string;
+  languages: Array<[string, boolean]>;
+  /** The config keys of the style editor, and the format the style is for. */
+  style: Record<string, unknown>;
+  output_format: string;
+  dont_ask: string;
+}
+
+/** A waiting job's question that VideoQuestions shows; any other one is the glossary review (kind "glossary_review"). */
+export function isVideoQuestion(question: { kind?: unknown } | null | undefined): boolean {
+  return question?.kind === "video_source" || question?.kind === "video_options";
 }
 
 /** A one-time download the engine asks about before it starts (engine download_confirm.rs). */
@@ -2078,6 +2484,10 @@ export interface DownloadQuestion {
   items: Array<{ label: string; size: number; source: string }>;
   total: number;
   folder: string;
+  /** The question's own buttons, instead of Download / Cancel. */
+  choices?: Array<{ id: string; label: string }>;
+  /** The text of its "Don't ask again" checkbox. */
+  remember?: string;
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */

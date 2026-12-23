@@ -426,6 +426,7 @@ class TextJobsMixin(JobHooksMixin):
                     self._apply_forced_streaming_environment()
                 if getattr(self, '_input_output_run_active', False):
                     self._apply_direct_text_runtime_environment()
+                self._apply_video_run_environment()
                 
                 # Re-export the exact live scope after the bulk environment
                 # update so every extraction/translation/multipass phase agrees.
@@ -689,6 +690,8 @@ class TextJobsMixin(JobHooksMixin):
                     # Keep going even if we can't set env for some reason
                     pass
 
+                env_updates['GLOSSARY_TARGET_LANGUAGE'] = (
+                    self._video_glossary_language(file_path) or env_updates['GLOSSARY_TARGET_LANGUAGE'])
                 config_file = CONFIG_FILE
                 if key_scope() is not None:
                     config_file = os.environ.get('CONFIG_FILE') or config_file

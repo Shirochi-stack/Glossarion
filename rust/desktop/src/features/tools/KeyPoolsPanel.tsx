@@ -55,6 +55,38 @@ const KEYLESS_PROVIDERS = new Set([
   "google-translate-free",
 ]);
 
+/** The Transcription pool's run settings: which entries transcribe and what a koboldpull/ one runs on
+ * (`transcription_core.BACKENDS`, `DEVICES`). */
+const TRANSCRIPTION_RUN = [
+  {
+    key: "video_transcribe_backend",
+    label: "Transcribe with",
+    tip:
+      "Which entries of this list transcribe: the free koboldpull/ ones on this computer, or the API ones.\n" +
+      "Ask me: asked when a video is transcribed.",
+    options: [
+      { value: "ask", label: "Ask me" },
+      { value: "local", label: "On this computer" },
+      { value: "api", label: "API keys" },
+    ],
+  },
+  {
+    key: "transcription_local_device",
+    label: "koboldpull/ transcribes on",
+    tip:
+      "The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\n" +
+      "Ask me: asked once per run, before the GPU build is downloaded.",
+    options: [
+      { value: "ask", label: "Ask me" },
+      { value: "gpu", label: "NVIDIA GPU" },
+      { value: "cpu", label: "CPU" },
+    ],
+  },
+];
+
+/** Pools whose keys the chat test cannot check (`key_pool_service.UNTESTABLE_POOLS`). */
+const UNTESTABLE_POOLS = new Set(["tts", "transcription"]);
+
 /** `authgpt2`, `authcd3` ...: numbered sign-ins never use a key string. */
 export function isKeylessProviderId(provider: string): boolean {
   const id = provider.trim().toLowerCase();
@@ -127,6 +159,7 @@ function ModelOverrideCombobox({
   return (
     <div ref={wrapRef} className="relative">
       <input
+        aria-label="Model"
         placeholder={placeholder}
         value={value}
         onFocus={() => setOpen(true)}
@@ -193,20 +226,30 @@ function ModelOverrideCombobox({
   );
 }
 
-export function KeyPoolsPanel() {
+/** The provider choice that stores no provider: the key's provider comes from its model, as in PySide6 and Flet. */
+export const AUTO_PROVIDER = "";
+export const AUTO_PROVIDER_LABEL = "Auto (from model)";
+/** key_pool_service.missing_model_error */
+export const MISSING_MODEL_ERROR = "Please enter a model name";
+
+export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string }) {
   const { api, modelItems } = useWorkspace(
     useShallow((s) => ({ api: s.api, modelItems: s.modelItems })),
   );
-  const { config, setValue } = useSettings();
+  const { config, focusKey, setValue } = useSettings();
   const [data, setData] = useState<KeyPoolsView | null>(null);
   const [providers, setProviders] = useState<ProviderManifest[]>([]);
-  const [activePoolId, setActivePoolId] = useState("multi");
+  const [activePoolId, setActivePoolId] = useState(initialPool);
+  // a button that goes to a pool's setting (Settings > Subtitles) opens that pool
+  useEffect(() => {
+    if (focusKey?.endsWith("_keys")) setActivePoolId(focusKey);
+  }, [focusKey]);
   const [formOpen, setFormOpen] = useState(false);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
 
   // Add / Edit Key form fields
-  const [provider, setProvider] = useState("literouter");
+  const [provider, setProvider] = useState(AUTO_PROVIDER);
   const [name, setName] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("");
@@ -269,14 +312,14 @@ export function KeyPoolsPanel() {
     void api.providers().then((r) => setProviders(r.providers ?? [])).catch(() => {});
   }, [api]);
 
-  const pool = data?.pools.find((p) => p.id === activePoolId) ?? data?.pools[0];
+  const pool = data?.pools.find((p) => p.id === activePoolId || p.config_key === activePoolId) ?? data?.pools[0];
   const selectedProvider = providers.find((p) => p.id === provider);
   const isKeylessProvider =
     selectedProvider?.requires_api_key === false || isKeylessProviderId(provider);
 
   const resetForm = () => {
     setEditingIndex(null);
-    setProvider("literouter");
+    setProvider(AUTO_PROVIDER);
     setName("");
     setApiKey("");
     setModel("");
@@ -294,7 +337,7 @@ export function KeyPoolsPanel() {
 
   const openEditForm = (entry: PoolKeyEntry) => {
     setEditingIndex(entry.index);
-    setProvider(entry.provider || "literouter");
+    setProvider(entry.provider || AUTO_PROVIDER);
     setName(entry.name || "");
     setApiKey("");
     setModel(entry.model || "");
@@ -324,7 +367,17 @@ export function KeyPoolsPanel() {
     if (!api || !pool) return;
     const isEdit = editingIndex !== null;
     if (!isEdit && !isKeylessProvider && !apiKey.trim()) return;
-    const label = name.trim() || `${selectedProvider?.name ?? (provider === "custom" ? "Custom" : provider)} Key`;
+    // PySide6 / Flet `missing_model_error`: every key needs its model (Auto finds the provider from it)
+    if (!model.trim()) {
+      setNotice(MISSING_MODEL_ERROR);
+      setTimeout(() => setNotice(""), 4000);
+      return;
+    }
+    const label =
+      name.trim() ||
+      (provider === AUTO_PROVIDER
+        ? "Key"
+        : `${selectedProvider?.name ?? (provider === "custom" ? "Custom" : provider)} Key`);
     const parsedTemp = temperature.trim() !== "" && Number.isFinite(Number(temperature)) ? Number(temperature) : null;
     const parsedBudget =
       thinkingBudget.trim() !== "" && Number.isFinite(Number(thinkingBudget))
@@ -434,7 +487,7 @@ export function KeyPoolsPanel() {
             <span>Multi-API Key Pools &amp; Connection Testing</span>
           </div>
           <div className="mt-0.5 text-[12px] text-muted">
-            Route keys across 9 specialized pools with cross-provider fallback, per-key cooldowns, and live completion probes.
+            Route keys across {data.pools.length} specialized pools with cross-provider fallback, per-key cooldowns, and live completion probes.
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -532,6 +585,8 @@ export function KeyPoolsPanel() {
             onClick={() => {
               setActivePoolId(p.id);
               resetForm();
+              // the free local Whisper entry is added when the pool has none
+              if (p.id === "transcription" && api) void runPoolMutation(() => api.ensureLocalTranscription());
             }}
             className={`inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
               p.id === pool.id ? "bg-accent text-white" : "bg-field text-muted hover:text-fg"
@@ -576,6 +631,23 @@ export function KeyPoolsPanel() {
           </div>
         </div>
 
+        {pool.id === "transcription" && (
+          <div className="mb-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-[12.5px] text-muted">
+            {TRANSCRIPTION_RUN.map(({ key, label, tip, options }) => (
+              <div key={key} className="flex items-center gap-2" title={tip}>
+                <span>{label}:</span>
+                <SelectDropdown
+                  label={label}
+                  value={options.find((o) => o.value === String(config[key] ?? "").trim().toLowerCase())?.value ?? "ask"}
+                  onChange={(v) => setValue(key, v)}
+                  options={options}
+                  className="w-45"
+                />
+              </div>
+            ))}
+          </div>
+        )}
+
         {formOpen && (
           <form onSubmit={(e) => void handleSave(e)} className="mb-3 space-y-2.5 rounded-[8px] border border-hairline bg-card p-3.5">
             <div className="text-[12px] font-semibold text-fg">
@@ -590,6 +662,7 @@ export function KeyPoolsPanel() {
                   onChange={setProvider}
                   className="w-full"
                   options={[
+                    { value: AUTO_PROVIDER, label: AUTO_PROVIDER_LABEL },
                     ...providers.map((p) => ({ value: p.id, label: `${p.name} (${p.id})` })),
                     { value: "custom", label: "Custom OpenAI-Compatible Endpoint…" },
                   ]}
@@ -599,7 +672,7 @@ export function KeyPoolsPanel() {
               <label className="space-y-1">
                 <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">Key Label</span>
                 <input
-                  placeholder={`e.g. ${selectedProvider?.name ?? "Custom"} Key #1`}
+                  placeholder={`e.g. ${selectedProvider?.name ?? (provider === "custom" ? "Custom" : "My")} Key #1`}
                   value={name}
                   onMouseDown={(e) => e.stopPropagation()}
                   onChange={(e) => setName(e.target.value)}
@@ -622,13 +695,13 @@ export function KeyPoolsPanel() {
               </label>
 
               <div className="space-y-1">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">Model Override (optional)</span>
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">Model</span>
                 <ModelOverrideCombobox
                   value={model}
                   onChange={setModel}
-                  placeholder={selectedProvider?.default_models?.[0] ? `e.g. ${selectedProvider.default_models[0]}` : "Optional model ID"}
+                  placeholder={selectedProvider?.default_models?.[0] ? `e.g. ${selectedProvider.default_models[0]}` : "Model ID"}
                   suggestions={modelItems
-                    .filter((m) => provider === "custom" || m.provider === provider)
+                    .filter((m) => provider === AUTO_PROVIDER || provider === "custom" || m.provider === provider)
                     .map((m) => m.id)}
                 />
               </div>
@@ -918,14 +991,16 @@ export function KeyPoolsPanel() {
                     >
                       <Pencil size={13} />
                     </button>
-                    <button
-                      type="button"
-                      disabled={testing !== null || mutating}
-                      onClick={() => void runTest(pool.id, idx)}
-                      className="rounded-[6px] border border-hairline bg-field px-2 py-1 text-[11.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
-                    >
-                      {testing === `${pool.id}:${idx}` ? "…" : "Test"}
-                    </button>
+                    {!UNTESTABLE_POOLS.has(pool.id) && (
+                      <button
+                        type="button"
+                        disabled={testing !== null || mutating}
+                        onClick={() => void runTest(pool.id, idx)}
+                        className="rounded-[6px] border border-hairline bg-field px-2 py-1 text-[11.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+                      >
+                        {testing === `${pool.id}:${idx}` ? "…" : "Test"}
+                      </button>
+                    )}
                     <Toggle
                       checked={entry.enabled}
                       disabled={mutating}

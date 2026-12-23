@@ -481,7 +481,8 @@ class JobDetailScreen(Screen):
 
         reviewable = glossary_question(snap) is not None and chat_of(snap) is None
         self.review_button.visible = reviewable
-        self.names_button.visible = (self.review_names is not None and snap.state is JobState.DONE
+        # a stopped name check has its findings so far (the review says it stopped early)
+        self.names_button.visible = (self.review_names is not None and snap.state in (JobState.DONE, JobState.CANCELLED)
                                      and bool((snap.result or {}).get("glossary_name_reviews")))
         self.question_text.value = ("Waiting for your glossary decision — review it to continue" if reviewable else
                                     "Waiting for your glossary decision — answer it in the chat") if snap.question else ""

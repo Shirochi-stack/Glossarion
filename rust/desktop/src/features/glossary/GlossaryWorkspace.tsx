@@ -3,8 +3,8 @@ import type { PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
-import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
-import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, SpellCheck, Trash2, Upload, Wand2, X } from "lucide-react";
+import { ConfirmModal, SelectDropdown, SettingControl, Toggle } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { GenderStatus, GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
@@ -19,6 +19,7 @@ import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
 import { PlaceholderTextModal } from "./PlaceholderTextModal";
 import { GenderDecisionPanel } from "./GenderDecisionPanel";
+import { CHECK_EXISTING_LABEL, useGlossaryNamesDialog } from "../glossary-names/GlossaryNameCheck";
 import { gridTemplate, resized } from "./columnWidths";
 
 const CATEGORY_PALETTE = [
@@ -84,7 +85,17 @@ export function GlossaryWorkspace() {
       setWorkspace: s.setWorkspace,
     })),
   );
-  const { config, setValue, goTo } = useSettings();
+  const { config, setValue, goTo, flat } = useSettings();
+  // the taxonomy row of the Description tracker's Custom types (its Settings control, reused in Glossary Refinement)
+  const descriptionTypesMeta = useMemo(
+    () => (flat ?? []).find((m) => m.key === "glossary_description_tracker_custom_types"),
+    [flat],
+  );
+  // ... and its Max previous descriptions (the same number control as Settings › Glossary)
+  const descriptionMaxMeta = useMemo(
+    () => (flat ?? []).find((m) => m.key === "glossary_description_tracker_max"),
+    [flat],
+  );
   const [columnWidths, setColumnWidths] = useState<(number | null)[]>([null, null, null]);
   const columnsTemplate = gridTemplate(columnWidths);
   const startColumnResize = (index: number, e: ReactPointerEvent<HTMLSpanElement>) => {
@@ -109,10 +120,22 @@ export function GlossaryWorkspace() {
   const activeBook = books.find((b) => b.path === activeBookPath || b.id === activeBookPath);
   const activeBookSource = activeBook?.source_path || activeBook?.path || undefined;
   const [relationsOpen, setRelationsOpen] = useState(false);
-  // Relations & Gender Tracker status per tracked name (lowercased raw name): "Resolve Gender…" where can_resolve.
+  // Relations & Gender Tracker status per row of a tracked name: its label stands for the gender, "Resolve Gender…" where can_resolve.
   const [genderStatuses, setGenderStatuses] = useState<Record<string, GenderStatus>>({});
   const [resolveFor, setResolveFor] = useState<string | null>(null);
   const genderBookRef = activeBookPath;
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const showGlossaryNames = useGlossaryNamesDialog((s) => s.show);
+  const toolsBtnRef = useRef<HTMLButtonElement>(null);
+  const toolsMenuRef = useRef<HTMLDivElement>(null);
+  const [toolsMenuPos, setToolsMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const diffTrackingEnabled = Boolean(config.glossary_diff_tracking ?? false);
+  const [gPromptDraft, setGPromptDraft] = useState("");
+  const [savingGProfile, setSavingGProfile] = useState(false);
+  const [creatingGProfile, setCreatingGProfile] = useState(false);
+  const [newGProfileName, setNewGProfileName] = useState("");
+  const [gProfileSavedFlash, setGProfileSavedFlash] = useState(false);
+  const [data, setData] = useState<GlossaryData | null>(null);
   useEffect(() => {
     if (!api || !genderBookRef || typeof api.genderStatuses !== "function") {
       setGenderStatuses({});
@@ -126,18 +149,7 @@ export function GlossaryWorkspace() {
     return () => {
       live = false;
     };
-  }, [api, genderBookRef, relationsOpen, resolveFor]);
-  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
-  const toolsBtnRef = useRef<HTMLButtonElement>(null);
-  const toolsMenuRef = useRef<HTMLDivElement>(null);
-  const [toolsMenuPos, setToolsMenuPos] = useState<{ left: number; top: number } | null>(null);
-  const diffTrackingEnabled = Boolean(config.glossary_diff_tracking ?? false);
-  const [gPromptDraft, setGPromptDraft] = useState("");
-  const [savingGProfile, setSavingGProfile] = useState(false);
-  const [creatingGProfile, setCreatingGProfile] = useState(false);
-  const [newGProfileName, setNewGProfileName] = useState("");
-  const [gProfileSavedFlash, setGProfileSavedFlash] = useState(false);
-  const [data, setData] = useState<GlossaryData | null>(null);
+  }, [api, genderBookRef, relationsOpen, resolveFor, data]);
   const [query, setQuery] = useState("");
   const [catFilter, setCatFilter] = useState("All");
   const [selectedRef, setSelectedRef] = useState<string | number | null>(null);
@@ -145,6 +157,7 @@ export function GlossaryWorkspace() {
   const [draftTranslation, setDraftTranslation] = useState("");
   const [draftCategory, setDraftCategory] = useState("");
   const [draftNote, setDraftNote] = useState("");
+  const [draftGender, setDraftGender] = useState("");
   const [draftExtra, setDraftExtra] = useState<Record<string, string>>({});
   const [savingDraft, setSavingDraft] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
@@ -315,21 +328,24 @@ export function GlossaryWorkspace() {
   // Custom Glossary Fields besides description, one field each in the inspector.
   const customColumns = useMemo(() => customColumnNames(data?.custom_fields), [data?.custom_fields]);
   const selectedExtraKey = JSON.stringify(selected?.extra ?? {});
+  const genderStatus = selected ? genderStatuses[String(selected.ref)] : undefined;
 
   useEffect(() => {
     if (!selected) return;
     setDraftTranslation(selected.translation ?? "");
     setDraftCategory(selected.category ?? "");
     setDraftNote(selected.note ?? "");
+    setDraftGender(selected.gender ?? "");
     setDraftExtra(extraDraft(customColumns, selected.extra));
     setSavedFlash(false);
-  }, [selected?.ref, selected?.translation, selected?.category, selected?.note, selectedExtraKey, customColumns]);
+  }, [selected?.ref, selected?.translation, selected?.category, selected?.note, selected?.gender, selectedExtraKey, customColumns]);
 
   const draftDirty =
     !!selected &&
     (draftTranslation !== (selected.translation ?? "") ||
       draftCategory !== (selected.category ?? "") ||
       draftNote !== (selected.note ?? "") ||
+      draftGender !== (selected.gender ?? "") ||
       extraDirty(draftExtra, selected.extra));
 
   const treeFontPx = glossaryTreeFontPx(config.glossary_editor_tree_font_size);
@@ -365,6 +381,8 @@ export function GlossaryWorkspace() {
         translation: draftTranslation,
         category: draftCategory,
         note: draftNote,
+        // only when typed: a gender written here is kept by the tracker as the user's decision
+        ...(draftGender !== (selected.gender ?? "") ? { gender: draftGender.trim() } : {}),
         ...(customColumns.length || Object.keys(selected.extra ?? {}).length
           ? { extra: extraToSave(draftExtra, selected.extra) }
           : {}),
@@ -769,6 +787,17 @@ export function GlossaryWorkspace() {
                 <Archive size={13} className="text-accent" />
                 <span>Glossary Files…</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  showGlossaryNames();
+                }}
+                className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+              >
+                <SpellCheck size={13} className="text-accent" />
+                <span>{CHECK_EXISTING_LABEL}</span>
+              </button>
             </div>,
             document.body,
           )}
@@ -974,8 +1003,10 @@ export function GlossaryWorkspace() {
                     </span>
                   )}
                 </div>
-                {selected.gender && <div className="text-[11.5px] text-muted">Gender: {selected.gender}</div>}
-                {genderStatuses[selected.source.trim().toLowerCase()]?.can_resolve && resolveFor !== selected.source && (
+                {(genderStatus?.label || selected.gender) && (
+                  <div className="text-[11.5px] text-muted">Gender: {genderStatus?.label || selected.gender}</div>
+                )}
+                {genderStatus?.can_resolve && resolveFor !== selected.source && (
                   <button
                     type="button"
                     onClick={() => setResolveFor(selected.source)}
@@ -1051,6 +1082,17 @@ export function GlossaryWorkspace() {
                 />
               </label>
 
+              {(selected.gender || genderStatus) && (
+                <label className="block text-[12px] font-medium text-muted">
+                  Gender
+                  <input
+                    value={draftGender}
+                    onChange={(e) => setDraftGender(e.target.value)}
+                    className="mt-1.5 h-8 w-full rounded-[7px] border border-hairline bg-field px-2.5 text-[13px] text-fg outline-none focus:border-accent"
+                  />
+                </label>
+              )}
+
               {customColumns.map((column) => (
                 <label key={column} className="block text-[12px] font-medium text-muted">
                   {column}
@@ -1081,6 +1123,7 @@ export function GlossaryWorkspace() {
                       setDraftTranslation(selected.translation ?? "");
                       setDraftCategory(selected.category ?? "");
                       setDraftNote(selected.note ?? "");
+                      setDraftGender(selected.gender ?? "");
                       setDraftExtra(extraDraft(customColumns, selected.extra));
                     }}
                     className="rounded-[7px] border border-hairline px-2.5 py-1.5 text-[12px] text-muted hover:text-fg"
@@ -1191,7 +1234,7 @@ export function GlossaryWorkspace() {
             <RotateCcw size={12} /> Reset Glossary
           </button>
           <button
-            disabled={!data?.duplicates}
+            disabled={!data?.rows.length}
             onClick={() => void handleDeduplicate()}
             className="rounded-[7px] border border-hairline bg-card px-3 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
           >
@@ -1549,6 +1592,56 @@ export function GlossaryWorkspace() {
                 label="Wait for Full Extraction"
                 onChange={(v) => setValue("glossary_refinement_wait_for_completion", v)}
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-fg">Description tracker</div>
+                <div className="text-[11.5px] text-muted">
+                  Keep the descriptions dedup, merges and refinement replaced; refinement and Generate profile get them. Uses more tokens.
+                </div>
+              </div>
+              <Toggle
+                checked={!!config.glossary_description_tracker}
+                label="Description tracker"
+                onChange={(v) => setValue("glossary_description_tracker", v)}
+              />
+            </div>
+            <div className={`space-y-1.5 ${config.glossary_description_tracker ? "" : "pointer-events-none opacity-50"}`}
+              aria-disabled={config.glossary_description_tracker ? undefined : true} data-testid="description-tracker-types">
+              <div className="text-[12px] font-medium text-muted">Description tracker entry types</div>
+              <SelectDropdown
+                label="Description tracker entry types"
+                value={String(config.glossary_description_tracker_mode || "characters")}
+                onChange={(v) => setValue("glossary_description_tracker_mode", v)}
+                options={[
+                  { value: "characters", label: "Characters" },
+                  { value: "all", label: "All" },
+                  { value: "custom", label: "Custom" },
+                ]}
+              />
+              {/* the Custom types: the same control Settings › Glossary gives this key (taxonomy "tags") */}
+              {config.glossary_description_tracker_mode === "custom" && descriptionTypesMeta && (
+                <SettingControl
+                  meta={descriptionTypesMeta}
+                  value={config.glossary_description_tracker_custom_types}
+                  onChange={(v) => setValue("glossary_description_tracker_custom_types", v)}
+                  locked={!config.glossary_description_tracker}
+                />
+              )}
+              {/* how many of the kept descriptions refinement and Generate profile get (the newest; -1 = all) */}
+              {descriptionMaxMeta && (
+                <div className="flex items-center justify-between gap-3" data-testid="description-tracker-max"
+                  title={descriptionMaxMeta.tooltip}>
+                  <div className="text-[12px] font-medium text-muted">{descriptionMaxMeta.label}</div>
+                  <SettingControl
+                    meta={descriptionMaxMeta}
+                    value={config.glossary_description_tracker_max ?? descriptionMaxMeta.default ?? 3}
+                    onChange={(v) => setValue("glossary_description_tracker_max", v)}
+                    locked={!config.glossary_description_tracker}
+                  />
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">

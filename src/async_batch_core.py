@@ -111,6 +111,16 @@ except ImportError:
 #: The desktop logger name is kept: the log file's format prints ``%(name)s``.
 logger = logging.getLogger("async_api_processor")
 
+def _read_glossary_text(path):
+    """A glossary file as the translation request sends it: JSON re-indented, any other format as it is."""
+    with open(path, 'r', encoding='utf-8') as f:
+        text = f.read()
+    try:
+        return json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+    except ValueError:
+        return text
+
+
 class AsyncAPIStatus(Enum):
     """Status states for async API jobs"""
     PENDING = "pending"
@@ -1251,7 +1261,10 @@ class AsyncAPIProcessor:
             if model.lower().startswith('authgpt/'):
                 try:
                     from authgpt_auth import get_default_store
-                    token = get_default_store().get_valid_access_token(auto_login=True)
+                    from oauth_session import sign_in_scope
+                    # Stop flags left by an earlier translation run do not concern this window
+                    with sign_in_scope(should_stop=self.stop_flag.is_set):
+                        token = get_default_store().get_valid_access_token(auto_login=True)
                     if token:
                         return token
                 except Exception as e:
@@ -2202,11 +2215,7 @@ class AsyncBatchJobMixin:
                     logger.info(f"Loading glossary from: {glossary_path}")
                     
                     if os.path.exists(glossary_path):
-                        with open(glossary_path, 'r', encoding='utf-8') as f:
-                            glossary_data = json.load(f)
-                        
-                        # Format glossary same way as in translation
-                        #glossary_text = self._format_glossary_for_prompt(glossary_data)
+                        glossary_text = _read_glossary_text(glossary_path)
                         
                         # Add append prompt if available
                         append_prompt = self.gui.append_glossary_prompt if hasattr(self.gui, 'append_glossary_prompt') else ''
@@ -3481,15 +3490,10 @@ class AsyncBatchJobMixin:
         
         # Add glossary if enabled
         if (env_vars.get('MANUAL_GLOSSARY') and 
-            env_vars.get('APPEND_GLOSSARY') == '1' and 
-            env_vars.get('DISABLE_GLOSSARY_TRANSLATION') != '1'):
+            env_vars.get('APPEND_GLOSSARY') == '1'):
             try:
                 glossary_path = env_vars['MANUAL_GLOSSARY']
-                with open(glossary_path, 'r', encoding='utf-8') as f:
-                    glossary_data = json.load(f)
-                
-                # TRUE BRUTE FORCE: Just dump the entire JSON
-                glossary_text = json.dumps(glossary_data, ensure_ascii=False, indent=2)
+                glossary_text = _read_glossary_text(glossary_path)
                 original_glossary_text = glossary_text  # Store for compression stats
                 
                 # Apply glossary compression if enabled
@@ -3555,8 +3559,6 @@ class AsyncBatchJobMixin:
                         
             except FileNotFoundError:
                 print(f"Glossary file not found: {env_vars.get('MANUAL_GLOSSARY')}")
-            except json.JSONDecodeError:
-                print(f"Invalid JSON in glossary file")
             except Exception as e:
                 print(f"Failed to load glossary: {e}")
         else:
@@ -3565,8 +3567,6 @@ class AsyncBatchJobMixin:
                 logger.info("No glossary path specified")
             elif env_vars.get('APPEND_GLOSSARY') != '1':
                 logger.info("Glossary append is disabled")
-            elif env_vars.get('DISABLE_GLOSSARY_TRANSLATION') == '1':
-                logger.info("Glossary translation is disabled")
         
         messages.append({
             'role': 'system',

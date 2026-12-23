@@ -1,4 +1,4 @@
-# Glossarion Base (src/translator_Base.spec, .github/workflows/build-windows-base.yml): requirements.txt
+# The PySide6 base: the Windows folder build (src/translatoronefileoff.spec, .github/workflows/build-windows-base.yml): requirements.txt
 # without what the runtime packages bring (runtime_packages: manga = onnxruntime, OpenCV, RapidOCR;
 # pytorch / gpu = PyTorch; qa_truncation = sentence-transformers, scikit-learn, deep-translator).
 # The spec excludes them anyway; leaving them out keeps the build fast and the base pins clean.

@@ -21,7 +21,11 @@ export interface SetupInfo {
   uninstall_folder: string | null;
   test_source: boolean;
   windows: boolean;
+  /** the system Setup runs on: shortcut choices and folder words differ */
+  os: Os;
 }
+
+export type Os = "windows" | "macos" | "linux";
 
 export interface AppChoice {
   id: AppId;
@@ -51,6 +55,8 @@ export interface PackageChoice {
   items: { name: string; size: number }[];
   installed: boolean;
   note: string;
+  /** Another build of that package (`gpu` of `pytorch`): one entry with a CPU / GPU choice. */
+  variant_of?: string;
 }
 
 export interface PackageList {

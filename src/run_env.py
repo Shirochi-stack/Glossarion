@@ -1480,6 +1480,10 @@ class RunEnvMixin:
             'GLOSSARY_REFINEMENT_SKIP_DEDUPE': '1' if self.config.get('glossary_refinement_skip_dedupe', False) else '0',
             'GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION': '1' if self.config.get('glossary_refinement_wait_for_completion', False) else '0',
             'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0',
+            'GLOSSARY_DESCRIPTION_TRACKER': '1' if self.config.get('glossary_description_tracker', False) else '0',
+            'GLOSSARY_DESCRIPTION_TRACKER_MODE': self.config.get('glossary_description_tracker_mode', 'characters'),
+            'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(self.config.get('glossary_description_tracker_custom_types', []) or []),
+            'GLOSSARY_DESCRIPTION_TRACKER_MAX': str(self.config.get('glossary_description_tracker_max', 3)),
             'APPEND_GLOSSARY_PROMPT': self.append_glossary_prompt if hasattr(self, 'append_glossary_prompt') and self.append_glossary_prompt else '- Follow this reference glossary for consistent translation (Do not output any raw entries):\n',
             'GLOSSARY_TRANSLATION_PROMPT': self.glossary_translation_prompt if hasattr(self, 'glossary_translation_prompt') else '',
             'GLOSSARY_FORMAT_INSTRUCTIONS': self.glossary_format_instructions if hasattr(self, 'glossary_format_instructions') else '',
@@ -1530,6 +1534,8 @@ class RunEnvMixin:
             'REFINEMENT_FULL_WITH_RAW_RAW_ROLE': str(getattr(self, 'refinement_full_with_raw_raw_role_var', self.config.get('refinement_full_with_raw_raw_role', 'assistant')) or 'assistant').strip().lower(),
             'REFINEMENT_FULL_WITH_RAW_RAW_HEADER': _explicit_blank_prompt_value('refinement_full_with_raw_raw_header', 'refinement_full_with_raw_raw_header', 'default_refinement_full_with_raw_raw_header'),
             'REFINEMENT_FULL_WITH_RAW_RAW_FOOTER': _explicit_blank_prompt_value('refinement_full_with_raw_raw_footer', 'refinement_full_with_raw_raw_footer', 'default_refinement_full_with_raw_raw_footer'),
+            'REFINEMENT_ENHANCED_SYSTEM_PROMPT': _explicit_blank_prompt_value('refinement_enhanced_system_prompt', 'refinement_enhanced_system_prompt', 'default_refinement_enhanced_system_prompt'),
+            'REFINEMENT_ENHANCED_USER_PREFIX': _explicit_blank_prompt_value('refinement_enhanced_user_prefix', 'refinement_enhanced_user_prefix', 'default_refinement_enhanced_user_prefix'),
             'REFINEMENT_FAILED_SYSTEM_PROMPT': getattr(self, 'refinement_failed_system_prompt', None) or self.config.get('refinement_failed_system_prompt') or getattr(self, 'default_refinement_failed_system_prompt', ''),
             'REFINEMENT_FAILED_USER_PROMPT': getattr(self, 'refinement_failed_user_prompt', self.config.get('refinement_failed_user_prompt', getattr(self, 'default_refinement_failed_user_prompt', ''))),
             'REFINEMENT_PARTIAL_SYSTEM_PROMPT': getattr(self, 'refinement_partial_system_prompt', None) or self.config.get('refinement_partial_system_prompt') or getattr(self, 'default_refinement_partial_system_prompt', ''),
@@ -1669,10 +1675,9 @@ class RunEnvMixin:
             'EMERGENCY_GLOSSARY_COMPLIANCE_CUSTOM_TYPES': json.dumps(getattr(self, 'emergency_glossary_compliance_custom_types_var', [])),
             'EMERGENCY_GLOSSARY_COMPLIANCE_MIN_CHARS': str(getattr(self, 'emergency_glossary_compliance_min_chars_var', 3)),
             'GLOSSARY_NAME_CHECK': "1" if (getattr(self, 'glossary_name_check_var', False) and auto_glossary_mode != 'no_glossary') else "0",
-            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'auto')),
+            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'review')),
             'GLOSSARY_NAME_CHECK_MIN_CHARS': str(getattr(self, 'glossary_name_check_min_chars_var', 2)),
             'GLOSSARY_NAME_CHECK_AUTOFIX_LEVEL': str(getattr(self, 'glossary_name_check_autofix_level_var', 1)),
-            'GLOSSARY_NAME_CHECK_USE_NER': "1" if getattr(self, 'glossary_name_check_use_ner_var', True) else "0",
             'GLOSSARY_NAME_CHECK_MATCH_NUMBERS': "1" if getattr(self, 'glossary_name_check_match_numbers_var', True) else "0",
             'GLOSSARY_NAME_CHECK_PLURAL_EXCLUSION': "1" if getattr(self, 'glossary_name_check_plural_exclusion_var', True) else "0",
             'GLOSSARY_NAME_CHECK_TENSE_EXCLUSION': "1" if getattr(self, 'glossary_name_check_tense_exclusion_var', False) else "0",
@@ -1938,6 +1943,10 @@ class RunEnvMixin:
             ('GLOSSARY_REFINEMENT_SKIP_DEDUPE', '1' if self.config.get('glossary_refinement_skip_dedupe', False) else '0'),
             ('GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION', '1' if self.config.get('glossary_refinement_wait_for_completion', False) else '0'),
             ('GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE', '1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0'),
+            ('GLOSSARY_DESCRIPTION_TRACKER', '1' if self.config.get('glossary_description_tracker', False) else '0'),
+            ('GLOSSARY_DESCRIPTION_TRACKER_MODE', self.config.get('glossary_description_tracker_mode', 'characters')),
+            ('GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES', ','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])),
+            ('GLOSSARY_DESCRIPTION_TRACKER_MAX', str(self.config.get('glossary_description_tracker_max', 3))),
             ('APPEND_GLOSSARY_PROMPT', self.config.get('append_glossary_prompt', '') or '- Follow this reference glossary for consistent translation (Do not output any raw entries):\n'),
             ('APPEND_GLOSSARY', '0' if self.config.get('auto_glossary_mode', 'off') == 'no_glossary' else ('1' if self.config.get('append_glossary') else '0')),
             ('ADD_ADDITIONAL_GLOSSARY', '1' if self.config.get('add_additional_glossary') else '0'),
@@ -2386,6 +2395,10 @@ class RunEnvMixin:
                 ('GLOSSARY_REFINEMENT_SKIP_DEDUPE', '1' if self.config.get('glossary_refinement_skip_dedupe', False) else '0'),
                 ('GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION', '1' if self.config.get('glossary_refinement_wait_for_completion', False) else '0'),
                 ('GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE', '1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0'),
+                ('GLOSSARY_DESCRIPTION_TRACKER', '1' if self.config.get('glossary_description_tracker', False) else '0'),
+                ('GLOSSARY_DESCRIPTION_TRACKER_MODE', self.config.get('glossary_description_tracker_mode', 'characters')),
+                ('GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES', ','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])),
+                ('GLOSSARY_DESCRIPTION_TRACKER_MAX', str(self.config.get('glossary_description_tracker_max', 3))),
                 ('GLOSSARY_DISABLE_HONORIFICS_FILTER', '1' if self.config.get('glossary_disable_honorifics_filter', False) else '0'),
                 ('GLOSSARY_STRIP_HONORIFICS', '1' if self.config.get('strip_honorifics', False) else '0'),
                 ('GLOSSARY_FUZZY_THRESHOLD', str(self.config.get('glossary_fuzzy_threshold', 0.90))),
@@ -2752,6 +2765,8 @@ class RunEnvMixin:
                 ('REFINEMENT_FULL_WITH_RAW_RAW_ROLE', str(getattr(self, 'refinement_full_with_raw_raw_role_var', self.config.get('refinement_full_with_raw_raw_role', 'assistant')) or 'assistant').strip().lower()),
                 ('REFINEMENT_FULL_WITH_RAW_RAW_HEADER', _explicit_blank_prompt_value('refinement_full_with_raw_raw_header', 'refinement_full_with_raw_raw_header', 'default_refinement_full_with_raw_raw_header')),
                 ('REFINEMENT_FULL_WITH_RAW_RAW_FOOTER', _explicit_blank_prompt_value('refinement_full_with_raw_raw_footer', 'refinement_full_with_raw_raw_footer', 'default_refinement_full_with_raw_raw_footer')),
+                ('REFINEMENT_ENHANCED_SYSTEM_PROMPT', _explicit_blank_prompt_value('refinement_enhanced_system_prompt', 'refinement_enhanced_system_prompt', 'default_refinement_enhanced_system_prompt')),
+                ('REFINEMENT_ENHANCED_USER_PREFIX', _explicit_blank_prompt_value('refinement_enhanced_user_prefix', 'refinement_enhanced_user_prefix', 'default_refinement_enhanced_user_prefix')),
                 ('REFINEMENT_FAILED_SYSTEM_PROMPT', getattr(self, 'refinement_failed_system_prompt', None) or self.config.get('refinement_failed_system_prompt') or getattr(self, 'default_refinement_failed_system_prompt', '')),
                 ('REFINEMENT_FAILED_USER_PROMPT', getattr(self, 'refinement_failed_user_prompt', self.config.get('refinement_failed_user_prompt', getattr(self, 'default_refinement_failed_user_prompt', '')))),
                 ('REFINEMENT_PARTIAL_SYSTEM_PROMPT', getattr(self, 'refinement_partial_system_prompt', None) or self.config.get('refinement_partial_system_prompt') or getattr(self, 'default_refinement_partial_system_prompt', '')),
@@ -3339,7 +3354,7 @@ class RunEnvMixin:
             "Translate these chapter titles to {target_lang}.\n"
             "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
             "- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n"
-            "- Preserve the chapter number format exactly as shown.\n"
+            "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
             "Return ONLY a JSON object with chapter numbers as keys.\n"
             "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"
         ).replace('{target_lang}', output_lang)

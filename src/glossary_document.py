@@ -68,6 +68,7 @@ from glossary_files import (
     AUTO_BACKUP, BACKUP_KINDS, MANUAL_BACKUP, backup_kind, create_glossary_backup, parse_backup_name,
 )
 from glossary_usage import (
+    split_head_desc,
     build_prepared_output_index,
     entry_matches_output_index,
     html_to_text,
@@ -257,6 +258,32 @@ DEFAULT_ENTRY_TYPES = {
     'locations': {'enabled': True, 'has_gender': False},
     'nicknames': {'enabled': True, 'has_gender': True},
 }
+
+
+def entry_type_key(kind, entry_types):
+    """The key of ``entry_types`` that glossary type ``kind`` names (case-insensitive; ``terms`` also matches the
+    entry type ``term`` and the other way round), or None."""
+    folded = {str(k).strip().lower(): k for k in entry_types or ()}
+    kind = str(kind or '').strip().lower()
+    for candidate in (kind, kind[:-1] if kind.endswith('s') else kind + 's'):
+        if candidate in folded:
+            return folded[candidate]
+    return None
+
+
+def entry_type_has_gender(kind, entry_types=None):
+    """True when glossary entry type ``kind`` has "Include gender field" on in the glossary's entry-type
+    configuration (``entry_types``; None = :data:`DEFAULT_ENTRY_TYPES`: character, titles and nicknames; terms,
+    surnames and locations are not; a type you added counts as you set it). A type the configuration does not list
+    is a character only when it is ``character``; no type at all is ``character``. The "Characters" choice of the
+    Auto Expand Profiles and Description tracker entry-type filters."""
+    if entry_types is None:
+        entry_types = DEFAULT_ENTRY_TYPES
+    kind = str(kind or '').strip().lower() or 'character'
+    key = entry_type_key(kind, entry_types)
+    if key is None:
+        key = 'character' if kind.rstrip('s') == 'character' else kind
+    return editor_entry_has_gender({'type': key}, entry_types)
 
 
 def normalize_legacy_entry_types(custom_entry_types):
@@ -745,23 +772,7 @@ def parse_token_glossary(lines, custom_glossary_fields=(), custom_entry_types=No
     def _parse_token_entry_line(line):
         body = line[2:].strip()
 
-        def _split_head_desc(text):
-            paren_depth = 0
-            bracket_depth = 0
-            for idx, ch in enumerate(text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    return text[:idx].rstrip(), text[idx + 1:].strip()
-            return text, ""
-
-        head, desc = _split_head_desc(body)
+        head, desc = split_head_desc(body)
 
         extra_values = {}
 
@@ -2221,10 +2232,10 @@ def _records_dedup_pass(remove):
     import functools
 
     @functools.wraps(remove)
-    def wrapper(data, glossary_path, gender_tracker, disable_honorifics_filter):
+    def wrapper(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=None):
         import glossary_history
         before = glossary_history.dedup_snapshot(glossary_path, data)
-        result = remove(data, glossary_path, gender_tracker, disable_honorifics_filter)
+        result = remove(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=settings)
         if before is not None:
             glossary_history.record_dedup(glossary_path, before, result, operation="dedup_editor",
                                           context="Glossary Editor – Remove Duplicates")
@@ -2233,12 +2244,13 @@ def _records_dedup_pass(remove):
 
 
 @_records_dedup_pass
-def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honorifics_filter):
+def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=None):
     """Remove Duplicates with the Balanced/Full extractor's dedup engine (skip_duplicate_entries).
 
     Sets GLOSSARY_DISABLE_HONORIFICS_FILTER like the desktop editor. Raises ImportError when
     the extractor is unavailable (callers fall back to
-    :func:`remove_duplicate_entries_fallback`).
+    :func:`remove_duplicate_entries_fallback`). ``settings``: the config the Description tracker reads (its
+    toggle and entry types; None = os.environ), so the descriptions it drops are kept.
     """
     from extract_glossary_from_epub import skip_duplicate_entries, remove_honorifics
 
@@ -2249,6 +2261,7 @@ def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honori
         data,
         glossary_path=glossary_path,
         gender_tracker=gender_tracker,
+        description_settings=settings,
     )
 
 
@@ -4185,6 +4198,7 @@ class GlossaryDocument:
                 self.path,
                 getattr(self, 'current_gender_tracker_data', None),
                 self.config.get('glossary_disable_honorifics_filter', False),
+                settings=self.config,
             )
             duplicates_removed = original_count - len(self.current_glossary_data)
             if duplicates_removed > 0:

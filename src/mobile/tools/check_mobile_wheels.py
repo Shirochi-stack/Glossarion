@@ -1221,10 +1221,15 @@ def load_wheelhouse_manifest(path) -> WheelhouseManifest:
         recipe = entry.get("recipe", "")
         if not isinstance(recipe, str):
             raise ManifestError(f"{where}: recipe must be a string")
+        tag = entry.get("tag", "")   # a C library's wheel (flet-libffmpeg) is py3-none, not cp313-cp313
+        if tag not in ("", "py3-none"):
+            raise ManifestError(f"{where}: tag must be \"py3-none\" or left out (got {tag!r})")
         sdist_url = entry.get("sdist_url", "")
         if not isinstance(sdist_url, str) or (sdist_url and not re.fullmatch(
-                r"https://files\.pythonhosted\.org/packages/[0-9a-f/]+/[A-Za-z0-9_.-]+\.tar\.gz", sdist_url)):
-            raise ManifestError(f"{where}: sdist_url must be a files.pythonhosted.org .tar.gz URL")
+                r"https://files\.pythonhosted\.org/packages/[0-9a-f/]+/[A-Za-z0-9_.-]+\.tar\.gz"
+                r"|https://ffmpeg\.org/releases/ffmpeg-" + re.escape(version) + r"\.tar\.xz", sdist_url)):
+            raise ManifestError(f"{where}: sdist_url must be a files.pythonhosted.org .tar.gz URL (or FFmpeg's "
+                                f"release of that version)")
         retag_table = entry.get("retag", {})
         if not isinstance(retag_table, dict):
             raise ManifestError(f"{where}: retag must be a table of target = {{ url, sha256 }}")
@@ -1245,7 +1250,7 @@ def load_wheelhouse_manifest(path) -> WheelhouseManifest:
             retag.append((target, url, sha))
         seen.add(canonical(name))
         wheels.append(PromisedWheel(canonical(name), version, recipe, sdist, tuple(targets), tuple(reqs),
-                                    by_platform, sdist_url, tuple(retag)))
+                                    by_platform, sdist_url, tuple(retag), py_abi=tag))
     if not wheels:
         raise ManifestError(f"{path}: no [[wheel]] entries")
     return WheelhouseManifest(path, build_tag, wheels, data, load_index_holds(path.parent / INDEX_HOLDS_NAME,
@@ -1807,6 +1812,9 @@ def run_check(project: Project, fetcher: Fetcher, transitive: bool = True, host:
         fetcher.prefetch(fetcher.files, [r.key for r in res.direct if r.key not in local])
         for r in res.direct:
             if r.key in local:
+                continue
+            if r.key.startswith("flet-lib"):   # a C library for phones only: no computer installs it
+                res.host[r.key] = {ht.key: ("n/a (phones only)", "") for ht in HOST_TARGETS}
                 continue
             res.host[r.key] = {}
             pypi_files = [f for f in fetcher.files(r.key) if f.source == "pypi"]

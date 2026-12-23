@@ -9,8 +9,9 @@
 
 use crate::config::ConfigStore;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use unicode_normalization::UnicodeNormalization;
 
 // ─── Entry types ────────────────────────────────────────────────────────────────────────────────
 
@@ -207,18 +208,35 @@ pub fn is_known_non_cjk_language(lang: &str) -> bool {
     KNOWN.contains(&l.as_str())
 }
 
-/// Whether a text sample is mostly CJK (Hangul / Han / Kana) among its letters.
-pub fn sample_is_cjk(sample: &str) -> bool {
-    let mut cjk = 0usize;
-    let mut other = 0usize;
-    for ch in sample.chars() {
-        if is_cjk_char(ch) {
-            cjk += 1;
-        } else if ch.is_alphabetic() {
-            other += 1;
+/// `_detect_dominant_script_glossary` + `_glossary_script_is_cjk`: hanzi, kana or hangul is the most
+/// used script of the first `max_chars` characters.
+pub fn sample_is_cjk(sample: &str, max_chars: usize) -> bool {
+    let (mut han, mut kana, mut hangul, mut cyrillic, mut arabic, mut latin) = (0usize, 0, 0, 0, 0, 0);
+    for ch in sample.chars().take(max_chars) {
+        match ch as u32 {
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF => han += 1,
+            0x3040..=0x30FF => kana += 1,
+            0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => hangul += 1,
+            0x0400..=0x052F => cyrillic += 1,
+            0x0600..=0x06FF | 0x0750..=0x077F => arabic += 1,
+            0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F => latin += 1,
+            _ => {}
         }
     }
-    cjk > 0 && cjk >= other
+    let cjk = han.max(kana).max(hangul);
+    cjk > 0 && cjk >= cyrillic.max(arabic).max(latin)
+}
+
+/// `_is_cjk_source_detected` by the first 50 raw names.
+pub fn names_are_cjk<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+    sample_is_cjk(&names.take(50).collect::<Vec<_>>().join(" "), 10_000)
+}
+
+/// `_glossary_cjk_filter_active`: "Filter CJK script entries" is on and the output language is a
+/// known non-CJK one.
+pub fn cjk_filter_active(cfg: &ConfigStore) -> bool {
+    cfg.get_bool_any(&["glossary_cjk_script_filter"], false)
+        && is_known_non_cjk_language(&cfg.get_str("output_language").unwrap_or_else(|| "English".into()))
 }
 
 /// "Filter CJK script entries": the reason an entry is rejected, or None to keep it.
@@ -339,6 +357,7 @@ impl DuplicateConfig {
         if a.is_empty() || b.is_empty() {
             return 0.0;
         }
+        let (a, b) = (&a.nfc().collect::<String>(), &b.nfc().collect::<String>());
         let al = a.to_lowercase();
         let bl = b.to_lowercase();
         if al == bl {
@@ -358,31 +377,78 @@ impl DuplicateConfig {
     }
 }
 
-fn lcs_len(a: &[char], b: &[char]) -> usize {
-    if a.is_empty() || b.is_empty() {
-        return 0;
+/// A string to compare with many others: bit-parallel LCS (Hyyrö) while it has at most 64 characters.
+pub(crate) struct CharPattern {
+    chars: Vec<char>,
+    /// Open addressing, at most half full: a character and the positions it is at.
+    bits: Option<Box<[(u32, u64); 128]>>,
+}
+
+impl CharPattern {
+    pub(crate) fn new(chars: &[char]) -> Self {
+        let bits = (chars.len() <= 64).then(|| {
+            let mut table = Box::new([(u32::MAX, 0u64); 128]);
+            for (i, c) in chars.iter().enumerate() {
+                let at = Self::slot(&table, *c as u32);
+                table[at].0 = *c as u32;
+                table[at].1 |= 1 << i;
+            }
+            table
+        });
+        Self { chars: chars.to_vec(), bits }
     }
+
+    fn slot(table: &[(u32, u64); 128], c: u32) -> usize {
+        let mut at = (c.wrapping_mul(0x9E37_79B1) >> 25) as usize;
+        while table[at].0 != c && table[at].0 != u32::MAX {
+            at = (at + 1) & 127;
+        }
+        at
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    /// The length of the longest common subsequence.
+    pub(crate) fn lcs(&self, other: &[char]) -> usize {
+        let Some(table) = &self.bits else {
+            return if other.len() <= 64 { CharPattern::new(other).lcs(&self.chars) } else { lcs_len(&self.chars, other) };
+        };
+        let mut s = u64::MAX;
+        for c in other {
+            let u = s & table[Self::slot(table, *c as u32)].1;
+            s = s.wrapping_add(u) | (s - u);
+        }
+        (!s).count_ones() as usize
+    }
+}
+
+fn lcs_len(a: &[char], b: &[char]) -> usize {
     let mut prev = vec![0usize; b.len() + 1];
     let mut cur = vec![0usize; b.len() + 1];
     for &ca in a {
         for (j, &cb) in b.iter().enumerate() {
-            cur[j + 1] = if ca == cb {
-                prev[j] + 1
-            } else {
-                prev[j + 1].max(cur[j])
-            };
+            cur[j + 1] = if ca == cb { prev[j] + 1 } else { prev[j + 1].max(cur[j]) };
         }
         std::mem::swap(&mut prev, &mut cur);
     }
     prev[b.len()]
 }
 
-fn ratio_chars(a: &[char], b: &[char]) -> f64 {
-    let total = a.len() + b.len();
+/// RapidFuzz's Indel similarity for two strings of together `total` characters, as a fraction and as
+/// the percentage `fuzz.ratio` returns (computed in its order, so that equal scores stay equal).
+pub(crate) fn percent(lcs: usize, total: usize) -> (f64, f64) {
     if total == 0 {
-        return 1.0;
+        return (1.0, 100.0);
     }
-    2.0 * lcs_len(a, b) as f64 / total as f64
+    let fraction = 1.0 - (total - 2 * lcs) as f64 / total as f64;
+    (fraction, fraction * 100.0)
+}
+
+/// `fuzz.ratio` / 100.
+pub(crate) fn ratio_chars(a: &[char], b: &[char]) -> f64 {
+    percent(CharPattern::new(a).lcs(b), a.len() + b.len()).1 / 100.0
 }
 
 /// RapidFuzz `fuzz.ratio` / 100 (normalized Indel similarity).
@@ -392,63 +458,70 @@ pub fn fuzz_ratio(a: &str, b: &str) -> f64 {
     ratio_chars(&a, &b)
 }
 
+/// The words of a string in order, joined with one space.
+pub(crate) fn sorted_words(s: &str) -> String {
+    let mut words: Vec<&str> = s.split(crate::py_text::is_space).filter(|w| !w.is_empty()).collect();
+    words.sort_unstable();
+    words.join(" ")
+}
+
 /// RapidFuzz `fuzz.token_sort_ratio` / 100.
 pub fn token_sort_ratio(a: &str, b: &str) -> f64 {
-    let sort = |s: &str| {
-        let mut t: Vec<&str> = s.split_whitespace().collect();
-        t.sort_unstable();
-        t.join(" ")
-    };
-    fuzz_ratio(&sort(a), &sort(b))
+    fuzz_ratio(&sorted_words(a), &sorted_words(b))
 }
 
 /// RapidFuzz `fuzz.partial_ratio` / 100: the best ratio of the shorter string against every
-/// window (and edge window) of the longer one.
+/// window (and edge window) of the longer one; two strings of one length are tried both ways.
 pub fn partial_ratio(a: &str, b: &str) -> f64 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if s.is_empty() {
-        return 0.0;
+    partial_ratio_chars(&a, &b)
+}
+
+pub(crate) fn partial_ratio_chars(a: &[char], b: &[char]) -> f64 {
+    fn windows(short: &[char], long: &[char]) -> f64 {
+        let (m, n) = (short.len(), long.len());
+        let pattern = CharPattern::new(short);
+        let ratio = |w: &[char]| percent(pattern.lcs(w), m + w.len()).1;
+        let whole = long.windows(m).map(ratio);
+        let edges = (1..m).flat_map(|k| [ratio(&long[..k]), ratio(&long[n - k..])]);
+        whole.chain(edges).fold(0.0, f64::max) / 100.0
     }
-    let m = s.len();
-    let n = l.len();
-    let mut best = 0.0f64;
-    for k in 1..m.min(n + 1) {
-        best = best.max(ratio_chars(&s, &l[..k]));
-        best = best.max(ratio_chars(&s, &l[n - k..]));
+    if a.is_empty() || b.is_empty() {
+        return if a.len() == b.len() { 1.0 } else { 0.0 };
     }
-    if n >= m {
-        for i in 0..=(n - m) {
-            best = best.max(ratio_chars(&s, &l[i..i + m]));
-            if best >= 1.0 {
-                break;
-            }
-        }
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => windows(a, b),
+        std::cmp::Ordering::Greater => windows(b, a),
+        std::cmp::Ordering::Equal => windows(a, b).max(windows(b, a)),
     }
-    best
+}
+
+/// A string as jellyfish compares it: a combining mark or joiner belongs to the character before it.
+fn graphemes(s: &str) -> Vec<&str> {
+    let joins = |c: char| unicode_normalization::char::is_combining_mark(c) || matches!(c, '\u{200C}' | '\u{200D}');
+    let mut starts: Vec<usize> =
+        s.char_indices().filter(|(i, c)| *i == 0 || !joins(*c)).map(|(i, _)| i).collect();
+    starts.push(s.len());
+    starts.windows(2).map(|w| &s[w[0]..w[1]]).collect()
 }
 
 /// Jaro-Winkler similarity (jellyfish: prefix scale 0.1, at most 4 prefix characters, the boost
 /// only above 0.7).
 pub fn jaro_winkler(a: &str, b: &str) -> f64 {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+    let (a, b) = (graphemes(a), graphemes(b));
     if a.is_empty() || b.is_empty() {
         return 0.0;
-    }
-    if a == b {
-        return 1.0;
     }
     let range = (a.len().max(b.len()) / 2).saturating_sub(1);
     let mut a_flags = vec![false; a.len()];
     let mut b_flags = vec![false; b.len()];
     let mut common = 0usize;
-    for (i, &ca) in a.iter().enumerate() {
+    for (i, ca) in a.iter().enumerate() {
         let lo = i.saturating_sub(range);
         let hi = (i + range + 1).min(b.len());
         for j in lo..hi {
-            if !b_flags[j] && b[j] == ca {
+            if !b_flags[j] && b[j] == *ca {
                 a_flags[i] = true;
                 b_flags[j] = true;
                 common += 1;
@@ -461,12 +534,12 @@ pub fn jaro_winkler(a: &str, b: &str) -> f64 {
     }
     let mut trans = 0usize;
     let mut k = 0usize;
-    for (i, &ca) in a.iter().enumerate() {
+    for (i, ca) in a.iter().enumerate() {
         if a_flags[i] {
             while !b_flags[k] {
                 k += 1;
             }
-            if ca != b[k] {
+            if *ca != b[k] {
                 trans += 1;
             }
             k += 1;
@@ -477,24 +550,17 @@ pub fn jaro_winkler(a: &str, b: &str) -> f64 {
     if jaro <= 0.7 {
         return jaro;
     }
-    let prefix = a
-        .iter()
-        .zip(b.iter())
-        .take(4)
-        .take_while(|(x, y)| x == y)
-        .count();
+    let prefix = a.iter().zip(b.iter()).take(4).take_while(|(x, y)| x == y).count();
     jaro + prefix as f64 * 0.1 * (1.0 - jaro)
 }
 
 /// `_alias_raw_key`: honorific-free, casefolded, without spaces / dashes / dots / middle dots.
 pub fn alias_raw_key(value_without_honorific: &str) -> String {
-    value_without_honorific
-        .trim()
-        .to_lowercase()
+    crate::py_text::nfc_casefold(value_without_honorific)
         .chars()
         .filter(|c| {
-            !c.is_whitespace()
-                && !matches!(c, '-' | '_' | '.' | '\'' | '\u{2019}' | '\u{00B7}' | '\u{30FB}' | '\u{FF65}')
+            !crate::py_text::is_space(*c)
+                && !matches!(c, '-' | '_' | '.' | '\'' | '\u{2019}' | '\u{00B7}' | '\u{30FB}')
         })
         .collect()
 }
@@ -525,7 +591,7 @@ pub fn alias_relation(a_key: &str, b_key: &str) -> Option<(bool, &'static str)> 
 /// `_translation_similarity`: ratio of the ASCII-alphanumeric, casefolded translations.
 pub fn translation_similarity(a: &str, b: &str) -> f64 {
     let norm = |s: &str| {
-        s.to_lowercase()
+        crate::py_text::casefold(s)
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
@@ -568,36 +634,6 @@ pub fn aligned_alias_translation(
         return None;
     }
     Some(alias)
-}
-
-/// Settings of the duplicate check, read once per upsert.
-#[derive(Debug, Clone)]
-pub struct DedupSettings {
-    pub disable_honorifics_filter: bool,
-    pub alias_aware: bool,
-    pub alias_gender_only: bool,
-    pub types: EntryTypes,
-}
-
-impl DedupSettings {
-    pub fn from_config(cfg: &ConfigStore) -> Self {
-        Self {
-            disable_honorifics_filter: cfg
-                .get_bool_any(&["glossary_disable_honorifics_filter"], false),
-            alias_aware: cfg.get_bool_any(&["glossary_alias_aware_name_matching"], false),
-            alias_gender_only: cfg.get_bool_any(&["glossary_alias_aware_gender_only"], true),
-            types: EntryTypes::from_config(cfg),
-        }
-    }
-
-    /// `_alias_entry_allowed`.
-    pub fn alias_allowed(&self, entry_type: &str) -> bool {
-        if self.alias_gender_only {
-            self.types.has_active_gender(entry_type)
-        } else {
-            self.types.is_active(entry_type)
-        }
-    }
 }
 
 // ─── Compression (which entries are sent) ───────────────────────────────────────────────────────
@@ -680,6 +716,11 @@ pub struct CompressionSettings {
     pub scope: StrictScope,
     /// `compress_glossary_consider_translated_column`.
     pub consider_translated: bool,
+    /// `unified_glossary_exclude_gender_entries`: another novel's 루나 may be another gender.
+    pub unified_exclude_gender: bool,
+    /// A glossary in no known format is searched line by line for names (Off and Manual Glossary Only);
+    /// in the automatic modes it is sent as it is (`_should_use_raw_name_fallback`).
+    pub free_text_scan: bool,
     pub types: EntryTypes,
 }
 
@@ -690,6 +731,8 @@ impl Default for CompressionSettings {
             engine: MatchEngine::New,
             scope: StrictScope::All,
             consider_translated: false,
+            unified_exclude_gender: true,
+            free_text_scan: true,
             types: EntryTypes::default(),
         }
     }
@@ -734,6 +777,12 @@ impl CompressionSettings {
             scope: parse_strict_scope(&mode, &custom),
             consider_translated: cfg
                 .get_bool_any(&["compress_glossary_consider_translated_column"], false),
+            unified_exclude_gender: cfg
+                .get_bool_any(&["unified_glossary_exclude_gender_entries"], true),
+            free_text_scan: matches!(
+                auto_glossary_mode(cfg).unwrap_or_default().trim().to_lowercase().as_str(),
+                "" | "off" | "off_no_automap" | "off_fuzzy"
+            ),
             types: EntryTypes::from_config(cfg),
         }
     }
@@ -757,57 +806,6 @@ pub fn legacy_text_contains_term(text: &str, term: &str, is_character: bool) -> 
         }
     }
     false
-}
-
-/// The separately usable parts of a multi-part name (`name_parts`).
-pub fn name_parts(term: &str) -> Vec<&str> {
-    term.split(|c: char| {
-        c.is_whitespace() || matches!(c, '\u{30FB}' | '\u{00B7}' | '\u{2022}' | '\u{2027}' | '=')
-    })
-    .filter(|p| !p.is_empty())
-    .collect()
-}
-
-/// `GlossaryNameIndex`: may one part of a gender-enabled entry's name stand for the entry?
-#[derive(Debug, Default)]
-pub struct NameIndex {
-    own: HashSet<String>,
-    share: HashMap<String, usize>,
-}
-
-impl NameIndex {
-    pub const SHARED_LIMIT: usize = 3;
-
-    pub fn add(&mut self, raw: &str) {
-        let folded = raw.trim().to_lowercase();
-        if folded.is_empty() {
-            return;
-        }
-        let parts: HashSet<&str> = name_parts(&folded).into_iter().collect();
-        if parts.len() > 1 {
-            for p in &parts {
-                *self.share.entry(p.to_string()).or_insert(0) += 1;
-            }
-        }
-        self.own.insert(folded);
-    }
-
-    /// Not an entry of its own, no digits (ranks, numbers), not a form of address, and not shared
-    /// by `SHARED_LIMIT` or more entries.
-    pub fn is_name_part(&self, part: &str, address_terms: &[&str]) -> bool {
-        let p = part.trim().to_lowercase();
-        if p.is_empty() || self.own.contains(&p) {
-            return false;
-        }
-        if p.chars().any(|c| c.is_numeric()) {
-            return false;
-        }
-        let bare = p.trim_start_matches('-');
-        if address_terms.iter().any(|a| a.trim_start_matches('-') == bare) {
-            return false;
-        }
-        self.share.get(&p).copied().unwrap_or(0) < Self::SHARED_LIMIT
-    }
 }
 
 /// Where "Log Match Differences" writes: `<logs>/glossary_match_shadow/<run>.jsonl`.

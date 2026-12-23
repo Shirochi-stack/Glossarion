@@ -41,6 +41,21 @@ DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_HEADER = (
 )
 DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER = "\n[END RAW SOURCE HTML]"
 
+# Added to the Full, Full + raw and Failed prompts when the chapter is refined as the Enhanced
+# (html2text) extraction's markdown: the system text after the mode's system prompt, the prefix
+# right before the user message. A blank text sends nothing.
+DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT = (
+    "For this request, the input is the translated chapter converted through the Enhanced "
+    "html2text extraction path, so it may be markdown/plain text with preserved HTML snippets "
+    "such as images or ruby. Refine that markdown/plain text directly, preserve its structure "
+    "and any embedded valid HTML snippets, and return only the refined markdown/plain text. "
+    "Do not wrap it in a full HTML document."
+)
+DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX = (
+    "Refine only this enhanced extraction markdown/plain text. "
+    "Return only the refined markdown/plain text.\n\n"
+)
+
 DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT = DEFAULT_REFINEMENT_SYSTEM_PROMPT
 DEFAULT_REFINEMENT_FAILED_USER_PROMPT = ""
 

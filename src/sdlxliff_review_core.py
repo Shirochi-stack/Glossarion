@@ -1499,13 +1499,280 @@ class SdlxliffAutogenMixin:
         return stats
 
 
+# Text of a translated chapter that sits outside every review unit (a bare text node between
+# blocks, or text in a <span>/<div>/<td> wrapper) is where leaked model reasoning often lands.
+# The reviewer wraps each such run in this marker element while a piece is loaded, so it is an
+# ordinary editable unit (Cards/Compact rows, Notepad); the marker never reaches the disk
+# (`_unwrap_untagged_review_text` runs on every write), so an edit stays bare text in place.
+UNTAGGED_TEXT_TAG = "untagged-text"
+#: The words the review shows for such a unit (the Rust GUI shows the same).
+UNTAGGED_TEXT_LABEL = "untagged text"
+_UNTAGGED_SKIP_TAGS = frozenset({
+    "head", "title", "script", "style", "svg", "math", "textarea", "template", "noscript",
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", UNTAGGED_TEXT_TAG,
+})
+_UNTAGGED_INLINE_TAGS = frozenset({
+    "span", "em", "strong", "i", "b", "u", "a", "font", "small", "big", "sup", "sub", "s",
+    "strike", "mark", "code", "ruby", "rt", "rp", "abbr", "cite", "q", "del", "ins", "kbd",
+    "var", "br", "wbr", "bdi", "bdo", "tt",
+})
+_UNTAGGED_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "image", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+})
+_UNTAGGED_MARKER_RE = re.compile(rf"</?{UNTAGGED_TEXT_TAG}>")
+
+
+def _untagged_text_spans(html_text):
+    """(start, end) offsets of every text run outside the review's text units, in order."""
+    from html.parser import HTMLParser
+
+    text = str(html_text or "")
+    line_starts = [0]
+    for match in re.finditer("\n", text):
+        line_starts.append(match.end())
+    spans = []
+
+    class _Scanner(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack = []      # open elements: (name, skips_text)
+            self.run = None      # [start, end] of the current run
+
+        def _offset(self):
+            line, col = self.getpos()
+            return line_starts[line - 1] + col
+
+        def _inside_unit(self):
+            return any(skip for _name, skip in self.stack)
+
+        def _flush(self):
+            if self.run is not None:
+                spans.append(tuple(self.run))
+                self.run = None
+
+        def _text(self, start, raw):
+            if self._inside_unit():
+                return
+            stripped = raw.strip()
+            if not stripped:
+                return
+            begin = start + (len(raw) - len(raw.lstrip()))
+            end = begin + len(stripped)
+            if self.run is None:
+                self.run = [begin, end]
+            else:
+                self.run[1] = end
+
+        def handle_starttag(self, tag, attrs):
+            name = tag.lower()
+            if name not in _UNTAGGED_INLINE_TAGS:
+                self._flush()
+            if name in _UNTAGGED_VOID_TAGS:
+                return
+            # an unclosed <p> ends where the next block starts, as HTML parsers close it
+            if name not in _UNTAGGED_INLINE_TAGS and self.stack and self.stack[-1][0] == "p":
+                self.stack.pop()
+            classes = {
+                value.casefold()
+                for key, raw in attrs
+                if key == "class" and raw
+                for value in raw.split()
+            }
+            skips = name in _UNTAGGED_SKIP_TAGS or (name == "div" and "u" in classes)
+            self.stack.append((name, skips))
+
+        def handle_startendtag(self, tag, attrs):
+            if tag.lower() not in _UNTAGGED_INLINE_TAGS:
+                self._flush()
+
+        def handle_endtag(self, tag):
+            name = tag.lower()
+            if name not in _UNTAGGED_INLINE_TAGS:
+                self._flush()
+            for depth in range(len(self.stack) - 1, -1, -1):
+                if self.stack[depth][0] == name:
+                    del self.stack[depth:]
+                    break
+
+        def handle_data(self, data):
+            self._text(self._offset(), data)
+
+        def handle_entityref(self, name):
+            start = self._offset()
+            self._text(start, text[start:start + len(name) + 2])
+
+        def handle_charref(self, name):
+            start = self._offset()
+            self._text(start, text[start:start + len(name) + 3])
+
+    scanner = _Scanner()
+    try:
+        scanner.feed(text)
+        scanner.close()
+    except Exception:
+        return []
+    scanner._flush()
+    # entities that decode to blanks only (&nbsp;) are no text either
+    return [
+        (start, end) for start, end in spans
+        if html_lib.unescape(text[start:end]).replace("\xa0", " ").strip()
+    ]
+
+
+def _wrap_untagged_review_text(html_text):
+    """Wrap each text run outside the review's units in the in-memory UNTAGGED_TEXT_TAG marker.
+
+    A document without any real unit (plain text) is returned unchanged.
+    """
+    text = str(html_text or "")
+    if "<" not in text or not re.search(r"<(?:h[1-6]|p|li)\b", text, re.IGNORECASE):
+        return text
+    for start, end in reversed(_untagged_text_spans(text)):
+        text = (
+            f"{text[:start]}<{UNTAGGED_TEXT_TAG}>{text[start:end]}"
+            f"</{UNTAGGED_TEXT_TAG}>{text[end:]}"
+        )
+    return text
+
+
+def _unwrap_untagged_review_text(html_text):
+    """Drop the in-memory UNTAGGED_TEXT_TAG markers; their (edited) text stays in place."""
+    text = str(html_text or "")
+    if UNTAGGED_TEXT_TAG not in text:
+        return text
+    return _UNTAGGED_MARKER_RE.sub("", text)
+
+
+# ---------------------------------------------------------------------------------------------
+# Review row flags: an output block that repeats an earlier one (the model wrote a passage
+# twice) unless the source repeats it too, and a header beyond the source's count. The rows
+# themselves pair positionally (`_align_review_units`).
+# ---------------------------------------------------------------------------------------------
+#: The words the review shows on an output block that repeats an earlier one (the Rust GUI too).
+REPEATED_OUTPUT_LABEL = "repeated output"
+_REVIEW_REPEAT_WINDOW = 12
+_REVIEW_HEADING_RE = re.compile(r"h[1-6]")
+
+
+def _review_is_heading(tag):
+    return bool(_REVIEW_HEADING_RE.fullmatch(str(tag or "").strip().lower()))
+
+
+def _review_repeat_words(text):
+    return [word.lower() for word in re.split(r"[\W_]+", str(text or "")) if word]
+
+
+def _review_repeated_blocks(texts, heading):
+    """For every output block, the earlier block (within the last 12) it repeats: the same kind
+    and the same words, or nearly (80% shared words, a similar length). A body block needs 6+
+    words, since short lines ("Yes.") repeat legitimately in dialogue."""
+    words = [_review_repeat_words(text) for text in texts]
+    result = []
+    for j, current in enumerate(words):
+        is_heading = bool(heading[j]) if j < len(heading) else False
+        found = None
+        if current and (is_heading or len(current) >= 6):
+            for k in range(j - 1, max(0, j - _REVIEW_REPEAT_WINDOW) - 1, -1):
+                if (bool(heading[k]) if k < len(heading) else False) != is_heading or not words[k]:
+                    continue
+                if words[k] == current:
+                    found = k
+                    break
+                a, b = len(current), len(words[k])
+                if min(a, b) / max(a, b) < 0.8:
+                    continue
+                sa, sb = set(current), set(words[k])
+                if len(sa & sb) / max(1, len(sa | sb)) >= 0.8:
+                    found = k
+                    break
+        result.append(found)
+    return result
+
+
+def _review_repeated_source_blocks(texts, heading, min_len):
+    """The same for source blocks, compared by letters (CJK has no word breaks): 80% shared
+    letter pairs; a body block needs ``min_len`` letters."""
+    letters = [[ch.lower() for ch in str(text or "") if ch.isalnum()] for text in texts]
+    pairs = [{(l[i], l[i + 1]) for i in range(len(l) - 1)} for l in letters]
+    result = []
+    for j, current in enumerate(letters):
+        is_heading = bool(heading[j]) if j < len(heading) else False
+        found = None
+        if current and (is_heading or len(current) >= min_len):
+            for k in range(j - 1, max(0, j - _REVIEW_REPEAT_WINDOW) - 1, -1):
+                if (bool(heading[k]) if k < len(heading) else False) != is_heading or not letters[k]:
+                    continue
+                if letters[k] == current:
+                    found = k
+                    break
+                a, b = len(current), len(letters[k])
+                if min(a, b) / max(a, b) < 0.8:
+                    continue
+                if len(pairs[j] & pairs[k]) / max(1, len(pairs[j] | pairs[k])) >= 0.8:
+                    found = k
+                    break
+        result.append(found)
+    return result
+
+
+def _review_repeat_groups(repeat_of):
+    """[(first block, [its repeats])] of ``repeat_of``."""
+    groups = {}
+    for j, earlier in enumerate(repeat_of):
+        if earlier is None:
+            continue
+        root = j
+        while repeat_of[root] is not None:
+            root = repeat_of[root]
+        groups.setdefault(root, []).append(j)
+    return list(groups.items())
+
+
+def _review_drop_source_repeats(tr_repeat_of, src_repeat_of):
+    """The QA Scanner's source check (``has_repeating_sentences``): each repeat group of the
+    source accounts for one output repeat group of an equal or lower count, which then is the
+    author's own repetition - its blocks lose their repeat mark."""
+    source_counts = sorted(
+        (len(members) + 1 for _root, members in _review_repeat_groups(src_repeat_of)), reverse=True
+    )
+    groups = sorted(_review_repeat_groups(tr_repeat_of), key=lambda group: -len(group[1]))
+    for _root, members in groups:
+        count = len(members) + 1
+        match = next((i for i, n in enumerate(source_counts) if n >= count), None)
+        if match is None:
+            continue
+        source_counts.pop(match)
+        for j in members:
+            tr_repeat_of[j] = None
+    return tr_repeat_of
+
+
+def _review_source_repeat_min_len(source_texts, target_texts):
+    """The scanner's length floor scaled by the chapter's source/output ratio (10-21 letters)."""
+    source_chars = sum(len(re.sub(r"\s+", "", str(t or ""))) for t in source_texts)
+    target_chars = max(1, sum(len(re.sub(r"\s+", "", str(t or ""))) for t in target_texts))
+    return max(10, min(21, int(51 * source_chars / target_chars)))
+
+
+def _review_output_repeats(source_texts, source_heading, target_texts, target_heading):
+    """The earlier output block each output block repeats, the author's own repeats dropped."""
+    repeat_of = _review_repeated_blocks(target_texts, target_heading)
+    if any(r is not None for r in repeat_of):
+        src_repeat_of = _review_repeated_source_blocks(
+            source_texts, source_heading, _review_source_repeat_min_len(source_texts, target_texts)
+        )
+        _review_drop_source_repeats(repeat_of, src_repeat_of)
+    return repeat_of
+
+
 class SdlxliffReviewCoreMixin:
     """The widget-free half of SDLXLIFFReviewDialog (see the module docstring)."""
 
     # List containers are excluded so their child text is not counted twice.
     # Each <li> is a standalone unit, while a void <hr> is represented as a
     # paragraph-like ***** separator so it consumes the correct row/ordinal.
-    TEXT_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "hr")
+    TEXT_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "hr", UNTAGGED_TEXT_TAG)
     THEME = {
         "bg": "#1e1e1e",
         "panel": "#2d2d2d",
@@ -2682,6 +2949,7 @@ class SdlxliffReviewCoreMixin:
                 row_data["reason"] = reason
             except Exception:
                 continue
+        self._flag_review_row_structure(rows)
 
     def _apply_manual_green_override_to_piece(self, piece, reason=None, content_hash=None):
         if not isinstance(piece, dict):
@@ -3992,7 +4260,9 @@ class SdlxliffReviewCoreMixin:
             counts[counter_key] += 1
             ordinal = counts[counter_key]
             unit["tag_ordinal"] = ordinal
-            unit["tag_label"] = tag if ordinal == 1 else f"{tag}({ordinal})"
+            # text outside every unit counts on its own as text, text(2), ...
+            shown = "text" if tag == UNTAGGED_TEXT_TAG else tag
+            unit["tag_label"] = shown if ordinal == 1 else f"{shown}({ordinal})"
         return units
 
     @staticmethod
@@ -4437,6 +4707,80 @@ class SdlxliffReviewCoreMixin:
             or self._heading_tag_level_changed(source_tag, target_tag)
             or self._heading_paragraph_tag_changed(source_tag, target_tag)
         )
+
+    def _pair_review_units(self, source_units, target_units):
+        """The review's positional row pairing (``_align_review_units``). Text outside every unit
+        is no translation of a source unit: it stays out of the pairing and goes in as a row of
+        its own in document order."""
+        target_units = list(target_units or [])
+        blocks = [unit for unit in target_units if unit.get("tag") != UNTAGGED_TEXT_TAG]
+        pending = [unit for unit in target_units if unit.get("tag") == UNTAGGED_TEXT_TAG]
+        pairs = self._align_review_units(source_units, blocks)
+        if not pending:
+            return pairs
+
+        def _position(unit):
+            value = unit.get("index")
+            return value if isinstance(value, int) else -1
+
+        rows = []
+        for src, tgt in pairs:
+            if tgt is not None:
+                while pending and _position(pending[0]) < _position(tgt):
+                    rows.append((None, pending.pop(0)))
+            rows.append((src, tgt))
+        rows.extend((None, unit) for unit in pending)
+        return rows
+
+    def _review_check_multiple_headers_enabled(self):
+        """The QA Scanner's "multiple headers" check (qa_scanner_settings.check_multiple_headers)."""
+        for cfg in (
+            getattr(getattr(self, "_context_parent", None), "config", None),
+            getattr(self, "_config", None),
+        ):
+            try:
+                settings = cfg.get("qa_scanner_settings") if isinstance(cfg, dict) else None
+                if isinstance(settings, dict) and "check_multiple_headers" in settings:
+                    return bool(settings.get("check_multiple_headers"))
+            except Exception:
+                continue
+        return True
+
+    def _flag_review_row_structure(self, rows):
+        """Flag the rows that hold the model's own structure faults, as the Rust review does:
+        an output block that repeats an earlier one ("repeated output: <its tag>", unless the
+        source repeats it too) and a header beyond the source's count ("multiple_headers_N_found").
+        Such rows are red. Returns True when a row was flagged."""
+        rows = list(rows or [])
+        blocks = [
+            index for index, row in enumerate(rows)
+            if row.get("target_tag") and row.get("target_tag") != UNTAGGED_TEXT_TAG
+            and str(row.get("target") or "").strip()
+        ]
+        sources = [
+            index for index, row in enumerate(rows)
+            if row.get("source_tag") and str(row.get("source") or "").strip()
+        ]
+        tr_texts = [str(rows[i].get("target") or "") for i in blocks]
+        tr_heading = [_review_is_heading(rows[i].get("target_tag")) for i in blocks]
+        src_texts = [str(rows[i].get("source") or "") for i in sources]
+        src_heading = [_review_is_heading(rows[i].get("source_tag")) for i in sources]
+        flags = {}
+        for j, earlier in enumerate(_review_output_repeats(src_texts, src_heading, tr_texts, tr_heading)):
+            if earlier is None:
+                continue
+            first = rows[blocks[earlier]]
+            label = str(first.get("target_tag_label") or first.get("target_tag") or "")
+            flags.setdefault(blocks[j], []).append(f"{REPEATED_OUTPUT_LABEL}: {label}".rstrip(": "))
+        headers = [i for i, heading in zip(blocks, tr_heading) if heading]
+        allowance = max(1, sum(1 for heading in src_heading if heading))
+        if len(headers) > allowance and self._review_check_multiple_headers_enabled():
+            for index in headers[allowance:]:
+                flags.setdefault(index, []).append(f"multiple_headers_{len(headers)}_found")
+        for index, row_flags in flags.items():
+            rows[index]["status"] = "red"
+            rows[index]["reason"] = "; ".join(row_flags)
+        return bool(flags)
 
     def _align_review_units(self, source_units, target_units):
         source_units = list(source_units or [])
@@ -4943,6 +5287,8 @@ class SdlxliffReviewCoreMixin:
                     include_user_added_indexes=True,
                 )
             )
+            # text outside every unit becomes an (in-memory) unit of its own
+            target_html = _wrap_untagged_review_text(target_html)
             manual_untranslated = _is_manual_untranslated_sdlxliff(path)
             manual_editing = (
                 manual_untranslated
@@ -5103,7 +5449,7 @@ class SdlxliffReviewCoreMixin:
                         )
                 else:
                     aligned_target_units = target_review_units
-                aligned_units = self._align_review_units(
+                aligned_units = self._pair_review_units(
                     source_review_units,
                     aligned_target_units,
                 )
@@ -5136,6 +5482,8 @@ class SdlxliffReviewCoreMixin:
                 )
                 if translator_note:
                     reason = "translator note"
+                if tgt is not None and tgt.get("tag") == UNTAGGED_TEXT_TAG:
+                    reason = UNTAGGED_TEXT_LABEL
                 if src is not None and tgt is not None and src.get("tag") != tgt.get("tag"):
                     status, reason = self._tag_mismatch_status(src.get("tag"), tgt.get("tag"))
                 if status == "red":
@@ -5166,6 +5514,10 @@ class SdlxliffReviewCoreMixin:
                     "status": status,
                     "reason": reason,
                 })
+            # the model's repeats and extra headers are flagged on the rows that hold them
+            if self._flag_review_row_structure(rows):
+                red_count = sum(1 for row in rows if row.get("status") == "red")
+                yellow_count = sum(1 for row in rows if row.get("status") == "yellow")
             source_count = self._review_piece_non_empty_count(rows, "source")
             target_count = self._review_piece_non_empty_count(rows, "target")
             count_ratio = (target_count / source_count) if source_count else (1.0 if not target_count else 0.0)
@@ -5979,12 +6331,16 @@ class SdlxliffReviewCoreMixin:
                 )
                 if translator_note:
                     return f"TN({translator_note.group(1)})"
+        if target_tag == UNTAGGED_TEXT_TAG and target_label:
+            # text outside every unit keeps its own counter: text, text(2), ...
+            return target_label
         if source_tag and target_tag:
             return source_label if source_label == target_label else f"{source_label} -> {target_label}"
         elif source_tag:
-            return f"Empty({source_ordinal.group(1)})" if source_ordinal else "Empty"
+            # a one-sided row names its tag with its counter: Empty p(3), Added h2(2)
+            return f"Empty {source_label}"
         elif target_tag:
-            return f"Added({target_ordinal.group(1)})" if target_ordinal else f"+ {target_label}"
+            return f"Added {target_label}"
         return "-"
 
     @staticmethod
@@ -6910,9 +7266,11 @@ class SdlxliffReviewCoreMixin:
                 break
         if target_element is None:
             raise ValueError("SDLXLIFF target element not found")
+        # the untagged-text markers live in memory only (the returned HTML keeps them)
+        disk_html = _unwrap_untagged_review_text(target_html)
         for child in list(target_element):
             target_element.remove(child)
-        target_element.text = target_html
+        target_element.text = disk_html
         if user_added_target_indexes is not None:
             stored_indexes = sorted({
                 int(value)
@@ -6977,7 +7335,7 @@ class SdlxliffReviewCoreMixin:
         output_path = self._output_path_for_piece(piece)
         if output_path:
             with open(output_path, "w", encoding="utf-8") as f:
-                f.write(target_html)
+                f.write(disk_html)
         if was_manual_untranslated:
             _clear_manual_untranslated_sdlxliff(root)
             tree.write(sidecar_path, encoding="utf-8", xml_declaration=True)

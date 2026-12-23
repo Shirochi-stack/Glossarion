@@ -187,7 +187,32 @@ pub const DEFAULT_PROFILE_PROMPT: &str = concat!(
     "{passages}\n",
     "Reply with only this JSON object, filled in:\n",
     "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. List every outfit they are known to wear in \"outfits\" (only outfits whose clothes the passages describe), the one they wear most often first: \"clothes\" and \"shoes\" describe it in full (an outfit that differs only in its shoes is an entry of its own), \"accessories\" names the accessories they wear with it, \"when\" says when they wear it. List each accessory once in \"accessories\" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with \"worn_on\" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character."
+);
+
+/// The outfits profile default of 2026-12-18 (1232 characters), before "(only outfits whose clothes the
+/// passages describe)"; a stored copy of it becomes the current default (PySide6 `ANY_OUTFITS_PROFILE_PROMPT`).
+pub const ANY_OUTFITS_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator.\n",
+    "{glossary_entry}\n",
+    "{gender}\n",
+    "{narrator}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}\n",
     "Keep to what the passages and the glossary say. Write \"unspecified\" for any appearance detail they do not give. List every outfit they are known to wear in \"outfits\", the one they wear most often first: \"clothes\" and \"shoes\" describe it in full (an outfit that differs only in its shoes is an entry of its own), \"accessories\" names the accessories they wear with it, \"when\" says when they wear it. List each accessory once in \"accessories\" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with \"worn_on\" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. \"other\" is any other visible feature that identifies them at a glance; \"comment\" is anything else about the character."
+);
+
+/// The outfit / accessory sheet default of 2026-12-18 (490 characters), before "even where the attached sheet
+/// wears something else"; a stored copy of it becomes the current default (PySide6
+/// `PRIOR_REFERENCE_VARIANT_PROMPT`).
+pub const PRIOR_REFERENCE_VARIANT_PROMPT: &str = concat!(
+    "Art style: the attached first reference sheet of {character_name}\n",
+    "Another reference sheet of {character_name}: the same character as the attached sheet, with the same face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\n",
+    "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
+    "Change only what this sheet wears: {sheet_outfit}\n",
+    "{reference_list}"
 );
 
 /// The JSON shape line and the rules line of the profile default before the outfit reference
@@ -249,7 +274,7 @@ pub const DEFAULT_REFERENCE_VARIANT_PROMPT: &str = concat!(
     "Art style: the attached first reference sheet of {character_name}\n",
     "Another reference sheet of {character_name}: the same character as the attached sheet, with the same face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\n",
     "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
-    "Change only what this sheet wears: {sheet_outfit}\n",
+    "Change only what this sheet wears, even where the attached sheet wears something else: {sheet_outfit}\n",
     "{reference_list}"
 );
 
@@ -276,9 +301,50 @@ pub const OLD_OBJECT_REFERENCE_PROMPT: &str = concat!(
 );
 
 /// The profile of a glossary entry that is not a character (its entry type has no gender field): what it looks
-/// like, from the passages that mention it. A reply of just "unspecified" marks the entry "Not a visible thing"
-/// (PySide6 `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the owner's 675 character text verbatim).
+/// like, from the passages that mention it. Its "type" is Object, or Other for something that cannot be drawn:
+/// Other marks the entry "Not a visible thing" and keeps its "comment" (PySide6
+/// `DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT`, the owner's 726 character text of 2026-12-21 verbatim).
 pub const DEFAULT_OBJECT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
+    "{glossary_entry}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"type\": \"Object\", \"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n",
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"type\": \"Other\", \"comment\": \"\"}, the comment filled in.\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+);
+
+/// The object profile default of 2026-12-20 (720 characters, before the profile's "type" field: the not-visible
+/// reply was {"appearance": "unspecified", ...}); a stored copy of it becomes the current default (PySide6
+/// `UNTYPED_OBJECT_PROFILE_PROMPT`).
+pub const UNTYPED_OBJECT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
+    "{glossary_entry}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n",
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+);
+
+/// A draft of the current default that never shipped (690 characters: "appearance": "unspecified" written into the
+/// one JSON object); a stored copy of it becomes the current default too (PySide6 `DRAFT_OBJECT_PROFILE_PROMPT`).
+pub const DRAFT_OBJECT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
+    "{glossary_entry}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Reply with only this JSON object, filled in:\n",
+    "{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n",
+    "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, write \"appearance\": \"unspecified\" and still fill in \"comment\".\n",
+    "Keep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+);
+
+/// The object profile default of 9.15.35 (675 characters: a bare "unspecified" reply, which lost the comment); a
+/// stored copy of it becomes the current default (PySide6 `PRIOR_OBJECT_PROFILE_PROMPT`).
+pub const PRIOR_OBJECT_PROFILE_PROMPT: &str = concat!(
     "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n",
     "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply with only the word unspecified.\n",
     "{glossary_entry}\n",
@@ -345,13 +411,15 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
     ("narrator_line", "{name} tells the story: \"I\" and \"my\" in the passages are {name}."),
     // owner-approved wording (2026-12-18)
     ("priority_characters", "Show these characters in more of the pictures, most important first: {names}."),
-    // owner-approved wording (2026-12-18): the accessories the character wears in the attached art-style pictures stay
+    // owner-approved wording (2026-12-18; "in the attached pictures" 2026-12-21)
     ("sheet_outfit_bare", SHEET_OUTFIT_BARE_TEXT),
     ("sheet_outfit_with", "{outfit}, wearing {accessories}."),
 ];
 
-/// The `sheet_outfit_bare` default (PySide6 `_SHEET_OUTFIT_BARE_TEXT`, owner-approved 2026-12-18).
-pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
+/// The `sheet_outfit_bare` default (PySide6 `_SHEET_OUTFIT_BARE_TEXT`, owner-approved 2026-12-18 and 2026-12-21).
+pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
+/// The `sheet_outfit_bare` default of 2026-12-18 ([`SHEET_ATTACHED_PICTURES_MIGRATION`] replaces a stored copy).
+pub const ART_STYLE_SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
 /// The `sheet_outfit_bare` default before 2026-12-18 ([`SHEET_ACCESSORIES_MIGRATION`] replaces a stored copy).
 pub const OLD_SHEET_OUTFIT_BARE_TEXT: &str =
     "{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.";
@@ -361,9 +429,11 @@ pub const OLD_SHEET_OUTFIT_BARE_TEXT: &str =
 pub const STYLE_REFERENCE_TEXT: &str = "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches";
 /// The `style_reference` default before 2026-12-20 ([`STYLE_REFERENCE_ART_ONLY_MIGRATION`] replaces a stored copy).
 pub const OLD_STYLE_REFERENCE_TEXT: &str = "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours";
-/// The one-time placeholder-text migrations: `(migration id, placeholder, old default, new default)`.
-const PLACEHOLDER_MIGRATIONS: [(&str, &str, &str, &str); 2] = [
-    (SHEET_ACCESSORIES_MIGRATION, "sheet_outfit_bare", OLD_SHEET_OUTFIT_BARE_TEXT, SHEET_OUTFIT_BARE_TEXT),
+/// The one-time placeholder-text migrations: `(migration id, placeholder, old default, new default)`, oldest
+/// first (a text two defaults old goes through both).
+const PLACEHOLDER_MIGRATIONS: [(&str, &str, &str, &str); 3] = [
+    (SHEET_ACCESSORIES_MIGRATION, "sheet_outfit_bare", OLD_SHEET_OUTFIT_BARE_TEXT, ART_STYLE_SHEET_OUTFIT_BARE_TEXT),
+    (SHEET_ATTACHED_PICTURES_MIGRATION, "sheet_outfit_bare", ART_STYLE_SHEET_OUTFIT_BARE_TEXT, SHEET_OUTFIT_BARE_TEXT),
     (STYLE_REFERENCE_ART_ONLY_MIGRATION, "style_reference", OLD_STYLE_REFERENCE_TEXT, STYLE_REFERENCE_TEXT),
 ];
 
@@ -679,12 +749,33 @@ pub fn coerce_type_list(v: Option<&Value>) -> Vec<String> {
     out
 }
 
+/// True when `text` is [`PRIOR_OBJECT_PROFILE_PROMPT`], [`DRAFT_OBJECT_PROFILE_PROMPT`] or
+/// [`UNTYPED_OBJECT_PROFILE_PROMPT`] with CRLF / trailing
+/// whitespace differences only.
+fn is_prior_object_profile_prompt(text: &str) -> bool {
+    let norm = norm_prompt(text);
+    norm == PRIOR_OBJECT_PROFILE_PROMPT || norm == DRAFT_OBJECT_PROFILE_PROMPT || norm == UNTYPED_OBJECT_PROFILE_PROMPT
+}
+
+/// `text` with CRLF line endings and trailing whitespace dropped, to compare with a default (PySide6
+/// `_norm_prompt`).
+fn norm_prompt(text: &str) -> String {
+    let unix = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = unix.trim().split('\n').map(str::trim_end).collect();
+    lines.join("\n")
+}
+
 pub fn upgrade_prompt(key: &str, text: String) -> String {
     match key {
         // the first Auto Expand Profiles pass's object sheet default becomes the current one (PySide6
         // `upgrade_old_object_reference_prompt`); an edited text stays
         "interactive_images_object_reference_prompt" if text == OLD_OBJECT_REFERENCE_PROMPT => {
             DEFAULT_OBJECT_REFERENCE_PROMPT.to_string()
+        }
+        // the 9.15.35 object profile default (a bare "unspecified" reply) becomes the current one, line endings and
+        // trailing spaces ignored (PySide6 `upgrade_old_object_profile_prompt`); an edited text stays
+        "interactive_images_object_profile_prompt" if is_prior_object_profile_prompt(&text) => {
+            DEFAULT_OBJECT_PROFILE_PROMPT.to_string()
         }
         "interactive_images_planner_prompt" => {
             let legacy = DEFAULT_PLANNER_PROMPT.replacen("{image_subjects}\n", "", 1);
@@ -708,11 +799,17 @@ pub fn upgrade_prompt(key: &str, text: String) -> String {
             if text == PRIOR_DEFAULT_PROFILE_PROMPT
                 || text == PROSE_DEFAULT_PROFILE_PROMPT
                 || text == JSON_V1_DEFAULT_PROFILE_PROMPT
-                || text == OUTFITS_DEFAULT_PROFILE_PROMPT =>
+                || text == OUTFITS_DEFAULT_PROFILE_PROMPT
+                || norm_prompt(&text) == ANY_OUTFITS_PROFILE_PROMPT =>
         {
             DEFAULT_PROFILE_PROMPT.to_string()
         }
         "interactive_images_profile_prompt" => upgrade_profile_outfit_lines(&text),
+        // the 2026-12-18 outfit sheet default becomes the current one, line endings ignored (PySide6
+        // `upgrade_old_reference_variant_prompt`); an edited text stays
+        "interactive_images_reference_variant_prompt" if norm_prompt(&text) == PRIOR_REFERENCE_VARIANT_PROMPT => {
+            DEFAULT_REFERENCE_VARIANT_PROMPT.to_string()
+        }
         _ => text,
     }
 }
@@ -802,6 +899,11 @@ pub const SHEETS_PRIORITY_MIGRATION: &str = "sheets_priority";
 /// `SHEET_ACCESSORIES_MIGRATION`).
 pub const SHEET_ACCESSORIES_MIGRATION: &str = "sheet_outfit_accessories";
 
+/// 2026-12-21: the `sheet_outfit_bare` default of 2026-12-18 ("in the attached art-style pictures": an outfit
+/// sheet's only attached picture is the first sheet) becomes "in the attached pictures" (PySide6
+/// `SHEET_ATTACHED_PICTURES_MIGRATION`).
+pub const SHEET_ATTACHED_PICTURES_MIGRATION: &str = "sheet_outfit_attached_pictures";
+
 /// 2026-12: the `style_reference` placeholder text's old default (draw in exactly this picture's style) becomes
 /// the new one (use the picture's art style only; PySide6 `STYLE_REFERENCE_ART_ONLY_MIGRATION`).
 pub const STYLE_REFERENCE_ART_ONLY_MIGRATION: &str = "style_reference_art_only";
@@ -817,10 +919,10 @@ pub fn migration_pending(cfg: &Map<String, Value>, id: &str) -> bool {
         .is_some_and(|done| done.iter().any(|v| v.as_str() == Some(id)))
 }
 
-/// A stored `sheet_outfit_bare` text that is exactly the old default becomes the new default; an
+/// A stored `sheet_outfit_bare` text that is exactly an old default becomes the new default; an
 /// edited text stays (PySide6 `upgrade_sheet_outfit_bare`).
 pub fn upgrade_sheet_outfit_bare(text: &str) -> String {
-    if text == OLD_SHEET_OUTFIT_BARE_TEXT {
+    if text == OLD_SHEET_OUTFIT_BARE_TEXT || text == ART_STYLE_SHEET_OUTFIT_BARE_TEXT {
         SHEET_OUTFIT_BARE_TEXT.to_string()
     } else {
         text.to_string()
@@ -856,7 +958,8 @@ pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
         }
         text_ids.push(id);
         if let Some(Value::Object(stored)) = cfg.get(PLACEHOLDER_TEXTS_KEY) {
-            if stored.get(name).and_then(Value::as_str) == Some(old) {
+            let now = texts.as_ref().unwrap_or(stored);
+            if now.get(name).and_then(Value::as_str) == Some(old) {
                 texts.get_or_insert_with(|| stored.clone()).insert(name.into(), json!(new));
             }
         }
@@ -872,7 +975,12 @@ pub fn stored_prompt_migration(cfg: &Map<String, Value>) -> Map<String, Value> {
         done.extend(text_ids.into_iter().map(|id| Value::String(id.into())));
         updates.insert(PROMPT_MIGRATIONS_KEY.into(), Value::Array(done));
     }
-    for key in ["interactive_images_profile_prompt", "interactive_images_object_reference_prompt"] {
+    for key in [
+        "interactive_images_profile_prompt",
+        "interactive_images_object_reference_prompt",
+        "interactive_images_object_profile_prompt",
+        "interactive_images_reference_variant_prompt",
+    ] {
         if let Some(text) = stored(key) {
             let new = upgrade_prompt(key, text.clone());
             if new != text {
@@ -971,12 +1079,13 @@ impl Settings {
                     continue;
                 }
                 if let Some(Value::String(text)) = stored.get(*name) {
-                    // not migrated yet: an old default reads as the new one
-                    let text = PLACEHOLDER_MIGRATIONS
-                        .iter()
-                        .find(|mig| mig.1 == *name && mig.2 == text.as_str() && migration_pending(m, mig.0))
-                        .map(|mig| mig.3.to_string())
-                        .unwrap_or_else(|| text.clone());
+                    // not migrated yet: an old default reads as the new one (oldest migration first)
+                    let mut text = text.clone();
+                    for mig in PLACEHOLDER_MIGRATIONS.iter() {
+                        if mig.1 == *name && mig.2 == text.as_str() && migration_pending(m, mig.0) {
+                            text = mig.3.to_string();
+                        }
+                    }
                     placeholder_texts.insert(name.to_string(), text);
                 }
             }
@@ -2202,6 +2311,10 @@ pub struct GEntry {
     /// The other names of this character (same-character links of the Relations Tracker, folded in
     /// by [`merge_linked_entries`]): `(display name, description)` of each linked row.
     pub linked: Vec<(String, String)>,
+    /// The earlier descriptions the Description tracker kept of this row (oldest first; [`attach_previous_descriptions`]).
+    pub previous: Vec<String>,
+    /// `(display name, earlier descriptions)` of each linked row that has any.
+    pub linked_previous: Vec<(String, Vec<String>)>,
 }
 
 impl GEntry {
@@ -2214,6 +2327,8 @@ impl GEntry {
             gender: t.gender.clone(),
             description: t.note.clone(),
             linked: Vec::new(),
+            previous: Vec::new(),
+            linked_previous: Vec::new(),
         }
     }
 
@@ -2233,8 +2348,67 @@ impl GEntry {
 
 /// The book's Relations Tracker (`relations_tracker.json` beside `glossary.csv`) while relations
 /// tracking (`glossary_enable_relations_tracker`) is on; None otherwise.
+/// With the Description tracker on (`cfg`), each entry the tracker beside the book's glossary kept earlier
+/// descriptions of gets the newest "Max previous descriptions" of them in `previous` (oldest first, never its
+/// current description). Returns how many got any
+/// (PySide6 `attach_previous_descriptions`).
+pub fn attach_previous_descriptions(entries: &mut [GEntry], cfg: &Map<String, Value>, out_dir: &Path) -> usize {
+    use glossarion_core::description_tracker as dt;
+    // "Max previous descriptions": the newest N (0 = none)
+    let limit = dt::max_previous(cfg);
+    if entries.is_empty() || !dt::TrackerSettings::from_map(cfg).enabled || limit == 0 {
+        return 0;
+    }
+    let tracker = dt::load_tracker(&dt::tracker_path_for_glossary(&out_dir.join("glossary.csv")));
+    let mut count = 0;
+    for e in entries.iter_mut() {
+        let name = if e.raw.trim().is_empty() { &e.translated } else { &e.raw };
+        e.previous = dt::newest(dt::previous_descriptions(&tracker, name, &e.description), limit);
+        if !e.previous.is_empty() {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The name of the extra column the earlier descriptions go in (the column glossary refinement sends; PySide6
+/// `PREVIOUS_DESCRIPTIONS_FIELD`).
+pub const PREVIOUS_DESCRIPTIONS_FIELD: &str = "previous_descriptions";
+
+/// `description` plus the extra `previous_descriptions` column when `previous` (the Description tracker's earlier
+/// descriptions, oldest first) has any: `a young mage | previous_descriptions: a child | an orphan`. Data only, the
+/// column's name and values (joined with ' | ', each once, never the current description); no added words (PySide6
+/// `description_with_previous`).
+pub fn description_with_previous(description: &str, previous: &[String]) -> String {
+    let current = norm_space(description);
+    let mut items: Vec<String> = Vec::new();
+    for item in previous {
+        let text = norm_space(item);
+        if !text.is_empty() && fold(&text) != fold(&current) && items.iter().all(|i| fold(i) != fold(&text)) {
+            items.push(text);
+        }
+    }
+    if items.is_empty() {
+        return current;
+    }
+    let column = format!("{PREVIOUS_DESCRIPTIONS_FIELD}: {}", items.join(" | "));
+    if current.is_empty() { column } else { format!("{current} | {column}") }
+}
+
+/// `{glossary_entry}` of the profile prompts: the entry's glossary lines whose descriptions also carry the
+/// `previous_descriptions` column of the rows the Description tracker kept earlier descriptions of (PySide6
+/// `profile_entry_text`).
+pub fn profile_entry_text_of(found: &[&GEntry], name: &str, s: &Settings) -> String {
+    entry_text_with(found, name, s, true)
+}
+
+/// [`profile_entry_text_of`] of `name` in `entries`.
+pub fn profile_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> String {
+    profile_entry_text_of(&character_entries(entries, name), name, s)
+}
+
 pub fn load_relations_tracker(cfg: &Map<String, Value>, out_dir: &Path) -> Option<Value> {
-    use glossarion_core::relations_links as links;
+    use glossarion_core::relations_tracking as links;
     if !cfg.get(links::CONFIG_ENABLE).map(py_bool).unwrap_or(false) {
         return None;
     }
@@ -2247,7 +2421,7 @@ pub fn load_relations_tracker(cfg: &Map<String, Value>, out_dir: &Path) -> Optio
 /// planned names of any of them resolve to the main) and `linked` keeps each other row's name and
 /// description. No tracker, or no links: the rows are returned unchanged.
 pub fn merge_linked_entries(entries: Vec<GEntry>, tracker: Option<&Value>) -> Vec<GEntry> {
-    use glossarion_core::relations_links as links;
+    use glossarion_core::relations_tracking as links;
     let Some(tracker) = tracker else { return entries };
     let groups = links::character_groups(tracker);
     if groups.is_empty() {
@@ -2289,9 +2463,13 @@ pub fn merge_linked_entries(entries: Vec<GEntry>, tracker: Option<&Value>) -> Ve
             }
             let display = other.display();
             if !display.is_empty() {
-                h.linked.push((display, other.description.clone()));
+                h.linked.push((display.clone(), other.description.clone()));
+                if !other.previous.is_empty() {
+                    h.linked_previous.push((display, other.previous.clone()));
+                }
             }
             h.linked.extend(other.linked.iter().cloned());
+            h.linked_previous.extend(other.linked_previous.iter().cloned());
             removed[i] = true;
         }
     }
@@ -2707,6 +2885,168 @@ pub fn pick_state_text(entries: &[GEntry], s: &Settings, refs: &References) -> S
     }
 }
 
+// ---- Pick characters: how often each entry is mentioned --------------------------------------------------------
+
+/// The Pick characters sort dropdown (PySide6 `PICK_SORT_TEXTS`): Most frequent (the default) / Glossary order.
+pub const PICK_SORT_TEXTS: [&str; 2] = ["Most frequent", "Glossary order"];
+/// The grey note beside the sort dropdown while the mentions are being counted (PySide6 `PICK_COUNTING_TEXT`).
+pub const PICK_COUNTING_TEXT: &str = "counting…";
+/// The sort dropdown's tooltip (PySide6 `PICK_SORT_TOOLTIP`).
+pub const PICK_SORT_TOOLTIP: &str = "Most frequent: the entries the book's source text mentions most come first \
+(every spelling and alias of an entry counts). Glossary order: the order of the glossary file.";
+
+/// `{name: every folded spelling of its glossary entries}` of the Pick characters list, in its order (PySide6
+/// `pick_spellings`: translated name, raw name, aliases, from the spelling index).
+pub fn pick_spellings(entries: &[GEntry]) -> Vec<(String, Vec<String>)> {
+    let index = SpellingIndex::new(entries);
+    pick_pool_names(entries)
+        .into_iter()
+        .map(|name| {
+            let mut spellings: Vec<String> = index.name_spellings(&name).into_iter().collect();
+            spellings.sort();
+            (name, spellings)
+        })
+        .collect()
+}
+
+fn has_latin(s: &str) -> bool {
+    s.chars().any(|c| c.is_alphabetic() && (c as u32) < 0x250)
+}
+
+fn word_char(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// `{name: how many times the texts mention it}` (PySide6 `mention_counts`): one pass over the folded text with
+/// every spelling at once (Aho-Corasick), the longest spelling winning where several start at the same place. A
+/// spelling with Latin letters must be a whole word; one in another script counts anywhere. A one-character
+/// spelling is not counted. A spelling several names share counts for each of them.
+pub fn mention_counts<I, S>(texts: I, spellings_by_name: &[(String, Vec<String>)]) -> HashMap<String, usize>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut counts: HashMap<String, usize> = spellings_by_name.iter().map(|(n, _)| (n.clone(), 0)).collect();
+    let mut owners: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_name, spellings)) in spellings_by_name.iter().enumerate() {
+        for s in spellings {
+            let s = fold(&norm_space(s));
+            if s.chars().count() >= 2 {
+                let rows = owners.entry(s).or_default();
+                if !rows.contains(&i) {
+                    rows.push(i);
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        return counts;
+    }
+    let patterns: Vec<String> = owners.keys().cloned().collect();
+    let latin: Vec<bool> = patterns.iter().map(|p| has_latin(p)).collect();
+    let Ok(finder) = aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(&patterns)
+    else {
+        return counts;
+    };
+    let mut hits = vec![0usize; patterns.len()];
+    for text in texts {
+        let text = fold(&norm_space(&glossarion_qa::glossary_name_check::html_to_text(text.as_ref())));
+        for m in finder.find_iter(&text) {
+            let p = m.pattern().as_usize();
+            if latin[p] && (word_char(text[..m.start()].chars().next_back()) || word_char(text[m.end()..].chars().next())) {
+                continue;
+            }
+            hits[p] += 1;
+        }
+    }
+    for (p, n) in hits.into_iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        for &i in &owners[&patterns[p]] {
+            *counts.entry(spellings_by_name[i].0.clone()).or_default() += n;
+        }
+    }
+    counts
+}
+
+/// `names` with the most mentioned first (PySide6 `frequency_order`); ties keep their order.
+pub fn frequency_order(names: &[String], counts: &HashMap<String, usize>) -> Vec<String> {
+    let mut order = names.to_vec();
+    order.sort_by_key(|n| std::cmp::Reverse(counts.get(n).copied().unwrap_or(0)));
+    order
+}
+
+/// What Pick characters counts the mentions in (PySide6 `frequency_sources`): the book's source file (EPUB, PDF,
+/// text), kind "source"; else the translated chapters, kind "translated"; else nothing ("").
+fn frequency_texts(source: &Path, translated: &[PathBuf]) -> (&'static str, Vec<String>) {
+    if source.is_file() {
+        let rules = crate::review::SpecialFileRules::new(true, "", "");
+        let texts: Vec<String> =
+            crate::review::extract_chapter_texts(source, &rules, &mut |_| {}).into_iter().map(|(_, t)| t).collect();
+        if !texts.is_empty() {
+            return ("source", texts);
+        }
+    }
+    let texts: Vec<String> = translated.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
+    if texts.is_empty() {
+        ("", Vec::new())
+    } else {
+        ("translated", texts)
+    }
+}
+
+fn files_signature(files: &[&Path]) -> Vec<(PathBuf, u64, u128)> {
+    files
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            let changed = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (p.to_path_buf(), meta.map(|m| m.len()).unwrap_or(0), changed)
+        })
+        .collect()
+}
+
+type FrequencyCacheEntry = (Vec<(PathBuf, u64, u128)>, Vec<(String, Vec<String>)>, HashMap<String, usize>, &'static str);
+
+fn frequency_cache() -> &'static Mutex<HashMap<PathBuf, FrequencyCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, FrequencyCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `({name: mentions}, kind)` for Pick characters' Most frequent order (PySide6 `pick_frequencies`): the book's
+/// source text (else its translated chapters, `translated`) counted with [`mention_counts`]. Cached per output
+/// folder while the files and the glossary's spellings stay the same. Slow on a long book: off the UI thread.
+pub fn pick_frequencies(
+    out: &Path,
+    source: &Path,
+    translated: &[PathBuf],
+    spellings: &[(String, Vec<String>)],
+) -> (HashMap<String, usize>, &'static str) {
+    // the files of the text that is counted: the source file, or (none) the translated chapters
+    let files: Vec<&Path> =
+        if source.is_file() { vec![source] } else { translated.iter().map(PathBuf::as_path).collect() };
+    let signature = files_signature(&files);
+    if let Some((sig, sp, counts, kind)) = frequency_cache().lock().ok().and_then(|c| c.get(out).cloned()) {
+        if sig == signature && sp == spellings {
+            return (counts, kind);
+        }
+    }
+    let (kind, texts) = frequency_texts(source, translated);
+    let counts = mention_counts(&texts, spellings);
+    if let Ok(mut cache) = frequency_cache().lock() {
+        cache.insert(out.to_path_buf(), (signature, spellings.to_vec(), counts.clone(), kind));
+    }
+    (counts, kind)
+}
+
 /// How the translated text mentions `name`: its full name, the glossary's aliases, and each name
 /// part of at least three letters that no other glossary entry shares.
 /// For many names, ask one [`SpellingIndex`].
@@ -2801,8 +3141,80 @@ const APPEARANCE_ALTERNATIVES: &str = concat!(
     r"jeans|dress|gown|robes?|cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|",
     r"earrings?|necklace|choker|collar|scarf|necktie|apron|blond|blonde|brunette|black-haired|white-haired|",
     r"silver-haired|red-haired|graying|greying|pale|tanned|youthful|elderly|wrinkles?|wrinkled|",
-    r"handsome|beautiful|appearance|looked like|looks like|resembled"
+    r"handsome|beautiful|appearance|looked like|looks like|resembled|",
+    r"stockings|tights|heels|sneakers|sandals|slippers|pajamas|cardigan|sweater|vest|helmet|goggles|headband|",
+    r"ribbon|hairpin|bracelet|",
+    r"looks no older|looked no older|looks older|looked older|looks younger|looked younger"
 );
+
+/// The appearance words that name a fixed trait of the body (hair, build, skin, age look): what a
+/// reference sheet needs most (PySide6 `TRAIT_WORDS`).
+const TRAIT_WORDS: &[&str] = &[
+    "hair", "haired", "eyed", "lashes", "complexion", "freckles", "scar", "scars", "tattoo", "tattoos", "beard",
+    "mustache", "moustache", "stubble", "bald", "ponytail", "braid", "braids", "bangs", "curl", "curls", "curly",
+    "tall", "slender", "slim", "petite", "plump", "stout", "muscular", "build", "height", "figure", "blond", "blonde",
+    "brunette", "black-haired", "white-haired", "silver-haired", "red-haired", "graying", "greying", "pale", "tanned",
+    "youthful", "elderly", "wrinkle", "wrinkles", "wrinkled", "handsome", "beautiful", "looks no older",
+    "looked no older", "looks older", "looked older", "looks younger", "looked younger",
+];
+
+/// The appearance words that also name a gesture or a likeness ("narrowed her eyes", "a sour
+/// face"): ranked after traits and what is worn (PySide6 `GESTURE_WORDS`).
+const GESTURE_WORDS: &[&str] = &[
+    "eye", "eyes", "eyebrow", "eyebrows", "brow", "brows", "face", "faced", "features", "cheek", "cheeks", "lips",
+    "nose", "jaw", "chin", "forehead", "shoulders", "skin", "wore", "wearing", "wears", "dressed", "looked like",
+    "looks like", "resembled",
+];
+
+/// Phrases that use an appearance word without describing looks ("wore a faint smile", "get
+/// under my skin", "by the collar") (PySide6 `NOT_LOOKS_PHRASES`).
+fn not_looks_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(
+        &CELL,
+        concat!(
+            r"(?i)\bunder\s+(?:[\w'-]+\s+)?skin\b",
+            r"|\b(?:wore|wearing|wears|wear)\s+(?:[\w'-]+\s+){0,3}?(?:smiles?|smirks?|grins?|frowns?|scowls?|expressions?|",
+            r"looks?)\b",
+            r"|\bby\s+the\s+collar\b|\bfigure\s+of\s+speech\b"
+        ),
+    )
+}
+
+/// How much a set of appearance words tells an illustrator, for ranking passages: (trait words,
+/// words that are no gesture, all words) (PySide6 `passage_rank`).
+fn passage_rank<'a, I: IntoIterator<Item = &'a String>>(words: I) -> (usize, usize, usize) {
+    let (mut traits, mut worn, mut all) = (0, 0, 0);
+    for w in words {
+        all += 1;
+        if TRAIT_WORDS.contains(&w.as_str()) {
+            traits += 1;
+        }
+        if !GESTURE_WORDS.contains(&w.as_str()) {
+            worn += 1;
+        }
+    }
+    (traits, worn, all)
+}
+
+/// [`appearance_words`] of a paragraph without what the narration says the narrator ("my") owns
+/// (quoted speech kept): the words of a passage picked for a character who is not the narrator
+/// (PySide6 `others_appearance_words`).
+pub fn others_appearance_words(text: &str) -> HashSet<String> {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    static MINE: OnceLock<Regex> = OnceLock::new();
+    let quoted = rx(&QUOTED, "\u{201c}[^\u{201d}]*\u{201d}|\"[^\"]*\"|\u{300c}[^\u{300d}]*\u{300d}|\u{300e}[^\u{300f}]*\u{300f}");
+    let mine = rx(&MINE, r"(?i)\bmy\b(?:\s+[\w'-]+){1,3}");
+    let mut out = String::new();
+    let mut last = 0;
+    for q in quoted.find_iter(text) {
+        out.push_str(&mine.replace_all(&text[last..q.start()], " "));
+        out.push_str(q.as_str());
+        last = q.end();
+    }
+    out.push_str(&mine.replace_all(&text[last..], " "));
+    appearance_words(&out)
+}
 
 /// Words between "my" and the thing it owns that show it is not owned by "my" ("my office was
 /// wearing") (PySide6 `_NOT_POSSESSED`).
@@ -2860,7 +3272,9 @@ pub fn narrator_looks(text: &str) -> bool {
 
 /// The different appearance words of a paragraph, lower case (PySide6 `appearance_words`).
 pub fn appearance_words(text: &str) -> HashSet<String> {
-    appearance_re().find_iter(text).map(|m| m.as_str().to_lowercase()).collect()
+    // a word inside a phrase that does not describe looks is not counted
+    let text = not_looks_re().replace_all(text, " ");
+    appearance_re().find_iter(&text).map(|m| m.as_str().to_lowercase()).collect()
 }
 
 /// How many different appearance words a paragraph has (PySide6 `appearance_score`).
@@ -2923,23 +3337,25 @@ pub fn find_passages<I: IntoIterator<Item = String>>(
     // (score, index, passage)
     type Mention = (usize, usize, String);
     for who in order_names {
+        // what the narration says the narrator owns ("my coat") tells nothing about another character's looks
+        let looks: fn(&str) -> HashSet<String> =
+            if Some(who) == narrator { appearance_words } else { others_appearance_words };
         let mut mentions: Vec<Mention> = Vec::new();
         for (index, text) in paragraphs.iter().enumerate() {
             if !named[index].contains(&who) {
                 continue;
             }
-            let (mut passage, mut score) = (text.clone(), appearance_score(text));
+            let mut passage = text.clone();
             if index + 1 < paragraphs.len() && named[index + 1].is_empty() && appearance_score(&paragraphs[index + 1]) > 0 {
                 passage = format!("{text} {}", paragraphs[index + 1]);
-                score = appearance_score(&passage);
             }
-            mentions.push((score, index, passage));
+            mentions.push((looks(&passage).len(), index, passage));
         }
         if mentions.is_empty() {
             continue;
         }
         let mut rest: Vec<(Mention, HashSet<String>)> =
-            mentions[1..].iter().map(|m| (m.clone(), appearance_words(&m.2))).collect();
+            mentions[1..].iter().map(|m| (m.clone(), looks(&m.2))).collect();
         let mut shared: HashMap<String, usize> = HashMap::new();
         for (_, words) in &rest {
             for w in words {
@@ -2947,11 +3363,11 @@ pub fn find_passages<I: IntoIterator<Item = String>>(
             }
         }
         let mut by_score: Vec<&(Mention, HashSet<String>)> = rest.iter().collect();
-        by_score.sort_by(|a, b| b.0 .0.cmp(&a.0 .0).then(a.0 .1.cmp(&b.0 .1)));
+        by_score.sort_by(|a, b| passage_rank(&b.1).cmp(&passage_rank(&a.1)).then(a.0 .1.cmp(&b.0 .1)));
         let top_n = ((limit + 1) / 2).saturating_sub(1);
         let top: Vec<usize> = by_score.iter().take(top_n).filter(|r| r.0 .0 > 0).map(|r| r.0 .1).collect();
         let mut order: Vec<Mention> = vec![mentions[0].clone()];
-        let mut covered = appearance_words(&mentions[0].2);
+        let mut covered = looks(&mentions[0].2);
         for t in &top {
             let r = rest.iter().find(|r| r.0 .1 == *t).expect("top mention");
             order.push(r.0.clone());
@@ -2962,10 +3378,11 @@ pub fn find_passages<I: IntoIterator<Item = String>>(
             let key = |r: &(Mention, HashSet<String>)| {
                 let new: Vec<&String> = r.1.iter().filter(|w| !covered.contains(*w)).collect();
                 let shared_sum: usize = new.iter().map(|w| shared.get(*w).copied().unwrap_or(0)).sum();
-                (new.len(), shared_sum, r.0 .0, std::cmp::Reverse(r.0 .1))
+                let (traits, worn, all) = passage_rank(new.iter().copied());
+                (traits, worn, all, shared_sum, r.0 .0, std::cmp::Reverse(r.0 .1))
             };
             let best = (0..rest.len()).max_by_key(|&i| key(&rest[i])).expect("rest");
-            if key(&rest[best]).0 == 0 {
+            if key(&rest[best]).2 == 0 {
                 break;
             }
             let (m, words) = rest.remove(best);
@@ -3244,15 +3661,34 @@ pub fn character_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> Str
 }
 
 fn entry_text_of(found: &[&GEntry], name: &str, s: &Settings) -> String {
+    entry_text_with(found, name, s, false)
+}
+
+/// [`entry_text_of`]; `previous_column`: each line's description also carries the row's `previous_descriptions`
+/// column ([`description_with_previous`]; the profile prompts).
+fn entry_text_with(found: &[&GEntry], name: &str, s: &Settings, previous_column: bool) -> String {
     let Some(first) = found.first() else {
         return String::new();
     };
     let entry = found.iter().find(|e| !norm_space(&e.description).is_empty()).unwrap_or(first);
-    let mut lines = vec![glossary_entry_line(name, &entry.description, s)];
+    let description = if previous_column {
+        // the earlier descriptions of every row of that name go with the one line the name gets
+        let previous: Vec<String> = found.iter().flat_map(|e| e.previous.iter().cloned()).collect();
+        description_with_previous(&entry.description, &previous)
+    } else {
+        entry.description.clone()
+    };
+    let mut lines = vec![glossary_entry_line(name, &description, s)];
     // the character's other names (same-character links): their glossary lines too
     for e in found {
         for (other, description) in &e.linked {
-            let line = glossary_entry_line(other, description, s);
+            let description = if previous_column {
+                let previous = e.linked_previous.iter().find(|(n, _)| n == other).map(|(_, p)| p.as_slice()).unwrap_or(&[]);
+                description_with_previous(description, previous)
+            } else {
+                description.clone()
+            };
+            let line = glossary_entry_line(other, &description, s);
             if !lines.contains(&line) {
                 lines.push(line);
             }
@@ -3332,10 +3768,185 @@ pub const NOT_VISIBLE_LABEL: &str = "Not a visible thing";
 pub const NOT_VISIBLE_CLEAR_LABEL: &str = "Ask again";
 pub const NOT_VISIBLE_TOOLTIP: &str = "The profile reply said this is not something that can be seen, so Auto Expand Profiles makes no sheet for it and its glossary line stays text. Ask again clears the mark.";
 
-/// True when an object profile reply is just the word `unspecified`: case-insensitive, ignoring surrounding quotes, a
-/// final full stop and whitespace. A JSON profile whose fields say unspecified is not (it is a thing with no details
-/// given; PySide6 `object_profile_unspecified`).
+/// `references.json` key of the comments of the "Not a visible thing" entries (`{name: comment}`): the `"comment"` of
+/// a profile reply whose `"appearance"` was `"unspecified"` (PySide6 `NOT_VISIBLE_COMMENTS_KEY`).
+pub const NOT_VISIBLE_COMMENTS_KEY: &str = "not_visible_comments";
+
+/// `(not visible, comment)` of an object profile reply: a JSON object (code fences tolerated) whose `"appearance"` is
+/// the string `unspecified` is not visible, with its `"comment"`; so is the bare word `unspecified` (the earlier
+/// prompt's reply, no comment). A JSON profile whose fields say unspecified is visible (PySide6
+/// `parse_not_visible_reply`).
+pub fn parse_not_visible_reply(reply: &str) -> (bool, String) {
+    if bare_unspecified(reply) {
+        return (true, String::new());
+    }
+    let Ok(data) = extract_json_object(reply) else {
+        // the prompt's own words without the braces: "appearance": "unspecified", "comment": "..."
+        static APPEARANCE: OnceLock<Regex> = OnceLock::new();
+        static COMMENT: OnceLock<Regex> = OnceLock::new();
+        if !rx(&APPEARANCE, r#"(?i)"appearance"\s*:\s*"\s*unspecified\s*[.。]?\s*""#).is_match(reply) {
+            return (false, String::new());
+        }
+        let comment = rx(&COMMENT, r#"(?is)"comment"\s*:\s*"((?:[^"\\]|\\.)*)""#)
+            .captures(reply)
+            .map(|c| {
+                let raw = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
+            })
+            .map(|c| norm_space(&c))
+            .unwrap_or_default();
+        return (true, comment);
+    };
+    match data.get("appearance") {
+        Some(Value::String(appearance)) if bare_unspecified(appearance) => {
+            let comment = data.get("comment").and_then(Value::as_str).map(norm_space).unwrap_or_default();
+            (true, comment)
+        }
+        _ => (false, String::new()),
+    }
+}
+
+/// True when an object profile reply says the entry is not something that can be seen ([`parse_not_visible_reply`];
+/// PySide6 `object_profile_unspecified`).
 pub fn object_profile_unspecified(reply: &str) -> bool {
+    parse_object_type_reply(reply).0 == TYPE_OTHER
+}
+
+// The profile's own type (separate from the glossary entry's type column): "Character" (an entry whose glossary
+// type has "Include gender field" on: set by Glossarion, the model is not asked), "Object" (a thing that can be
+// drawn) or "Other" (cannot be drawn: the "Not a visible thing" mark) (PySide6 `PROFILE_TYPE_KEY` ...).
+pub const PROFILE_TYPE_KEY: &str = "type";
+pub const TYPE_CHARACTER: &str = "Character";
+pub const TYPE_OBJECT: &str = "Object";
+pub const TYPE_OTHER: &str = "Other";
+pub const PROFILE_TYPES: [&str; 3] = [TYPE_CHARACTER, TYPE_OBJECT, TYPE_OTHER];
+
+/// `Character` / `Object` / `Other` from a reply's `"type"` value (case and a final full stop ignored), '' for
+/// anything else (PySide6 `coerce_profile_type`).
+pub fn coerce_profile_type(value: &str) -> &'static str {
+    let text = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    let text = text.trim_end_matches(['.', '\u{3002}']).trim().to_lowercase();
+    PROFILE_TYPES.iter().copied().find(|k| k.to_lowercase() == text).unwrap_or("")
+}
+
+/// `(type, comment)` of an object profile reply: `Other` (not something that can be seen, with the reply's
+/// `"comment"`) or `Object`. A reply with no type is read the way the earlier prompts asked (`"appearance":
+/// "unspecified"`, the bare word `unspecified`: [`parse_not_visible_reply`]) (PySide6 `parse_object_type_reply`).
+pub fn parse_object_type_reply(reply: &str) -> (&'static str, String) {
+    if coerce_profile_type(reply) == TYPE_OTHER {
+        return (TYPE_OTHER, String::new());
+    }
+    match extract_json_object(reply) {
+        Ok(data) => {
+            if let Some(value) = data.get(PROFILE_TYPE_KEY) {
+                let kind = value.as_str().map(coerce_profile_type).unwrap_or("");
+                if kind == TYPE_OTHER {
+                    let comment = data.get("comment").and_then(Value::as_str).map(norm_space).unwrap_or_default();
+                    return (TYPE_OTHER, comment);
+                }
+                if !kind.is_empty() {
+                    return (TYPE_OBJECT, String::new());
+                }
+            }
+        }
+        Err(_) => {
+            // the prompt's own words without the braces: "type": "Other", "comment": "..."
+            static TYPE: OnceLock<Regex> = OnceLock::new();
+            static COMMENT: OnceLock<Regex> = OnceLock::new();
+            let found = rx(&TYPE, r#"(?i)"type"\s*:\s*"\s*([A-Za-z]+)\s*[.。]?\s*""#).captures(reply);
+            if found.and_then(|c| c.get(1)).map(|m| coerce_profile_type(m.as_str())) == Some(TYPE_OTHER) {
+                let comment = rx(&COMMENT, r#"(?is)"comment"\s*:\s*"((?:[^"\\]|\\.)*)""#)
+                    .captures(reply)
+                    .map(|c| {
+                        let raw = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                        serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
+                    })
+                    .map(|c| norm_space(&c))
+                    .unwrap_or_default();
+                return (TYPE_OTHER, comment);
+            }
+        }
+    }
+    let (unseen, comment) = parse_not_visible_reply(reply);
+    if unseen {
+        (TYPE_OTHER, comment)
+    } else {
+        (TYPE_OBJECT, String::new())
+    }
+}
+
+/// The `"type"` of a stored JSON profile, '' when it has none or is prose (PySide6 `profile_json_type`).
+pub fn profile_json_type(text: &str) -> &'static str {
+    match parse_profile_json(text).as_ref().and_then(|v| v.get(PROFILE_TYPE_KEY)) {
+        Some(ProfileValue::Str(s)) => coerce_profile_type(s),
+        _ => "",
+    }
+}
+
+/// A JSON profile with `"type": kind` as its first key (indented like [`normalize_profile_reply`]); a prose
+/// profile, or an unknown `kind`, as it is (PySide6 `with_profile_type`).
+pub fn with_profile_type(text: &str, kind: &str) -> String {
+    let kind = coerce_profile_type(kind);
+    let (Some(ProfileValue::Object(items)), false) = (parse_profile_json(text), kind.is_empty()) else {
+        return text.to_string();
+    };
+    let mut out = vec![(PROFILE_TYPE_KEY.to_string(), ProfileValue::Str(kind.to_string()))];
+    out.extend(items.into_iter().filter(|(k, _)| k != PROFILE_TYPE_KEY));
+    let mut s = String::new();
+    ProfileValue::Object(out).write_indented(&mut s, 0);
+    s
+}
+
+/// The type of `name`'s profile: `Other` for an entry marked "Not a visible thing", `Character` for an entry
+/// whose glossary type has the gender field, else `Object`; '' for an object entry with no profile yet (PySide6
+/// `profile_type`).
+pub fn profile_type(refs: &References, entries: &[GEntry], name: &str, types: &[EntryTypeConfig]) -> &'static str {
+    if refs.is_not_visible(name) {
+        return TYPE_OTHER;
+    }
+    if !is_object_entry(entries, name, types) {
+        return TYPE_CHARACTER;
+    }
+    let text = refs.profile_text(name);
+    if text.is_empty() {
+        return "";
+    }
+    if profile_json_type(&text) == TYPE_OTHER {
+        TYPE_OTHER
+    } else {
+        TYPE_OBJECT
+    }
+}
+
+/// Profiles saved before the `"type"` field get one: `Character` for an entry whose glossary type has the gender
+/// field, `Object` for any other entry's profile, `Other` for a profile of an entry marked "Not a visible thing". A
+/// prose profile and a profile that has a type stay. True when `refs` changed (PySide6 `migrate_profile_types`).
+pub fn migrate_profile_types(refs: &mut References, entries: &[GEntry], types: &[EntryTypeConfig]) -> bool {
+    let mut changed = false;
+    for i in 0..refs.profiles.len() {
+        let (name, text) = (refs.profiles[i].0.clone(), refs.profiles[i].1.text.clone());
+        if text.trim().is_empty() || parse_profile_json(&text).is_none() || !profile_json_type(&text).is_empty() {
+            continue;
+        }
+        let kind = if !is_object_entry(entries, &name, types) {
+            TYPE_CHARACTER
+        } else if refs.is_not_visible(&name) {
+            TYPE_OTHER
+        } else {
+            TYPE_OBJECT
+        };
+        let new = with_profile_type(&text, kind);
+        if new != text {
+            refs.profiles[i].1.text = new;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// True when `reply` is just the word `unspecified`: case-insensitive, ignoring surrounding quotes, a final full stop
+/// and whitespace.
+fn bare_unspecified(reply: &str) -> bool {
     const QUOTES: &str = "\"'`\u{201c}\u{201d}\u{2018}\u{2019}\u{ab}\u{bb}";
     let mut text = reply.trim().to_string();
     loop {
@@ -4049,7 +4660,8 @@ pub struct Sheet {
 /// that do not clash (two clash when they are worn on the same body part) -- from sheet 1; 3. each
 /// other outfit, no accessories -- from sheet 1; 4. the outfits that differ from an earlier one only
 /// in the shoes -- from that outfit's sheet; 5. the other choices of clashing accessories, then the
-/// other outfits with their accessories -- from that outfit's sheet. A sheet identical to an earlier
+/// other outfits with their accessories -- from that outfit's sheet. An outfit with no clothes and
+/// no shoes given is the usual outfit (no sheet of its own). A sheet identical to an earlier
 /// one is skipped; one outfit and no accessories (or a prose profile) is one sheet. `max_sheets`
 /// cuts the list (the parents come first, so they stay).
 pub fn sheet_plan(text: &str, max_sheets: Option<usize>) -> Vec<Sheet> {
@@ -4063,7 +4675,10 @@ pub fn sheet_plan(text: &str, max_sheets: Option<usize>) -> Vec<Sheet> {
 
     let mut add = |sheets: &mut Vec<Sheet>, index: usize, items: &[String], parent: Option<String>| -> String {
         let outfit = &outfits[index];
-        let outfit_text = outfit.text();
+        // an outfit whose clothes and shoes the profile does not give is the usual outfit: no sheet of
+        // its own, its accessories are drawn on the usual outfit
+        let own = outfit.text();
+        let outfit_text = if own.is_empty() { outfits[0].text() } else { own };
         let mut parts: Vec<String> = items.iter().map(|i| norm_match(i)).collect();
         parts.sort();
         let key = (norm_match(&outfit_text), parts);
@@ -4138,7 +4753,11 @@ pub fn sheet_plan(text: &str, max_sheets: Option<usize>) -> Vec<Sheet> {
     }
     for index in 1..outfits.len() {
         if !base.contains_key(&index) {
-            let id = add(&mut sheets, index, &[], Some(bare[&0].clone()));
+            let id = if outfits[index].text().is_empty() {
+                bare[&0].clone()
+            } else {
+                add(&mut sheets, index, &[], Some(bare[&0].clone()))
+            };
             bare.insert(index, id);
         }
     }
@@ -4171,12 +4790,14 @@ pub fn sheet_outfit_text(s: &Settings, sheet: &Sheet) -> String {
         return String::new();
     }
     let name = if sheet.accessories.is_empty() { "sheet_outfit_bare" } else { "sheet_outfit_with" };
+    // the outfit's own closing full stop goes: the placeholder text goes on after it
+    let outfit = sheet.outfit_text.trim_end_matches([' ', '.']).to_string();
     let text = fill_placeholders(
         &s.placeholder_text(name),
-        &[("outfit", sheet.outfit_text.clone()), ("accessories", join_items(&sheet.accessories))],
+        &[("outfit", outfit.clone()), ("accessories", join_items(&sheet.accessories))],
         &[],
     );
-    if sheet.outfit_text.is_empty() {
+    if outfit.is_empty() {
         text.trim().trim_start_matches(|c: char| ",;: ".contains(c)).trim().to_string()
     } else {
         text.trim().to_string()
@@ -4360,6 +4981,9 @@ pub struct References {
     pub profiles: Vec<(String, Profile)>,
     pub generated: Vec<String>,
     pub style_book: Option<String>,
+    /// "Generated image": the picked picture (`style_generated`, relative to the output folder, e.g.
+    /// `Interactive_Images/Glossarion_ch001_1.png`); None = the book's first generated picture.
+    pub style_generated: Option<String>,
     /// The glossary entries picked by hand (`picked`, PySide6 Pick characters); None = never picked
     /// (the filter and Max characters choose). An empty list is a pick too.
     pub picked: Option<Vec<String>>,
@@ -4370,6 +4994,8 @@ pub struct References {
     /// The object entries marked "Not a visible thing" (`not_visible`: a list of names): no sheet, no gallery picture,
     /// never asked again until the mark is cleared.
     pub not_visible: Vec<String>,
+    /// The profile reply's comment of each of those entries (`not_visible_comments`: `{name: comment}`).
+    pub not_visible_comments: Vec<(String, String)>,
     /// The reference sheets Glossarion drew (`sheets`: `{relative path: {id, label, order}}`).
     pub sheets: Vec<(String, SheetInfo)>,
     /// The names you gave pictures (`picture_names`: `{relative path: name}`; Rename sheet…).
@@ -4431,17 +5057,19 @@ pub fn coerce_priority(v: &Value) -> i64 {
 }
 
 /// The `references.json` keys [`References`] reads itself; any other key goes to `extra`.
-const REFERENCES_KEYS: [&str; 15] = [
+const REFERENCES_KEYS: [&str; 17] = [
     "version",
     "characters",
     "style",
     "profiles",
     "generated",
     "style_book",
+    "style_generated",
     "picked",
     "narrator",
     PRIORITY_KEY,
     NOT_VISIBLE_KEY,
+    NOT_VISIBLE_COMMENTS_KEY,
     SHEETS_KEY,
     crate::interactive_images_art::PICTURE_NAMES_KEY,
     crate::interactive_images_art::PICTURE_ORDER_KEY,
@@ -4499,6 +5127,8 @@ impl References {
             }
         }
         refs.style_book = data.get("style_book").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+        refs.style_generated =
+            data.get("style_generated").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
         refs.picked = data.get("picked").filter(|v| v.is_array()).map(|v| clean_picked_names(&string_list(Some(v))));
         refs.narrator =
             data.get("narrator").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -4507,6 +5137,15 @@ impl References {
             let name = item.as_str().map(norm_space).unwrap_or_default();
             if !name.is_empty() && !refs.not_visible.contains(&name) {
                 refs.not_visible.push(name);
+            }
+        }
+        if let Some(Value::Object(comments)) = data.get(NOT_VISIBLE_COMMENTS_KEY) {
+            // the reply's "comment" of each of those entries (a comment without its mark is dropped)
+            for (name, value) in comments {
+                let (name, comment) = (norm_space(name), value.as_str().map(norm_space).unwrap_or_default());
+                if !comment.is_empty() && refs.is_not_visible(&name) {
+                    refs.not_visible_comments.push((name, comment));
+                }
             }
         }
         if let Some(Value::Object(priority)) = data.get(PRIORITY_KEY) {
@@ -4575,6 +5214,9 @@ impl References {
         if let Some(sb) = &self.style_book {
             out["style_book"] = json!(sb);
         }
+        if let Some(sg) = &self.style_generated {
+            out["style_generated"] = json!(sg);
+        }
         if let Some(picked) = &self.picked {
             out["picked"] = json!(picked);
         }
@@ -4587,6 +5229,13 @@ impl References {
         }
         if !self.not_visible.is_empty() {
             out[NOT_VISIBLE_KEY] = json!(self.not_visible);
+        }
+        if !self.not_visible_comments.is_empty() {
+            let mut comments = Map::new();
+            for (name, comment) in &self.not_visible_comments {
+                comments.insert(name.clone(), json!(comment));
+            }
+            out[NOT_VISIBLE_COMMENTS_KEY] = Value::Object(comments);
         }
         if !self.sheets.is_empty() {
             let mut sheets = Map::new();
@@ -4614,11 +5263,46 @@ impl References {
             return false;
         }
         let folded = fold(&name);
+        if !flag {
+            self.not_visible_comments.retain(|(n, _)| fold(&norm_space(n)) != folded);
+        }
         self.not_visible.retain(|n| fold(&norm_space(n)) != folded);
         if flag {
             self.not_visible.push(name);
         }
         flag != had
+    }
+
+    /// Mark `name` "Not a visible thing" with the profile reply's `comment` (an empty comment removes the stored one).
+    /// True when this changed the references (PySide6 `set_not_visible(refs, name, True, comment)`).
+    pub fn set_not_visible_with_comment(&mut self, name: &str, comment: &str) -> bool {
+        let name = norm_space(name);
+        if name.is_empty() {
+            return false;
+        }
+        let marked = self.set_not_visible(&name, true);
+        let comment = norm_space(comment);
+        if self.not_visible_comment(&name) == comment {
+            return marked;
+        }
+        let folded = fold(&name);
+        self.not_visible_comments.retain(|(n, _)| fold(&norm_space(n)) != folded);
+        if !comment.is_empty() {
+            // under the name the mark has
+            let marked_name = self.not_visible.iter().find(|n| fold(&norm_space(n)) == folded).cloned().unwrap_or(name);
+            self.not_visible_comments.push((marked_name, comment));
+        }
+        true
+    }
+
+    /// The stored comment of "Not a visible thing" entry `name` ('' when none; PySide6 `not_visible_comment`).
+    pub fn not_visible_comment(&self, name: &str) -> String {
+        let folded = fold(&norm_space(name));
+        self.not_visible_comments
+            .iter()
+            .find(|(n, _)| fold(&norm_space(n)) == folded)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
     }
 
     /// The priority of `name` in this book (0 = none; PySide6 `character_priority`).
@@ -5158,14 +5842,19 @@ pub const STYLE_REFERENCE_PATH_KEY: &str = "interactive_images_style_reference_p
 pub const STYLE_REFERENCE_NONE: &str = "none";
 pub const STYLE_REFERENCE_CUSTOM: &str = "custom";
 pub const STYLE_REFERENCE_BOOK: &str = "book";
+/// "Generated image": one of the pictures Interactive Images made for the book (per book, `style_generated`).
+pub const STYLE_REFERENCE_GENERATED: &str = "generated";
+/// The Generated image thumbnail's text when the book has none.
+pub const STYLE_GENERATED_NONE: &str = "This book has no generated images";
 pub const STYLE_REFERENCE_DEFAULT: &str = "halgakos_human";
 /// `(stored value, label)`: the dropdown of every app.
-pub const STYLE_REFERENCE_OPTIONS: [(&str, &str); 6] = [
+pub const STYLE_REFERENCE_OPTIONS: [(&str, &str); 7] = [
     (STYLE_REFERENCE_NONE, "None"),
     ("halgakos_human", "Halgakos (human)"),
     ("halgakos_features", "Halgakos (full features)"),
     ("lilith", "Lilith"),
     (STYLE_REFERENCE_BOOK, "Book's own image"),
+    (STYLE_REFERENCE_GENERATED, "Generated image"),
     (STYLE_REFERENCE_CUSTOM, "Your own image"),
 ];
 pub const STYLE_REFERENCE_HINT: &str = "Attached as the art style to every character reference-sheet request, so the drawn characters follow its look. A book's own art-style images (below) take its place; it counts against the image model's reference limit.";
@@ -5335,6 +6024,30 @@ pub fn set_book_style_image(output_dir: &Path, refs: &mut References, path: &Pat
     refs.style_book = Some(rel.to_string_lossy().replace('\\', "/"));
 }
 
+/// The pictures "Generated image" can use: the ones Replace art › From generated images… lists (the chapter pictures,
+/// then the drawn sheets; still images only), as files.
+pub fn generated_style_images(output_dir: &Path, refs: &References) -> Vec<PathBuf> {
+    let folder = interactive_dir(output_dir);
+    crate::interactive_images_art::generated_pictures(output_dir, refs).into_iter().map(|i| folder.join(i.file)).collect()
+}
+
+/// The picture "Generated image" uses: the one picked (`style_generated`) while it exists, else the book's first
+/// generated picture; None when the book has none.
+pub fn generated_style_image(output_dir: &Path, refs: &References) -> Option<PathBuf> {
+    if let Some(rel) = &refs.style_generated {
+        let path = output_dir.join(rel);
+        if !rel.contains("..") && path.is_file() {
+            return Some(path);
+        }
+    }
+    generated_style_images(output_dir, refs).into_iter().next()
+}
+
+/// A generated picture's `style_generated` value: its path relative to the output folder, with forward slashes.
+pub fn style_generated_rel(output_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(output_dir).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
 /// `style_reference_file`: the Art style reference picture to attach, or None (None chosen, or the
 /// file is missing / not an image: a moved own image is skipped, never an error).
 pub fn style_reference_file(
@@ -5349,6 +6062,7 @@ pub fn style_reference_file(
             (!own.is_empty()).then(|| PathBuf::from(own))
         }
         STYLE_REFERENCE_BOOK => output_dir.and_then(|o| book_style_image(o, refs, source_epub)),
+        STYLE_REFERENCE_GENERATED => output_dir.and_then(|o| generated_style_image(o, refs)),
         other => builtin_style_reference_path(other),
     }?;
     (path.is_file() && is_reference_image(&path)).then_some(path)
@@ -5358,7 +6072,7 @@ pub fn style_reference_file(
 // Progress (`Interactive_Images/interactive_images_progress.json`)
 // ---------------------------------------------------------------------------------------------
 
-fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -5738,6 +6452,7 @@ pub(crate) async fn generate_image(
             base_req: &req,
             max_retries: 3,
             cancel,
+            soft_stop: None,
             bus,
             job_id,
             book_id: "",
@@ -5828,6 +6543,163 @@ pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(O
     picked
 }
 
+// ---------------------------------------------------------------------------------------------
+// "Fix this image" presets (PySide6 `interactive_images_core`): the built-in ones and your own
+// (`interactive_images_fix_user_presets`); a built-in's text is editable in place: the edit is kept in
+// `interactive_images_fix_builtin_overrides` (only the edited ones) and Reset to default drops it
+// ---------------------------------------------------------------------------------------------
+
+pub const FIX_USER_PRESETS_KEY: &str = "interactive_images_fix_user_presets";
+pub const FIX_LAST_PRESET_KEY: &str = "interactive_images_fix_last_preset";
+pub const FIX_BUILTIN_OVERRIDES_KEY: &str = "interactive_images_fix_builtin_overrides";
+/// PySide6 core FIX_RESET_LABEL / FIX_RESET_TOOLTIP (verbatim).
+pub const FIX_RESET_LABEL: &str = "Reset to default";
+pub const FIX_RESET_TOOLTIP: &str = "Put this built-in preset's own text back";
+/// The built-in fix presets (PySide6 `prompt_defaults.INTERACTIVE_IMAGES_FIX_PRESETS`, verbatim), in their order.
+pub const FIX_PRESETS: [(&str, &str); 7] = [
+    (
+        "Find and fix mistakes",
+        "Find and fix any drawing mistakes in this picture, such as wrong anatomy or objects that make no sense. Keep everything else the same.",
+    ),
+    ("Hands and fingers", "Fix the hands: each hand has five fingers and a natural shape. Keep everything else the same."),
+    ("Arms, legs and pose", "Fix the anatomy: arms, legs and body in a natural, believable pose. Keep everything else the same."),
+    (
+        "Face and eyes",
+        "Fix the faces: natural features, with both eyes matching in size, shape and direction. Keep everything else the same.",
+    ),
+    ("Extra or missing things", "Fix the people and objects: each appears once and is complete. Keep everything else the same."),
+    (
+        "Text in the picture",
+        "Make the picture wordless: replace any lettering with plain surfaces that match their surroundings. Keep everything else the same.",
+    ),
+    (
+        "Match the character references",
+        "Redraw the characters in the last image so they look like their reference images:\n{reference_list}\nKeep the scene, pose and composition the same.",
+    ),
+];
+
+pub fn is_builtin_fix_preset(name: &str) -> bool {
+    FIX_PRESETS.iter().any(|(n, _)| *n == name)
+}
+
+/// Your own fix presets (`{name: text}`; a blank name or a non-text value is left out).
+pub fn fix_user_presets(cfg: &Map<String, Value>) -> Vec<(String, String)> {
+    cfg.get(FIX_USER_PRESETS_KEY)
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter(|(n, v)| !n.trim().is_empty() && v.is_string())
+                .map(|(n, v)| (n.clone(), v.as_str().unwrap_or("").to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Your own text for the built-in presets you edited (`{name: text}`; an unknown name or a non-text value is left out).
+pub fn fix_builtin_overrides(cfg: &Map<String, Value>) -> Map<String, Value> {
+    cfg.get(FIX_BUILTIN_OVERRIDES_KEY)
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter(|(n, v)| is_builtin_fix_preset(n) && v.is_string()).map(|(n, v)| (n.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// The built-in text of preset `name` (None for one of yours or an unknown name).
+pub fn fix_preset_default(name: &str) -> Option<&'static str> {
+    FIX_PRESETS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+}
+
+/// The `interactive_images_fix_builtin_overrides` value to store: Null once no built-in is edited (PySide6 drops the key).
+fn overrides_value(map: Map<String, Value>) -> Value {
+    if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
+    }
+}
+
+/// **💾 Save** (and Fix) in the Fix window: `text` becomes preset `name`'s text. A built-in keeps it as your edit in
+/// `interactive_images_fix_builtin_overrides` (its own text again drops the edit, so a later version's new default
+/// still reaches it); one of yours is updated. Answers the setting to store and its value. An unknown name or an empty
+/// text is refused (PySide6's messages).
+pub fn set_fix_preset_text(cfg: &Map<String, Value>, name: &str, text: &str) -> std::result::Result<(&'static str, Value), String> {
+    if text.trim().is_empty() {
+        return Err("The preset text is empty".into());
+    }
+    if let Some(default) = fix_preset_default(name) {
+        let mut overrides = fix_builtin_overrides(cfg);
+        if text == default {
+            overrides.remove(name);
+        } else {
+            overrides.insert(name.to_string(), json!(text));
+        }
+        return Ok((FIX_BUILTIN_OVERRIDES_KEY, overrides_value(overrides)));
+    }
+    let mut stored: Map<String, Value> = fix_user_presets(cfg).into_iter().map(|(n, t)| (n, json!(t))).collect();
+    if !stored.contains_key(name) {
+        return Err(format!("'{name}' is not a preset"));
+    }
+    stored.insert(name.to_string(), json!(text));
+    Ok((FIX_USER_PRESETS_KEY, Value::Object(stored)))
+}
+
+/// **Reset to default**: built-in preset `name` without your edit. Answers the overrides value to store and the
+/// built-in text (None: not a built-in).
+pub fn reset_fix_preset(cfg: &Map<String, Value>, name: &str) -> Option<(Value, &'static str)> {
+    let default = fix_preset_default(name)?;
+    let mut overrides = fix_builtin_overrides(cfg);
+    overrides.remove(name);
+    Some((overrides_value(overrides), default))
+}
+
+/// The presets the Fix window offers: the built-ins first (with your text where you edited one), then yours (sorted
+/// case-insensitively).
+pub fn fix_presets(cfg: &Map<String, Value>) -> Vec<(String, String, bool)> {
+    let overrides = fix_builtin_overrides(cfg);
+    let mut out: Vec<(String, String, bool)> = FIX_PRESETS
+        .iter()
+        .map(|(n, t)| (n.to_string(), overrides.get(*n).and_then(Value::as_str).unwrap_or(t).to_string(), true))
+        .collect();
+    let mut users: Vec<(String, String)> = fix_user_presets(cfg).into_iter().filter(|(n, _)| !is_builtin_fix_preset(n)).collect();
+    users.sort_by_key(|(n, _)| n.to_lowercase());
+    out.extend(users.into_iter().map(|(n, t)| (n, t, false)));
+    out
+}
+
+/// The preset the Fix window opens with: the last one used, else the first built-in.
+pub fn last_fix_preset(cfg: &Map<String, Value>) -> String {
+    let name = cfg.get(FIX_LAST_PRESET_KEY).and_then(Value::as_str).unwrap_or("");
+    if fix_presets(cfg).iter().any(|(n, _, _)| n == name) {
+        name.to_string()
+    } else {
+        FIX_PRESETS[0].0.to_string()
+    }
+}
+
+/// Your presets with `name` (single-spaced) set to `text`: the new `interactive_images_fix_user_presets` value and
+/// the name. A blank name, a built-in name or an empty text is refused (PySide6's messages).
+pub fn save_fix_preset(cfg: &Map<String, Value>, name: &str, text: &str) -> std::result::Result<(Value, String), String> {
+    let name = norm_space(name);
+    if name.is_empty() {
+        return Err("A preset needs a name".into());
+    }
+    if is_builtin_fix_preset(&name) {
+        return Err(format!("'{name}' is a built-in preset; save your text under another name"));
+    }
+    if text.trim().is_empty() {
+        return Err("The preset text is empty".into());
+    }
+    let mut stored: Map<String, Value> = fix_user_presets(cfg).into_iter().map(|(n, t)| (n, json!(t))).collect();
+    stored.insert(name.clone(), json!(text));
+    Ok((Value::Object(stored), name))
+}
+
+/// Your presets without `name` (None when it is not one of yours).
+pub fn delete_fix_preset(cfg: &Map<String, Value>, name: &str) -> Option<Value> {
+    let mut stored: Map<String, Value> = fix_user_presets(cfg).into_iter().map(|(n, t)| (n, json!(t))).collect();
+    stored.remove(name)?;
+    Some(Value::Object(stored))
+}
+
 /// What [`fix_image`] did.
 #[derive(Debug, Clone, Default)]
 pub struct FixResult {
@@ -5854,7 +6726,23 @@ pub async fn fix_image(
     image: &str,
     prompt: &str,
     cancel: &CancellationToken,
-    log: &dyn Fn(&str, String),
+    log: &(dyn Fn(&str, String) + Sync),
+) -> FixResult {
+    fix_image_paced(cfg, providers, output_dir, image, prompt, cancel, log, None).await
+}
+
+/// [`fix_image`] whose request waits for its turn first (`pacing`: an image slot and the API call delay queue, as
+/// every picture request of a run and Regenerate image); None sends it at once.
+#[allow(clippy::too_many_arguments)]
+async fn fix_image_paced(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    output_dir: &Path,
+    image: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    log: &(dyn Fn(&str, String) + Sync),
+    pacing: Option<&PicturePacing<'_>>,
 ) -> FixResult {
     let name = image.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string();
     let folder = interactive_dir(output_dir);
@@ -5929,7 +6817,7 @@ pub async fn fix_image(
     );
     let job = ImageJob { prompt: text, images, aspect: result.ratio.clone() };
     let temperature = cfg.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
-    let generated = generate_image(
+    let request = generate_image(
         cfg,
         providers,
         KeyContext::Inpainter,
@@ -5943,8 +6831,11 @@ pub async fn fix_image(
         None,
         "",
         &name,
-    )
-    .await;
+    );
+    let generated = match pacing {
+        Some(pacing) => pacing.run(request).await,
+        None => request.await,
+    };
     if cancel.is_cancelled() {
         result.stopped = true;
         log("info", format!("⏹ Interactive Images: the fix of {name} was stopped; the picture is unchanged"));
@@ -5954,32 +6845,190 @@ pub async fn fix_image(
         Ok(v) => v,
         Err(e) => return fail(result, format!("{e}; the picture is unchanged")),
     };
-    let current = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let current = if current == "jpeg" { "jpg".to_string() } else { current };
-    let data = if matches!(current.as_str(), "png" | "jpg" | "webp") && ext != current {
-        let format = match current.as_str() {
-            "jpg" => image::ImageFormat::Jpeg,
-            "webp" => image::ImageFormat::WebP,
-            _ => image::ImageFormat::Png,
-        };
-        let converted = image::load_from_memory(&data).and_then(|img| {
-            let img = if current == "jpg" { image::DynamicImage::ImageRgb8(img.to_rgb8()) } else { img };
-            let mut out = std::io::Cursor::new(Vec::new());
-            img.write_to(&mut out, format).map(|_| out.into_inner())
-        });
-        match converted {
-            Ok(d) => d,
-            Err(e) => return fail(result, format!("{e}; the picture is unchanged")),
-        }
-    } else {
-        data
+    let data = match picture_in_own_format(data, ext, &path) {
+        Ok(d) => d,
+        Err(e) => return fail(result, format!("{e}; the picture is unchanged")),
     };
     if let Err(e) = write_bytes_atomic(&path, &data) {
         return fail(result, format!("{e}; the picture is unchanged"));
     }
+    // a picture with versions: the current version's copy is the fixed picture too
+    if let Err(e) = crate::interactive_images_art::sync_current_picture_version(output_dir, &name) {
+        log("warn", format!("⚠️ Interactive Images: the current version of {name} could not be updated ({e})"));
+    }
     log("info", format!("✅ Interactive Images: {name} fixed"));
     result.ok = true;
     result
+}
+
+/// **🛠 Fix this image…** (the gallery's viewer) as a job: [`fix_image`] of the chapter picture `image` with `prompt`
+/// (the Fix window's text), the same fix the image review uses. The request is paced like Regenerate image's: an image
+/// worker slot (Batch Translation off: one at a time; on: Batch Size, or the Image workers setting) and its turn in the
+/// API call delay queue. A failure ends the job with its reason; Stop leaves the picture unchanged.
+pub async fn fix_picture(
+    env: &RunEnv<'_>,
+    image: &str,
+    prompt: &str,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    on_progress(0, 1, 0);
+    let s = Settings::from_map(&env.config.get_all().unwrap_or_default());
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let slots = tokio::sync::Semaphore::new(image_workers(&s, batch_on, batch_size).max(1));
+    let pacing = PicturePacing {
+        delay: crate::dispatch::global_delay_range(env.config),
+        slots: Some(&slots),
+        cancel: env.cancel,
+        bus: env.bus,
+        job_id: env.job_id,
+        book_id: &env.book.id,
+    };
+    let fixed = fix_image_paced(env.config, env.providers, &out_dir, image, prompt, env.cancel, &log, Some(&pacing)).await;
+    let mut result = RunResult::default();
+    if fixed.stopped {
+        result.stopped = true;
+        on_progress(0, 1, 0);
+        return Ok(result);
+    }
+    if !fixed.ok {
+        return Err(anyhow!(fixed.error));
+    }
+    result.images = 1;
+    on_progress(1, 1, 0);
+    Ok(result)
+}
+
+/// `data` (a picture of type `ext`) in the format of the file at `path` (PNG / JPEG / WebP; anything else as it is):
+/// a picture drawn again keeps its file name.
+fn picture_in_own_format(data: Vec<u8>, ext: &str, path: &Path) -> Result<Vec<u8>> {
+    let current = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let current = if current == "jpeg" { "jpg".to_string() } else { current };
+    if !matches!(current.as_str(), "png" | "jpg" | "webp") || ext == current {
+        return Ok(data);
+    }
+    let format = match current.as_str() {
+        "jpg" => image::ImageFormat::Jpeg,
+        "webp" => image::ImageFormat::WebP,
+        _ => image::ImageFormat::Png,
+    };
+    let img = image::load_from_memory(&data)?;
+    let img = if current == "jpg" { image::DynamicImage::ImageRgb8(img.to_rgb8()) } else { img };
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, format)?;
+    Ok(out.into_inner())
+}
+
+/// **🔄 Regenerate image** (the gallery's picture viewer): one chapter picture drawn again from its own record, as the
+/// chapter build draws it -- the image prompt with the record's `prompt` as the scene, its characters (`scene`, else
+/// `characters`), the record's reference images that still exist (up to the model's reference count), its ratio
+/// (`aspect_ratio`, else the one closest to the picture's size) and the image system prompt. The request keeps the
+/// image workers and the API call delay. The new picture (in the file's own format) becomes the chapter's picture and a
+/// new version of it; the old one is kept as a version ([`crate::interactive_images_art::add_picture_version`]). Stop:
+/// the picture is unchanged. A GIF cannot be drawn again with the image model.
+pub async fn regenerate_picture(
+    env: &RunEnv<'_>,
+    image: &str,
+    on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let mut result = RunResult::default();
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let text_model = text_model_for(&cfg_map, &s);
+    let Some((model, source, probe, route)) = card_image_route(env, &s, &text_model, &mut result) else {
+        return Ok(result);
+    };
+    let mut ctx = card_ctx(env, s, References::load(&out_dir), text_model, model, Some(route), probe);
+    redraw_chapter_picture(&mut ctx, image, source, on_progress).await
+}
+
+/// [`regenerate_picture`] with the context of its image model (`source`: where the model was found, for the log).
+async fn redraw_chapter_picture(
+    ctx: &mut Ctx<'_>,
+    image: &str,
+    source: &str,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let env = ctx.env;
+    let s = ctx.s.clone();
+    let out_dir = ctx.out_dir.clone();
+    let model = ctx.image_model.clone();
+    let name = image.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string();
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let fail = |text: String| -> Result<RunResult> {
+        log("error", format!("❌ Interactive Images: {}: {text}", crate::interactive_images_art::REGENERATE_IMAGE_TITLE));
+        Err(anyhow!(text))
+    };
+    if name.to_ascii_lowercase().ends_with(".gif") {
+        return fail(crate::interactive_images_art::REGENERATE_IMAGE_GIF.into());
+    }
+    let path = interactive_dir(&out_dir).join(&name);
+    if name.is_empty() || !path.is_file() {
+        return fail("the picture file is missing".into());
+    }
+    let (chapter_key, record) = image_record(&out_dir, &name);
+    if chapter_key.is_empty() {
+        return fail(format!("{name} has no record in the Interactive Images progress file"));
+    }
+    let scene_prompt = record.get("prompt").map(py_str).unwrap_or_default();
+    if scene_prompt.trim().is_empty() {
+        return fail(format!("{name} has no prompt to draw it from"));
+    }
+    on_progress(0, 1, 0);
+    let listed = |key: &str| -> Vec<String> {
+        record.get(key).and_then(Value::as_array).into_iter().flatten().map(|v| norm_space(&py_str(v))).filter(|n| !n.is_empty()).collect()
+    };
+    let scene = Some(listed("scene")).filter(|s| !s.is_empty()).unwrap_or_else(|| listed("characters"));
+    let picked = fix_references(&out_dir, &record, ctx.max_refs);
+    let ratio = match record.get("aspect_ratio").map(py_str).map(|r| r.trim().to_string()).filter(|r| !r.is_empty()) {
+        Some(r) => r,
+        None => image::image_dimensions(&path).map(|(w, h)| aspect_ratio_for_size(w, h)).unwrap_or_default(),
+    };
+    let position = ctx.chapters.iter().find(|c| c.key == chapter_key).map(|c| c.position as f64);
+    let genders = if s.include_gender { character_genders(&ctx.entries, ctx.tracker.as_ref(), position) } else { HashMap::new() };
+    let prompt = ctx.picture_prompt(&scene, &scene_prompt, &picked, &genders, false);
+    let job = ImageJob { prompt, images: ctx.read_images(&picked), aspect: ratio.clone() };
+    log(
+        "info",
+        format!(
+            "🔄 Interactive Images: drawing {name} again with {model} ({source}), ratio {}{}",
+            if ratio.is_empty() { "any" } else { ratio.as_str() },
+            if picked.is_empty() { String::new() } else { format!(", {} reference image(s)", picked.len()) }
+        ),
+    );
+    let drawn = ctx.draw(std::slice::from_ref(&job)).await;
+    let mut result = std::mem::take(&mut ctx.result);
+    if ctx.stopped() || !result.no_image_model.is_empty() {
+        result.stopped = ctx.stopped();
+        if result.stopped {
+            log("info", format!("⏹ Interactive Images: drawing {name} again was stopped; the picture is unchanged"));
+        }
+        on_progress(0, 1, 0);
+        return Ok(result);
+    }
+    let (data, ext) = match drawn.map(|mut v| v.pop()) {
+        Ok(Some(Ok(v))) => v,
+        Ok(Some(Err(e))) | Err(e) => return fail(format!("{e}; the picture is unchanged")),
+        Ok(None) => return fail("no image was returned; the picture is unchanged".into()),
+    };
+    let data = match picture_in_own_format(data, ext, &path) {
+        Ok(d) => d,
+        Err(e) => return fail(format!("{e}; the picture is unchanged")),
+    };
+    match crate::interactive_images_art::add_picture_version(&out_dir, &name, &data) {
+        Ok(index) => log("info", format!("✅ Interactive Images: {name} drawn again (version {})", index + 1)),
+        Err(e) => return fail(format!("{e}; the picture is unchanged")),
+    }
+    result.images = 1;
+    on_progress(1, 1, 0);
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6039,6 +7088,7 @@ pub async fn generate_stylesheet(
         base_req: &req,
         max_retries: 3,
         cancel,
+        soft_stop: None,
         bus: None,
         job_id: "",
         book_id: "",
@@ -6107,7 +7157,8 @@ pub struct BookChapter {
 }
 
 impl BookChapter {
-    fn translation_completed(&self) -> bool {
+    /// Its translation is done and written (what the profile passages and Pick characters' counts read).
+    pub fn translation_completed(&self) -> bool {
         self.status.starts_with("completed")
             && !matches!(self.status.as_str(), "completed_image_only" | "completed_empty")
             && self.path.is_file()
@@ -6164,6 +7215,50 @@ struct RefOutcome {
     marked: Vec<String>,
 }
 
+/// How a picture request goes out: a shared slot first (when the context shares them), then its turn in
+/// the API call delay queue (PySide6: every image request through the dispatcher's slot and
+/// SEND_INTERVAL_SECONDS pacing); Stop ends the wait and the request.
+struct PicturePacing<'p> {
+    delay: (f64, f64),
+    slots: Option<&'p tokio::sync::Semaphore>,
+    cancel: &'p CancellationToken,
+    bus: &'p EventBus,
+    job_id: &'p str,
+    book_id: &'p str,
+}
+
+impl PicturePacing<'_> {
+    async fn run<T>(&self, request: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        let _slot = match self.slots {
+            Some(slots) => tokio::select! {
+                _ = self.cancel.cancelled() => return Err(anyhow!(STOPPED)),
+                permit = slots.acquire() => Some(permit.map_err(|_| anyhow!(STOPPED))?),
+            },
+            None => None,
+        };
+        let (_turn, wait) = crate::dispatch::reserve_api_call_turn("interactive_images", self.delay)?;
+        if !wait.is_zero() {
+            self.bus.log_stage(
+                self.job_id,
+                self.book_id,
+                "interactive_images",
+                "info",
+                "pacing",
+                format!("⏱️ Interactive Images: sending the picture request in {:.1}s (API call delay)…", wait.as_secs_f64()),
+                None,
+            );
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Err(anyhow!(STOPPED)),
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        tokio::select! {
+            _ = self.cancel.cancelled() => Err(anyhow!(STOPPED)),
+            r = request => r,
+        }
+    }
+}
+
 struct Ctx<'a> {
     env: &'a RunEnv<'a>,
     s: Settings,
@@ -6201,6 +7296,13 @@ struct Ctx<'a> {
     expanded: HashSet<String>,
     /// The book's chapters (the passages a profile is written from).
     chapters: Vec<BookChapter>,
+    /// false: `refs` is a copy (one of several art versions drawn at once): nothing is saved and no
+    /// version recorded; the caller files the result.
+    persist: bool,
+    /// The picture request slots shared with other contexts drawing at once (the versions of Regenerate
+    /// art ▾): every request takes one, so all of them together stay within the image workers (Batch
+    /// Translation off: one at a time; on: Batch Size). None: this context's own `workers` limit only.
+    image_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Ctx<'_> {
@@ -6427,6 +7529,7 @@ impl Ctx<'_> {
             base_req: &req,
             max_retries: 3,
             cancel: self.env.cancel,
+            soft_stop: None,
             bus: Some(self.env.bus),
             job_id: self.env.job_id,
             book_id: &self.env.book.id,
@@ -6485,6 +7588,7 @@ impl Ctx<'_> {
             base_req: &req,
             max_retries: 3,
             cancel: self.env.cancel,
+            soft_stop: None,
             bus: Some(self.env.bus),
             job_id: self.env.job_id,
             book_id: &self.env.book.id,
@@ -6590,11 +7694,15 @@ impl Ctx<'_> {
         };
         let mut out = Vec::with_capacity(jobs.len());
         let mut rest = jobs;
+        // every picture request keeps the API call delay range (the dispatcher's queue) and, drawn with
+        // other contexts at once, takes one of their shared slots
+        let delay = crate::dispatch::global_delay_range(self.env.config);
+        let slots = self.image_slots.clone();
+        let pacing = PicturePacing { delay, slots: slots.as_deref(), cancel: self.env.cancel, bus: self.env.bus, job_id: self.env.job_id, book_id: &self.env.book.id };
         if self.probe_pending && !jobs.is_empty() {
-            let first = tokio::select! {
-                _ = self.env.cancel.cancelled() => Err(anyhow!(STOPPED)),
-                r = request_image(&self.http, &route, &self.s.image_system_prompt, &jobs[0], &self.s.resolution, self.temperature) => r,
-            };
+            let first = pacing
+                .run(request_image(&self.http, &route, &self.s.image_system_prompt, &jobs[0], &self.s.resolution, self.temperature))
+                .await;
             if self.stopped() {
                 return Err(anyhow!(STOPPED));
             }
@@ -6622,16 +7730,11 @@ impl Ctx<'_> {
         let system = self.s.image_system_prompt.as_str();
         let resolution = self.s.resolution.as_str();
         let temperature = self.temperature;
-        let cancel = self.env.cancel;
+        let pacing = &pacing;
         // the futures are collected first: a stream holding the closure is not Send for tokio::spawn
         let requests: Vec<_> = rest
             .iter()
-            .map(|job| async move {
-                tokio::select! {
-                    _ = cancel.cancelled() => Err(anyhow!(STOPPED)),
-                    r = request_image(http, route, system, job, resolution, temperature) => r,
-                }
-            })
+            .map(|job| async move { pacing.run(request_image(http, route, system, job, resolution, temperature)).await })
             .collect();
         let results: Vec<Result<(Vec<u8>, &'static str)>> = futures::stream::iter(requests)
         .buffered(self.workers.max(1))
@@ -6642,6 +7745,34 @@ impl Ctx<'_> {
         }
         out.extend(results);
         Ok(out)
+    }
+
+    /// A chapter picture's request text: the image prompt (GIF mode: the GIF prompt) with the scene, its characters
+    /// (with their confident genders), the art style, the relevant glossary entries, the characters' profiles and the
+    /// reference list of `picked`. The chapter build and Regenerate image both use it.
+    fn picture_prompt(
+        &self,
+        scene: &[String],
+        scene_prompt: &str,
+        picked: &[(Option<String>, String)],
+        genders: &HashMap<String, String>,
+        gif_mode: bool,
+    ) -> String {
+        let characters = scene.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect::<Vec<_>>().join(", ");
+        let mut values: Vec<(&str, String)> = Vec::new();
+        if gif_mode {
+            values.push(("duration", self.s.video_duration.clone()));
+        }
+        values.extend([
+            ("scene_prompt", scene_prompt.to_string()),
+            ("characters", characters),
+            ("art_style", self.s.art_style.clone()),
+            ("glossary_entries", relevant_glossary_entries_text(&self.entries, scene, scene_prompt, &self.s)),
+            ("character_profiles", character_profiles_text(&self.refs, scene, &self.s)),
+            ("reference_list", reference_list_text(picked, &self.s.reference_line, &self.s.placeholder_text("style_reference"))),
+        ]);
+        let template = if gif_mode { &self.s.gif_prompt } else { &self.s.image_prompt };
+        fill_placeholders(template, &values, &LINE_DROP_PLACEHOLDERS)
     }
 
     fn read_images(&self, picked: &[(Option<String>, String)]) -> Vec<(String, Vec<u8>)> {
@@ -6668,6 +7799,12 @@ impl Ctx<'_> {
     /// "Not a visible thing" (no sheet), and a run that names no entries never asks a marked entry again.
     async fn build_references_with(&mut self, chapters: &[BookChapter], o: &RefOptions) -> Result<RefOutcome> {
         let mut outcome = RefOutcome::default();
+        // profiles saved before the "type" field get theirs (Character / Object / Other)
+        if migrate_profile_types(&mut self.refs, &self.entries, &self.s.entry_types) {
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
         // a card's button names its entries and draws them whatever their profile says
         let named = o.names.is_some();
         let names: Vec<String> = match &o.names {
@@ -6732,7 +7869,7 @@ impl Ctx<'_> {
             let requests: Vec<(String, String, Vec<ImageAttachment>)> = wanted
                 .iter()
                 .map(|name| {
-                    let entry_text = index.entry_text(name, &self.s);
+                    let entry_text = profile_entry_text_of(&index.entries_of(name), name, &self.s);
                     let narrator_text =
                         if self.refs.is_narrator(name) { narrator_line_text(&self.s, name) } else { String::new() };
                     let found = passages.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -6789,17 +7926,24 @@ impl Ctx<'_> {
             }
             for (name, reply) in replies {
                 let object = is_object_entry(&self.entries, &name, &self.s.entry_types);
+                // the profile's type: Character by the glossary type (the model is not asked), else the reply's
+                // Object or Other
+                let mut kind = TYPE_CHARACTER;
                 if let Ok(r) = &reply {
-                    if object && object_profile_unspecified(r) {
+                    let (k, comment) =
+                        if object { parse_object_type_reply(r) } else { (TYPE_CHARACTER, String::new()) };
+                    kind = k;
+                    if kind == TYPE_OTHER {
                         // not something that can be seen (a surname, a title, a concept): no profile, no sheet,
-                        // never asked again until the mark is cleared; its glossary line stays text
-                        self.refs.set_not_visible(&name, true);
+                        // never asked again until the mark is cleared; its glossary line stays text, its comment kept
+                        self.refs.set_not_visible_with_comment(&name, &comment);
                         outcome.marked.push(name.clone());
-                        self.log("info", format!("👤 Interactive Images: {name} is not a visible thing: no profile and no reference image"));
+                        let note = if comment.is_empty() { String::new() } else { format!(" ({comment})") };
+                        self.log("info", format!("👤 Interactive Images: {name} is not a visible thing: no profile and no reference image{note}"));
                         continue;
                     }
                 }
-                match reply.map(|r| normalize_profile_reply(&r)) {
+                match reply.map(|r| with_profile_type(&normalize_profile_reply(&r), kind)) {
                     Ok(text) if !text.is_empty() => {
                         self.refs.set_profile(&name, &text);
                         if object {
@@ -6895,7 +8039,7 @@ impl Ctx<'_> {
         // what was drawn (also when stopped) is one step of each character's art undo / redo
         let out = self.out_dir.clone();
         let mut changed = false;
-        for item in &todo {
+        for item in todo.iter().filter(|_| self.persist) {
             changed |= self.refs.push_art_step(&out, &item.name, &item.label, item.before.clone(), None);
         }
         if changed {
@@ -7106,8 +8250,10 @@ impl Ctx<'_> {
                     Err(e) => self.log("warn", format!("⚠️ Interactive Images: reference image of {shown} failed: {e}")),
                 }
             }
-            if let Err(e) = self.refs.save(&self.out_dir) {
-                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            if self.persist {
+                if let Err(e) = self.refs.save(&self.out_dir) {
+                    self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+                }
             }
         }
     }
@@ -7324,24 +8470,7 @@ impl Ctx<'_> {
             let gallery = self.gallery(&scene, &item.prompt, attach, &drawn_now, &format!("{} image {k}: ", ch.key));
             let picked = select_references_with(&self.refs, attach, limit, Some(self.s.reference_sheets_sent), &gallery);
             let ratio = pick_aspect_ratio(&self.s, ch.position, k);
-            let characters = scene.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect::<Vec<_>>().join(", ");
-            let mut values: Vec<(&str, String)> = Vec::new();
-            if gif_mode {
-                values.push(("duration", self.s.video_duration.clone()));
-            }
-            values.extend([
-                ("scene_prompt", item.prompt.clone()),
-                ("characters", characters),
-                ("art_style", self.s.art_style.clone()),
-                ("glossary_entries", relevant_glossary_entries_text(&self.entries, &scene, &item.prompt, &self.s)),
-                ("character_profiles", character_profiles_text(&self.refs, &scene, &self.s)),
-                (
-                    "reference_list",
-                    reference_list_text(&picked, &self.s.reference_line, &self.s.placeholder_text("style_reference")),
-                ),
-            ]);
-            let template = if gif_mode { &self.s.gif_prompt } else { &self.s.image_prompt };
-            let prompt = fill_placeholders(template, &values, &LINE_DROP_PLACEHOLDERS);
+            let prompt = self.picture_prompt(&scene, &item.prompt, &picked, &genders, gif_mode);
             let mut record = Map::new();
             record.insert("file".into(), json!(""));
             record.insert("after_paragraph".into(), json!(block.n));
@@ -7518,7 +8647,7 @@ fn planned_scene(item: &PlannedImage) -> Vec<String> {
     scene
 }
 
-fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
@@ -7831,7 +8960,9 @@ fn card_ctx<'a>(
 ) -> Ctx<'a> {
     let cfg_map = env.config.get_all().unwrap_or_default();
     let out_dir = PathBuf::from(&env.book.output_folder);
-    let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let mut entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    // the Description tracker's earlier descriptions go to Generate profile
+    attach_previous_descriptions(&mut entries, &cfg_map, &out_dir);
     let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
     let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
     let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
@@ -7875,6 +9006,8 @@ fn card_ctx<'a>(
         expanded: HashSet::new(),
         chapters: book_chapters(env.progress, env.book).unwrap_or_default(),
         s,
+        persist: true,
+        image_slots: None,
     }
 }
 
@@ -7918,6 +9051,7 @@ pub async fn build_card_references(
     env: &RunEnv<'_>,
     names: &[String],
     step: CardStep,
+    versions: usize,
     mut on_progress: impl FnMut(usize, usize, usize),
 ) -> Result<RunResult> {
     let cfg_map = env.config.get_all().unwrap_or_default();
@@ -7948,9 +9082,18 @@ pub async fn build_card_references(
         );
         (model, Some(route), probe)
     };
+    let count = versions.clamp(1, crate::interactive_images_art::MAX_REGENERATE_VERSIONS);
+    let shadow_models = (text_model.clone(), image_model.clone(), route.clone());
     let mut ctx = card_ctx(env, s.clone(), refs, text_model, image_model, route, probe);
     let chapters = ctx.chapters.clone();
     let (drawn, done, total): (Result<()>, usize, usize) = match step {
+        CardStep::Art if count > 1 => {
+            let total = names.len() * count;
+            on_progress(0, total, 0);
+            let (text_model, image_model, route) = shadow_models;
+            let (run, done) = draw_art_versions(env, &s, &mut ctx, &names, count, (text_model, image_model, route)).await;
+            (run, done, total)
+        }
         CardStep::Profile | CardStep::Art => {
             let before_profiles: Vec<Option<Profile>> = names.iter().map(|n| ctx.refs.profile(n).cloned()).collect();
             let before_art: Vec<_> = names.iter().map(|n| ctx.refs.art_state(n)).collect();
@@ -8029,6 +9172,99 @@ pub async fn build_card_references(
     Ok(result)
 }
 
+/// **Regenerate art ▾** with several versions (PySide6 runner `_build_versions`): `count` new versions of each of
+/// `names`' art, every version its own whole set of sheets drawn as Regenerate art draws it, all at once (each version
+/// on its own copy of the references holding only the character's own pictures; the image requests run in parallel as
+/// the image workers allow). Every finished version is filed at the end of the character's versions
+/// ([`References::add_art_version`], "Regenerate art (2 of 3)"); the current art stays until you pick one. Stop ends
+/// them all (what was drawn is still filed). Returns the run's outcome and the versions filed.
+async fn draw_art_versions(
+    env: &RunEnv<'_>,
+    s: &Settings,
+    ctx: &mut Ctx<'_>,
+    names: &[String],
+    count: usize,
+    models: (String, String, Option<ImageRoute>),
+) -> (Result<()>, usize) {
+    let out_dir = ctx.out_dir.clone();
+    let (text_model, image_model, route) = models;
+    ctx.log("info", format!("🎨 Interactive Images: drawing {count} version(s) of the art of {}", names.join(", ")));
+    let source = PathBuf::from(&env.book.source_path);
+    let style_reference =
+        style_reference_file(s, Some(&out_dir), &ctx.refs, Some(&source)).map(|p| p.to_string_lossy().into_owned());
+    let limit = ctx.max_refs;
+    // the image workers (Batch Translation off: 1; on: Batch Size, or the Interactive Images setting) bound
+    // the versions drawn at once and, through the shared slots, every picture request of all of them
+    let workers = ctx.workers.max(1);
+    let slots = Arc::new(tokio::sync::Semaphore::new(workers));
+    // (name, number, the drawn pictures on the card, the copy drawing the version)
+    let mut shadows: Vec<(String, usize, HashSet<String>, Ctx<'_>)> = Vec::new();
+    for name in names {
+        let key = lookup(&ctx.refs.characters, name).map(|k| ctx.refs.characters[k].0.clone()).unwrap_or_else(|| name.clone());
+        let drawn: HashSet<String> = ctx.refs.character_images(&key).1.into_iter().collect();
+        for number in 1..=count {
+            // the copy starts with your own pictures only: nothing on the card is replaced or moved
+            let mut copy = ctx.refs.clone();
+            if let Some(i) = lookup(&copy.characters, &key) {
+                copy.characters[i].1.retain(|p| !drawn.contains(p));
+            }
+            copy.art_history.clear();
+            let mut shadow = card_ctx(env, s.clone(), copy, text_model.clone(), image_model.clone(), route.clone(), false);
+            shadow.persist = false;
+            shadow.workers = workers;
+            shadow.image_slots = Some(slots.clone());
+            shadows.push((key.clone(), number, drawn.clone(), shadow));
+        }
+    }
+    let job = SheetJob::Fresh { regenerate: true, expand: false };
+    // at most `workers` versions at once, the rest queued (in order); the futures are collected first: a
+    // stream holding the closure is not Send for tokio::spawn
+    let versions: Vec<_> = shadows
+        .iter_mut()
+        .map(|(key, _, _, shadow)| {
+            let names = vec![key.clone()];
+            let style = style_reference.clone();
+            let job = &job;
+            async move { shadow.draw_sheets(&names, limit, style.as_deref(), job).await }
+        })
+        .collect();
+    let runs: Vec<Result<()>> = futures::stream::iter(versions)
+    .buffered(workers)
+    .collect()
+    .await;
+    // file every version that drew anything (also when stopped); a card edit meanwhile is kept
+    let mut live = References::load(&out_dir);
+    let mut filed = 0;
+    let mut outcome: Result<()> = Ok(());
+    for ((key, number, drawn, shadow), run) in shadows.into_iter().zip(runs) {
+        if let Err(e) = run {
+            if outcome.is_ok() {
+                outcome = Err(e);
+            }
+        }
+        if !shadow.result.no_image_model.is_empty() && ctx.result.no_image_model.is_empty() {
+            ctx.result.no_image_model = shadow.result.no_image_model.clone();
+        }
+        let state = shadow.refs.art_state(&key);
+        if !state.generated.iter().any(|p| !drawn.contains(p)) {
+            continue;
+        }
+        let label = format!("{} ({number} of {count})", crate::interactive_images_art::ART_STEP_REGENERATE);
+        let index = live.add_art_version(&out_dir, &key, state, &label);
+        filed += 1;
+        ctx.log("info", format!("🎨 Interactive Images: version {} of {key}'s art saved", index + 1));
+    }
+    if filed > 0 {
+        if let Err(e) = live.save(&out_dir) {
+            ctx.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+        }
+    }
+    ctx.refs = live;
+    if outcome.is_err() && ctx.stopped() {
+        ctx.log("info", "⏹ Interactive Images: drawing the versions was stopped".to_string());
+    }
+    (outcome, filed)
+}
 /// Run Interactive Images on one book's output folder (PySide6 `run_interactive_images`).
 /// `on_progress(done, total, failed)` after each chapter.
 pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize, usize)) -> Result<RunResult> {
@@ -8069,7 +9305,8 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
 
     let out_dir = PathBuf::from(&env.book.output_folder);
     std::fs::create_dir_all(interactive_dir(&out_dir))?;
-    let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let mut entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    attach_previous_descriptions(&mut entries, &cfg_map, &out_dir);
     // the Relations Tracker's same-character links: one character, one profile and reference sheet
     let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
     let refs = References::load(&out_dir);
@@ -8264,6 +9501,8 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         ffmpeg,
         expanded: HashSet::new(),
         chapters: chapters.clone(),
+        persist: true,
+        image_slots: None,
     };
 
     // the characters first, so this run's pictures already use their profiles and pictures
@@ -8342,8 +9581,92 @@ mod tests {
             aliases: Vec::new(),
             gender: gender.into(),
             description: description.into(),
-            linked: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    fn pick_entries() -> Vec<GEntry> {
+        let mut tomas = entry("character", "Tomas", "토마스", "male", "");
+        tomas.aliases = vec!["Tom".into()];
+        vec![
+            entry("character", "Mira", "미라", "female", ""),
+            tomas,
+            entry("character", "Hana", "하나", "female", ""),
+            entry("location", "Greyhaven", "그레이", "", ""),
+        ]
+    }
+
+    fn counts_of(pairs: &[(&str, usize)]) -> HashMap<String, usize> {
+        pairs.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+    }
+
+    #[test]
+    fn pick_mentions_count_every_spelling_in_any_case() {
+        let spellings = pick_spellings(&pick_entries());
+        assert_eq!(spellings[1], ("Tomas".to_string(), vec!["tom".to_string(), "tomas".into(), "토마스".into()]));
+        let text = "<p>TOMAS met Mira.</p><p>\"Tom!\" Mira called. tomas waved.</p><p>Greyhaven slept.</p>";
+        assert_eq!(
+            mention_counts([text], &spellings),
+            counts_of(&[("Mira", 2), ("Tomas", 3), ("Hana", 0), ("Greyhaven", 1)])
+        );
+    }
+
+    #[test]
+    fn pick_mentions_count_cjk_raw_names_anywhere() {
+        let spellings = pick_spellings(&pick_entries());
+        let chapters = ["<p>미라는 토마스를 보았다.</p>", "<p>토마스가 웃었다. 미라와 토마스는 그레이로 갔다.</p>"];
+        assert_eq!(
+            mention_counts(chapters, &spellings),
+            counts_of(&[("Mira", 2), ("Tomas", 3), ("Hana", 0), ("Greyhaven", 1)])
+        );
+    }
+
+    #[test]
+    fn pick_mentions_are_whole_latin_words_and_the_longest_spelling_wins() {
+        let entries = vec![
+            entry("character", "Kim Cheolsu", "김철수", "", ""),
+            entry("character", "Kim", "김", "", ""),
+            entry("character", "Mira", "", "", ""),
+        ];
+        let text = "Kim Cheolsu nodded. Kim smiled. Mirage, Miranda and Mira. kim  cheolsu again. Kimchi.<br/>\
+                    <!-- Mira --><script>Mira</script>김철수와 김";
+        assert_eq!(
+            mention_counts([text], &pick_spellings(&entries)),
+            counts_of(&[("Kim Cheolsu", 3), ("Kim", 1), ("Mira", 1)])
+        );
+        // a spelling two entries share counts for both
+        let mut lee = entry("character", "Lee", "", "", "");
+        lee.aliases = vec!["Teacher".into()];
+        let mut park = entry("character", "Park", "", "", "");
+        park.aliases = vec!["Teacher".into()];
+        assert_eq!(
+            mention_counts(["Teacher Lee and the teacher."], &pick_spellings(&[lee, park])),
+            counts_of(&[("Lee", 3), ("Park", 2)])
+        );
+    }
+
+    #[test]
+    fn pick_frequency_order_keeps_glossary_order_for_ties_and_caches() {
+        let names: Vec<String> = ["Mira", "Tomas", "Hana", "Greyhaven"].iter().map(|s| s.to_string()).collect();
+        let counts = counts_of(&[("Mira", 1), ("Tomas", 5), ("Hana", 1), ("Greyhaven", 0)]);
+        assert_eq!(frequency_order(&names, &counts), vec!["Tomas", "Mira", "Hana", "Greyhaven"]);
+        assert_eq!(PICK_SORT_TEXTS, ["Most frequent", "Glossary order"]);
+        // no source file: the translated chapters; cached until a file changes
+        let dir = tempfile::tempdir().unwrap();
+        let chapter = dir.path().join("response_001.html");
+        std::fs::write(&chapter, "<p>하나 하나 토마스</p>").unwrap();
+        let spellings = pick_spellings(&pick_entries());
+        let missing = dir.path().join("no-source.epub");
+        let (counts, kind) = pick_frequencies(dir.path(), &missing, &[chapter.clone()], &spellings);
+        assert_eq!((kind, counts["Hana"], counts["Tomas"]), ("translated", 2, 1));
+        std::fs::write(&chapter, "<p>하나 하나 하나 하나 토마스</p>").unwrap();
+        let (counts, _) = pick_frequencies(dir.path(), &missing, &[chapter.clone()], &spellings);
+        assert_eq!(counts["Hana"], 4);
+        // a source text file wins over the translation
+        let source = dir.path().join("book.txt");
+        std::fs::write(&source, "미라 미라 미라").unwrap();
+        let (counts, kind) = pick_frequencies(dir.path(), &source, &[chapter], &spellings);
+        assert_eq!((kind, counts["Mira"], counts["Hana"]), ("source", 3, 0));
     }
 
     fn geum_entries() -> Vec<GEntry> {
@@ -8938,7 +10261,21 @@ mod tests {
     #[test]
     fn the_profile_prompt_is_pyside6s_json_default_and_old_defaults_upgrade() {
         // PySide6 test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths
-        assert_eq!(DEFAULT_PROFILE_PROMPT.chars().count(), 1232);
+        // + "(only outfits whose clothes the passages describe)" (owner-approved 2026-12-21; was 1232)
+        assert_eq!(DEFAULT_PROFILE_PROMPT.chars().count(), 1283);
+        assert_eq!(ANY_OUTFITS_PROFILE_PROMPT.chars().count(), 1232);
+        assert_eq!(
+            DEFAULT_PROFILE_PROMPT,
+            ANY_OUTFITS_PROFILE_PROMPT.replace(
+                "List every outfit they are known to wear in \"outfits\",",
+                "List every outfit they are known to wear in \"outfits\" (only outfits whose clothes the passages describe),"
+            )
+        );
+        // a saved copy of the 1232 text (CRLF too) gets the new default; an edited one stays
+        let crlf = ANY_OUTFITS_PROFILE_PROMPT.replace('\n', "\r\n");
+        assert_eq!(settings(json!({"interactive_images_profile_prompt": crlf})).profile_prompt, DEFAULT_PROFILE_PROMPT);
+        let mine = format!("{ANY_OUTFITS_PROFILE_PROMPT}\nMine.");
+        assert_eq!(upgrade_prompt("interactive_images_profile_prompt", mine.clone()), mine);
         assert!(DEFAULT_PROFILE_PROMPT.contains("{gender}\n{narrator}\nPassages"));
         let new = DEFAULT_PROFILE_PROMPT;
         // the default before the outfit reference sheets: its JSON and rules lines are replaced
@@ -9017,6 +10354,200 @@ mod tests {
     }
 
     #[test]
+    fn a_not_visible_reply_keeps_its_comment() {
+        assert_eq!(parse_not_visible_reply(" Unspecified. "), (true, String::new()));
+        let reply = "```json\n{\"appearance\": \"unspecified\", \"comment\": \"The  family name of the clan.\"}\n```";
+        assert_eq!(parse_not_visible_reply(reply), (true, "The family name of the clan.".to_string()));
+        let thing = r#"{"appearance": {"shape": "unspecified", "size": "small"}, "comment": "old"}"#;
+        assert_eq!(parse_not_visible_reply(thing), (false, String::new()));
+        // the prompt's words without the braces
+        let loose = "\"appearance\": \"unspecified\", \"comment\": \"A clan \\\"surname\\\".\"";
+        assert_eq!(parse_not_visible_reply(loose), (true, "A clan \"surname\".".to_string()));
+        assert_eq!(parse_not_visible_reply("\"appearance\": \"Unspecified.\""), (true, String::new()));
+        assert_eq!(parse_not_visible_reply("\"appearance\": \"a brass lamp\", \"comment\": \"x\""), (false, String::new()));
+        assert!(!object_profile_unspecified("a brass lamp") && object_profile_unspecified(reply));
+        let mut refs = References::default();
+        assert!(refs.set_not_visible_with_comment("Lantern", "A clan name."));
+        assert!(!refs.set_not_visible_with_comment("lantern", "A clan name."));
+        assert!(refs.set_not_visible_with_comment("lantern", "A surname."));
+        assert_eq!(refs.not_visible_comment("LANTERN"), "A surname.");
+        let tmp = tempfile::tempdir().unwrap();
+        refs.save(tmp.path()).unwrap();
+        let loaded = References::load(tmp.path());
+        assert_eq!(loaded.not_visible_comment("Lantern"), "A surname.");
+        assert_eq!(loaded.to_json()[NOT_VISIBLE_COMMENTS_KEY], json!({"Lantern": "A surname."}));
+        let mut cleared = loaded.clone();
+        assert!(cleared.set_not_visible("Lantern", false));
+        assert!(cleared.not_visible_comment("Lantern").is_empty() && cleared.to_json().get(NOT_VISIBLE_COMMENTS_KEY).is_none());
+    }
+
+    #[test]
+    fn the_object_reply_type_is_object_or_other() {
+        let other = "```json\n{\"type\": \"other\", \"comment\": \"  A  family name.\"}\n```";
+        assert_eq!(parse_object_type_reply(other), (TYPE_OTHER, "A family name.".to_string()));
+        let thing = r#"{"type": "Object", "appearance": {"shape": "a key"}, "comment": "x"}"#;
+        assert_eq!(parse_object_type_reply(thing), (TYPE_OBJECT, String::new()));
+        // "Character" for a non-gender type still draws: an object sheet
+        assert_eq!(parse_object_type_reply(r#"{"type": "Character", "appearance": {}}"#).0, TYPE_OBJECT);
+        assert_eq!(parse_object_type_reply(" Other. "), (TYPE_OTHER, String::new()));
+        assert_eq!(parse_object_type_reply("\"type\": \"Other\", \"comment\": \"A skill.\""), (TYPE_OTHER, "A skill.".to_string()));
+        // the replies of the earlier prompts (no type) are still read
+        assert_eq!(parse_object_type_reply("unspecified"), (TYPE_OTHER, String::new()));
+        assert_eq!(parse_object_type_reply(r#"{"appearance": "unspecified", "comment": "A clan."}"#), (TYPE_OTHER, "A clan.".to_string()));
+        assert_eq!(parse_object_type_reply(r#"{"appearance": {"shape": "round"}, "comment": ""}"#).0, TYPE_OBJECT);
+        assert!(object_profile_unspecified(other) && !object_profile_unspecified(thing));
+        assert_eq!((coerce_profile_type("OBJECT."), coerce_profile_type("thing")), (TYPE_OBJECT, ""));
+    }
+
+    #[test]
+    fn the_profile_type_is_stored_first_and_migrated() {
+        let typed = with_profile_type("{\"appearance\": {\"hair\": \"black\"}, \"type\": \"x\", \"comment\": \"\"}", "character");
+        assert!(typed.starts_with("{\n  \"type\": \"Character\",\n  \"appearance\""), "{typed}");
+        assert_eq!(profile_json_type(&typed), TYPE_CHARACTER);
+        assert_eq!(with_profile_type("A tall woman.", TYPE_OBJECT), "A tall woman.");
+        let entries = expand_entries();
+        let types = Settings::default().entry_types;
+        let mut refs = References::default();
+        refs.set_profile("Mira", r#"{"appearance": {"hair": "red"}, "comment": ""}"#);
+        refs.set_profile("Silver Key", r#"{"appearance": {"shape": "long"}, "comment": ""}"#);
+        refs.set_profile("Old Mill", r#"{"appearance": "unspecified", "comment": ""}"#);
+        refs.set_not_visible("Old Mill", true);
+        refs.set_profile_from("Lantern", "My own words.", "edited");
+        assert!(migrate_profile_types(&mut refs, &entries, &types));
+        assert_eq!(profile_json_type(&refs.profile_text("Mira")), TYPE_CHARACTER);
+        assert_eq!(profile_json_type(&refs.profile_text("Silver Key")), TYPE_OBJECT);
+        assert_eq!(refs.profile_text("Lantern"), "My own words.");
+        assert!(!migrate_profile_types(&mut refs, &entries, &types), "a typed profile stays");
+        assert_eq!(profile_type(&refs, &entries, "Mira", &types), TYPE_CHARACTER);
+        assert_eq!(profile_type(&refs, &entries, "Silver Key", &types), TYPE_OBJECT);
+        assert_eq!(profile_type(&refs, &entries, "Old Mill", &types), TYPE_OTHER);
+        assert_eq!(profile_type(&refs, &entries, "Hand-added", &types), TYPE_CHARACTER);
+        refs.set_not_visible("Old Mill", false);
+        refs.set_profile("Old Mill", "");
+        assert_eq!(profile_type(&refs, &entries, "Old Mill", &types), "");
+    }
+
+    #[test]
+    fn an_outfit_with_no_clothes_is_the_usual_one() {
+        let text = r#"{"appearance": {"hair": "black"}, "outfits": [
+            {"name": "Work", "clothes": "A lab coat and a necktie.", "shoes": "", "accessories": [], "when": "at work"},
+            {"name": "Field", "clothes": "unspecified", "shoes": "unspecified", "accessories": ["Gas mask"], "when": "in combat"},
+            {"name": "Test", "clothes": "unspecified", "shoes": "", "accessories": [], "when": "in a test"}],
+            "accessories": [{"item": "Gas mask", "worn_on": "face", "when": ""}], "comment": ""}"#;
+        let plan = sheet_plan(text, None);
+        let labels: Vec<&str> = plan.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["Work", "Field + Gas mask"]);
+        assert_eq!(plan[1].outfit_text, "A lab coat and a necktie.");
+        assert_eq!(plan[1].parent.as_deref(), Some(plan[0].id.as_str()));
+        let s = Settings::default();
+        assert_eq!(sheet_outfit_text(&s, &plan[1]), "A lab coat and a necktie, wearing Gas mask.");
+    }
+
+    #[test]
+    fn passages_prefer_body_traits_and_skip_the_narrators_things() {
+        let mut paras = vec!["<p>Mira.</p>".to_string()];
+        for i in 0..6 {
+            paras.push(format!("<p>Mira narrowed her eyes and made a sour face, number {i}.</p>"));
+        }
+        paras.push("<p>I threw on my invisibility cloak while Mira waited.</p>".into());
+        paras.push("<p>Mira wore a faint smile and got under my skin.</p>".into());
+        paras.push("<p>A young woman with black hair stood there. Her tag said Mira.</p>".into());
+        let html = format!("<html><body>{}</body></html>", paras.join(""));
+        let found = find_passages(vec![html], &[("Mira".to_string(), vec!["Mira".to_string()])], 3, 0, None);
+        let picked = &found["Mira"];
+        assert_eq!(picked.len(), 3);
+        assert!(picked.iter().any(|p| p.contains("black hair")), "{picked:?}");
+        assert!(!picked.iter().any(|p| p.contains("cloak") || p.contains("faint smile")), "{picked:?}");
+        assert!(appearance_words("She wore a faint smile.").is_empty());
+        assert!(others_appearance_words("I threw on my long cloak.").is_empty());
+        assert_eq!(appearance_words("I threw on my long cloak."), HashSet::from(["cloak".to_string()]));
+    }
+
+    #[test]
+    fn the_prior_object_profile_default_upgrades_and_an_edited_one_stays() {
+        let key = "interactive_images_object_profile_prompt";
+        let crlf = format!("{}  \r\n", PRIOR_OBJECT_PROFILE_PROMPT.replace('\n', "\r\n"));
+        assert_eq!(upgrade_prompt(key, crlf), DEFAULT_OBJECT_PROFILE_PROMPT);
+        let edited = format!("{PRIOR_OBJECT_PROFILE_PROMPT}\nMine.");
+        assert_eq!(upgrade_prompt(key, edited.clone()), edited);
+        // the 690 character draft that never shipped upgrades too
+        assert_eq!(upgrade_prompt(key, DRAFT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
+        // the default before the "type" field upgrades too; an edited copy of it stays
+        assert_eq!(upgrade_prompt(key, UNTYPED_OBJECT_PROFILE_PROMPT.replace('\n', "\r\n")), DEFAULT_OBJECT_PROFILE_PROMPT);
+        let mine = format!("{UNTYPED_OBJECT_PROFILE_PROMPT}\nShort answers.");
+        assert_eq!(upgrade_prompt(key, mine.clone()), mine);
+        assert_eq!(upgrade_prompt(key, DEFAULT_OBJECT_PROFILE_PROMPT.to_string()), DEFAULT_OBJECT_PROFILE_PROMPT);
+    }
+
+    #[test]
+    fn profile_entry_text_adds_the_earlier_descriptions() {
+        let s = Settings::from_map(&Map::new());
+        let mut mira = entry("character", "Mira", "m", "female", "a young mage");
+        mira.previous = vec!["a child".into(), "an orphan".into()];
+        let entries = vec![mira.clone()];
+        assert_eq!(character_entry_text(&entries, "Mira", &s), "Mira: a young mage");
+        assert_eq!(profile_entry_text(&entries, "Mira", &s), "Mira: a young mage | previous_descriptions: a child | an orphan");
+        // a linked name's row carries its own column; an entry without a description gets just the column
+        let mut lead = entry("character", "Mira", "m", "female", "");
+        lead.previous = vec!["a child".into()];
+        lead.linked = vec![("Mimi".into(), "a nickname".into())];
+        lead.linked_previous = vec![("Mimi".into(), vec!["a pet name".into(), "a nickname".into()])];
+        assert_eq!(
+            profile_entry_text(&[lead], "Mira", &s),
+            "Mira: previous_descriptions: a child\nMimi: a nickname | previous_descriptions: a pet name"
+        );
+        mira.previous.clear();
+        assert_eq!(profile_entry_text(&[mira], "Mira", &s), "Mira: a young mage");
+        // the tracker file feeds `previous` only while the toggle is on
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join("glossary.csv");
+        let row = glossarion_core::description_tracker::TrackedRow {
+            raw_name: "m".into(), translated_name: "Mira".into(), kind: "character".into(), description: "a young mage".into(),
+        };
+        let before = vec![glossarion_core::description_tracker::TrackedRow { description: "a child".into(), ..row.clone() }];
+        glossarion_core::description_tracker::record_replaced(&g, &before, &[row], "dedup", None, &|_k: &str| true, &[]).unwrap();
+        let mut rows = vec![entry("character", "Mira", "m", "female", "a young mage")];
+        assert_eq!(attach_previous_descriptions(&mut rows, &Map::new(), tmp.path()), 0);
+        let on = json!({"glossary_description_tracker": true});
+        assert_eq!(attach_previous_descriptions(&mut rows, on.as_object().unwrap(), tmp.path()), 1);
+        assert_eq!(rows[0].previous, vec!["a child"]);
+    }
+
+    #[test]
+    fn generate_profile_gets_the_newest_max_previous_descriptions() {
+        // PySide6 test_max_previous_descriptions_limits_what_generate_profile_gets: 5 kept, -1 / 0 / 3 (unset = 3)
+        use glossarion_core::description_tracker as dt;
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join("glossary.csv");
+        let row = dt::TrackedRow { raw_name: "m".into(), translated_name: "Mira".into(), kind: "character".into(), description: "a young mage".into() };
+        let mut tracker = dt::empty_tracker();
+        for text in ["one", "two", "three", "four", "five"] {
+            dt::record_previous(&mut tracker, &row, text, "dedup", None);
+        }
+        dt::write_tracker(&dt::tracker_path_for_glossary(&g), &mut tracker).unwrap();
+        let previous = |max: Option<i64>| -> Vec<String> {
+            let mut cfg = json!({"glossary_description_tracker": true});
+            if let Some(m) = max {
+                cfg["glossary_description_tracker_max"] = json!(m);
+            }
+            let mut rows = vec![entry("character", "Mira", "m", "female", "a young mage")];
+            attach_previous_descriptions(&mut rows, cfg.as_object().unwrap(), tmp.path());
+            rows.remove(0).previous
+        };
+        assert_eq!(previous(None), vec!["three", "four", "five"]);
+        assert_eq!(previous(Some(3)), vec!["three", "four", "five"]);
+        assert_eq!(previous(Some(-1)), vec!["one", "two", "three", "four", "five"]);
+        assert!(previous(Some(0)).is_empty());
+        // the profile text carries just those; the tracker file keeps all five
+        let s = Settings::from_map(&Map::new());
+        let mut mira = entry("character", "Mira", "m", "female", "a young mage");
+        mira.previous = previous(None);
+        assert_eq!(profile_entry_text(&[mira], "Mira", &s), "Mira: a young mage | previous_descriptions: three | four | five");
+        let kept = dt::load_tracker(&dt::tracker_path_for_glossary(&g));
+        assert_eq!(dt::previous_descriptions(&kept, "m", "a young mage").len(), 5);
+    }
+
+    #[test]
     fn the_placeholder_text_defs_are_pyside6s() {
         let defs = placeholder_text_defs();
         let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
@@ -9036,7 +10567,7 @@ mod tests {
         );
         assert_eq!(
             placeholder_default("sheet_outfit_bare"),
-            "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
+            "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
         assert_eq!(placeholder_default("sheet_outfit_with"), "{outfit}, wearing {accessories}.");
         let tokens = |n: &str| defs.iter().find(|d| d.name == n).unwrap().tokens.to_vec();
@@ -9399,6 +10930,46 @@ mod tests {
     }
 
     #[test]
+    fn generated_image_style_uses_the_picked_generated_picture_else_the_first() {
+        let labels: Vec<&str> = STYLE_REFERENCE_OPTIONS.iter().map(|(_, l)| *l).collect();
+        assert_eq!(
+            labels,
+            vec!["None", "Halgakos (human)", "Halgakos (full features)", "Lilith", "Book's own image", "Generated image", "Your own image"]
+        );
+        assert_eq!(coerce_style_reference("Generated image"), STYLE_REFERENCE_GENERATED);
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let generated = settings(json!({"interactive_images_style_reference": "generated"}));
+        // a book with no generated pictures: None
+        assert!(generated_style_image(out, &References::default()).is_none());
+        assert!(style_reference_file(&generated, Some(out), &References::default(), None).is_none());
+        let folder = interactive_dir(out);
+        std::fs::create_dir_all(&folder).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n0000";
+        for name in ["Glossarion_ch001_1.png", "Glossarion_ch002_1.png", "Glossarion_ch003_1.gif"] {
+            std::fs::write(folder.join(name), png).unwrap();
+        }
+        let image = |key: &str, n: i64, file: &str| json!({key: {"chapter": n, "images": [{"file": file, "status": "completed"}]}});
+        let mut chapters = image("ch1", 1, "Glossarion_ch001_1.png");
+        chapters["ch2"] = image("ch2", 2, "Glossarion_ch002_1.png")["ch2"].clone();
+        chapters["ch3"] = image("ch3", 3, "Glossarion_ch003_1.gif")["ch3"].clone();
+        write_json_atomic(&progress_path(out), &json!({"chapters": chapters})).unwrap();
+        let mut refs = References::default();
+        // still images only (no GIF), chapter order; nothing picked: the first
+        assert_eq!(generated_style_images(out, &refs), vec![folder.join("Glossarion_ch001_1.png"), folder.join("Glossarion_ch002_1.png")]);
+        assert_eq!(style_reference_file(&generated, Some(out), &refs, None).unwrap(), folder.join("Glossarion_ch001_1.png"));
+        // the picked one, stored relative to the output folder with forward slashes
+        refs.style_generated = Some(style_generated_rel(out, &folder.join("Glossarion_ch002_1.png")));
+        assert_eq!(refs.style_generated.as_deref(), Some("Interactive_Images/Glossarion_ch002_1.png"));
+        assert_eq!(style_reference_file(&generated, Some(out), &refs, None).unwrap(), out.join("Interactive_Images/Glossarion_ch002_1.png"));
+        refs.save(out).unwrap();
+        assert_eq!(References::load(out).style_generated.as_deref(), Some("Interactive_Images/Glossarion_ch002_1.png"));
+        // its file gone: the first again
+        std::fs::remove_file(folder.join("Glossarion_ch002_1.png")).unwrap();
+        assert_eq!(generated_style_image(out, &refs).unwrap(), folder.join("Glossarion_ch001_1.png"));
+    }
+
+    #[test]
     fn narration_player_files_and_joins() {
         assert_eq!(audio_stem(12), "Glossarion_ch012");
         assert_eq!(audio_src("Glossarion_ch012.mp3"), "Interactive_Images/audio/Glossarion_ch012.mp3");
@@ -9502,7 +11073,19 @@ mod tests {
         assert_eq!(placeholder_default("priority_characters").chars().count(), 77);
         assert!(DEFAULT_REFERENCE_PROMPT.contains("Appearance: {character_profile}\nThis sheet: {sheet_outfit}\n{reference_list}"));
         assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.starts_with("Art style: the attached first reference sheet of {character_name}\n"));
-        assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.ends_with("Change only what this sheet wears: {sheet_outfit}\n{reference_list}"));
+        assert!(DEFAULT_REFERENCE_VARIANT_PROMPT.ends_with(
+            "Change only what this sheet wears, even where the attached sheet wears something else: {sheet_outfit}\n{reference_list}"
+        ));
+        // owner-approved 2026-12-21 (was 490); a saved copy of the 490 text (CRLF too) gets it, an edited one stays
+        assert_eq!(DEFAULT_REFERENCE_VARIANT_PROMPT.chars().count(), 542);
+        assert_eq!(PRIOR_REFERENCE_VARIANT_PROMPT.chars().count(), 490);
+        let key = "interactive_images_reference_variant_prompt";
+        assert_eq!(upgrade_prompt(key, PRIOR_REFERENCE_VARIANT_PROMPT.replace('\n', "\r\n")), DEFAULT_REFERENCE_VARIANT_PROMPT);
+        let mine = format!("{PRIOR_REFERENCE_VARIANT_PROMPT}\nMine.");
+        assert_eq!(upgrade_prompt(key, mine.clone()), mine);
+        assert_eq!(settings(json!({key: PRIOR_REFERENCE_VARIANT_PROMPT})).reference_variant_prompt, DEFAULT_REFERENCE_VARIANT_PROMPT);
+        let stored = json!({key: PRIOR_REFERENCE_VARIANT_PROMPT, PROMPT_MIGRATIONS_KEY: []});
+        assert_eq!(stored_prompt_migration(stored.as_object().unwrap())[key], DEFAULT_REFERENCE_VARIANT_PROMPT);
         let lines: Vec<&str> = DEFAULT_PROFILE_PROMPT.split('\n').collect();
         assert!(lines.contains(&"{\"appearance\": {\"age\": \"\", \"hair\": \"\", \"eyes\": \"\", \"face\": \"\", \"build\": \"\", \"other\": \"\"}, \"outfits\": [{\"name\": \"\", \"clothes\": \"\", \"shoes\": \"\", \"accessories\": [\"\"], \"when\": \"\"}], \"accessories\": [{\"item\": \"\", \"worn_on\": \"\", \"when\": \"\"}], \"comment\": \"\"}"));
         assert!(lines.iter().any(|l| l.starts_with("Keep to what the passages and the glossary say. Write \"unspecified\"")
@@ -9584,7 +11167,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(
             sheet_outfit_text(&s, &plan[0]),
-            "white lab coat, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
+            "white lab coat, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
         // a prose profile: one sheet with no outfit, and its "This sheet" line is removed (the request sent before)
         let prose = sheet_plan("A tall mage with silver hair.", None);
@@ -9627,7 +11210,7 @@ mod tests {
         assert_eq!(profile_prompt_text(&profile, false), "Age: 17; Hair: silver; Eyes: green; Build: slim");
         let first = reference_request_text(&s, "Mira", "Mira: a young mage", &profile, &[], Some(&sheets[0]));
         assert!(first.starts_with("Art style: Anime illustration\nCharacter reference sheet of Mira"));
-        assert!(first.ends_with("Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, pleated skirt, loafers, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."));
+        assert!(first.ends_with("Appearance: Age: 17; Hair: silver; Eyes: green; Build: slim\nThis sheet: navy blazer, pleated skirt, loafers, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."));
         let other = reference_request_text(
             &s,
             "Mira",
@@ -9713,7 +11296,7 @@ mod tests {
         assert_eq!(updates["interactive_images_profile_prompt"], DEFAULT_PROFILE_PROMPT);
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
-            json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+            json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
         );
         let mut after = cfg.as_object().unwrap().clone();
         after.extend(updates);
@@ -9739,7 +11322,7 @@ mod tests {
         assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["narrator_line"], "{name} is I.");
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
-            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
         );
         let mut after = cfg.clone();
         after.extend(updates);
@@ -9748,6 +11331,16 @@ mod tests {
         after.insert(PLACEHOLDER_TEXTS_KEY.into(), json!({"sheet_outfit_bare": OLD_SHEET_OUTFIT_BARE_TEXT}));
         assert!(stored_prompt_migration(&after).is_empty());
         assert_eq!(Settings::from_map(&after).placeholder_text("sheet_outfit_bare"), OLD_SHEET_OUTFIT_BARE_TEXT);
+        // the 2026-12-18 text ("in the attached art-style pictures", 153 characters) migrates to the new one (143)
+        assert_eq!(ART_STYLE_SHEET_OUTFIT_BARE_TEXT.chars().count(), 153);
+        assert_eq!(SHEET_OUTFIT_BARE_TEXT.chars().count(), 143);
+        let mid = json!({PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": ART_STYLE_SHEET_OUTFIT_BARE_TEXT},
+            PROMPT_MIGRATIONS_KEY: [SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION]});
+        let mid = mid.as_object().unwrap();
+        assert_eq!(Settings::from_map(mid).placeholder_text("sheet_outfit_bare"), SHEET_OUTFIT_BARE_TEXT);
+        let updates = stored_prompt_migration(mid);
+        assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["sheet_outfit_bare"], SHEET_OUTFIT_BARE_TEXT);
+        assert_eq!(upgrade_sheet_outfit_bare(ART_STYLE_SHEET_OUTFIT_BARE_TEXT), SHEET_OUTFIT_BARE_TEXT);
         // an edited text is never touched
         let edited = json!({PLACEHOLDER_TEXTS_KEY: {"sheet_outfit_bare": "{outfit}, bare."}});
         let updates = stored_prompt_migration(edited.as_object().unwrap());
@@ -9904,11 +11497,12 @@ mod tests {
 
     /// A fake OpenAI-compatible image endpoint: request `i` gets the picture `\x89PNG-<i>` after
     /// `delay` (None = never answers); it records each request's prompt and attached pictures and
-    /// the most requests it had at once.
+    /// the most requests it had at once, and when each request arrived.
     struct FakeImages {
         base: String,
         seen: Arc<Mutex<Vec<(String, Vec<Vec<u8>>)>>>,
         peak: Arc<std::sync::atomic::AtomicUsize>,
+        starts: Arc<Mutex<Vec<std::time::Instant>>>,
     }
 
     async fn fake_images(delay: Option<std::time::Duration>) -> FakeImages {
@@ -9919,11 +11513,12 @@ mod tests {
         let seen: Arc<Mutex<Vec<(String, Vec<Vec<u8>>)>>> = Arc::default();
         let peak = Arc::new(AtomicUsize::new(0));
         let busy = Arc::new(AtomicUsize::new(0));
-        let (seen2, peak2) = (seen.clone(), peak.clone());
+        let starts: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
+        let (seen2, peak2, starts2) = (seen.clone(), peak.clone(), starts.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { return };
-                let (seen, peak, busy) = (seen2.clone(), peak2.clone(), busy.clone());
+                let (seen, peak, busy, starts) = (seen2.clone(), peak2.clone(), busy.clone(), starts2.clone());
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 65536];
@@ -9943,6 +11538,7 @@ mod tests {
                             break buf[end + 4..end + 4 + len].to_vec();
                         }
                     };
+                    starts.lock().unwrap().push(std::time::Instant::now());
                     let now = busy.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     let v: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -9979,7 +11575,7 @@ mod tests {
                 });
             }
         });
-        FakeImages { base, seen, peak }
+        FakeImages { base, seen, peak, starts }
     }
 
     /// A fake OpenAI-compatible text endpoint: request `i` gets `replies[min(i, last)]`; it records each prompt.
@@ -10060,8 +11656,11 @@ mod tests {
     fn stores(output_folder: &Path) -> Stores {
         let db = glossarion_core::db::Db::open_in_memory().unwrap();
         let providers_dir = tempfile::tempdir().unwrap();
+        let config = ConfigStore::new(db.clone());
+        // no API call delay unless a test sets one (a new config waits 3-7 s per request)
+        config.patch(json!({"delay": 0}).as_object().unwrap()).unwrap();
         Stores {
-            config: ConfigStore::new(db.clone()),
+            config,
             providers: Arc::new(Mutex::new(ProviderRegistry::load(providers_dir.path()).unwrap())),
             bus: EventBus::new(256),
             glossary: GlossaryStore::new(db.clone()),
@@ -10276,10 +11875,20 @@ mod tests {
             "Art style: {art_style}\nObject reference sheet of {character_name}: the same object drawn from the front, side and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its description says it has them.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}"
         );
         assert_eq!(OLD_OBJECT_REFERENCE_PROMPT.chars().count(), 285);
-        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 675);
+        assert_eq!(DEFAULT_OBJECT_PROFILE_PROMPT.chars().count(), 726);
+        assert_eq!(UNTYPED_OBJECT_PROFILE_PROMPT.chars().count(), 720);
+        // the "type" draft: the JSON line asks for "type": "Object", the not-visible reply is "type": "Other"
         assert_eq!(
             DEFAULT_OBJECT_PROFILE_PROMPT,
-            "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\nIf {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply with only the word unspecified.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n{passages}\nOtherwise reply with only this JSON object, filled in:\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\nKeep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
+            UNTYPED_OBJECT_PROFILE_PROMPT
+                .replace("{\"appearance\": {\"shape\"", "{\"type\": \"Object\", \"appearance\": {\"shape\"")
+                .replace("{\"appearance\": \"unspecified\", \"comment\": \"\"}", "{\"type\": \"Other\", \"comment\": \"\"}")
+        );
+        assert_eq!(DRAFT_OBJECT_PROFILE_PROMPT.chars().count(), 690);
+        assert_eq!(PRIOR_OBJECT_PROFILE_PROMPT.chars().count(), 675);
+        assert_eq!(
+            UNTYPED_OBJECT_PROFILE_PROMPT,
+            "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n{passages}\nReply with only this JSON object, filled in:\n{\"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\nIf {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"appearance\": \"unspecified\", \"comment\": \"\"}, the comment filled in.\nKeep to what the passages and the glossary say. Write \"unspecified\" for any detail they do not give. \"details\" is any visible feature that identifies it at a glance; \"comment\" is anything else about it."
         );
         let s = Settings::default();
         assert_eq!(s.object_reference_prompt, DEFAULT_OBJECT_REFERENCE_PROMPT);
@@ -10320,7 +11929,7 @@ mod tests {
         assert_eq!(updates[PLACEHOLDER_TEXTS_KEY]["narrator_line"], "{name} is I.");
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
-            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
+            json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION])
         );
         let mut after = cfg.clone();
         after.extend(updates);
@@ -10338,7 +11947,7 @@ mod tests {
         // the other default texts are not touched
         assert_eq!(
             SHEET_OUTFIT_BARE_TEXT,
-            "{outfit}, with only the accessories this character wears in the attached art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery."
+            "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery."
         );
     }
 
@@ -10911,11 +12520,15 @@ mod tests {
     fn the_object_profile_request_fills_its_placeholders_and_drops_an_empty_glossary_line() {
         let s = Settings::default();
         let text = object_profile_request_text(&s, "Silver Key", "Silver Key: a key", &["The silver key shone.".into(), "She took the key.".into()]);
-        assert!(text.starts_with("Describe how Silver Key looks, for an illustrator. It is an object, not a person.\nIf Silver Key is not something that can be seen"));
-        assert!(text.contains("\nSilver Key: a key\nPassages from the novel that mention Silver Key:\nThe silver key shone.\nShe took the key.\nOtherwise reply with only this JSON object"));
-        assert!(!text.contains('{') || text.contains("{\"appearance\""));
+        assert!(text.starts_with("Describe how Silver Key looks, for an illustrator. It is an object, not a person.\nSilver Key: a key\n"));
+        assert!(text.contains("\nSilver Key: a key\nPassages from the novel that mention Silver Key:\nThe silver key shone.\nShe took the key.\nReply with only this JSON object"));
+        // the not-visible line goes verbatim, its JSON braces kept as written (only known {names} are filled)
+        assert!(text.contains(
+            "\nIf Silver Key is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {\"type\": \"Other\", \"comment\": \"\"}, the comment filled in.\n"
+        ));
+        assert!(text.contains("\n{\"type\": \"Object\", \"appearance\": {\"shape\": \"\", \"size\": \"\", \"materials\": \"\", \"colours\": \"\", \"details\": \"\"}, \"comment\": \"\"}\n"));
         let bare = object_profile_request_text(&s, "Silver Key", "", &[]);
-        assert!(!bare.contains("Silver Key: a key") && bare.contains("reply with only the word unspecified.\nPassages from the novel"));
+        assert!(!bare.contains("Silver Key: a key") && bare.contains("not a person.\nPassages from the novel"));
     }
 
     #[tokio::test]
@@ -11068,6 +12681,378 @@ mod tests {
         // an object is drawn with the object prompt, and the art step is one undo step each
         assert!(server.seen.lock().unwrap().iter().any(|(p, _)| p.contains("Object reference sheet of Silver Key")));
         assert!(saved.art_undo_tooltip("Mira", None).contains("Regenerate art"));
-        assert!(saved.art_undo_tooltip("Hana", None).contains("Generate art"));
+        // the first art of an entry with none is its only version (no empty version before it), as in PySide6
+        assert_eq!(saved.art_versions("Hana").len(), 1);
+        assert_eq!(saved.art_versions("Hana")[0].label, "First art");
+    }
+
+    #[tokio::test]
+    async fn regenerate_art_with_several_versions_draws_them_within_the_batch_size_and_files_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(200))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route.clone(), json!({"interactive_images_reference_sheets": 1}));
+        let plan = sheet_plan(&outfits_profile(), Some(1));
+        let old = ctx.refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
+        ctx.refs.record_sheet(&old, &plan[0], 0);
+        ctx.refs.save(out).unwrap();
+        let s = ctx.s.clone();
+        let models = (ctx.text_model.clone(), ctx.image_model.clone(), Some(route));
+        let (run, filed) = draw_art_versions(&env, &s, &mut ctx, &["Mira".to_string()], 3, models).await;
+        run.unwrap();
+        assert_eq!(filed, 3);
+        assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 3, "Batch Size 5 (default): all three versions at once");
+        // the card keeps its art (v1, current); the three new versions follow, each with its own new picture
+        let saved = References::load(out);
+        assert_eq!(saved.character_images("Mira").1, vec![old.clone()]);
+        let versions = saved.art_versions("Mira");
+        assert_eq!(versions.len(), 4);
+        assert!(versions[0].current);
+        // (filed as each finishes: any order)
+        let mut labels: Vec<&str> = versions[1..].iter().map(|v| v.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, vec!["Regenerate art (1 of 3)", "Regenerate art (2 of 3)", "Regenerate art (3 of 3)"]);
+        let mut files: Vec<String> = versions[1..].iter().flat_map(|v| v.state.generated.clone()).collect();
+        files.sort();
+        files.dedup();
+        assert_eq!(files.len(), 3, "every version its own picture");
+        for f in &files {
+            assert!(crate::interactive_images_art::version_picture_path(out, "Mira", f).is_file(), "{f}");
+        }
+        // picking one makes it the card's art; the others stay
+        let mut refs = saved;
+        assert!(refs.switch_art_version(out, "Mira", 2));
+        assert_eq!(refs.art_versions("Mira").len(), 4);
+        assert_ne!(refs.character_images("Mira").1, vec![old]);
+    }
+
+    /// `n` versions of Mira's art (one sheet each) drawn with the given config; (filed, the fake server).
+    async fn draw_mira_versions(n: usize, server_delay_ms: u64, settings: Value) -> (usize, FakeImages) {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(server_delay_ms))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut cfg = json!({"interactive_images_reference_sheets": 1});
+        for (k, v) in settings.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let mut ctx = expand_ctx(&env, out, route.clone(), cfg);
+        let plan = sheet_plan(&outfits_profile(), Some(1));
+        let old = ctx.refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
+        ctx.refs.record_sheet(&old, &plan[0], 0);
+        ctx.refs.save(out).unwrap();
+        let s = ctx.s.clone();
+        let models = (ctx.text_model.clone(), ctx.image_model.clone(), Some(route));
+        let (run, filed) = draw_art_versions(&env, &s, &mut ctx, &["Mira".to_string()], n, models).await;
+        run.unwrap();
+        let log: Vec<String> = st.bus.replay_since(0).iter().map(|f| format!("{:?}", f)).filter(|l| l.contains("warn") || l.contains("error")).collect();
+        assert_eq!(filed, n, "every version drawn: {log:#?}");
+        assert_eq!(References::load(out).art_versions("Mira").len(), filed + 1);
+        (filed, server)
+    }
+
+    #[tokio::test]
+    async fn versions_are_drawn_one_after_another_with_batch_translation_off() {
+        let (filed, server) = draw_mira_versions(3, 100, json!({"batch_translation": false, "batch_size": 5})).await;
+        assert_eq!(filed, 3);
+        assert_eq!(server.seen.lock().unwrap().len(), 3);
+        assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 1, "Batch Translation off: one version at a time");
+    }
+
+    #[tokio::test]
+    async fn versions_beyond_the_batch_size_wait_their_turn() {
+        let (filed, server) = draw_mira_versions(5, 200, json!({"batch_translation": true, "batch_size": 3})).await;
+        assert_eq!(filed, 5, "the queued versions are drawn too");
+        assert_eq!(server.seen.lock().unwrap().len(), 5);
+        assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 3, "never more than Batch Size (3) at once");
+    }
+
+    #[tokio::test]
+    async fn version_requests_keep_the_api_call_delay() {
+        // Batch Size 3: the three versions may go at once, but each request waits its turn in the API call
+        // delay queue (0.3 s), as every other API call does
+        let (filed, server) = draw_mira_versions(3, 50, json!({"batch_translation": true, "batch_size": 3, "delay": 0.3})).await;
+        assert_eq!(filed, 3);
+        let mut starts = server.starts.lock().unwrap().clone();
+        starts.sort();
+        assert_eq!(starts.len(), 3);
+        for pair in starts.windows(2) {
+            let gap = pair[1].duration_since(pair[0]);
+            assert!(gap >= std::time::Duration::from_millis(200), "requests {gap:?} apart; the delay is 0.3 s (less some send jitter)");
+        }
+    }
+
+    /// A book with one chapter picture (`ch1_img1.png`, "old") and its record, and a context drawing with the fake server.
+    fn chapter_picture_book(out: &Path) -> &'static str {
+        let name = "ch1_img1.png";
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        std::fs::write(interactive_dir(out).join(name), b"\x89PNG-old").unwrap();
+        write_json_atomic(
+            &progress_path(out),
+            &json!({"chapters": {"ch1": {"chapter": 1, "status": "completed", "images": [{
+                "file": name, "status": "completed", "prompt": "Mira holds the silver key.", "scene": ["Mira"],
+                "characters": ["Mira"], "refs": [], "aspect_ratio": "3:4"}]}}}),
+        )
+        .unwrap();
+        name
+    }
+
+    fn picture_record(out: &Path, name: &str) -> Value {
+        image_record(out, name).1
+    }
+
+    #[tokio::test]
+    async fn regenerate_image_keeps_the_old_picture_as_a_version_and_appends_each_new_one() {
+        use crate::interactive_images_art as art;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let name = chapter_picture_book(out);
+        let server = fake_images(Some(std::time::Duration::from_millis(20))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({}));
+        let folder = interactive_dir(out);
+        // first time: the old picture becomes v1 ("First picture"), the new one v2 and the chapter's picture
+        let r = redraw_chapter_picture(&mut ctx, name, "test", |_, _, _| {}).await.unwrap();
+        assert_eq!(r.images, 1);
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.contains("Mira holds the silver key."), "drawn from the record's own prompt: {}", seen[0].0);
+        let record = picture_record(out, name);
+        let versions = record["versions"].as_array().unwrap().clone();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0]["file"], "picture_versions/ch1_img1_v1.png");
+        assert_eq!(versions[0]["made"], art::PICTURE_MADE_FIRST);
+        assert_eq!(versions[1]["file"], "picture_versions/ch1_img1_v2.png");
+        assert_eq!(versions[1]["made"], art::PICTURE_MADE_REGENERATE);
+        assert!(!versions[1]["made_time"].as_str().unwrap().is_empty());
+        assert_eq!(record["version"], 1);
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v1.png")).unwrap(), b"\x89PNG-old");
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v2.png")).unwrap(), b"\x89PNG-0");
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"\x89PNG-0");
+        // again: appended as v3, nothing removed
+        redraw_chapter_picture(&mut ctx, name, "test", |_, _, _| {}).await.unwrap();
+        let record = picture_record(out, name);
+        assert_eq!(record["versions"].as_array().unwrap().len(), 3);
+        assert_eq!(record["versions"][2]["file"], "picture_versions/ch1_img1_v3.png");
+        assert_eq!(record["version"], 2);
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"\x89PNG-1");
+        let item = art::gallery_images(out).into_iter().find(|i| i.file == name).unwrap();
+        assert_eq!((item.picture_version, item.versions), (2, 3));
+        // switching: the version is copied over the chapter's picture
+        art::switch_picture_version(out, name, 0).unwrap();
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"\x89PNG-old");
+        assert_eq!(art::picture_version_position(&picture_record(out, name)), (0, 3));
+        assert!(art::switch_picture_version(out, name, 3).is_err());
+        // Fix this image on a picture with versions: the current version's copy follows the fixed picture
+        std::fs::write(folder.join(name), b"\x89PNG-fixed").unwrap();
+        art::sync_current_picture_version(out, name).unwrap();
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v1.png")).unwrap(), b"\x89PNG-fixed");
+        // deleting the picture removes every version file
+        assert_eq!(art::delete_picture_versions(out, name), 3);
+        assert!(std::fs::read_dir(folder.join(art::PICTURE_VERSIONS_FOLDER)).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_leaves_the_picture_unchanged_and_a_gif_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let name = chapter_picture_book(out);
+        let server = fake_images(Some(std::time::Duration::from_millis(400))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({}));
+        let gif = redraw_chapter_picture(&mut ctx, "ch1_img2.gif", "test", |_, _, _| {}).await.unwrap_err();
+        assert_eq!(gif.to_string(), crate::interactive_images_art::REGENERATE_IMAGE_GIF);
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            stopper.cancel();
+        });
+        let r = redraw_chapter_picture(&mut ctx, name, "test", |_, _, _| {}).await.unwrap();
+        assert!(r.stopped);
+        assert_eq!(server.seen.lock().unwrap().len(), 1, "the request had gone out");
+        assert_eq!(std::fs::read(interactive_dir(out).join(name)).unwrap(), b"\x89PNG-old");
+        assert!(picture_record(out, name).get("versions").is_none());
+        assert!(!interactive_dir(out).join(crate::interactive_images_art::PICTURE_VERSIONS_FOLDER).exists());
+    }
+
+    #[tokio::test]
+    async fn regenerate_image_requests_keep_the_api_call_delay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let name = chapter_picture_book(out);
+        let server = fake_images(Some(std::time::Duration::from_millis(20))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route, json!({"delay": 0.3}));
+        redraw_chapter_picture(&mut ctx, name, "test", |_, _, _| {}).await.unwrap();
+        redraw_chapter_picture(&mut ctx, name, "test", |_, _, _| {}).await.unwrap();
+        let starts = server.starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 2);
+        let gap = starts[1].duration_since(starts[0]);
+        assert!(gap >= std::time::Duration::from_millis(200), "the second request went out {gap:?} after the first; the delay is 0.3 s");
+    }
+
+    #[tokio::test]
+    async fn fix_this_image_keeps_the_api_call_delay_and_the_current_version_in_step() {
+        use crate::interactive_images_art as art;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let name = chapter_picture_book(out);
+        let folder = interactive_dir(out);
+        // a real picture (its size gives the ratio), with two versions; the current one is v2
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(30, 40).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        std::fs::create_dir_all(folder.join(art::PICTURE_VERSIONS_FOLDER)).unwrap();
+        for f in [name, "picture_versions/ch1_img1_v1.png", "picture_versions/ch1_img1_v2.png"] {
+            std::fs::write(folder.join(f), &png).unwrap();
+        }
+        let mut progress: Value = serde_json::from_str(&std::fs::read_to_string(progress_path(out)).unwrap()).unwrap();
+        progress["chapters"]["ch1"]["images"][0]["version"] = json!(1);
+        progress["chapters"]["ch1"]["images"][0]["versions"] = json!([
+            {"file": "picture_versions/ch1_img1_v1.png", "made": art::PICTURE_MADE_FIRST, "made_time": ""},
+            {"file": "picture_versions/ch1_img1_v2.png", "made": art::PICTURE_MADE_REGENERATE, "made_time": ""}]);
+        write_json_atomic(&progress_path(out), &progress).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(20))).await;
+        let st = stores(out);
+        st.config
+            .patch(
+                json!({"delay": 0.3, "interactive_images_image_model": "fake-image", "use_inpainter_keys": true,
+                    "inpainter_keys": [{"provider": "openai", "model": "fake-image", "api_key": "k", "custom_endpoint": server.base}]})
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let r = fix_picture(&env, name, "Fix the hands.", |_, _, _| {}).await.unwrap();
+        assert_eq!(r.images, 1);
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v2.png")).unwrap(), b"\x89PNG-0");
+        // (the fake model's answer is not a readable picture: a real one again for the second fix)
+        std::fs::write(folder.join(name), &png).unwrap();
+        fix_picture(&env, name, "Fix the eyes.", |_, _, _| {}).await.unwrap();
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["Fix the hands.", "Fix the eyes."]);
+        assert_eq!(seen[0].1, vec![png.clone()], "the picture goes with the text");
+        let starts = server.starts.lock().unwrap().clone();
+        let gap = starts[1].duration_since(starts[0]);
+        assert!(gap >= std::time::Duration::from_millis(200), "the second fix went out {gap:?} after the first; the delay is 0.3 s");
+        // the fixed picture, and the current version's copy follows it; the other version is kept
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"\x89PNG-1");
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v2.png")).unwrap(), b"\x89PNG-1");
+        assert_eq!(std::fs::read(folder.join("picture_versions/ch1_img1_v1.png")).unwrap(), png);
+        // an empty text or a GIF ends the job with the reason
+        assert_eq!(fix_picture(&env, name, " ", |_, _, _| {}).await.unwrap_err().to_string(), "the fix text is empty");
+        assert!(fix_picture(&env, "ch1_img2.gif", "x", |_, _, _| {}).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_ends_every_version_being_drawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::create_dir_all(interactive_dir(out)).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(400))).await;
+        let st = stores(out);
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
+        let mut ctx = expand_ctx(&env, out, route.clone(), json!({"interactive_images_reference_sheets": 1}));
+        let plan = sheet_plan(&outfits_profile(), Some(1));
+        let old = ctx.refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
+        ctx.refs.record_sheet(&old, &plan[0], 0);
+        ctx.refs.save(out).unwrap();
+        let s = ctx.s.clone();
+        let models = (ctx.text_model.clone(), ctx.image_model.clone(), Some(route));
+        cancel.cancel();
+        let (run, filed) = draw_art_versions(&env, &s, &mut ctx, &["Mira".to_string()], 3, models).await;
+        assert!(run.is_err() && filed == 0);
+        assert_eq!(References::load(out).art_versions("Mira").len(), 1);
     }
 }

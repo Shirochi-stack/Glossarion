@@ -504,13 +504,17 @@ def test_finished_answers_short_or_long_are_kept(fake_app, text):
     assert auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon")["content"] == text
 
 
-@pytest.mark.parametrize("model, served, line", [
-    ("gemini-4-carbon", "4 Carbon", "🧠 AuthGem: 4 Carbon · thinking level High"),
-    ("gemini-4-hydrogen", "4 Hydrogen", "🧠 AuthGem: 4 Hydrogen · thinking level High"),
-    ("auto", "4 Hydrogen", "🧠 AuthGem: Auto · thinking level High (when Auto picks a thinking model)"),
+@pytest.mark.parametrize("level, model, served, line", [
+    ("high", "gemini-4-carbon", "4 Carbon", "🧠 AuthGem: 4 Carbon · thinking level High"),
+    ("high", "gemini-4-hydrogen", "4 Hydrogen", "🧠 AuthGem: 4 Hydrogen · thinking level High"),
+    ("high", "auto", "4 Hydrogen", "🧠 AuthGem: Auto · thinking level High (when Auto picks a thinking model)"),
+    # the app's picker stops at High
+    ("xhigh", "gemini-4-hydrogen", "4 Hydrogen", "🧠 AuthGem: 4 Hydrogen · thinking level High, lowered from xhigh"),
 ])
-def test_the_request_line_says_whether_the_model_thinks(monkeypatch, fake_app, model, served, line):
-    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "high")
+def test_the_request_line_says_whether_the_model_thinks(monkeypatch, fake_app, level, model, served, line):
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", level)
+    monkeypatch.delenv("ENABLE_GEMINI_THINKING", raising=False)
+    monkeypatch.delenv("THINKING_BUDGET", raising=False)
     fake_app["frames"] = [answer_frame("ok", label=served)]
     seen = []
     auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model=model, log_fn=seen.append)

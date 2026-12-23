@@ -10,7 +10,9 @@ import functools
 import hashlib
 import re
 import argparse
-from glossary_matching import recover_glossary_row_breaks, section_name_for_type, type_for_section
+from glossary_matching import (
+    HAN, _has_japanese_prose, recover_glossary_row_breaks, script_of, section_name_for_type, type_for_section,
+)
 from gender_tracking import display_gender as _display_gender, normalize_entries_gender as _normalize_entries_gender
 from gender_tracking import looks_like_gender_value as _shared_looks_like_gender_value
 from gender_tracking import is_name_only_header as _is_name_only_header, name_only_row as _name_only_row
@@ -58,7 +60,7 @@ from glossary_refinement import (
     refinement_enabled as _glossary_refinement_enabled,
     refinement_waits_for_completion as _glossary_refinement_waits_for_completion,
 )
-from glossary_usage import compact_extracted_entries
+from glossary_usage import compact_extracted_entries, split_head_desc
 from epub_package import find_epub_opf_member, source_epub_content_fingerprint
 from epub_special_files import glossary_special_file_flags, glossary_special_file_settings
 from gender_tracking import (
@@ -6496,7 +6498,7 @@ def _filter_cjk_script_entries(glossary, dedup_log=None):
 
 def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_path=None,
                            gender_tracker=None, history_operation=None, history_context="",
-                           history_path=None):
+                           history_path=None, chapter=None, description_settings=None):
     """
     Skip entries with duplicate raw names and translated names using 2-pass deduplication.
     
@@ -6516,6 +6518,10 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
             caller's context ("Glossary extraction - batch 3/12 dedup").
         history_path: the glossary file whose history gets the pass (default glossary_path; a
             .json output means the .csv saved beside it, glossary_history.glossary_file_for).
+        chapter: the chapter being deduplicated, when there is one (the Description tracker notes it with the
+            descriptions it keeps).
+        description_settings: the Description tracker settings (a config dict) when the caller does not run with
+            them in os.environ (an editor tool of the Flet app); None = os.environ.
 
     Returns:
         list: Deduplicated entries (when dry_run=False)
@@ -6572,6 +6578,8 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
             history_before = glossary_history.dedup_snapshot(history_path, glossary)
         except Exception:
             history_before = None
+    description_before = _description_tracker_snapshot(glossary, dry_run, history_path or glossary_path,
+                                                       description_settings)
     glossary = _skip_identical_entries(glossary, dedup_log)
     if len(glossary) != original_count:
         print(f"[Dedup] ⏭️ Skip identical entries: {original_count - len(glossary)} removed (translated = raw)")
@@ -6624,7 +6632,41 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
         import glossary_history
         glossary_history.record_dedup(history_path, history_before, final_results,
                                       operation=history_operation, context=history_context)
+    if description_before is not None:
+        _record_dedup_descriptions(history_path or glossary_path, description_before, final_results, dedup_log,
+                                   chapter=chapter, settings=description_settings)
     return final_results
+
+
+def _description_tracker_snapshot(glossary, dry_run, glossary_path, settings=None):
+    """Copies of the entries a deduplication starts from, when the Description tracker is on (``settings``, else
+    os.environ) and the glossary file is known (None otherwise): what :func:`_record_dedup_descriptions` compares
+    the result with."""
+    if dry_run or not glossary_path:
+        return None
+    try:
+        import description_tracking
+        if not description_tracking.tracking_enabled(settings):
+            return None
+    except Exception:
+        return None
+    return [dict(entry) for entry in glossary or () if isinstance(entry, dict)]
+
+
+def _record_dedup_descriptions(glossary_path, before, after, dedup_log, chapter=None, settings=None):
+    """Keep the descriptions a deduplication dropped in the glossary's Description tracker (with ``chapter`` when
+    the caller knows it; ``settings``: the tracker settings, None = os.environ)."""
+    try:
+        import description_tracking
+        import glossary_history
+        kept = description_tracking.record_replaced(
+            glossary_history.glossary_file_for(glossary_path), before, after, source='dedup',
+            dedup_log=dedup_log, entry_types=get_custom_entry_types(), chapter=chapter,
+            settings=dict(settings) if isinstance(settings, dict) else None)
+        if kept:
+            print(f"[Dedup] 📝 Description tracker: kept {kept} earlier description(s)")
+    except Exception as exc:
+        print(f"[Dedup] ⚠️ Description tracker not updated: {exc}")
 
 
 def _skip_raw_name_duplicates(glossary, fuzzy_threshold, use_rapidfuzz, dedup_log=None, stats=None):
@@ -6838,23 +6880,7 @@ def _parse_token_efficient_glossary(text: str) -> List[Dict]:
         body = line[2:].strip()
         custom_values = {}
 
-        def _split_head_desc(text):
-            paren_depth = 0
-            bracket_depth = 0
-            for idx, ch in enumerate(text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    return text[:idx].rstrip(), text[idx + 1:].strip()
-            return text, ""
-
-        head, desc = _split_head_desc(body)
+        head, desc = split_head_desc(body)
 
         def _pull_custom_tails(text):
             while True:
@@ -7024,10 +7050,31 @@ def _dedupe_worker(item, all_items, fuzzy_threshold, use_rapidfuzz):
     return (entry, raw_name, cleaned_name, is_dup, best_score, best_match)
 
 
+def _raw_names_are_chinese(raw_names):
+    """True unless kana make up a real share of the names: names in kanji are told from Chinese ones by the rest
+    of the glossary."""
+    return not _has_japanese_prose("".join(str(name) for name in raw_names))
+
+
+def _extends_short_chinese_name(name_a, name_b):
+    """True when one of two names in Chinese characters is the other plus more characters and the shorter one has
+    at most two: 乔治 (George) and 乔治娜 (Georgina) are two people, however high the similarity of such short
+    names."""
+    short, long = sorted((name_a, name_b), key=len)
+    return (
+        0 < len(short) <= 2 and len(short) < len(long) and short in long
+        and all(script_of(ch) == HAN for ch in long)
+    )
+
+
 def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, use_rapidfuzz, current_entry=None,
                                 _config=None, _partial_gender_only=None, _config_no_partial=None,
-                                _seen_lower_names=None):
+                                _seen_lower_names=None, _chinese=None):
     """Find the best duplicate match using multi-algorithm fuzzy matching.
+
+    Two very short Chinese names of which one only extends the other (_extends_short_chinese_name)
+    never match. ``_chinese``: the glossary's names are Chinese (_raw_names_are_chinese; None = decide
+    from ``seen_raw_names``).
     
     Performance: when RapidFuzz is available, uses C++ batch comparison
     (process.extract) as a pre-filter, reducing full multi-algorithm
@@ -7037,6 +7084,14 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         return (False, 0.0, None)
     
     name_lower = cleaned_name.lower()
+
+    def kept_apart(seen_clean):
+        nonlocal _chinese
+        if _chinese is False or not _extends_short_chinese_name(cleaned_name, seen_clean):
+            return False
+        if _chinese is None:
+            _chinese = _raw_names_are_chinese([cleaned_name] + [item[1] for item in seen_raw_names])
+        return _chinese
     
     # Use advanced multi-algorithm detection if configured
     use_advanced = os.getenv('GLOSSARY_USE_ADVANCED_DETECTION', '1') == '1'
@@ -7091,6 +7146,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
                 for idx in candidate_indices:
                     seen_item = seen_raw_names[idx]
                     seen_clean = seen_item[0]
+                    if kept_apart(seen_clean):
+                        continue
                     seen_original = seen_item[1]
                     seen_entry = seen_item[2] if len(seen_item) > 2 else None
                     
@@ -7110,6 +7167,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
             # ── Small list fallback: Python loop is acceptable for ≤10 items ──
             for seen_item in seen_raw_names:
                 seen_clean = seen_item[0]
+                if kept_apart(seen_clean):
+                    continue
                 seen_original = seen_item[1]
                 seen_entry = seen_item[2] if len(seen_item) > 2 else None
                 compare_config = config
@@ -7152,12 +7211,14 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
                 score_cutoff=fuzzy_threshold * 100
             )
             
-            if result:
-                matched_name, score, idx = result
+            if not result:
+                return (False, 0.0, None)
+            matched_name, score, idx = result
+            if not kept_apart(seen_raw_names[idx][0]):
                 best_score = score / 100.0
                 best_match = seen_raw_names[idx][1]  # Get original name
                 return (True, best_score, best_match)
-            return (False, 0.0, None)
+            # the best name is kept apart: look through the others below
         
         # For smaller lists, use simple loop (less overhead)
         best_score = 0.0
@@ -7165,6 +7226,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         
         for seen_item in seen_raw_names:
             seen_clean = seen_item[0]
+            if kept_apart(seen_clean):
+                continue
             seen_original = seen_item[1]
             score = fuzz.ratio(name_lower, seen_clean.lower()) / 100.0
             if score >= fuzzy_threshold and score > best_score:
@@ -7181,6 +7244,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         
         for seen_item in seen_raw_names:
             seen_clean = seen_item[0]
+            if kept_apart(seen_clean):
+                continue
             seen_original = seen_item[1]
             score = difflib.SequenceMatcher(None, name_lower, seen_clean.lower()).ratio()
             if score >= fuzzy_threshold and score > best_score:
@@ -7228,6 +7293,7 @@ def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, d
     except ImportError:
         pass
     _cached_alias_enabled = _alias_aware_name_matching_enabled()
+    _cached_chinese = _raw_names_are_chinese(entry.get('raw_name', '') for entry in glossary)
     
     for entry in glossary:
         # Get raw_name and clean it
@@ -7322,7 +7388,8 @@ def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, d
         is_duplicate, best_score, best_match = _find_best_duplicate_match(
             cleaned_name, seen_raw_names, fuzzy_threshold, use_rapidfuzz, entry,
             _config=_cached_config, _partial_gender_only=_cached_partial_gender_only,
-            _config_no_partial=_cached_config_no_partial, _seen_lower_names=seen_lower_names
+            _config_no_partial=_cached_config_no_partial, _seen_lower_names=seen_lower_names,
+            _chinese=_cached_chinese
         )
         
         if is_duplicate:
@@ -7361,6 +7428,9 @@ def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, d
                         dedup_log.append({
                             "pass": 1, "action": "replaced",
                             "kept": replacement_raw, "dropped": raw_name,
+                            # the raw name of the entry it replaced (the Description tracker hands that
+                            # entry's description on to the kept one when the names differ)
+                            "replaced": best_match,
                             "score": round(best_score, 4),
                             "reason": _dedup_preference_reason(current_score, existing_score)
                         })
@@ -7453,7 +7523,7 @@ def _skip_translated_name_duplicates(glossary, dedup_log=None):
                 if dedup_log is not None:
                     dedup_log.append({
                         "pass": 2, "action": "replaced",
-                        "kept": replacement_raw, "dropped": raw_name,
+                        "kept": replacement_raw, "dropped": raw_name, "replaced": existing_raw,
                         "translation": replacement_translated,
                         "reason": _dedup_preference_reason(current_score, existing_score)
                     })
@@ -9088,6 +9158,9 @@ def main(log_callback=None, stop_callback=None):
         "GLOSSARY_REFINEMENT_SKIP_DEDUPE": "1" if config.get("glossary_refinement_skip_dedupe", False) else "0",
         "GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION": "1" if config.get("glossary_refinement_wait_for_completion", False) else "0",
         "GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE": "1" if config.get("glossary_refinement_reopen_on_source_change", False) else "0",
+        "GLOSSARY_DESCRIPTION_TRACKER": "1" if config.get("glossary_description_tracker", False) else "0",
+        "GLOSSARY_DESCRIPTION_TRACKER_MODE": config.get("glossary_description_tracker_mode", "characters"),
+        "GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES": ",".join(config.get("glossary_description_tracker_custom_types", []) or []),
     }
     for _env_key, _env_value in refinement_env_defaults.items():
         if os.getenv(_env_key) is None:
@@ -9827,6 +9900,10 @@ def main(log_callback=None, stop_callback=None):
         print(f"📊 Processing {len(chapters_to_process)} out of {total_chapters} {source_unit}")
     
     _prime_glossary_source_script_from_chapters(chapters_to_process)
+
+    # An expired browser sign-in shows here, before the chapters are queued behind their send delays.
+    if chapters_to_process and hasattr(client, 'check_sign_in') and not client.check_sign_in(context='glossary'):
+        return
 
     # Get chunk timeout (respect RETRY_TIMEOUT toggle)
     retry_timeout_enabled = os.getenv("RETRY_TIMEOUT", "0") == "1"
@@ -11610,7 +11687,8 @@ def main(log_callback=None, stop_callback=None):
                     glossary.extend(data)
                     glossary[:] = skip_duplicate_entries(
                         glossary, glossary_path=args.output, history_operation="dedup_extraction",
-                        history_context=f"Glossary extraction – chapter {_chap_num} dedup (sequential)")
+                        history_context=f"Glossary extraction – chapter {_chap_num} dedup (sequential)",
+                        chapter=_chap_num)
                     current_extracted_entry_updates.setdefault(int(idx), list(data or []))
                     completed.append(idx)
                     

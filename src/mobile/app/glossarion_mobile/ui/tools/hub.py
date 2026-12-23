@@ -44,7 +44,7 @@ HUB_GROUPS = (
     )),
     ("Check", (
         ToolTile("tools.qa", "QA Scanner", "FACT_CHECK", "tools.qa"),
-        ToolTile("tools.glossary-names", "Glossary name mismatches", "FIND_IN_PAGE", "tools.glossary-names"),
+        ToolTile("tools.glossary-names", "Check Glossary Names", "FIND_IN_PAGE", "tools.glossary-names"),
         ToolTile("tools.progress", "Progress manager", "LIST_ALT", "tools.progress"),
         ToolTile("tools.progress.glossary", "Glossary progress", "SPELLCHECK", "tools.progress.glossary"),
         ToolTile("tools.glossary-history", "Glossary diff history", "HISTORY", "tools.glossary-history"),

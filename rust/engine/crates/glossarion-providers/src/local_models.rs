@@ -15,8 +15,9 @@
 //!   generation through a managed KoboldCpp. The KoboldCpp build for this computer and the model (with
 //!   the companion file a voice model needs) download from GitHub and Hugging Face after a question
 //!   that lists every file and its size (`download_confirm`), SHA-256 checked and resumable; one
-//!   KoboldCpp serves the loaded voice and/or image model. A `koboldpull/` request in a run generates an
-//!   image (`_send_koboldpull`); read-aloud and the Audio output mode speak with [`kobold_speech`].
+//!   KoboldCpp serves the loaded voice, image and Whisper models. A `koboldpull/` request in a run
+//!   generates an image (`_send_koboldpull`); read-aloud and the Audio output mode speak with
+//!   [`kobold_speech`]; transcription gets its server from [`kobold_transcription_url`].
 //! * The local Halgakos voice (`halgakos_local` TTS provider): Glossarion runs Qwen3-TTS in PyTorch;
 //!   Glossarion Rust runs the same model as KoboldCpp's Qwen3-TTS GGUF (pinned by size and SHA-256),
 //!   cloning the Halgakos reference clip from KoboldCpp's voice folder ([`halgakos_speech`]).
@@ -1700,14 +1701,81 @@ pub fn ban_request_fields(model_settings: &Value) -> Map<String, Value> {
 pub enum KoboldKind {
     Tts,
     Image,
+    /// transcription (Whisper)
+    Stt,
 }
+
+impl KoboldKind {
+    /// `_KIND_NAMES`
+    fn name(self) -> &'static str {
+        match self {
+            KoboldKind::Tts => "Voice",
+            KoboldKind::Image => "Image",
+            KoboldKind::Stt => "Transcription",
+        }
+    }
+}
+
+/// A Whisper model of whisper.cpp, pinned by size and SHA-256 (`koboldpull.STT_MODELS`).
+#[derive(Debug, Clone, Copy)]
+pub struct WhisperModel {
+    pub name: &'static str,
+    pub file: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
+pub const STT_REPO: &str = "ggerganov/whisper.cpp";
+pub const STT_MODELS: &[WhisperModel] = &[
+    WhisperModel {
+        name: "whisper-large-v3-turbo",
+        file: "ggml-large-v3-turbo-q5_0.bin",
+        size: 574_041_195,
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+    },
+    WhisperModel {
+        name: "whisper-large-v3",
+        file: "ggml-large-v3-q5_0.bin",
+        size: 1_081_140_203,
+        sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1",
+    },
+    WhisperModel {
+        name: "whisper-medium",
+        file: "ggml-medium-q5_0.bin",
+        size: 539_212_467,
+        sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+    },
+    WhisperModel {
+        name: "whisper-small",
+        file: "ggml-small-q5_1.bin",
+        size: 190_085_487,
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    },
+    WhisperModel {
+        name: "whisper-base",
+        file: "ggml-base-q5_1.bin",
+        size: 59_707_625,
+        sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+    },
+    WhisperModel {
+        name: "whisper-tiny",
+        file: "ggml-tiny-q5_1.bin",
+        size: 32_152_673,
+        sha256: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
+    },
+];
+/// The first KoboldCpp that gives Whisper's segment times (1.126.2 answers with the text alone).
+pub const STT_VERSION: &[u32] = &[1, 127];
 
 /// `(repo, file, quant)` of a `koboldpull/` model; one of `file` / `quant` is empty.
 pub fn parse_kobold_model(model: &str) -> Result<(String, String, String)> {
     let text = model.trim();
     let text = if text.to_ascii_lowercase().starts_with(KOBOLD_PREFIX) { &text[KOBOLD_PREFIX.len()..] } else { text };
+    if let Some(whisper) = STT_MODELS.iter().find(|m| m.name.eq_ignore_ascii_case(text)) {
+        return Ok((STT_REPO.into(), whisper.file.into(), String::new()));
+    }
     let re = Regex::new(
-        r"(?i)^(?:hf\.co/|huggingface\.co/)?([A-Za-z0-9][A-Za-z0-9._-]{0,95})/([A-Za-z0-9][A-Za-z0-9._-]{0,95})(?:/(.+\.(?:gguf|safetensors))|:([A-Za-z0-9][A-Za-z0-9._-]{0,63}))$",
+        r"(?i)^(?:hf\.co/|huggingface\.co/)?([A-Za-z0-9][A-Za-z0-9._-]{0,95})/([A-Za-z0-9][A-Za-z0-9._-]{0,95})(?:/(.+\.(?:gguf|safetensors|bin))|:([A-Za-z0-9][A-Za-z0-9._-]{0,63}))$",
     )
     .unwrap();
     let caps = re.captures(text).filter(|c| !c.get(3).map(|m| m.as_str().contains("..")).unwrap_or(false));
@@ -1775,12 +1843,19 @@ pub fn kobold_root(data_dir: &Path) -> PathBuf {
     data_dir.join("koboldcpp")
 }
 
-fn installed_kobold_binary(root: &Path, asset: &str) -> Option<PathBuf> {
+/// `[1, 127]` of `.../bin/v1.127/koboldcpp.exe`; empty for a folder that names no version.
+fn kobold_version(binary: &Path) -> Vec<u32> {
+    let folder = binary.parent().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("");
+    folder.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
+}
+
+/// The newest downloaded KoboldCpp of the build `asset`, at least version `oldest`.
+fn installed_kobold_binary(root: &Path, asset: &str, oldest: &[u32]) -> Option<PathBuf> {
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(root.join("bin")).ok()?.flatten() {
         let candidate = entry.path().join(asset);
         if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() {
+            if meta.is_file() && kobold_version(&candidate).as_slice() >= oldest {
                 found.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), candidate));
             }
         }
@@ -1922,8 +1997,10 @@ async fn kobold_plan(client: &Client, root: &Path, model: &str, kind: KoboldKind
             });
         }
     }
-    let files = hf_tree(client, &repo).await?;
-    let entries = pick_model_files(&files, &repo, &file, &quant)?;
+    let entries = match STT_MODELS.iter().find(|m| repo == STT_REPO && m.file == file) {
+        Some(m) => vec![json!({"path": m.file, "size": m.size, "lfs": {"oid": m.sha256}})],
+        None => pick_model_files(&hf_tree(client, &repo).await?, &repo, &file, &quant)?,
+    };
     let mut items: Vec<Download> = entries.iter().map(|e| download_item(root, &repo, e)).collect();
     let first_path = entries[0].get("path").and_then(Value::as_str).unwrap_or("").to_string();
     let companion = if kind == KoboldKind::Tts { companion_for(&first_path) } else { None };
@@ -1944,8 +2021,8 @@ async fn kobold_plan(client: &Client, root: &Path, model: &str, kind: KoboldKind
     })
 }
 
-async fn kobold_binary_item(client: &Client, root: &Path, asset: &str) -> Result<Option<Download>> {
-    if installed_kobold_binary(root, asset).is_some() {
+async fn kobold_binary_item(client: &Client, root: &Path, asset: &str, oldest: &[u32]) -> Result<Option<Download>> {
+    if installed_kobold_binary(root, asset, oldest).is_some() {
         return Ok(None);
     }
     let release: Value = client
@@ -1978,11 +2055,12 @@ async fn kobold_binary_item(client: &Client, root: &Path, asset: &str) -> Result
     }))
 }
 
-/// What one KoboldCpp serves: a voice model and / or an image model.
+/// What one KoboldCpp serves: a voice model, an image model and / or a Whisper model.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KoboldConfig {
     pub tts: Option<KoboldLoad>,
     pub image: Option<KoboldLoad>,
+    pub stt: Option<KoboldLoad>,
 }
 
 impl KoboldConfig {
@@ -1990,6 +2068,7 @@ impl KoboldConfig {
         match kind {
             KoboldKind::Tts => self.tts.as_ref(),
             KoboldKind::Image => self.image.as_ref(),
+            KoboldKind::Stt => self.stt.as_ref(),
         }
     }
 
@@ -1997,6 +2076,7 @@ impl KoboldConfig {
         match kind {
             KoboldKind::Tts => self.tts = Some(load),
             KoboldKind::Image => self.image = Some(load),
+            KoboldKind::Stt => self.stt = Some(load),
         }
     }
 }
@@ -2036,6 +2116,10 @@ pub fn kobold_command(binary: &Path, config: &KoboldConfig, port: u16, voices: O
         command.push("--sdmodel".into());
         command.push(image.model.to_string_lossy().to_string());
     }
+    if let Some(stt) = &config.stt {
+        command.push("--transcribemodel".into());
+        command.push(stt.model.to_string_lossy().to_string());
+    }
     command
 }
 
@@ -2043,11 +2127,12 @@ struct KoboldState {
     child: Option<std::process::Child>,
     config: KoboldConfig,
     port: u16,
+    binary: PathBuf,
 }
 
 fn kobold_state() -> &'static Mutex<KoboldState> {
     static STATE: OnceLock<Mutex<KoboldState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(KoboldState { child: None, config: KoboldConfig::default(), port: 0 }))
+    STATE.get_or_init(|| Mutex::new(KoboldState { child: None, config: KoboldConfig::default(), port: 0, binary: PathBuf::new() }))
 }
 
 /// Stop the KoboldCpp the app started (also its launcher's child: the bundle outlives a plain kill)
@@ -2068,7 +2153,14 @@ pub fn stop_managed_servers() -> bool {
     true
 }
 
-fn kobold_alive() -> Option<(u16, KoboldConfig)> {
+/// Stop KoboldCpp when it serves a Whisper model: after Stop it would go on with a part nobody waits for.
+pub fn stop_transcription_server() {
+    if remote_kobold().is_none() && kobold_alive().is_some_and(|(_, config, _)| config.stt.is_some()) {
+        stop_managed_servers();
+    }
+}
+
+fn kobold_alive() -> Option<(u16, KoboldConfig, PathBuf)> {
     let mut st = kobold_state().lock().unwrap_or_else(|p| p.into_inner());
     let exited = match st.child.as_mut() {
         Some(c) => matches!(c.try_wait(), Ok(Some(_))),
@@ -2079,7 +2171,7 @@ fn kobold_alive() -> Option<(u16, KoboldConfig)> {
         st.config = KoboldConfig::default();
         return None;
     }
-    Some((st.port, st.config.clone()))
+    Some((st.port, st.config.clone(), st.binary.clone()))
 }
 
 fn log_tail(path: &Path, lines: usize) -> String {
@@ -2113,19 +2205,24 @@ fn remote_kobold() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Download what the plan needs (asked first), and serve `load` as the `kind` model; the other kind
-/// stays loaded. Returns the server's base URL.
+/// Download what the plan needs (asked first), and serve `load` as the `kind` model; the other kinds stay
+/// loaded unless this one needs another build. `build`: the KoboldCpp build and its oldest version (None:
+/// any version of this computer's). Returns the server's base URL.
 async fn kobold_serve(
     client: &Client,
     root: &Path,
     kind: KoboldKind,
     plan: KoboldPlan,
     what: &str,
+    build: Option<(&str, &[u32])>,
     progress: &Option<StreamCallback>,
 ) -> Result<String> {
-    let asset = kobold_asset_name(std::env::consts::OS, std::env::consts::ARCH, nvidia_present())?;
+    let (asset, oldest) = match build {
+        Some(b) => b,
+        None => (this_kobold_asset(nvidia_present())?, &[][..]),
+    };
     let mut downloads = plan.downloads;
-    if let Some(binary) = kobold_binary_item(client, root, asset).await? {
+    if let Some(binary) = kobold_binary_item(client, root, asset, oldest).await? {
         downloads.insert(0, binary);
     }
     if !downloads.is_empty() {
@@ -2134,20 +2231,24 @@ async fn kobold_serve(
         match download_confirm::ask("KoboldCpp download", what, &items, &targets, root).await {
             Decision::Go => {}
             Decision::GoUnasked(line) => say(progress, line),
-            Decision::Declined => bail!("KoboldCpp: the download for {what} was declined."),
-            Decision::DeclinedEarlier => bail!("KoboldCpp: the download for {what} was declined (restart to be asked again)."),
+            Decision::Declined => bail!(SttStop::Declined(format!("KoboldCpp: the download for {what} was declined."))),
+            Decision::DeclinedEarlier => {
+                bail!(SttStop::Declined(format!("KoboldCpp: the download for {what} was declined (restart to be asked again).")))
+            }
         }
         for item in &downloads {
             download_file(client, item, progress).await.map_err(|e| anyhow!("KoboldCpp: {e}"))?;
         }
     }
-    let binary = installed_kobold_binary(root, asset).ok_or_else(|| anyhow!("KoboldCpp is not installed."))?;
+    let binary = installed_kobold_binary(root, asset, oldest).ok_or_else(|| anyhow!("KoboldCpp is not installed."))?;
     let mut config = match kobold_alive() {
-        Some((port, config)) => {
-            if config.get(kind) == Some(&plan.load) {
+        Some((port, config, running)) => {
+            let same = running == binary;
+            if config.get(kind) == Some(&plan.load) && (same || build.is_none()) {
                 return Ok(format!("http://127.0.0.1:{port}"));
             }
-            config
+            // another build: it serves only this model, the others load again when they are needed
+            if same { config } else { KoboldConfig::default() }
         }
         None => KoboldConfig::default(),
     };
@@ -2161,7 +2262,7 @@ async fn kobold_serve(
     std::fs::create_dir_all(root)?;
     let log = std::fs::File::create(&log_path)?;
     let log_err = log.try_clone()?;
-    let loaded: Vec<String> = [("tts", &config.tts), ("image", &config.image)]
+    let loaded: Vec<String> = [("tts", &config.tts), ("image", &config.image), ("stt", &config.stt)]
         .iter()
         .filter_map(|(k, c)| {
             c.as_ref().map(|c| format!("{k} {}", c.model.file_name().and_then(|n| n.to_str()).unwrap_or("model")))
@@ -2182,6 +2283,7 @@ async fn kobold_serve(
         st.child = Some(child);
         st.config = config;
         st.port = port;
+        st.binary = binary;
     }
     let url = format!("http://127.0.0.1:{port}");
     let started = Instant::now();
@@ -2227,17 +2329,157 @@ pub async fn kobold_ensure_ready(
     kind: KoboldKind,
     progress: &Option<StreamCallback>,
 ) -> Result<String> {
-    parse_kobold_model(model)?;
+    let (repo, file, _) = parse_kobold_model(model)?;
+    if kind != KoboldKind::Stt && (repo == STT_REPO || file.to_ascii_lowercase().ends_with(".bin")) {
+        bail!("{model} is a Whisper model: it only transcribes audio (Transcription Keys).");
+    }
     if let Some(remote) = remote_kobold() {
         return Ok(remote);
     }
     let _guard = lifecycle_lock().lock().await;
     let root = kobold_root(data_dir);
     let plan = kobold_plan(client, &root, model, kind).await?;
+    kobold_serve(client, &root, kind, plan, &kobold_what(model, kind), None, progress).await
+}
+
+/// What the download question is about: `Voice model hf.co/...`.
+fn kobold_what(model: &str, kind: KoboldKind) -> String {
     let shown = model.trim();
     let shown = if shown.to_ascii_lowercase().starts_with(KOBOLD_PREFIX) { &shown[KOBOLD_PREFIX.len()..] } else { shown };
-    let what = format!("{} model {shown}", if kind == KoboldKind::Tts { "Voice" } else { "Image" });
-    kobold_serve(client, &root, kind, plan, &what, progress).await
+    format!("{} model {shown}", kind.name())
+}
+
+fn this_kobold_asset(cuda: bool) -> Result<&'static str> {
+    kobold_asset_name(std::env::consts::OS, std::env::consts::ARCH, cuda)
+}
+
+// ---- transcription: the GPU build or the CPU one -------------------------------------------------
+
+/// The `transcription_local_device` setting: `ask` (the GPU question), `gpu` or `cpu`.
+pub const STT_DEVICE_KEY: &str = "transcription_local_device";
+/// The `video_transcribe_backend` setting: `ask`, `local` or `api`.
+pub const STT_BACKEND_KEY: &str = "video_transcribe_backend";
+
+const GPU_TITLE: &str = "Speed up transcription?";
+const GPU_REMEMBER: &str = "Don't ask again (change it in Transcription Keys)";
+
+/// The setting "Don't ask again" on the GPU question keeps for an answer (`remember_gpu_answer`).
+pub fn remember_gpu_answer(answer: &str) -> Option<(&'static str, &'static str)> {
+    match answer {
+        "gpu" => Some((STT_DEVICE_KEY, "gpu")),
+        "cpu" => Some((STT_DEVICE_KEY, "cpu")),
+        "api" => Some((STT_BACKEND_KEY, "api")),
+        _ => None,
+    }
+}
+
+/// The GPU question's text and buttons (`GPU_TEXT`, `gpu_answers`); `size`: the GPU build's download.
+fn gpu_question(gpu: &str, size: u64) -> (String, Vec<download_confirm::Choice>) {
+    let size = if size > 0 { format!("{:.0} MB", size as f64 / 1e6) } else { "size unknown".into() };
+    let choice = |id: &str, label: String| download_confirm::Choice { id: id.into(), label };
+    (
+        format!("{gpu} found. The GPU build of KoboldCpp transcribes several times faster."),
+        vec![
+            choice("gpu", format!("Use GPU (download about {size})")),
+            choice("cpu", "Continue on CPU".into()),
+            choice("api", "Use an API key instead".into()),
+        ],
+    )
+}
+
+/// Why a local transcription did not start, for the caller to act on.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SttStop {
+    /// The GPU question was answered with "Use an API key instead".
+    #[error("Transcribe with an API key instead.")]
+    UseApi,
+    #[error("Transcription stopped: no answer to the GPU question.")]
+    NoAnswer,
+    /// A download was declined (the text names it).
+    #[error("{0}")]
+    Declined(String),
+}
+
+/// [`SttDevice`]'s answer when the GPU question was closed.
+const CLOSED: &str = "closed";
+
+/// What transcription runs on during one run: the saved setting, and this run's answer to the GPU question.
+#[derive(Debug, Default)]
+pub struct SttDevice {
+    saved: String,
+    gpu_name: String,
+    answer: Mutex<String>,
+}
+
+impl SttDevice {
+    /// `saved`: the `transcription_local_device` setting; `gpu_name`: the NVIDIA card, for the question.
+    pub fn new(saved: &str, gpu_name: Option<String>) -> Self {
+        let saved = saved.trim().to_ascii_lowercase();
+        SttDevice {
+            saved: if saved == "gpu" || saved == "cpu" { saved } else { String::new() },
+            gpu_name: gpu_name.filter(|n| !n.is_empty()).unwrap_or_else(|| "NVIDIA GPU".into()),
+            answer: Mutex::default(),
+        }
+    }
+
+    /// The KoboldCpp build transcription uses (`stt_build`). Asks when an NVIDIA card is there, its build is
+    /// not installed yet, and neither the setting nor this run has an answer; with no window to ask it is
+    /// the GPU build, as for voices and images.
+    async fn asset(&self, client: &Client, root: &Path, nvidia: bool) -> Result<&'static str> {
+        if !nvidia {
+            return this_kobold_asset(false);
+        }
+        let mut choice = self.saved.clone();
+        if choice.is_empty() {
+            choice = self.answer.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        }
+        if choice.is_empty() {
+            let gpu_build = this_kobold_asset(true)?;
+            choice = "gpu".into();
+            if installed_kobold_binary(root, gpu_build, STT_VERSION).is_none() && download_confirm::can_ask() {
+                let size = kobold_binary_item(client, root, gpu_build, STT_VERSION).await?.map(|d| d.size).unwrap_or(0);
+                let (text, choices) = gpu_question(&self.gpu_name, size);
+                choice = download_confirm::ask_choice(GPU_TITLE, &text, choices, GPU_REMEMBER).await;
+                if choice.is_empty() {
+                    choice = CLOSED.into();
+                }
+                *self.answer.lock().unwrap_or_else(|p| p.into_inner()) = choice.clone();
+            }
+        }
+        if choice == CLOSED {
+            return Err(SttStop::NoAnswer.into()); // the parts that were waiting stop too, without another question
+        }
+        if choice == "api" {
+            return Err(SttStop::UseApi.into());
+        }
+        this_kobold_asset(choice == "gpu")
+    }
+}
+
+/// Install KoboldCpp and the Whisper `model` when missing (asking first) and serve it. Returns the server's
+/// base URL. An [`SttStop`] error says why nothing was started.
+pub async fn kobold_transcription_url(
+    client: &Client,
+    data_dir: &Path,
+    model: &str,
+    device: &SttDevice,
+    progress: &Option<StreamCallback>,
+) -> Result<String> {
+    parse_kobold_model(model)?;
+    if let Some(remote) = remote_kobold() {
+        return Ok(remote);
+    }
+    let _guard = lifecycle_lock().lock().await;
+    let root = kobold_root(data_dir);
+    let asset = device.asset(client, &root, nvidia_present()).await?; // asks before anything is downloaded
+    let plan = kobold_plan(client, &root, model, KoboldKind::Stt).await?;
+    if !plan.load.model.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin")) {
+        bail!(
+            "KoboldCpp gives subtitle times only for Whisper .bin models, not {model}. Use {KOBOLD_PREFIX}whisper-large-v3-turbo."
+        );
+    }
+    let what = kobold_what(model, KoboldKind::Stt);
+    kobold_serve(client, &root, KoboldKind::Stt, plan, &what, Some((asset, STT_VERSION)), progress).await
 }
 
 /// The language code KoboldCpp passes to the voice model, from the script of `text` (`_language`).
@@ -2407,8 +2649,8 @@ pub async fn halgakos_speech(
             let _guard = lifecycle_lock().lock().await;
             let root = kobold_root(data_dir);
             let plan = halgakos_plan(&root, model);
-            kobold_serve(client, &root, KoboldKind::Tts, plan, &format!("The local Halgakos voice ({})", model.label), progress)
-                .await?
+            let what = format!("The local Halgakos voice ({})", model.label);
+            kobold_serve(client, &root, KoboldKind::Tts, plan, &what, None, progress).await?
         }
     };
     let voice = voice.trim();
@@ -2815,15 +3057,121 @@ mod tests {
                 companion: Some(("--ttswavtokenizer".into(), PathBuf::from("/m/tok.gguf"))),
             }),
             image: Some(KoboldLoad { model: PathBuf::from("/m/sd.gguf"), companion: None }),
+            stt: None,
         };
         let cmd = kobold_command(Path::new("/k/koboldcpp-linux-x64"), &config, 5011, Some(Path::new("/v")), false);
         let joined = cmd.join(" ");
         assert!(joined.contains("--port 5011 --usecuda --gpulayers 99"));
         assert!(joined.contains("--ttsmodel /m/tts.gguf --ttswavtokenizer /m/tok.gguf --ttsgpu --ttsdir /v"));
         assert!(joined.ends_with("--sdmodel /m/sd.gguf"));
-        let cpu = kobold_command(Path::new("/k/koboldcpp-linux-x64-nocuda"), &KoboldConfig { tts: config.tts.clone(), image: None }, 1, None, false);
+        let cpu = kobold_command(Path::new("/k/koboldcpp-linux-x64-nocuda"), &KoboldConfig { tts: config.tts.clone(), ..Default::default() }, 1, None, false);
         assert!(!cpu.contains(&"--ttsgpu".to_string()));
         assert!(!cpu.contains(&"--usecuda".to_string()));
+        let mut both = config;
+        both.set(KoboldKind::Stt, KoboldLoad { model: PathBuf::from("/m/whisper.bin"), companion: None });
+        let cmd = kobold_command(Path::new("/k/koboldcpp-linux-x64"), &both, 5011, None, false).join(" ");
+        assert!(cmd.ends_with("--sdmodel /m/sd.gguf --transcribemodel /m/whisper.bin"));
+    }
+
+    fn fake_binary(root: &Path, version: &str, cuda: bool) -> PathBuf {
+        let asset = this_kobold_asset(cuda).unwrap();
+        let file = root.join("bin").join(version).join(asset);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        file
+    }
+
+    #[test]
+    fn whisper_names_are_pinned_files() {
+        for m in STT_MODELS {
+            assert_eq!(
+                parse_kobold_model(&format!("koboldpull/{}", m.name)).unwrap(),
+                (STT_REPO.to_string(), m.file.to_string(), String::new())
+            );
+            assert_eq!(m.sha256.len(), 64);
+        }
+        // the same files as the Python apps
+        let py = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../src/koboldpull.py")).unwrap();
+        for m in STT_MODELS {
+            assert!(py.contains(&format!("\"{}\": (\"{}\", {},", m.name, m.file, m.size)), "{}", m.name);
+            assert!(py.contains(m.sha256), "{}", m.name);
+        }
+        assert_eq!(parse_kobold_model("koboldpull/u/r/ggml-x.bin").unwrap().1, "ggml-x.bin");
+        assert_eq!(kobold_what("koboldpull/whisper-tiny", KoboldKind::Stt), "Transcription model whisper-tiny");
+        assert_eq!(kobold_what("koboldpull/u/r:Q4", KoboldKind::Image), "Image model u/r:Q4");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_whisper_model_is_planned_without_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = kobold_plan(&Client::new(), dir.path(), "koboldpull/whisper-large-v3-turbo", KoboldKind::Stt).await.unwrap();
+        assert_eq!(plan.downloads.len(), 1);
+        assert_eq!((plan.downloads[0].size, plan.downloads[0].sha256.as_str()), (STT_MODELS[0].size, STT_MODELS[0].sha256));
+        assert!(plan.downloads[0].url.ends_with("/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"));
+        assert!(plan.load.companion.is_none());
+    }
+
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn transcription_needs_kobold_1_127_and_takes_the_saved_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = fake_binary(root, "v1.126.2", true);
+        assert_eq!(kobold_version(&old), [1, 126, 2]);
+        let asset = this_kobold_asset(true).unwrap();
+        assert_eq!(installed_kobold_binary(root, asset, &[]), Some(old));
+        assert_eq!(installed_kobold_binary(root, asset, STT_VERSION), None);
+        let new = fake_binary(root, "v1.127", true);
+        assert_eq!(installed_kobold_binary(root, asset, STT_VERSION), Some(new));
+
+        // with the GPU build installed there is nothing to ask; the setting and a missing card decide
+        let client = Client::new();
+        let cpu = this_kobold_asset(false).unwrap();
+        assert_eq!(SttDevice::new("ask", None).asset(&client, root, true).await.unwrap(), asset);
+        assert_eq!(SttDevice::new("CPU", None).asset(&client, root, true).await.unwrap(), cpu);
+        assert_eq!(SttDevice::new("gpu", None).asset(&client, root, false).await.unwrap(), cpu);
+        // this run's answer holds for the rest of the run
+        let device = SttDevice::new("", Some("GeForce".into()));
+        *device.answer.lock().unwrap() = "api".into();
+        let err = device.asset(&client, root, true).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<SttStop>(), Some(&SttStop::UseApi));
+    }
+
+    /// A window that closes the GPU question: the parts that wait behind the first one are not asked again.
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn a_closed_gpu_question_counts_for_the_rest_of_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SttDevice::new("ask", Some("GeForce".into()));
+        *device.answer.lock().unwrap() = CLOSED.into();
+        for _part in 0..3 {
+            let err = device.asset(&Client::new(), dir.path(), true).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<SttStop>(), Some(&SttStop::NoAnswer));
+        }
+    }
+
+    #[tokio::test]
+    async fn whisper_models_are_never_served_as_another_kind() {
+        for model in ["koboldpull/whisper-large-v3-turbo", "koboldpull/u/r/ggml-x.bin"] {
+            for kind in [KoboldKind::Tts, KoboldKind::Image] {
+                let err = kobold_ensure_ready(&Client::new(), Path::new("."), model, kind, &None).await.unwrap_err();
+                assert!(err.to_string().contains("only transcribes audio"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gpu_question_reads_as_in_the_python_apps() {
+        let py = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../src/transcription_core.py")).unwrap();
+        let (text, choices) = gpu_question("{gpu}", 0);
+        let labels = choices.iter().map(|c| format!("\"{}\", \"{}\"", c.id, c.label.replace("size unknown", "{size}")));
+        for part in [GPU_TITLE.to_string(), GPU_REMEMBER.to_string(), text].into_iter().chain(labels) {
+            assert!(py.contains(&part), "{part}");
+        }
+        assert_eq!(gpu_question("X", 692_367_120).1[0].label, "Use GPU (download about 692 MB)");
+        assert_eq!(remember_gpu_answer("cpu"), Some((STT_DEVICE_KEY, "cpu")));
+        assert_eq!(remember_gpu_answer("api"), Some((STT_BACKEND_KEY, "api")));
+        assert_eq!(remember_gpu_answer(""), None);
     }
 
     #[test]

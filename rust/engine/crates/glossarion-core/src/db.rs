@@ -27,6 +27,15 @@ pub struct BookRecord {
     pub updated_at: i64,
 }
 
+/// One output language of a video is a book of its own (its batches), `<video's book id>::<language tag>`. The library
+/// lists only the video.
+pub const LANGUAGE_BOOK_MARK: &str = "::";
+
+/// `(the video's book id, the language's tag)` when `book_id` is one output language of a video.
+pub fn language_book_parts(book_id: &str) -> Option<(&str, &str)> {
+    book_id.split_once(LANGUAGE_BOOK_MARK)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobLogEntry {
     pub id: i64,
@@ -129,6 +138,7 @@ impl Db {
                 "#,
                 [],
             )?;
+            let _ = c.execute("UPDATE chapter_chunks SET status = 'pending' WHERE status = 'in_progress'", []);
             let _ = c.execute(
                 "UPDATE glossary_refinement_progress SET status = 'not_refined' WHERE status = 'in_progress'",
                 [],
@@ -411,6 +421,12 @@ impl Db {
                 "refinement_status",
                 "TEXT NOT NULL DEFAULT ''",
             )?;
+            ensure_column(
+                c,
+                "chapter_chunks",
+                "source_html",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
 
             ensure_column(
                 c,
@@ -431,6 +447,35 @@ impl Db {
                 "extra_json",
                 "TEXT NOT NULL DEFAULT '{}'",
             )?;
+
+            // settings that no longer exist (the Glossary Name Check's old NER toggle): dropped once
+            for key in crate::legacy_settings::RETIRED_KEYS {
+                c.execute("DELETE FROM settings WHERE key = ?1", rusqlite::params![key])?;
+            }
+            // Review first became the Glossary Name Check's default: a saved "auto" moves to
+            // "review" once, recorded in glossary_name_check_migrations (a later Auto-fix is kept)
+            {
+                use crate::legacy_settings::NAME_CHECK_MIGRATIONS;
+                let mut saved = serde_json::Map::new();
+                for key in ["glossary_name_check_mode", NAME_CHECK_MIGRATIONS] {
+                    let raw: Option<String> = c
+                        .query_row("SELECT value_json FROM settings WHERE key = ?1", params![key], |r| r.get(0))
+                        .ok();
+                    if let Some(v) = raw.and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()) {
+                        saved.insert(key.to_string(), v);
+                    }
+                }
+                if crate::legacy_settings::migrate_name_check_mode(&mut saved) {
+                    let now = chrono::Utc::now().timestamp();
+                    for (key, value) in &saved {
+                        c.execute(
+                            "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                            params![key, value.to_string(), now],
+                        )?;
+                    }
+                }
+            }
 
             Ok(())
         })
@@ -485,6 +530,7 @@ impl Db {
                        cover_href, accent, total_chapters, completed_chapters, status,
                        created_at, updated_at
                 FROM books
+                WHERE instr(id, '::') = 0
                 ORDER BY updated_at DESC
                 "#,
             )?;
@@ -567,7 +613,19 @@ impl Db {
         })
     }
 
+    /// The language books of a video.
+    pub fn language_books(&self, id: &str) -> Result<Vec<String>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT id FROM books WHERE substr(id, 1, length(?1) + 2) = ?1 || '::'")?;
+            let ids = stmt.query_map(params![id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        })
+    }
+
     pub fn delete_book(&self, id: &str) -> Result<bool> {
+        for language in self.language_books(id)? {
+            self.delete_book(&language)?;
+        }
         self.with_conn(|c| {
             let n = c.execute("DELETE FROM books WHERE id = ?1", params![id])?;
             let _ = c.execute("DELETE FROM chapters WHERE book_id = ?1", params![id]);

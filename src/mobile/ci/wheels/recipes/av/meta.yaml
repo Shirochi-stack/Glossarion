@@ -1,0 +1,32 @@
+# Glossarion overlay of recipes/av/meta.yaml from flet-dev/mobile-forge
+# (https://github.com/flet-dev/mobile-forge at 0fadbfab0d63d11164030dfddc955ed980e32e2c, BSD-3-Clause, see
+# ../LICENSE.mobile-forge). build_wheels.sh runs forge on this directory in place.
+#
+# PyAV, the in-process FFmpeg of src/video_media.py on phones. Only these values differ from upstream: version 19.0.2
+# (upstream 18.1.0) with FFmpeg 8.1.3, build number 1000 and IPHONEOS_DEPLOYMENT_TARGET. patches/mobile.patch is
+# upstream's file (iOS: preload the FFmpeg dylibs before the first extension import). patches/glossarion.patch is ours,
+# for copying the tracks of a video: a copied track keeps its aspect ratio and frame rates, every codec the ffmpeg
+# program copies is accepted (WMV), and a picture subtitle gives its palette.
+package:
+  name: av
+  version: "19.0.2"
+
+build:
+  number: 1000
+# {% if sdk != 'android' %}
+  script_env:
+    IPHONEOS_DEPLOYMENT_TARGET: '13.0'
+    # Every extension module records @rpath references to the FFmpeg dylibs, which flet rewrites to longer framework
+    # paths; without header padding install_name_tool cannot, and the app is built with no site-packages at all.
+    LDFLAGS: -Wl,-headerpad_max_install_names
+# {% endif %}
+
+patches:
+  - mobile.patch
+  - glossarion.patch
+
+requirements:
+  host:
+    # Our own build (../flet-libffmpeg, built first: wheelhouse.toml lists it before this one, and forge installs it
+    # from dist/). Exact: PyAV is compiled against this FFmpeg's structs.
+    - flet-libffmpeg ==8.1.3

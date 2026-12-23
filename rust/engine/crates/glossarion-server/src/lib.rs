@@ -5,10 +5,12 @@ mod glossary_files_routes;
 mod interactive_images_routes;
 mod parity;
 mod payload_images;
+mod relations_layout_route;
 mod relations_view;
 mod runtime_deps;
 mod sdlxliff_review;
 mod sdlxliff_text;
+mod video_routes;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -205,11 +207,23 @@ impl AppState {
                 }
             }
         }
+        // No config of any kind: the Relations Tracker toggles start on, as PySide6's fresh config has them.
+        if config.get_all().map(|m| m.is_empty()).unwrap_or(false) {
+            let _ = config.patch(&glossarion_core::relations_settings::fresh_settings());
+        }
         // Interactive Images, once: the saved planner / reference prompts get their new
         // {priority_characters} / "This sheet" lines and the profile prompt its outfits JSON
         // (PySide6 InteractiveImagesProfiles' one-time migration); a line removed later stays removed.
         if let Ok(all) = config.get_all() {
             let updates = glossarion_translator::interactive_images::stored_prompt_migration(&all);
+            if !updates.is_empty() {
+                let _ = config.patch(&updates);
+            }
+        }
+        // A saved batch header prompt that is exactly the old default becomes the new default (its
+        // chapter number line now ends "entirely in {target_lang}."); an edited one stays (metadata_defaults.py).
+        if let Ok(all) = config.get_all() {
+            let updates = glossarion_translator::headers::stored_prompt_migration(&all);
             if !updates.is_empty() {
                 let _ = config.patch(&updates);
             }
@@ -228,6 +242,8 @@ impl AppState {
         .with_data_dir(paths.data_dir.clone());
         let ttl_secs = config.get_u64_any(&["model_poll_cache_ttl_secs"], DEFAULT_POLL_CACHE_TTL_SECS);
         let initial_poll_cache = PollCache::load(&paths.data_dir, ttl_secs);
+        // The Gemini thinking levels an earlier poll read from Google's docs.
+        glossarion_providers::gemini_levels::load(&paths.data_dir);
         Ok(Self {
             paths,
             token,
@@ -350,6 +366,8 @@ pub fn build_router(state: AppState) -> Router {
     let router = runtime_deps::attach(router);
     // The Interactive Images editors (references, prompts, styles)
     let router = interactive_images_routes::attach(router);
+    let router = video_routes::attach(router);
+    let router = relations_layout_route::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)
@@ -419,13 +437,21 @@ async fn patch_config(
         .cloned()
         .unwrap_or(body);
     match st.config.patch_with_backup(&updates) {
-        Ok((cfg, backup)) => Json(json!({
-            "applied": updates,
-            "state": {},
-            "backup": backup,
-            "config": cfg,
-        }))
-        .into_response(),
+        Ok((cfg, backup)) => {
+            // Saving one of these changes the others too (the Relations Tracker's column).
+            let mut applied = updates;
+            let linked = ["glossary_enable_relations_tracker", "glossary_relations_field_name", "custom_glossary_fields"];
+            if linked.iter().any(|k| applied.contains_key(*k)) {
+                applied.extend(linked.iter().filter_map(|k| Some((k.to_string(), cfg.get(*k)?.clone()))));
+            }
+            Json(json!({
+                "applied": applied,
+                "state": {},
+                "backup": backup,
+                "config": cfg,
+            }))
+            .into_response()
+        }
         Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
 }
@@ -924,13 +950,10 @@ async fn poll_models(
         let _ = st.config.patch(&updates);
     }
 
+    let only_provider = body.provider.as_deref().filter(|s| !s.is_empty() && *s != "all");
     let targets: Vec<ProviderManifest> = {
         let reg = st.providers.lock().unwrap();
-        if let Some(pid) = body
-            .provider
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != "all")
-        {
+        if let Some(pid) = only_provider {
             reg.get(pid).cloned().into_iter().collect()
         } else {
             reg.list()
@@ -1005,6 +1028,22 @@ async fn poll_models(
             results.push(item);
         }
     }
+    // A Gemini catalog came back: refresh the thinking levels per model too (Google's models list does
+    // not carry them; its thinking docs do). A poll of one provider reads the page once a day.
+    let gemini_answered = results.iter().any(|(manifest, res)| {
+        matches!(res, Ok(items) if !items.is_empty())
+            && matches!(
+                manifest.adapter,
+                AdapterKind::Gemini | AdapterKind::AuthGem | AdapterKind::AuthGemVertex | AdapterKind::Vertex
+            )
+    });
+    if gemini_answered {
+        let new_levels = glossarion_providers::gemini_levels::poll(&st.paths.data_dir, only_provider.is_none()).await;
+        if let Some(message) = glossarion_providers::gemini_levels::new_levels_message(&new_levels) {
+            st.bus.log_stage("system", "", "models", "info", "gemini_thinking_levels", message, None);
+        }
+    }
+
     let mut refreshed = Vec::new();
     let mut errors = Vec::new();
     let mut total_live = 0usize;
@@ -1746,7 +1785,7 @@ fn make_chapter_row(
 /// The extensions Glossarion's Select Folder picks up (`browse_folder`).
 const FOLDER_IMPORT_EXTENSIONS: &[&str] = &[
     "epub", "zip", "cbz", "pdf", "html", "htm", "xhtml", "txt", "json", "csv", "md", "sdlxliff",
-    "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp4", "exe",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "exe",
 ];
 
 /// The supported files of a dropped / picked folder, sorted: its own files, or with `deep_scan` ("include
@@ -1756,6 +1795,7 @@ fn folder_import_files(dir: &Path, deep_scan: bool) -> Vec<String> {
         let ext = glossarion_core::book_formats::ext_of(p);
         FOLDER_IMPORT_EXTENSIONS.contains(&ext.as_str())
             || glossarion_core::subtitle_formats::SUBTITLE_EXTENSIONS.contains(&ext.as_str())
+            || glossarion_translator::video_job::is_media(p)
     }
     fn walk(dir: &Path, deep: bool, out: &mut Vec<String>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -1828,12 +1868,12 @@ async fn import_library(
         }
     }
 
-    // Picture and video files (single image / .mp4 input, PySide6's image job): one file is a book of
+    // Picture files (single image input, PySide6's image job): one file is a book of
     // its own; several picked together are one book named after their folder, as PySide6 runs them
     // into one combined output folder (with an `images/` subfolder for covers and skipped pictures).
     let (media_paths, all_paths): (Vec<String>, Vec<String>) = all_paths.into_iter().partition(|p| {
         let p = Path::new(p);
-        p.is_file() && glossarion_translator::image_job::is_media_path(p)
+        p.is_file() && glossarion_translator::image_job::is_image_path(p)
     });
     let media_files: Vec<std::path::PathBuf> = media_paths.iter().map(std::path::PathBuf::from).collect();
     if let Some(plan) = glossarion_translator::image_job::plan_import(&media_files) {
@@ -2046,6 +2086,38 @@ async fn import_library(
                 }
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
+        } else if glossarion_translator::video_job::is_media(p) {
+            // A video or audio file: its subtitles or its speech are translated (`video_job.rs`)
+            if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
+                selected_path = Some(existing.source_path);
+                skipped.push(raw_path);
+                continue;
+            }
+            let out_folder = extras::output_folder_for(&st, p);
+            let row = glossarion_translator::video_job::import_row(&Uuid::new_v4().to_string(), p);
+            let record = BookRecord {
+                id: row.book_id.clone(),
+                title: row.title.clone(),
+                translated_title: None,
+                author: String::new(),
+                source_path: raw_path.clone(),
+                output_folder: out_folder.to_string_lossy().to_string(),
+                cover_href: None,
+                accent: "#f59e0b".into(),
+                total_chapters: 1,
+                completed_chapters: 0,
+                status: "ready".into(),
+                created_at: now,
+                updated_at: now,
+            };
+            if let Err(e) = st.db.upsert_book(&record) {
+                errors.push(e.to_string());
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&out_folder);
+            let _ = st.progress.upsert_chapter(&row);
+            selected_path = Some(raw_path.clone());
+            imported.push(raw_path);
         } else if ext == "pdf" {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
                 selected_path = Some(existing.source_path);
@@ -2126,6 +2198,18 @@ async fn import_library(
                 Ok(Err(e)) => errors.push(format!("{raw_path}: {e}")),
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
+        } else if ext == "exe" && glossarion_translator::rpg_progress::is_game_exe(p) {
+            // an RPG Maker MV / MZ game: a book whose rows are its data files
+            let known = matches!(st.db.get_book(&raw_path), Ok(Some(_)));
+            let (jobs, exe) = (st.jobs.clone(), p.to_path_buf());
+            match tokio::task::spawn_blocking(move || jobs.open_rpgmaker_game(&exe)).await {
+                Ok(Ok(book)) => {
+                    selected_path = Some(book.source_path);
+                    if known { skipped.push(raw_path) } else { imported.push(raw_path) }
+                }
+                Ok(Err(e)) => errors.push(format!("{raw_path}: {e}")),
+                Err(e) => errors.push(format!("{raw_path}: {e}")),
+            }
         } else if matches!(ext.as_str(), "txt" | "md") {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
                 selected_path = Some(existing.source_path);
@@ -2199,6 +2283,7 @@ async fn import_library(
             let import_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, usize)> {
                 let n = st_bg.glossary.import_file(&bid_bg, &path_bg)?;
                 if let Some(ref dir) = out_bg {
+                    glossarion_core::tracker_files::carry(&path_bg, &dir.join("glossary.csv"));
                     let _ = st_bg.glossary.export_book_files(&bid_bg, dir);
                 }
                 if n > 0 {
@@ -2529,7 +2614,7 @@ async fn epub_preview(
                 "name": if ch.subtitle.is_empty() { &ch.output_file } else { &ch.subtitle },
                 "title": display_title,
                 "translated": has_trans,
-                "status": ch.status,
+                "status": ch.display_status(),
                 "special": is_special_file(&ch.source_href),
             }));
 
@@ -2839,7 +2924,7 @@ async fn add_glossary_entry(
     match st.glossary.add(&book_id, &body.entry) {
         Ok(id) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
             record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);
@@ -2895,19 +2980,21 @@ async fn patch_glossary_entry(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
-    let old_translation = st
+    let before = st
         .glossary
         .list(&book_id)
         .ok()
-        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id))
-        .map(|t| t.translation);
+        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id));
     match st.glossary.update(entry_id, &body.fields) {
         Ok(()) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                if let Some(before) = before.as_ref().filter(|_| body.fields.contains_key("gender")) {
+                    relations_view::gender_edited(&st, &book_id, dir, before);
+                }
+                let _ = st.glossary.save_edited_files(&book_id, dir);
                 // "Update output files on save": the changed translated name in the book's files too
                 let new_translation = body.fields.get("translation").and_then(|v| v.as_str());
-                if let (Some(old), Some(new)) = (old_translation, new_translation) {
+                if let (Some(old), Some(new)) = (before.map(|t| t.translation), new_translation) {
                     if glossarion_core::glossary_output::update_html_on_save(&st.config) {
                         let (files, repl) = glossarion_core::glossary_output::update_output_files(
                             dir,
@@ -2981,7 +3068,7 @@ async fn delete_glossary_entries(
             .glossary
             .clear_book_glossary(&book_id, out_dir.as_deref(), false);
     } else if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
     st.bus
@@ -3040,7 +3127,7 @@ async fn replace_glossary_entries(
     ) {
         Ok(replaced) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
             if replaced > 0 {
                 record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
@@ -3091,6 +3178,10 @@ async fn reset_glossary(
     {
         Ok((removed_terms, removed_progress)) => {
             if !body.progress_only {
+                // the names it tracked go with it (PySide6's Delete Glossary)
+                if let Some(dir) = out_dir.as_deref() {
+                    glossarion_core::tracker_files::remove(&dir.join("glossary.csv"));
+                }
                 record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "reset");
             }
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);
@@ -3134,21 +3225,25 @@ async fn deduplicate_glossary(
     }
     // Remove Duplicates is a dedup pass of the diff history (the file as it was is recorded first)
     let gpath = glossary_file_path_for(&st, &book_id, out_dir.as_deref());
-    let pass_before = if glossary_history::is_enabled(&st.config) {
+    if glossary_history::is_enabled(&st.config) {
         let terms = st.glossary.list(&book_id).unwrap_or_default();
         let _ = glossary_history::catch_up(&gpath, &terms, &st.config, "outside");
-        Some(terms)
-    } else {
-        None
-    };
-    let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
-    if let Some(before) = &pass_before {
-        let after = st.glossary.list(&book_id).unwrap_or_default();
-        let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
-        let _ = glossary_history::record_dedup(&gpath, &info, before, &after, &st.config);
     }
-    if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+    let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
+    let removed = match glossarion_translator::glossary_engine::merge_and_record(
+        &st.glossary,
+        &gpath,
+        &book_id,
+        &[],
+        Default::default(),
+        Some(&info),
+        None,
+    ) {
+        Ok(report) => report.removed,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Some(dir) = out_dir.as_ref().filter(|_| removed > 0) {
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     if removed > 0 {
         record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "deduplicate");
@@ -3166,6 +3261,27 @@ async fn deduplicate_glossary(
 // ---------------------------------------------------------------------------
 // Progress
 // ---------------------------------------------------------------------------
+/// The chunk rows under a game file that is sent in several requests (none for a file sent whole,
+/// as for a chapter: `1/1` is the file itself).
+fn game_chunk_rows(st: &AppState, book_id: &str, chapter_key: &str) -> Vec<Value> {
+    let chunks = st.progress.list_chapter_chunks(book_id, chapter_key).unwrap_or_default();
+    if chunks.len() < 2 {
+        return Vec::new();
+    }
+    chunks
+        .iter()
+        .map(|c| {
+            json!({
+                "key": glossarion_translator::rpg_progress::chunk_row_key(chapter_key, c.chunk_index),
+                "number": c.chunk_index + 1,
+                "total": c.total_chunks,
+                "status": c.status,
+                "model": c.model_name,
+            })
+        })
+        .collect()
+}
+
 fn attach_metadata_progress_row(
     book: &glossarion_core::db::BookRecord,
     mut summary: glossarion_core::progress::ProgressSummary,
@@ -3232,6 +3348,9 @@ struct ProgressChapterRow<'a> {
     glossary_extracted: bool,
     glossary_terms: usize,
     glossary_model: &'a str,
+    /// The chunk rows below an RPG Maker game file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    chunk_rows: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -3267,6 +3386,7 @@ async fn get_progress(
         };
         // a replaced source EPUB: the chapter list follows its spine (not while a job runs)
         st_bg.jobs.check_book_source_idle(&book, glossarion_translator::source_check::Hashing::Cached);
+        let is_game = glossarion_translator::rpg_progress::is_game_book(&book);
         let (mut summary, chapters) = st_bg.progress.list_chapters(&book.id)?;
         let g_prog = st_bg
             .glossary
@@ -3290,11 +3410,14 @@ async fn get_progress(
         } else {
             String::new()
         };
-        summary.total += 1;
-        if meta_exists {
-            summary.completed += 1;
-        } else {
-            summary.pending += 1;
+        // (a game has no book metadata: its rows are its files)
+        if !is_game {
+            summary.total += 1;
+            if meta_exists {
+                summary.completed += 1;
+            } else {
+                summary.pending += 1;
+            }
         }
 
         let empty_issues: [String; 0] = [];
@@ -3303,7 +3426,7 @@ async fn get_progress(
             .get("metadata.json")
             .map(|(s, c, m)| (s == "completed", *c, m.as_str()))
             .unwrap_or((false, 0, ""));
-        rows.push(ProgressChapterRow {
+        let metadata_row = ProgressChapterRow {
             key: "metadata.json",
             spine_index: -1,
             title: "Book Metadata & Title",
@@ -3323,13 +3446,13 @@ async fn get_progress(
             glossary_extracted: meta_g_ext,
             glossary_terms: meta_g_cnt,
             glossary_model: meta_g_model,
-        });
+            chunk_rows: Vec::new(),
+        };
+        if !is_game {
+            rows.push(metadata_row);
+        }
 
         for ch in &chapters {
-            let is_pending = matches!(
-                ch.status.trim().to_ascii_lowercase().as_str(),
-                "pending" | "queued" | "not_started"
-            );
             let (g_ext, g_cnt, g_model) = g_prog
                 .get(&ch.key)
                 .map(|(s, c, m)| (s == "completed", *c, m.as_str()))
@@ -3341,8 +3464,10 @@ async fn get_progress(
                 subtitle: &ch.subtitle,
                 source_href: &ch.source_href,
                 output_file: &ch.output_file,
-                status: &ch.status,
-                model: if is_pending { "" } else { &ch.model },
+                // copied pages (completed_empty / completed_image_only) show as Completed, an
+                // image-only copy with COPIED (PySide6 `_progress_display_status` / model column)
+                status: ch.display_status(),
+                model: ch.display_model(),
                 chunks: ch.chunks,
                 qa_failed: ch.qa_failed,
                 qa_issues: &ch.qa_issues,
@@ -3354,6 +3479,7 @@ async fn get_progress(
                 glossary_extracted: g_ext,
                 glossary_terms: g_cnt,
                 glossary_model: g_model,
+                chunk_rows: if is_game { game_chunk_rows(&st_bg, &book.id, &ch.key) } else { Vec::new() },
             });
         }
 
@@ -3371,6 +3497,7 @@ async fn get_progress(
         Ok(Some(json!({
             "book_id": book.id,
             "folder": book.output_folder,
+            "game": is_game,
             "summary": summary_out,
             "chapters": rows,
         })))
@@ -3593,6 +3720,60 @@ async fn replace_progress_chapters(
     .into_response()
 }
 
+/// "Retranslate Selected" in a game: a file sends all its strings again, a chunk row only its own
+/// (a chunk whose file is selected too goes with the file).
+fn reset_game_progress(st: &AppState, book: &BookRecord, body: ResetBody) -> Response {
+    use glossarion_translator::rpg_progress::parse_chunk_row_key;
+    let (chunks, files): (Vec<String>, Vec<String>) =
+        body.keys.into_iter().partition(|k| parse_chunk_row_key(k).is_some());
+    let mut reset = 0usize;
+    let mut deleted_files = 0usize;
+    if !files.is_empty() || chunks.is_empty() {
+        let out = Path::new(&book.output_folder);
+        let (n, deleted) = st
+            .progress
+            .reset_chapters_and_files_detailed(&book.id, out, &files, body.delete_files)
+            .unwrap_or((0, 0));
+        reset += n;
+        deleted_files += deleted;
+    }
+    for key in &chunks {
+        if let Some((file, index)) = parse_chunk_row_key(key) {
+            if !files.iter().any(|f| f == file) && st.progress.reset_chunk(&book.id, file, index).unwrap_or(false) {
+                reset += 1;
+            }
+        }
+    }
+    if st.jobs.is_idle() {
+        // the reset files get their (pending) chunk rows back
+        let _ = st.jobs.open_rpgmaker_game(Path::new(&book.source_path));
+    }
+    match st.progress.list_chapters(&book.id) {
+        Ok((summary, chapters)) => {
+            let rows: Vec<Value> = chapters
+                .into_iter()
+                .filter_map(|ch| {
+                    let chunk_rows = game_chunk_rows(st, &book.id, &ch.key);
+                    let mut row = serde_json::to_value(ch).ok()?;
+                    row["chunk_rows"] = json!(chunk_rows);
+                    Some(row)
+                })
+                .collect();
+            Json(json!({
+                "book_id": book.id,
+                "folder": book.output_folder,
+                "game": true,
+                "reset": reset,
+                "deleted_files": deleted_files,
+                "summary": summary,
+                "chapters": rows,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn reset_progress(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -3610,8 +3791,16 @@ async fn reset_progress(
         Ok(Some(b)) => b,
         _ => return err_resp(StatusCode::NOT_FOUND, format!("Book not found: {book_ref}")),
     };
+    if glossarion_translator::rpg_progress::is_game_book(&book) {
+        return reset_game_progress(&st, &book, body);
+    }
     let mut reset = 0usize;
     let mut deleted_files = 0usize;
+    let video = video_routes::is_video(&st, &book);
+    if video {
+        // its row is the finished output: its languages are translated again
+        let _ = st.jobs.retranslate_video(&book.id, None);
+    }
     let reset_all = body.keys.is_empty();
     let reset_meta = reset_all || body.keys.iter().any(|k| k == "metadata.json");
     if reset_meta {
@@ -3629,7 +3818,7 @@ async fn reset_progress(
         .into_iter()
         .filter(|k| k != "metadata.json")
         .collect();
-    if !ch_keys.is_empty() || reset_all {
+    if !video && (!ch_keys.is_empty() || reset_all) {
         let (ch_reset, ch_deleted) = st
             .progress
             .reset_chapters_and_files_detailed(
@@ -3641,6 +3830,7 @@ async fn reset_progress(
             .unwrap_or((0, 0));
         reset += ch_reset;
         deleted_files += ch_deleted;
+        let _ = st.jobs.language_batches_reset(&book.id);
     }
     match st.progress.list_chapters(&book.id) {
         Ok((summary, chapters)) => {
@@ -3739,7 +3929,13 @@ async fn submit_job(
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         });
+    let is_game = match st.db.get_book(&target) {
+        Ok(Some(book)) => glossarion_translator::rpg_progress::is_game_book(&book),
+        _ => glossarion_translator::rpg_progress::is_game_exe(Path::new(&target)),
+    };
     let res = match body.kind.as_str() {
+        // Translate on an RPG Maker game: its data files (what is translated already is skipped)
+        "translate" | "retranslate" if is_game => st.jobs.submit_rpgmaker_job(target),
         "translate" => {
             let opts = PipelineOptions {
                 mode: body
@@ -3790,7 +3986,9 @@ async fn submit_job(
                 .submit_refinement_job(target, mode, chapter_keys, force)
         }
         "retranslate" => {
-            if let Ok(Some(book)) = st.db.get_book(&target) {
+            if let Some(job) = video_routes::retranslate_picked(&st, &target, chapter_keys.as_deref()) {
+                job
+            } else if let Ok(Some(book)) = st.db.get_book(&target) {
                 let keys_to_reset = if let Some(ref k) = chapter_keys {
                     k.clone()
                 } else {
@@ -3839,6 +4037,7 @@ async fn submit_job(
                 .to_string();
             st.jobs.submit_qa_scan(target, mode)
         }
+        "glossary_names" => st.jobs.submit_glossary_name_review(target),
         "compile" => {
             let pdf_after_epub = body
                 .params
@@ -4430,7 +4629,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pools["pools"].as_array().unwrap().len(), 12);
+        assert_eq!(pools["pools"].as_array().unwrap().len(), 13);
 
         let qa: serde_json::Value = client
             .get(format!("{base}/api/qa/chapters"))
@@ -4443,6 +4642,150 @@ mod tests {
             .unwrap();
         assert_eq!(qa["flagged_count"], 0);
 
+        // the Glossary Name Check's NER status (authorized like the manga deps) and its review
+        let unauthorized = client.get(format!("{base}/api/glossary-names/ner")).send().await.unwrap();
+        assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let ner: serde_json::Value = client
+            .get(format!("{base}/api/glossary-names/ner"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(["no_runtime", "no_model", "ready", "unsupported"].contains(&ner["state"].as_str().unwrap()), "{ner}");
+        assert!(ner["items"].as_array().unwrap().iter().any(|i| i["id"] == "ner_model"));
+        assert!(ner["text"].as_str().unwrap().starts_with("NER"));
+        let missing = client
+            .get(format!("{base}/api/glossary-names/review?book_id=nope"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_transcription_pool_gets_its_local_entry_and_a_remembered_gpu_answer() {
+        use glossarion_providers::download_confirm as confirm;
+        let tmp = tempfile::tempdir().unwrap();
+        let token = "tok".to_string();
+        let (addr, server_task) =
+            start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone()).await.expect("start_server");
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: Value| {
+            let request = client.post(format!("{base}{path}")).bearer_auth(&token).json(&body);
+            async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        for _ in 0..2 {
+            let view = post("/api/keys/pools/transcription/local-entry", json!({})).await;
+            let pool = view["pools"].as_array().unwrap().iter().find(|p| p["id"] == "transcription").unwrap();
+            assert_eq!((pool["enabled"].clone(), pool["entries"].as_array().unwrap().len()), (json!(true), 1));
+            assert_eq!(pool["entries"][0]["model"], glossarion_translator::transcription::LOCAL_MODEL);
+        }
+        // the key test is a chat request: these keys are not sent one
+        let tested = post("/api/keys/test", json!({"pool_id": "transcription", "index": 0})).await;
+        assert!(tested["ok"] == false && tested["message"].as_str().unwrap().contains("audio request"));
+
+        let choice = |id: &str| confirm::Choice { id: id.into(), label: id.into() };
+        let choices = vec![choice("gpu"), choice("cpu"), choice("api")];
+        let asked = tokio::spawn(async move { confirm::ask_choice("GPU?", "text", choices, "remember").await });
+        let id = loop {
+            if let Some(q) = confirm::pending().into_iter().find(|q| q.title == "GPU?") {
+                break q.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let answered = post("/api/download-confirm/answer", json!({"id": id, "choice": "cpu", "remember": true})).await;
+        assert_eq!(answered, json!({"ok": true, "saved": {"transcription_local_device": "cpu"}}));
+        assert_eq!(asked.await.unwrap(), "cpu");
+        let config: Value =
+            client.get(format!("{base}/api/config")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(config["config"]["transcription_local_device"], "cpu");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remove_duplicates_keeps_the_dropped_descriptions_in_the_description_tracker() {
+        // PySide6: the editor's Remove Duplicates -> skip_duplicate_entries(glossary_path=...) records them
+        let tmp = tempfile::tempdir().unwrap();
+        let token = "tok".to_string();
+        let (addr, server_task) = start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .expect("start_server");
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let tracker_files = || -> Vec<std::path::PathBuf> {
+            let mut out = Vec::new();
+            let mut stack = vec![tmp.path().to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if glossarion_core::description_tracker::is_tracker_file(&p.to_string_lossy()) {
+                        out.push(p);
+                    }
+                }
+            }
+            out
+        };
+        let add = |source: &'static str, note: &'static str| {
+            let client = client.clone();
+            let (base, token) = (base.clone(), token.clone());
+            async move {
+                client
+                    .post(format!("{base}/api/glossary/entry"))
+                    .bearer_auth(&token)
+                    .json(&json!({"book_id": "global",
+                                  "entry": {"source": source, "translation": "Mira", "category": "character", "note": note}}))
+                    .send()
+                    .await
+                    .unwrap();
+            }
+        };
+        let dedupe = || {
+            let client = client.clone();
+            let (base, token) = (base.clone(), token.clone());
+            async move {
+                let v: Value = client
+                    .post(format!("{base}/api/glossary/deduplicate"))
+                    .bearer_auth(&token)
+                    .json(&json!({"book_id": "global"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                v["removed"].as_u64().unwrap_or(0)
+            }
+        };
+        // tracker off: nothing is written
+        add("미라", "a young mage").await;
+        add("미라님", "a child").await;
+        assert_eq!(dedupe().await, 1);
+        assert!(tracker_files().is_empty());
+        // tracker on: the honorific spelling's description goes to the row it was folded into
+        client
+            .patch(format!("{base}/api/config"))
+            .bearer_auth(&token)
+            .json(&json!({"glossary_description_tracker": true}))
+            .send()
+            .await
+            .unwrap();
+        add("미라님", "an orphan").await;
+        assert_eq!(dedupe().await, 1);
+        let files = tracker_files();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let tracker = glossarion_core::description_tracker::load_tracker(&files[0]);
+        let previous = glossarion_core::description_tracker::previous_descriptions(&tracker, "미라", "a young mage");
+        assert_eq!(previous, vec!["an orphan"]);
+        assert_eq!(tracker["entries"]["미라"]["previous"][0]["source"], "dedup");
         server_task.abort();
     }
 

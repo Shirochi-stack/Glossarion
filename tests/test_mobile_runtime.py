@@ -280,12 +280,12 @@ def test_stdlib_only_imports():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"os", "sys", "concurrent"}, imported
+    assert imported <= {"os", "sys", "concurrent", "threading"}, imported
 
 
 def test_public_api():
     for name in ("is_mobile", "processes_available", "subprocesses_available", "data_dir", "config_file",
-                 "make_pool_executor"):
+                 "make_pool_executor", "stop_requested", "call_unless_stopped"):
         assert callable(getattr(mobile_runtime, name)), name
 
 
@@ -333,9 +333,7 @@ U5_SHARED_MODULES = (
     "glossary_progress_core",
 )
 #: Specs that deliberately do not bundle epub_library (it drags in Chromium WebEngine).
-#: translator_Base.spec (the setup installer's folder build) is derived from translator_lite.spec.
-LITE_WITHOUT_EPUB_LIBRARY = ("translator_lite.spec", "translator_TurboLite.spec", "translator_linux_TurboLite.spec",
-                             "translator_Base.spec")
+LITE_WITHOUT_EPUB_LIBRARY = ("translator_lite.spec", "translator_TurboLite.spec", "translator_linux_TurboLite.spec")
 
 # U6: GlossaryManager_GUI keeps thin wrappers over glossary_document (the Glossary Editor and the
 # prompt-profile config helpers), translator_gui over glossary_files (editor backups, delete /
@@ -370,7 +368,7 @@ U7_IMPORTERS = {
 # in the Lite/standard specs, where translator_gui's find_spec("manga_integration") must stay False.
 U8_MANGA_MODULES = (
     "manga_settings_defaults", "manga_env", "manga_files_core", "manga_runner", "manga_editor_core",
-    "manga_models", "google_vision_rest", "azure_document_intelligence_rest",
+    "google_vision_rest", "azure_document_intelligence_rest",
     # the Hayai OCR provider's onnxruntime recognizer (ocr_manager imports it lazily)
     "hayai_ocr",
 )
@@ -387,8 +385,9 @@ U9_IMPORTERS = {
 # 7e767a19 ("auth"): the Mac NoCuda specs ship the manga stack as modules too (full manga tier)
 MANGA_FULL_SPECS = ("translator_Heavy.spec", "translator_NoCuda.spec", "translator_linux_NoCuda.spec",
                     "translator_lite_mac_NoCuda.spec", "translator_lite_mac_intel_NoCuda.spec",
-                    # Base ships the manga scripts; onnxruntime / OpenCV come from the manga runtime package
-                    "translator_Base.spec")
+                    # the Windows folder build (the setup installer's PySide6 app) ships the manga scripts;
+                    # onnxruntime / OpenCV come from the manga runtime package
+                    "translatoronefileoff.spec")
 MANGA_FILES_ONLY_SPECS = ()
 #: Manga module -> the U8 cores it imports at module level.
 U8_IMPORTERS = {
@@ -407,7 +406,7 @@ def _spec_list(source, name):
 
 def test_u1_shared_modules_are_packaged_in_every_spec():
     specs = sorted(SRC_DIR.glob("translator*.spec"))
-    assert len(specs) == 15, [p.name for p in specs]
+    assert len(specs) == 14, [p.name for p in specs]
     for spec in specs:
         source = spec.read_text(encoding="utf-8")
         files = [Path(entry[0]).stem for entry in _spec_list(source, "app_files")]
@@ -479,7 +478,7 @@ def test_u8_manga_modules_follow_the_manga_spec_tiers():
     module those tiers ship imports a U8 core at module level (a lite build that shipped
     manga_integration would flip translator_gui's find_spec gate and then fail on cv2)."""
     specs = sorted(SRC_DIR.glob("translator*.spec"))
-    assert len(specs) == 15, [p.name for p in specs]
+    assert len(specs) == 14, [p.name for p in specs]
     assert {p.name for p in specs} >= set(MANGA_FULL_SPECS + MANGA_FILES_ONLY_SPECS)
     gate = 'importlib.util.find_spec("manga_integration")'
     assert gate in (SRC_DIR / "translator_gui.py").read_text(encoding="utf-8-sig")
@@ -498,6 +497,8 @@ def test_u8_manga_modules_follow_the_manga_spec_tiers():
         for name in U8_MANGA_MODULES:
             assert (SRC_DIR / f"{name}.py").is_file(), name
             assert (files.count(name), modules.count(name)) == want, (spec.name, name)
+        # the model catalog and downloader has no manga dependency: subtitle OCR uses it in every build
+        assert (files.count("manga_models"), modules.count("manga_models")) == (1, 1), spec.name
         if want == (0, 0):
             for shipped in set(files) | set(modules):
                 if (SRC_DIR / f"{shipped}.py").is_file():

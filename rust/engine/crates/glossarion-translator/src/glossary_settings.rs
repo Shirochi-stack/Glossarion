@@ -224,15 +224,6 @@ pub fn filter_harvested_terms(config: &ConfigStore, terms: &mut Vec<NewGlossaryT
     }
 }
 
-/// Minimal's fuzzy duplicate check runs unless `glossary_skip_frequency_check` is on.
-pub fn minimal_fuzzy_threshold(config: &ConfigStore, threshold: f64) -> f64 {
-    if config.get_bool_any(&["glossary_skip_frequency_check"], false) {
-        1.0
-    } else {
-        threshold
-    }
-}
-
 /// `retryable_glossary_qa_failures`: how many of the failed chapters a retry pass reruns. Glossarion
 /// Rust records a chapter as failed only when its request failed (PySide6's API_ERROR), so "Skip
 /// glossary retries for API_ERROR" leaves none to retry.

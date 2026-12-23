@@ -151,9 +151,19 @@ class SettingsFeature:
         try:  # koboldpull/ asks here (Yes / No, each file and its size) before downloading KoboldCpp or a model
             from glossarion_mobile.services import kobold_confirm
 
-            kobold_confirm.install(lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None))
+            kobold_confirm.install(lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None),
+                                   store=feature.store)
         except Exception:
             log.exception("registering the KoboldCpp download question failed")
+        try:  # a run with videos asks here what to translate and into which languages
+            from glossarion_mobile.services import video_questions
+
+            navigate = getattr(app, "navigate_to", None)
+            video_questions.install(
+                lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None), store=feature.store, ctx=feature.ctx,
+                open_keys=(lambda: navigate("settings.keys.pool", {"pool": "transcription"})) if navigate else None)
+        except Exception:
+            log.exception("registering the video questions failed")
         feature.attach(app)
         return feature
 
@@ -182,6 +192,12 @@ class SettingsFeature:
                     apply_fresh_entry_types(self.store)
             except Exception:
                 log.exception("applying the fresh-config relations defaults failed")
+            try:  # the desktop's glossary name check upgrade (no "Use NER" key; Review first once)
+                from glossarion_mobile.state.setting_writes import apply_glossary_name_check_migration
+
+                apply_glossary_name_check_migration(self.store)
+            except Exception:
+                log.exception("migrating the glossary name check settings failed")
             if self.prefs is not None:
                 try:
                     self.prefs.load()

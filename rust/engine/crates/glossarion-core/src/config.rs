@@ -4,6 +4,7 @@ use chrono::Utc;
 use rusqlite::params;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const SECRET_MASK: &str = "••••••••";
 
@@ -21,6 +22,7 @@ pub const POOL_ARRAY_KEYS: &[&str] = &[
     "ai_truncation_detection_keys",
     "inpainter_keys",
     "tts_keys",
+    "transcription_keys",
 ];
 
 fn is_secret_key(key: &str) -> bool {
@@ -347,12 +349,21 @@ pub fn has_encrypted_values(settings: &Map<String, Value>) -> bool {
     settings.values().any(any)
 }
 
+/// The `YYYYMMDD_HHMMSS_mmm` stamp of a backup file `<prefix>_<stamp>.json.bak`.
+fn backup_stamp(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let parts: Vec<&str> = name.split('.').next().unwrap_or("").rsplitn(4, '_').take(3).collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("_")
+}
+
 /// SQLite-backed key-value settings store with recursive secret masking,
 /// alias synchronization, automatic versioned backups, and legacy JSON import.
 #[derive(Clone)]
 pub struct ConfigStore {
     db: Db,
     backups_dir: Option<PathBuf>,
+    /// Values this handle reads instead of the saved ones ([`ConfigStore::with_values`]).
+    values: Option<Arc<Map<String, Value>>>,
 }
 
 impl ConfigStore {
@@ -360,6 +371,7 @@ impl ConfigStore {
         Self {
             db,
             backups_dir: None,
+            values: None,
         }
     }
 
@@ -368,6 +380,7 @@ impl ConfigStore {
         Self {
             db,
             backups_dir: Some(backups_dir),
+            values: None,
         }
     }
 
@@ -375,7 +388,23 @@ impl ConfigStore {
         self.backups_dir.as_deref()
     }
 
+    /// The same settings, except that `values` are read instead of the saved ones: the settings of one part of a
+    /// run (a video's output language). Nothing of them is saved.
+    pub fn with_values(&self, values: Map<String, Value>) -> Self {
+        let mut all = self.values.as_deref().cloned().unwrap_or_default();
+        all.extend(values);
+        Self { values: Some(Arc::new(all)), ..self.clone() }
+    }
+
     pub fn get_all(&self) -> Result<Map<String, Value>> {
+        let mut all = self.saved()?;
+        if let Some(values) = &self.values {
+            all.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        Ok(all)
+    }
+
+    fn saved(&self) -> Result<Map<String, Value>> {
         self.db.with_conn(|c| {
             let mut stmt = c.prepare("SELECT key, value_json FROM settings")?;
             let rows = stmt.query_map([], |r| {
@@ -403,6 +432,9 @@ impl ConfigStore {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
+        if let Some(value) = self.values.as_ref().and_then(|v| v.get(key)) {
+            return Ok(Some(value.clone()));
+        }
         let direct = self.db.with_conn(|c| {
             let mut stmt = c.prepare("SELECT value_json FROM settings WHERE key = ?1")?;
             let mut rows = stmt.query_map(params![key], |r| r.get::<_, String>(0))?;
@@ -556,7 +588,7 @@ impl ConfigStore {
 
     fn latest_backup_path(&self) -> Option<PathBuf> {
         let dir = self.backups_dir.as_ref()?;
-        let mut items: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        let items: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
             .ok()?
             .flatten()
             .filter_map(|e| {
@@ -572,8 +604,8 @@ impl ConfigStore {
                 Some((mtime, p))
             })
             .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
-        items.into_iter().next().map(|(_, p)| p)
+        // two saves a few ms apart can share a modification time: then the stamp in the name decides
+        items.into_iter().max_by_key(|(mtime, p)| (*mtime, backup_stamp(p))).map(|(_, p)| p)
     }
 
     fn prune_backups(&self) {
@@ -617,6 +649,7 @@ impl ConfigStore {
         };
         let mut expanded = expand_aliases(updates);
         let existing = self.get_all().unwrap_or_default();
+        expanded.extend(crate::relations_settings::dependent_updates(&existing, updates));
         if !updates.contains_key("custom_field_description_removed") {
             if let Some(new_fields) = updates.get("custom_glossary_fields") {
                 if let Some(flag) = description_removed_update(&existing, new_fields) {
@@ -774,6 +807,7 @@ impl ConfigStore {
             let (mut clean, encrypted_warnings) = (dec.settings, dec.skipped);
             // PySide6's one-time upgrades of old keys (legacy_structure, strict gender matching, XHTML PDF mode)
             crate::legacy_settings::upgrade_legacy_settings(&mut clean);
+            crate::relations_settings::apply_fresh_defaults(&mut clean);
             let count = clean.len();
             self.patch(&clean)?;
             return Ok((count, encrypted_warnings));
@@ -814,12 +848,98 @@ mod tests {
     }
 
     #[test]
+    fn a_run_reads_its_own_values_and_saves_none() {
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        let values = |pairs: Value| pairs.as_object().unwrap().clone();
+        cfg.patch(&values(json!({"output_language": "English", "delay": 2}))).unwrap();
+        let korean = cfg.with_values(values(json!({"output_language": "Korean"}))).with_values(values(json!({"extra": true})));
+        assert_eq!(korean.get_str("output_language").as_deref(), Some("Korean"));
+        assert_eq!((korean.get("delay").unwrap(), korean.get_bool_any(&["extra"], false)), (Some(json!(2)), true));
+        assert_eq!(korean.get_all().unwrap()["output_language"], "Korean");
+        assert_eq!(cfg.get_str("output_language").as_deref(), Some("English"));
+    }
+
+    #[test]
+    fn a_videos_languages_stay_out_of_the_library_and_go_with_it() {
+        let db = Db::open_in_memory().unwrap();
+        for id in ["v", "v::en", "v::ko", "w::en"] {
+            let row = json!({"id": id, "title": id, "translated_title": null, "author": "", "source_path": "", "output_folder": "",
+                "cover_href": null, "accent": "", "total_chapters": 0, "completed_chapters": 0, "status": "pending",
+                "created_at": 0, "updated_at": 0});
+            db.upsert_book(&serde_json::from_value(row).unwrap()).unwrap();
+        }
+        let listed: Vec<String> = db.list_books().unwrap().into_iter().map(|b| b.id).collect();
+        assert_eq!(listed, ["v"]);
+        assert_eq!(db.language_books("v").unwrap(), ["v::en", "v::ko"]);
+        assert!(db.delete_book("v").unwrap());
+        assert!(db.get_book("v::en").unwrap().is_none() && db.get_book("w::en").unwrap().is_some());
+    }
+
+    #[test]
     fn balanced_glossary_prompt_is_saved_under_both_pyside6_keys() {
         let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
         let mut m = Map::new();
         m.insert("manual_glossary_prompt3".into(), json!("Extract {entries}"));
         cfg.patch(&m).unwrap();
         assert_eq!(cfg.get_str("manual_glossary_prompt").as_deref(), Some("Extract {entries}"));
+    }
+
+    #[test]
+    fn the_retired_ner_toggle_is_dropped_from_the_store_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("g.db");
+        {
+            let cfg = ConfigStore::new(Db::open(&path).unwrap());
+            let mut m = Map::new();
+            m.insert("glossary_name_check_use_ner".into(), json!(false));
+            m.insert("glossary_name_check".into(), json!(true));
+            cfg.patch(&m).unwrap();
+            assert_eq!(cfg.get("glossary_name_check_use_ner").unwrap(), Some(json!(false)));
+        }
+        let cfg = ConfigStore::new(Db::open(&path).unwrap());
+        assert_eq!(cfg.get("glossary_name_check_use_ner").unwrap(), None);
+        assert_eq!(cfg.get("glossary_name_check").unwrap(), Some(json!(true)));
+        // a PySide6 config.json import does not bring it back
+        let legacy = tmp.path().join("config.json");
+        std::fs::write(&legacy, r#"{"glossary_name_check_use_ner": true, "glossary_name_check_mode": "review"}"#).unwrap();
+        cfg.import_legacy_json_detailed(&legacy).unwrap();
+        assert_eq!(cfg.get("glossary_name_check_use_ner").unwrap(), None);
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("review"));
+    }
+
+    #[test]
+    fn the_name_check_mode_moves_to_review_first_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("g.db");
+        let set = |cfg: &ConfigStore, k: &str, v: Value| {
+            let mut m = Map::new();
+            m.insert(k.into(), v);
+            cfg.patch(&m).unwrap();
+        };
+        {
+            let cfg = ConfigStore::new(Db::open(&path).unwrap());
+            // a store from before the migration: drop its record, save Auto-fix
+            cfg.db
+                .with_conn(|c| Ok(c.execute("DELETE FROM settings WHERE key = 'glossary_name_check_migrations'", [])?))
+                .unwrap();
+            set(&cfg, "glossary_name_check_mode", json!("auto"));
+        }
+        let cfg = ConfigStore::new(Db::open(&path).unwrap());
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("review"));
+        assert_eq!(cfg.get("glossary_name_check_migrations").unwrap(), Some(json!(["mode_review_default"])));
+        // Auto-fix chosen afterwards is kept
+        set(&cfg, "glossary_name_check_mode", json!("auto"));
+        drop(cfg);
+        let cfg = ConfigStore::new(Db::open(&path).unwrap());
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("auto"));
+        // a PySide6 config.json import: with the id its mode is kept, without it Auto-fix moves
+        let legacy = tmp.path().join("config.json");
+        std::fs::write(&legacy, r#"{"glossary_name_check_mode": "auto", "glossary_name_check_migrations": ["mode_review_default"]}"#).unwrap();
+        cfg.import_legacy_json_detailed(&legacy).unwrap();
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("auto"));
+        std::fs::write(&legacy, r#"{"glossary_name_check_mode": "auto"}"#).unwrap();
+        cfg.import_legacy_json_detailed(&legacy).unwrap();
+        assert_eq!(cfg.get_str("glossary_name_check_mode").as_deref(), Some("review"));
     }
 
     #[test]
@@ -928,6 +1048,20 @@ mod tests {
         let (_, skipped) = cfg.import_legacy_json_detailed(&path).unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(cfg.get_str("api_key").as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn the_latest_backup_of_two_with_one_modification_time_is_the_newer_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("backups");
+        let cfg = ConfigStore::with_backups_dir(Db::open_in_memory().unwrap(), dir.clone());
+        let when = std::time::SystemTime::now();
+        // neither the order by whole name nor the order written gives the answer
+        for name in ["pre_restore_20261222_042830_100.json.bak", "config_20261222_042830_104.json.bak", "config_20261222_042830_102.json.bak"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(when).unwrap();
+        }
+        assert_eq!(cfg.latest_backup_path().unwrap(), dir.join("config_20261222_042830_104.json.bak"));
     }
 
     #[test]

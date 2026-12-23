@@ -11,8 +11,9 @@
 // build the Manga row downloads (CPU, CUDA on Windows / Linux x64, CoreML on macOS), so it is saved
 // (engine deps/compute.json) before the Manga download starts.
 //
-// The ffmpeg row (off by default): the pinned static ffmpeg build (engine ffmpeg_deps.rs), used for the
-// Interactive Images GIF mode and the length / size of video inputs. Never part of the app download.
+// The ffmpeg row (off by default): the pinned static ffmpeg and ffprobe builds (engine ffmpeg_deps.rs), used
+// for the subtitles of video and audio files and the Interactive Images GIF mode. The same download as the
+// "Video subtitles (ffmpeg)" package; never part of the app download.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { create } from "zustand";
 import { HardDrive, X } from "lucide-react";
@@ -353,7 +354,7 @@ export function DependencyWelcome() {
           <Row
             title="ffmpeg"
             size={ffmpegInstalled || !ffmpeg?.supported ? "" : `${formatSize(ffmpeg.size)} download, ${formatSize(ffmpeg.unpacked_bytes)} on disk`}
-            note={ffmpeg?.supported ? ffmpeg.note : "Video tool for Interactive Images GIFs and video inputs."}
+            note={ffmpeg?.supported ? ffmpeg.note : "Video tools for subtitles in videos and Interactive Images GIFs."}
             checked={ffmpegInstalled || choice.ffmpeg}
             disabled={ffmpegInstalled || !ffmpegSupported || started}
             onChange={(v) => setChoice((c) => ({ ...c, ffmpeg: v }))}

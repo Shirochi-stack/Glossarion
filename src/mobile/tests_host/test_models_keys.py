@@ -539,20 +539,21 @@ def _keys(tmp_path, data=None, module=None, runner=None):
 
 
 SLUG_TO_POOL_IDS = ("main", "fallback", "glossary", "glossary_refinement", "qa_scan", "metadata",
-                    "ai_truncation_detection", "rolling_summary", "truncation_retry", "inpainter", "tts")
+                    "ai_truncation_detection", "rolling_summary", "truncation_retry", "inpainter", "tts",
+                    "transcription")
 
 
-def test_pool_specs_cover_all_eleven_router_pools():
+def test_pool_specs_cover_all_twelve_router_pools():
     from glossarion_mobile.ui.screens.keys import POOL_TO_SLUG, SLUG_TO_POOL, KeyBackend
 
-    assert set(SLUG_TO_POOL) == set(KEY_POOLS) and len(SLUG_TO_POOL) == 11
+    assert set(SLUG_TO_POOL) == set(KEY_POOLS) and len(SLUG_TO_POOL) == 12
     specs = KeyBackend(_fake_key_service()).pool_specs()
     assert [s.slug for s in specs] == list(KEY_POOLS)
     main = specs[0]
     assert main.id == "main" and main.description == "Main rotation" and main.config_key == "multi_api_keys"
-    assert "translation" in main.contexts and specs[-1].contexts == ("tts",)
+    assert "translation" in main.contexts and specs[-1].contexts == ("transcription",)
     missing = KeyBackend(module=None, module_name="key_pool_service_not_here")
-    assert not missing.available and len(missing.pool_specs()) == 11 and missing.error
+    assert not missing.available and len(missing.pool_specs()) == 12 and missing.error
     for slug in KEY_POOLS:
         match = parse_route(f"/settings/keys/{slug}")
         assert match is not None and SLUG_TO_POOL[match.params["pool"]] in POOL_TO_SLUG
@@ -814,7 +815,7 @@ def test_refusal_defaults_single_source():
 
 
 def test_real_key_pool_service_binding(tmp_path):
-    """The adapter on the real shared service: eleven specs, v1 export (Glossary included),
+    """The adapter on the real shared service: twelve specs, v1 export (Glossary included),
     pool-aware import replace + apply, untestable pools, validation messages."""
     import key_pool_service
 
@@ -829,7 +830,7 @@ def test_real_key_pool_service_binding(tmp_path):
                                    "multi_api_keys": [{"api_key": "a", "model": "m"}]}, module=key_pool_service)
     payload = keys.export_payload()
     assert payload["format"] == "glossarion-key-pools" and payload["version"] == 1
-    assert len(payload["pools"]) == 11 and payload["pools"]["glossary"]["enabled"] is True
+    assert len(payload["pools"]) == 12 and payload["pools"]["glossary"]["enabled"] is True
     plan = keys.import_plan({"format": "glossarion-key-pools", "version": 1,
                              "pools": {"glossary": {"enabled": False, "keys": [{"api_key": "n", "model": "x"}, {"bad": 1}]},
                                        "mystery": []}})
@@ -1296,6 +1297,81 @@ class FakeFiles:
 
 
 @needs_flet
+def test_transcription_keys_on_a_phone_choose_the_whisper_model(tmp_path, monkeypatch):
+    """Whisper runs in the app: the page says so and offers the models of the local entry and its file."""
+    import koboldpull
+    import whisper_on_device
+    from glossarion_mobile.ui.screens.keys import KeysScreen
+
+    monkeypatch.setenv("GLOSSARION_PLATFORM", "android")
+    monkeypatch.delenv("KOBOLDPULL_BASE_URL", raising=False)
+    monkeypatch.setattr(whisper_on_device, "available", lambda: True)
+    monkeypatch.setattr(koboldpull, "root_dir", lambda: tmp_path / "koboldcpp")
+
+    def texts(control):
+        found, stack = [], [control]
+        while stack:
+            node = stack.pop()
+            found += [str(getattr(node, name)) for name in ("value", "tooltip", "label") if getattr(node, name, None)]
+            for name in ("controls", "content"):
+                child = getattr(node, name, None)
+                stack += child if isinstance(child, list) else [child] if hasattr(child, "__dict__") else []
+        return "\n".join(found)
+
+    async def scenario():
+        conn, session = _fake_session("android")
+        page = session.page
+        store, keys = _keys(tmp_path, {})
+        notes = []
+        screen = KeysScreen(parse_route("/settings/keys/transcription"), controller=keys, ctx=_settings_ctx(store, page),
+                            page=page, notify=lambda m, a=None, cb=None: notes.append(m),
+                            run_io=lambda fn, *a: asyncio.to_thread(fn, *a), spawn=lambda c: asyncio.ensure_future(c))
+        page.views[0].controls.append(screen.get_body())
+        page.update()
+        assert store.get("transcription_keys")[0]["model"] == "koboldpull/whisper-small"
+        shown = texts(screen.pool_header)
+        assert "ones on this device" in shown and "computer" not in shown
+        assert dict((o.key, o.text) for o in screen.backend_picker.options)["local"] == "On this device"
+        assert [o.text for o in screen.whisper_picker.options][:2] == ["whisper-tiny · 32 MB", "whisper-base · 60 MB"]
+        assert screen.whisper_picker.value == "koboldpull/whisper-small" and not screen.whisper_delete.visible
+        # another model: the entry changes; its downloaded file is ticked and can be deleted
+        path = koboldpull._model_path(koboldpull.STT_REPO, "ggml-base-q5_1.bin")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x")
+        screen.whisper_picker.on_select(types.SimpleNamespace(
+            control=types.SimpleNamespace(value="koboldpull/whisper-base")))
+        assert store.get("transcription_keys")[0]["model"] == "koboldpull/whisper-base"
+        assert screen.whisper_picker.options[1].text == "whisper-base · 60 MB ✓" and screen.whisper_delete.visible
+        # while Whisper transcribes a part (minutes) the press answers at once, the page stays usable and the file stays
+        working, done = threading.Event(), threading.Event()
+
+        def part():
+            with whisper_on_device._lock:
+                working.set()
+                done.wait(30)
+
+        thread = threading.Thread(target=part, daemon=True)
+        thread.start()
+        try:
+            assert working.wait(10)
+            pressed = screen.whisper_delete.on_click(None)   # returns without waiting for the part
+            await asyncio.wait_for(pressed, 10)
+            assert thread.is_alive() and path.exists() and screen.whisper_delete.visible
+            assert "Stop the run first" in notes[-1]
+        finally:
+            done.set()
+            thread.join(10)
+        await screen.whisper_delete.on_click(None)
+        assert not path.exists() and not screen.whisper_delete.visible and "whisper-base is deleted" in notes[-1]
+        # with the address of the PC's KoboldCpp it is that one's entry again
+        monkeypatch.setenv("KOBOLDPULL_BASE_URL", "http://192.168.1.10:5001")
+        screen.render()
+        assert "computer" in texts(screen.pool_header) and "Whisper model on this device" not in texts(screen.pool_header)
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_keys_screen_pools_cards_bulk_actions_and_import_export(tmp_path):
     from glossarion_mobile.ui.screens.keys import ContextSheet, KeysScreen
 
@@ -1317,7 +1393,20 @@ def test_keys_screen_pools_cards_bulk_actions_and_import_export(tmp_path):
         screen.actions()
         screen.did_show()
         page.update()
-        assert len(screen.pool_chips) == 11
+        assert len(screen.pool_chips) == 12
+        # the Transcription pool: the local entry is added once and the pool turned on
+        screen.select_pool("transcription")
+        assert len(screen.cards) == 1 and store.get("use_transcription_keys") is True
+        assert store.get("transcription_keys")[0]["model"] == "koboldpull/whisper-large-v3-turbo"
+        assert screen.device_picker.value == "ask"
+        screen.device_picker.on_select(types.SimpleNamespace(control=types.SimpleNamespace(value="cpu")))
+        assert store.get("transcription_local_device") == "cpu"
+        assert screen.backend_picker.value == "ask"
+        screen.backend_picker.on_select(types.SimpleNamespace(control=types.SimpleNamespace(value="api")))
+        assert store.get("video_transcribe_backend") == "api"
+        store.set("transcription_keys", [])
+        screen.render()
+        assert store.get("transcription_keys") == []  # removed while shown: not added back at once
         screen.select_pool("main")
         assert len(screen.cards) == 2
         # pool switch / rotation settings
@@ -1707,6 +1796,9 @@ def test_feature_on_the_real_app_shell(app_env, monkeypatch):
                 for key in (spec.config_key, spec.toggle_key):
                     linked = feature.keys_section_screen(parse_route(f"/settings/s/keys.pools#{key}"))
                     assert linked.pool == spec.id
+            for key in ("transcription_local_device", "video_transcribe_backend"):
+                covered.add(key)
+                assert feature.keys_section_screen(parse_route(f"/settings/s/keys.pools#{key}")).pool == "transcription"
             assert set(feature.ctx.schema.section("keys.pools").keys) <= covered
             await app.navigate("/settings/s/keys.pools#use_glossary_keys")
             pool_screen = app.shell.top_screen

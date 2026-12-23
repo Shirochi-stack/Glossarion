@@ -137,6 +137,9 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       models: [{
         id: "rtdetr_int8", name: "RT-DETR INT8", role: "detector", description: "Bubble detector", filename: "detector_int8.onnx",
         approx_mb: 44, url: "", installed: false, size_bytes: 0, path: "", variant: "detector_int8.onnx",
+      }, {
+        id: "subocr_qota", name: "Qota", role: "subtitle_ocr", description: "Korean and Japanese", filename: "rec.onnx",
+        approx_mb: 17, url: "", installed: false, size_bytes: 0, path: "", variant: "qota",
       }],
     })),
     mangaPages: vi.fn(async (folder?: string) => {
@@ -194,6 +197,7 @@ describe("Manga Studio", () => {
     // The card shows the setting value the model is selected by.
     expect(await within(panel).findByText("detector_int8.onnx")).toBeTruthy();
 
+    expect(within(panel).getByText("Picture subtitles")).toBeTruthy();
     fireEvent.mouseDown(within(panel).getByText("RT-DETR INT8"));
     expect(screen.queryByRole("region", { name: "On-Demand Models" })).not.toBeNull();
 

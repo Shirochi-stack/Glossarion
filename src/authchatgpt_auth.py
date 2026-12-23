@@ -32,6 +32,7 @@ from contextlib import contextmanager, nullcontext
 import browser_driver
 import cdp_browser
 import mobile_runtime
+import oauth_session
 from authds_auth import build_prompt as _build_prompt
 
 BASE_URL = "https://chatgpt.com"
@@ -177,6 +178,8 @@ def _access_token(log_fn):
             _announce_logged_out(log_fn)
             return None
         token = store.get_valid_access_token(auto_login=False)
+    except oauth_session.SignInCancelled as exc:  # Stop while the token was refreshed
+        raise AuthChatGPTError("AuthChatGPT: translation stopped by user", "cancelled") from exc
     except Exception:
         _announce("unusable", "🔓 AuthChatGPT: The saved ChatGPT login could not be refreshed. Using ChatGPT "
                   "logged out; click ChatGPT Login to sign in again.", log_fn)
@@ -191,17 +194,27 @@ def _access_token(log_fn):
 def _refreshed_token(rejected):
     """A new access token after chatgpt.com rejected ``rejected``, or None.
 
-    Runs under the token store's own lock: concurrent requests (batch translation) that all
-    got the rejection refresh once, and the others take that new token. Two refreshes with
-    the same refresh token would rotate it twice and lose the login."""
+    Runs once for all requests (the token store's shared refresh): concurrent requests (batch
+    translation) that all got the rejection refresh once, and the others take that new token. Two
+    refreshes with the same refresh token would rotate it twice and lose the login. Stop ends the
+    wait for it, not the refresh. The store's lock is not held meanwhile: the other requests take it
+    just to read the token, and Stop could not reach them there."""
+    def refresh():
+        tokens = store.load_tokens() or {}
+        if tokens.get("access_token") and tokens["access_token"] != rejected:
+            return tokens["access_token"]  # another request already refreshed it
+        refreshed = store._try_refresh(tokens) if tokens else None
+        return (refreshed or {}).get("access_token")
+
     try:
         store = _token_store()
+        shared = getattr(store, "_sign_in", None)
+        if shared is not None:
+            return shared.refresh(refresh)
         with getattr(store, "_lock", None) or nullcontext():
-            tokens = store.load_tokens() or {}
-            if tokens.get("access_token") and tokens["access_token"] != rejected:
-                return tokens["access_token"]  # another request already refreshed it
-            refreshed = store._try_refresh(tokens) if tokens else None
-            return (refreshed or {}).get("access_token")
+            return refresh()
+    except oauth_session.SignInCancelled as exc:
+        raise AuthChatGPTError("AuthChatGPT: translation stopped by user", "cancelled") from exc
     except Exception:
         return None
 

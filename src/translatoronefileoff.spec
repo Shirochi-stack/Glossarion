@@ -1,7 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-Glossarion - PyInstaller Specification File
+Glossarion - PyInstaller Specification File (Windows folder build)
 Enhanced Translation Tool with QA Scanner, and AI Hunter
+
+The standard Windows folder build, released as Glossarion_v<ver>.zip (one top folder Glossarion_v<ver>/ with the exe
+and _internal). It is also the PySide6 app the setup installer installs (docs/SETUP_INSTALLER_PLAN.md) and the file a
+folder app updates itself from. It keeps everything of the standard build (QtWebEngine web previews, WeasyPrint PDF
+export...) plus the manga Python scripts and the local voice files. The heavy libraries are NOT bundled:
+runtime_packages downloads them into <app>/packages/cp312-win_amd64 (manga: onnxruntime, OpenCV, RapidOCR;
+pytorch / gpu; huggingface; qa_truncation; argos; local_voice) and puts them ahead of the app's own modules at start.
+
+So that a downloaded package works inside the frozen app, this build also
+* bundles the whole standard library (torch, scipy, scikit-learn need unittest, doctest, pdb... which no wheel brings),
+* bundles numpy, Pillow and packaging complete (numpy.testing included), and
+* ships the metadata (.dist-info) of every distribution it bundles, and writes their name==version pins to
+  <dist>/Glossarion_packages_base_cp312-win_amd64.txt: build_packages_manifest.py --base takes that file, so the
+  package manifest pins the same versions and never downloads a second copy of what the app already has.
 """
 
 import sys
@@ -117,6 +131,7 @@ app_files = [
     ('epub_special_files.py', '.'),
     ('gender_tracking.py', '.'),
     ('relations_tracking.py', '.'),
+    ('description_tracking.py', '.'),
     ('relations_diagram_dialog.py', '.'),
     ('title_tag_translation.py', '.'),
     ('chapter_chunk_progress.py', '.'),
@@ -150,6 +165,17 @@ app_files = [
     ('chrome_for_testing.py', '.'),
     ('tts_reasoning.py', '.'),
     ('verified_download.py', '.'),
+    ('ffmpeg_deps.py', '.'),
+    ('video_media.py', '.'),
+    ('whisper_on_device.py', '.'),
+    ('transcription_core.py', '.'),
+    ('subtitle_settings.py', '.'),
+    ('subtitle_ocr.py', '.'),
+    ('ppocr_engine.py', '.'),
+    ('subtitle_style.py', '.'),
+    ('subtitle_style_dialog.py', '.'),
+    ('video_subtitle_job.py', '.'),
+    ('video_subtitle_dialogs.py', '.'),
     ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
     
@@ -404,6 +430,33 @@ app_files = [
     ('library_cloud.py', '.'),
     ('safe_image.py', '.'),
     ('tor_proxy.py', '.'),
+    # Manga stack: the scripts ship; onnxruntime / OpenCV / RapidOCR (and PyTorch for its PyTorch models)
+    # come from the runtime packages (runtime_packages: manga, pytorch, gpu, huggingface)
+    ('manga_translator.py', '.'),
+    ('manga_integration.py', '.'),
+    ('manga_settings_dialog.py', '.'),
+    ('manga_image_preview.py', '.'),
+    ('manga_format_toolbar.py', '.'),
+    ('manga_preview_zoom.py', '.'),
+    ('bubble_detector.py', '.'),
+    ('local_inpainter.py', '.'),
+    ('image_edit_check.py', '.'),
+    ('ocr_manager.py', '.'),
+    ('ImageRenderer.py', '.'),
+    ('onnx_cpp_backend.py', '.'),
+    ('manga_settings_defaults.py', '.'),
+    ('manga_env.py', '.'),
+    ('manga_files_core.py', '.'),
+    ('manga_runner.py', '.'),
+    ('manga_editor_core.py', '.'),
+    ('manga_models.py', '.'),
+    ('hayai_ocr.py', '.'),
+    ('paddleocr_vl.py', '.'),
+    ('google_vision_rest.py', '.'),
+    ('azure_document_intelligence_rest.py', '.'),
+    # The local Halgakos voice (runtime package local_voice; needs pytorch or gpu)
+    ('halgakos_local_voice.py', '.'),
+    ('halgakos_voice_worker.py', '.'),
 ]
 # Add application files to datas
 datas.extend(app_files)
@@ -417,6 +470,27 @@ datas.append(('memory_usage_reporter.py', '.'))
 datas.append(('tqdm_safety.py', '.'))
 datas.append(('debug_env_vars.py', '.'))
 datas.append(('enable_debug_mode.py', '.'))
+# The manga preview's empty-page picture
+datas.append(('Halgakos_NoChibi.png', '.'))
+# The local Halgakos voice: its reference clip is also the flag that this build offers it (tts_voice_setup)
+datas.append((os.path.join('local_voice', 'halgakos.wav'), 'local_voice'))
+datas.append((os.path.join('local_voice', 'halgakos.txt'), 'local_voice'))
+# The package list of this release, when CI made it before the build (CI also copies it beside the exe)
+import runtime_packages as _runtime_packages
+_manifest_name = _runtime_packages.manifest_asset_name(_runtime_packages.current_target())
+if os.path.isfile(os.path.join(SPEC_DIR, _manifest_name)):
+    datas.append((_manifest_name, '.'))
+    print(f"  Bundled package list: {_manifest_name}")
+
+# Visual C++ runtime DLLs the downloaded packages load (PyTorch checks msvcp140 / vcruntime140_1 at import;
+# vcomp140 is OpenMP): bundled so they also work on a PC without the Visual C++ Redistributable
+if sys.platform == 'win32':
+    import ctypes.util
+    for _dll in ('msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
+                 'vcomp140.dll', 'concrt140.dll'):
+        _dll_path = ctypes.util.find_library(_dll)
+        if _dll_path and os.path.exists(_dll_path) and not any(os.path.basename(b[0]).lower() == _dll for b in binaries):
+            binaries.append((_dll_path, '.'))
 
 # ============================================================================
 # HIDDEN IMPORTS (Organized by category)
@@ -431,6 +505,7 @@ app_modules = [
     'epub_special_files',
     'gender_tracking',
     'relations_tracking',
+    'description_tracking',
     'relations_diagram_dialog',
     'title_tag_translation',
     'chapter_chunk_progress',
@@ -492,6 +567,17 @@ app_modules = [
     'chrome_for_testing',
     'tts_reasoning',
     'verified_download',
+    'ffmpeg_deps',
+    'video_media',
+    'whisper_on_device',
+    'transcription_core',
+    'subtitle_settings',
+    'subtitle_ocr',
+    'ppocr_engine',
+    'subtitle_style',
+    'subtitle_style_dialog',
+    'video_subtitle_job',
+    'video_subtitle_dialogs',
     'gguf_shards',
     'google_free_translate',
     'chapter_splitter',
@@ -679,6 +765,32 @@ app_modules = [
     'library_cloud',
     'safe_image',
     'tor_proxy',
+    # Manga stack (its libraries come from the runtime packages)
+    'manga_translator',
+    'manga_integration',
+    'manga_settings_dialog',
+    'manga_image_preview',
+    'manga_format_toolbar',
+    'manga_preview_zoom',
+    'bubble_detector',
+    'local_inpainter',
+    'image_edit_check',
+    'ocr_manager',
+    'ImageRenderer',
+    'onnx_cpp_backend',
+    'manga_settings_defaults',
+    'manga_env',
+    'manga_files_core',
+    'manga_runner',
+    'manga_editor_core',
+    'manga_models',
+    'hayai_ocr',
+    'paddleocr_vl',
+    'google_vision_rest',
+    'azure_document_intelligence_rest',
+    # The local Halgakos voice (runtime package local_voice)
+    'halgakos_local_voice',
+    'halgakos_voice_worker',
 ]
 # GUI Framework
 gui_modules = [
@@ -1346,6 +1458,40 @@ hiddenimports.extend(datetime_modules)
 hiddenimports.extend(utility_modules)
 hiddenimports.extend(encoding_modules)
 
+# The standard library, complete: a downloaded package can import any of it (torch: unittest, pdb, cProfile...;
+# scipy / scikit-learn: doctest...), and no wheel can bring it later. Left out: the GUI toolkit this app does not
+# use (tkinter, turtle, idlelib), the test suite, pip's installer and modules of other platforms.
+import importlib.util as _std_util
+_STDLIB_SKIP = {
+    'tkinter', '_tkinter', 'turtle', 'turtledemo', 'idlelib', 'test', 'ensurepip', 'venv', 'lib2to3',
+    'antigravity', 'this', '__phello__', '_scproxy', '_osx_support', '_aix_support', 'curses', '_curses',
+    '_curses_panel', 'readline', 'xxsubtype', '_ctypes_test',
+}
+_STDLIB_PACKAGES = []
+for _name in sorted(getattr(sys, 'stdlib_module_names', ())):
+    if _name in _STDLIB_SKIP or _name.startswith(('_test', '_xx')):
+        continue
+    try:
+        _spec = _std_util.find_spec(_name)
+    except Exception:
+        _spec = None
+    if _spec is None:
+        continue   # another platform's module
+    hiddenimports.append(_name)
+    if _spec.submodule_search_locations:
+        _STDLIB_PACKAGES.append(_name)
+for _name in _STDLIB_PACKAGES:
+    hiddenimports.extend(collect_submodules(
+        _name, filter=lambda n: not any(part in ('test', 'tests', 'idle_test') for part in n.split('.'))))
+
+# numpy, Pillow and packaging complete (the packages are resolved against these exact versions). numpy.f2py too:
+# SciPy's vendored array_api_compat (qa_truncation: scikit-learn) clones numpy with getattr(numpy, name) for every
+# name in dir(numpy), and numpy imports its lazy f2py submodule on that getattr.
+def _not_tests(name):
+    return not any(part in ('tests', 'distutils', '_pyinstaller', 'conftest') for part in name.split('.'))
+for _package in ('numpy', 'PIL', 'packaging'):
+    hiddenimports.extend(collect_submodules(_package, filter=_not_tests))
+
 # Remove duplicates
 hiddenimports = list(set(hiddenimports))
 
@@ -1354,6 +1500,7 @@ hiddenimports = list(set(hiddenimports))
 # ============================================================================
 
 excludes = [
+    'av', 'av.*',  # PyAV: only the phone app uses it (desktop runs the ffmpeg program)
     # ============================================================================
     # MACHINE LEARNING & AI FRAMEWORKS (MAJOR SIZE REDUCTION)
     # ============================================================================
@@ -1434,11 +1581,8 @@ excludes = [
     '_soundfile_data',
     'librosa', 'librosa.*',
 	
-	# Fix numpy source directory issue
-    'numpy.f2py',
-    'numpy.f2py.*',
-    'numpy.testing',
-    'numpy.testing.*',
+	# Fix numpy source directory issue (numpy.f2py stays: see "numpy, Pillow and packaging complete" above)
+    'numpy.f2py.tests',
     'numpy.tests',
     'numpy.distutils',
     'numpy.distutils.*',
@@ -1463,7 +1607,8 @@ excludes = [
     # ============================================================================
     # DEVELOPMENT & TESTING TOOLS
     # ============================================================================
-    'pytest', 'nose', 'unittest', 'doctest', 'test', 'tests',
+    # unittest / doctest stay: PyTorch, scipy and scikit-learn (runtime packages) import them
+    'pytest', 'nose', 'test', 'tests',
     'IPython', 'jupyter', 'notebook', 'ipykernel', 'ipywidgets',
     'pylint', 'black', 'flake8', 'mypy', 'coverage',
     'sphinx', 'docutils',
@@ -1513,10 +1658,14 @@ excludes = [
     'scipy', 'scipy.*',
     'scipy.libs',
 	
-	# Force exclude ALL torch variants
-	'*torch*',
-	'torch*',
-	'_torch*',
+	# PyTorch comes from the runtime packages (pytorch / gpu), never from this build
+	'functorch', 'torchgen', 'torchcodec', '_torchcodec',
+	# What the manga scripts import lazily: the runtime packages bring it (manga, huggingface, local_voice),
+	# or it is an optional extra the app never bundles
+	'onnxruntime_extensions', 'onnxruntime_extensions.*',
+	'rapidocr_onnxruntime', 'rapidocr', 'diffusers', 'optimum', 'auto_gptq', 'gptqmodel',
+	'onnxconverter_common', 'onnxsim', 'onnxruntime_tools', 'qwen_tts', 'faster_qwen3_tts', 'sox',
+	'pyclipper', 'stanza', 'ctranslate2', 'sentencepiece', 'spacy',
 
     # ============================================================================
     # PLAYWRIGHT - 98 MB uncompressed bundled Node.js runtime
@@ -1566,23 +1715,53 @@ a.binaries = [b for b in a.binaries if not any([
     b[0].startswith('playwright'),
 ])]
 
+# PyTorch is a runtime package: drop anything of it PyInstaller still found (by top-level name; a substring test
+# would also drop unrelated files)
+import re
+_TORCH_TOPS = ('torch', 'torchvision', 'torchaudio', 'torchgen', 'functorch', 'torchcodec', '_torchcodec')
+
+
+def _is_torch(name):
+    top = str(name).replace('\\', '/').replace('.', '/').split('/')[0].lower()
+    return top in _TORCH_TOPS or re.match(r'(torch|torchvision|torchaudio)-[^/]*\.dist-info', str(name).lower()) is not None
+
+
+a.binaries = [b for b in a.binaries if not _is_torch(b[0])]
+
 # Remove torch and playwright data files
 a.datas = [d for d in a.datas if not any([
-    'torch' in d[0].lower(),
-    'torch-' in d[0],
-    '.dist-info' in d[0] and 'torch' in d[0].lower(),
+    _is_torch(d[0]),
     # Playwright data (JS files, node.exe, etc.)
     d[0].startswith('playwright'),
     d[0].startswith('playwright\\'),
 ])]
 
 a.pure = [p for p in a.pure if not any([
-    'torch' in str(p).lower(),
-    'pytorch' in str(p).lower(),
-    '_torchcodec' in str(p),
+    _is_torch(p[0]),
     # Playwright Python modules
     str(p[0]).startswith('playwright'),
 ])]
+
+# ============================================================================
+# Metadata of what is bundled, and the pins the package manifest is built against
+# ============================================================================
+# A distribution counts as bundled when one of its files is in the build. Its .dist-info metadata ships (the
+# downloaded packages ask importlib.metadata for numpy, tqdm, regex, requests... versions), and its name==version
+# goes to the base constraints file: build_packages_manifest.py --base resolves every package against these pins
+# and leaves their wheels out (the app's own copy is used, never a second one).
+from spec_slim import bundled_distributions, dist_info_entries
+_base_dists = bundled_distributions(a)
+_have = {str(d[0]).replace('\\', '/').lower() for d in a.datas}
+for _entry in dist_info_entries(_base_dists):
+    if str(_entry[0]).replace('\\', '/').lower() not in _have:
+        a.datas.append(_entry)
+_base_file = os.path.join(DISTPATH, f"Glossarion_packages_base_{_runtime_packages.current_target()}.txt")
+os.makedirs(DISTPATH, exist_ok=True)
+with open(_base_file, 'w', encoding='utf-8', newline='\n') as _stream:
+    _stream.write("# What the Glossarion folder build bundles (translatoronefileoff.spec): build_packages_manifest.py --base\n")
+    for _name, (_version, _path) in sorted(_base_dists.items()):
+        _stream.write(f"{_name}=={_version}\n")
+print(f"  Bundled distributions: {len(_base_dists)} (pins in {_base_file})")
 
 # ============================================================================
 # PYZ (Python Zip archive)
@@ -1671,10 +1850,18 @@ else:
 # ============================================================================
 
 """
+Build (from src):
+    py -3.12 -m PyInstaller --clean -y translatoronefileoff.spec
+Output: dist/Glossarion_v<ver>/ (the exe and _internal/) and dist/Glossarion_packages_base_cp312-win_amd64.txt.
+The release ships the folder zipped as Glossarion_v<ver>.zip (.github/workflows/build-windows-base.yml, which
+also builds the package manifest against the pins file, installs the CPU packages into the built app and runs its
+--package-selftest). Packages go to <app>/packages/cp312-win_amd64/ (runtime_packages.packages_dir); set
+GLOSSARION_PACKAGES=0 to start without them.
+
 Build Instructions:
 1. Install PyInstaller: pip install pyinstaller
 2. Install all dependencies: pip install -r requirements.txt
-3. Run: pyinstaller translator.spec
+3. Run: pyinstaller translatoronefileoff.spec
 
 Optimization Tips:
 - Set ENABLE_UPX = True for smaller file size (but slower startup)

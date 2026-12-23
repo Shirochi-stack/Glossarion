@@ -112,8 +112,7 @@ class FakeBackend:
         result = {}
         for package in rp.CATALOG:
             state = self.state[package.id]
-            group = "recommended" if package.recommended_with_nvidia and self.nvidia else package.group
-            st = rp.PackageStatus(package.id, package.title, package.purpose, group, state,
+            st = rp.PackageStatus(package.id, package.title, package.purpose, package.group, state,
                                   needs_any=package.needs_any, conflicts=package.conflicts, locked=package.locked,
                                   installable=state == "missing", removable=state == "installed")
             if state == "missing":

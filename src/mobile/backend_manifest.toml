@@ -101,6 +101,12 @@ modules = [
   # worker the mobile DONE hook runs. (library_cloud is the desktop's store and stays out.)
   "share_hosting", "share_hosting_gofile", "share_hosting_litterbox", "share_hosting_pixeldrain", "share_hosting_send",
   "share_hosting_transferit", "google_drive_core", "drive_sync_core",
+  # Video and audio files for the subtitle feature: tracks, sidecar files, audio cutting, mux (Flet Mini runs the
+  # ffmpeg back end, phones the PyAV one), and Whisper inside the app for phones.
+  "video_media", "ffmpeg_deps", "transcription_core", "subtitle_settings", "subtitle_style", "video_subtitle_job",
+  "whisper_on_device",
+  # Picture subtitles read into text, and the PP-OCR engine it shares with ocr_manager.
+  "subtitle_ocr", "ppocr_engine",
   # Hugging Face GGUF search + repo listing (the on-device downloads' services/local_llm/hf is this module;
   # the desktop Hugging Face search dialog uses it too).
   "hf_search_core",
@@ -129,6 +135,8 @@ extra_modules = []
 # The local Halgakos voice engine (halgakos_local_voice: torch / Qwen3-TTS) is desktop-only: tts_voice_setup offers it
 # only off phones, so nothing is bundled for it.
 "tts_voice_setup:local_voice_module" = []
+# whisper.cpp's two builds in the pywhispercpp wheel (the plain one and the dotprod + fp16 one): never a src/ module.
+"whisper_on_device:binding" = []
 # Runtime packages (Flet Mini's Settings > App updates > Packages, the manga download screen): the self-test imports
 # the downloaded packages' own modules (onnxruntime, torch...), never a src/ module, so nothing is bundled for it.
 "runtime_packages:_smoke_modules" = []
@@ -308,6 +316,8 @@ files = ["art_style_refs/*.jpg"]
 "chapter_extraction_manager:ChapterExtractionManager._run_extraction_subprocess" = { apis = ["subprocess.Popen"], count = 1, reason = "gated in the caller: TransateKRtoEN use_async_extraction requires processes_available() (P2)" }
 "epub_converter:EPUBCompiler._compress_images" = { apis = ["subprocess.Popen"], count = 1, reason = "P16: `_sp.Popen` alias in a loop of `num_workers if subprocesses_available() else 0` workers -> sequential in-process fallback" }
 "glm_proxy:_solve_captcha_in_window" = { apis = ["subprocess.Popen"], count = 1, reason = "AuthZA free-plan captcha window (desktop); gated in the caller: _claim_free_plan_once returns early unless subprocesses_available()" }
+"koboldpull:_start" = { apis = ["subprocess.Popen"], count = 1, reason = "KoboldCpp in Flet Mini on a computer, where subprocesses_available() is False too; ensure_ready raises on a phone (runtime_packages.on_phone()) before it starts anything" }
+"koboldpull:stop_server" = { apis = ["subprocess.run"], count = 1, reason = "taskkill of the KoboldCpp this process started; returns first on a phone, which starts none" }
 "local_inpainter:<module>" = { apis = ["multiprocessing.Process"], count = 1, reason = "class _LocalInpainterWorker(mp.Process); only started by _start_worker (P17)" }
 "local_inpainter:LocalInpainter._start_worker" = { apis = ["multiprocessing.get_context"], count = 1, reason = "P17: only called when self._mp_enabled, which requires processes_available()" }
 "oauth_session:_default_browser_linux" = { apis = ["subprocess.run"], count = 1, reason = "xdg-settings for the default browser (AuthCD private-window sign-in); private_window_command returns early unless subprocesses_available()" }
@@ -323,6 +333,7 @@ files = ["art_style_refs/*.jpg"]
 "token_encryption:_keychain_load_key" = { apis = ["subprocess.run"], count = 1, reason = "macOS `security` keychain; _get_symmetric_key skips it on mobile (P25 setter/file key)" }
 "token_encryption:_keychain_store_key" = { apis = ["subprocess.run"], count = 2, reason = "macOS `security` keychain; _get_symmetric_key skips it on mobile (P25 setter/file key)" }
 "update_core:UpdateCoreMixin._repoint_setup_install" = { apis = ["subprocess.run"], count = 1, reason = "Windows only: returns before the PowerShell shortcut update unless os.name == 'nt' (never on mobile)" }
+"video_media:_run" = { apis = ["shutdown_utils.popen_no_window"], count = 1, reason = "ffmpeg / ffprobe in Flet Mini on a computer, where subprocesses_available() is False too; raises MediaToolsMissing first when runtime_packages.on_phone()" }
 "unified_api_client:UnifiedClient._probe_video_metadata" = { apis = ["subprocess.run"], count = 1, reason = "ffprobe; OSError falls back to the MP4 box parser (no edit)" }
 "unified_glossary:_run_dedupe_in_subprocess" = { apis = ["concurrent.futures.ProcessPoolExecutor"], count = 1, reason = "P12: only called from _run_dedupe when processes_available()" }
 

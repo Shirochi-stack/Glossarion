@@ -49,6 +49,8 @@ from prompt_defaults import (
     sanitize_prompt_profiles,
 )
 from refinement_prompts import (
+    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,
+    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,
     DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,
     DEFAULT_REFINEMENT_FAILED_USER_PROMPT,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER,
@@ -143,6 +145,7 @@ class ConfigStateMixin:
             "NanoBanana_Image",
             "SDLXLIFF Editing v2",
             "Subtitle Translation",
+            "Transcription",
             "On-device_BeautifulSoup",
             "On-device_html2text",
         }
@@ -398,6 +401,7 @@ class ConfigStateMixin:
         self.use_truncation_retry_keys_var = self.config.get('use_truncation_retry_keys', False)
         self.use_inpainter_keys_var = self.config.get('use_inpainter_keys', False)
         self.use_tts_keys_var = self.config.get('use_tts_keys', False)
+        self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)
         self.multipass_mode_var = self.config.get('multipass_mode', False)
         self.multipass_refinement_mode_var = str(self.config.get('multipass_refinement_mode', 'full') or 'full').strip().lower()
         if self.multipass_refinement_mode_var not in MULTIPASS_REFINEMENT_MODES:
@@ -512,6 +516,7 @@ class ConfigStateMixin:
         self.image_chunk_min_overlap_pixels_var = str(_min_overlap_px)
         self.vision_ocr_fuzzy_chunk_dedupe_var = self.config.get('vision_ocr_fuzzy_chunk_dedupe', False)
         self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)
+        self.gtool_translate_plugin_code_var = self.config.get('gtool_translate_plugin_code', True)
 
         # Glossary-related variables (existing)
         self.append_glossary_var = self.config.get('append_glossary', False)
@@ -1015,6 +1020,7 @@ Text to analyze:
         self.default_vision_ocr_combined_context_prompt = DEFAULT_VISION_OCR_COMBINED_CONTEXT_PROMPT
         self.default_vision_ocr_translation_user_prompt = DEFAULT_VISION_OCR_TRANSLATION_USER_PROMPT
         from subtitle_processor import DEFAULT_SUBTITLE_TRANSLATION_PROMPT
+        from transcription_core import DEFAULT_PROMPT as DEFAULT_TRANSCRIPTION_PROMPT
 
         self.default_prompts = {
             "Universal": (
@@ -1280,6 +1286,7 @@ Text to analyze:
                 "- Preserve variables, formatting markers, accelerator keys, punctuation that functions as markup, and line breaks where meaningful.\n"
             ),
             "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,
+            "Transcription": DEFAULT_TRANSCRIPTION_PROMPT,
             "On-device_BeautifulSoup": "You must only output {target_lang} translations while retaining the html tags of the following text.",
             "On-device_html2text": "You must only output {target_lang} translations with markdown.",
         }
@@ -1325,6 +1332,8 @@ Text to analyze:
         self.default_refinement_full_with_raw_user_prompt = DEFAULT_REFINEMENT_FULL_WITH_RAW_USER_PROMPT
         self.default_refinement_full_with_raw_raw_header = DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_HEADER
         self.default_refinement_full_with_raw_raw_footer = DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER
+        self.default_refinement_enhanced_system_prompt = DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT
+        self.default_refinement_enhanced_user_prefix = DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX
         self.default_refinement_failed_system_prompt = DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT
         self.default_refinement_failed_user_prompt = DEFAULT_REFINEMENT_FAILED_USER_PROMPT
         self.default_refinement_partial_system_prompt = DEFAULT_REFINEMENT_PARTIAL_SYSTEM_PROMPT
@@ -1397,6 +1406,14 @@ Text to analyze:
             self.refinement_full_with_raw_raw_footer = getattr(
                 self, 'default_refinement_full_with_raw_raw_footer', ''
             )
+        if 'refinement_enhanced_system_prompt' in self.config:
+            self.refinement_enhanced_system_prompt = str(self.config.get('refinement_enhanced_system_prompt', '') or '')
+        else:
+            self.refinement_enhanced_system_prompt = getattr(self, 'default_refinement_enhanced_system_prompt', '')
+        if 'refinement_enhanced_user_prefix' in self.config:
+            self.refinement_enhanced_user_prefix = str(self.config.get('refinement_enhanced_user_prefix', '') or '')
+        else:
+            self.refinement_enhanced_user_prefix = getattr(self, 'default_refinement_enhanced_user_prefix', '')
         self.refinement_failed_system_prompt = self.config.get(
             'refinement_failed_system_prompt',
             getattr(self, 'default_refinement_failed_system_prompt', self.refinement_system_prompt)
@@ -1528,6 +1545,13 @@ Text to analyze:
         if 'max_images_per_chapter_v2' not in self.config:
             self.config['max_images_per_chapter_v2'] = '-1'
         self.config.pop('max_images_per_chapter', None)
+        # Glossary name check (owner 2026-12-21): the "Use NER" setting is gone (NER only) and Review first
+        # is the default mode; a saved Auto-fix becomes Review first once (recorded, so a later pick stays)
+        try:
+            import glossary_name_check
+            glossary_name_check.migrate_config(self.config)
+        except Exception:
+            pass
         # Legacy header-derived output filenames are intentionally disabled.
         self.config['use_header_as_output'] = False
         
@@ -1634,6 +1658,7 @@ Text to analyze:
             "NanoBanana_Image",
             "SDLXLIFF Editing v2",
             "Subtitle Translation",
+            "Transcription",
             "On-device_BeautifulSoup",
             "On-device_html2text",
         ]

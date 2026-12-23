@@ -69,6 +69,18 @@ describe("Settings workspace", () => {
     expect(screen.getByRole("switch", { name: "Enable streaming" }).getAttribute("aria-checked")).toBe("true");
   });
 
+  it("lets a row's text take the card's width and puts its control at the right edge", async () => {
+    await mount();
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Settings categories" })).getByText("Models & Thinking"));
+    fireEvent.click(screen.getByRole("tab", { name: "Reasoning" }));
+    const row = document.querySelector<HTMLElement>('[data-setting="enable_gemini_thinking"]')!;
+    // the label column grows (no 420 px cap); the control column is its own width
+    expect(row.className).toContain("grid-cols-[minmax(160px,1fr)_auto]");
+    expect(row.className).not.toContain("420px");
+    expect((row.lastElementChild as HTMLElement).className).toContain("justify-self-end");
+    expect(screen.getByTestId("settings-card-grid").getAttribute("data-columns")).toBe("1");
+  });
+
   it("auto-saves a toggle through a debounced PATCH and disables locked controls", async () => {
     const { patch } = await mount();
     fireEvent.click(within(screen.getByRole("navigation", { name: "Settings categories" })).getByText("Models & Thinking"));
@@ -108,6 +120,46 @@ describe("Settings workspace", () => {
     const before = document.documentElement.dataset.theme;
     fireEvent.click(screen.getByRole("button", { name: /Switch to/ }));
     expect(document.documentElement.dataset.theme).not.toBe(before);
+  });
+
+  it("Enhanced refinement prompts: edited as text boxes, emptied stays empty, Reset to default restores the default", async () => {
+    const defaults: Record<string, string> = {
+      refinement_enhanced_system_prompt: "Default system.", refinement_enhanced_user_prefix: "Default prefix.\n\n",
+    };
+    const row = (key: string, label: string) =>
+      meta({ key, label, type: "str", widget: "str", default: defaults[key], subtab: "Multipass & Refinement", group: "Enhanced (html2text) Prompts" });
+    const refinement: Taxonomy = {
+      total: 2,
+      hidden: [],
+      categories: [{ id: "models", title: "Models & Thinking", icon: "sparkles", subtabs: [{ title: "Multipass & Refinement", settings: [
+        row("refinement_enhanced_system_prompt", "Enhanced (html2text) System Prompt"),
+        row("refinement_enhanced_user_prefix", "Enhanced (html2text) User Prefix"),
+      ] }] }],
+    };
+    const patch = vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null }));
+    const api = {
+      taxonomy: async () => refinement,
+      config: async () => ({ config: {}, state: {}, path: "x" }),
+      backups: async () => ({ backups: [] }),
+      patch,
+    } as unknown as Api;
+    useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "" });
+    await useSettings.getState().init(api);
+    useSettings.getState().setCategory("models", "Multipass & Refinement");
+    render(<AppShell />);
+    for (const [key, label] of [["refinement_enhanced_system_prompt", "Enhanced (html2text) System Prompt"],
+      ["refinement_enhanced_user_prefix", "Enhanced (html2text) User Prefix"]]) {
+      const box = () => screen.getByLabelText(label) as HTMLTextAreaElement;
+      expect(box().value).toBe(defaults[key]);
+      fireEvent.change(box(), { target: { value: "" } });
+      fireEvent.blur(box());
+      await waitFor(() => expect(patch).toHaveBeenLastCalledWith({ [key]: "" }));
+      expect(box().tagName).toBe("TEXTAREA");
+      const rowEl = document.querySelector(`[data-setting="${key}"]`) as HTMLElement;
+      fireEvent.click(within(rowEl).getByRole("button", { name: "Reset to default" }));
+      await waitFor(() => expect(patch).toHaveBeenLastCalledWith({ [key]: defaults[key] }));
+      expect(box().value).toBe(defaults[key]);
+    }
   });
 
   it("Auto Expand Profiles: Characters by default, the types greyed while it is off, the custom types only for Custom", async () => {
@@ -156,5 +208,88 @@ describe("Settings workspace", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Auto Expand Profiles" }));
     await waitFor(() => expect(rowOf("interactive_images_auto_expand_mode")!.getAttribute("aria-disabled")).toBeNull());
     expect(tab("All").disabled).toBe(false);
+  });
+
+  it("Description tracker: off and Characters by default, the types greyed while it is off, the custom types only for Custom", async () => {
+    const row = (o: Partial<SettingMeta> & { key: string; label: string }) =>
+      meta({ category: "extraction", subtab: "Glossary", section: "glossary.refinement", ...o });
+    const glossary: Taxonomy = {
+      total: 3,
+      hidden: [],
+      categories: [{ id: "extraction", title: "Extraction", icon: "settings", subtabs: [{ title: "Glossary", settings: [
+        row({ key: "glossary_description_tracker", label: "Description tracker", default: false }),
+        row({ key: "glossary_description_tracker_mode", label: "Description tracker entry types", type: "choice", default: "characters",
+          choices: [["characters", "Characters"], ["all", "All"], ["custom", "Custom"]] }),
+        row({ key: "glossary_description_tracker_custom_types", label: "Custom Description tracker entry types", type: "list", widget: "tags", default: [] }),
+        row({ key: "glossary_description_tracker_max", label: "Max previous descriptions", type: "int", widget: "int", default: 3, min: -1, max: 99 }),
+      ] }] }],
+    };
+    const api = {
+      taxonomy: async () => glossary,
+      config: async () => ({ config: {}, state: {}, path: "x" }),
+      backups: async () => ({ backups: [] }),
+      patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
+    } as unknown as Api;
+    useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "" });
+    await useSettings.getState().init(api);
+    useSettings.getState().setCategory("extraction", "Glossary");
+    render(<AppShell />);
+    const rowOf = (key: string) => document.querySelector(`[data-setting="${key}"]`) as HTMLElement | null;
+    const tab = (name: string) => within(rowOf("glossary_description_tracker_mode")!).getByRole("tab", { name }) as HTMLButtonElement;
+    await waitFor(() => expect(rowOf("glossary_description_tracker_mode")).toBeTruthy());
+    expect(tab("Characters").getAttribute("aria-selected")).toBe("true");
+    // off by default: the dropdown is greyed and the custom types hidden
+    expect(rowOf("glossary_description_tracker_mode")!.getAttribute("aria-disabled")).toBe("true");
+    expect(rowOf("glossary_description_tracker_custom_types")).toBeNull();
+    // Max previous descriptions: right under the dropdown, greyed with it
+    const order = () => Array.from(document.querySelectorAll("[data-setting]")).map((el) => el.getAttribute("data-setting"));
+    expect(order().indexOf("glossary_description_tracker_max")).toBe(order().indexOf("glossary_description_tracker_mode") + 1);
+    expect(rowOf("glossary_description_tracker_max")!.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(screen.getByRole("switch", { name: "Description tracker" }));
+    await waitFor(() => expect(rowOf("glossary_description_tracker_mode")!.getAttribute("aria-disabled")).toBeNull());
+    expect(rowOf("glossary_description_tracker_max")!.getAttribute("aria-disabled")).toBeNull();
+    fireEvent.click(tab("Custom"));
+    await waitFor(() => expect(rowOf("glossary_description_tracker_custom_types")).toBeTruthy());
+    expect(rowOf("glossary_description_tracker_custom_types")!.getAttribute("aria-disabled")).toBeNull();
+    expect(order().indexOf("glossary_description_tracker_max")).toBe(order().indexOf("glossary_description_tracker_custom_types") + 1);
+  });
+
+  it("a minimum length setting is PySide6's slider: spelled out, saved once when let go", async () => {
+    const min: Taxonomy = {
+      total: 1,
+      hidden: [],
+      categories: [{ id: "extraction", title: "Extraction", icon: "settings", subtabs: [{ title: "Glossary", settings: [
+        meta({ key: "glossary_name_check_min_chars", label: "Name check minimum raw entry length", type: "int", widget: "slider",
+          unit: "characters", default: 2, min: 0, max: 10, category: "extraction", subtab: "Glossary" }),
+        meta({ key: "glossary_gender_noise_threshold", label: "Ignore Rare Gender Flips", type: "int", widget: "slider",
+          unit: "%", default: 10, min: 0, max: 100, category: "extraction", subtab: "Glossary" }),
+      ] }] }],
+    };
+    const patch = vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null }));
+    const api = {
+      taxonomy: async () => min,
+      config: async () => ({ config: {}, state: {}, path: "x" }),
+      backups: async () => ({ backups: [] }),
+      patch,
+    } as unknown as Api;
+    useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "" });
+    await useSettings.getState().init(api);
+    useSettings.getState().setCategory("extraction", "Glossary");
+    render(<AppShell />);
+    const slider = (await screen.findByRole("slider", { name: "Name check minimum raw entry length" })) as HTMLInputElement;
+    expect([slider.min, slider.max, slider.value]).toEqual(["0", "10", "2"]);
+    expect(screen.getByText("2 characters")).toBeTruthy();
+    fireEvent.change(slider, { target: { value: "5" } });
+    fireEvent.change(slider, { target: { value: "0" } });
+    expect(screen.getByText("0 (no minimum)")).toBeTruthy();
+    expect(useSettings.getState().config.glossary_name_check_min_chars).toBeUndefined();
+    fireEvent.pointerUp(slider);
+    await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
+    expect(patch.mock.calls[0][0]).toMatchObject({ glossary_name_check_min_chars: 0 });
+    const flips = screen.getByRole("slider", { name: "Ignore Rare Gender Flips" }) as HTMLInputElement;
+    expect([flips.min, flips.max, flips.value]).toEqual(["0", "100", "10"]);
+    expect(screen.getByText("10%")).toBeTruthy();
+    fireEvent.change(flips, { target: { value: "0" } });
+    expect(screen.getByText("0%")).toBeTruthy();
   });
 });

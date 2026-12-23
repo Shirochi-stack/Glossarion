@@ -1,0 +1,71 @@
+Glossarion's changes to PyAV 19.0.2, for src/video_media.py (AvBackend): a copied stream keeps its aspect ratio and
+frame rate and may be any codec the muxer takes, as with `ffmpeg -c copy`, and the colours of picture subtitles
+(PGS, VobSub, DVB) can be read.
+
+--- a/av/container/output.py
++++ b/av/container/output.py
+@@ -377,9 +377,10 @@
+ 
+         codec: cython.pointer[cython.const[lib.AVCodec]] = codec_obj.ptr
+ 
+-        # Assert that this format supports the requested codec.
++        # Assert that this format supports the requested codec. A packet copy is
++        # held to what the muxer accepts (Matroska: WMV through its VFW mapping).
+         if not lib.avformat_query_codec(
+-            self.ptr.oformat, codec.id, lib.FF_COMPLIANCE_NORMAL
++            self.ptr.oformat, codec.id, lib.FF_COMPLIANCE_EXPERIMENTAL
+         ):
+             raise ValueError(
+                 f"{self.format.name!r} format does not support {codec_obj.name!r} codec"
+@@ -402,6 +403,12 @@
+             # Copy the template's stream time_base
+             stream.time_base = template.ptr.time_base
+             ctx.time_base = template.ptr.time_base
++
++            # Matroska writes the display size and the default duration, MP4 the
++            # track header, from the stream, not from the codec parameters.
++            stream.sample_aspect_ratio = template.ptr.sample_aspect_ratio
++            stream.avg_frame_rate = template.ptr.avg_frame_rate
++            stream.r_frame_rate = template.ptr.r_frame_rate
+ 
+             # Some formats want stream headers to be separate
+             if self.ptr.oformat.flags & lib.AVFMT_GLOBALHEADER:
+--- a/av/subtitles/subtitle.py
++++ b/av/subtitles/subtitle.py
+@@ -1,5 +1,9 @@
+ import cython
+-from cython.cimports.cpython import PyBuffer_FillInfo, PyBytes_FromString
++from cython.cimports.cpython import (
++    PyBuffer_FillInfo,
++    PyBytes_FromString,
++    PyBytes_FromStringAndSize,
++)
+ from cython.cimports.libc.string import memcpy
+ 
+ 
+@@ -240,6 +244,15 @@
+     def nb_colors(self):
+         return self.ptr.nb_colors
+ 
++    @property
++    def palette(self) -> bytes:
++        """The colours the plane's bytes stand for: 256 native-endian ARGB words."""
++        if self.ptr.data[1] == cython.NULL:
++            return b""
++        return PyBytes_FromStringAndSize(
++            cython.cast(cython.p_char, self.ptr.data[1]), 1024
++        )
++
+     def __len__(self):
+         return len(self.planes)
+ 
+--- a/include/avcodec.pxd
++++ b/include/avcodec.pxd
+@@ -114,6 +114,7 @@
+ 
+     cdef enum:
+         FF_COMPLIANCE_NORMAL
++        FF_COMPLIANCE_EXPERIMENTAL
+ 
+     cdef enum AVCodecID:
+         AV_CODEC_ID_NONE

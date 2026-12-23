@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 ab_glyph = "0.2"
+# Pick characters' Most frequent order: every glossary spelling found in one pass over the book (already in the
+# tree through regex)
+aho-corasick = "1"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -30,7 +33,7 @@ libloading = "0.8"
 md-5 = "0.10"
 rand.workspace = true
 regex.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
 # FxHashMap: the map type tiktoken-rs's CoreBPE::new takes (tables load from downloaded files)
 rustc-hash = "1.1"
 # FFT for Advanced Watermark Removal (watermark.rs: numpy.fft in image_translator.py)
@@ -55,4 +58,5 @@ zip.workspace = true
 embedded-tokenizers = []
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"

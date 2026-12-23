@@ -181,6 +181,150 @@ const RESERVED_REQUEST_PARAMS: &[&str] = &[
     "authorization",
 ];
 
+/// The names a key's custom request parameters may give the Gemini thinking config.
+const GEMINI_THINKING_PARAMS: [&str; 2] = ["thinking_config", "thinkingConfig"];
+
+/// `generationConfig.thinkingConfig` of a Gemini request: the key's own `thinking_config` custom
+/// parameter when it has one, else the request's thinking level (Gemini 3 and later, as the model
+/// accepts it) or thinking budget (older models). The effort `off` sends what turns thinking off, or
+/// the least the model takes ([`crate::long_decode::thinking_off`]). None sends no thinking settings.
+pub fn gemini_thinking_config(req: &CompletionRequest) -> Option<Value> {
+    let mut cfg = Map::new();
+    let own = GEMINI_THINKING_PARAMS
+        .iter()
+        .find_map(|name| req.extra_params.as_ref()?.get(*name)?.as_object())
+        .filter(|own| !own.is_empty());
+    let effort = req.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let off = effort.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "off" | "none"));
+    let (level, budget) = match req.thinking_budget {
+        None if off => crate::long_decode::thinking_off(&req.model),
+        budget => (effort.filter(|_| !off).map(String::from), budget),
+    };
+    if let Some(own) = own {
+        for (name, value) in own {
+            let name = match name.as_str() {
+                "thinking_level" => "thinkingLevel",
+                "thinking_budget" => "thinkingBudget",
+                "include_thoughts" => "includeThoughts",
+                other => other,
+            };
+            cfg.insert(name.into(), value.clone());
+        }
+    } else if let (true, Some(level)) = (crate::long_decode::uses_thinking_level(&req.model), level.as_deref()) {
+        // Sending both `thinkingLevel` and `thinkingBudget` is rejected.
+        let level = crate::long_decode::thinking_level(&req.model, level);
+        cfg.insert("thinkingLevel".into(), json!(level.to_ascii_uppercase()));
+    } else if let Some(budget) = budget {
+        cfg.insert("thinkingBudget".into(), json!(budget));
+    } else if level.is_some() && crate::long_decode::thinks_by_budget(&req.model) {
+        // Gemini 2.5 rejects a thinking level: -1 lets the model choose (`thinking_budget` -1).
+        cfg.insert("thinkingBudget".into(), json!(-1));
+    }
+    if cfg.is_empty() {
+        return None;
+    }
+    if !cfg.contains_key("includeThoughts") {
+        // Include Model Reasoning Metadata (`enable_thoughts`) or streamed thinking logs; the
+        // dispatcher passes the result as `gemini_include_thoughts`.
+        // A budget of 0 leaves no thoughts to include.
+        let thinks = cfg.get("thinkingBudget").and_then(Value::as_i64) != Some(0);
+        let include = thinks && req.setting("gemini_include_thoughts", "", "1") != "0";
+        cfg.insert("includeThoughts".into(), json!(include));
+    }
+    Some(Value::Object(cfg))
+}
+
+/// `effort_change_note`: what a request's log line adds after the thinking level or effort it sends,
+/// when that is not the one that is set: `, lowered from xhigh` / `, raised from minimal`; empty when
+/// they are the same.
+pub fn effort_change_note(configured: &str, sent: &str) -> String {
+    const ORDER: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    let rank = |effort: &str| match effort {
+        "off" => Some(0),
+        "heavy" => rank_of(&ORDER, "max"),
+        other => rank_of(&ORDER, other),
+    };
+    let (configured, sent) = (configured.trim().to_ascii_lowercase(), sent.trim().to_ascii_lowercase());
+    if configured.is_empty() || configured == sent {
+        return String::new();
+    }
+    match (rank(&configured), rank(&sent)) {
+        (Some(before), Some(after)) if before == after => String::new(),
+        (Some(before), Some(after)) if after < before => format!(", lowered from {configured}"),
+        (Some(_), Some(_)) => format!(", raised from {configured}"),
+        _ => format!(", instead of {configured}"),
+    }
+}
+
+fn rank_of(order: &[&str], effort: &str) -> Option<usize> {
+    order.iter().position(|known| *known == effort)
+}
+
+/// DeepSeek "Use Responses API" (`deepseek_use_responses_api`).
+fn deepseek_uses_responses(manifest: &ProviderManifest, req: &CompletionRequest) -> bool {
+    manifest.id == "deepseek"
+        && req.setting("deepseek_use_responses_api", "DEEPSEEK_USE_RESPONSES_API", "0") == "1"
+}
+
+/// DeepSeek's Responses `reasoning.effort` (none / low / high / max) for the effort that is set.
+fn deepseek_responses_effort(requested: Option<&str>) -> &'static str {
+    match requested.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+        Some("none") => "none",
+        Some("low" | "medium") => "low",
+        Some("max" | "heavy") => "max",
+        _ => "high",
+    }
+}
+
+/// The thinking a request really sends, for its log line.
+#[derive(Debug, Default, PartialEq)]
+pub struct SentThinking {
+    pub effort: Option<String>,
+    pub budget: Option<i64>,
+    /// [`effort_change_note`] of the level that is set, when the model or route does not take that one.
+    pub note: String,
+}
+
+/// What `manifest`'s adapter sends for the thinking settings of `req`.
+pub fn sent_thinking(manifest: &ProviderManifest, req: &CompletionRequest) -> SentThinking {
+    let requested = req.reasoning_effort.as_deref().map(str::trim).filter(|e| !e.is_empty());
+    let configured = requested.unwrap_or("off");
+    let level = |configured: &str, sent: &str| SentThinking {
+        effort: Some(sent.to_string()),
+        budget: None,
+        note: effort_change_note(configured, sent),
+    };
+    match manifest.adapter {
+        AdapterKind::Gemini | AdapterKind::AuthGemVertex | AdapterKind::Vertex
+            if req.model.to_ascii_lowercase().contains("gemini") =>
+        {
+            let cfg = gemini_thinking_config(req).unwrap_or_default();
+            let effort = cfg["thinkingLevel"].as_str().map(str::to_ascii_lowercase);
+            // a key's own thinking config is what was set for it
+            let own = req
+                .extra_params
+                .as_ref()
+                .is_some_and(|extra| GEMINI_THINKING_PARAMS.iter().any(|name| extra.contains_key(*name)));
+            let note = match &effort {
+                Some(sent) if !own => effort_change_note(configured, sent),
+                _ => String::new(),
+            };
+            SentThinking { effort, budget: cfg["thinkingBudget"].as_i64(), note }
+        }
+        AdapterKind::AuthGem => {
+            let configured = if req.thinking_budget == Some(0) { "off" } else { configured };
+            level(configured, crate::adapter_authgem::web_thinking_level(req))
+        }
+        AdapterKind::AuthGrok => level(configured, crate::adapter_authgrok::grok_effort(requested, &req.model)),
+        _ if deepseek_uses_responses(manifest, req) => level(configured, deepseek_responses_effort(requested)),
+        _ => SentThinking {
+            effort: req.reasoning_effort.clone(),
+            budget: req.thinking_budget.map(i64::from),
+            note: String::new(),
+        },
+    }
+}
+
 fn merge_extra_params(body: &mut Value, extra: Option<&Map<String, Value>>) {
     let Some(extra_map) = extra else {
         return;
@@ -332,6 +476,20 @@ pub trait ModelProvider: Send + Sync {
         _on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
         self.complete(req).await
+    }
+
+    /// Make sure the account of a sign-in route is signed in, before anything is queued or sent. With
+    /// `interactive` a missing login opens the browser and waits for it (`auth::sign_in`); without
+    /// it, or on a failed sign-in, the error is a `SignInError`. Any Stop, graceful too, ends it.
+    async fn sign_in(&self, _req: &CompletionRequest, _interactive: bool, _on_delta: Option<StreamCallback>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Setup before anything is sent (a local proxy start). The dispatcher runs it
+    /// ahead of `complete_stream`, and any Stop, graceful too, ends it: the request is not in
+    /// flight yet. `complete_stream` must still work without it (it is quick once done).
+    async fn prepare(&self, _req: &CompletionRequest, _on_delta: Option<StreamCallback>) -> Result<()> {
+        Ok(())
     }
 
     async fn list_models(
@@ -693,18 +851,7 @@ impl OpenAiCompatibleAdapter {
         if let Some(max) = req.max_tokens {
             body["max_output_tokens"] = json!(max);
         }
-        let effort = req
-            .reasoning_effort
-            .as_deref()
-            .map(|e| e.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "high".into());
-        let effort = match effort.as_str() {
-            "none" | "low" => effort.clone(),
-            "medium" => "low".into(),
-            "max" | "heavy" => "max".into(),
-            _ => "high".into(),
-        };
-        body["reasoning"] = json!({ "effort": effort });
+        body["reasoning"] = json!({ "effort": deepseek_responses_effort(req.reasoning_effort.as_deref()) });
         merge_extra_params(&mut body, req.extra_params.as_ref());
         body
     }
@@ -1172,10 +1319,8 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
         let mut req = req;
-        // DeepSeek "Use Responses API" (`deepseek_use_responses_api`): /responses, not chat.
-        if self.manifest.id == "deepseek"
-            && req.setting("deepseek_use_responses_api", "DEEPSEEK_USE_RESPONSES_API", "0") == "1"
-        {
+        // DeepSeek "Use Responses API": /responses, not chat.
+        if deepseek_uses_responses(&self.manifest, &req) {
             return self.send_responses(&req, on_delta.as_ref()).await;
         }
         // NanoGPT in the Image / Video output mode, or with an image / video model: its image and
@@ -1820,44 +1965,8 @@ impl GeminiNativeAdapter {
                 gen_cfg["stopSequences"] = json!(stops);
             }
         }
-        let mut think_cfg = Map::new();
-        // Gemini 3 and later, unnumbered ids (gemini-helium) and robotics-er (uses_gemini_thinking_level)
-        let is_gemini_3 = crate::long_decode::uses_thinking_level(&req.model);
-        let level_opt = req
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none"))
-            .map(|s| {
-                if s.eq_ignore_ascii_case("xhigh") {
-                    "HIGH".to_string()
-                } else {
-                    s.to_ascii_uppercase()
-                }
-            });
-        if is_gemini_3 {
-            // Gemini 3 uses `thinkingLevel` (sending both `thinkingLevel` and `thinkingBudget` is rejected).
-            if let Some(level) = level_opt {
-                think_cfg.insert("thinkingLevel".into(), json!(level));
-            } else if let Some(budget) = req.thinking_budget {
-                think_cfg.insert("thinkingBudget".into(), json!(budget));
-            }
-        } else {
-            if let Some(budget) = req.thinking_budget {
-                think_cfg.insert("thinkingBudget".into(), json!(budget));
-            }
-            if let Some(level) = level_opt {
-                if !think_cfg.contains_key("thinkingBudget") {
-                    think_cfg.insert("thinkingLevel".into(), json!(level));
-                }
-            }
-        }
-        if !think_cfg.is_empty() {
-            // Include Model Reasoning Metadata (`enable_thoughts`) or streamed thinking logs; the
-            // dispatcher passes the result as `gemini_include_thoughts`.
-            let include = req.setting("gemini_include_thoughts", "", "1") != "0";
-            think_cfg.insert("includeThoughts".into(), json!(include));
-            gen_cfg["thinkingConfig"] = Value::Object(think_cfg);
+        if let Some(thinking) = gemini_thinking_config(req) {
+            gen_cfg["thinkingConfig"] = thinking;
         }
 
         body["generationConfig"] = gen_cfg;
@@ -1870,6 +1979,10 @@ impl GeminiNativeAdapter {
             body["safetySettings"] = safety;
         }
         merge_extra_params(&mut body, req.extra_params.as_ref());
+        if let Some(obj) = body.as_object_mut() {
+            // a key's own thinking config is in generationConfig (gemini_thinking_config)
+            obj.retain(|k, _| !GEMINI_THINKING_PARAMS.contains(&k.as_str()));
+        }
         body
     }
 }
@@ -2369,6 +2482,21 @@ mod tests {
     }
 
     #[test]
+    fn a_gemini_2_5_model_gets_a_budget_not_a_level() {
+        let a = GeminiNativeAdapter { manifest: builtin("gemini"), client: shared_http_client() };
+        let mut req = request("gemini-2.5-flash");
+        req.reasoning_effort = Some("xhigh".into());
+        let thinking = a.build_request_body(&req)["generationConfig"]["thinkingConfig"].clone();
+        assert_eq!(thinking, json!({"thinkingBudget": -1, "includeThoughts": true}));
+        req.thinking_budget = Some(2048);
+        let thinking = a.build_request_body(&req)["generationConfig"]["thinkingConfig"].clone();
+        assert_eq!(thinking, json!({"thinkingBudget": 2048, "includeThoughts": true}));
+        (req.reasoning_effort, req.thinking_budget) = (Some("off".into()), None);
+        let thinking = a.build_request_body(&req)["generationConfig"]["thinkingConfig"].clone();
+        assert_eq!(thinking, json!({"thinkingBudget": 0, "includeThoughts": false}));
+    }
+
+    #[test]
     fn anthropic_force_adaptive_uses_adaptive_thinking_for_every_claude() {
         let a = AnthropicNativeAdapter {
             manifest: builtin("anthropic"),
@@ -2400,5 +2528,49 @@ mod tests {
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(body["max_output_tokens"], 4000);
         assert_eq!(body["reasoning"]["effort"], "low");
+    }
+}
+
+#[cfg(test)]
+mod sent_thinking_tests {
+    use super::*;
+
+    fn sent(provider: &str, model: &str, effort: Option<&str>, settings: &[(&str, &str)]) -> (String, String) {
+        let manifest = crate::manifest::builtin_manifests().into_iter().find(|m| m.id == provider).unwrap();
+        let req = CompletionRequest {
+            model: model.into(),
+            reasoning_effort: effort.map(str::to_string),
+            provider_settings: settings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        let sent = sent_thinking(&manifest, &req);
+        (sent.effort.unwrap_or_default(), sent.note)
+    }
+
+    #[test]
+    fn names_the_level_that_is_set_when_another_is_sent() {
+        let responses: &[(&str, &str)] = &[("deepseek_use_responses_api", "1")];
+        for (provider, model, effort, settings, level, note) in [
+            ("gemini", "gemini-4-argon", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),
+            ("gemini", "gemini-4-neon", Some("minimal"), &[][..], "low", ", raised from minimal"),
+            ("gemini", "gemini-4-neon", Some("xhigh"), &[][..], "xhigh", ""),
+            ("gemini", "gemini-4-neon", None, &[][..], "", ""),
+            ("gemini", "gemini-4-neon", Some("off"), &[][..], "low", ", raised from off"),
+            ("vertex", "gemini-3-flash-preview", Some("off"), &[][..], "minimal", ", raised from off"),
+            ("vertex", "gemini-3-pro-image-preview", Some("off"), &[][..], "", ""),
+            ("authgem", "gemini-4-hydrogen", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),
+            ("authgem", "gemini-4-hydrogen", Some("medium"), &[][..], "medium", ""),
+            ("authgrok", "grok-4.5", Some("xhigh"), &[][..], "high", ", lowered from xhigh"),
+            ("authgrok", "grok-4.5", None, &[][..], "low", ", raised from off"),
+            ("authgrok", "grok-4.20-multi-agent-0309", Some("xhigh"), &[][..], "xhigh", ""),
+            ("deepseek", "deepseek-v4-pro", Some("medium"), responses, "low", ", lowered from medium"),
+            ("deepseek", "deepseek-v4-pro", Some("max"), responses, "max", ""),
+            ("openai", "gpt-5.2", Some("xhigh"), &[][..], "xhigh", ""),
+        ] {
+            let got = sent(provider, model, effort, settings);
+            assert_eq!(got, (level.to_string(), note.to_string()), "{provider} {model} {effort:?}");
+        }
+        assert_eq!(effort_change_note("deep", "high"), ", instead of deep");
+        assert_eq!(effort_change_note("off", "none"), "");
     }
 }

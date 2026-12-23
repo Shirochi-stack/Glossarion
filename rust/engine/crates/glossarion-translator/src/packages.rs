@@ -5,10 +5,13 @@
 //! - `app` (Mandatory, locked): the app itself.
 //! - `manga` (Recommended): ONNX Runtime (`manga_deps.rs`) and the models the Manga Options use. It is
 //!   the same background run as the Manga tab's "Download dependencies", so either screen shows it.
-//! - `gpu` (Optional; Recommended when an NVIDIA GPU is found): ONNX Runtime's CUDA build and CUDA
-//!   libtorch (`torch_deps.rs`). Installing it sets the CPU / GPU choice to GPU and replaces `pytorch`.
-//! - `pytorch` (Optional): CPU libtorch and its TorchScript runner (YOLOv8 detectors).
+//! - `pytorch` (Recommended): CPU libtorch and its TorchScript runner (YOLOv8 detectors).
+//! - `gpu` (Recommended, "PyTorch (GPU)"): ONNX Runtime's CUDA build and CUDA libtorch (`torch_deps.rs`), the
+//!   GPU build of `pytorch` ([`variant_of`]): the Packages tab shows the two as one "PyTorch" entry with a
+//!   CPU / GPU choice, CPU chosen by default. Installing it sets the CPU / GPU choice to GPU and replaces `pytorch`.
 //! - `qa_truncation` (Optional): all-MiniLM-L6-v2's ONNX export (`runtime_data.rs`) on ONNX Runtime.
+//! - `ffmpeg` (Optional): ffmpeg and ffprobe (`ffmpeg_deps.rs`), the same download and run as the Optional
+//!   downloads screen's ffmpeg row.
 //! - `huggingface`, `argos`: listed as "Not available here", with the reason (Rust has no port).
 //!
 //! The Python catalog's `local_voice` is left out: Glossarion Rust's local Halgakos voice runs on
@@ -21,7 +24,7 @@
 use crate::compute::{self, Device};
 use crate::manga_deps::{self, download_client, install_running, installer_for, spawn_install, DepItem, InstallProgress};
 use crate::manga_settings::MangaSettings;
-use crate::{runtime_data, torch_deps};
+use crate::{ffmpeg_deps, runtime_data, torch_deps};
 use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -74,16 +77,16 @@ pub const CATALOG: &[PackageDef] = &[
     },
     PackageDef {
         id: "gpu",
-        title: "NVIDIA GPU acceleration",
+        title: "PyTorch (GPU)",
         purpose: "CUDA libtorch and ONNX Runtime GPU, so the manga models run on an NVIDIA card.",
-        group: "optional",
+        group: "recommended",
         not_in_rust: None,
     },
     PackageDef {
         id: "pytorch",
         title: "PyTorch (CPU)",
         purpose: "For the PyTorch (YOLOv8) bubble detectors: libtorch and its TorchScript runner.",
-        group: "optional",
+        group: "recommended",
         not_in_rust: None,
     },
     PackageDef {
@@ -106,6 +109,13 @@ pub const CATALOG: &[PackageDef] = &[
         purpose: "Argos Translate: a fallback translator that works without internet.",
         group: "optional",
         not_in_rust: Some("Glossarion Rust has no Argos Translate."),
+    },
+    PackageDef {
+        id: "ffmpeg",
+        title: "Video subtitles (ffmpeg)",
+        purpose: "Reads video and audio files, adds translated subtitles to them and makes Interactive Images GIFs (ffmpeg and ffprobe).",
+        group: "optional",
+        not_in_rust: None,
     },
 ];
 
@@ -134,11 +144,12 @@ pub fn nvidia_gpu() -> bool {
     compute::gpu_kind() == Some("cuda") && compute::nvidia_gpus().unwrap_or(0) > 0
 }
 
-fn effective_group(p: &PackageDef) -> &'static str {
-    if p.id == "gpu" && nvidia_gpu() {
-        "recommended"
-    } else {
-        p.group
+/// The package this one is another build of (`gpu` of `pytorch`, as `runtime_packages.Package.variant_of`):
+/// shown with it as one entry with a choice, the base package chosen by default.
+pub fn variant_of(id: &str) -> Option<&'static str> {
+    match id {
+        "gpu" => Some("pytorch"),
+        _ => None,
     }
 }
 
@@ -166,8 +177,9 @@ pub struct PackageStatus {
     pub id: String,
     pub title: String,
     pub purpose: String,
-    /// The effective group (`gpu` is "recommended" when an NVIDIA GPU is found).
     pub group: String,
+    /// The package this one is another build of (`gpu`: `pytorch`).
+    pub variant_of: Option<String>,
     pub state: String,
     pub label: String,
     /// Bytes still to download.
@@ -191,6 +203,8 @@ pub struct PackagesStatus {
     /// `[id, title]` in display order.
     pub groups: Vec<(String, String)>,
     pub nvidia_gpu: bool,
+    /// The NVIDIA card's name from the driver, for "NVIDIA GeForce RTX 4090 found" beside the GPU choice.
+    pub gpu_name: Option<String>,
     /// The package whose download is running, if any.
     pub busy: Option<String>,
     pub folder: String,
@@ -204,6 +218,7 @@ fn kind_of(id: &str) -> Option<&'static str> {
         "gpu" => Some("gpu"),
         "pytorch" => Some("libtorch"),
         "qa_truncation" => Some("qa_truncation"),
+        "ffmpeg" => Some(ffmpeg_deps::KIND),
         _ => None,
     }
 }
@@ -293,6 +308,13 @@ fn items_of(data_dir: &Path, settings: &MangaSettings, id: &str) -> Vec<PackageI
             }
             items
         }
+        "ffmpeg" => ffmpeg_deps::current_assets()
+            .into_iter()
+            .map(|a| {
+                let ok = ffmpeg_deps::installed_path_for(data_dir, a).is_some();
+                PackageItem { name: format!("{} {}", a.tool, ffmpeg_deps::FFMPEG_VERSION), installed: ok, size: if ok { 0 } else { a.size } }
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -303,7 +325,7 @@ fn progress_of(data_dir: &Path, id: &str) -> InstallProgress {
 
 /// The package whose download is running for this data folder.
 pub fn busy(data_dir: &Path) -> Option<String> {
-    ["manga", "gpu", "pytorch", "qa_truncation"]
+    ["manga", "gpu", "pytorch", "qa_truncation", "ffmpeg"]
         .into_iter()
         .find(|id| kind_of(id).is_some_and(|k| install_running(data_dir, k)))
         .map(String::from)
@@ -316,7 +338,8 @@ pub fn status(data_dir: &Path, settings: &MangaSettings, id: &str) -> Result<Pac
         id: p.id.into(),
         title: p.title.into(),
         purpose: p.purpose.into(),
-        group: effective_group(p).into(),
+        group: p.group.into(),
+        variant_of: variant_of(p.id).map(String::from),
         state: STATE_MISSING.into(),
         label: String::new(),
         size: 0,
@@ -335,6 +358,7 @@ pub fn status(data_dir: &Path, settings: &MangaSettings, id: &str) -> Result<Pac
         "manga" | "qa_truncation" => manga_deps::current_ort_asset().is_some(),
         "gpu" => gpu_assets().is_some(),
         "pytorch" => cpu_torch().is_some(),
+        "ffmpeg" => ffmpeg_deps::current_asset().is_some(),
         _ => false,
     };
     if p.id == "app" {
@@ -390,6 +414,7 @@ pub fn statuses(data_dir: &Path, settings: &MangaSettings) -> PackagesStatus {
         packages: CATALOG.iter().filter_map(|p| status(data_dir, settings, p.id).ok()).collect(),
         groups: GROUPS.iter().map(|(id, t)| (id.to_string(), t.to_string())).collect(),
         nvidia_gpu: nvidia_gpu(),
+        gpu_name: if nvidia_gpu() { compute::nvidia_gpu_name() } else { None },
         busy: busy(data_dir),
         folder: manga_deps::deps_dir(data_dir).to_string_lossy().into_owned(),
         restart_note: RESTART_NOTE.into(),
@@ -433,6 +458,9 @@ pub fn install(data_dir: &Path, settings: &MangaSettings, id: &str) -> Result<()
         }
         "gpu" => start_gpu_install(data_dir)?,
         "qa_truncation" => start_qa_install(data_dir),
+        "ffmpeg" => {
+            ffmpeg_deps::start_install(data_dir).map_err(|e| e.to_string())?;
+        }
         _ => return Err(ERR_UNKNOWN.replace("{id}", id)),
     }
     Ok(())
@@ -556,6 +584,7 @@ fn removal_paths(data_dir: &Path, settings: &MangaSettings, id: &str) -> Vec<Pat
         },
         "pytorch" => cpu_torch().map(|t| torch_deps::asset_dir(data_dir, t)).into_iter().collect(),
         "qa_truncation" => QA_ASSETS.iter().map(|a| runtime_data::asset_dir(data_dir, a)).collect(),
+        "ffmpeg" => ffmpeg_deps::TOOLS.iter().map(|t| ffmpeg_deps::version_dir(data_dir, t)).collect(),
         _ => Vec::new(),
     }
 }
@@ -689,16 +718,20 @@ mod tests {
     #[test]
     fn the_catalog_matches_the_python_ids_titles_and_groups() {
         let ids: Vec<&str> = CATALOG.iter().map(|p| p.id).collect();
-        assert_eq!(ids, vec!["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos"]);
+        assert_eq!(ids, vec!["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos", "ffmpeg"]);
         let t = |id: &str| get_package(id).unwrap().title;
         assert_eq!(t("app"), "Glossarion");
         assert_eq!(t("manga"), "Manga translation");
-        assert_eq!(t("gpu"), "NVIDIA GPU acceleration");
+        assert_eq!(t("gpu"), "PyTorch (GPU)");
         assert_eq!(t("pytorch"), "PyTorch (CPU)");
         assert_eq!(t("qa_truncation"), "QA truncation check");
+        assert_eq!(t("ffmpeg"), "Video subtitles (ffmpeg)");
         assert_eq!(get_package("manga").unwrap().group, "recommended");
         assert_eq!(get_package("app").unwrap().group, "mandatory");
-        assert!(CATALOG.iter().filter(|p| p.id != "app" && p.id != "manga").all(|p| p.group == "optional"));
+        // PyTorch (CPU) and its GPU build are one Recommended entry; the rest is Optional
+        assert_eq!((get_package("pytorch").unwrap().group, get_package("gpu").unwrap().group), ("recommended", "recommended"));
+        assert_eq!((variant_of("gpu"), variant_of("pytorch")), (Some("pytorch"), None));
+        assert!(CATALOG.iter().filter(|p| !["app", "manga", "gpu", "pytorch"].contains(&p.id)).all(|p| p.group == "optional"));
         assert_eq!(get_package("nope").unwrap_err(), "Unknown package: nope.");
         assert_eq!(GROUPS.iter().map(|g| g.1).collect::<Vec<_>>(), vec!["Mandatory", "Recommended", "Optional"]);
         assert_eq!(state_label(STATE_MISSING), "Not installed");
@@ -744,13 +777,15 @@ mod tests {
             assert_eq!(manga.size_text, format_size(manga.size));
         }
         let gpu = by("gpu");
-        assert_eq!(gpu.group, if nvidia_gpu() { "recommended" } else { "optional" });
+        // an NVIDIA card changes nothing: the GPU build is a choice beside PyTorch (CPU), never the default
+        assert_eq!((gpu.group.as_str(), gpu.variant_of.as_deref()), ("recommended", Some("pytorch")));
+        assert_eq!(by("pytorch").variant_of, None);
         if gpu_assets().is_some() {
             assert_eq!(gpu.items.len(), 2);
             assert!(gpu.size > 1_000_000_000);
         } else {
             assert_eq!(gpu.state, "unavailable");
-            assert_eq!(gpu.reason.as_deref(), Some("NVIDIA GPU acceleration is not available on this system."));
+            assert_eq!(gpu.reason.as_deref(), Some("PyTorch (GPU) is not available on this system."));
         }
         let qa = by("qa_truncation");
         if manga_deps::current_ort_asset().is_some() {
@@ -758,6 +793,34 @@ mod tests {
             assert_eq!(qa.items.len(), 3);
             assert!(qa.size > runtime_data::MINILM_ONNX.size);
         }
+        let ffmpeg = by("ffmpeg");
+        if ffmpeg_deps::current_asset().is_some() {
+            assert_eq!(ffmpeg.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["ffmpeg 6.1.1", "ffprobe 6.1.1"]);
+            assert_eq!((ffmpeg.state.as_str(), ffmpeg.installable, ffmpeg.size), ("missing", true, ffmpeg_deps::status(tmp.path()).size));
+        } else {
+            assert_eq!(ffmpeg.state, "unavailable");
+        }
+    }
+
+    #[test]
+    fn both_programs_make_the_ffmpeg_package_and_remove_takes_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = settings_with(&[]);
+        for (n, a) in ffmpeg_deps::current_assets().into_iter().enumerate() {
+            let dir = ffmpeg_deps::version_dir(tmp.path(), a.tool);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("installed.json"), b"{}").unwrap();
+            std::fs::File::create(dir.join(ffmpeg_deps::binary_name(a.tool, a.os))).unwrap().set_len(a.binary_size).unwrap();
+            let st = status(tmp.path(), &s, "ffmpeg").unwrap();
+            assert_eq!((st.state.as_str(), st.removable), (if n == 0 { "missing" } else { "installed" }, true));
+            assert_eq!(ffmpeg_deps::status(tmp.path()).installed, n == 1);
+        }
+        if ffmpeg_deps::current_asset().is_none() {
+            return;
+        }
+        assert_eq!(remove(tmp.path(), &s, "ffmpeg").unwrap(), RemoveResult { removed: "ffmpeg".into(), restart_required: false });
+        assert!(ffmpeg_deps::ffmpeg_path(tmp.path()).is_none());
+        assert_eq!(status(tmp.path(), &s, "ffmpeg").unwrap().state, "missing");
     }
 
     #[test]
@@ -822,9 +885,9 @@ mod tests {
         let pt = status(tmp.path(), &s, "pytorch").unwrap();
         assert_eq!(pt.state, "installed");
         assert_eq!(pt.included_in.as_deref(), Some("gpu"));
-        assert_eq!(pt.reason.as_deref(), Some("NVIDIA GPU acceleration already includes PyTorch (CPU)."));
+        assert_eq!(pt.reason.as_deref(), Some("PyTorch (GPU) already includes PyTorch (CPU)."));
         assert!(!pt.installable && !pt.removable);
-        assert_eq!(install(tmp.path(), &s, "pytorch").unwrap_err(), "NVIDIA GPU acceleration already includes PyTorch (CPU).");
+        assert_eq!(install(tmp.path(), &s, "pytorch").unwrap_err(), "PyTorch (GPU) already includes PyTorch (CPU).");
         // Remove takes both builds away and turns the CPU / GPU choice back to CPU
         compute::save(tmp.path(), Device::Gpu).unwrap();
         let r = remove(tmp.path(), &s, "gpu").unwrap();

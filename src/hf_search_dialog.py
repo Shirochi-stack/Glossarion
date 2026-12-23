@@ -83,41 +83,74 @@ def kobold_model_for(repo: str, path: str) -> str:
     return model
 
 
+def ask_transcription_gpu(window: Any, gpu: str, size: int) -> str:
+    """"Speed up transcription?": ``gpu`` / ``cpu`` / ``api``, '' when closed. "Don't ask again" keeps the answer in the
+    window's config (the Transcription Keys view and the Subtitles settings change it back)."""
+    from PySide6.QtWidgets import QMessageBox
+
+    import transcription_core
+    from ollama_settings_dialog import _styled_checkbox
+
+    box = QMessageBox(QMessageBox.Question, transcription_core.GPU_TITLE, transcription_core.GPU_TEXT.format(gpu=gpu),
+                      QMessageBox.NoButton, window)
+    buttons = {box.addButton(text, QMessageBox.AcceptRole): answer
+               for answer, text in transcription_core.gpu_answers(size)}
+    close = box.addButton(QMessageBox.Cancel)
+    box.setEscapeButton(close)
+    remember = _styled_checkbox(transcription_core.GPU_REMEMBER)
+    box.setCheckBox(remember)
+    box.exec()
+    answer = buttons.get(box.clickedButton(), "")
+    config = getattr(window, "config", None)
+    if answer and remember.isChecked() and isinstance(config, dict):
+        transcription_core.remember_gpu_answer(config, answer)
+        window.save_config(show_message=False)
+    box.deleteLater()
+    return answer
+
+
 def install_kobold_confirm(window: Any) -> None:
-    """KoboldCpp asks here before any download (``koboldpull.set_confirm``): a Yes / No box over ``window``, shown
-    on the Qt thread even when a translation or read-aloud worker needs the file (the worker waits for the answer)."""
+    """What a worker may ask the user. KoboldCpp asks here before any download (``koboldpull.set_confirm``) and before transcribing with an NVIDIA GPU
+    whose build is missing (``koboldpull.set_gpu_question``): a box over ``window``, shown on the Qt thread even when a
+    translation or read-aloud worker needs the file (the worker waits for the answer)."""
     from PySide6.QtCore import QThread, Signal
     from PySide6.QtWidgets import QMessageBox
 
     import koboldpull
 
     class _Ask(QObject):
-        asked = Signal(str, str, object)
+        """``box(*args)`` on the Qt thread; its answer, ``default`` when it fails."""
+        asked = Signal(object, object)
 
-        def __init__(self):
+        def __init__(self, box: Callable[..., Any], default: Any):
             super().__init__(window)
+            self.box, self.default = box, default
             self.asked.connect(self._show, Qt.QueuedConnection)
 
-        def _box(self, title: str, text: str) -> bool:
-            reply = QMessageBox.question(window, title, text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            return reply == QMessageBox.Yes
-
-        def _show(self, title: str, text: str, reply: dict) -> None:
+        def _show(self, args: tuple, reply: dict) -> None:
             try:
-                reply["yes"] = self._box(title, text)
+                reply["answer"] = self.box(*args)
             finally:
                 reply["done"].set()
 
-        def __call__(self, title: str, text: str) -> bool:
+        def __call__(self, *args: Any) -> Any:
             if QThread.currentThread() is self.thread():
-                return self._box(title, text)
-            reply = {"yes": False, "done": threading.Event()}
-            self.asked.emit(title, text, reply)
+                return self.box(*args)
+            reply = {"answer": self.default, "done": threading.Event()}
+            self.asked.emit(args, reply)
             reply["done"].wait()
-            return bool(reply["yes"])
+            return reply["answer"]
 
-    window._kobold_confirm = _Ask()
+    def download(title: str, text: str) -> bool:
+        return QMessageBox.question(window, title, text, QMessageBox.Yes | QMessageBox.No,
+                                    QMessageBox.No) == QMessageBox.Yes
+
+    window._kobold_confirm = _Ask(download, False)
     koboldpull.set_confirm(window._kobold_confirm)
+    window._kobold_gpu_question = _Ask(lambda gpu, size: ask_transcription_gpu(window, gpu, size), "")
+    koboldpull.set_gpu_question(window._kobold_gpu_question)
+    import video_subtitle_dialogs
+    video_subtitle_dialogs.install(window, _Ask)   # the questions of a run with videos
     try:  # the same question before Glossarion's own browser download (no Chromium-based browser installed)
         import chrome_for_testing
         chrome_for_testing.set_confirm(window._kobold_confirm)

@@ -11,6 +11,12 @@ const GROUP_HINT: Record<string, string> = {
   optional: "- add what you need",
 };
 
+/** The title of the entry that holds a package and its other builds (runtime_packages.CHOICE_TITLES). */
+const CHOICE_TITLES: Record<string, string> = { pytorch: "PyTorch" };
+/** runtime_packages.NONE_CHOICE / NONE_LABEL: the first choice of such an entry, none of its builds. */
+const NONE_CHOICE = "none";
+const NONE_LABEL = "None";
+
 /** Screen 3: Mandatory (locked), Recommended (ticked), Optional, each with its plain line, its size and a running total. */
 export function PackagesScreen({
   api,
@@ -42,7 +48,7 @@ export function PackagesScreen({
       .then((l) => {
         if (!alive) return;
         setList(l);
-        // the defaults: Recommended ticked (GPU too when an NVIDIA card was found); Change packages: what is installed
+        // the defaults: Recommended ticked (PyTorch as CPU); Change packages: what is installed
         if (!defaulted.current) {
           defaulted.current = true;
           onChange(l.packages.filter((p) => !p.locked && p.ticked).map((p) => p.id));
@@ -69,14 +75,27 @@ export function PackagesScreen({
   const grouped = useMemo(() => {
     const out: { id: string; title: string; items: PackageChoice[] }[] = [];
     for (const [id, title] of list?.groups ?? []) {
-      const items = (list?.packages ?? []).filter((p) => p.group === id);
+      // a variant (PyTorch (GPU)) is a choice inside its base package's entry, not a row of its own
+      const all = list?.packages ?? [];
+      const items = all.filter((p) => p.group === id && !(p.variant_of && all.some((b) => b.id === p.variant_of)));
       if (items.length) out.push({ id, title, items });
     }
     return out;
   }, [list]);
 
-  const toggle = (id: string, on: boolean) => onChange(on ? [...wiz.packages, id] : wiz.packages.filter((p) => p !== id));
   const added = new Set((resolution?.ids ?? []).filter((i) => !wiz.packages.includes(i)));
+  const optionsOf = (p: PackageChoice) => [p, ...(list?.packages ?? []).filter((v) => v.variant_of === p.id)];
+  /** The build an entry holds: the ticked one, else the one added because something needs it, else none. */
+  const chosenOf = (p: PackageChoice) => {
+    const opts = optionsOf(p);
+    return opts.find((o) => wiz.packages.includes(o.id)) ?? opts.find((o) => added.has(o.id));
+  };
+  /** A plain package's switch, or a choice entry's radio (`id`: one of its builds, or NONE_CHOICE). */
+  const pick = (p: PackageChoice, id: string) => {
+    const ids = optionsOf(p).map((o) => o.id);
+    const rest = wiz.packages.filter((i) => !ids.includes(i));
+    onChange(id === NONE_CHOICE ? rest : [...rest, id]);
+  };
 
   return (
     <Page
@@ -105,37 +124,79 @@ export function PackagesScreen({
           </h2>
           <ul className="divide-y divide-[var(--hairline)] rounded-[12px] border border-hairline bg-card">
             {g.items.map((p) => {
-              const on = p.locked || wiz.packages.includes(p.id) || added.has(p.id);
-              const frozen = p.locked || added.has(p.id);
+              const opts = optionsOf(p);
+              const isChoice = opts.length > 1;
+              const held = chosenOf(p);
+              const shown = held ?? p;
+              const title = isChoice ? CHOICE_TITLES[p.id] ?? p.title : p.title;
+              const isAdded = opts.some((o) => added.has(o.id)) && !opts.some((o) => wiz.packages.includes(o.id));
+              const on = p.locked || !!held;
+              const frozen = p.locked || isAdded;
+              // a choice entry has its radios instead of the switch, so the row itself is not a switch
+              const rowSwitch = !frozen && !isChoice;
+              // a choice entry on None has no size and no badge; a plain package shows its own
+              const isInstalled = isChoice ? !!held?.installed : shown.installed;
+              const noSize = isInstalled || (isChoice && !held);
+              const gpuNote = isChoice ? opts.find((o) => o.note)?.note : undefined;
               return (
                 <li
                   key={p.id}
-                  className={`flex items-start gap-3.5 px-4 py-3.5 ${frozen ? "" : "cursor-pointer hover:bg-card-hover"}`}
-                  aria-label={p.title}
+                  className={`flex items-start gap-3.5 px-4 py-3.5 ${rowSwitch ? "cursor-pointer hover:bg-card-hover" : ""}`}
+                  aria-label={title}
                   onClick={(e) => {
-                    if (!frozen && !(e.target as HTMLElement).closest("button")) toggle(p.id, !on);
+                    if (rowSwitch && !(e.target as HTMLElement).closest("button, input, label")) pick(p, on ? NONE_CHOICE : p.id);
                   }}
                 >
-                  <div className="pt-0.5">
-                    <Toggle
-                      label={p.title}
-                      checked={on}
-                      disabled={frozen}
-                      onChange={(v) => toggle(p.id, v)}
-                    />
-                  </div>
+                  {isChoice ? (
+                    // keeps the entry's title in line with the other titles (the radios replace the switch)
+                    <div className="invisible pt-0.5" aria-hidden>
+                      <Toggle label="" checked={false} onChange={() => {}} />
+                    </div>
+                  ) : (
+                    <div className="pt-0.5">
+                      <Toggle
+                        label={title}
+                        checked={on}
+                        disabled={frozen}
+                        onChange={(v) => pick(p, v ? p.id : NONE_CHOICE)}
+                      />
+                    </div>
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-baseline gap-2 text-[14px]">
-                      <span className="font-medium">{p.title}</span>
+                      <span className="font-medium">{title}</span>
                       {p.locked && <Lock size={12} className="self-center text-muted" aria-label="Always installed" />}
-                      {p.installed && <span className="text-[11.5px] font-medium text-ok">Installed</span>}
-                      {p.note && <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11px] text-fg">{p.note} found</span>}
-                      {added.has(p.id) && <span className="text-[11.5px] text-muted">added, it is needed</span>}
+                      {isInstalled && <span className="text-[11.5px] font-medium text-ok">Installed</span>}
+                      {!isChoice && p.note && <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11px] text-fg">{p.note} found</span>}
+                      {isAdded && <span className="text-[11.5px] text-muted">added, it is needed</span>}
                     </div>
-                    <p className="mt-0.5 text-[12.5px] leading-snug text-muted">{p.purpose}</p>
+                    <p className="mt-0.5 text-[12.5px] leading-snug text-muted">{shown.purpose}</p>
+                    {isChoice && (
+                      <>
+                        <div role="radiogroup" aria-label={`${title} build`} className="mt-2 flex flex-wrap gap-x-5 gap-y-1.5">
+                          {[{ id: NONE_CHOICE, title: NONE_LABEL }, ...opts].map((o) => (
+                            <label key={o.id} className="flex cursor-pointer items-center gap-2 text-[12.5px] text-fg">
+                              <input
+                                type="radio"
+                                name={`choice-${p.id}`}
+                                value={o.id}
+                                checked={o.id === (held?.id ?? NONE_CHOICE)}
+                                // None cannot be chosen while a ticked package needs this one
+                                disabled={o.id === NONE_CHOICE && isAdded}
+                                onChange={() => pick(p, o.id)}
+                                className="accent-[var(--accent)]"
+                                aria-label={o.title}
+                              />
+                              {o.title}
+                            </label>
+                          ))}
+                        </div>
+                        {gpuNote && <p className="mt-1 text-[11.5px] text-muted">{gpuNote} found</p>}
+                      </>
+                    )}
                   </div>
                   <span className="shrink-0 pt-0.5 text-[13px] font-medium tabular-nums text-fg/85">
-                    {p.approx ? "about " : ""}{p.size_text}
+                    {noSize ? "" : `${shown.approx ? "about " : ""}${shown.size_text}`}
                   </span>
                 </li>
               );

@@ -1413,6 +1413,50 @@
               "visible_rule": null
             },
             {
+              "key": "refinement_enhanced_system_prompt",
+              "label": "Enhanced (html2text) System Prompt",
+              "tooltip": "Text added after the Full, Full + raw, or Failed system prompt when the chapter is refined as Enhanced (html2text) text. Leave blank to send nothing.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "For this request, the input is the translated chapter converted through the Enhanced html2text extraction path, so it may be markdown/plain text with preserved HTML snippets such as images or ruby. Refine that markdown/plain text directly, preserve its structure and any embedded valid HTML snippets, and return only the refined markdown/plain text. Do not wrap it in a full HTML document.",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "models",
+              "subtab": "Multipass & Refinement",
+              "section": "main.run",
+              "group": "Enhanced (html2text) Prompts",
+              "sort_rank": 25,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "refinement_enhanced_user_prefix",
+              "label": "Enhanced (html2text) User Prefix",
+              "tooltip": "Text inserted immediately before the user message when the chapter is refined as Enhanced (html2text) text. Whitespace and line breaks are preserved; leave blank to send nothing.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "Refine only this enhanced extraction markdown/plain text. Return only the refined markdown/plain text.\n\n",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "models",
+              "subtab": "Multipass & Refinement",
+              "section": "main.run",
+              "group": "Enhanced (html2text) Prompts",
+              "sort_rank": 25,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "refinement_failed_system_prompt",
               "label": "Refinement Failed System Prompt",
               "tooltip": "",
@@ -3003,7 +3047,7 @@
           "settings": [
             {
               "key": "glossary_name_check_autofix_level",
-              "label": "Auto-fix Strength",
+              "label": "Auto-fix strength",
               "tooltip": "Which findings Auto-fix replaces (and the review pre-checks). 1 Conservative: one close spelling of a character name. 2 Balanced: also the other entry types in scope. 3 Aggressive: every close spelling found, several per name and short names included.",
               "type": "int",
               "widget": "int",
@@ -3104,8 +3148,8 @@
             },
             {
               "key": "glossary_name_check_workers",
-              "label": "Chapters Checked at Once",
-              "tooltip": "How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary name review, up to this device's cores (they are shared out between the checks, at most 4 each). 0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4. The capitalization heuristic checks one chapter at a time.",
+              "label": "Chapters checked at once",
+              "tooltip": "How many chapters the named-entity model (NER) checks at the same time in the QA scan and in Check glossary names in existing output…, up to this device's cores (they are shared out between the checks, at most 4 each). 0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -3696,8 +3740,8 @@
             },
             {
               "key": "glossary_name_check",
-              "label": "Glossary Name Check After Translation (Experimental)",
-              "tooltip": "After each chapter, finds glossary names the model spelled differently (e.g. Walter Argent for Valter Argent).\nUses the Emergency Glossary Compliance entry types (works without that toggle) and its own minimum length.",
+              "label": "Glossary Name Check with NER After Translation (Experimental)",
+              "tooltip": "After each chapter, finds glossary names the model spelled differently (e.g. Walter Argent for Valter Argent).\nUses the Emergency Glossary Compliance entry types (works without that toggle) and its own minimum length.\nNames in the translation are found with a named-entity recognition model (NER, 104 MB). Turning this on installs what NER needs when it is missing; without NER no names are checked.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -3718,20 +3762,20 @@
             },
             {
               "key": "glossary_name_check_mode",
-              "label": "Glossary Name Check Mode",
-              "tooltip": "Auto-fix replaces one close spelling of a character name; Review first only logs what it finds.",
+              "label": "Glossary name check mode",
+              "tooltip": "Review first (default): nothing is changed. Findings are listed in the log and in glossary_name_check/report.html; fix them with Check glossary names in existing output… (Apply checked).\nAuto-fix: after each chapter, the close spellings Auto-fix strength allows are replaced automatically; anything less certain is only listed.",
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
-              "default": "auto",
+              "default": "review",
               "choices": [
                 [
-                  "auto",
-                  "Auto-fix"
+                  "review",
+                  "Review first (list findings; you fix them)"
                 ],
                 [
-                  "review",
-                  "Review first"
+                  "auto",
+                  "Auto-fix (replaces close spellings automatically, as Auto-fix strength allows)"
                 ]
               ],
               "min": null,
@@ -3771,10 +3815,11 @@
             },
             {
               "key": "glossary_name_check_min_chars",
-              "label": "Name Check Minimum Raw Entry Length",
+              "label": "Name check minimum raw entry length",
               "tooltip": "Glossary names shorter than this are not checked (default 2: a 1-character raw name such as 강 also occurs inside ordinary words; 0 = every length). Names under 3 characters are only reported, never fixed automatically, unless they differ just in spacing or hyphens.",
               "type": "int",
-              "widget": "int",
+              "widget": "slider",
+              "unit": "characters",
               "managed_by": "",
               "default": 2,
               "choices": null,
@@ -3793,7 +3838,7 @@
             },
             {
               "key": "glossary_name_check_match_numbers",
-              "label": "Names Keep Their Numbers",
+              "label": "Names keep their numbers",
               "tooltip": "A spelling with another number, or none, is never taken for a glossary name ('Demon Kings' is not '72 Demon Kings'), and a name whose number is glued to the word before it ('the72 Demon Kings', a missing space) counts as found. Off: numbers are ignored when names are compared.",
               "type": "bool",
               "widget": "bool",
@@ -3815,7 +3860,7 @@
             },
             {
               "key": "glossary_name_check_plural_exclusion",
-              "label": "NER Plural Exclusion",
+              "label": "NER plural exclusion",
               "tooltip": "A glossary name in its plural (or singular) is the same name, word by word: 'Heroes of the Sword' for 'Hero of the Sword', 'Beastmen' for 'Beastman', 'Wolves' for 'Wolf'. Irregular and classical plurals come from a fixed list; the plural counts wherever it is in the chapter, tagged by NER or not. Not for the types 'Skip plural / tense exclusion for' lists (Character and Nicknames by default; 'Luca' is not 'Lucas'). English output only. Off: only an -s / -es / -ies at the end of the whole name counts.",
               "type": "bool",
               "widget": "bool",
@@ -3837,7 +3882,7 @@
             },
             {
               "key": "glossary_name_check_tense_exclusion",
-              "label": "NER Tense Exclusion (Not Recommended)",
+              "label": "NER tense exclusion (not recommended)",
               "tooltip": "Not recommended: a glossary name in another verb form is the same name ('Fallen Angel' / 'Falling Angel', and 'will' + verb inside a title). One word may differ, never into another glossary name, and not for the types 'Skip plural / tense exclusion for' lists. English output only. Two verb forms can be different names, so real drift could be hidden.",
               "type": "bool",
               "widget": "bool",
@@ -4185,7 +4230,7 @@
             },
             {
               "key": "glossary_name_check_inflection_skip_types",
-              "label": "Skip Plural / Tense Exclusion for",
+              "label": "Skip plural / tense exclusion for",
               "tooltip": "Entry types whose names never count in another plural or verb form: personal names, where 'Luca' is not 'Lucas'. Default Character and Nicknames (the gender types but titles); a custom entry type you add is not skipped until you tick it here.",
               "type": "list",
               "widget": "tags",
@@ -4304,28 +4349,6 @@
               "secret": false,
               "lock_rule": null,
               "visible_rule": "extraction:enhanced"
-            },
-            {
-              "key": "glossary_name_check_use_ner",
-              "label": "Use Named Entity Recognition Model (NER)",
-              "tooltip": "Finds the names in each translated chapter with an English named-entity model (person / place / organization; 104 MB, downloaded on first use). Off: a capitalization heuristic finds them.",
-              "type": "bool",
-              "widget": "bool",
-              "managed_by": "",
-              "default": true,
-              "choices": null,
-              "min": null,
-              "max": null,
-              "category": "extraction",
-              "subtab": "Engine & Filtering",
-              "section": "other.processing",
-              "group": "Processing Options",
-              "sort_rank": 100,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
             }
           ]
         },
@@ -4612,9 +4635,10 @@
             {
               "key": "emergency_glossary_compliance_min_chars",
               "label": "Minimum Raw Entry Length",
-              "tooltip": "",
+              "tooltip": "Skips shorter glossary keys during pre-editing; longer matches can still be ambiguous.",
               "type": "int",
-              "widget": "int",
+              "widget": "slider",
+              "unit": "characters",
               "managed_by": "",
               "default": 3,
               "choices": null,
@@ -5214,6 +5238,28 @@
               "subtab": "Images & Vision",
               "section": "other.image",
               "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "gtool_translate_plugin_code",
+              "label": "GTool: Translate Menu Text in Plugin Code",
+              "tooltip": "RPG Maker MV / MZ: also translate the menu and UI words written in the code of the game's plugins (js/plugins/*.js), such as Vocab.js.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "extraction",
+              "subtab": "Images & Vision",
+              "section": "other.image",
+              "group": "Image Translation & Vision API",
               "sort_rank": 100,
               "hidden": false,
               "readonly": "",
@@ -7397,14 +7443,15 @@
             {
               "key": "glossary_gender_noise_threshold",
               "label": "Ignore Rare Gender Flips",
-              "tooltip": "",
+              "tooltip": "Percent (0-100). Default 10: one-off AI misgenders are ignored during glossary compression.",
               "type": "int",
-              "widget": "int",
+              "widget": "slider",
+              "unit": "%",
               "managed_by": "",
               "default": 10,
               "choices": null,
-              "min": null,
-              "max": null,
+              "min": 0,
+              "max": 100,
               "category": "extraction",
               "subtab": "Glossary",
               "section": "glossary.general",
@@ -7955,6 +8002,107 @@
               "choices": null,
               "min": null,
               "max": null,
+              "category": "extraction",
+              "subtab": "Glossary",
+              "section": "glossary.refinement",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "glossary_description_tracker",
+              "label": "Description tracker",
+              "tooltip": "Keeps the descriptions that deduplication, merges and refinement replaced in <book>_description_tracker.json. Refinement gets them as an extra previous_descriptions column, and Interactive Images Generate profile gets them in its context. Uses more tokens.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": false,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "extraction",
+              "subtab": "Glossary",
+              "section": "glossary.refinement",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "glossary_description_tracker_mode",
+              "label": "Description tracker entry types",
+              "tooltip": "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with Include gender field on), All, or Custom.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "characters",
+              "choices": [
+                [
+                  "characters",
+                  "Characters"
+                ],
+                [
+                  "all",
+                  "All"
+                ],
+                [
+                  "custom",
+                  "Custom"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "extraction",
+              "subtab": "Glossary",
+              "section": "glossary.refinement",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "glossary_description_tracker_custom_types",
+              "label": "Custom Description tracker entry types",
+              "tooltip": "The entry types Custom keeps earlier descriptions of.",
+              "type": "list",
+              "widget": "tags",
+              "managed_by": "",
+              "default": [],
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "extraction",
+              "subtab": "Glossary",
+              "section": "glossary.refinement",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "glossary_description_tracker_max",
+              "label": "Max previous descriptions",
+              "tooltip": "How many earlier descriptions of an entry refinement and Interactive Images Generate profile get, newest first kept. -1 = all. Default 3.",
+              "type": "int",
+              "widget": "int",
+              "managed_by": "",
+              "default": 3,
+              "choices": null,
+              "min": -1,
+              "max": 99,
               "category": "extraction",
               "subtab": "Glossary",
               "section": "glossary.refinement",
@@ -9317,8 +9465,8 @@
             },
             {
               "key": "qa_scanner_settings.check_glossary_names",
-              "label": "Check Glossary Names with NER (Experimental)",
-              "tooltip": "Flags chapters where a glossary name from the source chapter was translated with a\ndifferent spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\nNames are found with a named-entity recognition model (NER, 104 MB, downloaded on\nfirst use); \"Use Named Entity Recognition model (NER)\" below turns it off for a\ncapitalization heuristic (builds without ONNX Runtime always use the heuristic).\nThe settings below are the same as the name check's in Other Settings (a change in\neither shows in both). Flagged chapters count as QA failures like other issues.",
+              "label": "Check glossary names with NER (Experimental)",
+              "tooltip": "Flags chapters where a glossary name from the source chapter was translated with a different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\nNames are found with a named-entity recognition model (NER, 104 MB). Turning this on installs what NER needs when it is missing; without NER no names are checked.\nThe settings below are the same as the name check's in Other Settings (a change in either shows in both). Flagged chapters count as QA failures like other issues.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -16994,7 +17142,7 @@
               "type": "str",
               "widget": "str",
               "managed_by": "",
-              "default": "Translate these chapter titles to {target_lang}.\n- For titles with parenthetical text, translate both the main title and the parenthetical content.\n- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n- Preserve the chapter number format exactly as shown.\nReturn ONLY a JSON object with chapter numbers as keys.\nFormat: {\"1\": \"translated title\", \"2\": \"translated title\"}",
+              "default": "Translate these chapter titles to {target_lang}.\n- For titles with parenthetical text, translate both the main title and the parenthetical content.\n- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n- Preserve the chapter number format exactly as shown entirely in {target_lang}.\nReturn ONLY a JSON object with chapter numbers as keys.\nFormat: {\"1\": \"translated title\", \"2\": \"translated title\"}",
               "choices": null,
               "min": null,
               "max": null,
@@ -18843,12 +18991,13 @@
               "label": "Minimum Letters in the Name",
               "tooltip": "",
               "type": "int",
-              "widget": "int",
+              "widget": "slider",
+              "unit": "letters",
               "managed_by": "",
               "default": 3,
               "choices": null,
-              "min": null,
-              "max": null,
+              "min": 0,
+              "max": 10,
               "category": "output",
               "subtab": "Interactive Images",
               "section": "other.meta_data",
@@ -19280,6 +19429,1141 @@
               "secret": false,
               "lock_rule": null,
               "visible_rule": null
+            }
+          ]
+        },
+        {
+          "title": "Subtitles",
+          "settings": [
+            {
+              "key": "video_subtitle_ask_again",
+              "label": "Ask how to translate videos when a run starts",
+              "tooltip": "Off: a video uses the choices below without asking, and what \"Transcribe with\" in Transcription Keys says.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_source",
+              "label": "Translate",
+              "tooltip": "What a video's translation starts from: the subtitles it already has, or its speech.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "ask",
+              "choices": [
+                [
+                  "ask",
+                  "Ask me"
+                ],
+                [
+                  "existing",
+                  "Use the video's subtitles"
+                ],
+                [
+                  "transcribe",
+                  "Transcribe the audio"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_source_language",
+              "label": "Video language",
+              "tooltip": "The language spoken in the video, and the subtitle track to use when it has several.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "auto",
+              "choices": [
+                [
+                  "auto",
+                  "Auto-detect"
+                ],
+                [
+                  "af",
+                  "Afrikaans"
+                ],
+                [
+                  "sq",
+                  "Albanian"
+                ],
+                [
+                  "am",
+                  "Amharic"
+                ],
+                [
+                  "ar",
+                  "Arabic"
+                ],
+                [
+                  "hy",
+                  "Armenian"
+                ],
+                [
+                  "az",
+                  "Azerbaijani"
+                ],
+                [
+                  "eu",
+                  "Basque"
+                ],
+                [
+                  "bn",
+                  "Bengali"
+                ],
+                [
+                  "bs",
+                  "Bosnian"
+                ],
+                [
+                  "bg",
+                  "Bulgarian"
+                ],
+                [
+                  "my",
+                  "Burmese"
+                ],
+                [
+                  "ca",
+                  "Catalan"
+                ],
+                [
+                  "zh",
+                  "Chinese"
+                ],
+                [
+                  "hr",
+                  "Croatian"
+                ],
+                [
+                  "cs",
+                  "Czech"
+                ],
+                [
+                  "da",
+                  "Danish"
+                ],
+                [
+                  "nl",
+                  "Dutch"
+                ],
+                [
+                  "en",
+                  "English"
+                ],
+                [
+                  "et",
+                  "Estonian"
+                ],
+                [
+                  "fil",
+                  "Filipino"
+                ],
+                [
+                  "fi",
+                  "Finnish"
+                ],
+                [
+                  "fr",
+                  "French"
+                ],
+                [
+                  "gl",
+                  "Galician"
+                ],
+                [
+                  "ka",
+                  "Georgian"
+                ],
+                [
+                  "de",
+                  "German"
+                ],
+                [
+                  "el",
+                  "Greek"
+                ],
+                [
+                  "gu",
+                  "Gujarati"
+                ],
+                [
+                  "ha",
+                  "Hausa"
+                ],
+                [
+                  "he",
+                  "Hebrew"
+                ],
+                [
+                  "hi",
+                  "Hindi"
+                ],
+                [
+                  "hu",
+                  "Hungarian"
+                ],
+                [
+                  "is",
+                  "Icelandic"
+                ],
+                [
+                  "id",
+                  "Indonesian"
+                ],
+                [
+                  "ga",
+                  "Irish"
+                ],
+                [
+                  "it",
+                  "Italian"
+                ],
+                [
+                  "ja",
+                  "Japanese"
+                ],
+                [
+                  "kn",
+                  "Kannada"
+                ],
+                [
+                  "kk",
+                  "Kazakh"
+                ],
+                [
+                  "km",
+                  "Khmer"
+                ],
+                [
+                  "ko",
+                  "Korean"
+                ],
+                [
+                  "lo",
+                  "Lao"
+                ],
+                [
+                  "la",
+                  "Latin"
+                ],
+                [
+                  "lv",
+                  "Latvian"
+                ],
+                [
+                  "lt",
+                  "Lithuanian"
+                ],
+                [
+                  "mk",
+                  "Macedonian"
+                ],
+                [
+                  "ms",
+                  "Malay"
+                ],
+                [
+                  "ml",
+                  "Malayalam"
+                ],
+                [
+                  "mr",
+                  "Marathi"
+                ],
+                [
+                  "mn",
+                  "Mongolian"
+                ],
+                [
+                  "ne",
+                  "Nepali"
+                ],
+                [
+                  "no",
+                  "Norwegian"
+                ],
+                [
+                  "fa",
+                  "Persian"
+                ],
+                [
+                  "pl",
+                  "Polish"
+                ],
+                [
+                  "pt",
+                  "Portuguese"
+                ],
+                [
+                  "pa",
+                  "Punjabi"
+                ],
+                [
+                  "ro",
+                  "Romanian"
+                ],
+                [
+                  "ru",
+                  "Russian"
+                ],
+                [
+                  "sr",
+                  "Serbian"
+                ],
+                [
+                  "si",
+                  "Sinhala"
+                ],
+                [
+                  "sk",
+                  "Slovak"
+                ],
+                [
+                  "sl",
+                  "Slovenian"
+                ],
+                [
+                  "es",
+                  "Spanish"
+                ],
+                [
+                  "sw",
+                  "Swahili"
+                ],
+                [
+                  "sv",
+                  "Swedish"
+                ],
+                [
+                  "ta",
+                  "Tamil"
+                ],
+                [
+                  "te",
+                  "Telugu"
+                ],
+                [
+                  "th",
+                  "Thai"
+                ],
+                [
+                  "tr",
+                  "Turkish"
+                ],
+                [
+                  "uk",
+                  "Ukrainian"
+                ],
+                [
+                  "ur",
+                  "Urdu"
+                ],
+                [
+                  "uz",
+                  "Uzbek"
+                ],
+                [
+                  "vi",
+                  "Vietnamese"
+                ],
+                [
+                  "cy",
+                  "Welsh"
+                ],
+                [
+                  "yo",
+                  "Yoruba"
+                ],
+                [
+                  "zu",
+                  "Zulu"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_output_mode",
+              "label": "Output",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "mux",
+              "choices": [
+                [
+                  "mux",
+                  "Video with translated subtitles added (no re-encode)"
+                ],
+                [
+                  "files",
+                  "Subtitle files only"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_output_container",
+              "label": "Output container",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "same",
+              "choices": [
+                [
+                  "same",
+                  "Same as input"
+                ],
+                [
+                  "mkv",
+                  "MKV"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_output_languages",
+              "label": "Translate into",
+              "tooltip": "The languages a video is translated into, in their order.",
+              "type": "list",
+              "widget": "tags",
+              "managed_by": "",
+              "default": [],
+              "choices": [
+                [
+                  "English",
+                  "English"
+                ],
+                [
+                  "Spanish",
+                  "Spanish"
+                ],
+                [
+                  "French",
+                  "French"
+                ],
+                [
+                  "German",
+                  "German"
+                ],
+                [
+                  "Italian",
+                  "Italian"
+                ],
+                [
+                  "Portuguese",
+                  "Portuguese"
+                ],
+                [
+                  "Russian",
+                  "Russian"
+                ],
+                [
+                  "Arabic",
+                  "Arabic"
+                ],
+                [
+                  "Hindi",
+                  "Hindi"
+                ],
+                [
+                  "Bengali",
+                  "Bengali"
+                ],
+                [
+                  "Urdu",
+                  "Urdu"
+                ],
+                [
+                  "Marathi",
+                  "Marathi"
+                ],
+                [
+                  "Punjabi",
+                  "Punjabi"
+                ],
+                [
+                  "Gujarati",
+                  "Gujarati"
+                ],
+                [
+                  "Tamil",
+                  "Tamil"
+                ],
+                [
+                  "Telugu",
+                  "Telugu"
+                ],
+                [
+                  "Kannada",
+                  "Kannada"
+                ],
+                [
+                  "Malayalam",
+                  "Malayalam"
+                ],
+                [
+                  "Nepali",
+                  "Nepali"
+                ],
+                [
+                  "Sinhala",
+                  "Sinhala"
+                ],
+                [
+                  "Chinese",
+                  "Chinese"
+                ],
+                [
+                  "Chinese (Simplified)",
+                  "Chinese (Simplified)"
+                ],
+                [
+                  "Chinese (Traditional)",
+                  "Chinese (Traditional)"
+                ],
+                [
+                  "Japanese",
+                  "Japanese"
+                ],
+                [
+                  "Korean",
+                  "Korean"
+                ],
+                [
+                  "Turkish",
+                  "Turkish"
+                ],
+                [
+                  "Azerbaijani",
+                  "Azerbaijani"
+                ],
+                [
+                  "Kazakh",
+                  "Kazakh"
+                ],
+                [
+                  "Uzbek",
+                  "Uzbek"
+                ],
+                [
+                  "Vietnamese",
+                  "Vietnamese"
+                ],
+                [
+                  "Bahasa Indonesia",
+                  "Bahasa Indonesia"
+                ],
+                [
+                  "Malay",
+                  "Malay"
+                ],
+                [
+                  "Filipino",
+                  "Filipino"
+                ],
+                [
+                  "Thai",
+                  "Thai"
+                ],
+                [
+                  "Burmese",
+                  "Burmese"
+                ],
+                [
+                  "Khmer",
+                  "Khmer"
+                ],
+                [
+                  "Lao",
+                  "Lao"
+                ],
+                [
+                  "Dutch",
+                  "Dutch"
+                ],
+                [
+                  "Polish",
+                  "Polish"
+                ],
+                [
+                  "Ukrainian",
+                  "Ukrainian"
+                ],
+                [
+                  "Persian",
+                  "Persian"
+                ],
+                [
+                  "Hebrew",
+                  "Hebrew"
+                ],
+                [
+                  "Greek",
+                  "Greek"
+                ],
+                [
+                  "Romanian",
+                  "Romanian"
+                ],
+                [
+                  "Swedish",
+                  "Swedish"
+                ],
+                [
+                  "Czech",
+                  "Czech"
+                ],
+                [
+                  "Catalan",
+                  "Catalan"
+                ],
+                [
+                  "Bulgarian",
+                  "Bulgarian"
+                ],
+                [
+                  "Croatian",
+                  "Croatian"
+                ],
+                [
+                  "Serbian",
+                  "Serbian"
+                ],
+                [
+                  "Slovak",
+                  "Slovak"
+                ],
+                [
+                  "Slovenian",
+                  "Slovenian"
+                ],
+                [
+                  "Hungarian",
+                  "Hungarian"
+                ],
+                [
+                  "Danish",
+                  "Danish"
+                ],
+                [
+                  "Finnish",
+                  "Finnish"
+                ],
+                [
+                  "Norwegian",
+                  "Norwegian"
+                ],
+                [
+                  "Swahili",
+                  "Swahili"
+                ],
+                [
+                  "Afrikaans",
+                  "Afrikaans"
+                ],
+                [
+                  "Amharic",
+                  "Amharic"
+                ],
+                [
+                  "Hausa",
+                  "Hausa"
+                ],
+                [
+                  "Yoruba",
+                  "Yoruba"
+                ],
+                [
+                  "Zulu",
+                  "Zulu"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_output_format",
+              "label": "Subtitle format",
+              "tooltip": "The format of the translated subtitles, inside the video and as files.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "same",
+              "choices": [
+                [
+                  "same",
+                  "Same as the subtitles"
+                ],
+                [
+                  "srt",
+                  "SRT"
+                ],
+                [
+                  "ass",
+                  "ASS"
+                ],
+                [
+                  "vtt",
+                  "VTT"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_style",
+              "label": "Style",
+              "tooltip": "Font, colours, outline and position of the translated subtitles, as an ASS style. ASS keeps all of it; SRT and VTT keep a part.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_style_mode",
+              "label": "Subtitle look",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "subtitle_style",
+              "default": "keep",
+              "choices": [
+                [
+                  "keep",
+                  "Keep the subtitles' own look"
+                ],
+                [
+                  "custom",
+                  "Use my style"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_override_styles",
+              "label": "Override styles",
+              "tooltip": "ASS subtitles: every style of the file gets this look. Positions and effects written in the lines stay. Off: ASS subtitles keep their own styles.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "subtitle_style",
+              "default": false,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_subtitle_font_file",
+              "label": "Subtitle font file",
+              "tooltip": "A .ttf, .otf or .ttc file. It is added to MKV videos, so the subtitles look the same on every player.",
+              "type": "path",
+              "widget": "path",
+              "managed_by": "subtitle_style",
+              "default": "",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Subtitles",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_ocr_model",
+              "label": "Read with",
+              "tooltip": "The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one for the language of the subtitles. Vision Keys sends each picture to a vision model: the entries of that key pool, or the main model while the pool is off.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "auto",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_ocr_language",
+              "label": "Subtitle language",
+              "tooltip": "For the automatic model. Auto-detect uses the language the track says, or finds it in the pictures.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "auto",
+              "choices": [
+                [
+                  "auto",
+                  "Auto-detect"
+                ],
+                [
+                  "korean",
+                  "Korean"
+                ],
+                [
+                  "japanese",
+                  "Japanese"
+                ],
+                [
+                  "chinese-simplified",
+                  "Chinese (Simplified)"
+                ],
+                [
+                  "chinese-traditional",
+                  "Chinese (Traditional)"
+                ],
+                [
+                  "english",
+                  "English"
+                ],
+                [
+                  "latin",
+                  "Latin: French, German, Spanish..."
+                ],
+                [
+                  "cyrillic",
+                  "Cyrillic: Russian, Ukrainian..."
+                ],
+                [
+                  "arabic",
+                  "Arabic"
+                ],
+                [
+                  "greek",
+                  "Greek"
+                ],
+                [
+                  "thai",
+                  "Thai"
+                ],
+                [
+                  "devanagari",
+                  "Devanagari: Hindi, Marathi..."
+                ],
+                [
+                  "tamil",
+                  "Tamil"
+                ],
+                [
+                  "telugu",
+                  "Telugu"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": "subtitle_ocr:auto"
+            },
+            {
+              "key": "video_ocr_use_detector",
+              "label": "Find the text lines first",
+              "tooltip": "A small detector (5 MB) finds the lines in each picture. Off: the picture is cut into lines at its empty rows. Used by the models that run on this computer.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": "subtitle_ocr:local"
+            },
+            {
+              "key": "video_ocr_flatten_to_white",
+              "label": "Dark text on white",
+              "tooltip": "Subtitles are mostly white letters on nothing; OCR reads dark letters on white better.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_ocr_skip_pinyin_lines",
+              "label": "Leave out pinyin lines",
+              "tooltip": "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_ocr_skip_romanization_lines",
+              "label": "Leave out romanization lines",
+              "tooltip": "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_ocr_system_prompt",
+              "label": "System prompt (Vision Keys)",
+              "tooltip": "What is sent with each picture, exactly as it is written here.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "Extract only the readable text that is physically present in the image, in natural reading order. The output language and script must match the visible source text exactly. If the visible text is Chinese, output Chinese only except for short visible terms such as HP, LV, names, numbers, symbols, or UI labels. Return only the base source text. Preserve paragraph breaks and intentional textual layout when they affect meaning, but do not reproduce every visual wrap from the image; merge wrapped lines that belong to the same sentence or paragraph. Preserve visible textual styling and marks when possible, including brackets, parentheses, quote marks, emphasis, strikethrough/deleted text, symbols, and emotes/emoticons. For Chinese/Japanese/Korean text with small pronunciation guides above or beside the main characters, OCR only the main/base characters and ignore the pronunciation guides. For pinyin-over-Chinese images, output the Chinese characters only; do not output the pinyin unless the pinyin is standalone text with no matching Chinese base text. Do not translate, summarize, explain, annotate, transliterate, romanize, or add pronunciation guides. Do not output duplicate reading lines such as pinyin, romaji, furigana, Jyutping, or Latin readings when they are attached to the same base text. Never invent filler, examples, schedules, notices, continuation text, or unrelated content that is not visible in the image.",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": "subtitle_ocr:keys"
+            },
+            {
+              "key": "video_ocr_user_prompt",
+              "label": "User prompt (Vision Keys)",
+              "tooltip": "What is sent with each picture, exactly as it is written here.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "OCR this image/chunk. Return only the main/base source text. Keep the original visible language/script. Ignore pinyin/romaji/furigana/Jyutping pronunciation guides attached to base characters. Do not translate or add any unrelated text.",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": "subtitle_ocr:keys"
+            },
+            {
+              "key": "video_ocr_workers",
+              "label": "Pictures at once",
+              "tooltip": "How many pictures are sent at the same time with Vision Keys.",
+              "type": "int",
+              "widget": "int",
+              "managed_by": "",
+              "default": 4,
+              "choices": null,
+              "min": 1,
+              "max": 64,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": "subtitle_ocr:keys"
+            },
+            {
+              "key": "video_ocr_api_delay",
+              "label": "Delay between requests (s)",
+              "tooltip": "",
+              "type": "float",
+              "widget": "float",
+              "managed_by": "",
+              "default": 0.0,
+              "choices": null,
+              "min": 0,
+              "max": null,
+              "category": "output",
+              "subtab": "Subtitles",
+              "section": "other.subtitles",
+              "group": "Picture subtitles (OCR)",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": "subtitle_ocr:keys"
             }
           ]
         }
@@ -20462,6 +21746,98 @@
               "visible_rule": null
             },
             {
+              "key": "use_transcription_keys",
+              "label": "Use Transcription Keys",
+              "tooltip": "",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": false,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "network",
+              "subtab": "Keys & Endpoints",
+              "section": "keys.pools",
+              "group": "Key Pool Toggles & Rotation",
+              "sort_rank": 70,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "video_transcribe_backend",
+              "label": "Transcribe with",
+              "tooltip": "Which entries of Transcription Keys transcribe: the free koboldpull/ ones on this computer, or the API ones.\nAsk me: asked when a video is transcribed.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "ask",
+              "choices": [
+                [
+                  "ask",
+                  "Ask me"
+                ],
+                [
+                  "local",
+                  "On this computer"
+                ],
+                [
+                  "api",
+                  "API keys"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "network",
+              "subtab": "Keys & Endpoints",
+              "section": "keys.pools",
+              "group": "Key Pool Toggles & Rotation",
+              "sort_rank": 70,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "transcription_local_device",
+              "label": "koboldpull/ Transcribes On",
+              "tooltip": "The NVIDIA GPU build of KoboldCpp is several times faster and a larger download.\nAsk me: asked once per run, before the GPU build is downloaded.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "ask",
+              "choices": [
+                [
+                  "ask",
+                  "Ask me"
+                ],
+                [
+                  "gpu",
+                  "NVIDIA GPU"
+                ],
+                [
+                  "cpu",
+                  "CPU"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "network",
+              "subtab": "Keys & Endpoints",
+              "section": "keys.pools",
+              "group": "Key Pool Toggles & Rotation",
+              "sort_rank": 70,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "fallback_keys",
               "label": "Fallback Keys",
               "tooltip": "",
@@ -20596,6 +21972,28 @@
             {
               "key": "tts_keys",
               "label": "TTS Keys",
+              "tooltip": "",
+              "type": "list",
+              "widget": "managed:keys",
+              "managed_by": "keys",
+              "default": [],
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "network",
+              "subtab": "Keys & Endpoints",
+              "section": "keys.pools",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "transcription_keys",
+              "label": "Transcription Keys",
               "tooltip": "",
               "type": "list",
               "widget": "managed:keys",
@@ -22629,5 +24027,5 @@
       "visible_rule": null
     }
   ],
-  "total": 902
+  "total": 924
 }

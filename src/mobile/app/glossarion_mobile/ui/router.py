@@ -77,6 +77,7 @@ KEY_POOLS = (
     "truncation_retry",
     "inpainter",
     "tts",
+    "transcription",
 )
 
 # Value patterns. Everything is anchored; nothing allows '/', '\\', '.', '%' or spaces
@@ -147,7 +148,7 @@ _TOOLS = (
     ("progress/glossary", "Glossary progress", "U5"),
     ("progress/images", "Interactive Images progress", "U10"),
     ("qa", "QA scanner", "U6"),
-    ("glossary-names", "Glossary name mismatches", "U6"),
+    ("glossary-names", "Check Glossary Names", "U6"),
     ("glossary-history", "Glossary diff history", "U10"),
     ("convert", "Compile EPUB / PDF", "U6"),
     ("headers", "Headers & metadata", "U6"),

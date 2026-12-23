@@ -14,6 +14,7 @@
 use crate::catalog::{manifest_asset_name, Manifest, PYSIDE_TARGET};
 use crate::plan::{default_manga_settings, resolve_selection, PackageList};
 use crate::record::{self, InstallRecord};
+use crate::os::{Os, Target};
 use crate::release::{self, Feed, VerifiedAsset};
 use crate::{shortcuts, AppId};
 use anyhow::{anyhow, Result};
@@ -30,13 +31,17 @@ use tokio_util::sync::CancellationToken;
 pub struct Env {
     pub feed: Feed,
     pub tag: Option<String>,
+    /// The system the apps are installed for (its release files, folders and shortcuts)
+    pub target: Target,
     /// Downloaded files wait here (and resume after a cancel): `<base>/.downloads`
     pub work_dir: PathBuf,
     /// Rust: the app's data folder (`%APPDATA%\io.glossarion.rust`, `GLOSSARION_DATA_DIR` replaces it)
     pub rust_data_dir: PathBuf,
     pub desktop_dir: Option<PathBuf>,
+    /// The Start menu folder (Windows) or the application-menu folder (Linux); none on macOS
     pub start_menu_dir: Option<PathBuf>,
-    /// The installer's own exe, copied into the install folder for the Uninstall shortcut
+    /// The installer's own file (`os::running_setup_file`), copied into the install folder for the Uninstall
+    /// entry
     pub self_exe: Option<PathBuf>,
     /// Wait between download retries
     pub retry_delay: Duration,
@@ -45,14 +50,16 @@ pub struct Env {
 
 impl Env {
     pub fn new(feed: Feed, tag: Option<String>, base: &Path) -> Env {
+        let target = Target::current();
         Env {
             feed,
             tag,
+            target,
             work_dir: base.join(".downloads"),
             rust_data_dir: rust_data_dir(),
             desktop_dir: shortcuts::desktop_dir(),
             start_menu_dir: shortcuts::start_menu_dir(),
-            self_exe: std::env::current_exe().ok(),
+            self_exe: crate::os::running_setup_file(target.os),
             retry_delay: Duration::from_secs(2),
             retries: 6,
         }
@@ -137,12 +144,15 @@ pub async fn resolve_from(
     releases: &[glossarion_update::GhRelease],
     app: AppId,
 ) -> Result<Resolved, String> {
-    let rel = release::pick_release(releases, env.tag.as_deref()).ok_or_else(|| match &env.tag {
+    if let Some(why) = release::unavailable_reason(app, env.target) {
+        return Err(why);
+    }
+    let rel = release::pick_release(releases, env.tag.as_deref(), env.target).ok_or_else(|| match &env.tag {
         Some(t) => format!("Release {t} was not found."),
         None => "No Glossarion release was found.".to_string(),
     })?;
-    let asset = release::app_asset(rel, app)
-        .ok_or_else(|| format!("{} {} has no {} download for Windows.", rel.tag_name, "release", app.title()))?;
+    let asset = release::app_asset(rel, app, env.target)
+        .ok_or_else(|| format!("{} {} has no {} download for {}.", rel.tag_name, "release", app.title(), env.target.os.title()))?;
     let app_file = release::resolve_asset(client, &env.feed, rel, &asset.name).await?;
     let manifest_file = if app == AppId::Pyside6 {
         let name = manifest_asset_name(PYSIDE_TARGET);
@@ -236,16 +246,30 @@ fn friendly_io(err: String) -> String {
     }
 }
 
-/// The app's exe in the install folder: the top-level `.exe` that looks like Glossarion's.
-pub fn find_app_exe(folder: &Path, app: AppId) -> Option<String> {
+/// Whether a top-level entry of an install folder is the app on `os` (by name only, so it is checked on any
+/// system): Windows a `.exe`, macOS a `.app` folder, Linux an `.AppImage` or an extension-less Glossarion
+/// binary (the Flet build's `glossarion`). Setup's own copy and uninstallers never count.
+pub fn is_app_entry(name: &str, is_dir: bool, os: Os) -> bool {
+    let l = name.to_ascii_lowercase();
+    if l.starts_with("unins") || l.starts_with("uninstall") || l.starts_with("glossarion_setup") {
+        return false;
+    }
+    match os {
+        Os::Windows => !is_dir && l.ends_with(".exe"),
+        Os::Macos => is_dir && l.ends_with(".app"),
+        Os::Linux => !is_dir && (l.ends_with(".appimage") || (!l.contains('.') && l.contains("glossarion"))),
+    }
+}
+
+/// The app in the install folder ([`is_app_entry`]), relative to it; Glossarion's own name first.
+pub fn find_app_exe(folder: &Path, app: AppId, os: Os) -> Option<String> {
     let mut exes: Vec<String> = std::fs::read_dir(folder)
         .ok()?
         .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| {
-            let l = n.to_ascii_lowercase();
-            l.ends_with(".exe") && !l.starts_with("unins") && l != record::SETUP_COPY.to_ascii_lowercase() && !l.starts_with("uninstall")
+        .filter_map(|e| {
+            let t = e.file_type().ok()?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            is_app_entry(&name, t.is_dir(), os).then_some(name)
         })
         .collect();
     exes.sort();
@@ -253,17 +277,81 @@ pub fn find_app_exe(folder: &Path, app: AppId) -> Option<String> {
         AppId::Rust => "glossarion-rust",
         _ => "glossarion",
     };
-    exes.iter().find(|n| n.to_ascii_lowercase().starts_with(want)).or_else(|| exes.first()).cloned()
+    exes.iter()
+        .find(|n| n.to_ascii_lowercase().starts_with(want))
+        .or_else(|| exes.iter().find(|n| n.to_ascii_lowercase().contains("glossarion")))
+        .or_else(|| exes.first())
+        .cloned()
 }
 
 /// The installed app's exe, relative to the folder. The record's name, unless that file is gone: the PySide6
 /// app updates itself from the Update Manager and its exe name carries the version, so the file found in the
-/// folder is the real one.
-pub fn installed_exe(folder: &Path, app: AppId, recorded: &str) -> String {
-    if folder.join(recorded).is_file() {
+/// folder is the real one. (On macOS the "exe" is the `.app` folder.)
+pub fn installed_exe(folder: &Path, app: AppId, recorded: &str, os: Os) -> String {
+    if !recorded.is_empty() && folder.join(recorded).exists() {
         return recorded.to_string();
     }
-    find_app_exe(folder, app).unwrap_or_else(|| recorded.to_string())
+    find_app_exe(folder, app, os).unwrap_or_else(|| recorded.to_string())
+}
+
+/// macOS: copy the `.app` out of a verified dmg into `folder` (`hdiutil attach` read-only, `ditto`,
+/// `hdiutil detach`), replacing an earlier copy of the same name. Setup checked the dmg's size and SHA-256
+/// itself, so the quarantine flag is removed from the dmg and from the copied app (and from nothing else):
+/// the apps are not notarized, and Gatekeeper would otherwise refuse to open them. Returns the `.app` name.
+#[cfg(target_os = "macos")]
+fn install_dmg(dmg: &Path, folder: &Path) -> Result<String, String> {
+    use std::process::Command;
+    let _ = Command::new("xattr").args(["-d", "com.apple.quarantine"]).arg(dmg).output();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mnt = std::env::temp_dir().join(format!("glossarion-setup-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&mnt).map_err(|e| e.to_string())?;
+    let out = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+        .arg(&mnt)
+        .arg(dmg)
+        .output()
+        .map_err(|e| format!("Could not start hdiutil: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir(&mnt);
+        return Err(format!("Could not open the disk image: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let copied = (|| {
+        let mut apps: Vec<String> = std::fs::read_dir(&mnt)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| is_app_entry(n, true, Os::Macos))
+            .collect();
+        apps.sort();
+        let name = apps
+            .iter()
+            .find(|n| n.to_ascii_lowercase().contains("glossarion"))
+            .or_else(|| apps.first())
+            .cloned()
+            .ok_or("The disk image has no app in it.")?;
+        let dest = folder.join(&name);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).map_err(|e| friendly_io(format!("{}: {e}", dest.display())))?;
+        }
+        let out = Command::new("ditto").arg(mnt.join(&name)).arg(&dest).output().map_err(|e| format!("Could not start ditto: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Could not copy {name}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let _ = Command::new("xattr").args(["-dr", "com.apple.quarantine"]).arg(&dest).output();
+        Ok(name)
+    })();
+    let detached = Command::new("hdiutil").arg("detach").arg(&mnt).output().map(|o| o.status.success()).unwrap_or(false);
+    if !detached {
+        let _ = Command::new("hdiutil").args(["detach", "-force"]).arg(&mnt).output();
+    }
+    let _ = std::fs::remove_dir(&mnt);
+    copied
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_dmg(_dmg: &Path, _folder: &Path) -> Result<String, String> {
+    Err("A macOS disk image (.dmg) can only be installed on macOS.".into())
 }
 
 struct Steps {
@@ -361,8 +449,22 @@ async fn run_install_inner(env: &Env, req: &InstallRequest, report: Reporter, ca
         });
     }
 
-    // 2. extract
-    if !req.packages_only {
+    // 2. extract (a zip) or copy the app out of the disk image (a macOS dmg)
+    let os = env.target.os;
+    let is_dmg = resolved.app_file.name.to_ascii_lowercase().ends_with(".dmg");
+    if !req.packages_only && is_dmg {
+        steps.next();
+        std::fs::create_dir_all(&req.folder).map_err(|e| friendly_io(e.to_string()))?;
+        steps.emit("extract", "Copying the app", |p| p.note = "Opening the disk image".into());
+        let (dmg, folder2) = (zip.clone(), req.folder.clone());
+        tokio::task::spawn_blocking(move || install_dmg(&dmg, &folder2))
+            .await
+            .map_err(|e| format!("Copying stopped: {e}"))??;
+        steps.emit("extract", "Copying the app", |p| {
+            p.done = 1;
+            p.total = 1;
+        });
+    } else if !req.packages_only {
         steps.next();
         std::fs::create_dir_all(&req.folder).map_err(|e| friendly_io(e.to_string()))?;
         let (zip2, folder2) = (zip.clone(), req.folder.clone());
@@ -398,10 +500,21 @@ async fn run_install_inner(env: &Env, req: &InstallRequest, report: Reporter, ca
             .map_err(friendly_io)?;
     }
     let exe_rel = match (&existing, req.packages_only) {
-        (Some(rec), true) => installed_exe(&req.folder, rec.app, &rec.exe),
-        _ => find_app_exe(&req.folder, req.app).ok_or("The download has no Glossarion program in it.")?,
+        (Some(rec), true) => installed_exe(&req.folder, rec.app, &rec.exe, os),
+        _ => find_app_exe(&req.folder, req.app, os).ok_or("The download has no Glossarion program in it.")?,
     };
     let exe = req.folder.join(&exe_rel);
+    // Linux: the app must be executable (the zips keep the mode; an AppImage placed by hand may not)
+    #[cfg(unix)]
+    if os == Os::Linux && exe.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&exe) {
+            let mode = meta.permissions().mode();
+            if mode & 0o111 != 0o111 {
+                let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(mode | 0o755));
+            }
+        }
+    }
 
     // 3. packages: the ticked ones go in; in Change packages, the unticked ones that were installed go out
     let mut installed_packages: Vec<String> = Vec::new();
@@ -451,42 +564,51 @@ async fn run_install_inner(env: &Env, req: &InstallRequest, report: Reporter, ca
     }
 
     // 4. shortcuts and the Uninstall copy (Change packages keeps the ones it made)
+    // (macOS: none; the app is in the user's Applications folder)
     let mut made: Vec<String> = Vec::new();
-    let setup_copy = req.folder.join(record::SETUP_COPY);
+    let setup_copy = crate::os::setup_copy_name(os).map(|n| req.folder.join(n));
     let mut have_copy = false;
+    let mut icon: Option<PathBuf> = None;
     if req.packages_only {
         made = existing.as_ref().map(|r| r.shortcuts.clone()).unwrap_or_default();
     } else {
         steps.next();
         steps.emit("shortcuts", "Making shortcuts", |_| {});
-        have_copy = match &env.self_exe {
-            Some(me) if me.is_file() => std::fs::copy(me, &setup_copy).is_ok(),
+        have_copy = match (&env.self_exe, &setup_copy) {
+            (Some(me), Some(copy)) if me.is_file() => std::fs::copy(me, copy).is_ok(),
             _ => false,
         };
-    }
-    let app_name = format!("Glossarion ({})", req.app.title());
-    if req.desktop_shortcut && !req.packages_only {
-        if let Some(dir) = &env.desktop_dir {
-            let lnk = dir.join(format!("{app_name}.lnk"));
-            match shortcuts::create_shortcut(&lnk, &exe, "", &req.folder, "Glossarion") {
-                Ok(()) => made.push(lnk.display().to_string()),
-                Err(e) => warnings.push(e),
-            }
+        if os == Os::Linux {
+            let path = req.folder.join(shortcuts::LINUX_ICON_NAME);
+            icon = std::fs::write(&path, shortcuts::LINUX_ICON).is_ok().then_some(path);
         }
     }
-    if req.start_menu_shortcut && !req.packages_only {
-        if let Some(dir) = &env.start_menu_dir {
-            let lnk = dir.join(format!("{app_name}.lnk"));
-            match shortcuts::create_shortcut(&lnk, &exe, "", &req.folder, "Glossarion") {
-                Ok(()) => made.push(lnk.display().to_string()),
-                Err(e) => warnings.push(e),
+    let app_name = format!("Glossarion ({})", req.app.title());
+    let mut make = |dir: &Path, uninstall: bool| {
+        let file = shortcuts::shortcut_path(dir, os, req.app, uninstall);
+        let (target, args, name, description) = if uninstall {
+            let copy = setup_copy.as_deref().expect("an Uninstall entry needs the Setup copy");
+            (copy, vec!["--uninstall".to_string(), req.folder.display().to_string()], format!("Uninstall {app_name}"), "Uninstall Glossarion")
+        } else {
+            (exe.as_path(), Vec::new(), app_name.clone(), "Glossarion")
+        };
+        let s = shortcuts::Shortcut { os, file: &file, target, args: &args, work_dir: &req.folder, name: &name, description, icon: icon.as_deref() };
+        match shortcuts::create(&s) {
+            Ok(()) => made.push(file.display().to_string()),
+            Err(e) => warnings.push(e),
+        }
+    };
+    if os != Os::Macos && !req.packages_only {
+        if req.desktop_shortcut {
+            if let Some(dir) = &env.desktop_dir {
+                make(dir, false);
             }
-            if have_copy {
-                let un = dir.join(format!("Uninstall {app_name}.lnk"));
-                let args = format!("--uninstall \"{}\"", req.folder.display());
-                match shortcuts::create_shortcut(&un, &setup_copy, &args, &req.folder, "Uninstall Glossarion") {
-                    Ok(()) => made.push(un.display().to_string()),
-                    Err(e) => warnings.push(e),
+        }
+        if req.start_menu_shortcut {
+            if let Some(dir) = &env.start_menu_dir {
+                make(dir, false);
+                if have_copy {
+                    make(dir, true);
                 }
             }
         }

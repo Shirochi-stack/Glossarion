@@ -29,6 +29,8 @@ from typing import Any, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.services.library import game_folder_of
+from glossarion_mobile.services.workspace_sync import is_video_folder
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
 from glossarion_mobile.ui.components.skeleton import Skeleton
@@ -129,6 +131,8 @@ def progress_strip_text(book: Mapping[str, Any], model: Any = None) -> Optional[
     ``_update_progress_strip`` over the loaded chapters); without a model, the card's scanned counts."""
     if not book.get("is_in_progress") or book.get("translation_state") == "completed":
         return None
+    if game_folder_of(str(book.get("output_folder") or "")):
+        return None  # an RPG Maker game: its files are counted by the At a glance chips, not by output pages
     if model is not None:
         try:
             text = model.progress_strip_text()
@@ -294,6 +298,7 @@ class OverviewTab:
         self.raw_only = opens_raw_only(book, details.get("chapters_info"))
         self.read_button.content = OPEN_READER
         elsewhere = opens_in_another_app(book)  # the card menus' rule: no Reader for it, ↗ Share instead
+        self.read_button.visible = not is_video_folder(pm.book_workspace(service, book))  # a video has no text to read
         self.read_button.disabled = elsewhere
         self.read_button.tooltip = OPENS_ELSEWHERE_REASON if elsewhere else None
         self._render_continue()

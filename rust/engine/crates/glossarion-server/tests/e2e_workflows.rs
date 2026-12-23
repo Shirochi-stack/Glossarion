@@ -1809,3 +1809,302 @@ async fn config_import_decrypts_glossarion_enc_keys_with_its_key_file() {
 
     server_task.abort();
 }
+
+/// An RPG Maker game: Game.exe is opened as a book, the Progress Manager lists every data file with
+/// text and the chunks of a long one, a failed request marks its chunk and file, the next run sends
+/// only what is missing, and resetting a chunk or a file sends exactly its strings again.
+#[tokio::test]
+async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("My Game v1.0");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(root.join("Game.exe"), b"MZ").unwrap();
+    let write = |name: &str, v: Value| std::fs::write(data.join(name), v.to_string()).unwrap();
+    write("Actors.json", json!([null, { "id": 1, "name": "勇者" }]));
+    write("Items.json", json!([null]));
+    let line = |i: usize| format!("第{i}話、{}", "王都の長い物語。".repeat(24));
+    // one dialogue box a line (consecutive 401 lines are one box, one string)
+    let list: Vec<Value> = (0..12)
+        .flat_map(|i| {
+            [json!({ "code": 101, "indent": 0, "parameters": ["", 0, 0, 2] }), json!({ "code": 401, "indent": 0, "parameters": [line(i)] })]
+        })
+        .collect();
+    write("Map001.json", json!({ "displayName": "", "events": [null, { "id": 1, "pages": [{ "list": list }] }] }));
+
+    // dialogue a plugin reads from its own folder
+    std::fs::create_dir_all(root.join("scenario")).unwrap();
+    let story = json!({ "序章_01": [{ "code": 401, "indent": 0, "parameters": ["昔の話。"] }] });
+    std::fs::write(root.join("scenario/Scenario.json"), story.to_string()).unwrap();
+
+    // every numbered entry gets a translation; the requests with line 11 fail while `broken` is on
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail = broken.clone();
+    let handler: MockHandler = Arc::new(move |call, _idx| {
+        if fail.load(std::sync::atomic::Ordering::SeqCst) && call.user_prompt.contains("第11話") {
+            return (StatusCode::BAD_REQUEST, vec![], json!({ "error": { "message": "invalid request" } }).to_string(), false);
+        }
+        let reply: Vec<String> = call
+            .user_prompt
+            .lines()
+            .filter_map(|l| l.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(n, _)| format!("[{n}] Line {n}")))
+            .collect();
+        (StatusCode::OK, vec![], json_chat_reply(&reply.join("\n")), false)
+    });
+    let (mock_url, calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-rpg".to_string();
+    let (addr, server_task) =
+        start_server(&tmp.path().join("app"), "127.0.0.1:0".parse().unwrap(), token.clone()).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1", "delay": 0, "api_key": "sk-rpg", "max_output_tokens": 1700,
+            "compression_factor": 3.0, "enable_streaming": false, "max_retries": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let exe = root.join("Game.exe").to_string_lossy().into_owned();
+    let post = |path: &str, body: Value| {
+        let req = client.post(format!("{base}{path}")).bearer_auth(&token).json(&body);
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let progress = || {
+        let req = client.get(format!("{base}/api/progress")).query(&[("folder", exe.as_str())]).bearer_auth(&token);
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let translate = || async {
+        let job = post("/api/jobs", json!({ "kind": "translate", "inputs": [exe], "params": {} })).await;
+        let done = wait_for_job_state(&client, &base, &token, job["id"].as_str().unwrap(), &["done", "failed"]).await;
+        assert_eq!(done["state"], "done", "{done}");
+    };
+    let statuses = |rows: &Value| -> Vec<String> {
+        rows.as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap().to_string()).collect()
+    };
+
+    // opened: every file with text, not translated yet, no metadata.json row
+    let imported = post("/api/library/import", json!({ "paths": [exe] })).await;
+    assert_eq!(imported["selected_path"], exe.as_str(), "{imported}");
+    let view = progress().await;
+    assert_eq!(view["game"], true);
+    let keys: Vec<&str> = view["chapters"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["Actors.json", "Map001.json", "scenario/Scenario.json"]);
+    assert_eq!(statuses(&view["chapters"]), ["pending", "pending", "pending"]);
+    assert_eq!((view["summary"]["total"].as_u64(), view["summary"]["pending"].as_u64()), (Some(3), Some(3)));
+    assert!(view["chapters"][0].get("chunk_rows").is_none());
+    let chunks = view["chapters"][1]["chunk_rows"].as_array().unwrap().len();
+    assert!(chunks >= 3, "{view}");
+
+    // the first run: the last chunk fails, and the file with it
+    translate().await;
+    let view = progress().await;
+    assert_eq!(statuses(&view["chapters"]), ["completed", "failed", "completed"]);
+    assert_eq!((view["summary"]["completed"].as_u64(), view["summary"]["failed"].as_u64()), (Some(2), Some(1)));
+    let rows = statuses(&view["chapters"][1]["chunk_rows"]);
+    assert!(rows[..chunks - 1].iter().all(|s| s == "completed"), "{rows:?}");
+    assert_eq!(rows[chunks - 1], "failed");
+
+    // the second run sends the failed chunk only; the other rows keep the model that translated them
+    let set_config = |body: Value| {
+        let req = client.patch(format!("{base}/api/config")).bearer_auth(&token).json(&body);
+        async move { assert!(req.send().await.unwrap().status().is_success()) }
+    };
+    let models = |rows: &Value| -> Vec<String> {
+        rows.as_array().unwrap().iter().map(|r| r["model"].as_str().unwrap().to_string()).collect()
+    };
+    set_config(json!({ "model": "mockllm/test-2" })).await;
+    broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    calls.lock().unwrap().clear();
+    translate().await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let view = progress().await;
+    assert_eq!(statuses(&view["chapters"]), ["completed", "completed", "completed"]);
+    let mut expected = vec!["mockllm/test-1"; chunks - 1];
+    expected.push("mockllm/test-2");
+    assert_eq!(models(&view["chapters"][1]["chunk_rows"]), expected);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("translated_data/Map001.json")).unwrap()).unwrap();
+    let texts: Vec<&str> = saved["events"][1]["pages"][0]["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["code"] == 401)
+        .map(|c| c["parameters"][0].as_str().unwrap())
+        .collect();
+    assert_eq!(texts.len(), 12);
+    assert!(texts.iter().all(|t| t.starts_with("Line ")), "{texts:?}");
+    let story: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("translated_data/scenario/Scenario.json")).unwrap()).unwrap();
+    assert_eq!(story["序章_01"][0]["parameters"][0], "Line 1");
+
+    // Retranslate Selected on chunk 2: only its strings go out again
+    calls.lock().unwrap().clear();
+    let reset = post("/api/progress/reset", json!({ "folder": exe, "keys": ["Map001.json::chunk_2"], "delete_files": true })).await;
+    assert_eq!(reset["reset"], 1);
+    assert_eq!(statuses(&reset["chapters"]), ["completed", "pending", "completed"]);
+    assert_eq!(statuses(&reset["chapters"][1]["chunk_rows"])[..3], ["completed", "pending", "completed"]);
+    translate().await;
+    {
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].user_prompt.contains("第0話") && !sent[0].user_prompt.contains("第11話"));
+    }
+
+    // ... and on the file: all of it, its translated file removed first
+    calls.lock().unwrap().clear();
+    let reset = post("/api/progress/reset", json!({ "folder": exe, "keys": ["Map001.json"], "delete_files": true })).await;
+    assert_eq!(reset["deleted_files"], 1);
+    assert_eq!(statuses(&reset["chapters"][1]["chunk_rows"]), vec!["pending"; chunks]);
+    translate().await;
+    assert_eq!(calls.lock().unwrap().len(), chunks);
+    assert_eq!(statuses(&progress().await["chapters"]), ["completed", "completed", "completed"]);
+
+    // a chunk reset after the Output Token Limit changed: the file is split anew, still only that
+    // chunk's strings go out
+    calls.lock().unwrap().clear();
+    let lines_of = |prompt: &str| -> Vec<usize> { (0..12).filter(|i| prompt.contains(&format!("第{i}話、"))).collect() };
+    set_config(json!({ "max_output_tokens": 3200 })).await;
+    let reset = post("/api/progress/reset", json!({ "folder": exe, "keys": ["Map001.json::chunk_1"], "delete_files": true })).await;
+    let new_rows = statuses(&reset["chapters"][1]["chunk_rows"]);
+    assert!(new_rows.len() > 1 && new_rows.len() < chunks, "{reset}");
+    assert_eq!((new_rows[0].as_str(), new_rows.last().unwrap().as_str()), ("pending", "completed"));
+    translate().await;
+    {
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let lines = lines_of(&sent[0].user_prompt);
+        assert!(!lines.is_empty() && lines.len() < 12 / new_rows.len(), "{lines:?}");
+        assert_eq!(lines, (0..lines.len()).collect::<Vec<_>>());
+    }
+    assert_eq!(statuses(&progress().await["chapters"]), ["completed", "completed", "completed"]);
+
+    // the card counts the files
+    let library: Value =
+        client.get(format!("{base}/api/library")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    let card = &library["books"][0];
+    assert_eq!((card["title"].as_str(), card["total_chapters"].as_i64()), (Some("My Game v1.0"), Some(3)));
+    assert_eq!(card["completed_chapters"], 3);
+
+    server_task.abort();
+    mock_task.abort();
+}
+
+/// Runs "Extract Glossary" and then the refinement on a book of three chapters whose answers repeat names;
+/// returns the glossary's names after each and the deduplications the diff history has.
+async fn extract_and_refine(settings: Value) -> (Vec<Vec<[String; 3]>>, Vec<String>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|call, _idx| {
+        let row = |rows: &str| format!("type,raw_name,translated_name,gender\n{rows}\n");
+        let reply = if call.user_prompt.contains("第一城") {
+            row("character,岳临渊,Yue Linyuan,\nterm,青铜古镜,Bronze Mirror,")
+        } else if call.user_prompt.contains("第二城") {
+            row("character,岳临渊,Yue Linyuan,male")
+        } else if call.user_prompt.contains("第三城") {
+            row("term,古铜宝鉴,Bronze Mirror,\nterm,寒霜剑,Frost Sword,")
+        } else {
+            row("character,岳临渊,Yue Linyuan,male\ncharacter,岳临渊大侠,Yue Linyuan,male\nterm,青铜古镜,Old Mirror,\nterm,寒霜剑,Frost Sword,")
+        };
+        (StatusCode::OK, vec![], json_chat_reply(&reply), false)
+    });
+    let (mock_url, _calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-dedup".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone()).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+    let mut config = json!({
+        "model": "mockllm/test-1", "delay": 0, "api_key": "sk-dedup", "auto_glossary_mode": "balanced",
+        "enable_streaming": false, "multipass_mode": false, "glossary_diff_tracking": true, "glossary_request_merge_count": 1,
+    });
+    config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+    client.patch(format!("{base}/api/config")).bearer_auth(&token).json(&config).send().await.unwrap();
+
+    let body = "<p>岳临渊手持寒霜剑与青铜古镜,走进城门。古铜宝鉴在月光下闪着微光。</p>";
+    let chapters: Vec<String> = ["第一城", "第二城", "第三城"].iter().map(|c| format!("<p>{c}</p>{body}")).collect();
+    let epub = build_sample_epub(
+        tmp.path(),
+        "repeats.epub",
+        vec![("Ch1", &chapters[0]), ("Ch2", &chapters[1]), ("Ch3", &chapters[2])],
+    );
+    let import = json!({ "paths": [epub.to_string_lossy()] });
+    client.post(format!("{base}/api/library/import")).bearer_auth(&token).json(&import).send().await.unwrap();
+    let get = |path: &'static str| client.get(format!("{base}{path}")).bearer_auth(&token);
+    let library: Value = get("/api/library").send().await.unwrap().json().await.unwrap();
+    let folder = PathBuf::from(library["books"][0]["output_folder"].as_str().unwrap());
+    let book = library["books"][0]["id"].as_str().unwrap().to_string();
+
+    let mut names = Vec::new();
+    for params in [json!({"action": "extract"}), json!({"action": "refine", "enable_refinement": true})] {
+        let job = json!({ "kind": "glossary", "inputs": [epub.to_string_lossy()], "params": params });
+        let job: Value =
+            client.post(format!("{base}/api/jobs")).bearer_auth(&token).json(&job).send().await.unwrap().json().await.unwrap();
+        let ended = wait_for_job_state(&client, &base, &token, job["id"].as_str().unwrap(), &["done", "failed"]).await;
+        assert_eq!(ended["state"], "done");
+        let glossary: Value =
+            get("/api/glossary").query(&[("book", &book)]).send().await.unwrap().json().await.unwrap();
+        names.push(
+            glossary["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| ["source", "translation", "gender"].map(|k| r[k].as_str().unwrap_or("").to_string()))
+                .collect(),
+        );
+    }
+    let mut passes: Vec<_> = glossarion_core::glossary_history::versions(&folder.join("glossary.csv"))
+        .into_iter()
+        .filter(|v| v.kind == "dedup")
+        .collect();
+    passes.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.id.cmp(&b.id)));
+    let passes = passes.into_iter().map(|v| format!("{} {}->{}", v.context, v.entries_before.unwrap_or(0), v.entries)).collect();
+    server_task.abort();
+    mock_task.abort();
+    (names, passes)
+}
+
+/// PySide6 deduplicates the glossary after every batch (Minimal: once, at the end), and in the refinement
+/// every entry type and then the whole glossary.
+#[tokio::test]
+async fn repeated_names_are_deduplicated_where_pyside6_does_it() {
+    let extracted = [["岳临渊", "Yue Linyuan", "male"], ["青铜古镜", "Bronze Mirror", ""], ["寒霜剑", "Frost Sword", ""]];
+    // the parallel requests of one batch are stored as they arrive; both orders give these rows
+    let (names, passes) =
+        extract_and_refine(json!({"batch_translation": true, "batch_size": 2, "glossary_batch_size": 2})).await;
+    assert_eq!(names[0], extracted);
+    assert_eq!(names[1], [["岳临渊", "Yue Linyuan", "male"], ["青铜古镜", "Old Mirror", ""], ["寒霜剑", "Frost Sword", ""]]);
+    assert_eq!(
+        passes,
+        [
+            "Glossary extraction – batch 1/2 dedup (2 chapters, parallel requests) 3->2",
+            "Glossary extraction – batch 2/2 dedup (1 chapter, parallel requests) 4->3",
+            "Glossary refinement – character entries dedup (1 chunk(s) of 1 entries) 2->1",
+            "Glossary refinement – term entries dedup (1 chunk(s) of 2 entries) 2->2",
+            "Glossary refinement – final merge dedup (character, term) 3->3",
+        ]
+    );
+    let (names, passes) = extract_and_refine(json!({"batch_translation": false})).await;
+    assert_eq!(names[0], extracted);
+    assert_eq!(
+        passes[..3],
+        [
+            "Glossary extraction – chapter 1 dedup (sequential) 2->2",
+            "Glossary extraction – chapter 2 dedup (sequential) 3->2",
+            "Glossary extraction – chapter 3 dedup (sequential) 4->3",
+        ]
+    );
+    let (names, passes) = extract_and_refine(json!({"auto_glossary_mode": "minimal"})).await;
+    assert_eq!(names[0].len(), 2);
+    assert_eq!(
+        passes[..2],
+        [
+            "Glossary extraction – chunk 1/1 (2 entries, sequential requests) 0->2",
+            "Glossary extraction – dedup (single request) 2->2",
+        ]
+    );
+}

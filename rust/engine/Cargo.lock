@@ -911,11 +911,13 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tempfile",
  "thiserror",
  "tracing",
  "ttf-parser",
+ "unicode-normalization",
  "uuid",
  "webp",
  "zip",
@@ -1007,6 +1009,7 @@ dependencies = [
  "glossarion-providers",
  "glossarion-qa",
  "glossarion-translator",
+ "image",
  "rand 0.9.5",
  "regex",
  "reqwest",
@@ -1021,6 +1024,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -1050,7 +1054,9 @@ name = "glossarion-translator"
 version = "9.15.35"
 dependencies = [
  "ab_glyph",
+ "aho-corasick",
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "fancy-regex 0.13.0",

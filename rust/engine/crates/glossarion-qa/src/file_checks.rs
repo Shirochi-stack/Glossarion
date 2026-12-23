@@ -1793,15 +1793,52 @@ impl ForeignFilter {
         }
     }
 
+    /// `detect_non_english_content`'s script issues for `text` (`check_language=False`): one
+    /// `{Script}_text_found_{count}_chars_[{first 5}]` per foreign script, in the order the scripts
+    /// first appear, when the total is above `threshold`; empty otherwise.
+    pub fn foreign_script_issues(&self, text: &str, threshold: usize) -> Vec<String> {
+        let mut scripts: Vec<(&'static str, usize, String)> = Vec::new();
+        let mut total = 0usize;
+        self.for_each_foreign(text, |c, script| {
+            total += 1;
+            match scripts.iter_mut().find(|(s, _, _)| *s == script) {
+                Some((_, n, ex)) => {
+                    *n += 1;
+                    if ex.chars().count() < 5 {
+                        ex.push(c);
+                    }
+                }
+                None => scripts.push((script, 1, c.to_string())),
+            }
+        });
+        if total <= threshold {
+            return Vec::new();
+        }
+        scripts
+            .into_iter()
+            .map(|(script, n, ex)| format!("{script}_text_found_{n}_chars_[{ex}]"))
+            .collect()
+    }
+
     /// Foreign (non-target-script) letters in `text`: the count and up to 16 examples.
     pub fn foreign_chars(&self, text: &str) -> (usize, String) {
+        let mut count = 0usize;
+        let mut examples = String::new();
+        self.for_each_foreign(text, |c, _| {
+            count += 1;
+            if examples.chars().count() < 16 {
+                examples.push(c);
+            }
+        });
+        (count, examples)
+    }
+
+    fn for_each_foreign(&self, text: &str, mut hit: impl FnMut(char, &'static str)) {
         let mut masked = text.to_string();
         for re in &self.emoticons {
             masked = re.replace_all(&masked, |c: &regex::Captures| " ".repeat(c[0].chars().count())).into_owned();
         }
         let chars: Vec<char> = masked.chars().collect();
-        let mut count = 0usize;
-        let mut examples = String::new();
         for (i, &c) in chars.iter().enumerate() {
             if self.excluded.contains(&c) || c.is_whitespace() || SCRIPT_PUNCTUATION.contains(c) {
                 continue;
@@ -1817,14 +1854,10 @@ impl ForeignFilter {
             let cp = c as u32;
             if let Some((_, _, script)) = SCRIPT_RANGES.iter().find(|(a, b, _)| (*a..=*b).contains(&cp)) {
                 if !self.allowed.contains(script) {
-                    count += 1;
-                    if examples.chars().count() < 16 {
-                        examples.push(c);
-                    }
+                    hit(c, script);
                 }
             }
         }
-        (count, examples)
     }
 }
 

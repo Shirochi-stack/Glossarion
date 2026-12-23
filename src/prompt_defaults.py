@@ -114,7 +114,8 @@ Characters: {characters}
 {character_profiles}
 {reference_list}"""
 
-# Character profiles and reference art (the Characters menu; DRAFT wording, pending the owner's approval).
+# Character profiles and reference art (the Characters menu). "(only outfits whose clothes the passages
+# describe)" is the owner's wording of 2026-12-21.
 # Each line that holds a placeholder is removed when the placeholder expands to nothing.
 DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT = """Describe how {character_name} looks, for an illustrator.
 {glossary_entry}
@@ -124,7 +125,7 @@ Passages from the novel that mention {character_name}:
 {passages}
 Reply with only this JSON object, filled in:
 {"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "other": ""}, "outfits": [{"name": "", "clothes": "", "shoes": "", "accessories": [""], "when": ""}], "accessories": [{"item": "", "worn_on": "", "when": ""}], "comment": ""}
-Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. List every outfit they are known to wear in "outfits", the one they wear most often first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
+Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. List every outfit they are known to wear in "outfits" (only outfits whose clothes the passages describe), the one they wear most often first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
 
 #: The JSON shape line and the rules line of the profile default before the outfit reference sheets (a saved
 #: profile prompt that still holds them gets the current ones: interactive_images_core.upgrade_profile_outfit_lines)
@@ -142,10 +143,11 @@ This sheet: {sheet_outfit}
 
 # The other reference sheets of a character (one per outfit / accessory variant): drawn from the sheet named in
 # {reference_list} (the first sheet, or the sheet of the outfit it varies), which is the only image attached.
+# "even where the attached sheet wears something else" is the owner's wording of 2026-12-21.
 DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT = """Art style: the attached first reference sheet of {character_name}
 Another reference sheet of {character_name}: the same character as the attached sheet, with the same face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.
 Arms relaxed at the sides, legs straight, simple hands with five fingers each.
-Change only what this sheet wears: {sheet_outfit}
+Change only what this sheet wears, even where the attached sheet wears something else: {sheet_outfit}
 {reference_list}"""
 
 # The reference sheet of a glossary entry that is not a character (an item, a place...: Auto Expand Profiles): the
@@ -157,15 +159,16 @@ Appearance: {character_profile}
 {reference_list}"""
 
 # The profile of a glossary entry that is not a character (Auto Expand Profiles, Generate profile on an object): what
-# it looks like, from the passages that mention it. A reply of just "unspecified" marks the entry "Not a visible
-# thing". The wording is the owner's, approved 2026-12-20.
+# it looks like, from the passages that mention it. Its "type" is Object, or Other for something that cannot be
+# drawn: Other marks the entry "Not a visible thing" and keeps its "comment". The wording is the owner's,
+# approved 2026-12-21 (the "type" field).
 DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT = """Describe how {character_name} looks, for an illustrator. It is an object, not a person.
-If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply with only the word unspecified.
 {glossary_entry}
 Passages from the novel that mention {character_name}:
 {passages}
-Otherwise reply with only this JSON object, filled in:
-{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}
+Reply with only this JSON object, filled in:
+{"type": "Object", "appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}
+If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply instead with only {"type": "Other", "comment": ""}, the comment filled in.
 Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" is any visible feature that identifies it at a glance; "comment" is anything else about it."""
 
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}

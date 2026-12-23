@@ -1,5 +1,7 @@
-//! ffmpeg as an optional runtime download (the Optional downloads screen's "ffmpeg" row, off by
-//! default). Never packaged: CI fails a bundle that carries an ffmpeg binary.
+//! ffmpeg and ffprobe as an optional runtime download (the "Video subtitles (ffmpeg)" package and the
+//! Optional downloads screen's "ffmpeg" row, off by default). Never packaged: CI fails a bundle that
+//! carries one of them. The pins are the ones of `src/ffmpeg_deps.py` (`tests/test_video_media.py` fails
+//! when the two lists differ). `video_media.rs` runs both for the subtitles of video and audio files.
 //!
 //! Where Glossarion (PySide6) needs a video tool, and what Rust runs through this binary instead:
 //!
@@ -16,7 +18,9 @@
 //! against the size and SHA-256 GitHub publishes for it (pinned below), downloaded through the same
 //! resumable, checked download as ONNX Runtime and libtorch (`manga_deps::download_verified`), then
 //! only the executable is unpacked into `deps/ffmpeg/<version>/` (staging folder, the unpacked file's
-//! own pinned size + SHA-256 checked, marker written last).
+//! own pinned size + SHA-256 checked, marker written last). ffprobe comes from the same release and has
+//! its own folder, `deps/ffprobe/<version>/`: an ffmpeg downloaded by an older version keeps working and
+//! only ffprobe is fetched.
 
 use crate::manga_deps::{download_client, download_verified, installer_for, spawn_install, InstallProgress, Installer};
 use anyhow::{anyhow, bail, Result};
@@ -35,15 +39,20 @@ pub const FFMPEG_VERSION: &str = "6.1.1";
 pub const RELEASE_TAG: &str = "b6.1.1";
 const RELEASE_BASE: &str = "https://github.com/eugeneware/ffmpeg-static/releases/download";
 const MARKER_FILE: &str = "installed.json";
-const KIND: &str = "ffmpeg";
+/// The install run, shared by the Optional downloads row and the package.
+pub const KIND: &str = "ffmpeg";
 
 /// Shown wherever a step needs ffmpeg before the user downloaded it.
 pub const NOT_INSTALLED: &str =
     "ffmpeg is not installed. Download it in Settings > Optional downloads (the ffmpeg row).";
 
+pub const TOOLS: [&str; 2] = ["ffmpeg", "ffprobe"];
+
 /// One pinned `ffmpeg-static` release asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FfmpegAsset {
+    /// `ffmpeg` or `ffprobe`.
+    pub tool: &'static str,
     pub os: &'static str,
     pub arch: &'static str,
     /// The release asset (a gzip-compressed executable).
@@ -60,6 +69,7 @@ pub struct FfmpegAsset {
 
 pub const FFMPEG_ASSETS: &[FfmpegAsset] = &[
     FfmpegAsset {
+        tool: "ffmpeg",
         os: "windows",
         arch: "x86_64",
         archive: "ffmpeg-win32-x64.gz",
@@ -69,6 +79,7 @@ pub const FFMPEG_ASSETS: &[FfmpegAsset] = &[
         binary_sha256: "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00",
     },
     FfmpegAsset {
+        tool: "ffmpeg",
         os: "linux",
         arch: "x86_64",
         archive: "ffmpeg-linux-x64.gz",
@@ -78,6 +89,7 @@ pub const FFMPEG_ASSETS: &[FfmpegAsset] = &[
         binary_sha256: "e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99",
     },
     FfmpegAsset {
+        tool: "ffmpeg",
         os: "linux",
         arch: "aarch64",
         archive: "ffmpeg-linux-arm64.gz",
@@ -87,6 +99,7 @@ pub const FFMPEG_ASSETS: &[FfmpegAsset] = &[
         binary_sha256: "6bb182d0d75d23028db82e9e4f723ca69b853d055698486e6984ddb2c06fb8ce",
     },
     FfmpegAsset {
+        tool: "ffmpeg",
         os: "macos",
         arch: "aarch64",
         archive: "ffmpeg-darwin-arm64.gz",
@@ -96,6 +109,7 @@ pub const FFMPEG_ASSETS: &[FfmpegAsset] = &[
         binary_sha256: "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584",
     },
     FfmpegAsset {
+        tool: "ffmpeg",
         os: "macos",
         arch: "x86_64",
         archive: "ffmpeg-darwin-x64.gz",
@@ -103,6 +117,56 @@ pub const FFMPEG_ASSETS: &[FfmpegAsset] = &[
         sha256: "929b375c1182d956c51f7ac25e0b2b0411fb01f6f407aa15c9758efeb4242106",
         binary_size: 78_862_176,
         binary_sha256: "ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894",
+    },
+    FfmpegAsset {
+        tool: "ffprobe",
+        os: "windows",
+        arch: "x86_64",
+        archive: "ffprobe-win32-x64.gz",
+        size: 29_521_644,
+        sha256: "f309e6223ad89d2fe54bccd420a7709b66fd27540674e92309578ed491a43c8d",
+        binary_size: 82_668_032,
+        binary_sha256: "3a7e2dc003dc2cd1472827e4c7c4f056ae1ae0ae7c5bbc580c99b49827351ba4",
+    },
+    FfmpegAsset {
+        tool: "ffprobe",
+        os: "linux",
+        arch: "x86_64",
+        archive: "ffprobe-linux-x64.gz",
+        size: 29_276_839,
+        sha256: "25d9b6ccb05e3d9de9e04e31e2506d8dd7f9f0418981965ac6df12e8d3afd067",
+        binary_size: 79_665_792,
+        binary_sha256: "4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d",
+    },
+    FfmpegAsset {
+        tool: "ffprobe",
+        os: "linux",
+        arch: "aarch64",
+        archive: "ffprobe-linux-arm64.gz",
+        size: 25_493_573,
+        sha256: "2ab6aba60ee84412dff9188720703376cb4e7aaf7e0b5e43aa8249f2acae5bf8",
+        binary_size: 50_994_160,
+        binary_sha256: "d17ae9b4c297d48e2521ba14e417bb0537c6ff77c584cdbcd6bb0d8d0307a2e8",
+    },
+    FfmpegAsset {
+        tool: "ffprobe",
+        os: "macos",
+        arch: "aarch64",
+        archive: "ffprobe-darwin-arm64.gz",
+        size: 19_207_077,
+        sha256: "d986a8ec7b030899fe66a8a288ed809a3543338705a3ce178cfb85869c5d80be",
+        binary_size: 45_528_808,
+        binary_sha256: "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64",
+    },
+    FfmpegAsset {
+        tool: "ffprobe",
+        os: "macos",
+        arch: "x86_64",
+        archive: "ffprobe-darwin-x64.gz",
+        size: 25_239_438,
+        sha256: "d4da574d6e2e197bd259b47d69cf262df9e312af24ad960444f6d806d3d4c186",
+        binary_size: 78_780_408,
+        binary_sha256: "fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0",
     },
 ];
 
@@ -112,46 +176,59 @@ impl FfmpegAsset {
     }
 }
 
-pub fn asset_for(os: &str, arch: &str) -> Option<&'static FfmpegAsset> {
-    FFMPEG_ASSETS.iter().find(|a| a.os == os && a.arch == arch)
+pub fn asset_for(tool: &str, os: &str, arch: &str) -> Option<&'static FfmpegAsset> {
+    FFMPEG_ASSETS.iter().find(|a| a.tool == tool && a.os == os && a.arch == arch)
 }
 
+/// This system's ffmpeg.
 pub fn current_asset() -> Option<&'static FfmpegAsset> {
-    asset_for(std::env::consts::OS, std::env::consts::ARCH)
+    asset_for("ffmpeg", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// This system's ffmpeg and ffprobe (none where no build exists).
+pub fn current_assets() -> Vec<&'static FfmpegAsset> {
+    TOOLS.iter().filter_map(|t| asset_for(t, std::env::consts::OS, std::env::consts::ARCH)).collect()
 }
 
 /// The executable's file name on an OS.
-pub fn binary_name(os: &str) -> &'static str {
-    if os == "windows" {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    }
+pub fn binary_name(tool: &str, os: &str) -> String {
+    format!("{tool}{}", if os == "windows" { ".exe" } else { "" })
 }
 
-pub fn ffmpeg_root(data_dir: &Path) -> PathBuf {
-    crate::manga_deps::deps_dir(data_dir).join("ffmpeg")
+/// `deps/<tool>/`.
+pub fn tool_root(data_dir: &Path, tool: &str) -> PathBuf {
+    crate::manga_deps::deps_dir(data_dir).join(tool)
 }
 
-/// `deps/ffmpeg/<version>/`.
-pub fn version_dir(data_dir: &Path) -> PathBuf {
-    ffmpeg_root(data_dir).join(FFMPEG_VERSION)
+/// `deps/<tool>/<version>/`.
+pub fn version_dir(data_dir: &Path, tool: &str) -> PathBuf {
+    tool_root(data_dir, tool).join(FFMPEG_VERSION)
 }
 
 /// The installed executable, if the download finished (marker written and the file there).
 pub fn installed_path_for(data_dir: &Path, asset: &FfmpegAsset) -> Option<PathBuf> {
-    let dir = version_dir(data_dir);
-    let bin = dir.join(binary_name(asset.os));
+    let dir = version_dir(data_dir, asset.tool);
+    let bin = dir.join(binary_name(asset.tool, asset.os));
     let ok = dir.join(MARKER_FILE).is_file() && std::fs::metadata(&bin).map(|m| m.len() == asset.binary_size).unwrap_or(false);
     ok.then_some(bin)
 }
 
-/// The downloaded ffmpeg of this system, if installed.
-pub fn ffmpeg_path(data_dir: &Path) -> Option<PathBuf> {
+/// The downloaded `ffmpeg` / `ffprobe` of this system, if installed.
+pub fn tool_path(data_dir: &Path, tool: &str) -> Option<PathBuf> {
     if data_dir.as_os_str().is_empty() {
         return None;
     }
-    current_asset().and_then(|a| installed_path_for(data_dir, a))
+    asset_for(tool, std::env::consts::OS, std::env::consts::ARCH).and_then(|a| installed_path_for(data_dir, a))
+}
+
+/// The downloaded ffmpeg of this system, if installed.
+pub fn ffmpeg_path(data_dir: &Path) -> Option<PathBuf> {
+    tool_path(data_dir, "ffmpeg")
+}
+
+/// What is still to download: `[]` when both programs are installed.
+pub fn missing_assets(data_dir: &Path) -> Vec<&'static FfmpegAsset> {
+    current_assets().into_iter().filter(|a| installed_path_for(data_dir, a).is_none()).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -164,14 +241,15 @@ pub struct FfmpegStatus {
     /// A build exists for this system.
     pub supported: bool,
     pub platform: String,
+    /// Both programs are here.
     pub installed: bool,
-    /// The installed executable.
+    /// The installed ffmpeg.
     pub path: Option<String>,
     pub archive: String,
     pub url: String,
-    /// Download size.
+    /// Download size (what is still missing).
     pub size: u64,
-    /// Disk space once unpacked.
+    /// Disk space of that once unpacked.
     pub unpacked_bytes: u64,
     /// What the download is for, or why it is not offered here.
     pub note: String,
@@ -182,19 +260,20 @@ pub fn status(data_dir: &Path) -> FfmpegStatus {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let asset = current_asset();
     let path = ffmpeg_path(data_dir);
+    let missing = missing_assets(data_dir);
     FfmpegStatus {
         version: FFMPEG_VERSION.into(),
         supported: asset.is_some(),
         platform: format!("{os} {arch}"),
-        installed: path.is_some(),
+        installed: asset.is_some() && missing.is_empty(),
         path: path.map(|p| p.to_string_lossy().into_owned()),
         archive: asset.map(|a| a.archive.to_string()).unwrap_or_default(),
         url: asset.map(|a| a.url()).unwrap_or_default(),
-        size: asset.map(|a| a.size).unwrap_or(0),
-        unpacked_bytes: asset.map(|a| a.binary_size).unwrap_or(0),
+        size: missing.iter().map(|a| a.size).sum(),
+        unpacked_bytes: missing.iter().map(|a| a.binary_size).sum(),
         note: match asset {
             Some(_) => format!(
-                "ffmpeg {FFMPEG_VERSION} (static build, ffmpeg-static {RELEASE_TAG}). Turns Interactive Images GIF-mode clips into GIFs and reads the length and size of video inputs."
+                "ffmpeg and ffprobe {FFMPEG_VERSION} (static builds, ffmpeg-static {RELEASE_TAG}). Reads video and audio files, adds translated subtitles to them, and turns Interactive Images GIF-mode clips into GIFs."
             ),
             None => format!("ffmpeg-static publishes no build for {os} {arch}; not offered here."),
         },
@@ -202,31 +281,35 @@ pub fn status(data_dir: &Path) -> FfmpegStatus {
     }
 }
 
-/// Download and unpack ffmpeg in the background (no-op while a run is going on). Returns `false`
-/// when one was already going on.
+/// Download and unpack what is missing of ffmpeg and ffprobe in the background (no-op while a run is
+/// going on). Returns `false` when one was already going on.
 pub fn start_install(data_dir: &Path) -> Result<bool> {
-    let asset = current_asset()
-        .ok_or_else(|| anyhow!("ffmpeg-static has no build for {} {}", std::env::consts::OS, std::env::consts::ARCH))?;
+    if current_asset().is_none() {
+        bail!("ffmpeg-static has no build for {} {}", std::env::consts::OS, std::env::consts::ARCH);
+    }
     let data = data_dir.to_path_buf();
-    Ok(spawn_install(data_dir, KIND, move |inst, cancel| async move { install(data, asset, &inst, &cancel).await }))
+    Ok(spawn_install(data_dir, KIND, move |inst, cancel| async move { install(data, &inst, &cancel).await }))
 }
 
 pub fn cancel_install(data_dir: &Path) {
     crate::manga_deps::cancel_install_of(data_dir, KIND);
 }
 
-async fn install(data: PathBuf, asset: &'static FfmpegAsset, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
-    if installed_path_for(&data, asset).is_some() {
-        return Ok(());
-    }
-    install_asset(&data, asset, &asset.url(), cancel, &mut |n| inst.update(|p| p.done_bytes = n), &|phase| {
-        inst.update(|p| {
-            p.item = format!("ffmpeg {FFMPEG_VERSION}");
-            p.phase = phase.into();
-            p.total_bytes = asset.size;
+async fn install(data: PathBuf, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
+    let missing = missing_assets(&data);
+    let total: u64 = missing.iter().map(|a| a.size).sum();
+    let mut before = 0;
+    for asset in missing {
+        install_asset(&data, asset, &asset.url(), cancel, &mut |n| inst.update(|p| p.done_bytes = before + n), &|phase| {
+            inst.update(|p| {
+                p.item = format!("{} {FFMPEG_VERSION}", asset.tool);
+                p.phase = phase.into();
+                p.total_bytes = total;
+            })
         })
-    })
-    .await?;
+        .await?;
+        before += asset.size;
+    }
     Ok(())
 }
 
@@ -241,7 +324,7 @@ pub async fn install_asset(
 ) -> Result<PathBuf> {
     on_phase("downloading");
     let client = download_client();
-    let downloads = ffmpeg_root(data).join(".downloads");
+    let downloads = tool_root(data, asset.tool).join(".downloads");
     std::fs::create_dir_all(&downloads)?;
     let archive = downloads.join(asset.archive);
     download_verified(&client, url, &archive, Some(asset.size), Some(asset.sha256), cancel, on_bytes).await?;
@@ -249,7 +332,7 @@ pub async fn install_asset(
     let (d, a) = (data.to_path_buf(), archive.clone());
     let bin = tokio::task::spawn_blocking(move || unpack(&d, asset, &a))
         .await
-        .map_err(|e| anyhow!("unpacking ffmpeg stopped: {e}"))??;
+        .map_err(|e| anyhow!("unpacking {} stopped: {e}", asset.tool))??;
     let _ = std::fs::remove_file(&archive);
     let _ = std::fs::remove_dir(&downloads);
     Ok(bin)
@@ -258,14 +341,14 @@ pub async fn install_asset(
 /// Unpack the checked `.gz` archive into a staging folder, check the executable's own size and
 /// SHA-256, make it executable, write the marker, then rename the folder into place.
 fn unpack(data_dir: &Path, asset: &FfmpegAsset, archive: &Path) -> Result<PathBuf> {
-    let final_dir = version_dir(data_dir);
-    let staging = ffmpeg_root(data_dir).join(format!("{FFMPEG_VERSION}.staging"));
+    let final_dir = version_dir(data_dir, asset.tool);
+    let staging = tool_root(data_dir, asset.tool).join(format!("{FFMPEG_VERSION}.staging"));
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
     }
     std::fs::create_dir_all(&staging)?;
     let result = (|| -> Result<()> {
-        let bin = staging.join(binary_name(asset.os));
+        let bin = staging.join(binary_name(asset.tool, asset.os));
         let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(archive)?);
         let mut out = std::fs::File::create(&bin)?;
         let mut hasher = Sha256::new();
@@ -285,7 +368,8 @@ fn unpack(data_dir: &Path, asset: &FfmpegAsset, archive: &Path) -> Result<PathBu
         let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if total != asset.binary_size || (!asset.binary_sha256.is_empty() && digest != asset.binary_sha256) {
             bail!(
-                "the unpacked ffmpeg does not match the pinned build ({total} bytes, SHA-256 {digest}; expected {} bytes, {})",
+                "the unpacked {} does not match the pinned build ({total} bytes, SHA-256 {digest}; expected {} bytes, {})",
+                asset.tool,
                 asset.binary_size,
                 asset.binary_sha256
             );
@@ -313,7 +397,7 @@ fn unpack(data_dir: &Path, asset: &FfmpegAsset, archive: &Path) -> Result<PathBu
         std::fs::remove_dir_all(&final_dir)?;
     }
     std::fs::rename(&staging, &final_dir)?;
-    Ok(final_dir.join(binary_name(asset.os)))
+    Ok(final_dir.join(binary_name(asset.tool, asset.os)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -323,23 +407,27 @@ fn unpack(data_dir: &Path, asset: &FfmpegAsset, archive: &Path) -> Result<PathBu
 /// Run ffmpeg with `args` (no console window on Windows), stopping it when `cancel` fires. Returns
 /// whether it exited with success and what it wrote to stderr.
 pub fn run(bin: &Path, args: &[String], cancel: Option<&CancellationToken>) -> Result<(bool, String)> {
+    run_output(bin, args, cancel).map(|(ok, _, stderr)| (ok, stderr))
+}
+
+/// [`run`], with what the program wrote to stdout too (ffprobe's JSON).
+pub fn run_output(bin: &Path, args: &[String], cancel: Option<&CancellationToken>) -> Result<(bool, Vec<u8>, String)> {
+    let name = bin.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut cmd = Command::new(bin);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The static Linux build crashes on every MPEG-TS file on systems with a newer glibc: to read the station's name
+    // it loads the system's character set modules, and their libc. With this variable set it does without them.
+    #[cfg(target_os = "linux")]
+    cmd.env("GCONV_PATH", "/nonexistent");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW, as PySide6 runs ffprobe
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd.spawn().map_err(|e| anyhow!("ffmpeg could not start ({}): {e}", bin.display()))?;
-    let mut stderr = child.stderr.take().ok_or_else(|| anyhow!("ffmpeg's stderr is not available"))?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let mut raw = Vec::new();
-        let _ = stderr.read_to_end(&mut raw);
-        s.push_str(&String::from_utf8_lossy(&raw));
-        s
-    });
+    let mut child = cmd.spawn().map_err(|e| anyhow!("{name} could not start ({}): {e}", bin.display()))?;
+    let stdout = read_all(child.stdout.take());
+    let stderr = read_all(child.stderr.take());
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -347,13 +435,24 @@ pub fn run(bin: &Path, args: &[String], cancel: Option<&CancellationToken>) -> R
         if cancel.is_some_and(|c| c.is_cancelled()) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = reader.join();
+            let _ = (stdout.join(), stderr.join());
             bail!("Cancelled");
         }
         std::thread::sleep(Duration::from_millis(30));
     };
-    let text = reader.join().unwrap_or_default();
-    Ok((status.success(), text))
+    let text = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+    Ok((status.success(), stdout.join().unwrap_or_default(), text))
+}
+
+/// Read a pipe to its end on its own thread, so a long report never blocks the program.
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut raw);
+        }
+        raw
+    })
 }
 
 /// What ffmpeg reports about a video file.
@@ -521,19 +620,21 @@ mod tests {
     #[test]
     fn the_catalog_pins_every_desktop_platform() {
         for (os, arch) in [("windows", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64"), ("macos", "x86_64")] {
-            let a = asset_for(os, arch).unwrap_or_else(|| panic!("{os} {arch}"));
-            assert_eq!(a.sha256.len(), 64);
-            assert_eq!(a.binary_sha256.len(), 64);
-            assert!(a.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-            assert!(a.size > 10_000_000 && a.binary_size > a.size);
-            assert!(a.archive.starts_with("ffmpeg-") && a.archive.ends_with(".gz"));
-            assert!(a.url().starts_with("https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/"));
+            for tool in TOOLS {
+                let a = asset_for(tool, os, arch).unwrap_or_else(|| panic!("{tool} {os} {arch}"));
+                assert_eq!(a.sha256.len(), 64);
+                assert_eq!(a.binary_sha256.len(), 64);
+                assert!(a.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+                assert!(a.size > 10_000_000 && a.binary_size > a.size);
+                assert!(a.archive.starts_with(&format!("{tool}-")) && a.archive.ends_with(".gz"));
+                assert!(a.url().starts_with("https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/"));
+            }
         }
-        assert!(asset_for("windows", "aarch64").is_none());
+        assert!(asset_for("ffmpeg", "windows", "aarch64").is_none());
         let hashes: std::collections::HashSet<_> = FFMPEG_ASSETS.iter().map(|a| a.sha256).collect();
         assert_eq!(hashes.len(), FFMPEG_ASSETS.len());
-        assert_eq!(binary_name("windows"), "ffmpeg.exe");
-        assert_eq!(binary_name("linux"), "ffmpeg");
+        assert_eq!(binary_name("ffmpeg", "windows"), "ffmpeg.exe");
+        assert_eq!(binary_name("ffprobe", "linux"), "ffprobe");
     }
 
     #[test]
@@ -546,6 +647,23 @@ mod tests {
         assert!(!st.note.is_empty());
         assert!(ffmpeg_path(tmp.path()).is_none());
         assert!(ffmpeg_path(Path::new("")).is_none());
+        assert_eq!(st.size, current_assets().iter().map(|a| a.size).sum::<u64>());
+    }
+
+    /// An ffmpeg from before ffprobe was part of the download: it stays in use, and only ffprobe is fetched.
+    #[test]
+    fn an_older_download_needs_only_ffprobe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (Some(ffmpeg), Some(ffprobe)) = (current_asset(), current_assets().get(1).copied()) else { return };
+        let dir = version_dir(tmp.path(), "ffmpeg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MARKER_FILE), b"{}").unwrap();
+        let bin = std::fs::File::create(dir.join(binary_name("ffmpeg", ffmpeg.os))).unwrap();
+        bin.set_len(ffmpeg.binary_size).unwrap();
+        assert!(ffmpeg_path(tmp.path()).is_some());
+        assert_eq!(missing_assets(tmp.path()), vec![ffprobe]);
+        let st = status(tmp.path());
+        assert_eq!((st.installed, st.size, st.path.is_some()), (false, ffprobe.size, true));
     }
 
     #[test]
@@ -555,6 +673,7 @@ mod tests {
         let digest: String = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
         let digest: &'static str = Box::leak(digest.into_boxed_str());
         let asset = FfmpegAsset {
+            tool: "ffmpeg",
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             archive: "ffmpeg-test.gz",
@@ -569,15 +688,15 @@ mod tests {
         enc.finish().unwrap();
         let bin = unpack(tmp.path(), &asset, &gz_path).unwrap();
         assert_eq!(std::fs::read(&bin).unwrap(), body);
-        assert!(version_dir(tmp.path()).join(MARKER_FILE).is_file());
+        assert!(version_dir(tmp.path(), "ffmpeg").join(MARKER_FILE).is_file());
         assert_eq!(installed_path_for(tmp.path(), &asset), Some(bin));
 
         // a different executable is refused and leaves nothing behind
         let tmp2 = tempfile::tempdir().unwrap();
         let bad = FfmpegAsset { binary_sha256: "0000000000000000000000000000000000000000000000000000000000000000", ..asset };
         assert!(unpack(tmp2.path(), &bad, &gz_path).is_err());
-        assert!(!version_dir(tmp2.path()).exists());
-        assert!(!ffmpeg_root(tmp2.path()).join(format!("{FFMPEG_VERSION}.staging")).exists());
+        assert!(!version_dir(tmp2.path(), "ffmpeg").exists());
+        assert!(!tool_root(tmp2.path(), "ffmpeg").join(format!("{FFMPEG_VERSION}.staging")).exists());
     }
 
     #[test]
@@ -620,7 +739,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let bin = install_asset(tmp.path(), asset, &asset.url(), &cancel, &mut |_| {}, &|_| {}).await.unwrap();
         assert_eq!(ffmpeg_path(tmp.path()), Some(bin.clone()));
-        assert!(status(tmp.path()).installed);
+        assert!(!status(tmp.path()).installed, "ffprobe is still missing");
 
         let clip = tmp.path().join("clip.mp4");
         let args: Vec<String> = [

@@ -61,6 +61,8 @@ import shutil
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
+
 __all__ = [
     "BOOK_EXTENSIONS",
     "DOWNLOADS_SUBDIR",
@@ -89,7 +91,8 @@ log = logging.getLogger("glossarion.files")
 #: Desktop input filter (translator_gui Browse + the Direct Text attachment extras).
 IMPORT_EXTENSIONS = (
     "epub", "zip", "cbz", "pdf", "txt", "json", "csv", "md", "sdlxliff", "xliff", "srt", "ass", "ssa", "lrc", "vtt", "sbv",
-    "html", "htm", "xhtml", "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp4",
+    "html", "htm", "xhtml", "png", "jpg", "jpeg", "gif", "bmp", "webp",
+    *(extension.lstrip(".") for extension in MEDIA_EXTENSIONS),
 )
 #: What the Library accepts as raw books (epub_library ``_import_paths`` raw target).
 LIBRARY_EXTENSIONS = (".epub", ".txt", ".pdf", ".html", ".htm")

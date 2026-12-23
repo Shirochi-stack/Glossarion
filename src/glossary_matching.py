@@ -786,6 +786,25 @@ def _right_is_clean(text, end, script, derived=False, term_len=2, relaxed=True):
     return True
 
 
+@lru_cache(maxsize=16)
+def _has_japanese_prose(text):
+    """True when kana make up a real share (5%) of the kana and kanji in `text`.
+
+    Tells kanji terms in Japanese text from hanzi terms in Chinese text. The
+    middle dot is skipped: Chinese text uses it inside transliterated names.
+    """
+    kana = han = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x3040:
+            continue
+        if cp != 0x30FB and _kana_kind(ch):
+            kana += 1
+        elif script_of(ch) == HAN:
+            han += 1
+    return kana > 0 and kana >= (kana + han) * 0.05
+
+
 def _cjk_occurrence_is_clean(text, term, cfg, is_character=False, whole=True, full_term=True):
     """True when `term` occurs in `text` at least once without being glued
     inside a longer word.
@@ -808,6 +827,13 @@ def _cjk_occurrence_is_clean(text, term, cfg, is_character=False, whole=True, fu
         script == HANGUL and full_term and len(term) >= 2
         and not getattr(cfg, "hangul_spaced", True)
     ):
+        return term in text
+    if script == HAN and len(term) >= 2 and not _has_japanese_prose(text):
+        # Chinese is written without spaces, and what may follow a name is open
+        # ended: a table of verbs and particles drops real names (利奥 in
+        # 利奥拔出长剑). Only one-character names keep the edge rule. A name that
+        # is there only as a piece of a longer glossary name is left out later,
+        # by glossary_compressor.drop_covered_names.
         return term in text
     single, compound = _chinese_surnames() if script == HAN else (frozenset(), frozenset())
     # Verb endings and noun affixes never attach to a person's name, and one of

@@ -28,7 +28,7 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   sheet from…, Rename, Move left / right, Delete sheet…; ``ui.library.book_pictures``), the glossary line, the
   Priority slider (0-5), the editable profile (saved as yours a moment after
   the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Add additional art (the planned sheets
-  not drawn yet, shown once there is drawn art), ↶ Undo art / ↷ Redo art (every art change one step), Replace art
+  not drawn yet, shown once there is drawn art), ◀ Previous version / Next version ▶ (every art change one step), Replace art
   (your image instead of the drawn one, then "Rewrite the profile?"), Add own image, ⋯ › Remove character…; below,
   the art-style images.
   Picked images are copied into
@@ -165,6 +165,12 @@ def _core() -> Any:
     import interactive_images_core
 
     return interactive_images_core
+
+
+def _ipc() -> Any:
+    import interactive_images_progress_core
+
+    return interactive_images_progress_core
 
 
 def _presets() -> Any:
@@ -478,15 +484,18 @@ class StylePreview:
 async def submit_references_job(ctx: Any, folder: str, title: str, bid: Any, names: Optional[Sequence[str]],
                                 steps: Sequence[str], regenerate: bool = False,
                                 sheets: Optional[dict] = None,
-                                submit: Optional[Callable[[Any], Any]] = None) -> Optional[str]:
+                                submit: Optional[Callable[[Any], Any]] = None,
+                                versions: int = 1) -> Optional[str]:
     """Submit the Characters job (``job_kinds.interactive_images`` with ``params["references"]`` = ``{"names",
-    "steps", "regenerate"}``, and for **Regenerate sheet** ``"sheets"``: ``{character: {picture: parent picture or
-    None}}``); the Characters screen and the Book page's gallery (its viewer's Regenerate sheet; ``submit``: the
-    Library's job service) use it."""
+    "steps", "regenerate"}``, for **Regenerate sheet** ``"sheets"``: ``{character: {picture: parent picture or
+    None}}``, and for Regenerate art ▾ ``"versions"``: how many new versions to draw); the Characters screen and the
+    Book page's gallery (its viewer's Regenerate sheet; ``submit``: the Library's job service) use it."""
     from glossarion_mobile.services.jobs import JobSpec
 
     references: dict = {"names": list(names) if names is not None else None, "steps": list(steps),
                         "regenerate": bool(regenerate)}
+    if int(versions or 1) > 1:
+        references["versions"] = int(versions)
     if sheets:
         references["sheets"] = {str(name): {str(rel): (str(parent) if parent else None)
                                             for rel, parent in dict(pictures).items()}
@@ -505,6 +514,45 @@ def reordered(items: Sequence[Any], old: int, new: int) -> list:
     moved = items.pop(old)
     items.insert(max(0, min(int(new), len(items))), moved)
     return items
+
+
+def regenerate_image_submitter(ctx: Any, folder: str, title: str, bid: Any,
+                               submit: Optional[Callable[[Any], Any]] = None) -> Callable:
+    """``regenerate(image)`` for the gallery viewer's **Regenerate image**: the Interactive Images job with
+    ``params["regenerate_image"]`` = ``{"file"}`` (the desktop ``start_regenerate_image``). Returns the job id."""
+    from glossarion_mobile.services.jobs import JobSpec
+
+    async def regenerate(image: Any) -> Optional[str]:
+        file = str(getattr(image, "file", image) or "")
+        spec = JobSpec(kind=KIND, title=f"Regenerate image · {file}", inputs=(folder,),
+                       params={"regenerate_image": {"file": file}},
+                       origin={"type": "tool", "label": "Tools · Interactive Images", "bid": bid})
+        try:
+            return await (submit or ctx.submit)(spec)
+        except Exception as exc:
+            ctx.say(f"Could not start: {exc}")
+            return None
+    return regenerate
+
+
+def fix_image_submitter(ctx: Any, folder: str, title: str, bid: Any,
+                        submit: Optional[Callable[[Any], Any]] = None) -> Callable:
+    """``fix(image, prompt)`` for the gallery's **Fix this image…**: the Interactive Images job with
+    ``params["fix_image"]`` = ``{"file", "prompt"}`` (the desktop ``start_fix``; the prompt exactly as written).
+    Returns the job id."""
+    from glossarion_mobile.services.jobs import JobSpec
+
+    async def fix(image: Any, prompt: str) -> Optional[str]:
+        file = str(getattr(image, "file", image) or "")
+        spec = JobSpec(kind=KIND, title=f"Fix image · {file}", inputs=(folder,),
+                       params={"fix_image": {"file": file, "prompt": str(prompt)}},
+                       origin={"type": "tool", "label": "Tools · Interactive Images", "bid": bid})
+        try:
+            return await (submit or ctx.submit)(spec)
+        except Exception as exc:
+            ctx.say(f"Could not start: {exc}")
+            return None
+    return fix
 
 
 def regenerate_sheet_submitter(ctx: Any, folder: str, title: str, bid: Any,
@@ -557,10 +605,15 @@ class _CharacterCard:
         self.note = ft.Text("", theme_style=small, color=ft.Colors.ORANGE, visible=False, key=f"ix-ref-note-{n}")
         self.status = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-status-{n}")
         self.state = ft.Text("", theme_style=small, color=muted, key=f"ix-ref-state-{n}")
+        # the profile's type: Character / Object (Other shows as the "Not a visible thing" mark)
+        self.kind = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-type-{n}")
         # "Not a visible thing": the object profile reply said it cannot be seen; Ask again clears the mark
         core_ = _core()
         self.not_visible = ft.Text(core_.NOT_VISIBLE_LABEL, theme_style=small, color=ft.Colors.ORANGE, visible=False,
                                    tooltip=core_.NOT_VISIBLE_TOOLTIP, key=f"ix-ref-not-visible-{n}")
+        # the profile reply's comment about it, small and muted next to the mark
+        self.not_visible_comment = ft.Text("", theme_style=small, color=muted, visible=False,
+                                           key=f"ix-ref-not-visible-comment-{n}")
         self.ask_again_button = ft.TextButton(
             content=core_.NOT_VISIBLE_CLEAR_LABEL, visible=False, key=f"ix-ref-ask-again-{n}",
             tooltip=(f"Clear the \"{core_.NOT_VISIBLE_LABEL}\" mark: the next Auto Expand Profiles or Generate "
@@ -586,21 +639,31 @@ class _CharacterCard:
             on_click=lambda e: ctx.spawn(screen.card_generate(n, "profile")))
         self.art_button = ft.FilledTonalButton(content="Generate art", key=f"ix-ref-art-{n}",
                                                on_click=lambda e: ctx.spawn(screen.card_generate(n, "art")))
+        # Regenerate art ▾: how many versions to draw at once
+        self.art_versions_button = ft.FilledTonalButton(
+            content="▾", key=f"ix-ref-art-versions-{n}", tooltip=core.REGENERATE_VERSIONS_TIP,
+            style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=6)),
+            on_click=lambda e: ctx.spawn(screen.card_versions(n)))
         # Add additional art: only on a card with drawn art; draws the planned sheets not drawn yet
         self.more_art_button = ft.FilledTonalButton(
             content=core.ADDITIONAL_ART_LABEL, key=f"ix-ref-more-art-{n}", visible=False,
             on_click=lambda e: ctx.spawn(screen.card_generate(n, core.ADDITIONAL_ART_STEP)))
-        # ↶ Undo art / ↷ Redo art: this character's art changes (10 steps; the tooltips name what they restore)
-        self.undo_art_button = ft.TextButton(content=core.UNDO_ART_LABEL, key=f"ix-ref-undo-art-{n}", disabled=True,
-                                             on_click=lambda e: ctx.spawn(screen.undo_art(n)))
-        self.redo_art_button = ft.TextButton(content=core.REDO_ART_LABEL, key=f"ix-ref-redo-art-{n}", disabled=True,
-                                             on_click=lambda e: ctx.spawn(screen.redo_art(n)))
+        # the art versions: ◀ Previous version / "v2 / 5" / Next version ▶ / View versions (none is ever dropped)
+        self.undo_art_button = ft.TextButton(content=core.PREVIOUS_VERSION_LABEL, key=f"ix-ref-undo-art-{n}",
+                                             disabled=True, on_click=lambda e: ctx.spawn(screen.undo_art(n)))
+        self.version_text = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-version-{n}")
+        self.redo_art_button = ft.TextButton(content=core.NEXT_VERSION_LABEL, key=f"ix-ref-redo-art-{n}",
+                                             disabled=True, on_click=lambda e: ctx.spawn(screen.redo_art(n)))
+        self.versions_button = ft.TextButton(content=core.VIEW_VERSIONS_LABEL, key=f"ix-ref-versions-{n}",
+                                             tooltip=core.VIEW_VERSIONS_TIP, visible=False,
+                                             on_click=lambda e: screen.view_versions(n))
         self.entry_text, self.entry_more = screen._entry_controls(n, "")
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      self.not_visible, self.ask_again_button, priority, self.narrator, self.profile_button, self.art_button, self.more_art_button,
-                      self.undo_art_button, self.redo_art_button],
+                      self.kind, self.not_visible, self.not_visible_comment, self.ask_again_button, priority, self.narrator, self.profile_button,
+                      ft.Row([self.art_button, self.art_versions_button], spacing=2, tight=True), self.more_art_button,
+                      self.undo_art_button, self.version_text, self.redo_art_button, self.versions_button],
                      wrap=True, spacing=tokens.SPACING["sm"], run_spacing=tokens.SPACING["xxs"],
                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.row = ft.Container(
@@ -634,8 +697,15 @@ class _CharacterCard:
         status = "working…" if n in screen.working else ""
         self.status.value, self.status.visible = status, bool(status)
         self.state.value = screen._profile_state(n)
+        types = (settings if settings is not None else screen.character_settings()).entry_types or None
+        kind = core.profile_type(screen.refs, screen.glossary_entries or [], n, types)
+        kind = kind if kind in (core.TYPE_CHARACTER, core.TYPE_OBJECT) else ''
+        self.kind.value, self.kind.visible = kind, bool(kind)
         unseen = core.is_not_visible(screen.refs, n)
         self.not_visible.visible = self.ask_again_button.visible = unseen
+        comment = core.not_visible_comment(screen.refs, n) if unseen else ''
+        self.not_visible_comment.value, self.not_visible_comment.visible = comment, bool(comment)
+        self.not_visible.tooltip = core.NOT_VISIBLE_TOOLTIP + ("\n\n" + comment if comment else "")
         self.ask_again_button.disabled = busy or reason is not None
         self.narrator.value = core.is_narrator(screen.refs, n)
         self.narrator.disabled = busy
@@ -645,12 +715,13 @@ class _CharacterCard:
         self.profile_base = "Regenerate profile" if has_profile else "Generate profile"
         self.art_base = "Regenerate art" if self.drawn else "Generate art"
         self.show_selection(push=False)
-        for button in (self.profile_button, self.art_button):
+        for button in (self.profile_button, self.art_button, self.art_versions_button):
             # the Generate buttons wait for the job service and a free queue
             button.disabled = reason is not None
             button.tooltip = reason
         if reason is None:
             self.art_button.tooltip = ART_TIP_AGAIN if self.drawn else ART_TIP_NEW
+            self.art_versions_button.tooltip = core.REGENERATE_VERSIONS_TIP
         self._refresh_more_art(reason, settings)
         self._refresh_undo(busy)
         screen._set_entry(self.entry_text, self.entry_more, n, entry)
@@ -691,15 +762,20 @@ class _CharacterCard:
         button.tooltip = reason if reason is not None else core.additional_art_tooltip(has_profile, count)
 
     def _refresh_undo(self, busy: bool) -> None:
-        """**↶ Undo art** / **↷ Redo art** (desktop ``CharacterCard``): on when the character has an art change to
-        undo / redo and no job runs; the tooltips name the step and what it restores."""
+        """**◀ Previous version** / "v2 / 5" / **Next version ▶** / **View versions** (desktop ``CharacterCard``):
+        shown when the character has pictures or other versions, ◀ / ▶ on when there is a version that way and no job
+        runs; the tooltips name the version they show."""
         core = _core()
         refs, n = self.screen.refs, self.name
-        can_undo, can_redo = core.can_undo_art(refs, n), core.can_redo_art(refs, n)
-        for button, can, tip in ((self.undo_art_button, can_undo, core.art_undo_tooltip(refs, n)),
-                                 (self.redo_art_button, can_redo, core.art_redo_tooltip(refs, n))):
+        index, count = core.art_version_position(refs, n)
+        text = core.art_version_text(refs, n)
+        self.version_text.value, self.version_text.visible = text, bool(text)
+        self.versions_button.visible = bool(text)
+        self.versions_button.disabled = busy
+        for button, can, delta in ((self.undo_art_button, index > 0, -1), (self.redo_art_button, index < count - 1, 1)):
+            button.visible = bool(text)
             button.disabled = busy or not can
-            button.tooltip = core.PICTURE_BUSY_NOTE if busy and can else tip
+            button.tooltip = core.PICTURE_BUSY_NOTE if busy and can else core.art_version_tooltip(refs, n, delta)
 
     def _show_priority_value(self, value: Any) -> int:
         """The slider and the number next to it show ``value`` (0-5)."""
@@ -790,8 +866,15 @@ class _CharacterCard:
             hint_text="No profile yet: Generate profile writes one from the translated chapters, or type your own",
             on_change=lambda e: screen.profile_changed(n, e.control.value or ""),
             on_blur=lambda e: screen.flush_profile(n))
-        self.replace_button = ft.TextButton(content="🖼 Replace art…", key=f"ix-ref-replace-{n}",
-                                            on_click=lambda e: ctx.spawn(screen.replace_art(n)))
+        # 🖼 Replace art ▾: your own image / the book's images / generated images (a choice with nothing to pick is off)
+        core = _core()
+        self.replace_items = {
+            choice: ft.PopupMenuItem(content=label, key=f"ix-ref-replace-{choice}-{n}",
+                                     on_click=lambda e, c=choice: ctx.spawn(screen.replace_art(n, c)))
+            for choice, label, _tip in core.REPLACE_ART_CHOICES}
+        self.replace_button = ft.PopupMenuButton(
+            content=ft.Text("🖼 Replace art ▾", color=ft.Colors.PRIMARY), items=list(self.replace_items.values()),
+            tooltip="Replace the pictures Glossarion drew for this character", key=f"ix-ref-replace-{n}")
         self.add_button = ft.TextButton(content="Add own image…", key=f"ix-ref-img-{n}",
                                         on_click=lambda e: ctx.spawn(screen.add_images(n)))
         # the rarely used actions: a ⋯ menu
@@ -801,7 +884,9 @@ class _CharacterCard:
                                               tooltip="More actions for this character", key=f"ix-ref-menu-{n}")
         self.details = ft.Column([
             self.pictures, self.no_pictures, self.profile,
-            ft.Row([self.replace_button, self.add_button, ft.Container(expand=True), self.more_button],
+            # no expanding spacer: an expanding control inside a wrapping row is a Flutter layout error (the rest of
+            # the card rendered as a grey box)
+            ft.Row([self.replace_button, self.add_button, self.more_button],
                    wrap=True, spacing=6, run_spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER),
         ], spacing=tokens.SPACING["xs"], tight=True, visible=self.open, key=f"ix-ref-open-{n}")
         self.column.controls.append(self.details)
@@ -821,6 +906,15 @@ class _CharacterCard:
         self.profile.read_only = self.busy and n in screen.working
         for button in (self.replace_button, self.add_button, self.more_button):
             button.disabled = self.busy
+        core = _core()
+        empty = screen.replace_empty
+        note = core.replace_art_note(empty)
+        self.replace_button.tooltip = ("Replace the pictures Glossarion drew for this character"
+                                       + (f"\n{note}" if note else ""))
+        for choice, item in self.replace_items.items():
+            item.disabled = choice in empty
+            item.content = next(label for c, label, _t in core.REPLACE_ART_CHOICES if c == choice) + (
+                f" ({core.REPLACE_ART_EMPTY[choice]})" if choice in empty else "")
         self._fill_pictures()
 
     def _fill_pictures(self) -> None:
@@ -894,6 +988,8 @@ class InteractiveImagesScreen(Screen):
         #: bumped by every save of ``refs``: a load that started before a save read the file before it was written,
         #: so it must not put what it read back over the saved references
         self.refs_saves = 0
+        #: Replace art ▾'s choices with no picture to pick (``core.REPLACE_ART_BOOK`` / ``REPLACE_ART_GENERATED``)
+        self.replace_empty: frozenset = frozenset((_core().REPLACE_ART_BOOK, _core().REPLACE_ART_GENERATED))
         self.watch = JobWatch(ctx, self._on_job_end, self._on_job_change)
         self.picker: Any = None
         self.editor: Any = None
@@ -1302,6 +1398,16 @@ class InteractiveImagesScreen(Screen):
         if self.target is not None and self.target.bid:
             self.ctx.go("library.book", {"bid": self.target.bid}, {"tab": "images"})
 
+    def _image_submitter(self) -> Callable:
+        """The gallery viewer's Regenerate image on this book (:func:`regenerate_image_submitter`)."""
+        return regenerate_image_submitter(self.ctx, self.folder, str(getattr(self.target, "title", "") or "Book"),
+                                          getattr(self.target, "bid", ""))
+
+    def _fix_submitter(self) -> Callable:
+        """The gallery's Fix this image… on this book (:func:`fix_image_submitter`)."""
+        return fix_image_submitter(self.ctx, self.folder, str(getattr(self.target, "title", "") or "Book"),
+                                   getattr(self.target, "bid", ""))
+
     def open_gallery(self) -> Any:
         """🖼 Gallery: the book's images as cards with multi-select delete (``ui.library.images_gallery``)."""
         from glossarion_mobile.ui.library.images_gallery import ImagesGallery
@@ -1314,10 +1420,43 @@ class InteractiveImagesScreen(Screen):
         gallery = ImagesGallery(
             self.ctx, self.folder,
             open_chapter=(lambda image: self.ctx.go("library.book", {"bid": bid}, {"tab": "images"})) if bid else None,
-            pictures=self.pictures)
+            pictures=self.pictures, regenerate_image=self._image_submitter(), fix_image=self._fix_submitter())
         self.gallery = gallery
         gallery.show(self.ctx.page)
         return gallery
+
+    def view_versions(self, name: str) -> Any:
+        """**🖼 View versions** (a card): the Gallery on ``name``'s art versions; ✔ Use this version there makes one
+        the card's art."""
+        from glossarion_mobile.ui.library.images_gallery import ImagesGallery
+
+        if not self._need_book():
+            return None
+        gallery = ImagesGallery(self.ctx, self.folder, pictures=self.pictures,
+                                regenerate_image=self._image_submitter(),
+                                fix_image=self._fix_submitter()).show_versions(name)
+        self.gallery = gallery
+        gallery.show(self.ctx.page)
+        return gallery
+
+    def open_style_reference(self) -> Any:
+        """A tap on the Art style reference thumbnail: the picture viewer (the gallery's ``ImageViewer``) on it, never
+        the system's image app."""
+        import interactive_images_progress_core as ipc
+
+        from glossarion_mobile.ui.library.images_gallery import ImageViewer
+
+        core = _core()
+        value = self.style_ref_dropdown.value or core.STYLE_REFERENCE_NONE
+        path = self._style_reference_path()
+        if value == core.STYLE_REFERENCE_NONE or not path or not os.path.isfile(path):
+            return None
+        image = ipc.viewer_picture(path, f"Art style reference: {core.style_reference_label(value)}")
+        viewer = ImageViewer(self.ctx, image, key="ix-style")
+        self.sheet = self.viewer = viewer
+        if self.ctx.page is not None:
+            viewer.show(self.ctx.page)
+        return viewer
 
     def source(self) -> str:
         """The chosen book's source file ('' when none is known)."""
@@ -1917,7 +2056,9 @@ class InteractiveImagesScreen(Screen):
                                                    on_click=lambda e: self.ctx.spawn(self.pick_style_reference()))
         self.style_ref_thumb = ft.Container(width=STYLE_REF_THUMB[0], height=STYLE_REF_THUMB[1],
                                             border_radius=tokens.RADII["card"], bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-                                            alignment=ft.Alignment.CENTER, key="ix-style-ref-thumb")
+                                            alignment=ft.Alignment.CENTER, key="ix-style-ref-thumb",
+                                            # a tap: the picture at full size in the app's own viewer
+                                            on_click=lambda e: self.open_style_reference())
         self.style_ref_thumbs: dict = {}
         self._render_style_reference()
         self.characters_bottom = [
@@ -2040,7 +2181,11 @@ class InteractiveImagesScreen(Screen):
         core = _core()
         refs = core.load_references(folder)
         path = self.glossary_in_use()
-        entries = core.load_glossary_entries(folder, path, config=self.ctx.config_snapshot()) if path else []
+        config = self.ctx.config_snapshot()
+        entries = core.load_glossary_entries(folder, path, config=config) if path else []
+        # profiles saved before the "type" field get theirs (desktop ReferencesEditor._render_cards)
+        if core.migrate_profile_types(refs, entries, core.settings_from_config(config).entry_types or None):
+            core.save_references(folder, refs)
         return refs, path, entries
 
     @staticmethod
@@ -2118,7 +2263,12 @@ class InteractiveImagesScreen(Screen):
         if saves == self.refs_saves:
             self.refs = refs   # (else a save landed meanwhile: this read is older than what the screen holds)
         self.glossary_names = tuple(core.character_names(self.glossary_entries))
-        self.refs_folder = folder
+        # Replace art ▾'s choices with nothing to pick (shown off): read here, off the UI loop
+        empty = await self.ctx.io(self.replace_art_empty, folder, copy.deepcopy(self.refs))
+        if empty != self.replace_empty:
+            self.replace_empty = empty
+            shown = None
+        self.refs_folder = folder   # (set once the cards below are drawn from this read: "loaded" means shown)
         if shown != (self.refs, self.glossary_file, self.glossary_entries, folder):
             self._render_refs()
         # (else nothing new on disk: the cards, and a profile box being typed in, stay as they are; a picture
@@ -2164,12 +2314,46 @@ class InteractiveImagesScreen(Screen):
             select_buttons=True, key_prefix="ix-pick", on_save=self.save_pick,
             search="Search names…", kinds=dict(pool),
             groups=core.entry_genders(self.glossary_entries, names), group_texts=PICK_GENDER_TEXTS,
+            sorts=core.PICK_SORT_TEXTS, sort_tooltip=core.PICK_SORT_TOOLTIP,
             prompt=(f"Tick the glossary entries that get a profile and a reference picture in this book "
                     f"({len(pool)} entries of every type)."),
             empty_text="No glossary entries: this book has no glossary in use.",
             note="Characters added with + Character are always included. Unticking a character keeps the profile "
                  "and pictures it already has.")
-        return self.pick_editor.show()
+        shown = self.pick_editor.show()
+        if names:
+            spellings = core.pick_spellings(self.glossary_entries, names)
+            remembered = _ipc().remembered_pick_frequencies(self.folder, spellings)
+            if remembered is not None:
+                self._show_pick_counts(self.pick_editor, names, remembered)
+            else:
+                self.pick_editor.set_sort_note(core.PICK_COUNTING_TEXT)
+            self.pick_count_task = self.ctx.spawn(self._count_pick_mentions(self.pick_editor, self.folder, names,
+                                                                            spellings))
+        return shown
+
+    def _show_pick_counts(self, editor: Any, names: Sequence[str], counts: dict) -> None:
+        """Each Pick characters name with its mention count ("Mira (Female) · 412"), Most frequent re-sorted."""
+        core = _core()
+        editor.pick_counts = dict(counts)
+        editor.set_sort_note("")
+        editor.set_badges({name: core.pick_count_text(counts.get(name, 0)) for name in names})
+        editor.set_order(0, core.frequency_order(names, counts))
+
+    async def _count_pick_mentions(self, editor: Any, folder: str, names: Sequence[str], spellings: dict) -> None:
+        """Pick characters' Most frequent order: the mentions are counted off the UI thread (desktop
+        ``count_pick_mentions``; cached per book); the list keeps glossary order with "counting…" until then. A sheet
+        closed meanwhile ignores the result (the count is kept for the next opening)."""
+        try:
+            found = await self.ctx.io(_ipc().pick_frequencies, folder, spellings)
+        except Exception:   # a book that cannot be read: glossary order, no counts
+            found = None
+        if editor.closed or found is None:
+            if not editor.closed:
+                editor.set_sort_note("")
+            return
+        if found[0] != getattr(editor, 'pick_counts', None):
+            self._show_pick_counts(editor, names, found[0])
 
     async def save_pick(self, ticked: Sequence[str]) -> Optional[str]:
         """The sheet's Save: the ticked characters become this book's pick (references.json)."""
@@ -2440,18 +2624,18 @@ class InteractiveImagesScreen(Screen):
 
     async def regenerate_sheet(self, name: str, rel: str, parent_rel: Optional[str] = None) -> Optional[str]:
         """**Regenerate sheet** (from…): the card's job path (working…, Stop) for one drawn sheet; it keeps its name
-        and place, and the old picture goes to the art history (↶ Undo art)."""
+        and place, and the old picture goes to the art history (◀ Previous version)."""
         if not self._need_book() or self.watch.active() is not None:
             return None
         return await self.generate_references([name], (_core().REGENERATE_SHEET_STEP,), False,
                                               {name: {rel: parent_rel}})
 
     async def undo_art(self, name: str) -> Optional[str]:
-        """**↶ Undo art**: the character's last art change undone (its step label, or None)."""
+        """**◀ Previous version**: the character's last art change undone (its step label, or None)."""
         return await self.pictures.undo(name)
 
     async def redo_art(self, name: str) -> Optional[str]:
-        """**↷ Redo art**."""
+        """**Next version ▶**."""
         return await self.pictures.redo(name)
 
     def profile_changed(self, name: str, text: str) -> None:
@@ -2560,7 +2744,7 @@ class InteractiveImagesScreen(Screen):
         await self._save_refs()
 
     async def remove_image(self, rel: str, name: Optional[str] = None) -> int:
-        """**Delete sheet…** of one card picture (one question; ↶ Undo art brings it back)."""
+        """**Delete sheet…** of one card picture (one question; ◀ Previous version brings it back)."""
         if self.watch.active() is not None:
             return 0
         name = name or _core()._picture_owner(self.refs, rel)
@@ -2602,10 +2786,31 @@ class InteractiveImagesScreen(Screen):
             return None
         return await self.generate_references(names, steps, False)
 
-    async def card_generate(self, name: str, step: str) -> Optional[str]:
+    async def card_versions(self, name: str) -> Optional[str]:
+        """**Regenerate art ▾**: how many new versions of the art to draw at once (any number from 1; as many in
+        parallel as the batch settings allow), each kept as its own version; the current one stays until you pick."""
+        from glossarion_mobile.ui.glossary.common import prompt_text
+
+        core = _core()
+        text = await prompt_text(self.ctx, title="Regenerate art", label=core.REGENERATE_VERSIONS_LABEL, value="2",
+                                 ok="🎨 Generate")
+        if text is None:
+            return None
+        try:
+            count = int(str(text).strip())
+        except ValueError:
+            self.ctx.say("Type a number of versions (1 or more)")
+            return None
+        if count < 1:
+            self.ctx.say("Type a number of versions (1 or more)")
+            return None
+        return await self.card_generate(name, "art", min(count, core.MAX_REGENERATE_VERSIONS))
+
+    async def card_generate(self, name: str, step: str, versions: int = 1) -> Optional[str]:
         """A card's Generate / Regenerate: you asked, so an existing profile is replaced (after a question when it
-        is your own) and the pictures Glossarion drew are replaced; your own pictures stay. **Add additional art**
-        (``step`` ``additional_art``) draws only the planned sheets not drawn yet, from the first sheet."""
+        is your own) and the pictures Glossarion drew are replaced (as a new version); your own pictures stay. **Add
+        additional art** (``step`` ``additional_art``) draws only the planned sheets not drawn yet, from the first
+        sheet. ``versions`` above 1 (Regenerate art ▾): that many new versions, the current art kept."""
         if not self._need_book():
             return None
         core = _core()
@@ -2630,10 +2835,12 @@ class InteractiveImagesScreen(Screen):
                     return None
             for n in names:
                 self.drafts.pop(n, None)
-        return await self.generate_references(names, (step,), True)
+        return await self.generate_references(names, (step,), True,
+                                              versions=versions if step == "art" else 1)
 
     async def generate_references(self, names: Optional[Sequence[str]], steps: Sequence[str],
-                                  regenerate: bool = False, sheets: Optional[dict] = None) -> Optional[str]:
+                                  regenerate: bool = False, sheets: Optional[dict] = None,
+                                  versions: int = 1) -> Optional[str]:
         """Submit the job that writes the profiles / draws the reference art without a translation
         (``params["references"]`` = ``{"names", "steps", "regenerate", "sheets"}``, ``job_kinds.interactive_images``;
         :func:`submit_references_job`)."""
@@ -2643,7 +2850,7 @@ class InteractiveImagesScreen(Screen):
             return None
         await self.save_drafts()   # the job reads the profiles as you typed them
         job_id = await submit_references_job(self.ctx, self.folder, self.target.title, self.target.bid, names, steps,
-                                             regenerate, sheets)
+                                             regenerate, sheets, versions=versions)
         self.refs_job = job_id
         self.working = set(names or ())
         self.watch.watch(job_id)
@@ -2736,12 +2943,51 @@ class InteractiveImagesScreen(Screen):
             return []
         return await self.add_image_paths(name, await self.pick_image_paths())
 
-    async def replace_art(self, name: str) -> list:
-        """🖼 Replace art…: pick images of your own; the pictures Glossarion drew for this character are removed
-        and yours added (they are never redrawn automatically). Then: rewrite the profile from them?"""
+    @staticmethod
+    def replace_art_empty(folder: str, refs: dict) -> frozenset:
+        """Blocking: the Replace art choices with no picture to pick (the book's own pictures, the generated ones)."""
+        import interactive_images_progress_core as ipc
+
+        core = _core()
+        return frozenset(choice for choice, has in (
+            (core.REPLACE_ART_BOOK, lambda: core.book_images(folder)),
+            (core.REPLACE_ART_GENERATED, lambda: ipc.generated_pictures(folder, refs))) if not has())
+
+    async def pick_pictures(self, title: str, paths: Sequence[str], labels: Optional[Sequence[str]] = None,
+                            multiple: bool = True, current: Optional[str] = None) -> list:
+        """The picture picker (``images_gallery.PicturePicker``): the picked paths, [] when cancelled."""
+        from glossarion_mobile.ui.library.images_gallery import PicturePicker
+
+        if not paths:
+            return []
+        picker = PicturePicker(self.ctx, paths, title=title, labels=labels, multiple=multiple, current=current)
+        self.sheet = picker
+        return await picker.choose()
+
+    async def replace_art(self, name: str, choice: str = "own") -> list:
+        """🖼 Replace art ▾: pick images of your own (``choice`` 'own'), pictures of the book's own file ('book') or
+        pictures Interactive Images already made ('generated': the Gallery's chapter pictures and drawn sheets); the
+        pictures Glossarion drew for this character are removed and those added (they are never redrawn
+        automatically). Then: rewrite the profile from them?"""
+        import interactive_images_progress_core as ipc
+
         if not self._need_book() or self.watch.active() is not None:
             return []
-        paths = await self.pick_image_paths()
+        core = _core()
+        if choice in (core.REPLACE_ART_BOOK, core.REPLACE_ART_GENERATED):
+            folder, refs = self.folder, copy.deepcopy(self.refs)
+            if choice == core.REPLACE_ART_BOOK:
+                paths = await self.ctx.io(core.book_images, folder)
+                labels = None
+            else:
+                items = await self.ctx.io(ipc.generated_pictures, folder, refs)
+                paths, labels = [item.path for item in items], [item.caption for item in items]
+            if not paths:
+                self.ctx.say(core.REPLACE_ART_EMPTY[choice])
+                return []
+            paths = await self.pick_pictures(core.REPLACE_ART_PICKER_TITLES[choice].format(name=name), paths, labels)
+        else:
+            paths = await self.pick_image_paths()
         if not paths:
             return []
         added = await self.add_image_paths(name, paths, replace_drawn=True)
@@ -2763,7 +3009,7 @@ class InteractiveImagesScreen(Screen):
         # not put the older copy back before the save below, or the added images would be dropped
         self.refs_saves += 1
         # Add own image / Replace art: one art undo step of the character (the drawn pictures Replace art takes off
-        # go to the art history; ↶ Undo art brings them back)
+        # go to the art history; ◀ Previous version brings them back)
         before = core.art_state(self.refs, name) if name else None
         for path in paths:
             ok = await self.ctx.io(core.is_reference_image, path)
@@ -2813,9 +3059,14 @@ class InteractiveImagesScreen(Screen):
         core = _core()
         value = core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_KEY]
         custom = value == core.STYLE_REFERENCE_CUSTOM
+        generated = value == core.STYLE_REFERENCE_GENERATED
         self.style_ref_dropdown.value = value
-        self.style_ref_pick.visible = custom
         path = self._style_reference_path()
+        # Generated image: one of the Gallery's pictures, picked with the Replace art picker (the first until then)
+        self.style_ref_pick.visible = custom or (generated and bool(path))
+        self.style_ref_pick.content = "Choose picture…" if generated else "Choose image…"
+        self.style_ref_pick.tooltip = ("Pick which of the pictures Interactive Images made for this book is the art "
+                                       "style (the first one until you pick)" if generated else None)
         self.style_ref_thumb.visible = value != core.STYLE_REFERENCE_NONE
         data = self.style_ref_thumbs.get(path) if path else None
         width, height = STYLE_REF_THUMB
@@ -2824,7 +3075,10 @@ class InteractiveImagesScreen(Screen):
                                            border_radius=tokens.RADII["card"])
         else:
             missing = bool(path) and path in self.style_ref_thumbs   # read, and not a picture (or gone)
-            content = ft.Text("No image chosen" if not path else "Image not found" if missing else "…",
+            empty = (core.STYLE_REFERENCE_NO_GENERATED if generated else
+                     core.STYLE_REFERENCE_NO_BOOK_IMAGES if value == core.STYLE_REFERENCE_BOOK and self.folder else
+                     "No image chosen")
+            content = ft.Text(empty if not path else "Image not found" if missing else "…",
                               theme_style=ft.TextThemeStyle.BODY_SMALL,
                               color=ft.Colors.ERROR if missing else ft.Colors.ON_SURFACE_VARIANT)
         self.style_ref_thumb.content = content
@@ -2856,8 +3110,11 @@ class InteractiveImagesScreen(Screen):
 
     async def pick_style_reference(self) -> Optional[str]:
         """Choose image…: the picked picture is copied into the app's data folder (a picked file's path may not last
-        on a phone) and that copy is remembered."""
+        on a phone) and that copy is remembered. Generated image: Choose picture… picks one of the book's generated
+        pictures (the Replace art picker), remembered in the book's references.json."""
         core = _core()
+        if core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_KEY] == core.STYLE_REFERENCE_GENERATED:
+            return await self.pick_generated_style_reference()
         paths = [p for p in await self.pick_image_paths() if p][:1]
         if not paths:
             return None
@@ -2875,6 +3132,28 @@ class InteractiveImagesScreen(Screen):
         self.set_value(core.STYLE_REFERENCE_KEY, core.STYLE_REFERENCE_CUSTOM)
         await self.load_style_thumb()
         return stored
+
+    async def pick_generated_style_reference(self) -> Optional[str]:
+        """**Generated image** › Choose picture…: one of the Gallery's pictures (the Replace art › From generated
+        images… picker, one picture) becomes this book's art style reference (``references.json``)."""
+        if not self._need_book():
+            return None
+        core = _core()
+        folder, refs = self.folder, copy.deepcopy(self.refs)
+        items = await self.ctx.io(core.generated_style_images, folder, refs)
+        if not items:
+            self.ctx.say(core.STYLE_REFERENCE_NO_GENERATED)
+            return None
+        picked = await self.pick_pictures(core.STYLE_REFERENCE_GENERATED_TITLE, [item.path for item in items],
+                                          [item.caption for item in items], multiple=False,
+                                          current=await self.ctx.io(core.generated_style_image, folder, refs))
+        if not picked:
+            return None
+        self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
+        core.set_generated_style_image(folder, self.refs, picked[0])
+        await self._save_refs()
+        await self.load_style_thumb()
+        return picked[0]
 
     # ---- Styles -------------------------------------------------------------------------------------
 

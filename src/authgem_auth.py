@@ -842,8 +842,8 @@ def run_oauth_flow(timeout: int = 300) -> Dict:
         print(f"   If the browser doesn't open, visit:\n   {auth_url}")
         webbrowser.open(auth_url)
 
-        # Serve until callback is received or timeout
-        session.wait(timeout)
+        # Serve until callback is received, timeout, or the waiting run is stopped
+        oauth_session.wait_for_browser(session, timeout)
     finally:
         # Cleanup
         session.close()
@@ -872,6 +872,7 @@ class AuthGemTokenStore(oauth_session.PendingOAuthMixin):
         )
         self._account_id = account_id
         self._lock = threading.RLock()
+        self._sign_in = oauth_session.SharedSignIn("AuthGem", account_id=account_id)
         self._tokens: Optional[Dict] = None
         self._on_change_callbacks: List = []  # called after save/clear
         # Eagerly load cached tokens from disk (if any)
@@ -1022,70 +1023,90 @@ class AuthGemTokenStore(oauth_session.PendingOAuthMixin):
         RuntimeError
             If a valid token cannot be obtained.
         """
-        with self._lock:
-            tokens = self.load_tokens()
+        # Never while holding the store's lock: a request that waits here must see Stop, and the
+        # other requests of the run wait for the same refresh / sign-in (oauth_session.SharedSignIn).
+        token = self._usable_access_token()
+        if token:
+            return token
+        tokens = self.load_tokens()
+        if tokens and tokens.get("refresh_token"):
+            token = self._sign_in.refresh(self._refresh_access_token)
+            if token:
+                return token
 
-            # Happy path – have a valid token
-            if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
-                return tokens["access_token"]
-
-            # Try refresh
-            if tokens and tokens.get("refresh_token"):
-                refreshed = self._try_refresh(tokens)
-                if refreshed and refreshed.get("access_token"):
-                    return refreshed["access_token"]
-
-            # No usable tokens – need interactive login
-            if not auto_login:
-                raise RuntimeError(
-                    "AuthGem: No valid tokens and auto_login is disabled. "
-                    "Run the OAuth login flow first."
-                )
-
-            # Detect headless environments
-            is_headless = (
-                os.environ.get("SPACE_ID") is not None
-                or os.environ.get("HF_SPACES") == "true"
-                or os.environ.get("DOCKER_CONTAINER") == "true"
-                or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        # No usable tokens – need interactive login
+        if not auto_login:
+            raise RuntimeError(
+                "AuthGem: No valid tokens and auto_login is disabled. "
+                "Run the OAuth login flow first."
             )
-            if is_headless:
-                env_access = os.environ.get("AUTHGEM_ACCESS_TOKEN", "").strip()
-                env_refresh = os.environ.get("AUTHGEM_REFRESH_TOKEN", "").strip()
-                if env_access:
-                    manual_tokens = {
-                        "access_token": env_access,
-                        "expires_at": time.time() + 3600,
-                    }
-                    if env_refresh:
-                        manual_tokens["refresh_token"] = env_refresh
-                    self.save_tokens(manual_tokens)
-                    logger.info("AuthGem: Using access token from AUTHGEM_ACCESS_TOKEN env var")
-                    return env_access
-                if env_refresh:
-                    try:
-                        refreshed = refresh_access_token(env_refresh)
-                        self.save_tokens(refreshed)
-                        logger.info("AuthGem: Obtained access token via AUTHGEM_REFRESH_TOKEN env var")
-                        return refreshed["access_token"]
-                    except Exception as ref_exc:
-                        raise RuntimeError(
-                            f"AuthGem: AUTHGEM_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
-                            "The refresh token may be expired. Please obtain a new one."
-                        )
-                raise RuntimeError(
-                    "AuthGem: Browser-based OAuth login is not available in headless environments.\n"
-                    "To use AuthGem models, set one of these as environment secrets:\n"
-                    "  • AUTHGEM_ACCESS_TOKEN — a valid Google OAuth access token\n"
-                    "  • AUTHGEM_REFRESH_TOKEN — a Google OAuth refresh token (will auto-refresh)\n"
-                    "You can obtain these by running the OAuth flow locally first, then copying\n"
-                    "the tokens from ~/.glossarion/authgem_tokens.json"
-                )
 
-            print("🔄 AuthGem: No valid token found – starting browser login…")
-            new_tokens = run_oauth_flow()
-            self.save_tokens(new_tokens)
-            return new_tokens["access_token"]
+        # Detect headless environments
+        is_headless = (
+            os.environ.get("SPACE_ID") is not None
+            or os.environ.get("HF_SPACES") == "true"
+            or os.environ.get("DOCKER_CONTAINER") == "true"
+            or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        )
+        if is_headless:
+            env_access = os.environ.get("AUTHGEM_ACCESS_TOKEN", "").strip()
+            env_refresh = os.environ.get("AUTHGEM_REFRESH_TOKEN", "").strip()
+            if env_access:
+                manual_tokens = {
+                    "access_token": env_access,
+                    "expires_at": time.time() + 3600,
+                }
+                if env_refresh:
+                    manual_tokens["refresh_token"] = env_refresh
+                self.save_tokens(manual_tokens)
+                logger.info("AuthGem: Using access token from AUTHGEM_ACCESS_TOKEN env var")
+                return env_access
+            if env_refresh:
+                try:
+                    refreshed = refresh_access_token(env_refresh)
+                    self.save_tokens(refreshed)
+                    logger.info("AuthGem: Obtained access token via AUTHGEM_REFRESH_TOKEN env var")
+                    return refreshed["access_token"]
+                except Exception as ref_exc:
+                    raise RuntimeError(
+                        f"AuthGem: AUTHGEM_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
+                        "The refresh token may be expired. Please obtain a new one."
+                    )
+            raise RuntimeError(
+                "AuthGem: Browser-based OAuth login is not available in headless environments.\n"
+                "To use AuthGem models, set one of these as environment secrets:\n"
+                "  • AUTHGEM_ACCESS_TOKEN — a valid Google OAuth access token\n"
+                "  • AUTHGEM_REFRESH_TOKEN — a Google OAuth refresh token (will auto-refresh)\n"
+                "You can obtain these by running the OAuth flow locally first, then copying\n"
+                "the tokens from ~/.glossarion/authgem_tokens.json"
+            )
+
+        return self._sign_in.sign_in(
+            self._sign_in_in_browser,
+            "your saved Google session has expired and could not be renewed" if tokens
+            else "no Google account is signed in",
+            signed_in=self._usable_access_token,
+        )
+
+    def _usable_access_token(self) -> Optional[str]:
+        """The saved access token while it is valid, else None."""
+        tokens = self.load_tokens()
+        if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
+            return tokens["access_token"]
+        return None
+
+    def _refresh_access_token(self) -> Optional[str]:
+        """A new access token from the saved refresh token, or None (runs once for all requests)."""
+        return self._usable_access_token() or (self._try_refresh(self.load_tokens() or {}) or {}).get("access_token")
+
+    def _sign_in_in_browser(self) -> str:
+        """The access token of a browser sign-in (runs once for all requests)."""
+        token = self._usable_access_token()
+        if token:
+            return token
+        new_tokens = run_oauth_flow()
+        self.save_tokens(new_tokens)
+        return new_tokens["access_token"]
 
     @property
     def has_tokens(self) -> bool:
@@ -1306,72 +1327,47 @@ def _build_gemini_request_body(
     # ── Thinking / reasoning configuration ──
     # Image models do not take thinking settings (the native route logs them as
     # "thinking not supported"), so an image request skips the thinking block.
-    enable_thinking = os.getenv("ENABLE_GEMINI_THINKING", "1") == "1" and not image_output
-    thinking_budget = int(os.getenv("THINKING_BUDGET", "-1"))
-    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "high").lower()
     stream_thinking = os.getenv("STREAM_THINKING_LOGS", "1") not in ("0", "false")
 
     model_lower = model.lower() if model else ""
     from gemini_policy import (uses_gemini_thinking_level, omit_gemini_legacy_parameters,
-                               gemini_thinking_level, all_thinking_levels)
+                               gemini_request_thinking, gemini_thinking_is_off)
     is_gemini_3 = uses_gemini_thinking_level(model_lower)
 
     if is_gemini_3:
         omit_gemini_legacy_parameters(gen_config, model_lower)
 
-    if thinking_level not in all_thinking_levels():   # incl. a level the catalog poll found in Google's table
-        thinking_level = "high"
-
-    if enable_thinking:
+    if not image_output:
         thinking_config: Dict = {}
 
+        # The settings as the native route sends them, thinking off included
+        thinking_level, thinking_budget = gemini_request_thinking(model_lower)
         if is_gemini_3:
             # Gemini 3: level-based thinking
-            if thinking_budget == 0:
-                if "flash" in model_lower:
-                    thinking_level = "minimal"
-                else:
-                    thinking_level = "low"
-            thinking_level = gemini_thinking_level(model_lower, thinking_level)
             thinking_config["thinkingLevel"] = thinking_level.upper()
-            # Gemini 3 Pro doesn't support minimal
-            if "pro" in model_lower and "flash" not in model_lower:
-                if thinking_level == "minimal":
-                    thinking_config["thinkingLevel"] = "LOW"
-        else:
+        elif thinking_budget >= 0:
             # Gemini 2.5 and earlier: budget-based thinking
-            if thinking_budget == 0:
-                thinking_config["thinkingBudget"] = 0
-            elif thinking_budget > 0:
-                thinking_config["thinkingBudget"] = thinking_budget
             # -1 = dynamic (don't set budget, let model decide)
+            thinking_config["thinkingBudget"] = thinking_budget
 
         # Include thoughts in stream so we can log them in real-time.
-        # SKIP for minimal thinking (or budget=0) — at that level the API
+        # SKIP for minimal thinking (or thinking off) — at that level the API
         # tags the actual output text as thought=True parts, which causes
         # translated content to display under "🧠 Thinking..." instead of
         # as normal text output.
-        _is_minimal = (thinking_level == "minimal") or (thinking_budget == 0)
+        _is_minimal = thinking_level == "minimal" or gemini_thinking_is_off()
         if stream_thinking and not _is_minimal:
             thinking_config["includeThoughts"] = True
 
         if thinking_config:
             gen_config["thinkingConfig"] = thinking_config
-    elif image_output:
+    else:
         gen_config["responseModalities"] = ["TEXT", "IMAGE"]
         image_config = {"imageSize": str(image_output.get("size") or "1K")}
         aspect_ratio = str(image_output.get("aspect_ratio") or "auto")
         if aspect_ratio != "auto":
             image_config["aspectRatio"] = aspect_ratio
         gen_config["imageConfig"] = image_config
-    else:
-        # Thinking explicitly disabled
-        if is_gemini_3:
-            # Gemini 3 can't fully disable thinking; use lowest level
-            lowest = "MINIMAL" if "flash" in model_lower else "LOW"
-            gen_config["thinkingConfig"] = {"thinkingLevel": lowest}
-        else:
-            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
 
     if gen_config:
         body["generationConfig"] = gen_config
@@ -2158,6 +2154,13 @@ def web_thinking_level() -> str:
     return level if level in _GEMINI_WEB_THINKING_CODES else "high"
 
 
+def _thinking_level_note(sent) -> str:
+    """``, lowered from xhigh`` when the level *sent* is not the one that is set, else ``''`` (for the log)."""
+    from gemini_policy import configured_gemini_thinking_level
+    from reasoning_compatibility import effort_change_note
+    return effort_change_note(configured_gemini_thinking_level(), sent)
+
+
 def _web_generate(page: _WebPage, prompt, images, model_id, timeout, _log, thinking: str = "high",
                   expect: str = "", on_served=None) -> _WebAnswer:
     """One StreamGenerate request. ``expect``, ``on_served``: see ``_WebAnswer``."""
@@ -2211,10 +2214,11 @@ def send_chat_completion_web(
         models = _web_models(page)
         name, model_id, label = _resolve_web_model(models, model)
         thinking = web_thinking_level()
+        level_text = f"{thinking.capitalize()}{_thinking_level_note(thinking)}"
         if name == DEFAULT_WEB_MODEL:
-            _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()} (when Auto picks a thinking model)")
+            _log(f"🧠 AuthGem: {label} · thinking level {level_text} (when Auto picks a thinking model)")
         else:
-            _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()}")
+            _log(f"🧠 AuthGem: {label} · thinking level {level_text}")
 
         def _served(served_id: str, served_label: str) -> None:
             served_model["model"] = served_web_model(models, served_id, served_label)
@@ -2632,7 +2636,7 @@ def _stream_gemini_common(
     _think_suffix = ""
     try:
         if "thinkingLevel" in _tc:
-            _think_suffix = f" (thinking level: {_tc['thinkingLevel']})"
+            _think_suffix = f" (thinking level: {_tc['thinkingLevel']}{_thinking_level_note(_tc['thinkingLevel'])})"
         elif "thinkingBudget" in _tc:
             _b = _tc["thinkingBudget"]
             if _b == 0:

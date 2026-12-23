@@ -93,6 +93,17 @@ class PackageService:
             return []
         return list(module.statuses())
 
+    def gpu_name(self) -> str:
+        """Blocking (asks the driver once per run): the NVIDIA card's name for "... found" beside the GPU choice,
+        '' without one (and on a phone)."""
+        module = self.module
+        if module is None or self.on_phone():
+            return ""
+        try:
+            return str(module.nvidia_gpu() or "")
+        except Exception:
+            return ""
+
     def missing(self, ids: Sequence[str]) -> list:
         """Blocking: the packages among ``ids`` that are not here yet (``runtime_packages.missing_for``)."""
         module = self.module

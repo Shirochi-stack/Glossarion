@@ -28,7 +28,7 @@ pub fn base_name(path: &str) -> String {
 }
 
 /// `os.path.splitext(name)[0]`: the name without its last extension (a leading dot is not one).
-fn strip_last_extension(name: &str) -> &str {
+pub fn strip_last_extension(name: &str) -> &str {
     match name.rfind('.') {
         Some(dot) if dot > 0 && !name[..dot].chars().all(|c| c == '.') => &name[..dot],
         _ => name,
@@ -41,6 +41,11 @@ fn digit_runs(text: &str) -> Vec<&str> {
         .find_iter(text)
         .map(|m| m.as_str())
         .collect()
+}
+
+/// The last number in `text`.
+pub fn last_number(text: &str) -> Option<i64> {
+    digit_runs(text).last().map(|d| parse_number(d))
 }
 
 fn parse_number(digits: &str) -> i64 {

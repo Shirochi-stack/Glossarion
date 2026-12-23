@@ -526,7 +526,7 @@ struct RapidParams {
     builtin: bool,
 }
 
-/// `_PPOCR_ENGINE_KWARGS`: the PP-OCRv6 manga detector, on the BGR image.
+/// `ppocr_engine.ENGINE_KWARGS`: the PP-OCR detectors, on the BGR image.
 const PPOCR_PARAMS: RapidParams = RapidParams {
     limit_side: DET_LIMIT_SIDE,
     limit_min: false,
@@ -885,12 +885,21 @@ fn parse_yml_character_dict(text: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// A recognizer's characters: PaddleX yml or a plain dict file (one per line).
+/// A recognizer's characters: PaddleX yml, a `preprocessor_config.json` (`character_list`, with the CTC blank first and
+/// the space last: both are added by [`ctc_labels`]) or a plain dict file (one per line).
 fn load_characters(path: &Path) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(path).map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
     let lower = path.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".yml") || lower.ends_with(".yaml") {
         parse_yml_character_dict(&text)
+    } else if lower.ends_with(".json") {
+        let config: serde_json::Value = serde_json::from_str(&text)?;
+        let listed = config["character_list"].as_array().ok_or_else(|| anyhow!("no character_list in {}", path.display()))?;
+        let mut listed: Vec<String> = listed.iter().skip(1).map(|c| c.as_str().unwrap_or("").to_string()).collect();
+        if listed.last().is_some_and(|c| c == " ") {
+            listed.pop();
+        }
+        Ok(listed)
     } else {
         Ok(text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect())
     }
@@ -1189,7 +1198,7 @@ impl RapidOcr {
 
     /// Text line boxes `[x0, y0, x1, y1]` (crop pixels) in reading order (rapidocr's top-to-bottom
     /// order for the built-in engine).
-    fn detect_lines(&self, crop: &RgbImage) -> Result<Vec<[u32; 4]>> {
+    pub(crate) fn detect_lines(&self, crop: &RgbImage) -> Result<Vec<[u32; 4]>> {
         let p = self.params;
         let (w, h) = crop.dimensions();
         let (rw, rh) = det_size_for(w, h, p.limit_side, p.limit_min);
@@ -1245,6 +1254,11 @@ impl RapidOcr {
             .map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32])
             .collect();
         Ok(reading_order(&as_f).into_iter().map(|i| scaled[i]).collect())
+    }
+
+    /// One line's text and its mean character score, with the first recognizer.
+    pub(crate) fn read_line(&self, line: &RgbImage) -> Result<(String, f32)> {
+        self.recognizers[0].read(line)
     }
 
     /// The built-in engine's page: resized to rapidocr's side limits, then letterboxed with black

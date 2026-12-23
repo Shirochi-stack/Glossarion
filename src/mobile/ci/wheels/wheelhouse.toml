@@ -1,5 +1,6 @@
-# The mobile wheelhouse: the security pins (cryptography==50.0.2, pillow==13.0.0) and the on-device
-# engine with vision (llama-cpp-python==0.3.37 with libmtmd).
+# The mobile wheelhouse: the security pins (cryptography==50.0.2, pillow==13.0.0), the on-device
+# engine with vision (llama-cpp-python==0.3.37 with libmtmd) and the video subtitle feature on phones
+# (av==19.0.2 with flet-libffmpeg==8.1.3, pywhispercpp==1.5.1).
 #
 # No index had Android/iOS cp313 wheels for these versions we could ship (pypi.flet.dev's
 # llama-cpp-python builds stop at 0.3.32 and lack libmtmd: LLAVA_BUILD=OFF; its pillow-13.0.0-1 iOS builds lack
@@ -20,7 +21,8 @@
 
 schema = 1
 
-# Every wheel we build or retag is tagged <name>-<version>-<build_tag>-cp313-cp313-<platform>.whl.
+# Every wheel we build or retag is tagged <name>-<version>-<build_tag>-cp313-cp313-<platform>.whl
+# (a C library's, [[wheel]] tag = "py3-none": <name>-<version>-<build_tag>-py3-none-<platform>.whl).
 # pip ranks a higher build tag above an otherwise identical index file (an exact tie goes
 # to the index), and pypi.flet.dev uses build tags <= 11 today.
 build_tag = 1000
@@ -220,3 +222,38 @@ targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "ip
 requires_dist = ["typing-extensions>=4.5.0", "numpy>=1.20.0", "diskcache>=5.6.1", "jinja2>=2.11.3"]
 requires_dist_android = ["typing-extensions>=4.5.0", "numpy>=1.20.0", "diskcache>=5.6.1", "jinja2>=2.11.3",
                          "flet-libcpp-shared>=27.2.12479018"]
+
+# Video subtitles on phones, where the ffmpeg program cannot run: FFmpeg's libraries for PyAV, src/video_media.py's
+# in-process back end. LGPL build (recipes/flet-libffmpeg; verify-native checks every library says so). pypi.flet.dev has
+# av 19.0.2 with a fuller flet-libffmpeg 8.1.3 (every encoder and network protocol); ours has what the app uses.
+# Listed before av: forge builds in this order and takes av's flet-libffmpeg from its own dist/. sha256 of FFmpeg's
+# release tarball, hashed on 2026-12-23 (https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz.asc signs the same file).
+[[wheel]]
+name = "flet-libffmpeg"
+version = "8.1.3"
+tag = "py3-none"
+recipe = "recipes/flet-libffmpeg"
+sdist_sha256 = "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3"
+sdist_url = "https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz"
+targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
+requires_dist = []
+
+[[wheel]]
+name = "av"
+version = "19.0.2"
+recipe = "recipes/av"
+sdist_sha256 = "bebbc52598886480f4d861c575dc2b020785d6c04e1308680ddcc545e1b94c66"
+sdist_url = "https://files.pythonhosted.org/packages/23/01/76b6bf563fe907597cf58f10d10168e93fe588b6db9f2658db87e87efa7e/av-19.0.2.tar.gz"
+targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
+requires_dist = ["flet-libffmpeg==8.1.3"]
+
+# Whisper on the phone itself: the on-device entries of the Transcription pool (src/whisper_on_device.py). One module
+# with whisper.cpp 1.8.5 linked in, so it shares no library with llama-cpp-python; no index has a mobile build.
+[[wheel]]
+name = "pywhispercpp"
+version = "1.5.1"
+recipe = "recipes/pywhispercpp"
+sdist_sha256 = "5df897e5dd9d9f16804fc937bd85b9f5880a0b29a55f8843585e0e03d76195e5"
+sdist_url = "https://files.pythonhosted.org/packages/9f/35/610787a277e177e6b7983277a35a2969c0876b46c0d889bc6a0c4b4ac4a7/pywhispercpp-1.5.1.tar.gz"
+targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
+requires_dist = ["numpy", "requests", "tqdm", "platformdirs"]

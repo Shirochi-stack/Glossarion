@@ -153,6 +153,11 @@ pub fn vertex_gemini_body(req: &CompletionRequest) -> Value {
     if let Some(s) = req.stop_sequences.as_ref().filter(|s| !s.is_empty()) {
         gen.insert("stopSequences".into(), json!(s));
     }
+    if !req.model.to_ascii_lowercase().contains("image") {
+        if let Some(thinking) = crate::adapter::gemini_thinking_config(req) {
+            gen.insert("thinkingConfig".into(), thinking);
+        }
+    }
     let mut body = json!({ "contents": contents, "generationConfig": Value::Object(gen) });
     if !req.system_prompt.trim().is_empty() {
         body["systemInstruction"] = json!({"parts": [{"text": req.system_prompt}]});
@@ -940,6 +945,20 @@ mod tests {
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "sys");
         assert_eq!(body["contents"][1]["role"], "model");
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 50);
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn vertex_gemini_body_sends_the_thinking_level() {
+        let mut req = CompletionRequest {
+            model: "gemini-helium".into(),
+            messages: vec![msg("user", "a")],
+            reasoning_effort: Some("xhigh".into()),
+            ..Default::default()
+        };
+        assert_eq!(vertex_gemini_body(&req)["generationConfig"]["thinkingConfig"]["thinkingLevel"], "XHIGH");
+        req.model = "gemini-3-pro-image-preview".into();
+        assert!(vertex_gemini_body(&req)["generationConfig"].get("thinkingConfig").is_none());
     }
 
     #[test]

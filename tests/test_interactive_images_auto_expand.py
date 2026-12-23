@@ -392,6 +392,9 @@ def test_the_object_sheet_uses_the_object_prompts_with_the_object_profile(tmp_pa
     assert asked == pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT.replace('{character_name}', 'Lantern').replace(
         '{glossary_entry}', 'Lantern: a brass lantern with a blue flame').replace(
         '{passages}', 'Mira walked to the lantern gate.')
+    # the not-visible line goes word for word, its JSON braces kept (only known {names} are filled)
+    assert ('\nIf Lantern is not something that can be seen, such as a surname, title, concept, skill or term, reply '
+            'instead with only {"type": "Other", "comment": ""}, the comment filled in.\n') in asked
     # an edited object prompt is the one used
     custom = _book(tmp_path / 'again', chapters=1)
     rig = Rig()
@@ -467,8 +470,8 @@ OBJECT_SHEET_PROMPT = (
     "and back, plus a close-up of its details, plain light background, no people, no text. Every view shows the "
     "same object with the same details. It is a thing, not a character: no face, eyes, arms or legs unless its "
     "description says it has them.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}")
-#: the owner-approved object profile prompt (675 characters), character for character
-OBJECT_PROFILE_PROMPT = (
+#: the owner-approved object profile prompt of 9.15.35 (675 characters), character for character
+PRIOR_OBJECT_PROFILE_PROMPT = (
     "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n"
     "If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply "
     "with only the word unspecified.\n{glossary_entry}\nPassages from the novel that mention {character_name}:\n"
@@ -476,12 +479,40 @@ OBJECT_PROFILE_PROMPT = (
     '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
     'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
     'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+#: the owner-approved object profile prompt of 2026-12-20 (720 characters): the not-visible reply is its own JSON
+#: object, the comment filled in
+UNTYPED_OBJECT_PROFILE_PROMPT = (
+    "Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n"
+    "{glossary_entry}\nPassages from the novel that mention {character_name}:\n"
+    "{passages}\nReply with only this JSON object, filled in:\n"
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply '
+    'instead with only {"appearance": "unspecified", "comment": ""}, the comment filled in.\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+#: the owner-approved text of 2026-12-21 with the profile's "type" (726 characters): "type": "Object" in the JSON line, the
+#: not-visible reply {"type": "Other", "comment": ""}
+OBJECT_PROFILE_PROMPT = UNTYPED_OBJECT_PROFILE_PROMPT.replace(
+    '{"appearance": {"shape"', '{"type": "Object", "appearance": {"shape"').replace(
+    '{"appearance": "unspecified", "comment": ""}', '{"type": "Other", "comment": ""}')
+#: the 690 character draft of that day (never shipped)
+DRAFT_OBJECT_PROFILE_PROMPT = UNTYPED_OBJECT_PROFILE_PROMPT.replace(
+    'reply instead with only {"appearance": "unspecified", "comment": ""}, the comment filled in.',
+    'write "appearance": "unspecified" and still fill in "comment".')
 
 
 def test_the_object_prompts_are_the_owners_texts_and_profile_fields():
     sheet, profile = pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT, pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
     assert len(sheet) == 418 and sheet == OBJECT_SHEET_PROMPT
-    assert len(profile) == 675 and profile == OBJECT_PROFILE_PROMPT
+    assert len(profile) == 726 and profile == OBJECT_PROFILE_PROMPT
+    assert core.UNTYPED_OBJECT_PROFILE_PROMPT == UNTYPED_OBJECT_PROFILE_PROMPT and len(UNTYPED_OBJECT_PROFILE_PROMPT) == 720
+    assert core.PRIOR_OBJECT_PROFILE_PROMPT == PRIOR_OBJECT_PROFILE_PROMPT and len(PRIOR_OBJECT_PROFILE_PROMPT) == 675
+    assert core.DRAFT_OBJECT_PROFILE_PROMPT == DRAFT_OBJECT_PROFILE_PROMPT and len(DRAFT_OBJECT_PROFILE_PROMPT) == 690
+    # both earlier texts upgrade to it (CRLF / trailing spaces ignored); an edited one stays
+    for old in (PRIOR_OBJECT_PROFILE_PROMPT, DRAFT_OBJECT_PROFILE_PROMPT, UNTYPED_OBJECT_PROFILE_PROMPT):
+        assert core.upgrade_old_object_profile_prompt(old.replace('\n', '\r\n') + '  ') == profile
+    assert core.upgrade_old_object_profile_prompt(DRAFT_OBJECT_PROFILE_PROMPT + '\nMine.') == \
+        DRAFT_OBJECT_PROFILE_PROMPT + '\nMine.'
     assert core.OBJECT_REFERENCE_PLACEHOLDERS == ('art_style', 'character_name', 'glossary_entry', 'character_profile',
                                                   'reference_list')
     assert core.OBJECT_PROFILE_PLACEHOLDERS == ('character_name', 'glossary_entry', 'passages')
@@ -503,7 +534,7 @@ def test_the_object_prompts_are_the_owners_texts_and_profile_fields():
     request = core.object_profile_request_text(core.settings_from_config({}), 'Lantern', 'Lantern: brass', ['p1', 'p2'])
     assert request == profile.replace('{character_name}', 'Lantern').replace('{glossary_entry}', 'Lantern: brass').replace(
         '{passages}', 'p1\np2')
-    assert core.object_profile_request_text(core.settings_from_config({}), 'Lantern', '', []).split('\n')[2] == \
+    assert core.object_profile_request_text(core.settings_from_config({}), 'Lantern', '', []).split('\n')[1] == \
         'Passages from the novel that mention Lantern:'    # no glossary text: its line is removed
 
 

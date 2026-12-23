@@ -1452,6 +1452,8 @@ class ModelsKeysFeature:
                     "translation")
         if key in ("use_main_key_fallback", "fallback_key_shuffle"):
             pool = "fallback"
+        elif key in ("transcription_local_device", "video_transcribe_backend"):
+            pool = "transcription"
         return self.make_screen(parse_route(build_route("settings.keys.pool", {"pool": pool})))
 
     def detach(self) -> None:

@@ -5,7 +5,8 @@
 //! * `compress_glossary_strict_gender_matching` (the old strict-matching toggle) becomes
 //!   `compress_glossary_strict_matching_mode` (`owner_state._upgrade_strict_gender_matching`);
 //! * `pdf_render_mode` "xhtml"/"html", the historical default, moves to "fast_semantic" once,
-//!   recorded in `pdf_fast_engine_migrated` (`owner_state.py`).
+//!   recorded in `pdf_fast_engine_migrated` (`owner_state.py`);
+//! * retired settings ([`RETIRED_KEYS`]: the Glossary Name Check's old NER toggle) are dropped.
 
 use serde_json::{Map, Value};
 
@@ -80,8 +81,55 @@ pub fn upgrade_legacy_settings(map: &mut Map<String, Value>) -> Vec<&'static str
         done.push("pdf_fast_engine_migrated");
     }
 
+    // the Glossary Name Check finds names with NER only: its separate "Use Named Entity Recognition
+    // model (NER)" toggle is gone
+    for key in RETIRED_KEYS {
+        if map.remove(*key).is_some() {
+            done.push(key);
+        }
+    }
+
+    // Review first became the Glossary Name Check's default (recorded, once)
+    if migrate_name_check_mode(map) {
+        done.push(NAME_CHECK_MIGRATIONS);
+    }
+
     done
 }
+
+/// The Glossary Name Check's one-time migrations, recorded by id (as PySide6 / Flet record them).
+pub const NAME_CHECK_MIGRATIONS: &str = "glossary_name_check_migrations";
+/// Review first became the default: a saved "auto" becomes "review" once; a later Auto-fix is kept.
+pub const MODE_REVIEW_DEFAULT: &str = "mode_review_default";
+
+/// Apply the `mode_review_default` migration to `map` (holding `glossary_name_check_mode` and
+/// [`NAME_CHECK_MIGRATIONS`] when saved). Without the id a saved "auto" becomes "review" and the id
+/// is recorded (also when nothing changed); returns whether the map changed.
+pub fn migrate_name_check_mode(map: &mut Map<String, Value>) -> bool {
+    let mut ids: Vec<Value> = match map.get(NAME_CHECK_MIGRATIONS) {
+        Some(Value::Array(a)) => a.clone(),
+        // a JSON list saved as text
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if ids.iter().any(|v| v.as_str() == Some(MODE_REVIEW_DEFAULT)) {
+        return false;
+    }
+    let auto = map
+        .get("glossary_name_check_mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
+    if auto {
+        map.insert("glossary_name_check_mode".into(), Value::String("review".into()));
+    }
+    ids.push(Value::String(MODE_REVIEW_DEFAULT.into()));
+    map.insert(NAME_CHECK_MIGRATIONS.into(), Value::Array(ids));
+    true
+}
+
+/// Settings that no longer exist: dropped from an imported config and from the saved store when the
+/// database opens (`db.rs`).
+pub const RETIRED_KEYS: &[&str] = &["glossary_name_check_use_ner"];
 
 #[cfg(test)]
 mod tests {
@@ -143,8 +191,39 @@ mod tests {
         upgrade_legacy_settings(&mut m);
         assert_eq!(m["pdf_render_mode"], "xhtml");
 
-        let mut m = obj(json!({}));
+        // a config that already had every upgrade: nothing changes
+        let mut m = obj(json!({ "glossary_name_check_migrations": ["mode_review_default"] }));
         assert!(upgrade_legacy_settings(&mut m).is_empty());
-        assert!(m.is_empty());
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn name_check_mode_moves_to_review_once() {
+        // without the id: a saved Auto-fix becomes Review first, and the id is recorded
+        let mut m = obj(json!({ "glossary_name_check_mode": "auto" }));
+        assert!(migrate_name_check_mode(&mut m));
+        assert_eq!(m["glossary_name_check_mode"], "review");
+        assert_eq!(m[NAME_CHECK_MIGRATIONS], json!([MODE_REVIEW_DEFAULT]));
+        // recorded also when nothing changed, keeping other ids
+        let mut m = obj(json!({ "glossary_name_check_migrations": ["other"] }));
+        assert!(migrate_name_check_mode(&mut m));
+        assert!(!m.contains_key("glossary_name_check_mode"));
+        assert_eq!(m[NAME_CHECK_MIGRATIONS], json!(["other", MODE_REVIEW_DEFAULT]));
+        // once recorded, a later Auto-fix choice is kept
+        let mut m = obj(json!({ "glossary_name_check_mode": "auto", "glossary_name_check_migrations": [MODE_REVIEW_DEFAULT] }));
+        assert!(!migrate_name_check_mode(&mut m));
+        assert_eq!(m["glossary_name_check_mode"], "auto");
+        // an imported PySide6 config gets the same treatment
+        let mut m = obj(json!({ "glossary_name_check_mode": "auto" }));
+        assert!(upgrade_legacy_settings(&mut m).contains(&NAME_CHECK_MIGRATIONS));
+        assert_eq!(m["glossary_name_check_mode"], "review");
+    }
+
+    #[test]
+    fn the_retired_ner_toggle_is_dropped() {
+        let mut m = obj(json!({ "glossary_name_check_use_ner": false, "glossary_name_check": true }));
+        assert_eq!(upgrade_legacy_settings(&mut m), vec!["glossary_name_check_use_ner", NAME_CHECK_MIGRATIONS]);
+        assert!(!m.contains_key("glossary_name_check_use_ner"));
+        assert_eq!(m["glossary_name_check"], true);
     }
 }

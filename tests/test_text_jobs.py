@@ -218,13 +218,18 @@ def test_process_text_file_is_moved_verbatim(legacy_tg):
     edits = _Edits(insert_before=[("if translation_main is None:\n    self.append_log('❌ Translation module is not available')\n    return False",
                                    "translation_main = self._backend_entry('translation_main')")],
                    **_SNAPSHOT_RESTORE)
+    # 2026-12-22: the subtitle run of one language of a video (video_subtitle_job)
+    direct_text = ("if getattr(self, '_input_output_run_active', False):\n"
+                   "    self._apply_direct_text_runtime_environment()")
+    edits.replace.append(([ast.unparse(s) for s in _stmt(direct_text)],
+                          direct_text + "\nself._apply_video_run_environment()"))
     # bedb340a (owner): plan-quota errors (entitlement_error) skip the traceback like config_error;
     # 2026-10-24: so do Arena's reCAPTCHA rejections (autharena_verification_error)
     edits.replace.append(([ast.unparse(s) for s in _stmt(
         "is_config_error = getattr(e, 'error_type', None) == 'config_error'")],
         "is_config_error = getattr(e, 'error_type', None) in ('config_error', 'entitlement_error', "
         "'autharena_verification_error')"))
-    _assert_moved(legacy_tg["_process_text_file"], new["_process_text_file"], edits, expected_hits=4)
+    _assert_moved(legacy_tg["_process_text_file"], new["_process_text_file"], edits, expected_hits=5)
     _assert_moved(legacy_tg["_run_parallel_metadata_files"], new["_run_parallel_metadata_files"])
 
 
@@ -246,6 +251,9 @@ def test_extract_glossary_is_moved_verbatim(legacy_tg):
         ],
         insert_before=[
             ("os.environ.update(env_updates)",
+             # 2026-12-22: a video's glossary is in the first of its languages (video_subtitle_job)
+             "env_updates['GLOSSARY_TARGET_LANGUAGE'] = (self._video_glossary_language(file_path) "
+             "or env_updates['GLOSSARY_TARGET_LANGUAGE'])\n"
              "config_file = CONFIG_FILE\n"
              "if key_scope() is not None:\n"
              "    config_file = os.environ.get('CONFIG_FILE') or config_file\n"

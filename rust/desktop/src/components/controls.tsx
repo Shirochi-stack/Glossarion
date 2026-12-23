@@ -338,14 +338,20 @@ export function SelectDropdown({ options, value, onChange, disabled, label, clas
 }
 
 /** Interactive tag-chip editor for list settings (eliminates raw JSON `[]` brackets!). */
-export function TagListField({ label, value, onChange, disabled }: {
+export function TagListField({ label, value, onChange, disabled, renderItem, refuse }: {
   label: string; value: unknown; onChange: (v: string[]) => void; disabled: boolean;
+  /** Another chip for an item; null: the usual one. */
+  renderItem?: (item: string) => ReactNode;
+  /** True: the typed item is not added. */
+  refuse?: (item: string) => boolean;
 }) {
   const items = Array.isArray(value) ? value.map((x) => String(x)) : [];
   const [draft, setDraft] = useState("");
   const add = () => {
     const clean = draft.trim();
-    if (!clean || items.includes(clean)) return;
+    if (!clean) return;
+    if (refuse?.(clean)) return setDraft("");
+    if (items.includes(clean)) return;
     onChange([...items, clean]);
     setDraft("");
   };
@@ -353,7 +359,7 @@ export function TagListField({ label, value, onChange, disabled }: {
     <div className="w-full space-y-2">
       {items.length > 0 ? (
         <div className="flex flex-wrap gap-1.5">
-          {items.map((item, idx) => (
+          {items.map((item, idx) => renderItem?.(item) ?? (
             <span
               key={`${item}-${idx}`}
               className="inline-flex items-center gap-1.5 rounded-[6px] border border-hairline bg-field px-2.5 py-1 text-[12px] text-fg"
@@ -576,9 +582,14 @@ export function KeyValueField({ value, onChange, disabled }: {
 }
 
 /** In-app modal replacing broken `window.confirm()` on Linux WebKitGTK. */
-export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", danger = false, onConfirm, onCancel }: {
-  open: boolean; title: string; message: string; confirmLabel?: string; danger?: boolean;
+export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel, choices, onChoice, children }: {
+  open: boolean; title: string; message: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean;
   onConfirm: () => void; onCancel: () => void;
+  /** Several answers instead of one Confirm button, one under the other; the first is the suggested one. */
+  choices?: Array<{ id: string; label: string }>;
+  onChoice?: (id: string) => void;
+  /** More controls between the message and the buttons. */
+  children?: ReactNode;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -591,23 +602,44 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", d
     <Modal onClose={onCancel} label={title} maxWidth={400} scroll className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
       <p className="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-muted">{message}</p>
+      {choices?.length ? (
+        <div className="mt-4 flex flex-col gap-1.5">
+          {choices.map((c, i) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => onChoice?.(c.id)}
+              className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] ${
+                i === 0
+                  ? "bg-accent font-semibold text-white hover:opacity-95"
+                  : "border border-hairline bg-card font-medium text-fg hover:bg-card-hover"
+              }`}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {children}
       <div className="mt-5 flex justify-end gap-2">
         <button
           type="button"
           onClick={onCancel}
           className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
         >
-          Cancel
+          {cancelLabel}
         </button>
-        <button
-          type="button"
-          onClick={onConfirm}
-          className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 ${
-            danger ? "bg-danger" : "bg-accent"
-          }`}
-        >
-          {confirmLabel}
-        </button>
+        {!choices?.length && (
+          <button
+            type="button"
+            onClick={onConfirm}
+            className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 ${
+              danger ? "bg-danger" : "bg-accent"
+            }`}
+          >
+            {confirmLabel}
+          </button>
+        )}
       </div>
     </Modal>
   );
@@ -649,6 +681,48 @@ function NumberField({ meta, value, onChange, disabled }: {
   );
 }
 
+/** PySide6's "minimum length" slider (`glossary_min_chars_slider_row`) and its percentage slider ("Ignore rare
+ * gender flips"): whole numbers with the value spelled out beside it. The value is saved when the handle is let go, not at every step of a drag. */
+function SliderField({ meta, value, onChange, disabled }: {
+  meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean;
+}) {
+  const min = meta.min ?? 0;
+  const max = meta.max ?? 10;
+  const n = Number(value ?? meta.default);
+  const saved = Math.min(max, Math.max(min, Number.isFinite(n) ? n : min));
+  const [current, setCurrent] = useState(saved);
+  useEffect(() => setCurrent(saved), [saved]);
+  const commit = () => {
+    if (current !== saved) onChange(current);
+  };
+  const text = meta.unit === "%" ? `${current}%` : current === 0 ? "0 (no minimum)" : `${current} ${meta.unit ?? ""}`.trim();
+  return (
+    <span className="inline-flex items-center gap-3">
+      <input
+        aria-label={meta.label}
+        aria-valuetext={text}
+        type="range"
+        className="gl-range w-[180px]"
+        value={current}
+        min={min}
+        max={max}
+        step={1}
+        disabled={disabled}
+        onChange={(e) => setCurrent(Number(e.target.value))}
+        onPointerUp={commit}
+        onKeyUp={commit}
+        onBlur={commit}
+      />
+      <span className="w-[110px] text-[12.5px] text-muted tabular-nums">{text}</span>
+    </span>
+  );
+}
+
+/** A text whose default has line breaks stays a multi-line box when it is emptied. */
+export function isMultilineDefault(meta: SettingMeta): boolean {
+  return typeof meta.default === "string" && meta.default.includes("\n");
+}
+
 function StringField({ meta, value, onChange, disabled, placeholder }: {
   meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean; placeholder?: string;
 }) {
@@ -661,7 +735,7 @@ function StringField({ meta, value, onChange, disabled, placeholder }: {
     if (isMaskedSecret && text.trim() === "") return;
     if (text !== str) onChange(text);
   };
-  const long = /prompt|pattern|template|css|sequences/i.test(meta.key) || str.length > 72 || str.includes("\n");
+  const long = /prompt|pattern|template|css|sequences/i.test(meta.key) || str.length > 72 || str.includes("\n") || isMultilineDefault(meta);
   if (long && !meta.secret) {
     return (
       <textarea
@@ -722,6 +796,7 @@ export function SettingControl({ meta, value, onChange, locked, placeholder }: {
       return <Toggle checked={Boolean(value)} onChange={onChange} disabled={disabled} label={meta.label} />;
     case "int":
     case "float":
+      if (meta.widget === "slider") return <SliderField meta={meta} value={value} onChange={onChange} disabled={disabled} />;
       return <NumberField meta={meta} value={value} onChange={onChange} disabled={disabled} />;
     case "choice": {
       const opts = choicePairs(meta.choices ?? []);

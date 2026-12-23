@@ -14,7 +14,9 @@ use crate::events::EventBus;
 use anyhow::Result;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::epub::{extract_html_heading, is_generic_chapter_stem};
-use glossarion_core::glossary::GlossaryTerm;
+use glossarion_core::relations_view::RequestChapter;
+use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::{ChatMessage, CompletionRequest, ProviderRegistry};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -33,9 +35,43 @@ pub const DEFAULT_BATCH_HEADER_PROMPT: &str =
     "Translate these chapter titles to {target_lang}.\n\
 - For titles with parenthetical text, translate both the main title and the parenthetical content.\n\
 - Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n\
+- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n\
+Return ONLY a JSON object with chapter numbers as keys.\n\
+Format: {\"1\": \"translated title\", \"2\": \"translated title\"}";
+
+/// The `batch_header_prompt` default up to 9.15.x: its "Preserve the chapter number format exactly as shown."
+/// line kept source chapter numbers untranslated; PySide6 `metadata_defaults.OLD_BATCH_HEADER_PROMPT`.
+pub const OLD_BATCH_HEADER_PROMPT: &str =
+    "Translate these chapter titles to {target_lang}.\n\
+- For titles with parenthetical text, translate both the main title and the parenthetical content.\n\
+- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n\
 - Preserve the chapter number format exactly as shown.\n\
 Return ONLY a JSON object with chapter numbers as keys.\n\
 Format: {\"1\": \"translated title\", \"2\": \"translated title\"}";
+
+/// A saved `batch_header_prompt` that is exactly [`OLD_BATCH_HEADER_PROMPT`] (`\r\n` line endings accepted)
+/// becomes [`DEFAULT_BATCH_HEADER_PROMPT`]; any other text, even one character different, stays
+/// (PySide6 `metadata_defaults.upgrade_old_batch_header_prompt`).
+pub fn upgrade_old_batch_header_prompt(text: &str) -> String {
+    if text.replace("\r\n", "\n") == OLD_BATCH_HEADER_PROMPT {
+        DEFAULT_BATCH_HEADER_PROMPT.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The config write of the batch header prompt upgrade, run when the engine opens its settings: the saved
+/// prompt when it is exactly the old default, else empty.
+pub fn stored_prompt_migration(cfg: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut updates = serde_json::Map::new();
+    if let Some(text) = cfg.get("batch_header_prompt").and_then(Value::as_str) {
+        let new = upgrade_old_batch_header_prompt(text);
+        if new != text {
+            updates.insert("batch_header_prompt".into(), Value::String(new));
+        }
+    }
+    updates
+}
 
 /// Parsed `translated_headers.txt` or `TOC.txt` cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -593,16 +629,56 @@ pub fn rewrite_html_header(html: &str, new_title: &str) -> (String, bool) {
     (content, changed)
 }
 
+/// What [`apply_headers_to_html_dir`] did with the translated headers of a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeaderApplyStats {
+    /// Chapters of this run that have a translated header.
+    pub total: usize,
+    /// Files rewritten with the translated header.
+    pub updated: usize,
+    /// Files whose `<title>` and heading already were the translated header (PySide6's
+    /// "already up-to-date (skipped write)").
+    pub up_to_date: usize,
+    /// Chapters without an output file on disk.
+    pub no_file: usize,
+    /// Files that could not be read or written.
+    pub failed: usize,
+}
+
+impl HeaderApplyStats {
+    /// The log line: how many files got their header and why the others did not.
+    pub fn log_line(&self) -> String {
+        let mut line = format!(
+            "📝 Applied translated headers to {} of {} chapter HTML file(s)",
+            self.updated, self.total
+        );
+        let mut why = Vec::new();
+        if self.up_to_date > 0 {
+            why.push(format!("{} already had the translated header", self.up_to_date));
+        }
+        if self.no_file > 0 {
+            why.push(format!("{} had no output file", self.no_file));
+        }
+        if self.failed > 0 {
+            why.push(format!("{} could not be read or written", self.failed));
+        }
+        if !why.is_empty() {
+            line.push_str("; ");
+            line.push_str(&why.join(", "));
+        }
+        line
+    }
+}
+
 /// Apply translated headers (with optional `batch_header_prepend_number_pattern`) directly to
-/// translated HTML files on disk in `output_dir`. Returns `(updated_count, skipped_count)`.
+/// translated HTML files on disk in `output_dir`.
 pub fn apply_headers_to_html_dir(
     output_dir: &Path,
     spine: &[SpineHeaderInfo],
     translated: &BTreeMap<usize, String>,
     prepend_pattern: &str,
-) -> (usize, usize) {
-    let mut updated = 0usize;
-    let mut skipped = 0usize;
+) -> HeaderApplyStats {
+    let mut stats = HeaderApplyStats::default();
     let mut seq_offset = 0usize;
 
     for info in spine {
@@ -612,10 +688,12 @@ pub fn apply_headers_to_html_dir(
         let Some(raw_title) = translated.get(&info.number) else {
             continue;
         };
+        stats.total += 1;
         let final_title = prepend_number_pattern(prepend_pattern, raw_title, seq_offset);
         seq_offset += 1;
 
         if info.output_file.is_empty() {
+            stats.no_file += 1;
             continue;
         }
         let html_path = {
@@ -627,66 +705,41 @@ pub fn apply_headers_to_html_dir(
             }
         };
         if !html_path.is_file() {
+            stats.no_file += 1;
             continue;
         }
-        if let Ok(html) = std::fs::read_to_string(&html_path) {
-            let (rewritten, changed) = rewrite_html_header(&html, &final_title);
-            if changed {
-                let tmp = html_path.with_extension("html.tmp");
-                if std::fs::write(&tmp, &rewritten).is_ok()
-                    && std::fs::rename(&tmp, &html_path).is_ok()
-                {
-                    updated += 1;
+        match std::fs::read_to_string(&html_path) {
+            Ok(html) => {
+                let (rewritten, changed) = rewrite_html_header(&html, &final_title);
+                if !changed {
+                    stats.up_to_date += 1;
+                    continue;
                 }
-            } else {
-                skipped += 1;
+                let tmp = html_path.with_extension("html.tmp");
+                if std::fs::write(&tmp, &rewritten).is_ok() && std::fs::rename(&tmp, &html_path).is_ok() {
+                    stats.updated += 1;
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    stats.failed += 1;
+                }
             }
+            Err(_) => stats.failed += 1,
         }
     }
-    (updated, skipped)
+    stats
 }
 
-/// Build a concise glossary reference snippet containing only terms whose source text appears
-/// in any of the chapter titles in `batch`.
-///
-/// The lead-in is the Glossary Append Prompt setting (the same text Glossarion puts in front of a glossary).
-fn build_batch_glossary_hint(
-    batch: &[(usize, String)],
-    glossary: &[GlossaryTerm],
-    lead_in: &str,
-) -> String {
-    if glossary.is_empty() {
-        return String::new();
+/// The titles of a request as PySide6 sends them (`json.dumps(batch, ensure_ascii=False, indent=2)`):
+/// in chapter order. A `serde_json::Map` sorts its keys as text, which put "10" and "100" before "2".
+fn header_batch_json(batch: &[(usize, String)]) -> String {
+    if batch.is_empty() {
+        return "{}".into();
     }
-    let combined: String = batch
+    let rows: Vec<String> = batch
         .iter()
-        .map(|(_, t)| t.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut lines = Vec::new();
-    let mut seen = HashSet::new();
-    for term in glossary {
-        let src = term.source.trim();
-        let tr = term.translation.trim();
-        if src.is_empty() || tr.is_empty() || !seen.insert(src) {
-            continue;
-        }
-        if combined.contains(src) {
-            lines.push(format!("- {src} => {tr}"));
-            if lines.len() >= 120 {
-                break;
-            }
-        }
-    }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\n{}\n{}",
-            lead_in.trim_end_matches('\n'),
-            lines.join("\n")
-        )
-    }
+        .map(|(num, title)| format!("  \"{num}\": {}", serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into())))
+        .collect();
+    format!("{{\n{}\n}}", rows.join(",\n"))
 }
 
 /// The first entry of each distinct (trimmed) source title, as Glossarion's TOC translation sends them
@@ -780,11 +833,13 @@ pub async fn translate_book_headers(
     book_id: &str,
     output_dir: &Path,
     spine: &[SpineHeaderInfo],
-    glossary: &[GlossaryTerm],
+    glossary: &GlossaryStore,
     model_spec: &str,
     force_retranslate: bool,
     update_html_files: bool,
     toc_per_batch: Option<i64>,
+    // the file of the chapter this job translated last, if any: whose genders the names have (PySide6)
+    last_file: &str,
     cancel: &CancellationToken,
 ) -> Result<BatchHeaderOutcome> {
     std::fs::create_dir_all(output_dir)?;
@@ -878,6 +933,7 @@ pub async fn translate_book_headers(
         let user_tmpl = config
             .get_str("batch_header_prompt")
             .filter(|s| !s.trim().is_empty())
+            .map(|s| upgrade_old_batch_header_prompt(&s))
             .unwrap_or_else(|| DEFAULT_BATCH_HEADER_PROMPT.into());
         let system_prompt = sys_tmpl.replace("{target_lang}", &output_lang);
         let user_prompt_base = user_tmpl.replace("{target_lang}", &output_lang);
@@ -954,24 +1010,23 @@ pub async fn translate_book_headers(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let mut payload_map = serde_json::Map::new();
-                for (num, title) in &batch {
-                    payload_map.insert(num.to_string(), Value::String(title.clone()));
-                }
-                let glossary_hint = build_batch_glossary_hint(
-                    &batch,
-                    glossary,
-                    &crate::tsettings::Settings::new(config).prompt("append_glossary_prompt", ""),
-                );
-                let user_msg = format!(
-                    "{user_prompt_base}{glossary_hint}\n\n{}",
-                    serde_json::to_string_pretty(&Value::Object(payload_map))
-                        .unwrap_or_default()
-                );
+                let titles = header_batch_json(&batch);
+                let chapter = batch.first().map(|(number, _)| RequestChapter { num: Some(*number as f64), ..Default::default() });
+                let gender_chapter = chapter.clone().map(|c| RequestChapter { file: last_file.into(), ..c });
+                let request = GlossaryRequest {
+                    book_id,
+                    source_text: Some(&titles),
+                    chapter: chapter.as_ref(),
+                    gender_chapter: gender_chapter.as_ref(),
+                    ..Default::default()
+                };
+                let (system_prompt, _) =
+                    crate::tsettings::system_with_glossary(config, glossary, &system_prompt, &request);
+                let user_msg = format!("{user_prompt_base}\n\n{titles}");
 
                 let req = CompletionRequest {
                     model: model_spec.to_string(),
-                    system_prompt: system_prompt.clone(),
+                    system_prompt,
                     messages: vec![ChatMessage {
                         role: "user".into(),
                         content: user_msg,
@@ -991,6 +1046,7 @@ pub async fn translate_book_headers(
                     base_req: &req,
                     max_retries: 2,
                     cancel,
+                    soft_stop: None,
                     bus: Some(bus),
                     job_id,
                     book_id,
@@ -1076,20 +1132,20 @@ pub async fn translate_book_headers(
         .get_str("batch_header_prepend_number_pattern")
         .unwrap_or_default();
     let html_updated = if update_html_files && !cache.translated_headers.is_empty() {
-        let (upd, _skip) =
+        let stats =
             apply_headers_to_html_dir(output_dir, spine, &cache.translated_headers, &prepend_pattern);
-        if upd > 0 {
+        if stats.total > 0 {
             bus.log_stage(
                 job_id,
                 book_id,
                 "headers",
-                "info",
+                if stats.failed > 0 { "warn" } else { "info" },
                 "headers_applied",
-                format!("📝 Applied translated headers to {upd} chapter HTML file(s)"),
+                stats.log_line(),
                 None,
             );
         }
-        upd
+        stats.updated
     } else {
         0
     };
@@ -1161,6 +1217,36 @@ pub fn resolve_compile_chapter_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_batch_header_default_is_upgraded_and_edited_prompts_stay() {
+        assert_eq!(OLD_BATCH_HEADER_PROMPT.chars().count(), 420);
+        assert_eq!(DEFAULT_BATCH_HEADER_PROMPT.chars().count(), 446);
+        assert_eq!(
+            DEFAULT_BATCH_HEADER_PROMPT,
+            OLD_BATCH_HEADER_PROMPT.replace(
+                "- Preserve the chapter number format exactly as shown.\n",
+                "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
+            )
+        );
+        // the exact old default (also with CRLF line endings) becomes the new default
+        assert_eq!(upgrade_old_batch_header_prompt(OLD_BATCH_HEADER_PROMPT), DEFAULT_BATCH_HEADER_PROMPT);
+        let crlf = OLD_BATCH_HEADER_PROMPT.replace('\n', "\r\n");
+        assert_eq!(upgrade_old_batch_header_prompt(&crlf), DEFAULT_BATCH_HEADER_PROMPT);
+        // the new default and any edited text stay as they are
+        assert_eq!(upgrade_old_batch_header_prompt(DEFAULT_BATCH_HEADER_PROMPT), DEFAULT_BATCH_HEADER_PROMPT);
+        let edited = format!("{OLD_BATCH_HEADER_PROMPT} ");
+        assert_eq!(upgrade_old_batch_header_prompt(&edited), edited);
+        let edited = OLD_BATCH_HEADER_PROMPT.replace("accurately", "faithfully");
+        assert_eq!(upgrade_old_batch_header_prompt(&edited), edited);
+        // the stored-config migration writes only the exact old default
+        let cfg = json!({"batch_header_prompt": OLD_BATCH_HEADER_PROMPT});
+        let updates = stored_prompt_migration(cfg.as_object().unwrap());
+        assert_eq!(updates.get("batch_header_prompt").and_then(Value::as_str), Some(DEFAULT_BATCH_HEADER_PROMPT));
+        for kept in [json!({"batch_header_prompt": edited}), json!({"batch_header_prompt": DEFAULT_BATCH_HEADER_PROMPT}), json!({})] {
+            assert!(stored_prompt_migration(kept.as_object().unwrap()).is_empty());
+        }
+    }
 
     #[test]
     fn roundtrips_legacy_translated_headers_txt_and_excludes_failed_entries() {
@@ -1417,6 +1503,57 @@ mod tests {
         cache.output_files.insert(2, "ch2".into());
         let aligned = rekey_header_cache(&cache, &spine);
         assert_eq!(aligned.translated_headers.get(&2).map(String::as_str), Some("Two"));
+    }
+
+    #[test]
+    fn applies_over_a_heading_that_kept_the_chinese_number_and_counts_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        // the main translation kept the Chinese chapter number in 201 and 385; 197 already has the
+        // translated header; 402 has no output file
+        let docs = [
+            (197usize, Some("<html><head><title>Chapter 197: Fates Intertwined</title></head><body><h1>Chapter 197: Fates Intertwined</h1><p>x</p></body></html>"), "Chapter 197: Fates Intertwined"),
+            (201, Some("<html><head><title>第二百零一章 梦</title></head><body><h1>第二百零一章 Dream Cherry</h1><p>x</p></body></html>"), "Chapter 201: Dream Cherry"),
+            (385, Some("<html><body><h2>第三百八十五章 \u{201c}Be Sure to Be Filial to Aunt Xin in the Future!\u{201d}</h2><p>x</p></body></html>"), "Chapter 385: \u{201c}Be Sure to Be Filial to Aunt Xin in the Future!\u{201d}"),
+            (402, None, "Chapter 402: Night"),
+        ];
+        let mut spine = Vec::new();
+        let mut tr = BTreeMap::new();
+        for (n, html, t) in docs {
+            let f = format!("response_{n:04}_ch{n}.html");
+            if let Some(html) = html {
+                std::fs::write(out.join(&f), html).unwrap();
+            }
+            spine.push(SpineHeaderInfo { number: n, chapter_key: n.to_string(), source_title: format!("第{n}章"), stem: f.clone(), output_file: f, translate: true, ..Default::default() });
+            tr.insert(n, t.to_string());
+        }
+        let stats = apply_headers_to_html_dir(out, &spine, &tr, "");
+        assert_eq!(stats, HeaderApplyStats { total: 4, updated: 2, up_to_date: 1, no_file: 1, failed: 0 });
+        let read = |n: usize| std::fs::read_to_string(out.join(format!("response_{n:04}_ch{n}.html"))).unwrap();
+        assert!(read(201).contains("<h1>Chapter 201: Dream Cherry</h1>"));
+        assert!(read(201).contains("<title>Chapter 201: Dream Cherry</title>"));
+        assert!(read(385).contains("<h2>Chapter 385: \u{201c}Be Sure to Be Filial to Aunt Xin in the Future!\u{201d}</h2>"));
+        assert!(!read(385).contains("第三百八十五章"));
+        assert_eq!(
+            stats.log_line(),
+            "📝 Applied translated headers to 2 of 4 chapter HTML file(s); 1 already had the translated header, 1 had no output file"
+        );
+        assert_eq!(
+            HeaderApplyStats { total: 3, updated: 3, ..Default::default() }.log_line(),
+            "📝 Applied translated headers to 3 of 3 chapter HTML file(s)"
+        );
+    }
+
+    #[test]
+    fn header_requests_list_the_titles_in_chapter_order_like_pyside6() {
+        let batch: Vec<(usize, String)> = [1usize, 2, 10, 100].iter().map(|n| (*n, format!("第{n}章 \"梦\""))).collect();
+        let json = header_batch_json(&batch);
+        assert_eq!(
+            json,
+            "{\n  \"1\": \"第1章 \\\"梦\\\"\",\n  \"2\": \"第2章 \\\"梦\\\"\",\n  \"10\": \"第10章 \\\"梦\\\"\",\n  \"100\": \"第100章 \\\"梦\\\"\"\n}"
+        );
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["10"], "第10章 \"梦\"");
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::adapter::{
     build_adapter, CompletionRequest, CompletionResponse, ModelEntry, ModelProvider,
     StreamCallback,
 };
+use crate::auth::sign_in::{sign_in_once, SignInError, SignInText};
 use crate::managed_runtime::{
     download_zip, ensure_bun, extract_zip, find_archive_root, install_runtime_dir, log_to,
     openai_proxy_manifest, plain_proxy_request, proxy_model_ids, provider_dir, quiet_log,
@@ -851,6 +852,29 @@ fn api_headers(key: &str) -> Vec<(String, String)> {
 
 static LAST_GENERAL_MODE: AtomicBool = AtomicBool::new(false);
 
+fn login_required() -> anyhow::Error {
+    SignInError::Needed("Z.AI login required. Sign in under Settings, Providers, AuthZA (Z.AI login).".into()).into()
+}
+
+/// The Z.AI login a run's requests need: one browser login for all of them.
+async fn sign_in(
+    manifest: &ProviderManifest,
+    account: u32,
+    interactive: bool,
+    on_delta: &Option<StreamCallback>,
+) -> Result<()> {
+    if external_proxy_url(account).is_some() || has_credentials(manifest, account) {
+        return Ok(());
+    }
+    if !interactive {
+        return Err(login_required());
+    }
+    let text = SignInText { label: "AuthZA", account, reason: "no Z.AI account is signed in", wait: LOGIN_TIMEOUT };
+    let log = log_to(on_delta);
+    let signed_in = || has_credentials(manifest, account);
+    sign_in_once(&child_key(account), text, on_delta, signed_in, login(manifest, account, &log)).await
+}
+
 /// Make sure the account's proxy is healthy, logging in first when it has no credential.
 pub async fn ensure_proxy_running(
     manifest: &ProviderManifest,
@@ -877,7 +901,7 @@ pub async fn ensure_proxy_running(
     }
     if !has_credentials(manifest, account) {
         if !auto_login {
-            bail!("Z.AI login required. Sign in under Settings, Providers, AuthZA (Z.AI login).");
+            return Err(login_required());
         }
         login(manifest, account, log).await?;
     }
@@ -1036,6 +1060,17 @@ impl ModelProvider for AuthZaAdapter {
         self.complete_stream(req, None).await
     }
 
+    async fn sign_in(&self, req: &CompletionRequest, interactive: bool, on_delta: Option<StreamCallback>) -> Result<()> {
+        let (slot, _) = split_slot(&req.model);
+        sign_in(&self.manifest, account_for_slot(slot), interactive, &on_delta).await
+    }
+
+    /// The proxy start sends nothing: a graceful stop ends it.
+    async fn prepare(&self, req: &CompletionRequest, on_delta: Option<StreamCallback>) -> Result<()> {
+        let (slot, _) = split_slot(&req.model);
+        ensure_proxy_running(&self.manifest, account_for_slot(slot), false, &log_to(&on_delta)).await
+    }
+
     async fn complete_stream(
         &self,
         req: CompletionRequest,
@@ -1044,7 +1079,7 @@ impl ModelProvider for AuthZaAdapter {
         let log = log_to(&on_delta);
         let (slot, bare_model) = split_slot(&req.model);
         let account = account_for_slot(slot);
-        ensure_proxy_running(&self.manifest, account, true, &log).await?;
+        ensure_proxy_running(&self.manifest, account, false, &log).await?;
         let key = proxy_api_key(&self.manifest, account)?;
         let mut request = plain_proxy_request(&req, &key);
         request.model = if bare_model.trim().is_empty() {

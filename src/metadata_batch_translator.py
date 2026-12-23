@@ -47,6 +47,7 @@ _GLOSSARY_CONFIG_OPTIONS = {
     'append_glossary_prompt': 'APPEND_GLOSSARY_PROMPT',
     'compress_glossary_prompt': 'COMPRESS_GLOSSARY_PROMPT',
     'add_additional_glossary': 'ADD_ADDITIONAL_GLOSSARY',
+    'additional_glossary_path': 'ADDITIONAL_GLOSSARY_PATH',
     'enable_unified_glossary': 'ENABLE_UNIFIED_GLOSSARY',
     'generate_unified_glossary': 'GENERATE_UNIFIED_GLOSSARY',
     'unified_glossary_source_language': 'UNIFIED_GLOSSARY_SOURCE_LANGUAGE',
@@ -1824,7 +1825,7 @@ class MetadataBatchTranslatorUI:
                 "Translate these chapter titles to {target_lang}.\n"
                 "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
                 "- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n"
-                "- Preserve the chapter number format exactly as shown.\n"
+                "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
                 "Return ONLY a JSON object with chapter numbers as keys.\n"
                 "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"))
         if hasattr(self, 'header_prepend_number_entry'):

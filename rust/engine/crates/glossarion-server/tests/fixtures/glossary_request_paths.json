@@ -1,0 +1,490 @@
+{
+ "config": {
+  "append_glossary_prompt": "@@GLOSSARY@@\n",
+  "compress_glossary_prompt": true,
+  "auto_glossary_mode": "off",
+  "output_language": "English",
+  "translate_book_title": true,
+  "batch_translate_headers": true,
+  "multipass_mode": true,
+  "multipass_refinement_mode": "full_with_raw",
+  "enable_streaming": false,
+  "delay": 0,
+  "batch_translation": false,
+  "contextual": false,
+  "max_output_tokens": 6000,
+  "compression_factor": 1.0,
+  "append_glossary_auto_load": false,
+  "retry_truncated": false,
+  "enable_unified_glossary": false,
+  "add_additional_glossary": true,
+  "additional_glossary_path": "mine/more.csv"
+ },
+ "epub": {
+  "mimetype": "application/epub+zip",
+  "META-INF/container.xml": "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>",
+  "OEBPS/content.opf": "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"id\">invented-book</dc:identifier><dc:title>민호와 검은 성</dc:title><dc:language>ko</dc:language></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"c1\" href=\"chapter0001.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"chapter0002.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c3\" href=\"chapter0003.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/><itemref idref=\"c3\"/></spine></package>",
+  "OEBPS/nav.xhtml": "<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>목차</title></head><body><nav epub:type=\"toc\"><ol><li><a href=\"chapter0001.xhtml\">제1장 수아의 편지</a></li><li><a href=\"chapter0002.xhtml\">제2장 서린의 검</a></li><li><a href=\"chapter0003.xhtml\">제3장 하준의 은빛 숲</a></li></ol></nav></body></html>",
+  "OEBPS/chapter0001.xhtml": "<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>제1장 수아의 편지</title></head><body><h1>제1장 수아의 편지</h1>\n<p>P0100 민호는 검은 성의 문을 열었다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0101 수아가 편지를 들고 뛰어왔다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0102 하준은 말없이 창밖을 보았다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0103  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0104  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0105  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0106  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0107  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0108  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0109  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0110  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0111  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0112  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0113  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0114  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0115  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0116  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0117  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0118  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0119  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0120  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0121  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0122  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0123  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0124  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0125  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0126  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0127  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0128  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0129  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0130  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0131  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0132  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0133  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0134  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0135  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0136  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0137  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0138  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0139  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0140  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0141  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0142  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0143  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0144  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0145  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0146  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0147  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0148  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0149  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0150  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0151  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0152  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0153  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0154  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0155  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0156  바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0157 민호는 검은 성의 문을 열었다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0158 수아가 편지를 들고 뛰어왔다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0159 하준은 말없이 창밖을 보았다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n</body></html>",
+  "OEBPS/chapter0002.xhtml": "<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>제2장 서린의 검</title></head><body><h1>제2장 서린의 검</h1>\n<p>P0200 서린은 하준에게 검을 건넸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0201 은빛 숲에는 아무도 없었다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0202 서린은 하준에게 검을 건넸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0203 은빛 숲에는 아무도 없었다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0204 서린은 하준에게 검을 건넸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0205 은빛 숲에는 아무도 없었다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n</body></html>",
+  "OEBPS/chapter0003.xhtml": "<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>제3장 하준의 은빛 숲</title></head><body><h1>제3장 하준의 은빛 숲</h1>\n<p>P0300 민호와 수아는 은빛 숲으로 떠났다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0301 서린이 그 뒤를 따랐다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0302 세드릭 백작이 웃었다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0303 민호와 수아는 은빛 숲으로 떠났다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0304 서린이 그 뒤를 따랐다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n<p>P0305 세드릭 백작이 웃었다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. 바람이 불고 비가 내렸다. 아무도 말을 하지 않았다. 등불 하나가 오래도록 흔들렸다. </p>\n</body></html>"
+ },
+ "files": {
+  "glossary.csv": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n",
+  "more.csv": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart\n",
+  "gender_gender_tracker.json": {
+   "version": 2,
+   "entries": {
+    "하준": {
+     "raw_name": "하준",
+     "translated_name": "Hajun",
+     "type": "character",
+     "occurrences": [
+      {
+       "chapter_index": 0,
+       "chapter_num": 1,
+       "chapter_file": "chapter0001.xhtml",
+       "gender": "male"
+      },
+      {
+       "chapter_index": 1,
+       "chapter_num": 2,
+       "chapter_file": "chapter0002.xhtml",
+       "gender": "male"
+      },
+      {
+       "chapter_index": 2,
+       "chapter_num": 3,
+       "chapter_file": "chapter0003.xhtml",
+       "gender": "female"
+      }
+     ]
+    },
+    "수아": {
+     "raw_name": "수아",
+     "translated_name": "Sua",
+     "type": "character",
+     "occurrences": [
+      {
+       "chapter_index": 0,
+       "chapter_num": 1,
+       "chapter_file": "chapter0001.xhtml",
+       "gender": "female"
+      },
+      {
+       "chapter_index": 2,
+       "chapter_num": 3,
+       "chapter_file": "chapter0003.xhtml",
+       "gender": "female"
+      }
+     ]
+    },
+    "서린": {
+     "raw_name": "서린",
+     "translated_name": "Seorin",
+     "type": "character",
+     "occurrences": [
+      {
+       "chapter_index": 1,
+       "chapter_num": 2,
+       "chapter_file": "chapter0002.xhtml",
+       "gender": "male"
+      },
+      {
+       "chapter_index": 2,
+       "chapter_num": 3,
+       "chapter_file": "chapter0003.xhtml",
+       "gender": "female"
+      }
+     ]
+    }
+   }
+  },
+  "glossary_extension.csv": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart\n"
+ },
+ "cases": [
+  {
+   "name": "relations",
+   "config": {
+    "glossary_enable_relations_tracker": true,
+    "glossary_relations_history_mode": "full",
+    "compress_glossary_multipass_exclude_matching": false
+   },
+   "files": {
+    "relations_tracker.json": {
+     "version": 1,
+     "entries": {
+      "민호": {
+       "raw_name": "민호",
+       "translated_name": "Minho",
+       "aliases": [],
+       "relations": {
+        "수아": {
+         "target_raw": "수아",
+         "target_translated": "Sua",
+         "occurrences": [
+          {
+           "label": "Younger sister",
+           "chapter_index": 0,
+           "chapter_num": 1,
+           "chapter_file": "chapter0001.xhtml"
+          }
+         ],
+         "changes": []
+        }
+       }
+      },
+      "수아": {
+       "raw_name": "수아",
+       "translated_name": "Sua",
+       "aliases": [],
+       "relations": {
+        "민호": {
+         "target_raw": "민호",
+         "target_translated": "Minho",
+         "occurrences": [
+          {
+           "label": "Older brother",
+           "chapter_index": 0,
+           "chapter_num": 1,
+           "chapter_file": "chapter0001.xhtml"
+          },
+          {
+           "label": "Guardian",
+           "chapter_index": 2,
+           "chapter_num": 3,
+           "chapter_file": "chapter0003.xhtml"
+          }
+         ],
+         "changes": [
+          {
+           "from": "Older brother",
+           "to": "Guardian",
+           "chapter_index": 2,
+           "chapter_num": 3,
+           "chapter_file": "chapter0003.xhtml"
+          }
+         ]
+        }
+       }
+      },
+      "하준": {
+       "raw_name": "하준",
+       "translated_name": "",
+       "aliases": [],
+       "relations": {
+        "서린": {
+         "target_raw": "서린",
+         "target_translated": "Seorin",
+         "occurrences": [
+          {
+           "label": "Teacher",
+           "chapter_index": 1,
+           "chapter_num": 2,
+           "chapter_file": "chapter0002.xhtml"
+          }
+         ],
+         "changes": []
+        }
+       }
+      }
+     },
+     "source_path": "Book.epub",
+     "glossary_path": "C:\\Users\\ADMIN\\AppData\\Local\\Temp\\tmpqbpq4ddl/glossary.csv",
+     "updated_at": "2026-12-23 18:33:01"
+    }
+   },
+   "places": {
+    "more.csv": "mine/more.csv"
+   },
+   "requests": [
+    [
+     "headers",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest"
+    ],
+    [
+     "refine 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "title",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin"
+    ],
+    [
+     "translate 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description, relations\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith (relations: Sua: Younger sister)\n* 수아 = Sua [Female]: His sister (relations: Minho: Older brother)\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description, relations\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith (relations: Sua: Younger sister)\n* 수아 = Sua [Female]: His sister (relations: Minho: Older brother)\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description, relations\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male] (relations: Seorin: Teacher)\n* 서린 = Seorin [Male]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description, relations\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith (relations: Sua: Younger sister)\n* 수아 = Sua [Female]: His sister (relations: Minho: Guardian [formerly Older brother])\n* 하준 = Hajun [Female] (relations: Seorin: Teacher)\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ]
+   ]
+  },
+  {
+   "name": "the first chapters",
+   "config": {
+    "chapter_range": "1-2",
+    "batch_translate_headers": false,
+    "compress_glossary_multipass_exclude_matching": false,
+    "auto_compile_output": false
+   },
+   "places": {
+    "more.csv": "mine/more.csv"
+   },
+   "requests": [
+    [
+     "refine 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Male]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "title",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin"
+    ],
+    [
+     "translate 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Male]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ]
+   ]
+  },
+  {
+   "name": "one by one",
+   "places": {
+    "more.csv": "mine/more.csv"
+   },
+   "requests": [
+    [
+     "headers",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest"
+    ],
+    [
+     "refine 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "title",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin"
+    ],
+    [
+     "translate 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Male]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ]
+   ]
+  },
+  {
+   "name": "batch",
+   "config": {
+    "batch_translation": true,
+    "batch_size": 2
+   },
+   "places": {
+    "more.csv": "mine/more.csv"
+   },
+   "requests": [
+    [
+     "headers",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest"
+    ],
+    [
+     "refine 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "title",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin"
+    ],
+    [
+     "translate 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Male]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ]
+   ]
+  },
+  {
+   "name": "whole glossary",
+   "config": {
+    "compress_glossary_prompt": false
+   },
+   "places": {
+    "more.csv": "mine/more.csv"
+   },
+   "requests": [
+    [
+     "headers",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "refine 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "refine 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "refine 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "refine 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "title",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "translate 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "translate 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "translate 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ],
+    [
+     "translate 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n* 붉은 강 = Red River\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern\n* 용의 심장 = Dragon Heart"
+    ]
+   ]
+  },
+  {
+   "name": "glossary file from elsewhere",
+   "config": {
+    "manual_glossary_path": "mine/Book_glossary.csv"
+   },
+   "places": {
+    "more.csv": "mine/more.csv",
+    "glossary.csv": "mine/Book_glossary.csv",
+    "gender_gender_tracker.json": "mine/Book_gender_tracker.json"
+   },
+   "requests": [
+    [
+     "headers",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest"
+    ],
+    [
+     "refine 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "refine 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "title",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin"
+    ],
+    [
+     "translate 0100-0129",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0130-0159",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0200-0205",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Male]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ],
+    [
+     "translate 0300-0305",
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
+    ]
+   ]
+  }
+ ]
+}

@@ -1872,12 +1872,12 @@ def test_about_bundle_info_versions_and_licences(tmp_path):
 _RESET_ORDER = (
     "api_key", "multi_api_keys", "fallback_keys", "glossary_keys", "glossary_refinement_keys", "metadata_keys",
     "qa_scan_keys", "ai_truncation_detection_keys", "rolling_summary_keys", "truncation_retry_keys", "inpainter_keys",
-    "tts_keys", "replicate_api_key", "model", "azure_vision_key", "azure_vision_endpoint",
+    "tts_keys", "transcription_keys", "replicate_api_key", "model", "azure_vision_key", "azure_vision_endpoint",
     "azure_document_intelligence_key", "azure_document_intelligence_endpoint", "google_vision_credentials",
     "google_cloud_credentials", "prompt_profiles", "active_profile", "use_multi_api_keys", "use_fallback_keys",
     "use_glossary_keys", "use_glossary_refinement_keys", "use_metadata_keys", "use_qa_scan_keys",
     "use_ai_truncation_detection_keys", "use_rolling_summary_keys", "use_truncation_retry_keys",
-    "use_inpainter_keys", "use_tts_keys",
+    "use_inpainter_keys", "use_tts_keys", "use_transcription_keys",
 )
 
 

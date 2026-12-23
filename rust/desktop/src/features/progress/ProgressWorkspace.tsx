@@ -2,11 +2,12 @@ import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useSta
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { AlertCircle, BookMarked, Check, CheckCircle2, Clock, Eye, EyeOff, FileEdit, FolderOpen, Replace, RotateCcw, Save, Search, Sparkles, Star, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import type { ProgressChapter, ProgressFileData, ProgressView, SdlxliffSegment } from "../../lib/api";
-import { revealPath } from "../../lib/platform";
+import type { ProgressChapter, ProgressChunkRow, ProgressFileData, ProgressView, SdlxliffSegment, VideoProgress } from "../../lib/api";
+import { isVideoOrAudio, revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { canUpdateEpub } from "../library/UpdateEpub";
+import { VideoPage } from "../video/VideoPage";
 import { SdlxliffReviewModal } from "./SdlxliffReviewModal";
 import { HALGAKOS_ICON, UPDATE_TAB_TITLE, UpdateEpubTab } from "./UpdateEpubTab";
 
@@ -37,6 +38,65 @@ function formatChapterStatus(raw?: string): string {
   if (s === "failed" || s === "error") return "Failed";
   return s.replace(/_/g, " ").replace(/\b\w/g, (m) => m.toUpperCase());
 }
+
+function StatusBadge({ status, qaFailed = false }: { status: string; qaFailed?: boolean }) {
+  if (status === "completed" && !qaFailed) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-ok/15 px-2.5 py-0.5 text-[11.5px] font-medium text-ok">
+        <CheckCircle2 size={11} /> Done
+      </span>
+    );
+  }
+  if (status === "failed" || status === "qa_failed" || qaFailed) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-danger/15 px-2.5 py-0.5 text-[11.5px] font-medium text-danger">
+        <AlertCircle size={11} /> {status === "qa_failed" || qaFailed ? "QA Failed" : "Failed"}
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-warn/15 px-2.5 py-0.5 text-[11.5px] font-medium text-warn">
+      <Clock size={11} /> {formatChapterStatus(status)}
+    </span>
+  );
+}
+
+/** One request of a game file, below the file's row. */
+const ChunkRow = memo(function ChunkRow({
+  chunk,
+  isSel,
+  showModel,
+  onToggle,
+}: {
+  chunk: ProgressChunkRow;
+  isSel: boolean;
+  showModel: boolean;
+  onToggle: (key: string) => void;
+}) {
+  return (
+    <div
+      onClick={() => onToggle(chunk.key)}
+      className={`grid grid-cols-[36px_1.8fr_148px_1fr_72px_96px] items-center border-t border-[var(--hairline)] px-4 py-1.5 text-[12px] transition-colors ${
+        isSel ? "bg-accent-soft" : "bg-field/40 hover:bg-card-hover"
+      }`}
+    >
+      <span />
+      <label className="flex min-w-0 items-center gap-2 pl-3 text-muted" onClick={(e) => e.stopPropagation()}>
+        <input
+          type="checkbox"
+          checked={isSel}
+          onChange={() => onToggle(chunk.key)}
+          className="h-3.5 w-3.5 accent-[var(--accent)]"
+        />
+        <span className="truncate">{`Chunk ${chunk.number}/${chunk.total}`}</span>
+      </label>
+      <div className="flex items-center">
+        <StatusBadge status={chunk.status} />
+      </div>
+      <div className="truncate pr-3 text-muted">{(showModel && chunk.model) || "—"}</div>
+    </div>
+  );
+});
 
 const ChapterRow = memo(function ChapterRow({
   ch,
@@ -116,18 +176,8 @@ const ChapterRow = memo(function ChapterRow({
           >
             <EyeOff size={11} /> QA failed (ignored)
           </span>
-        ) : ch.status === "completed" && !ch.qa_failed ? (
-          <span className="inline-flex items-center gap-1 rounded-full bg-ok/15 px-2.5 py-0.5 text-[11.5px] font-medium text-ok">
-            <CheckCircle2 size={11} /> Done
-          </span>
-        ) : ch.status === "failed" || ch.status === "qa_failed" || ch.qa_failed ? (
-          <span className="inline-flex items-center gap-1 rounded-full bg-danger/15 px-2.5 py-0.5 text-[11.5px] font-medium text-danger">
-            <AlertCircle size={11} /> {ch.status === "qa_failed" || ch.qa_failed ? "QA Failed" : "Failed"}
-          </span>
         ) : (
-          <span className="inline-flex items-center gap-1 rounded-full bg-warn/15 px-2.5 py-0.5 text-[11.5px] font-medium text-warn">
-            <Clock size={11} /> {formatChapterStatus(ch.status)}
-          </span>
+          <StatusBadge status={ch.status} qaFailed={ch.qa_failed} />
         )}
       </div>
       <div className="truncate pr-3 text-[12px] text-muted">
@@ -151,7 +201,7 @@ const ChapterRow = memo(function ChapterRow({
             e.stopPropagation();
             onEdit(ch);
           }}
-          title="Open SDLXLIFF Source → Output Review"
+          title={/\.js(on)?$/.test(ch.output_file) ? "Open the translated file" : "Open SDLXLIFF Source → Output Review"}
           className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-card px-2.5 py-1 text-[11.5px] font-medium text-fg hover:border-accent/50 hover:text-accent"
         >
           <FileEdit size={12} /> Edit
@@ -214,7 +264,27 @@ export function ProgressWorkspace() {
       ),
     [books, progressTarget],
   );
-  const activeFolder = progressBook?.output_folder;
+  // A video or audio file has a page of its own (its steps) and one per language (that language's batches).
+  const bookPath = progressBook?.source_path || progressBook?.path || "";
+  const videoPath = isVideoOrAudio(bookPath) ? bookPath : "";
+  const [video, setVideo] = useState<VideoProgress | null>(null);
+  const [videoTab, setVideoTab] = useState("");
+  const [videoVersion, setVideoVersion] = useState(0);
+  useEffect(() => {
+    setVideo(null);
+    setVideoTab("");
+  }, [videoPath]);
+  useEffect(() => {
+    if (!api || !videoPath) return;
+    let current = true;
+    void api.videoProgress(videoPath).then((res) => current && setVideo(res)).catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [api, videoPath, jobState, progressVersion, videoVersion]);
+  const videoLanguages = videoPath ? (video?.stages ?? []).filter((r) => r.kind === "language" && r.book_id) : [];
+  const language = videoLanguages.find((r) => r.book_id === videoTab)?.book_id ?? "";
+  const activeFolder = videoPath ? language : progressBook?.output_folder;
   // "📖 Translation" / "+ Update EPUB" (EPUB books only). The Update EPUB tab builds on first open.
   const [pmTab, setPmTab] = useState<PmTab>("translation");
   const [updateTabOpened, setUpdateTabOpened] = useState(false);
@@ -227,7 +297,7 @@ export function ProgressWorkspace() {
 
   const load = useCallback(
     (clearSelection = false) => {
-      if (!api) return;
+      if (!api || activeFolder === "") return; // a video's own page is open
       const seq = ++loadSeqRef.current;
       void api.progress(activeFolder).then((res) => {
         if (seq !== loadSeqRef.current) return;
@@ -236,7 +306,9 @@ export function ProgressWorkspace() {
           setSelected(new Set());
         } else {
           // Prune any selected keys that no longer exist while keeping active user selection intact
-          const valid = new Set((res.chapters ?? []).map((c) => c.key));
+          const valid = new Set(
+            (res.chapters ?? []).flatMap((c) => [c.key, ...(c.chunk_rows ?? []).map((chunk) => chunk.key)]),
+          );
           setSelected((prev) => {
             if (prev.size === 0) return prev;
             let changed = false;
@@ -349,6 +421,9 @@ export function ProgressWorkspace() {
     return () => window.removeEventListener("keydown", onKey);
   }, [editingChapter, editorMode, editorContent, notepadText, segments, data?.folder]);
 
+  /** An RPG Maker game: data files and their chunks; nothing of a book's HTML output applies. */
+  const isGame = Boolean(data?.game);
+
   const deferredQuery = useDeferredValue(query);
 
   const rows = useMemo(() => {
@@ -390,12 +465,34 @@ export function ProgressWorkspace() {
         ch.key === "-1" ||
         ch.key === "-2" ||
         ch.key === "-3" ||
-        ch.output_file.endsWith(".json") ||
+        /\.js(on)?$/.test(ch.output_file) || // a game's files: *.json, js/plugins.js
         ch.output_file.endsWith(".txt");
       if (isArtifact) void openEditor(ch, "raw");
       else setReviewOpenKey(ch.key);
     },
     [api, data?.folder],
+  );
+
+  const renderRow = (ch: ProgressChapter) => (
+    <>
+      <ChapterRow
+        ch={ch}
+        isSel={selected.has(ch.key)}
+        filter={filter}
+        showModel={showModelInfo}
+        onToggle={toggle}
+        onEdit={handleEditRow}
+      />
+      {(ch.chunk_rows ?? []).map((chunk) => (
+        <ChunkRow
+          key={chunk.key}
+          chunk={chunk}
+          isSel={selected.has(chunk.key)}
+          showModel={showModelInfo}
+          onToggle={toggle}
+        />
+      ))}
+    </>
   );
 
   const runChapterReplace = async (dryRun: boolean) => {
@@ -439,8 +536,9 @@ export function ProgressWorkspace() {
       setData(updated);
       setSelected(new Set());
       const removed = updated.deleted_files ?? 0;
+      const what = isGame ? "selected row" : "chapter";
       setNotice(
-        `Reset ${count} chapter${count === 1 ? "" : "s"} to Pending${
+        `Reset ${count} ${what}${count === 1 ? "" : "s"} to Pending${
           removed > 0 ? ` and removed ${removed} file${removed === 1 ? "" : "s"} from disk` : ""
         }.`,
       );
@@ -539,18 +637,41 @@ export function ProgressWorkspace() {
           <UpdateEpubTab key={progressBook.id} api={api} book={progressBook} statusLabel={formatChapterStatus} />
         </div>
       )}
-      <div className={tab === "translation" ? "contents" : "hidden"}>
+      {videoPath && (
+        <div role="tablist" aria-label="Video pages" className="flex items-end gap-1 overflow-x-auto border-b border-hairline px-7 pt-2.5">
+          {[["", "🎬 Video"], ...videoLanguages.map((r) => [r.book_id!, r.label])].map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={language === id}
+              onClick={() => setVideoTab(id)}
+              className={`-mb-px shrink-0 rounded-t-[8px] border px-3.5 py-1.5 text-[12.5px] font-medium transition-colors ${
+                language === id
+                  ? "border-hairline border-b-[var(--canvas)] bg-canvas text-fg"
+                  : "border-transparent text-muted hover:text-fg"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      {videoPath && !language && <VideoPage book={videoPath} video={video} onChanged={() => setVideoVersion((n) => n + 1)} />}
+      <div className={tab === "translation" && (!videoPath || language) ? "contents" : "hidden"}>
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-7 py-4">
         <div>
           <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-fg">Progress Manager</h1>
           <div className="mt-0.5 text-[12.5px] text-muted tabular-nums">
             {s.total > 0
-              ? `${s.completed} / ${s.total} chapters completed (${pct}%) · ★ ${refinedCount} refined · ${glossaryCount} glossary extracted · ${s.failed + s.qa_failed} flagged${ignoredCount > 0 ? ` · ${ignoredCount} QA ignored` : ""}`
+              ? isGame
+                ? `${s.completed} / ${s.total} game files completed (${pct}%) · ${s.failed} failed`
+                : `${s.completed} / ${s.total} chapters completed (${pct}%) · ★ ${refinedCount} refined · ${glossaryCount} glossary extracted · ${s.failed + s.qa_failed} flagged${ignoredCount > 0 ? ` · ${ignoredCount} QA ignored` : ""}`
               : "Select a book workspace to manage chapter progress"}
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {data?.folder && (
+          {data?.folder && !isGame && (
             <button
               onClick={() => {
                 const firstKey = selected.size === 1 ? Array.from(selected)[0] : "";
@@ -561,7 +682,7 @@ export function ProgressWorkspace() {
               <FileEdit size={13} /> Edit Translation (SDLXLIFF)
             </button>
           )}
-          {data?.folder && (
+          {data?.folder && !isGame && (
             <button
               type="button"
               onClick={() => setReplaceOpen((v) => !v)}
@@ -614,16 +735,18 @@ export function ProgressWorkspace() {
               </button>
             );
           })()}
-          <button
-            disabled={busy || selected.size === 0 || !data?.folder}
-            onClick={() => {
-              if (!data?.folder || selected.size === 0) return;
-              void runJob("refine", [data.folder], { chapter_keys: Array.from(selected), force: true });
-            }}
-            className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
-          >
-            <Sparkles size={13} className="text-accent" /> Refine Selected ({selected.size})
-          </button>
+          {!isGame && (
+            <button
+              disabled={busy || selected.size === 0 || !data?.folder}
+              onClick={() => {
+                if (!data?.folder || selected.size === 0) return;
+                void runJob("refine", [data.folder], { chapter_keys: Array.from(selected), force: true });
+              }}
+              className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+            >
+              <Sparkles size={13} className="text-accent" /> Refine Selected ({selected.size})
+            </button>
+          )}
           {/* Ignore QA failure / Unignore show only while they apply to the selection */}
           {ignoreKeys.length > 0 && (
             <button
@@ -657,7 +780,7 @@ export function ProgressWorkspace() {
         </div>
       </header>
 
-      {replaceOpen && data?.folder && (
+      {replaceOpen && !isGame && data?.folder && (
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -791,7 +914,7 @@ export function ProgressWorkspace() {
           <div className="surface-card w-full overflow-hidden rounded-[12px]">
             <div className="grid grid-cols-[36px_1.8fr_148px_1fr_72px_96px] border-b border-hairline bg-field px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
               <span />
-              <span>Chapter</span>
+              <span>{isGame ? "Game file" : "Chapter"}</span>
               <span>Status</span>
               <span>{showModelInfo ? "Model / Notes" : "Notes"}</span>
               <span className="text-right">Chunks</span>
@@ -816,14 +939,7 @@ export function ProgressWorkspace() {
                       }}
                       className={vRow.index > 0 ? "border-t border-[var(--hairline)]" : undefined}
                     >
-                      <ChapterRow
-                        ch={ch}
-                        isSel={selected.has(ch.key)}
-                        filter={filter}
-                        showModel={showModelInfo}
-                        onToggle={toggle}
-                        onEdit={handleEditRow}
-                      />
+                      {renderRow(ch)}
                     </div>
                   );
                 })}
@@ -831,15 +947,7 @@ export function ProgressWorkspace() {
             ) : (
               <div className="divide-y divide-[var(--hairline)]">
                 {rows.map((ch) => (
-                  <ChapterRow
-                    key={ch.key}
-                    ch={ch}
-                    isSel={selected.has(ch.key)}
-                    filter={filter}
-                    showModel={showModelInfo}
-                    onToggle={toggle}
-                    onEdit={handleEditRow}
-                  />
+                  <div key={ch.key}>{renderRow(ch)}</div>
                 ))}
               </div>
             )}

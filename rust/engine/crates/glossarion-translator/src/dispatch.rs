@@ -3,11 +3,12 @@ use anyhow::{anyhow, Result};
 use glossarion_core::config::ConfigStore;
 use glossarion_core::profiles;
 use glossarion_providers::{
-    build_adapter, detect_refusal, AdapterKind, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
-    KeyRotator, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
+    build_adapter, detect_refusal, sign_in_error, AdapterKind, CompletionRequest, CompletionResponse, KeyContext,
+    KeyPoolEntry, KeyRotator, ModelProvider, PoolPick, ProviderRegistry, SignInError, StreamCallback, StreamDelta,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -133,7 +134,7 @@ fn plan_stagger(last: Option<Instant>, now: Instant, delay: Duration) -> (Durati
 
 /// Pushes the queue timestamp to the end of the call when dropped, so the next call waits the
 /// delay from when this one FINISHED (`_update_stagger_timestamp`).
-struct StaggerGuard {
+pub(crate) struct StaggerGuard {
     scope: String,
 }
 
@@ -163,21 +164,7 @@ async fn wait_api_call_turn(
     ctx: &DispatchContext<'_>,
     delay_range: (f64, f64),
 ) -> Result<StaggerGuard> {
-    let scope = stagger_scope_for(ctx.stage);
-    let delay_secs = draw_delay_secs(delay_range.0, delay_range.1.max(delay_range.0));
-    let wait = if delay_secs > 0.0 && delay_secs.is_finite() {
-        let delay = Duration::from_secs_f64(delay_secs);
-        let mut map = stagger_state()
-            .lock()
-            .map_err(|_| anyhow!("API pacing state poisoned"))?;
-        let now = Instant::now();
-        let (wait, slot) = plan_stagger(map.get(&scope).copied(), now, delay);
-        map.insert(scope.clone(), slot);
-        wait
-    } else {
-        Duration::ZERO
-    };
-    let guard = StaggerGuard { scope };
+    let (guard, wait) = reserve_api_call_turn(ctx.stage, delay_range)?;
     if !wait.is_zero() {
         if let Some(eb) = ctx.bus {
             eb.log_stage(
@@ -200,6 +187,28 @@ async fn wait_api_call_turn(
         }
     }
     Ok(guard)
+}
+
+/// Reserves a call's turn in its stage's queue (the same queue and API call delay as every other
+/// call): how long it must wait before it goes out, and the guard to hold until the call is
+/// finished. Callers outside the completion dispatcher (Interactive Images' picture requests) use it
+/// so their requests keep the API call delay range too.
+pub(crate) fn reserve_api_call_turn(stage: &str, delay_range: (f64, f64)) -> Result<(StaggerGuard, Duration)> {
+    let scope = stagger_scope_for(stage);
+    let delay_secs = draw_delay_secs(delay_range.0, delay_range.1.max(delay_range.0));
+    let wait = if delay_secs > 0.0 && delay_secs.is_finite() {
+        let delay = Duration::from_secs_f64(delay_secs);
+        let mut map = stagger_state()
+            .lock()
+            .map_err(|_| anyhow!("API pacing state poisoned"))?;
+        let now = Instant::now();
+        let (wait, slot) = plan_stagger(map.get(&scope).copied(), now, delay);
+        map.insert(scope.clone(), slot);
+        wait
+    } else {
+        Duration::ZERO
+    };
+    Ok((StaggerGuard { scope }, wait))
 }
 
 /// Resolve a fallback single API key for a provider from `provider_keys`, env vars, or global `api_key`.
@@ -352,6 +361,33 @@ async fn intercept_generated_media(
     }
 }
 
+/// A saved key-pool entry as the rotator takes it.
+pub(crate) fn pool_entry(item: profiles::RawPoolEntry, id: i64) -> KeyPoolEntry {
+    KeyPoolEntry {
+        id,
+        keyless: glossarion_providers::keys::is_keyless_provider(&item.provider),
+        name: item.name,
+        provider: item.provider,
+        api_key: item.api_key,
+        model: item.model,
+        custom_endpoint: item.custom_endpoint,
+        enabled: item.enabled,
+        cooldown_until: 0,
+        temperature: item.temperature,
+        reasoning_effort: item.reasoning_effort,
+        thinking_budget: item.thinking_budget,
+        max_output_tokens: item.max_output_tokens,
+        cooldown_secs: item.cooldown_secs,
+        api_call_delay_ms: item.api_call_delay_ms,
+        api_call_delay_max_ms: item.api_call_delay_max_ms,
+        disabled_contexts: item.disabled_contexts,
+        request_parameters: item.request_parameters,
+        disable_schedule: item.disable_schedule,
+        queue_schedule: item.queue_schedule,
+        ..Default::default()
+    }
+}
+
 fn raw_entries_to_pool(
     raw: Vec<profiles::RawPoolEntry>,
     start_id: &mut i64,
@@ -359,30 +395,7 @@ fn raw_entries_to_pool(
 ) -> Vec<KeyPoolEntry> {
     let mut out = Vec::new();
     for item in raw {
-        let keyless = glossarion_providers::keys::is_keyless_provider(&item.provider);
-        let entry = KeyPoolEntry {
-            id: *start_id,
-            name: item.name,
-            provider: item.provider,
-            api_key: item.api_key,
-            model: item.model,
-            custom_endpoint: item.custom_endpoint,
-            enabled: item.enabled,
-            cooldown_until: 0,
-            temperature: item.temperature,
-            reasoning_effort: item.reasoning_effort,
-            thinking_budget: item.thinking_budget,
-            max_output_tokens: item.max_output_tokens,
-            cooldown_secs: item.cooldown_secs,
-            api_call_delay_ms: item.api_call_delay_ms,
-            api_call_delay_max_ms: item.api_call_delay_max_ms,
-            disabled_contexts: item.disabled_contexts,
-            request_parameters: item.request_parameters,
-            disable_schedule: item.disable_schedule,
-            queue_schedule: item.queue_schedule,
-            keyless,
-            ..Default::default()
-        };
+        let entry = pool_entry(item, *start_id);
         if entry.is_eligible_for(context) {
             out.push(entry);
             *start_id += 1;
@@ -536,6 +549,8 @@ pub fn build_context_rotators(
         KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],
         KeyContext::Translation => vec!["multi"],
         KeyContext::Inpainter => vec!["inpainter", "multi"],
+        KeyContext::Transcription => vec!["transcription", "multi"],
+        KeyContext::SubtitleOcr => vec!["qa_scan", "multi"],
         KeyContext::Fallback => vec!["fallback"],
     };
 
@@ -676,14 +691,22 @@ pub fn is_retryable_error(msg: &str) -> bool {
 /// The primary pool's next key, skipping the keys in `failed_ids` (keys that already failed this
 /// request in the current round). When none of the others can be picked the round is over: the
 /// set empties and the pick is made from the whole pool.
-fn pick_untried_primary(rot: &KeyRotator, context: KeyContext, failed_ids: &mut HashSet<i64>) -> PoolPick {
+///
+/// `signed_out_ids`: keys whose account is not signed in, skipped for the whole request.
+fn pick_untried_primary(
+    rot: &KeyRotator,
+    context: KeyContext,
+    failed_ids: &mut HashSet<i64>,
+    signed_out_ids: &HashSet<i64>,
+) -> PoolPick {
     if !failed_ids.is_empty() {
-        if let PoolPick::Ready(entry) = rot.pick_for(Some(context), failed_ids) {
+        let skip: HashSet<i64> = failed_ids.union(signed_out_ids).copied().collect();
+        if let PoolPick::Ready(entry) = rot.pick_for(Some(context), &skip) {
             return PoolPick::Ready(entry);
         }
         failed_ids.clear();
     }
-    rot.pick_for(Some(context), &HashSet::new())
+    rot.pick_for(Some(context), signed_out_ids)
 }
 
 /// After a retryable failure on primary key `failed_id`: whether another key this request has not
@@ -930,7 +953,10 @@ pub fn resolve_thinking_params(
             }
         }
         "gemini" | "authgem" => {
-            if cfg.get_bool_any(&["enable_gemini_thinking"], true) {
+            // a thinking budget of 0 turns thinking off too
+            let budget = cfg.get("thinking_budget").ok().flatten();
+            let budget_off = budget.is_some_and(|v| v.as_i64() == Some(0) || v.as_str().map(str::trim) == Some("0"));
+            if cfg.get_bool_any(&["enable_gemini_thinking"], true) && !budget_off {
                 (
                     cfg_effort_or("thinking_level", "high"),
                     cfg_i64_budget("thinking_budget"),
@@ -991,6 +1017,80 @@ pub fn resolve_thinking_params(
     }
 }
 
+/// The provider whose thinking settings a request follows: Gemini on Vertex AI uses the Gemini ones.
+fn thinking_provider<'a>(manifest: &'a glossarion_providers::ProviderManifest, model: &str) -> &'a str {
+    let model = model.to_ascii_lowercase();
+    match manifest.adapter {
+        AdapterKind::Vertex | AdapterKind::AuthGemVertex if model.contains("gemini") && !model.contains("image") => {
+            "gemini"
+        }
+        _ => &manifest.id,
+    }
+}
+
+/// The thinking settings of one request (`req.reasoning_effort`, `req.thinking_budget`), for the
+/// provider and model of the key it goes out with. Gemini thinking that is off goes out as the effort
+/// `off` (the Gemini adapters send what the model takes for it): a request without any thinking
+/// settings thinks at the model's default level.
+fn apply_thinking(
+    cfg: &ConfigStore,
+    stage: &str,
+    tag: &str,
+    manifest: &glossarion_providers::ProviderManifest,
+    key: &KeyPoolEntry,
+    req: &mut CompletionRequest,
+) {
+    // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
+    // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
+    // unless this stage explicitly disabled thinking in Settings.
+    let stage_thinking_disabled = (stage == "manga_ocr"
+        && cfg.get_bool_any(
+            &["manga_settings.ocr.manga_ocr_disable_thinking"],
+            true,
+        ))
+        || (stage == "manga_manual_translate"
+            && cfg.get_bool_any(
+                &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
+                true,
+            ))
+        || (stage == "glossary"
+            && cfg.get_bool_any(
+                &["disable_glossary_thinking", "glossary_disable_thinking"],
+                false,
+            ));
+    if !stage_thinking_disabled {
+        // Book title, metadata and TOC requests think a little (Lightweight thinking level)
+        // when their "skip thinking" switch is on.
+        let thinking_provider = thinking_provider(manifest, &req.model);
+        let (resolved_eff, resolved_bud) =
+            if crate::request_settings::lightweight_context(cfg, stage, tag).is_some() {
+                crate::request_settings::lightweight_thinking(cfg, thinking_provider, &req.model)
+            } else {
+                resolve_thinking_params(cfg, thinking_provider)
+            };
+        req.reasoning_effort = resolved_eff;
+        req.thinking_budget = resolved_bud;
+    }
+    let gemini = matches!(manifest.adapter, AdapterKind::Gemini | AdapterKind::Vertex | AdapterKind::AuthGemVertex)
+        && req.model.to_ascii_lowercase().contains("gemini");
+    if let Some(ref re) = key.reasoning_effort {
+        if matches!(re.to_ascii_lowercase().as_str(), "off" | "none") {
+            req.reasoning_effort = None;
+            if gemini {
+                req.thinking_budget = None;
+            }
+        } else {
+            req.reasoning_effort = Some(re.clone());
+        }
+    }
+    if let Some(tb) = key.thinking_budget {
+        req.thinking_budget = if tb == 0 { None } else { Some(tb) };
+    }
+    if gemini && req.reasoning_effort.is_none() && req.thinking_budget.is_none() {
+        req.reasoning_effort = Some("off".into());
+    }
+}
+
 pub struct DispatchContext<'a> {
     pub config: &'a ConfigStore,
     pub providers: &'a Arc<Mutex<ProviderRegistry>>,
@@ -999,6 +1099,9 @@ pub struct DispatchContext<'a> {
     pub base_req: &'a CompletionRequest,
     pub max_retries: usize,
     pub cancel: &'a CancellationToken,
+    /// The run's graceful stop. It ends a request still in its provider's setup (a local proxy
+    /// start, a login): nothing has been sent, so it is not in flight. A sent request finishes.
+    pub soft_stop: Option<&'a AtomicBool>,
     pub bus: Option<&'a EventBus>,
     pub job_id: &'a str,
     pub book_id: &'a str,
@@ -1008,6 +1111,96 @@ pub struct DispatchContext<'a> {
     pub allow_streaming: bool,
     pub check_refusals: bool,
     pub retry_truncated: bool,
+}
+
+/// A graceful stop arrived while the provider was still in its setup: nothing was sent.
+#[derive(Debug)]
+pub struct SetupStopped;
+
+impl std::fmt::Display for SetupStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stopped before the request was sent")
+    }
+}
+
+impl std::error::Error for SetupStopped {}
+
+/// Run `work`, which sends nothing yet (a sign-in, a local proxy start), unless a graceful stop
+/// (`soft_stop`) ends it with [`SetupStopped`]. The stop is checked before every step of the work:
+/// a request that waited for another one's sign-in never starts its own after a stop.
+pub async fn until_soft_stop(
+    work: impl std::future::Future<Output = Result<()>>,
+    soft_stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let stopped = || soft_stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    tokio::pin!(work);
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let step = std::future::poll_fn(|cx| {
+            if stopped() {
+                return std::task::Poll::Ready(Err(anyhow::Error::new(SetupStopped)));
+            }
+            work.as_mut().poll(cx)
+        });
+        tokio::select! {
+            result = step => return result,
+            _ = poll.tick(), if soft_stop.is_some() => {}
+        }
+    }
+}
+
+/// The provider's setup (`prepare`: a local proxy start), then the request. A graceful
+/// stop (`soft_stop`) ends the setup with [`SetupStopped`]: the request is not in flight yet.
+/// Once it is sent only a hard stop (the caller's cancel token) ends it.
+pub async fn send_after_setup(
+    adapter: &dyn ModelProvider,
+    req: &CompletionRequest,
+    on_delta: Option<StreamCallback>,
+    soft_stop: Option<&AtomicBool>,
+) -> Result<CompletionResponse> {
+    until_soft_stop(adapter.prepare(req, on_delta.clone()), soft_stop).await?;
+    adapter.complete_stream(req.clone(), on_delta).await
+}
+
+/// A request took longer than "Timeout After".
+#[derive(Debug)]
+pub struct RequestTimedOut(Duration);
+
+impl std::fmt::Display for RequestTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "API call timed out after {} seconds", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for RequestTimedOut {}
+
+/// [`send_after_setup`] for an account that is signed in, ended by `time_limit` with
+/// [`RequestTimedOut`]. When the server refuses the login and it cannot be renewed, nothing is in
+/// flight any more: sign in again (stoppable) and send once more. The time the user needs for that
+/// does not count.
+pub async fn send_signed_in(
+    adapter: &dyn ModelProvider,
+    req: &CompletionRequest,
+    on_delta: Option<StreamCallback>,
+    soft_stop: Option<&AtomicBool>,
+    may_open_browser: bool,
+    time_limit: Option<Duration>,
+) -> Result<CompletionResponse> {
+    let send = || async {
+        let request = send_after_setup(adapter, req, on_delta.clone(), soft_stop);
+        match time_limit {
+            Some(limit) => tokio::time::timeout(limit, request).await.unwrap_or_else(|_| Err(RequestTimedOut(limit).into())),
+            None => request.await,
+        }
+    };
+    match send().await {
+        Err(e) if may_open_browser && matches!(sign_in_error(&e), Some(SignInError::Needed(_))) => {
+            until_soft_stop(adapter.sign_in(req, true, on_delta.clone()), soft_stop).await?;
+            send().await
+        }
+        result => result,
+    }
 }
 
 /// A safety block or refusal: the error message plus the text the provider did return, which
@@ -1085,6 +1278,8 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     // Primary keys that failed this request in the current round with a retryable error that is no
     // rate limit (5xx, empty answer, dropped stream): skipped until every usable key had its turn.
     let mut failed_primary_ids: HashSet<i64> = HashSet::new();
+    // Primary keys whose account is not signed in: another key of the pool answers instead.
+    let mut signed_out_ids: HashSet<i64> = HashSet::new();
     let mut trunc_retries_used = 0usize;
     let max_trunc_retries = ctx
         .config
@@ -1194,6 +1389,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     &ctx.rotators.primary,
                     ctx.rotators.context,
                     &mut failed_primary_ids,
+                    &signed_out_ids,
                 ) {
                     PoolPick::Ready(e) => (&ctx.rotators.primary_pool_name, false, false, e),
                     PoolPick::AllCoolingDown { wait_secs, soonest } => {
@@ -1398,49 +1594,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         if let Some(over) = route.base_url_override.clone() {
             req.base_url_override = over;
         }
-        // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
-        // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
-        // unless this stage explicitly disabled thinking in Settings.
-        let stage_thinking_disabled = (ctx.stage == "manga_ocr"
-            && ctx.config.get_bool_any(
-                &["manga_settings.ocr.manga_ocr_disable_thinking"],
-                true,
-            ))
-            || (ctx.stage == "manga_manual_translate"
-                && ctx.config.get_bool_any(
-                    &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
-                    true,
-                ))
-            || (ctx.stage == "glossary"
-                && ctx.config.get_bool_any(
-                    &["disable_glossary_thinking", "glossary_disable_thinking"],
-                    false,
-                ));
-        if !stage_thinking_disabled {
-            // Book title, metadata and TOC requests think a little (Lightweight thinking level)
-            // when their "skip thinking" switch is on.
-            let (resolved_eff, resolved_bud) =
-                if crate::request_settings::lightweight_context(ctx.config, ctx.stage, ctx.tag).is_some() {
-                    crate::request_settings::lightweight_thinking(ctx.config, &manifest.id, &model_id)
-                } else {
-                    resolve_thinking_params(ctx.config, &manifest.id)
-                };
-            req.reasoning_effort = resolved_eff;
-            req.thinking_budget = resolved_bud;
-        }
         if let Some(t) = chosen_entry.temperature {
             req.temperature = Some(t);
         }
-        if let Some(ref re) = chosen_entry.reasoning_effort {
-            if matches!(re.to_ascii_lowercase().as_str(), "off" | "none") {
-                req.reasoning_effort = None;
-            } else {
-                req.reasoning_effort = Some(re.clone());
-            }
-        }
-        if let Some(tb) = chosen_entry.thinking_budget {
-            req.thinking_budget = if tb == 0 { None } else { Some(tb) };
-        }
+        apply_thinking(ctx.config, ctx.stage, ctx.tag, &manifest, &chosen_entry, &mut req);
         if let Some(mt) = chosen_entry.max_output_tokens {
             req.max_tokens = Some(mt);
         }
@@ -1685,13 +1842,18 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             .max_tokens
             .map(|m| format!(", max_tok={m}"))
             .unwrap_or_default();
-        let effort_hint = req
-            .reasoning_effort
+        // The level or budget the request carries for this key's model, and the level that is set when
+        // the model does not take that one.
+        let glossarion_providers::adapter::SentThinking {
+            effort: sent_effort,
+            budget: sent_budget,
+            note: level_note,
+        } = glossarion_providers::adapter::sent_thinking(&manifest, &req);
+        let effort_hint = sent_effort
             .as_deref()
             .map(|e| format!(", effort={e}"))
             .unwrap_or_default();
-        let budget_hint = req
-            .thinking_budget
+        let budget_hint = sent_budget
             .map(|b| format!(", think_budget={b}"))
             .unwrap_or_default();
         let stream_hint = if req.stream {
@@ -1700,56 +1862,21 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             ", stream=off"
         };
 
-        let thinking_label = if let Some(b) = req.thinking_budget {
-            if b > 0 {
-                format!("thinking budget={b}")
-            } else {
-                "thinking disabled".into()
+        let thinking_label = if let Some(b) = sent_budget {
+            match b {
+                0 => "thinking disabled".into(),
+                b if b < 0 => "thinking budget=dynamic".into(),
+                b => format!("thinking budget={b}"),
             }
-        } else if let Some(ref e) = req.reasoning_effort {
+        } else if let Some(ref e) = sent_effort {
             if matches!(e.trim().to_ascii_lowercase().as_str(), "off" | "none" | "") {
                 "thinking disabled".into()
             } else {
-                format!("reasoning={e}")
+                format!("reasoning={e}{level_note}")
             }
         } else {
             "thinking disabled".into()
         };
-
-        if let Some(eb) = ctx.bus {
-            eb.log_stage(
-                ctx.job_id,
-                ctx.book_id,
-                ctx.stage,
-                "info",
-                "api_dispatch",
-                format!(
-                    "📤 [{}] API call in progress ({thinking_label} · attempt {}, pool={pool_tag}, key={key_label}, provider={}, model={model_id}{temp_hint}{max_hint}{effort_hint}{budget_hint}{stream_hint}{ep_hint})",
-                    ctx.tag,
-                    attempt + 1,
-                    manifest.id,
-                ),
-                Some(json!({
-                    "attempt": attempt + 1,
-                    "pool": pool_tag,
-                    "key": key_label,
-                    "provider": manifest.id,
-                    "model": model_id,
-                    "stream": req.stream,
-                    "system_chars": req.system_prompt.chars().count(),
-                    "message_count": req.messages.len(),
-                    "user_chars": req.messages.last().map(|m| m.content.chars().count()).unwrap_or(0),
-                    "temperature": req.temperature,
-                    "max_tokens": req.max_tokens,
-                    "reasoning_effort": req.reasoning_effort,
-                    "thinking_budget": req.thinking_budget,
-                    "endpoint": req.base_url_override.as_deref().unwrap_or(&manifest.base_url),
-                })),
-            );
-            if req.stream && stream_logs_on {
-                eb.emit_stream_delta(ctx.job_id, ctx.chapter_key, "content", "", true);
-            }
-        }
 
         // Always build callback when EventBus is present so adapter status telemetry
         // (route resolution, captcha flow, HTTP status, queue/prefill wait, first token)
@@ -1779,36 +1906,82 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             }) as StreamCallback
         });
 
+        // The account's sign-in comes first: while the browser is waited for no API call is in
+        // progress. A pool never waits for an expired account while another key can answer.
+        let mut others: HashSet<i64> = HashSet::from([chosen_entry.id]);
+        let may_open_browser = if is_fallback {
+            others.extend(&tried_fallback_ids);
+            !ctx.rotators.fallback.has_usable(Some(ctx.rotators.context), &others)
+        } else if is_trunc {
+            pool_tag != "truncation_retry" && ctx.rotators.primary.len() <= 1
+        } else {
+            others.extend(&signed_out_ids);
+            !ctx.rotators.primary.has_usable(Some(ctx.rotators.context), &others)
+                && (ctx.rotators.primary.len() <= 1 || ctx.rotators.fallback.is_empty())
+        };
+        let signed_in = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(anyhow!("Cancelled")),
+            r = until_soft_stop(adapter.sign_in(&req, may_open_browser, stream_cb.clone()), ctx.soft_stop) => r,
+        };
+
+        if let Some(eb) = ctx.bus.filter(|_| signed_in.is_ok()) {
+            eb.log_stage(
+                ctx.job_id,
+                ctx.book_id,
+                ctx.stage,
+                "info",
+                "api_dispatch",
+                format!(
+                    "📤 [{}] API call in progress ({thinking_label} · attempt {}, pool={pool_tag}, key={key_label}, provider={}, model={model_id}{temp_hint}{max_hint}{effort_hint}{budget_hint}{stream_hint}{ep_hint})",
+                    ctx.tag,
+                    attempt + 1,
+                    manifest.id,
+                ),
+                Some(json!({
+                    "attempt": attempt + 1,
+                    "pool": pool_tag,
+                    "key": key_label,
+                    "provider": manifest.id,
+                    "model": model_id,
+                    "stream": req.stream,
+                    "system_chars": req.system_prompt.chars().count(),
+                    "message_count": req.messages.len(),
+                    "user_chars": req.messages.last().map(|m| m.content.chars().count()).unwrap_or(0),
+                    "temperature": req.temperature,
+                    "max_tokens": req.max_tokens,
+                    "reasoning_effort": sent_effort,
+                    "thinking_budget": sent_budget,
+                    "endpoint": req.base_url_override.as_deref().unwrap_or(&manifest.base_url),
+                })),
+            );
+            if req.stream && stream_logs_on {
+                eb.emit_stream_delta(ctx.job_id, ctx.chapter_key, "content", "", true);
+            }
+        }
+
         let call_t0 = std::time::Instant::now();
-        let fut = adapter.complete_stream(req.clone(), stream_cb);
+        // The provider's setup (a local proxy start) sends nothing, so a graceful stop ends it too;
+        // only the request it then sends is in flight.
+        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
+        // long, then it is abandoned and sent again (Timeout Attempts).
+        let fut = send_signed_in(adapter.as_ref(), &req, stream_cb, ctx.soft_stop, may_open_browser, chunk_timeout);
         tokio::pin!(fut);
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(90),
             Duration::from_secs(90),
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
-        // long, then it is abandoned and sent again (Timeout Attempts).
-        let request_deadline = async move {
-            match chunk_timeout {
-                Some(limit) => tokio::time::sleep(limit).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(request_deadline);
-        let mut request_timed_out = false;
 
+        let mut sign_in_failure = signed_in.err();
         let res = loop {
+            if let Some(e) = sign_in_failure.take() {
+                break Err(e);
+            }
             tokio::select! {
+                biased;
                 _ = ctx.cancel.cancelled() => break Err(anyhow!("Cancelled")),
                 r = &mut fut => break r,
-                _ = &mut request_deadline => {
-                    request_timed_out = true;
-                    break Err(anyhow!(
-                        "API call timed out after {} seconds",
-                        chunk_timeout.map(|d| d.as_secs()).unwrap_or(0)
-                    ));
-                }
                 _ = heartbeat.tick() => {
                     if let Some(eb) = ctx.bus {
                         let secs = call_t0.elapsed().as_secs();
@@ -1828,6 +2001,21 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             }
         };
+        let request_timed_out = res.as_ref().is_err_and(|e| e.is::<RequestTimedOut>());
+        if res.as_ref().is_err_and(|e| e.is::<SetupStopped>()) {
+            if let Some(eb) = ctx.bus {
+                eb.log_stage(
+                    ctx.job_id,
+                    ctx.book_id,
+                    ctx.stage,
+                    "info",
+                    "setup_stopped",
+                    format!("⏹️ [{}] Stopped while {} was still starting; nothing was sent", ctx.tag, manifest.id),
+                    None,
+                );
+            }
+            return Err(anyhow!("Cancelled"));
+        }
         let elapsed = call_t0.elapsed().as_secs_f64();
 
         if save_payloads {
@@ -1947,8 +2135,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     return Err(last_err);
                 }
 
-                // 2. Empty response -> treat as retryable
-                if resp.text.trim().is_empty() {
+                // 2. Empty response -> treat as retryable. A subtitle picture can have no text: subtitle_ocr.rs decides.
+                let reason = resp.finish_reason.as_deref();
+                let ended = crate::subtitle_ocr::finished(reason) || is_truncated_finish_reason(reason);
+                if resp.text.trim().is_empty() && !(ctx.stage == "subtitle_ocr" && ended) {
                     let msg = format!(
                         "Provider returned an empty response (finish_reason={})",
                         resp.finish_reason.as_deref().unwrap_or("unknown")
@@ -2179,7 +2369,30 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     ctx.rotators.primary.record_error(chosen_entry.id, &msg);
                 }
 
-                if is_fatal_auth_error(&msg) {
+                let signed_out = sign_in_error(&last_err).is_some();
+                if signed_out && is_trunc {
+                    escalate_to_truncation = false;
+                    continue;
+                }
+                if signed_out && !is_fallback {
+                    signed_out_ids.insert(chosen_entry.id);
+                    if ctx.rotators.primary.has_usable(Some(ctx.rotators.context), &signed_out_ids) {
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                "api",
+                                "warn",
+                                "auth_failover",
+                                format!("🔑 [{}] {key_label}: its account is not signed in; using the next key of the pool", ctx.tag),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                }
+
+                if signed_out || is_fatal_auth_error(&msg) {
                     // Try fallback pool if primary key is unauthorized and fallback pool exists
                     if !is_fallback && !ctx.rotators.fallback.is_empty() {
                         escalate_to_fallback = true;
@@ -2370,6 +2583,202 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 }
 
 #[cfg(test)]
+mod setup_stop_tests {
+    use super::*;
+    use glossarion_providers::ModelEntry;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A provider whose setup (a proxy start) waits until `setup_done` is set.
+    struct SlowSetup {
+        setup_done: Arc<AtomicBool>,
+        sent: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SlowSetup {
+        async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            Ok(CompletionResponse { text: "ok".into(), ..Default::default() })
+        }
+
+        async fn prepare(&self, _req: &CompletionRequest, _on_delta: Option<StreamCallback>) -> Result<()> {
+            while !self.setup_done.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
+
+        async fn list_models(&self, _api_key: &str, _base: Option<&str>) -> Result<Vec<ModelEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn slow_setup() -> (SlowSetup, Arc<AtomicBool>) {
+        let done = Arc::new(AtomicBool::new(false));
+        (SlowSetup { setup_done: done.clone(), sent: AtomicUsize::new(0) }, done)
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_ends_a_request_still_in_setup() {
+        let (adapter, _done) = slow_setup();
+        let soft = Arc::new(AtomicBool::new(false));
+        let flag = soft.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, Some(&soft)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(res.unwrap_err().is::<SetupStopped>());
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 0, "nothing may be sent after the stop");
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_before_setup_sends_nothing() {
+        let (adapter, done) = slow_setup();
+        done.store(true, Ordering::SeqCst);
+        let soft = AtomicBool::new(true);
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, Some(&soft)).await;
+        assert!(res.unwrap_err().is::<SetupStopped>());
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sent_request_is_not_ended_by_graceful_stop() {
+        let (adapter, done) = slow_setup();
+        done.store(true, Ordering::SeqCst);
+        let soft = AtomicBool::new(false);
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, Some(&soft)).await;
+        assert_eq!(res.unwrap().text, "ok");
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn force_stop_drops_a_request_still_in_setup() {
+        // The dispatcher's hard stop: its cancel token wins the select over the setup.
+        let (adapter, _done) = slow_setup();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            token.cancel();
+        });
+        let started = Instant::now();
+        let req = CompletionRequest::default();
+        let fut = send_after_setup(&adapter, &req, None, None);
+        let res: Result<CompletionResponse> = tokio::select! {
+            _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
+            r = fut => r,
+        };
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(res.unwrap_err().to_string(), "Cancelled");
+        assert_eq!(adapter.sent.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn without_a_soft_stop_setup_then_send_run_as_before() {
+        let (adapter, done) = slow_setup();
+        done.store(true, Ordering::SeqCst);
+        let res = send_after_setup(&adapter, &CompletionRequest::default(), None, None).await;
+        assert_eq!(res.unwrap().text, "ok");
+    }
+
+    /// A sign-in route whose workers wait for one login (`auth::sign_in::sign_in_once`).
+    struct SignInRoute {
+        turn: tokio::sync::Mutex<()>,
+        signed_in: AtomicBool,
+        opened: AtomicUsize,
+        sent: AtomicUsize,
+        refuse_first: AtomicBool,
+    }
+
+    fn sign_in_route() -> SignInRoute {
+        SignInRoute {
+            turn: tokio::sync::Mutex::new(()),
+            signed_in: AtomicBool::new(false),
+            opened: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            refuse_first: AtomicBool::new(false),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SignInRoute {
+        async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_first.swap(false, Ordering::SeqCst) {
+                self.signed_in.store(false, Ordering::SeqCst);
+                return Err(SignInError::Needed("Sign in required".into()).into());
+            }
+            Ok(CompletionResponse { text: "ok".into(), ..Default::default() })
+        }
+
+        async fn sign_in(&self, _req: &CompletionRequest, interactive: bool, _cb: Option<StreamCallback>) -> Result<()> {
+            let _turn = self.turn.lock().await;
+            if self.signed_in.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if !interactive {
+                return Err(SignInError::Needed("Sign in required".into()).into());
+            }
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            while !self.signed_in.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
+
+        async fn list_models(&self, _api_key: &str, _base: Option<&str>) -> Result<Vec<ModelEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_ends_every_wait_for_a_sign_in_and_none_starts_another() {
+        let route = sign_in_route();
+        let soft = AtomicBool::new(false);
+        let req = CompletionRequest::default();
+        let waits = (0..5).map(|_| until_soft_stop(route.sign_in(&req, true, None), Some(&soft)));
+        let all = futures::future::join_all(waits);
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            soft.store(true, Ordering::SeqCst);
+            Instant::now()
+        };
+        let (results, stopped) = tokio::join!(all, stop);
+        assert!(stopped.elapsed() < Duration::from_secs(1));
+        assert!(results.into_iter().all(|r| r.unwrap_err().is::<SetupStopped>()));
+        assert_eq!(route.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_login_refused_by_the_server_is_renewed_once_and_the_request_sent_again() {
+        let route = sign_in_route();
+        route.refuse_first.store(true, Ordering::SeqCst);
+        let req = CompletionRequest::default();
+        // The user takes longer than "Timeout After" allows a request.
+        let send = send_signed_in(&route, &req, None, None, true, Some(Duration::from_millis(100)));
+        let user = async {
+            while route.opened.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            route.signed_in.store(true, Ordering::SeqCst);
+        };
+        let (answer, ()) = tokio::join!(send, user);
+        assert_eq!(answer.unwrap().text, "ok");
+        assert_eq!((route.sent.load(Ordering::SeqCst), route.opened.load(Ordering::SeqCst)), (2, 1));
+
+        // An entry of a pool with other keys fails instead.
+        route.refuse_first.store(true, Ordering::SeqCst);
+        let error = send_signed_in(&route, &req, None, None, false, None).await.unwrap_err();
+        assert!(sign_in_error(&error).is_some());
+        assert_eq!(route.opened.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2401,7 +2810,7 @@ mod tests {
         let mut failed = HashSet::new();
         let (mut order, mut backoffs) = (Vec::new(), Vec::new());
         for n in 0..sends {
-            let id = picked(pick_untried_primary(rot, ctx, &mut failed));
+            let id = picked(pick_untried_primary(rot, ctx, &mut failed, &HashSet::new()));
             order.push(id);
             if !another_untried_primary_ready(rot, ctx, &mut failed, id, true) {
                 backoffs.push(n);
@@ -2440,11 +2849,11 @@ mod tests {
         let rot = rotator(&[1, 2], true, 1);
         let ctx = KeyContext::Translation;
         let mut failed = HashSet::new();
-        let first = picked(pick_untried_primary(&rot, ctx, &mut failed));
+        let first = picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new()));
         rot.mark_cooldown(first, 60);
         assert!(another_untried_primary_ready(&rot, ctx, &mut failed, first, false));
         assert!(failed.is_empty());
-        let second = picked(pick_untried_primary(&rot, ctx, &mut failed));
+        let second = picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new()));
         assert_ne!(first, second);
         // the rested key stays out; the other one failing too means waiting
         assert!(!another_untried_primary_ready(&rot, ctx, &mut failed, second, false));
@@ -2455,10 +2864,10 @@ mod tests {
         let rot = rotator(&[1, 2, 3], true, 1);
         let ctx = KeyContext::Translation;
         let mut failed = HashSet::new();
-        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed)), 1);
+        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new())), 1);
         assert!(another_untried_primary_ready(&rot, ctx, &mut failed, 1, true));
         // the probe did not move the cursor past key 2
-        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed)), 2);
+        assert_eq!(picked(pick_untried_primary(&rot, ctx, &mut failed, &HashSet::new())), 2);
     }
 
     fn checks_cfg(entries: &[(&str, Value)]) -> ConfigStore {
@@ -2469,6 +2878,452 @@ mod tests {
         }
         cfg.patch(&map).unwrap();
         cfg
+    }
+
+    /// A mock Gemini API: `(model, API key, thinkingConfig)` of every request, in arrival order.
+    type GeminiSeen = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    async fn gemini_server() -> (String, GeminiSeen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = GeminiSeen::default();
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = recorded.clone();
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+                    let (head, body) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let header = |name: &str| {
+                            head.lines()
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                                .map(|(_, v)| v.trim().to_string())
+                                .unwrap_or_default()
+                        };
+                        let len: usize = header("content-length").parse().unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            let model = head.split("/models/").nth(1).and_then(|r| r.split(':').next()).unwrap_or("");
+                            break (
+                                (model.to_string(), header("x-goog-api-key")),
+                                serde_json::from_slice::<Value>(&buf[end + 4..end + 4 + len]).unwrap_or_default(),
+                            );
+                        }
+                    };
+                    let thinking = body.pointer("/generationConfig/thinkingConfig").cloned().unwrap_or_default();
+                    seen.lock().unwrap().push((head.0, head.1, thinking));
+                    let text = json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]},
+                        "finishReason": "STOP"}]})
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// Sends one parallel request per entry of `keys` through the real key rotation with the thinking
+    /// level set to `xhigh`: what the server got, sorted, and the "API call in progress" lines.
+    async fn rotate(keys: Vec<Value>) -> (Vec<(String, String, Value)>, Vec<String>) {
+        rotate_with(keys, &[]).await
+    }
+
+    /// [`rotate`] with other settings on top.
+    async fn rotate_with(keys: Vec<Value>, settings: &[(&str, Value)]) -> (Vec<(String, String, Value)>, Vec<String>) {
+        let (base, seen) = gemini_server().await;
+        let sends = keys.len();
+        let keys: Vec<Value> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut key)| {
+                key["name"] = json!(format!("K{}", i + 1));
+                key["api_key"] = json!(format!("fake-{}", i + 1));
+                key["provider"] = json!("gemini");
+                key
+            })
+            .collect();
+        let mut all = vec![
+            ("model", json!("gemini-helium")),
+            ("thinking_level", json!("xhigh")),
+            ("enable_gemini_thinking", json!(true)),
+            ("use_multi_api_keys", json!(true)),
+            ("multi_api_keys", json!(keys)),
+            ("force_key_rotation", json!(true)),
+            ("rotation_frequency", json!(1)),
+            ("use_main_key_fallback", json!(false)),
+            ("use_fallback_keys", json!(false)),
+            ("enable_streaming", json!(false)),
+            ("delay", json!(0)),
+        ];
+        all.extend_from_slice(settings);
+        let cfg = checks_cfg(&all);
+        let dir = tempfile::tempdir().unwrap();
+        // Gemini keys ignore custom endpoints: the provider itself points at the mock server.
+        let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+        let mut gemini = registry.get("gemini").unwrap().clone();
+        gemini.base_url = base.clone();
+        registry.save_manifest(gemini).unwrap();
+        for key in &keys {
+            let (manifest, _) = registry.resolve_for_key("gemini", key["model"].as_str().unwrap(), "gemini-helium");
+            assert_eq!(manifest.effective_base_url(), base);
+        }
+        let providers = Arc::new(Mutex::new(registry));
+        let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "gemini-helium");
+        let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
+        let base_req = CompletionRequest {
+            messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: "text".into() }],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let calls = (0..sends).map(|_| {
+            dispatch_completion(DispatchContext {
+                config: &cfg,
+                providers: &providers,
+                rotators: &rotators,
+                default_model_spec: "gemini-helium",
+                base_req: &base_req,
+                max_retries: 1,
+                cancel: &cancel,
+                soft_stop: None,
+                bus: Some(&bus),
+                job_id: "job",
+                book_id: "book",
+                stage: "translate",
+                tag: "ch",
+                chapter_key: "ch",
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+        });
+        for result in futures::future::join_all(calls).await {
+            result.unwrap();
+        }
+        let mut lines = Vec::new();
+        while let Ok(frame) = events.try_recv() {
+            let text = frame.data.to_string();
+            if text.contains("API call in progress") {
+                lines.push(text);
+            }
+        }
+        let mut got = seen.lock().unwrap().clone();
+        got.sort_by(|a, b| a.1.cmp(&b.1));
+        (got, lines)
+    }
+
+    /// Pages the sign-ins of these tests opened (no real browser), by the client id in their URL.
+    fn opened_pages(client: &str) -> usize {
+        static URLS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        let urls = URLS.get_or_init(|| {
+            glossarion_providers::auth::set_url_opener(Some(Arc::new(|url: &str| {
+                URLS.get().unwrap().lock().unwrap().push(url.to_string());
+            })));
+            Mutex::default()
+        });
+        let query = format!("client_id={client}&");
+        urls.lock().unwrap().iter().filter(|url| url.contains(&query)).count()
+    }
+
+    /// Point `authgpt` at `dir` without a saved login, on a free callback port.
+    fn signed_out_authgpt(registry: &mut ProviderRegistry, client: &str, dir: &std::path::Path) {
+        let mut manifest = registry.get("authgpt").unwrap().clone();
+        manifest.auth_dir = Some(dir.to_path_buf());
+        let auth = manifest.auth.as_mut().unwrap();
+        auth.client_id = client.into();
+        auth.callback_port = None;
+        auth.token_url = "http://127.0.0.1:9/token".into();
+        auth.token_file = dir.join("tokens.json").to_string_lossy().into_owned();
+        registry.save_manifest(manifest).unwrap();
+        let saved = registry.get("authgpt").unwrap().auth.clone().unwrap();
+        assert!(saved.callback_port.is_none() && saved.auto_login && saved.client_id == client);
+    }
+
+    /// Owner's report: five workers on an expired AuthGPT login, then Stop.
+    #[tokio::test]
+    async fn stop_ends_a_run_that_waits_for_the_browser_sign_in() {
+        assert_eq!(opened_pages("dispatch-stop"), 0);
+        for graceful in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+            signed_out_authgpt(&mut registry, "dispatch-stop", dir.path());
+            let cfg = checks_cfg(&[("model", json!("authgpt/gpt-6")), ("delay", json!(0)), ("api_key", json!(""))]);
+            let providers = Arc::new(Mutex::new(registry));
+            let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "authgpt/gpt-6");
+            let bus = EventBus::new(64);
+            let mut events = bus.subscribe();
+            let base_req = CompletionRequest {
+                messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: "text".into() }],
+                ..Default::default()
+            };
+            let (cancel, soft_stop) = (CancellationToken::new(), AtomicBool::new(false));
+            let before = opened_pages("dispatch-stop");
+            let calls = futures::future::join_all((0..5).map(|_| {
+                dispatch_completion(DispatchContext {
+                    config: &cfg,
+                    providers: &providers,
+                    rotators: &rotators,
+                    default_model_spec: "authgpt/gpt-6",
+                    base_req: &base_req,
+                    max_retries: 3,
+                    cancel: &cancel,
+                    soft_stop: Some(&soft_stop),
+                    bus: Some(&bus),
+                    job_id: "job",
+                    book_id: "book",
+                    stage: "translate",
+                    tag: "ch",
+                    chapter_key: "ch",
+                    allow_streaming: false,
+                    check_refusals: false,
+                    retry_truncated: false,
+                })
+            }));
+            let stop = async {
+                for _ in 0..200 {
+                    if opened_pages("dispatch-stop") > before {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                if graceful {
+                    soft_stop.store(true, Ordering::SeqCst);
+                } else {
+                    cancel.cancel();
+                }
+                Instant::now()
+            };
+            let (results, stopped) = tokio::join!(calls, stop);
+            println!("graceful={graceful}: workers ended after {:.3} s", stopped.elapsed().as_secs_f64());
+            assert!(stopped.elapsed() < Duration::from_secs(1));
+            for result in results {
+                assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+            }
+            assert_eq!(opened_pages("dispatch-stop") - before, 1, "one browser, and none after the stop");
+            let mut log = String::new();
+            while let Ok(frame) = events.try_recv() {
+                log += &frame.data.to_string();
+            }
+            assert_eq!(log.matches("AuthGPT: sign-in needed: no ChatGPT account is signed in").count(), 1, "{log}");
+            assert_eq!(log.matches("AuthGPT: sign-in cancelled").count(), 1);
+            assert!(!log.contains("API call in progress"), "{log}");
+        }
+    }
+
+    /// A pool entry whose account is signed out does not hold up the run.
+    #[tokio::test]
+    async fn a_signed_out_pool_key_leaves_the_request_to_the_next_key() {
+        assert_eq!(opened_pages("dispatch-pool"), 0);
+        let (base, seen) = gemini_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+        signed_out_authgpt(&mut registry, "dispatch-pool", dir.path());
+        let mut gemini = registry.get("gemini").unwrap().clone();
+        gemini.base_url = base;
+        registry.save_manifest(gemini).unwrap();
+        let cfg = checks_cfg(&[
+            ("model", json!("gemini-helium")),
+            ("use_multi_api_keys", json!(true)),
+            ("multi_api_keys", json!([
+                {"name": "K1", "api_key": "", "provider": "authgpt", "model": "authgpt/gpt-6"},
+                {"name": "K2", "api_key": "fake-2", "provider": "gemini", "model": "gemini-helium"},
+            ])),
+            ("use_main_key_fallback", json!(false)),
+            ("use_fallback_keys", json!(false)),
+            ("enable_streaming", json!(false)),
+            ("delay", json!(0)),
+        ]);
+        let providers = Arc::new(Mutex::new(registry));
+        let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "gemini-helium");
+        let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
+        let base_req = CompletionRequest {
+            messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: "text".into() }],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let answer = dispatch_completion(DispatchContext {
+                config: &cfg,
+                providers: &providers,
+                rotators: &rotators,
+                default_model_spec: "gemini-helium",
+                base_req: &base_req,
+                max_retries: 1,
+                cancel: &CancellationToken::new(),
+                soft_stop: None,
+                bus: Some(&bus),
+                job_id: "job",
+                book_id: "book",
+                stage: "translate",
+                tag: "ch",
+                chapter_key: "ch",
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+            .await
+            .unwrap();
+            assert!(answer.key_label.ends_with(":K2"), "{}", answer.key_label);
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(opened_pages("dispatch-pool"), 0);
+        let mut log = String::new();
+        while let Ok(frame) = events.try_recv() {
+            log += &frame.data.to_string();
+        }
+        assert!(log.contains("K1: its account is not signed in; using the next key of the pool"), "{log}");
+    }
+
+    fn levels(got: &[(String, String, Value)]) -> Vec<(String, String, String)> {
+        got.iter()
+            .map(|(m, k, t)| (m.clone(), k.clone(), t["thinkingLevel"].as_str().unwrap_or("").to_string()))
+            .collect()
+    }
+
+    /// Reported: rotating keys, gemini-helium, thinking level xhigh, and requests went out with high.
+    #[tokio::test]
+    async fn every_rotating_gemini_key_sends_the_thinking_level_set_in_settings() {
+        let models = ["gemini-helium", "gemini-4-hydrogen", "gemini-helium", "gemini-4-neon"];
+        let (got, lines) = rotate(models.iter().map(|m| json!({"model": m})).collect()).await;
+        let expected: Vec<(String, String, String)> = models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.to_string(), format!("fake-{}", i + 1), "XHIGH".to_string()))
+            .collect();
+        assert_eq!(levels(&got), expected);
+        assert_eq!(lines.len(), 4);
+        for (i, model) in models.iter().enumerate() {
+            let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
+            assert!(line.contains("reasoning=xhigh") && line.contains(&format!("model={model}")), "{line}");
+        }
+    }
+
+    /// A model that has no xhigh gets the nearest level it has, and the log shows that level.
+    #[tokio::test]
+    async fn the_log_shows_the_level_a_model_without_xhigh_really_gets() {
+        let (got, lines) = rotate(vec![json!({"model": "gemini-helium"}), json!({"model": "gemini-4-argon"})]).await;
+        assert_eq!(levels(&got).iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["XHIGH", "HIGH"]);
+        let argon = lines.iter().find(|l| l.contains("model=gemini-4-argon")).unwrap();
+        assert!(argon.contains("(reasoning=high, lowered from xhigh ·"), "{argon}");
+        // the model that takes the level names it alone
+        let helium = lines.iter().find(|l| l.contains("model=gemini-helium")).unwrap();
+        assert!(helium.contains("(reasoning=xhigh ·"), "{helium}");
+    }
+
+    /// Every request of a model that lowers the level says so, not only the first one.
+    #[tokio::test]
+    async fn every_request_line_names_the_level_it_was_lowered_from() {
+        let (_, lines) = rotate((0..3).map(|_| json!({"model": "gemini-4-argon"})).collect()).await;
+        assert_eq!(lines.iter().filter(|l| l.contains("reasoning=high, lowered from xhigh")).count(), 3);
+    }
+
+    /// The next gemini-helium: a new id is not in the table yet, and its levels are not guessed.
+    #[tokio::test]
+    async fn a_model_the_levels_table_does_not_have_is_sent_the_level_set_in_settings() {
+        let models = ["gemini-7-krypton", "gemini-lithium", "gemini-4-carbon"];
+        let (got, _) = rotate(models.iter().map(|m| json!({"model": m})).collect()).await;
+        assert_eq!(levels(&got).iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["XHIGH", "XHIGH", "HIGH"]);
+    }
+
+    /// A key's own level (its effort, or a `thinking_config` custom parameter as PySide6 saves it)
+    /// is sent for that key only.
+    #[tokio::test]
+    async fn a_level_set_on_one_key_wins_for_that_key_only() {
+        let (got, lines) = rotate(vec![
+            json!({"model": "gemini-helium"}),
+            json!({"model": "gemini-helium", "reasoning_effort": "low"}),
+            json!({"model": "gemini-helium", "request_parameters": {"thinking_config": {"thinking_level": "medium"}}}),
+        ])
+        .await;
+        let sent = levels(&got);
+        assert_eq!((sent[0].2.as_str(), sent[1].2.as_str()), ("XHIGH", "LOW"));
+        assert_eq!(sent[2].2.to_ascii_lowercase(), "medium");
+        assert!(lines.iter().all(|l| !l.contains(" from ")), "{lines:?}");
+    }
+
+    /// What thinking off sends (`gemini_request_thinking`): the model, its level and its budget.
+    const THINKING_OFF: [(&str, Option<&str>, Option<i64>); 9] = [
+        ("gemini-4-neon", Some("LOW"), None),
+        ("gemini-4-carbon", Some("LOW"), None),
+        ("gemini-helium", Some("LOW"), None),
+        ("gemini-3-pro-preview", Some("LOW"), None),
+        ("gemini-3-flash-preview", Some("MINIMAL"), None),
+        // a Flash model without minimal
+        ("gemini-3.8-flash", Some("LOW"), None),
+        // not in the levels table yet
+        ("gemini-5-krypton-flash", Some("MINIMAL"), None),
+        ("gemini-2.5-flash", None, Some(0)),
+        // cannot turn thinking off
+        ("gemini-2.5-pro", None, Some(128)),
+    ];
+
+    /// Thinking off was sent as no thinking settings at all: the model then thought at its default
+    /// level, and the log said "thinking disabled".
+    #[tokio::test]
+    async fn thinking_off_is_sent_to_the_gemini_api() {
+        for off in [("enable_gemini_thinking", json!(false)), ("thinking_budget", json!(0))] {
+            let keys = THINKING_OFF.iter().map(|(model, ..)| json!({"model": model})).collect();
+            let (got, lines) = rotate_with(keys, &[off]).await;
+            for (i, (model, level, budget)) in THINKING_OFF.iter().enumerate() {
+                let (sent_model, _, thinking) = &got[i];
+                assert_eq!(sent_model, model);
+                assert_eq!(thinking["thinkingLevel"].as_str(), *level, "{model}");
+                assert_eq!(thinking["thinkingBudget"].as_i64(), *budget, "{model}");
+                let label = match (level, budget) {
+                    (Some(level), _) => format!("(reasoning={}, raised from off ·", level.to_lowercase()),
+                    (None, Some(0)) => "(thinking disabled ·".into(),
+                    (None, budget) => format!("(thinking budget={} ·", budget.unwrap()),
+                };
+                let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
+                assert!(line.contains(&label), "{line}");
+            }
+        }
+    }
+
+    /// The same settings on vertex/ and authgem-vertex/ (nothing is sent: Vertex has no test address).
+    #[test]
+    fn thinking_off_is_the_same_on_vertex() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::load(dir.path()).unwrap();
+        let thinking = |settings: &[(&str, Value)], stage: &str, key: Option<&str>, spec: &str| {
+            let (manifest, model) = registry.resolve_model(spec);
+            let mut req = CompletionRequest { model, ..Default::default() };
+            let key = KeyPoolEntry { reasoning_effort: key.map(String::from), ..Default::default() };
+            apply_thinking(&checks_cfg(settings), stage, "ch", manifest, &key, &mut req);
+            let body = glossarion_providers::adapter_apis::vertex_gemini_body(&req);
+            let sent = body["generationConfig"]["thinkingConfig"].clone();
+            assert_eq!(sent, glossarion_providers::adapter::gemini_thinking_config(&req).unwrap_or_default());
+            (sent["thinkingLevel"].as_str().map(String::from), sent["thinkingBudget"].as_i64())
+        };
+        let stored = ("thinking_level", json!("xhigh"));
+        let off = [stored.clone(), ("enable_gemini_thinking", json!(false))];
+        for route in ["vertex", "authgem-vertex"] {
+            for (model, level, budget) in THINKING_OFF {
+                let spec = format!("{route}/{model}");
+                let expected = (level.map(String::from), budget);
+                assert_eq!(thinking(&off, "translate", None, &spec), expected, "{spec}");
+                // thinking switched off for one stage or one key only
+                let ocr = thinking(&[stored.clone()], "manga_ocr", None, &spec);
+                assert_eq!(ocr, expected, "{spec}");
+                let key = thinking(&[stored.clone()], "translate", Some("off"), &spec);
+                assert_eq!(key, expected, "{spec}");
+            }
+            let on = thinking(&[stored.clone()], "translate", None, &format!("{route}/gemini-4-neon"));
+            assert_eq!(on, (Some("XHIGH".into()), None));
+        }
     }
 
     #[test]
@@ -2668,6 +3523,22 @@ mod tests {
             resolve_thinking_params(&cfg, "anthropic"),
             (Some("medium".into()), Some(10_000))
         );
+    }
+
+    #[test]
+    fn gemini_on_vertex_follows_the_gemini_thinking_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::load(dir.path()).unwrap();
+        for (spec, provider) in [
+            ("vertex/gemini-helium", "gemini"),
+            ("authgem-vertex/gemini-helium", "gemini"),
+            ("vertex_ai/claude-sonnet-4@20250514", "vertex"),
+            ("vertex/gemini-3-pro-image-preview", "vertex"),
+            ("gemini-helium", "gemini"),
+        ] {
+            let (manifest, model) = registry.resolve_model(spec);
+            assert_eq!(thinking_provider(manifest, &model), provider, "{spec}");
+        }
     }
 
     #[test]

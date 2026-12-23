@@ -2,7 +2,7 @@
 # Build the self-built mobile wheels of one platform with flet-dev/mobile-forge.
 #
 # Usage: build_wheels.sh <android|ios> <package>...
-#   (packages from wheelhouse.toml: android = cryptography pillow, ios = cryptography)
+#   (packages from wheelhouse.toml: `wheels.py packages --platform <platform>` lists them)
 #
 # Run by .github/workflows/mobile-wheels.yml on ubuntu-24.04 (android) or macos-26 (ios) after the
 # toolchain steps (Rust targets; Xcode on iOS). Every pinned input comes from wheelhouse.toml

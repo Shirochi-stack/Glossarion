@@ -1,19 +1,24 @@
-//! Glossarion Setup: the logic behind `S_Glossarion_Setup_v<ver>.exe` (rust/installer, a Tauri shell
+//! Glossarion Setup: the logic behind `B_Glossarion_Setup_v<ver>.exe` (rust/installer, a Tauri shell
 //! over this crate). Everything that can be tested without a window lives here:
 //!
-//! * [`release`]: finds the release (GitHub, or a test feed), picks each app's file, and reads the
-//!   `.sha256.json` sidecar the way `update_core.py` does (no checksum, no download).
+//! * [`release`]: finds the release (GitHub, or a test feed), picks each app's file, and checks its SHA-256
+//!   the way `update_core.py` does: GitHub's asset `digest`, or a `.sha256.json` sidecar when the release
+//!   has one (no checksum, no download).
 //! * [`plan`]: the package list of each app (the words of `runtime_packages.CATALOG` / the Rust
 //!   `packages.rs`), sizes, defaults (GPU ticked when an NVIDIA card is found) and what a tick implies.
 //! * [`install`]: checked, resumable downloads (the engine's `manga_deps::download_verified`), the
 //!   extraction, the packages (PySide6: the installed app's own `--package-install`; Rust: the engine's
 //!   `packages.rs`), shortcuts and the install record.
 //! * [`record`]: the install record, finding earlier installs, uninstalling.
+//! * [`os`]: the system Setup installs for (Windows, macOS, Linux; Apple silicon or Intel), its install
+//!   folder and menu folder. macOS gets the apps' dmg (the `.app` copied out of it), Linux the Flet zip
+//!   and the Rust AppImage with an application-menu entry; PySide6 is Windows only.
 //!
 //! The installer never runs Python and has no copy of the download or verify code.
 
 pub mod catalog;
 pub mod install;
+pub mod os;
 pub mod plan;
 pub mod record;
 pub mod release;

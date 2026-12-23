@@ -42,7 +42,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import instance_plan
 import mobile_runtime
-from glossary_paths import RELATIONS_TRACKER_SUFFIX, resolve_shared_glossary_dir, sanitize_glossary_folder_name
+from glossary_paths import (
+    DESCRIPTION_TRACKER_SUFFIX,
+    RELATIONS_TRACKER_SUFFIX,
+    resolve_shared_glossary_dir,
+    sanitize_glossary_folder_name,
+)
 
 UNIFIED_FOLDER_NAME = "Unified Glossary"
 UNIFIED_BASENAME = "glossary_unified"
@@ -57,6 +62,7 @@ _SKIP_FILE_SUFFIXES = (
     "_glossary_progress.json",
     "_gender_tracker.json",
     RELATIONS_TRACKER_SUFFIX,
+    DESCRIPTION_TRACKER_SUFFIX,
     "_glossary_history.json",
 )
 # Output of extract_glossary_from_epub._detect_dominant_script_glossary -> language.
@@ -673,6 +679,7 @@ def _incremental_merge(book, existing):
         index_by_raw.setdefault(raw, idx)
         index_by_key.setdefault(_raw_key(entry), idx)
 
+    chinese = extractor._raw_names_are_chinese(entry.get("raw_name") or "" for entry in existing + book)
     merged = list(existing)
     added = []
     replaced = 0
@@ -684,7 +691,7 @@ def _incremental_merge(book, existing):
             is_duplicate, _score, best_raw = extractor._find_best_duplicate_match(
                 cleaned, seen, threshold, use_rapidfuzz, entry,
                 _config=config, _partial_gender_only=partial_gender_only,
-                _config_no_partial=config_no_partial, _seen_lower_names=seen_lower,
+                _config_no_partial=config_no_partial, _seen_lower_names=seen_lower, _chinese=chinese,
             )
             if is_duplicate:
                 idx = index_by_raw.get(best_raw)
@@ -1543,9 +1550,12 @@ def glossary_raw_names(path):
         if cached and cached[0] == fingerprint:
             return cached[1]
     try:
-        names = frozenset(
-            name for name in (_raw_key(entry) for entry in load_entries(path)) if name
-        )
+        entries = load_entries(path)
+        if not entries and str(path).lower().endswith(".json"):
+            # {"raw": "translated"} objects, which only the usage reader knows
+            from glossary_usage import parse_glossary_file
+            entries = parse_glossary_file(path)
+        names = frozenset(name for name in (_raw_key(entry) for entry in entries) if name)
     except Exception:
         names = frozenset()
     with _LOCK:

@@ -128,6 +128,8 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     progress_image_row_count,
     progress_pending_translation_count,
     progress_qa_ignored_count,
+    rpgmaker_file_of,
+    rpgmaker_progress_dir,
     _qa_value_has_llm_token_issue,
     _qa_value_has_missing_image_issue,
     _restore_pending_mark_record,
@@ -212,6 +214,7 @@ from glossary_progress_core import (  # noqa: F401 -- moved in U5; re-exported f
 )
 from sdlxliff_review_core import NOTEPAD_EDITING_SCRIPT
 # The user's input selection (a multi-instance run narrows selected_files to instance 1's files)
+import video_subtitle_job
 from instance_runs import user_selection
 from sdlxliff_review_core import (  # noqa: F401 -- moved in U7; re-exported for desktop code and tests
     SdlxliffAutogenMixin,
@@ -8902,7 +8905,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 dialog._pm_page_data[page_key] = result
                 dialog._pm_update_translation_count()
 
-                dialog.setWindowTitle("Progress Manager - OPF Based" if result.get('spine_chapters') else "Progress Manager")
+                dialog.setWindowTitle(self._progress_manager_title(result.get('spine_chapters')))
                 if not hasattr(self, '_retranslation_dialog_cache'):
                     self._retranslation_dialog_cache = {}
                 self._retranslation_dialog_cache[file_key] = result
@@ -9068,6 +9071,12 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         }
         return dialog
 
+    @staticmethod
+    def _progress_manager_title(spine_chapters):
+        if spine_chapters and rpgmaker_file_of(spine_chapters[0]):
+            return "Progress Manager - RPG Maker"
+        return "Progress Manager - OPF Based" if spine_chapters else "Progress Manager"
+
     def force_retranslation(self):
         """Force retranslation of specific chapters or images with improved display"""
 
@@ -9104,8 +9113,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             self._open_subtitle_bundle_progress_manager(subtitle_bundle_target)
             return
 
-        # Check for multiple file selection first
-        if len(selected_files) > 1:
+        # Check for multiple file selection first (a video has a page of its own and one per language)
+        if len(selected_files) > 1 or any(video_subtitle_job.is_media(path) for path in selected_files):
             self._force_retranslation_multiple_files(selected_files)
             return
 
@@ -9150,7 +9159,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         override_dir = self.config.get('output_directory')
                     except Exception:
                         override_dir = None
-                expected_output_dir = os.path.join(override_dir, epub_base) if override_dir else epub_base
+                game_output_dir = rpgmaker_progress_dir(input_path)
+                expected_output_dir = game_output_dir or (
+                    os.path.join(override_dir, epub_base) if override_dir else epub_base)
                 # On macOS .app bundles, cwd can be '/' (read-only root).
                 # Resolve relative output paths against the input file's directory.
                 # Only on macOS — on Windows this would change the output dir and break progress tracking.
@@ -9197,8 +9208,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         self._show_message('info', "Info", "No progress tracking found. Existing translations will be auto-discovered.")
                         del self._retranslation_dialog_cache[file_key]
                     else:
-                        _persist_progress_manager_source_link(
-                            input_path, output_dir)
+                        if not game_output_dir:
+                            _persist_progress_manager_source_link(
+                                input_path, output_dir)
                         dialog = cached_data['dialog']
                         dialog.show()
                         dialog.raise_()
@@ -9323,7 +9335,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # dark stylesheet and will fall back to the OS theme (white on some Win10 setups).
             parent_widget = self if isinstance(self, QWidget) else None
             dialog = QDialog(parent_widget)
-            dialog.setWindowTitle("Progress Manager - OPF Based" if spine_chapters else "Progress Manager")
+            dialog.setWindowTitle(self._progress_manager_title(spine_chapters))
             # Keep above the translator window but allow interaction with it
             # Parent-child windowing keeps this above the translator GUI
             dialog.setWindowModality(Qt.NonModal)
@@ -9370,7 +9382,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         title_layout = QHBoxLayout(title_row)
         title_layout.setContentsMargins(0, 0, 0, 0)
         
-        if spine_chapters:
+        if spine_chapters and rpgmaker_file_of(spine_chapters[0]):
+            title_text = "Game files (in translation order):"
+        elif spine_chapters:
             title_text = "Chapters from the OPF package (in reading order):"
         elif (
             str(file_path).lower().endswith('.pdf')
@@ -16189,20 +16203,27 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # Otherwise, continue with normal categorization
             epub_files = []
             text_files = []
+            game_files = []
             image_files = []
             folders = []
+            videos = []  # (path, output folder, its record)
             
             image_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
             
             for file_path in selected_files:
                 if os.path.isdir(file_path):
                     folders.append(file_path)
+                elif video_subtitle_job.is_media(file_path):
+                    folder = os.path.abspath(self._resolve_translation_output_dir(file_path))
+                    videos.append((file_path, folder, video_subtitle_job.load_record(folder)))
                 elif file_path.lower().endswith('.epub'):
                     epub_files.append(file_path)
                 elif file_path.lower().endswith(('.txt', *SUBTITLE_EXTENSIONS, '.zip')):
                     text_files.append(file_path)
                 elif file_path.lower().endswith(image_extensions):
                     image_files.append(file_path)
+                elif rpgmaker_progress_dir(file_path):
+                    game_files.append(file_path)
             
             # Build summary
             summary_parts = []
@@ -16210,10 +16231,15 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 summary_parts.append(f"{len(epub_files)} EPUB file(s)")
             if text_files:
                 summary_parts.append(f"{len(text_files)} text file(s)")
+            if game_files:
+                summary_parts.append(f"{len(game_files)} RPG Maker game(s)")
+                text_files += game_files  # same tab as a text file's
             if image_files:
                 summary_parts.append(f"{len(image_files)} image file(s)")
             if folders:
                 summary_parts.append(f"{len(folders)} folder(s)")
+            if videos:
+                summary_parts.append(f"{len(videos)} video/audio file(s)")
             
             if not summary_parts:
                 self._styled_msgbox(QMessageBox.Information, self, "Info", "No valid files selected.")
@@ -16221,6 +16247,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             
             # Create a unique key for the current selection
             selection_key = tuple(sorted(selected_files))
+            video_languages = {path: video_subtitle_job.language_views(folder, record) for path, folder, record in videos}
+            if videos:  # a run that added a language, or the first transcript, gets a new window with its pages
+                selection_key += tuple(view for path, *_rest in videos for view in video_languages[path])
             
             # Check if we already have a cached dialog for this exact selection
             if (hasattr(self, '_multi_file_retranslation_dialog') and 
@@ -16245,8 +16274,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # One Progress Manager window: the shared file dropdown + the
             # Translation / Glossary / Interactive Images tabs (+ Update EPUB with an EPUB).
             dialog = self._build_progress_manager_window(
-                "Progress Manager - Multiple Files",
-                tab_names=('translation', 'glossary', 'images')
+                "Progress Manager - Multiple Files" if len(selected_files) > 1 else "Progress Manager",
+                tab_names=(('translation',) if len(videos) == len(selected_files)
+                           else ('translation', 'glossary', 'images'))
                 + (('update_epub',) if epub_files else ()),
                 summary_text=f"Selected: {', '.join(summary_parts)}",
                 width_ratio=0.44,
@@ -16301,7 +16331,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             
             # Get the global show_special state from the first file that has it cached
             # Default to True if any text files are present, False otherwise
-            global_show_special = True if text_files else False
+            global_show_special = True if text_files or videos else False
             
             for file_path in epub_files + text_files:
                 file_key = os.path.abspath(file_path)
@@ -16335,9 +16365,13 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             build_tasks = []
             for file_path in epub_files + text_files:
                 file_base = os.path.splitext(os.path.basename(file_path))[0]
+                game_output_dir = rpgmaker_progress_dir(file_path)
+                if game_output_dir:  # every game's file is Game.exe
+                    file_base = os.path.basename(os.path.dirname(game_output_dir)) or file_base
                 print(f"[DEBUG] Queueing EPUB/text tab: {file_base}")
 
-                output_dir = os.path.join(override_dir, file_base) if override_dir else file_base
+                output_dir = game_output_dir or (
+                    os.path.join(override_dir, file_base) if override_dir else file_base)
                 if not os.path.exists(output_dir):
                     print(f"[DEBUG] Output folder missing for {file_base}; will create via tab builder: {output_dir}")
 
@@ -16350,12 +16384,27 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 tab_layout.addWidget(loading_label)
 
                 notebook.addTab(tab_frame, file_base, key=os.path.abspath(file_path))
-                build_tasks.append(('epub_text', file_path, file_base, tab_frame, loading_label))
+                build_tasks.append(('epub_text', file_path, file_base, tab_frame, loading_label, None))
+
+            for file_path, folder, _record in videos:
+                from video_subtitle_dialogs import VideoPage
+                file_base = os.path.basename(file_path)
+                notebook.addTab(VideoPage(self, folder, dialog), f"🎬 {file_base}", key=os.path.abspath(file_path))
+                for language, source, work_folder in video_languages[file_path]:
+                    tab_frame = QWidget()
+                    QVBoxLayout(tab_frame).setContentsMargins(0, 0, 0, 0)
+                    loading_label = QLabel(f"Loading {language}...")
+                    loading_label.setAlignment(Qt.AlignCenter)
+                    loading_label.setStyleSheet("color: #94a3b8; font-size: 10pt; font-weight: bold; padding: 18px;")
+                    tab_frame.layout().addWidget(loading_label)
+                    notebook.addTab(tab_frame, f"{file_base} · {language}", key=work_folder)
+                    build_tasks.append(('epub_text', source, f"{file_base} · {language}", tab_frame, loading_label,
+                                        work_folder))
 
             for folder_path in folders:
-                build_tasks.append(('folder', folder_path, os.path.basename(folder_path) or folder_path, None, None))
+                build_tasks.append(('folder', folder_path, os.path.basename(folder_path) or folder_path, None, None, None))
 
-            build_state = {'idx': 0, 'tabs_created': False}
+            build_state = {'idx': 0, 'tabs_created': bool(videos)}
             dialog._multi_file_tabs_building = True
 
             def _refresh_tabs_streamed(idx=0):
@@ -16426,7 +16475,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     _finish_streamed_tabs()
                     return
 
-                kind, path, label, tab_frame, tab_loading_label = build_tasks[build_state['idx']]
+                kind, path, label, tab_frame, tab_loading_label, work_folder = build_tasks[build_state['idx']]
                 build_state['idx'] += 1
 
                 if kind == 'epub_text':
@@ -16440,13 +16489,14 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                             tab_frame=tab_frame,
                             show_special_files_state=global_show_special,
                             _loading_label=tab_loading_label,
+                            resolved_output_dir=work_folder,
                         )
                         if tab_result:
                             cdi = tab_result.get('chapter_display_info', [])
                             completed = sum(1 for info in cdi if info.get('status') == 'completed')
                             in_progress = sum(1 for info in cdi if info.get('status') == 'in_progress')
                             tab_data.append(tab_result)
-                            dialog._pm_page_data[os.path.abspath(path)] = tab_result
+                            dialog._pm_page_data[work_folder or os.path.abspath(path)] = tab_result
                             dialog._pm_update_translation_count()
                             build_state['tabs_created'] = True
                             QTimer.singleShot(0, _populate_current_progress_tab)

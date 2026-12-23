@@ -65,7 +65,6 @@ SETTINGS_MAP_ORDER = ('model',
  'payload_cleanup_limit_mb',
  'payload_summary_auto_update',
  'payload_summary_decode_images',
- 'glossary_name_check_use_ner',
  'glossary_name_check_match_numbers',
  'glossary_name_check_workers',
  'glossary_name_check_plural_exclusion',
@@ -164,6 +163,8 @@ SETTINGS_MAP_ORDER = ('model',
  'refinement_full_with_raw_raw_role',
  'refinement_full_with_raw_raw_header',
  'refinement_full_with_raw_raw_footer',
+ 'refinement_enhanced_system_prompt',
+ 'refinement_enhanced_user_prefix',
  'refinement_failed_system_prompt',
  'refinement_failed_user_prompt',
  'refinement_partial_system_prompt',
@@ -210,6 +211,7 @@ SETTINGS_MAP_ORDER = ('model',
  'image_chunk_min_overlap_pixels',
  'image_smart_chunking',
  'vision_ocr_fuzzy_chunk_dedupe',
+ 'gtool_translate_plugin_code',
  'batch_translation',
  'batch_size',
  'multipass_mode',
@@ -494,7 +496,7 @@ DESKTOP_SETTINGS_MAP = (('model', ('model_var',), ('value', None), ('str',)),
   ('value', 3),
   ('safe_int', 3, 0, 10, 'max_min')),
  ('glossary_name_check', ('glossary_name_check_var',), ('value', False), ('bool',)),
- ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'auto'), ('str',)),
+ ('glossary_name_check_mode', ('glossary_name_check_mode_var',), ('value', 'review'), ('str',)),
  ('glossary_name_check_min_chars',
   ('glossary_name_check_min_chars_var',),
   ('value', 2),
@@ -512,7 +514,6 @@ DESKTOP_SETTINGS_MAP = (('model', ('model_var',), ('value', None), ('str',)),
   ('payload_summary_decode_images_var',),
   ('value', False),
   ('bool',)),
- ('glossary_name_check_use_ner', ('glossary_name_check_use_ner_var',), ('value', True), ('bool',)),
  ('glossary_name_check_match_numbers',
   ('glossary_name_check_match_numbers_var',),
   ('value', True),
@@ -731,6 +732,14 @@ DESKTOP_SETTINGS_MAP = (('model', ('model_var',), ('value', None), ('str',)),
   ('refinement_full_with_raw_raw_footer',),
   ('attr', 'default_refinement_full_with_raw_raw_footer', ('value', '')),
   ('str',)),
+ ('refinement_enhanced_system_prompt',
+  ('refinement_enhanced_system_prompt',),
+  ('attr', 'default_refinement_enhanced_system_prompt', ('value', '')),
+  ('str',)),
+ ('refinement_enhanced_user_prefix',
+  ('refinement_enhanced_user_prefix',),
+  ('attr', 'default_refinement_enhanced_user_prefix', ('value', '')),
+  ('str',)),
  ('refinement_failed_system_prompt',
   ('refinement_failed_system_prompt',),
   ('attr', 'default_refinement_failed_system_prompt', ('value', '')),
@@ -825,6 +834,7 @@ DESKTOP_SETTINGS_MAP = (('model', ('model_var',), ('value', None), ('str',)),
   ('vision_ocr_fuzzy_chunk_dedupe_var',),
   ('value', False),
   ('bool',)),
+ ('gtool_translate_plugin_code', ('gtool_translate_plugin_code_var',), ('value', True), ('bool',)),
  ('batch_translation', ('batch_checkbox', 'batch_translation_var'), ('value', True), ('bool',)),
  ('batch_size',
   ('batch_size_entry', 'batch_size_var'),
@@ -1406,7 +1416,6 @@ DESKTOP_BOOL_VARS = (('rolling_summary_var', 'use_rolling_summary', ('value', Fa
  ('emergency_image_restore_var', 'emergency_image_restore', ('value', False)),
  ('emergency_glossary_compliance_var', 'emergency_glossary_compliance', ('value', False)),
  ('glossary_name_check_var', 'glossary_name_check', ('value', False)),
- ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', ('value', True)),
  ('glossary_name_check_match_numbers_var', 'glossary_name_check_match_numbers', ('value', True)),
  ('glossary_name_check_plural_exclusion_var',
   'glossary_name_check_plural_exclusion',
@@ -1474,7 +1483,7 @@ DESKTOP_STR_VARS = (('REMOVE_AI_ARTIFACTS_var', 'REMOVE_AI_ARTIFACTS', ('value',
  ('emergency_glossary_compliance_mode_var',
   'emergency_glossary_compliance_mode',
   ('value', 'characters')),
- ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'auto')),
+ ('glossary_name_check_mode_var', 'glossary_name_check_mode', ('value', 'review')),
  ('gemini_safety_threshold_var', 'gemini_safety_threshold', ('value', 'BLOCK_NONE')))
 
 SETTINGS = {
@@ -2395,7 +2404,7 @@ SETTINGS = {
                 'parenthetical content.\n'
                 "- Translate the meaning accurately - don't use overly dramatic words unless the "
                 'original implies them.\n'
-                '- Preserve the chapter number format exactly as shown.\n'
+                '- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n'
                 'Return ONLY a JSON object with chapter numbers as keys.\n'
                 'Format: {"1": "translated title", "2": "translated title"}',
      'default_source': 'init',
@@ -2405,9 +2414,10 @@ SETTINGS = {
                        'titles to {target_lang}.\\n- For titles with parenthetical text, translate '
                        'both the main title and the parenthetical content.\\n- Translate the '
                        "meaning accurately - don\\'t use overly dramatic words unless the original "
-                       'implies them.\\n- Preserve the chapter number format exactly as '
-                       'shown.\\nReturn ONLY a JSON object with chapter numbers as keys.\\nFormat: '
-                       '{"1": "translated title", "2": "translated title"}\'',),
+                       'implies them.\\n- Preserve the chapter number format exactly as shown '
+                       'entirely in {target_lang}.\\nReturn ONLY a JSON object with chapter '
+                       'numbers as keys.\\nFormat: {"1": "translated title", "2": "translated '
+                       'title"}\'',),
      'env': (('BATCH_HEADER_PROMPT', 'translation', ''),
              ('BATCH_HEADER_PROMPT',
               'epub',
@@ -2416,7 +2426,7 @@ SETTINGS = {
               'parenthetical content.\n'
               "- Translate the meaning accurately - don't use overly dramatic words unless the "
               'original implies them.\n'
-              '- Preserve the chapter number format exactly as shown.\n'
+              '- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n'
               'Return ONLY a JSON object with chapter numbers as keys.\n'
               'Format: {"1": "translated title", "2": "translated title"}'),
              ('BATCH_HEADER_PROMPT', 'pdf', '')),
@@ -2425,7 +2435,8 @@ SETTINGS = {
                      'parenthetical content.\n'
                      "- Translate the meaning accurately - don't use overly dramatic words unless "
                      'the original implies them.\n'
-                     '- Preserve the chapter number format exactly as shown.\n'
+                     '- Preserve the chapter number format exactly as shown entirely in '
+                     '{target_lang}.\n'
                      'Return ONLY a JSON object with chapter numbers as keys.\n'
                      'Format: {"1": "translated title", "2": "translated title"}',
      'origins': ('init', 'env'),
@@ -4838,6 +4849,46 @@ SETTINGS = {
      'ui_tab': 'Stop Sequences',
      'var_names': ('glossary_custom_stop_sequences_var',),
      'widget_sources': ('config:glossary_custom_stop_sequences',)},
+    'glossary_description_tracker': {'default': False,
+     'default_source': 'dialog',
+     'dialog_default': False,
+     'env': (('GLOSSARY_DESCRIPTION_TRACKER', 'translation', False),
+             ('GLOSSARY_DESCRIPTION_TRACKER', 'startup', False),
+             ('GLOSSARY_DESCRIPTION_TRACKER', 'save', False)),
+     'label': 'Description tracker',
+     'origins': ('dialog', 'env'),
+     'tooltip': 'Keeps the descriptions that deduplication, merges and refinement replaced in '
+                '<book>_description_tracker.json. Refinement gets them as an extra '
+                'previous_descriptions column, and Interactive Images Generate profile gets them '
+                'in its context. Uses more tokens.',
+     'type': 'bool',
+     'ui_sites': ('glossary.refinement', 'glossary.other', 'progress')},
+    'glossary_description_tracker_custom_types': {'default': [],
+     'default_source': 'env:translation',
+     'env': (('GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES', 'translation', []),
+             ('GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES', 'startup', []),
+             ('GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES', 'save', [])),
+     'origins': ('env',),
+     'type': 'list',
+     'ui_sites': ('glossary.other', 'progress')},
+    'glossary_description_tracker_max': {'default': 3,
+     'default_source': 'dialog',
+     'dialog_default': 3,
+     'env': (('GLOSSARY_DESCRIPTION_TRACKER_MAX', 'translation', 3),
+             ('GLOSSARY_DESCRIPTION_TRACKER_MAX', 'startup', 3),
+             ('GLOSSARY_DESCRIPTION_TRACKER_MAX', 'save', 3)),
+     'label': 'Max previous descriptions:',
+     'origins': ('dialog', 'env'),
+     'type': 'int',
+     'ui_sites': ('glossary.refinement', 'glossary.other', 'progress')},
+    'glossary_description_tracker_mode': {'default': 'characters',
+     'default_source': 'env:translation',
+     'env': (('GLOSSARY_DESCRIPTION_TRACKER_MODE', 'translation', 'characters'),
+             ('GLOSSARY_DESCRIPTION_TRACKER_MODE', 'startup', 'characters'),
+             ('GLOSSARY_DESCRIPTION_TRACKER_MODE', 'save', 'characters')),
+     'origins': ('env',),
+     'type': 'str',
+     'ui_sites': ('glossary.refinement', 'glossary.other', 'progress')},
     'glossary_disable_honorifics_filter': {'converter': ('bool',),
      'default': False,
      'default_source': 'init',
@@ -5287,23 +5338,8 @@ SETTINGS = {
      'dialog_default': False,
      'env': (('GLOSSARY_NAME_CHECK', 'translation', False),),
      'init_default': False,
-     'label': 'Glossary Name Check After Translation (Experimental)',
      'origins': ('settings_map', 'init', 'dialog', 'env'),
      'save_default': False,
-     'tooltip': '<b>Glossary Name Check After Translation (Experimental)</b><br><br>After each '
-                'chapter is saved, every glossary name found in the source chapter is looked up in '
-                'the translation. When it is missing, the translation is searched for a close '
-                'spelling the model used instead (e.g. <i>Walter Argent</i> for glossary <i>Valter '
-                'Argent</i>, <i>Gang Si-hyeon</i> for <i>Kang '
-                'Si-hyeon</i>).<br><br><b>Auto-fix</b> replaces what <i>Auto-fix strength</i> '
-                'allows (default: exactly one close spelling of a <i>character</i> name); anything '
-                'less certain is only logged.<br><b>Review first</b> only logs what it finds; fix '
-                'chapters later with QA Scanner settings → <i>Check glossary names in existing '
-                'output…</i><br><br>Every finding is also listed in '
-                "<i>glossary_name_check/report.html</i> in the book's output folder (fixed / to "
-                'review, with context); the end of the run logs its path.<br><br>Uses the entry '
-                'types set here for Emergency Glossary Compliance (it works without turning that '
-                'on) and its own minimum raw entry length (default 2; 0 = every length).',
      'type': 'bool',
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing',),
@@ -5369,13 +5405,13 @@ SETTINGS = {
      'ui_sites': ('other.processing',),
      'var_names': ('glossary_name_check_min_chars_var',)},
     'glossary_name_check_mode': {'converter': ('str',),
-     'default': 'auto',
+     'default': 'review',
      'default_source': 'init',
-     'dialog_default': 'auto',
-     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'auto'),),
-     'init_default': 'auto',
+     'dialog_default': 'review',
+     'env': (('GLOSSARY_NAME_CHECK_MODE', 'translation', 'review'),),
+     'init_default': 'review',
      'origins': ('settings_map', 'init', 'dialog', 'env'),
-     'save_default': 'auto',
+     'save_default': 'review',
      'type': 'str',
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing',),
@@ -5402,28 +5438,6 @@ SETTINGS = {
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing',),
      'var_names': ('glossary_name_check_tense_exclusion_var',)},
-    'glossary_name_check_use_ner': {'converter': ('bool',),
-     'default': True,
-     'default_source': 'init',
-     'dialog_default': True,
-     'env': (('GLOSSARY_NAME_CHECK_USE_NER', 'translation', True),),
-     'init_default': True,
-     'origins': ('settings_map', 'init', 'dialog', 'env'),
-     'save_default': True,
-     'tooltip': 'Flags chapters where a glossary name from the source chapter was translated with '
-                'a\n'
-                "different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
-                'Names are found with a named-entity recognition model (NER, 104 MB, downloaded '
-                'on\n'
-                'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\n'
-                'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\n'
-                "The settings below are the same as the name check's in Other Settings (a change "
-                'in\n'
-                'either shows in both). Flagged chapters count as QA failures like other issues.',
-     'type': 'bool',
-     'ui_group': 'Processing Options',
-     'ui_sites': ('other.processing', 'qa'),
-     'var_names': ('glossary_name_check_use_ner_var',)},
     'glossary_name_check_workers': {'converter': ('safe_int', 0, 0, 32, 'max_min'),
      'default': 0,
      'default_source': 'save',
@@ -5439,8 +5453,7 @@ SETTINGS = {
                 'loaded model checks them all; the cores are shared out between the checks (at '
                 "most 4 each).<br><b>Auto</b> (default): the QA Scanner's <i>Maximum parallel "
                 'workers</i> ÷ 4 (2 with 8 workers, 4 with 16 or All cores).<br>More is faster '
-                'until the CPU is busy. The capitalization heuristic checks one chapter at a time, '
-                'and the check after each translated chapter is not affected.',
+                'until the CPU is busy. The check after each translated chapter is not affected.',
      'type': 'int',
      'ui_group': 'Processing Options',
      'ui_sites': ('other.processing', 'qa'),
@@ -5955,6 +5968,17 @@ SETTINGS = {
      'type': 'str',
      'ui_sites': ('other.image',),
      'var_names': ('gtool_scan_user_prompt_var',)},
+    'gtool_translate_plugin_code': {'converter': ('bool',),
+     'default': True,
+     'default_source': 'init',
+     'init_default': True,
+     'label': 'GTool: translate menu text in plugin code',
+     'origins': ('settings_map', 'init'),
+     'save_default': True,
+     'type': 'bool',
+     'ui_group': 'Image Translation & Vision API',
+     'ui_sites': ('other.image',),
+     'var_names': ('gtool_translate_plugin_code_var',)},
     'gui_font_scale': {'converter': ('safe_float', 1.0, None, None, ''),
      'default': 1.0,
      'default_source': 'init',
@@ -9889,16 +9913,6 @@ SETTINGS = {
      'nested_default': False,
      'origins': ('nested', 'dialog', 'env'),
      'parent': 'qa_scanner_settings',
-     'tooltip': 'Flags chapters where a glossary name from the source chapter was translated with '
-                'a\n'
-                "different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
-                'Names are found with a named-entity recognition model (NER, 104 MB, downloaded '
-                'on\n'
-                'first use); "Use Named Entity Recognition model (NER)" below turns it off for a\n'
-                'capitalization heuristic (builds without ONNX Runtime always use the heuristic).\n'
-                "The settings below are the same as the name check's in Other Settings (a change "
-                'in\n'
-                'either shows in both). Flagged chapters count as QA failures like other issues.',
      'type': 'bool',
      'ui_group': 'Detection Options',
      'ui_sites': ('qa',)},
@@ -10561,6 +10575,36 @@ SETTINGS = {
      'origins': ('init',),
      'type': 'int',
      'ui_sites': ('main.run',)},
+    'refinement_enhanced_system_prompt': {'converter': ('str',),
+     'default': {'$ref': 'refinement_prompts:DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT'},
+     'default_source': 'init',
+     'env': (('REFINEMENT_ENHANCED_SYSTEM_PROMPT',
+              'translation',
+              'refinement_enhanced_system_prompt'),
+             ('REFINEMENT_ENHANCED_SYSTEM_PROMPT', 'startup', 'refinement_enhanced_system_prompt')),
+     'init_default': {'$ref': 'refinement_prompts:DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT'},
+     'origins': ('settings_map', 'init', 'env'),
+     'save_default': {'$ref': 'refinement_prompts:DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT'},
+     'type': 'str',
+     'ui_sites': ('main.run',),
+     'var_names': ('refinement_enhanced_system_prompt',)},
+    'refinement_enhanced_user_prefix': {'converter': ('str',),
+     'default': 'Refine only this enhanced extraction markdown/plain text. Return only the refined '
+                'markdown/plain text.\n'
+                '\n',
+     'default_source': 'init',
+     'env': (('REFINEMENT_ENHANCED_USER_PREFIX', 'translation', 'refinement_enhanced_user_prefix'),
+             ('REFINEMENT_ENHANCED_USER_PREFIX', 'startup', 'refinement_enhanced_user_prefix')),
+     'init_default': 'Refine only this enhanced extraction markdown/plain text. Return only the '
+                     'refined markdown/plain text.\n'
+                     '\n',
+     'origins': ('settings_map', 'init', 'env'),
+     'save_default': 'Refine only this enhanced extraction markdown/plain text. Return only the '
+                     'refined markdown/plain text.\n'
+                     '\n',
+     'type': 'str',
+     'ui_sites': ('main.run',),
+     'var_names': ('refinement_enhanced_user_prefix',)},
     'refinement_failed_system_prompt': {'converter': ('str',),
      'default': {'$ref': 'refinement_prompts:DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT'},
      'default_source': 'init',
@@ -11905,6 +11949,15 @@ SETTINGS = {
      'origins': ('init',),
      'type': 'int',
      'ui_sites': ('main.run',)},
+    'transcription_keys': {'default': [], 'default_source': 'read', 'origins': ('read',), 'type': 'list'},
+    'transcription_local_device': {'choices': (('ask', 'Ask me'), ('gpu', 'NVIDIA GPU'), ('cpu', 'CPU')),
+     'default': 'ask',
+     'default_source': 'dialog',
+     'dialog_default': 'ask',
+     'label': 'koboldpull/ transcribes on:',
+     'origins': ('dialog', 'read'),
+     'type': 'choice',
+     'ui_sites': ('keys',)},
     'translate_all_numbered_html': {'default': True,
      'default_source': 'init',
      'dialog_default': True,
@@ -12518,6 +12571,13 @@ SETTINGS = {
      'ui_group': 'Meta Data',
      'ui_sites': ('other.meta_data',),
      'var_names': ('use_toc_ncx_var',)},
+    'use_transcription_keys': {'default': False,
+     'default_source': 'init',
+     'init_default': False,
+     'origins': ('init',),
+     'type': 'bool',
+     'ui_sites': ('keys',),
+     'var_names': ('use_transcription_keys_var',)},
     'use_truncation_retry_keys': {'converter': ('bool',),
      'default': False,
      'default_source': 'init',
@@ -12548,6 +12608,119 @@ SETTINGS = {
      'ui_sites': ('main.file',),
      'var_names': ('vertex_location_var',),
      'widget_sources': ('vertex_location_entry',)},
+    'video_ocr_api_delay': {'default': 0.0,
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'float',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_flatten_to_white': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_language': {'default': 'auto',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_model': {'default': 'auto',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_skip_pinyin_lines': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_skip_romanization_lines': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_system_prompt': {'default': 'Extract only the readable text that is physically present in the image, in '
+                'natural reading order. The output language and script must match the visible '
+                'source text exactly. If the visible text is Chinese, output Chinese only except '
+                'for short visible terms such as HP, LV, names, numbers, symbols, or UI labels. '
+                'Return only the base source text. Preserve paragraph breaks and intentional '
+                'textual layout when they affect meaning, but do not reproduce every visual wrap '
+                'from the image; merge wrapped lines that belong to the same sentence or '
+                'paragraph. Preserve visible textual styling and marks when possible, including '
+                'brackets, parentheses, quote marks, emphasis, strikethrough/deleted text, '
+                'symbols, and emotes/emoticons. For Chinese/Japanese/Korean text with small '
+                'pronunciation guides above or beside the main characters, OCR only the main/base '
+                'characters and ignore the pronunciation guides. For pinyin-over-Chinese images, '
+                'output the Chinese characters only; do not output the pinyin unless the pinyin is '
+                'standalone text with no matching Chinese base text. Do not translate, summarize, '
+                'explain, annotate, transliterate, romanize, or add pronunciation guides. Do not '
+                'output duplicate reading lines such as pinyin, romaji, furigana, Jyutping, or '
+                'Latin readings when they are attached to the same base text. Never invent filler, '
+                'examples, schedules, notices, continuation text, or unrelated content that is not '
+                'visible in the image.',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_use_detector': {'default': True, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_ocr_user_prompt': {'default': 'OCR this image/chunk. Return only the main/base source text. Keep the original '
+                'visible language/script. Ignore pinyin/romaji/furigana/Jyutping pronunciation '
+                'guides attached to base characters. Do not translate or add any unrelated text.',
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_ocr_workers': {'default': 4,
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'int',
+     'ui_sites': ('other.subtitles',)},
+    'video_output_container': {'choices': (('same', 'Same as input'), ('mkv', 'MKV')),
+     'default': 'same',
+     'default_source': 'dialog',
+     'dialog_default': 'same',
+     'origins': ('dialog', 'read'),
+     'type': 'choice',
+     'ui_sites': ('other.subtitles',)},
+    'video_output_languages': {'default': [],
+     'default_source': 'read',
+     'origins': ('read',),
+     'type': 'list',
+     'ui_sites': ('other.subtitles',)},
+    'video_output_mode': {'choices': (('mux', 'Video with translated subtitles added (no re-encode)'),
+                 ('files', 'Subtitle files only')),
+     'default': 'mux',
+     'default_source': 'dialog',
+     'dialog_default': 'mux',
+     'origins': ('dialog', 'read'),
+     'type': 'choice',
+     'ui_sites': ('other.subtitles',)},
+    'video_subtitle_ask_again': {'default': True,
+     'default_source': 'dialog',
+     'dialog_default': True,
+     'origins': ('dialog', 'read'),
+     'type': 'bool',
+     'ui_sites': ('other.subtitles',)},
+    'video_subtitle_font_file': {'default': '', 'default_source': 'read', 'origins': ('read',), 'type': 'path'},
+    'video_subtitle_output_format': {'default': 'same',
+     'default_source': 'dialog',
+     'dialog_default': 'same',
+     'origins': ('dialog', 'read'),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_subtitle_override_styles': {'default': False, 'default_source': 'read', 'origins': ('read',), 'type': 'bool'},
+    'video_subtitle_source': {'choices': (('ask', 'Ask me'),
+                 ('existing', "Use the video's subtitles"),
+                 ('transcribe', 'Transcribe the audio')),
+     'default': 'ask',
+     'default_source': 'dialog',
+     'dialog_default': 'ask',
+     'origins': ('dialog', 'read'),
+     'type': 'choice',
+     'ui_sites': ('other.subtitles',)},
+    'video_subtitle_source_language': {'default': 'auto',
+     'default_source': 'dialog',
+     'dialog_default': 'auto',
+     'origins': ('dialog', 'read'),
+     'type': 'str',
+     'ui_sites': ('other.subtitles',)},
+    'video_subtitle_style': {'default': '', 'default_source': 'read', 'origins': ('read',), 'type': 'str'},
+    'video_subtitle_style_mode': {'default': 'keep', 'default_source': 'read', 'origins': ('read',), 'type': 'str'},
+    'video_transcribe_backend': {'choices': (('ask', 'Ask me'), ('local', 'On this computer'), ('api', 'API keys')),
+     'default': 'ask',
+     'default_source': 'dialog',
+     'dialog_default': 'ask',
+     'label': 'Transcribe with:',
+     'origins': ('dialog', 'read'),
+     'type': 'choice',
+     'ui_sites': ('keys',)},
     'vision_ocr_batch_size': {'converter': ('safe_int', -1, -1, None, ''),
      'default': -1,
      'default_source': 'init',

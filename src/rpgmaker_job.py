@@ -14,6 +14,15 @@ Edit made while moving (everything else is byte-for-byte): the game folder is
 ``rpgmaker_game_dir(exe_path)``: the ``.exe``'s folder exactly as before, or the path itself
 when it is a folder (the mobile entry below).
 
+Progress Manager: the runner's resume file (``GTool_Translation/progress.json``) is a flat map of
+strings, which the Progress Manager cannot list. ``GameProgress`` mirrors it into
+``GTool_Translation/translation_progress.json`` in the books' own format: one ``chapters`` entry
+per data file, and a ``chapter_chunks`` ledger for a file that spans several requests.
+``progress.json`` stays the source of truth; ``GameProgress.apply_resets`` turns a file or chunk
+the Progress Manager marked for retranslation back into missing strings when the next run starts.
+``game_progress_dir`` / ``game_progress_files`` tell ``progress_core`` where a game's progress is
+and which files it has.
+
 Mobile entry (next to the desktop ``.exe`` path; UI_SPEC section 4.10): a picked game folder
 or a ZIP of one. ``apply_translations`` writes into the game's data folder and the runner
 keeps its progress in ``<game>/GTool_Translation``, so the game must sit in a writable
@@ -35,21 +44,29 @@ Rules: Python 3.10 compatible; never import PySide6, translator_gui or dpi_setup
 """
 
 import hashlib
+import html
 import json
 import os
 import shutil
 import threading
+import time
 import zipfile
 
 from settings_rules import owner_delay_env  # the API call delay field's min and range max
 
 __all__ = [
     "COPY_SUBFOLDER",
+    "GTOOL_FOLDER",
+    "GameProgress",
     "RPGMAKER_GAME_INPUTS_ATTR",
     "RpgMakerJobMixin",
+    "adopt_game_progress",
     "SOURCE_MARKER",
     "ZIP_SUBFOLDER",
     "find_rpgmaker_game_root",
+    "game_progress_dir",
+    "game_progress_files",
+    "plugin_code_enabled",
     "prepare_rpgmaker_game",
     "rpgmaker_game_dir",
 ]
@@ -61,6 +78,8 @@ SOURCE_MARKER = ".glossarion_rpg_source.json"
 #: Subfolders of the mobile work folder (ZIP extractions and folder copies never share a name).
 ZIP_SUBFOLDER = "zips"
 COPY_SUBFOLDER = "folders"
+#: The runner's folder inside the game: resume progress, translation map, backups, Progress Manager file.
+GTOOL_FOLDER = "GTool_Translation"
 
 _PREPARE_LOCKS = {}
 _PREPARE_LOCKS_GUARD = threading.Lock()
@@ -256,6 +275,393 @@ def prepare_rpgmaker_game(source, work_dir, *, log=print, fresh=False):
     return target
 
 
+# ---------------------------------------------------------------------------
+# Progress Manager: one row per data file, chunk rows for a file sent in several requests
+# ---------------------------------------------------------------------------
+
+
+def game_progress_dir(path):
+    """``<game>/GTool_Translation`` when *path* is a game's ``.exe`` or folder, else None.
+
+    A game's progress never lives in the books' output folder. An ``.exe`` with no RPG Maker game
+    around it (and no earlier run) is not a game.
+    """
+    path = str(path or "")
+    if not path or not (path.lower().endswith(".exe") or os.path.isdir(path)):
+        return None
+    game_dir = rpgmaker_game_dir(path)
+    gtool_dir = os.path.join(game_dir, GTOOL_FOLDER)
+    if os.path.isdir(gtool_dir) or _detects_game(game_dir):
+        return gtool_dir
+    return None
+
+
+def _read_json_dict(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def adopt_game_progress(path):
+    """List a game that was translated before its progress was recorded for the Progress Manager.
+
+    One part per file: the requests of that run are not known any more.
+    """
+    gtool_dir = game_progress_dir(path)
+    if not gtool_dir or os.path.exists(os.path.join(gtool_dir, "translation_progress.json")):
+        return
+    translated = _read_json_dict(os.path.join(gtool_dir, "progress.json"))
+    strings = {
+        name: {key: item.get("original", "") for key, item in entries.items()}
+        for name, entries in _read_json_dict(os.path.join(gtool_dir, "translation_map.json")).items()
+    }
+    if translated and strings:
+        chunks = [{"keys": [f"{name}::{key}" for key in entries]} for name, entries in strings.items() if entries]
+        GameProgress(os.path.dirname(gtool_dir), strings, chunks, translated).begin([])
+
+
+def _file_labels(names):
+    """``{key: name in the Progress Manager}``: the file name, with its folders when two files share it."""
+    base = {name: name.replace("\\", "/").rsplit("/", 1)[-1] for name in names}
+    seen = list(base.values())
+    return {name: label if seen.count(label) == 1 else name.replace("\\", "/").replace("/", "_")
+            for name, label in base.items()}
+
+
+def plugin_code_enabled(owner):
+    """The ``gtool_translate_plugin_code`` setting of a run's owner (on unless it was turned off)."""
+    saved = (getattr(owner, "config", None) or {}).get("gtool_translate_plugin_code", True)
+    return bool(getattr(owner, "gtool_translate_plugin_code_var", saved))
+
+
+def game_progress_files(path, plugin_code=True):
+    """``{key: label}`` (``data/Map001.json``: ``Map001.json``) of the game's files that have text, in run
+    order. Never writes.
+
+    From the last run's ``translation_map.json``; before the first run from the game itself
+    (``extract_all`` first restores ``originals_backup`` into the game, so it is not used once a
+    backup exists; *plugin_code* as in ``extract_all``). Files without text are not translated, so
+    they are not listed.
+    """
+    gtool_dir = game_progress_dir(path)
+    if not gtool_dir:
+        return {}
+    strings = _read_json_dict(os.path.join(gtool_dir, "translation_map.json"))
+    if not strings and not os.path.isdir(os.path.join(gtool_dir, "originals_backup")):
+        import rpgmaker_handler
+
+        try:
+            strings = rpgmaker_handler.extract_all(os.path.dirname(gtool_dir), lambda *_a, **_k: None,
+                                                   plugin_code=plugin_code)[2]
+        except Exception:
+            strings = {}
+    return _file_labels([name for name, entries in strings.items() if entries])
+
+
+class _GameFile:
+    """One data file of a run: its strings and the requests (parts) they are sent in."""
+
+    def __init__(self, name, label, number, strings):
+        self.name = name
+        self.basename = label
+        self.number = number
+        self.originals = {f"{name}::{key}": text for key, text in strings.items()}
+        self.parts = []  # [(chunk index of the run, [full keys])]
+
+    @property
+    def output_file(self):
+        return f"response_{os.path.splitext(self.basename)[0]}.html"
+
+
+class GameProgress:
+    """Mirror of a text run in the Progress Manager's file (see the module docstring).
+
+    *translated* is the runner's live ``progress`` dict. Statuses follow from it: a part is
+    completed when all its strings are translated, in progress while its request runs, failed when
+    its request ended with strings missing, pending before that. A write that fails is logged once
+    and never stops the translation.
+    """
+
+    def __init__(self, game_dir, all_strings, chunks, translated, model="", log=print):
+        import rpgmaker_handler
+
+        self.output_dir = os.path.join(game_dir, GTOOL_FOLDER)
+        self.path = os.path.join(self.output_dir, "translation_progress.json")
+        self.translated = translated
+        self.model = str(model or "")
+        self.log = log
+        self._escape_only = rpgmaker_handler._is_escape_only
+        self._lock = threading.RLock()
+        self._warned = False
+        self._running = set()  # chunk indexes whose request is out
+        self._queued = set()  # chunk indexes this run will still send
+        self._errors = {}  # chunk index -> message ('' = answered) of the requests that ended
+        self.files = {}
+        for name, label in _file_labels([name for name, strings in all_strings.items() if strings]).items():
+            self.files[name] = _GameFile(name, label, len(self.files) + 1, all_strings[name])
+        self._chunk_files = {}
+        for index, chunk in enumerate(chunks):
+            by_file = {}
+            for key in chunk["keys"]:
+                by_file.setdefault(key.split("::", 1)[0], []).append(key)
+            for name, keys in by_file.items():
+                self.files[name].parts.append((index, keys))
+            self._chunk_files[index] = list(by_file)
+
+    # ---- the runner's calls ----------------------------------------------------------------------
+
+    def apply_resets(self):
+        """Forget the strings of every file / chunk marked for retranslation; how many were dropped."""
+        return self._guard(self._apply_resets) or 0
+
+    def begin(self, pending_indexes):
+        """The run is about to send these chunks."""
+        self._queued = set(pending_indexes)
+        self._guard(self._write, list(self.files))
+
+    def chunk_started(self, index):
+        with self._lock:
+            self._running.add(index)
+            self._errors.pop(index, None)
+        self._guard(self._write, self._chunk_files.get(index, ()))
+
+    def chunk_done(self, index, error=""):
+        with self._lock:
+            self._running.discard(index)
+            self._queued.discard(index)
+            self._errors[index] = str(error)
+        self._guard(self._write, self._chunk_files.get(index, ()))
+
+    def finish(self):
+        """The run ended or stopped: no row stays in progress."""
+        with self._lock:
+            if not self._running and not self._queued:
+                return
+            unfinished = self._running | self._queued
+            self._running, self._queued = set(), set()
+        names = dict.fromkeys(name for index in sorted(unfinished) for name in self._chunk_files.get(index, ()))
+        self._guard(self._write, list(names))
+
+    # ---- state -----------------------------------------------------------------------------------
+
+    def _guard(self, fn, *args):
+        try:
+            with self._lock:
+                return fn(*args)
+        except Exception as exc:
+            if not self._warned:
+                self._warned = True
+                self.log(f"⚠️ Progress Manager could not be updated: {exc}")
+            return None
+
+    def _is_done(self, file, key):
+        value = self.translated.get(key)
+        return (isinstance(value, str) and bool(value.strip())) or self._escape_only(file.originals.get(key, ""))
+
+    def _missing(self, file, keys):
+        return sum(1 for key in keys if not self._is_done(file, key))
+
+    def _part_state(self, file, part):
+        """``(status, reason)`` of one part."""
+        index, keys = part
+        if index in self._running:
+            return "in_progress", ""
+        missing = self._missing(file, keys)
+        if not missing:
+            return "completed", ""
+        reason = f"{missing} of {len(keys)} strings not translated"
+        if self._errors.get(index):
+            reason = f"{self._errors[index]} ({reason})"
+        return ("failed", reason) if index in self._errors or missing < len(keys) else ("pending", "")
+
+    def _file_state(self, file, states):
+        """``(status, reason)`` of a file from its parts' ``(status, reason)``; '' = no entry yet."""
+        statuses = [status for status, _reason in states]
+        if "in_progress" in statuses:
+            return "in_progress", ""
+        if all(status == "completed" for status in statuses):
+            return "completed", ""
+        queued = any(index in self._queued for index, _keys in file.parts)
+        if queued and "completed" in statuses:
+            return "in_progress", ""
+        for status, reason in states:
+            if status == "failed":
+                return "failed", reason
+        return ("pending", "") if len(statuses) > 1 else ("", "")
+
+    # ---- files on disk -----------------------------------------------------------------------------
+
+    def _part_html(self, file, part):
+        """The part's strings as a table: original, translation."""
+        rows = []
+        for key in part[1]:
+            original = file.originals.get(key, "")
+            value = self.translated.get(key)
+            text = value if isinstance(value, str) else (original if self._escape_only(original) else "")
+            cells = "".join(f"<td>{html.escape(cell).replace(chr(10), '<br/>')}</td>" for cell in (original, text))
+            rows.append(f'<tr title="{html.escape(key.split("::", 1)[-1], quote=True)}">{cells}</tr>')
+        return "<table>\n<tr><th>Original</th><th>Translation</th></tr>\n" + "\n".join(rows) + "\n</table>"
+
+    def _write_output(self, file, bodies):
+        """``response_<file>.html``: what was translated, for reading; the game's own file is never this one."""
+        path = os.path.join(self.output_dir, file.output_file)
+        if not bodies:
+            if os.path.isfile(path):
+                os.remove(path)
+            return
+        title = html.escape(file.basename)
+        text = (f'<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8"/>\n<title>{title}</title>\n</head>\n'
+                f"<body>\n<h1>{title}</h1>\n" + "\n".join(bodies) + "\n</body>\n</html>\n")
+        os.makedirs(self.output_dir, exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        os.replace(path + ".tmp", path)
+
+    @staticmethod
+    def _entry_for(chapters, file):
+        """``(key, entry)`` of a file: its own, or the one the Progress Manager found by file name."""
+        entry = chapters.get(file.name)
+        if isinstance(entry, dict):
+            return file.name, entry
+        for key, entry in chapters.items():
+            if isinstance(entry, dict) and entry.get("original_basename") == file.basename:
+                return key, entry
+        return None, None
+
+    def _apply_resets(self):
+        from progress_core import load_progress
+
+        prog = load_progress(self.path)
+        chapters, ledgers = prog.get("chapters") or {}, prog.get("chapter_chunks") or {}
+        dropped = 0
+        for file in self.files.values():
+            _key, entry = self._entry_for(chapters, file)
+            if entry is None or entry.get("status") != "pending":
+                continue
+            ordered = list(file.originals)
+            ledger = ledgers.get(file.name)
+            records = ledger.get("entries") if isinstance(ledger, dict) else None
+            keys = [] if records else ordered
+            for record in (records or {}).values():
+                if record.get("status") != "pending":
+                    continue
+                try:  # the chunk's strings by its first and last one: a new budget may split the file elsewhere
+                    first, last = ordered.index(record["rpgmaker_first"]), ordered.index(record["rpgmaker_last"])
+                except (KeyError, ValueError):
+                    keys = ordered
+                    break
+                keys += ordered[first:last + 1]
+            dropped += sum(1 for key in keys if self.translated.pop(key, None) is not None)
+        if dropped:
+            self.log(f"🔄 Progress Manager: {dropped} strings marked for retranslation")
+        return dropped
+
+    def _write(self, names):
+        from chapter_chunk_progress import wrap_chunk_html
+        from progress_core import mutate_progress
+
+        plans = []
+        for name in names:
+            file = self.files[name]
+            total = len(file.parts)
+            states = [self._part_state(file, part) for part in file.parts]
+            bodies = [
+                self._part_html(file, part) if self._missing(file, part[1]) < len(part[1]) else None
+                for part in file.parts
+            ]
+            self._write_output(file, [wrap_chunk_html(name, number, total, body)
+                                      for number, body in enumerate(bodies, 1) if body])
+            plans.append((file, states, bodies))
+
+        def apply(prog):
+            chapters = prog.setdefault("chapters", {})
+            ledgers = prog.setdefault("chapter_chunks", {})
+            prog.setdefault("version", "2.1")
+            for file, states, bodies in plans:
+                self._apply_file(chapters, ledgers, file, states, bodies)
+
+        os.makedirs(self.output_dir, exist_ok=True)
+        mutate_progress(self.path, apply)
+
+    def _apply_file(self, chapters, ledgers, file, states, bodies):
+        status, reason = self._file_state(file, states)
+        old_key, old = self._entry_for(chapters, file)
+        if old_key is not None and old_key != file.name:
+            del chapters[old_key]
+        if not status:
+            # nothing translated and nothing sent: Not Translated, or still Pending after a reset
+            ledgers.pop(file.name, None)
+            if old is None or old.get("status") != "pending":
+                chapters.pop(file.name, None)
+                return
+            status = "pending"
+        entry = {
+            "actual_num": file.number,
+            "content_hash": file.name,
+            "original_basename": file.basename,
+            "output_file": file.output_file,
+            "rpgmaker_file": file.name,
+            "status": status,
+        }
+        if status != "pending":
+            entry["model_name"] = self.model if status != "completed" or not old else (
+                old.get("model_name") or self.model)
+        if reason:
+            entry["failure_reason"] = reason
+        self._stamp(entry, old)
+        chapters[file.name] = entry
+        if len(file.parts) > 1:
+            self._apply_ledger(ledgers, file, states, bodies, status)
+        else:
+            ledgers.pop(file.name, None)
+
+    @staticmethod
+    def _stamp(record, old):
+        """``last_updated``: kept while nothing else of the record changed."""
+        previous = {key: value for key, value in (old or {}).items() if key in record}
+        record["last_updated"] = (old["last_updated"] if previous == record and (old or {}).get("last_updated")
+                                  else time.time())
+
+    def _apply_ledger(self, ledgers, file, states, bodies, status):
+        from chapter_chunk_progress import ensure_chunk_entry_schema
+
+        old = ledgers.get(file.name) if isinstance(ledgers.get(file.name), dict) else {}
+        old_records = old.get("entries") if isinstance(old.get("entries"), dict) else {}
+        records, results = {}, {}
+        for number, (part, (part_status, reason), body) in enumerate(zip(file.parts, states, bodies), 1):
+            record = {
+                "index": number,
+                "status": part_status,
+                "rpgmaker_first": part[1][0],
+                "rpgmaker_last": part[1][-1],
+            }
+            previous = old_records.get(str(number)) or {}
+            if part_status != "pending":
+                record["model_name"] = (
+                    previous.get("model_name") if part_status == "completed" and previous.get("model_name")
+                    else self.model)
+            if reason:
+                record["failure_reason"] = reason
+            self._stamp(record, previous)
+            records[str(number)] = record
+            if part_status == "completed":
+                results[str(number)] = body
+        ledger = {
+            "total": len(file.parts),
+            "chapter_num": file.number,
+            "chunks": results,
+            "completed": [int(number) for number in results],
+            "entries": records,
+            "chapter_status": {"pending": "incomplete", "failed": "qa_failed"}.get(status, status),
+        }
+        ensure_chunk_entry_schema(ledger)
+        self._stamp(ledger, old)
+        ledgers[file.name] = ledger
+
+
 class RpgMakerJobMixin:
     """RPG Maker games through GTool (moved verbatim; see the module docstring)."""
 
@@ -266,6 +672,7 @@ class RpgMakerJobMixin:
           - Text mode  → text-only translation (unchanged)
           - Image mode → image-asset-only translation (no text)
         """
+        game_progress = None
         try:
             import rpgmaker_handler
 
@@ -284,7 +691,7 @@ class RpgMakerJobMixin:
 
             # Detect version & data dir (needed by both modes)
             version, data_dir, all_strings = rpgmaker_handler.extract_all(
-                game_dir, self.append_log)
+                game_dir, self.append_log, plugin_code=plugin_code_enabled(self))
 
             if version == rpgmaker_handler.RPGMakerVersion.UNKNOWN:
                 self.append_log("❌ Could not detect RPG Maker version")
@@ -503,6 +910,12 @@ class RpgMakerJobMixin:
 
             # Load progress for resume
             progress = rpgmaker_handler.load_progress(game_dir)
+            # One Progress Manager row per data file, with its chunks; what was marked for
+            # retranslation there counts as missing from here on.
+            game_progress = GameProgress(
+                game_dir, all_strings, chunks, progress, self.model_var, self.append_log)
+            if game_progress.apply_resets():
+                rpgmaker_handler.save_progress(game_dir, progress)
             # Scrub empty-valued and escape-code-only entries from previous runs
             # (e.g. AI returned empty or bare \\c translation, old code stored it as "done")
             bad_keys = [k for k, v in progress.items()
@@ -570,6 +983,7 @@ class RpgMakerJobMixin:
                     pending_chunks.append((i, {"keys": new_keys, "texts": new_texts}))
 
             self.append_log(f"📦 {len(pending_chunks)} chunks need translation (of {len(chunks)} total)")
+            game_progress.begin([i for i, _chunk in pending_chunks])
 
             translated_count = 0
             progress_lock = __import__('threading').Lock()
@@ -590,6 +1004,7 @@ class RpgMakerJobMixin:
             def _translate_chunk(chunk_info):
                 """Worker function for translating a single chunk."""
                 idx, sub_chunk = chunk_info
+                game_progress.chunk_started(idx)
                 source = rpgmaker_handler.format_chunk_for_translation(sub_chunk)
                 messages = [
                     {"role": "system", "content": system_prompt},
@@ -614,38 +1029,38 @@ class RpgMakerJobMixin:
                     return idx, parsed, len(sub_chunk["keys"])
                 return idx, {}, len(sub_chunk["keys"])
 
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from stop_control import run_stoppable
 
-            with ThreadPoolExecutor(max_workers=batch_size) as pool:
-                futures = {}
-                for chunk_info in pending_chunks:
+            # An expired browser sign-in shows here, before the chunks are queued behind their send delays.
+            signed_in = (not pending_chunks or not hasattr(shared_client, 'check_sign_in')
+                         or shared_client.check_sign_in(self.append_log))
+            for (chunk_idx, _chunk), future in run_stoppable(
+                    pending_chunks if signed_in else [], _translate_chunk, batch_size,
+                    lambda: self.stop_requested):
+                try:
+                    idx, parsed, total_keys = future.result()
+                    if parsed:
+                        with progress_lock:
+                            progress.update(parsed)
+                            translated_count += len(parsed)
+                            rpgmaker_handler.save_progress(game_dir, progress)
+                        self.append_log(
+                            f"   ✅ Chunk {idx+1}/{len(chunks)}: "
+                            f"{len(parsed)}/{total_keys} translated")
+                    else:
+                        self.append_log(
+                            f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "
+                            f"no translations parsed")
+                    game_progress.chunk_done(idx, "" if parsed else "No translations in the reply")
+                except Exception as e:
                     if self.stop_requested:
-                        break
-                    future = pool.submit(_translate_chunk, chunk_info)
-                    futures[future] = chunk_info[0]  # map future -> chunk index
+                        continue  # not a failed chunk: the next run translates it
+                    self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")
+                    game_progress.chunk_done(chunk_idx, str(e) or type(e).__name__)
+            if self.stop_requested:
+                self.append_log("⏹️ Translation stopped by user")
 
-                for future in as_completed(futures):
-                    if self.stop_requested:
-                        self.append_log("⏹️ Translation stopped by user")
-                        break
-                    chunk_idx = futures[future]
-                    try:
-                        idx, parsed, total_keys = future.result()
-                        if parsed:
-                            with progress_lock:
-                                progress.update(parsed)
-                                translated_count += len(parsed)
-                                rpgmaker_handler.save_progress(game_dir, progress)
-                            self.append_log(
-                                f"   ✅ Chunk {idx+1}/{len(chunks)}: "
-                                f"{len(parsed)}/{total_keys} translated")
-                        else:
-                            self.append_log(
-                                f"   ⚠️ Chunk {idx+1}/{len(chunks)}: "
-                                f"no translations parsed")
-                    except Exception as e:
-                        self.append_log(f"   ⚠️ Chunk {chunk_idx+1} failed: {e}")
-
+            game_progress.finish()
             self.append_log(f"\n📊 Translated {translated_count} strings total")
 
             # Restore batch mode env var
@@ -676,12 +1091,15 @@ class RpgMakerJobMixin:
                     data_dir, trans_path, self.append_log, version=version,
                     game_dir=game_dir)
 
-            self.append_log(f"🎮 GTool: Translation complete!")
+            if signed_in and not self.stop_requested:
+                self.append_log(f"🎮 GTool: Translation complete!")
             self.append_log(f"💾 Translation data: {os.path.join(game_dir, 'GTool_Translation')}")
             self.append_log(f"📁 Backups: {os.path.join(game_dir, 'GTool_Translation', 'originals_backup')}")
             return translated_count > 0
 
         except Exception as e:
+            if game_progress is not None:
+                game_progress.finish()
             self.append_log(f"❌ GTool error: {str(e)}")
             import traceback
             self.append_log(f"❌ Full error: {traceback.format_exc()}")

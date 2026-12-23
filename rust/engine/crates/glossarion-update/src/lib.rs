@@ -358,7 +358,7 @@ fn entry_name<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
 }
 
 /// Extract a whole zip into `dest_dir`. When every entry sits under one top folder (the release zips
-/// are made that way: `Glossarion_Base_v9.15.35/...`), that folder is dropped so the files land
+/// are made that way: `Glossarion_v9.15.35/...`), that folder is dropped so the files land
 /// directly in `dest_dir`. Entries with a path that escapes `dest_dir` are refused (the zip's own
 /// `enclosed_name` check), as are links. `on_file(done, total)` gets the number of files written so
 /// far and the number of files in the zip; `cancelled` is polled between files (`Err("Cancelled")`).
@@ -569,8 +569,30 @@ mod tests {
             "R_Glossarion_Rust_v9.15.30_hotfix_Linux.zip",
             "R_Glossarion_Rust_vX_Linux.zip",
             "R_Glossarion_Rust_v9.15.30_Linux.zip.sha256",
+            // Glossarion Setup (build-setup.yml) installs apps; it is never an update of this one
+            "B_Glossarion_Setup_v9.15.30.exe",
+            "B_Glossarion_Setup_v9.15.30_MAC.dmg",
+            "B_Glossarion_Setup_v9.15.30_Linux.AppImage",
+            "B_Glossarion_Setup_v9.15.30_hotfix1_MAC.dmg",
+            "S_Glossarion_Setup_v9.15.30.exe",
+            "Glossarion_v9.15.30.zip",
         ] {
             assert_eq!(parse_asset_name(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_setup_files_are_never_offered_as_an_update() {
+        let releases = vec![release(
+            "v9.15.31",
+            &[
+                "B_Glossarion_Setup_v9.15.31.exe",
+                "B_Glossarion_Setup_v9.15.31_MAC.dmg",
+                "B_Glossarion_Setup_v9.15.31_Linux.AppImage",
+            ],
+        )];
+        for platform in Platform::ALL {
+            assert!(select_update(&releases, "9.15.30", 0, platform).is_none(), "{platform:?}");
         }
     }
 

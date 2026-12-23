@@ -11,6 +11,7 @@ Upstream: https://github.com/TriDefender/zcode-api
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
@@ -32,6 +33,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import requests
 
 import mobile_runtime
+import oauth_session
 
 try:
     import httpx
@@ -267,6 +269,9 @@ _active_responses: Dict[int, Any] = {}
 # this gate. It is re-entrant because ensure_proxy_running may provision a key,
 # which deliberately enters the same protected login path.
 _proxy_launch_lock = threading.RLock()
+#: account -> the browser login all requests of a run share (:func:`_login_for_requests`)
+_shared_logins: Dict[int, oauth_session.SharedSignIn] = {}
+_shared_logins_lock = threading.Lock()
 _proxy_processes: Dict[int, subprocess.Popen] = {}
 _proxy_started_callback = None
 _proxy_started_callback_lock = threading.Lock()
@@ -1151,10 +1156,11 @@ def _hidden_process_kwargs() -> Dict[str, Any]:
     return kwargs
 
 
-def _login(account_id: Optional[int] = None, log_fn=None) -> None:
+def _login(account_id: Optional[int] = None, log_fn=None, should_stop=None) -> None:
+    """Run the browser login; ``should_stop`` (a request's Stop) ends the login command."""
     if not mobile_runtime.subprocesses_available():
         raise RuntimeError(MOBILE_PROXY_HINT)
-    with _proxy_launch_lock:
+    with _proxy_launch_lock_unless_stopped(should_stop):
         account = _normalize_account_id(account_id)
         if _external_proxy_url(account):
             raise RuntimeError("A remote GLM_PROXY_URL cannot perform local browser login")
@@ -1170,6 +1176,9 @@ def _login(account_id: Optional[int] = None, log_fn=None) -> None:
         _log("💡 GLM proxy: wrong Z.AI account? Press Switch account on the Z.AI page. If Google "
              "signs you back in as the same account, first sign in to the other Google account "
              "in this browser (accounts.google.com > Add another account), then try again.")
+        stop_kwargs = {}
+        if should_stop is not None:
+            stop_kwargs["stop_check"] = lambda: mobile_runtime.stop_requested(should_stop)
         result = run_logged_subprocess(
             [*bun, "run", _runtime_entrypoint(runtime_dir), "auth", "login", "zai"],
             log_fn=_log,
@@ -1177,7 +1186,10 @@ def _login(account_id: Optional[int] = None, log_fn=None) -> None:
             cwd=_account_dir(account),
             env=login_env,
             popen_kwargs=_no_window_process_kwargs(),
+            **stop_kwargs,
         )
+        if result.get("cancelled"):
+            raise mobile_runtime.StopRequested()
         if result["returncode"] != 0 or not has_credentials(account):
             suffix = " (login timed out)" if result.get("timed_out") else ""
             raise RuntimeError(
@@ -1191,6 +1203,7 @@ def ensure_general_api_key(
     *,
     log_fn=None,
     force: bool = False,
+    should_stop=None,
 ) -> bool:
     """Retrieve or refresh the selected account's provisioned General API key.
 
@@ -1210,7 +1223,7 @@ def ensure_general_api_key(
     label = "default account" if account == 0 else f"account #{account}"
     action = "refreshing" if force else "retrieving"
     _log(f"🔑 AuthZA: {action} the Z.AI General API key for {label} before model polling…")
-    _login(account_id=account, log_fn=_log)
+    _login(account_id=account, log_fn=_log, should_stop=should_stop)
     if not has_credentials(account):
         raise RuntimeError(f"Z.AI General API key retrieval did not save a key for {label}")
     _log(f"✅ AuthZA: General API key ready for {label}; polling models now.")
@@ -1236,11 +1249,59 @@ def logout(account_id: Optional[int] = None, log_fn=None) -> bool:
     return removed
 
 
-def open_login(log_fn=None, account_id: Optional[int] = None) -> str:
+def open_login(log_fn=None, account_id: Optional[int] = None, should_stop=None) -> str:
     """Run the upstream Z.AI browser login and start that account's proxy."""
-    _login(account_id=account_id, log_fn=log_fn)
-    restart_proxy(account_id=account_id, log_fn=log_fn, auto_login=False)
+    stop_kwargs = {} if should_stop is None else {"should_stop": should_stop}
+    _login(account_id=account_id, log_fn=log_fn, **stop_kwargs)
+    restart_proxy(account_id=account_id, log_fn=log_fn, auto_login=False, **stop_kwargs)
     return get_proxy_url(account_id)
+
+
+def _login_for_requests(account: int, work, reason: str, log_fn, should_stop, since: Optional[float] = None) -> None:
+    """``work(stop_check)``, one browser login for all requests of a run (``oauth_session.SharedSignIn``):
+    Stop ends it, and once it failed the run's other requests fail with it instead of opening another."""
+    with _shared_logins_lock:
+        shared = _shared_logins.get(account)
+        if shared is None:
+            shared = _shared_logins[account] = oauth_session.SharedSignIn(
+                "AuthZA", wait_seconds=LOGIN_TIMEOUT_SECONDS, account_id=account)
+    with oauth_session.sign_in_scope(lambda: mobile_runtime.stop_requested(should_stop), log_fn):
+        try:
+            shared.sign_in(lambda: work(oauth_session.sign_in_stop_check()) or True, reason, since=since)
+        except oauth_session.SignInCancelled as exc:
+            raise mobile_runtime.StopRequested() from exc
+
+
+def renew_login(account_id: Optional[int] = None, log_fn=None, should_stop=None,
+                since: Optional[float] = None) -> None:
+    """The browser login after Z.AI refused the saved credential, for a request: shared with the run's
+    other refused requests (*since*, ``time.monotonic()``: a login completed after it is enough)."""
+    account = _normalize_account_id(account_id)
+    _login_for_requests(
+        account,
+        lambda stop_check: open_login(log_fn=log_fn, account_id=account, should_stop=stop_check),
+        "Z.AI refused the saved sign-in", log_fn, should_stop or (lambda: False), since,
+    )
+
+
+@contextlib.contextmanager
+def _proxy_launch_lock_unless_stopped(should_stop):
+    """Hold ``_proxy_launch_lock``; with ``should_stop``, stop waiting for it on a Stop."""
+    if should_stop is None:
+        with _proxy_launch_lock:
+            yield
+        return
+    waited = False
+    while not _proxy_launch_lock.acquire(timeout=0.2):
+        waited = True
+        if mobile_runtime.stop_requested(should_stop):
+            raise mobile_runtime.StopRequested()
+    try:
+        if waited and mobile_runtime.stop_requested(should_stop):
+            raise mobile_runtime.StopRequested()
+        yield
+    finally:
+        _proxy_launch_lock.release()
 
 
 def ensure_proxy_running(
@@ -1249,13 +1310,39 @@ def ensure_proxy_running(
     auto_login: bool = True,
     notify_started: bool = True,
     startup_timeout: Optional[float] = None,
+    should_stop=None,
 ) -> Dict[str, Any]:
     """Ensure the selected account proxy is healthy before returning.
 
     Runtime download, package installation, and login have their own longer
     timeouts. ``startup_timeout`` applies only after the server process has
     launched, so a short model-catalog HTTP timeout cannot cut startup short.
+
+    ``should_stop`` (a request's Stop check): the caller stops waiting as soon as
+    it is true and gets ``{"running": False, "cancelled": True, ...}``, whether
+    the wait is for the launch lock, a browser login (which is ended), the
+    runtime install or the proxy's health. A proxy already launched keeps starting.
     """
+    if should_stop is None:
+        return _ensure_proxy_running(log_fn, account_id, auto_login, notify_started, startup_timeout, None)
+    should_stop = mobile_runtime.remember_stop(should_stop)
+    try:
+        return mobile_runtime.call_unless_stopped(
+            lambda: _ensure_proxy_running(
+                log_fn, account_id, auto_login, notify_started, startup_timeout, should_stop,
+            ),
+            should_stop,
+            name="GlmProxyStart",
+        )
+    except mobile_runtime.StopRequested:
+        return {"running": False, "cancelled": True, "error": "GLM proxy start stopped by user."}
+
+
+def _ensure_proxy_running(log_fn, account_id, auto_login, notify_started, startup_timeout, should_stop):
+    def check_stop() -> None:
+        if should_stop is not None and mobile_runtime.stop_requested(should_stop):
+            raise mobile_runtime.StopRequested()
+
     account = _normalize_account_id(account_id)
     health = check_proxy_health(account)
     if health.get("healthy"):
@@ -1268,19 +1355,31 @@ def ensure_proxy_running(
     if not mobile_runtime.subprocesses_available():
         return {"running": False, "needs_login": True, "error": MOBILE_PROXY_HINT}
 
-    with _proxy_launch_lock:
+    def first_login(stop_check=None) -> None:
+        if has_credentials(account):
+            return
+        if uses_general_api():
+            ensure_general_api_key(account, log_fn=log_fn, should_stop=stop_check)
+        else:
+            _login(account, log_fn=log_fn, should_stop=stop_check)
+
+    if should_stop is not None and auto_login and not has_credentials(account):
+        # A request: one login for the whole run, not held under the launch lock.
+        _login_for_requests(account, first_login, "no Z.AI account is signed in", log_fn, should_stop)
+
+    with _proxy_launch_lock_unless_stopped(should_stop):
+        check_stop()
         health = check_proxy_health(account)
         if health.get("healthy"):
             return {"running": True, **health}
         if not has_credentials(account):
             if not auto_login:
                 return {"running": False, "needs_login": True, "error": "Z.AI login required"}
-            if uses_general_api():
-                ensure_general_api_key(account, log_fn=log_fn)
-            else:
-                _login(account, log_fn=log_fn)
+            first_login(should_stop)
 
+        check_stop()
         runtime_dir, bun = _ensure_runtime_and_dependencies(log_fn=log_fn)
+        check_stop()
         config_path = _ensure_account_config(account)
         previous = _proxy_processes.get(account)
         if previous is not None and previous.poll() is not None:
@@ -1317,6 +1416,7 @@ def ensure_proxy_running(
                 _proxy_processes.pop(account, None)
                 return {"running": False, "error": f"GLM proxy exited with code {process.returncode}"}
             time.sleep(0.25)
+            check_stop()  # a launched proxy keeps starting; the next request waits for it
             last_health = check_proxy_health(account)
             if last_health.get("healthy"):
                 if launched and notify_started:
@@ -1335,6 +1435,7 @@ def restart_proxy(
     account_id: Optional[int] = None,
     log_fn=None,
     auto_login: bool = True,
+    should_stop=None,
 ) -> Dict[str, Any]:
     account = _normalize_account_id(account_id)
     process = _proxy_processes.pop(account, None)
@@ -1347,7 +1448,8 @@ def restart_proxy(
                 process.kill()
             except Exception:
                 pass
-    return ensure_proxy_running(log_fn=log_fn, account_id=account, auto_login=auto_login)
+    stop_kwargs = {} if should_stop is None else {"should_stop": should_stop}
+    return ensure_proxy_running(log_fn=log_fn, account_id=account, auto_login=auto_login, **stop_kwargs)
 
 
 def shutdown_proxy(account_id: Optional[int] = None) -> None:

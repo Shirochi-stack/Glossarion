@@ -22,8 +22,9 @@ pub struct CatalogEntry {
     pub platforms: Vec<String>,
     #[serde(default)]
     pub approx_size: u64,
+    /// Another build of that package, offered beside it as a choice (`gpu` is the GPU build of `pytorch`).
     #[serde(default)]
-    pub recommended_with_nvidia: bool,
+    pub variant_of: String,
     #[serde(default)]
     pub delegate: String,
 }
@@ -99,10 +100,11 @@ mod tests {
     fn the_catalog_has_the_app_and_every_package() {
         let c = python_catalog();
         let ids: Vec<&str> = c.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos", "local_voice"]);
+        assert_eq!(ids, ["app", "manga", "gpu", "pytorch", "huggingface", "qa_truncation", "argos", "local_voice", "ffmpeg"]);
         assert_eq!(c[0].group, "mandatory");
         let gpu = c.iter().find(|e| e.id == "gpu").unwrap();
-        assert!(gpu.recommended_with_nvidia);
+        assert_eq!(gpu.variant_of, "pytorch");
+        assert_eq!((gpu.group.as_str(), gpu.title.as_str()), ("recommended", "PyTorch (GPU)"));
         assert_eq!(gpu.replaces, ["pytorch"]);
     }
 

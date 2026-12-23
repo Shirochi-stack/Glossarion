@@ -1086,6 +1086,8 @@ def load_references(output_dir):
     }
     if isinstance(data.get(STYLE_BOOK_KEY), str) and data[STYLE_BOOK_KEY]:
         refs[STYLE_BOOK_KEY] = data[STYLE_BOOK_KEY]   # the "Book's own image" picture (absent = the book's first)
+    if isinstance(data.get(STYLE_GENERATED_KEY), str) and data[STYLE_GENERATED_KEY]:
+        refs[STYLE_GENERATED_KEY] = data[STYLE_GENERATED_KEY]   # the "Generated image" picture (absent = the first)
     if isinstance(data.get(NARRATOR_KEY), str) and data[NARRATOR_KEY].strip():
         refs[NARRATOR_KEY] = data[NARRATOR_KEY].strip()   # the character who tells the story ("I")
     if isinstance(data.get(PICKED_KEY), list):
@@ -1099,6 +1101,15 @@ def load_references(output_dir):
                 marked.append(_norm_space(item))
         if marked:
             refs[NOT_VISIBLE_KEY] = marked
+            comments = data.get(NOT_VISIBLE_COMMENTS_KEY)
+            if isinstance(comments, dict):
+                # the reply's "comment" of each of those entries
+                folded = {item.casefold() for item in marked}
+                kept = {_norm_space(k): _norm_space(v) for k, v in comments.items()
+                        if isinstance(k, str) and isinstance(v, str) and _norm_space(v)
+                        and _norm_space(k).casefold() in folded}
+                if kept:
+                    refs[NOT_VISIBLE_COMMENTS_KEY] = kept
     if isinstance(data.get(PRIORITY_KEY), dict):
         # the characters' priority (1..5; absent = 0, no priority)
         priority = {}
@@ -1160,7 +1171,15 @@ def _load_picture_tools(data, refs):
                 steps = [step for step in stacks.get(side) or () if isinstance(step, dict)
                          and isinstance(step.get('state'), dict)]
                 entry[side] = [{'label': str(step.get('label') or ''), 'time': str(step.get('time') or ''),
-                                'state': _clean_art_state(step['state'])} for step in steps][-ART_HISTORY_LIMIT:]
+                                'state': _clean_art_state(step['state']),
+                                'made': str(step.get('made') or ''), 'made_time': str(step.get('made_time') or '')}
+                               for step in steps]
+                if ART_HISTORY_LIMIT:
+                    entry[side] = entry[side][-ART_HISTORY_LIMIT:]
+            # the change that made the current version (its label in the versions list)
+            for key in ('made', 'made_time'):
+                if isinstance(stacks.get(key), str) and stacks.get(key):
+                    entry[key] = stacks[key]
             if entry['undo'] or entry['redo']:
                 clean[str(name)] = entry
         if clean:
@@ -1365,6 +1384,41 @@ def book_style_image(output_dir, refs=None):
 def set_book_style_image(output_dir, refs, path):
     """Remember ``path`` (one of :func:`book_images`) as this book's "Book's own image" art style (``refs`` mutated)."""
     refs[STYLE_BOOK_KEY] = os.path.relpath(path, output_dir).replace('\\', '/')
+
+
+#: references.json: the picture the "Generated image" art style uses (relative to the output folder)
+STYLE_GENERATED_KEY = 'style_generated'
+
+
+def generated_style_images(output_dir, refs=None):
+    """The pictures the "Generated image" art style can be: the ones Replace art › From generated images… lists
+    (:func:`interactive_images_progress_core.generated_pictures`: chapter pictures, then drawn sheets), as gallery
+    items; [] without a book."""
+    if not output_dir:
+        return []
+    from interactive_images_progress_core import generated_pictures
+    return generated_pictures(output_dir, refs)
+
+
+def generated_style_image(output_dir, refs=None):
+    """The picture the "Generated image" art style uses for this book: the one picked (``references.json``
+    ``style_generated``) while it exists, else the book's first generated picture; None when it has none."""
+    if not output_dir:
+        return None
+    refs = refs if refs is not None else load_references(output_dir)
+    rel = refs.get(STYLE_GENERATED_KEY)
+    if rel:
+        path = os.path.normpath(os.path.join(output_dir, rel))
+        if os.path.isfile(path):
+            return path
+    items = generated_style_images(output_dir, refs)
+    return items[0].path if items else None
+
+
+def set_generated_style_image(output_dir, refs, path):
+    """Remember ``path`` (one of :func:`generated_style_images`) as this book's "Generated image" art style (``refs``
+    mutated)."""
+    refs[STYLE_GENERATED_KEY] = os.path.relpath(path, output_dir).replace('\\', '/')
 
 
 #: Who wrote a profile: ``auto`` (the profile prompt's reply) or ``edited`` (the user; auto generation never
@@ -1587,7 +1641,8 @@ def sheet_plan(text, max_sheets=None):
     clash (two clash when they are worn on the same body part) -- from sheet 1; 3. each other outfit, no
     accessories -- from sheet 1; 4. the outfits that differ from an earlier one only in the shoes -- from that
     outfit's sheet; 5. the other choices of clashing accessories, then the other outfits with their accessories --
-    from that outfit's sheet. A sheet identical to an earlier one is skipped; a character with one outfit and no
+    from that outfit's sheet. An outfit with no clothes and no shoes given is the usual outfit (no sheet of its
+    own; its accessories are drawn on the usual outfit). A sheet identical to an earlier one is skipped; a character with one outfit and no
     accessories (or no outfit at all: a prose profile) has one sheet. ``max_sheets`` cuts the list (the parents
     come first, so they stay)."""
     info = profile_outfits(text)
@@ -1598,7 +1653,10 @@ def sheet_plan(text, max_sheets=None):
 
     def add(index, items, parent):
         outfit = outfits[index]
-        outfit_text = _outfit_text(outfit)
+        # an outfit whose clothes and shoes the profile does not give ("unspecified": it is known only by when it is
+        # worn) has nothing of its own to draw: it is the usual outfit, so it adds no sheet of its own, and its
+        # accessories are drawn on the usual outfit
+        outfit_text = _outfit_text(outfit) or _outfit_text(outfits[0])
         key = (_norm_match(outfit_text), tuple(sorted(_norm_match(item) for item in items)))
         if key in ids:
             return ids[key]
@@ -1644,7 +1702,7 @@ def sheet_plan(text, max_sheets=None):
                 break
     for index in range(1, len(outfits)):
         if index not in base:
-            bare[index] = add(index, [], bare[0])
+            bare[index] = add(index, [], bare[0]) if _outfit_text(outfits[index]) else bare[0]
     for index in range(1, len(outfits)):
         if index in base:
             bare[index] = add(index, [], bare[base[index]])
@@ -1664,7 +1722,8 @@ def sheet_outfit_text(settings, sheet):
     accessory (a prose profile: the request it sent before)."""
     if not sheet:
         return ''
-    outfit, items = sheet.get('outfit_text') or '', list(sheet.get('accessories') or ())
+    # the outfit's own closing full stop goes: the placeholder text goes on after it ("..., wearing a mask.")
+    outfit, items = (sheet.get('outfit_text') or '').rstrip(' .'), list(sheet.get('accessories') or ())
     if not outfit and not items and not sheet.get('any_accessories'):
         return ''
     name = 'sheet_outfit_with' if items else 'sheet_outfit_bare'
@@ -1887,6 +1946,53 @@ def add_generated_image(output_dir, refs, character, data, ext='png'):
     return rel
 
 
+#: A character card's Replace art menu (every GUI): ``(choice, label, tooltip)``; the pictures of 'book' are
+#: :func:`book_images`, those of 'generated' ``interactive_images_progress_core.generated_pictures``
+REPLACE_ART_OWN, REPLACE_ART_BOOK, REPLACE_ART_GENERATED = 'own', 'book', 'generated'
+REPLACE_ART_CHOICES = (
+    (REPLACE_ART_OWN, "Your own image…", "Pick a picture file of your own"),
+    (REPLACE_ART_BOOK, "From the book's images…", "Pick one of the pictures inside the book's own source file"),
+    (REPLACE_ART_GENERATED, "From generated images…",
+     "Pick one of the pictures Interactive Images already made for this book (the Gallery's chapter pictures and "
+     "reference sheets)"),
+)
+#: why a Replace art choice is off (its menu's note line)
+REPLACE_ART_EMPTY = {
+    REPLACE_ART_BOOK: "This book has no pictures of its own",
+    REPLACE_ART_GENERATED: "No generated images yet",
+}
+#: the picker's title of each choice ("{name}": the character)
+REPLACE_ART_PICKER_TITLES = {
+    REPLACE_ART_BOOK: "Replace {name}'s art: the book's images",
+    REPLACE_ART_GENERATED: "Replace {name}'s art: generated images",
+}
+
+
+def replace_art_note(empty):
+    """The Replace art menu's note: why each choice in ``empty`` (the choices with no pictures) is off, one line
+    each in menu order ('' when every choice has pictures)."""
+    return "\n".join(REPLACE_ART_EMPTY[choice] for choice, _l, _t in REPLACE_ART_CHOICES
+                     if choice in set(empty or ()) and choice in REPLACE_ART_EMPTY)
+
+
+def replace_art(output_dir, refs, name, paths, on_error=None):
+    """**Replace art**: copy ``paths`` in as ``name``'s own pictures; when any was added, the pictures Glossarion drew
+    for ``name`` go to the art history (↶ Undo art brings them back; a picked drawn sheet is copied first, so it can
+    be one of them). ``on_error(path, exc)`` hears of a file that could not be copied. Returns the added relative
+    paths (``refs`` mutated; the caller makes it one art undo step and saves)."""
+    added = []
+    for path in paths or ():
+        try:
+            added.append(add_reference_image(output_dir, refs, path, name))
+        except OSError as exc:
+            if on_error is None:
+                raise
+            on_error(path, exc)
+    if added:
+        remove_generated_images(output_dir, refs, name)
+    return added
+
+
 def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
     changed = False
     for name in list(refs.get('characters', {})):
@@ -1937,10 +2043,15 @@ PICTURE_ORDER_KEY = 'picture_order'
 #: later Regenerate sheet and Add additional art of that sheet draws it from there)
 SHEET_PARENTS_KEY = 'sheet_parents'
 #: ``{character: {'undo': [step], 'redo': [step]}}``; a step is ``{'label', 'time' (ISO), 'state'}``, ``state`` the
-#: character's art before the change (:func:`art_state`)
+#: character's art before the change (:func:`art_state`). Read as the character's art **versions**
+#: (:func:`art_versions`): the ``undo`` states (oldest first), the art on the card (the current version), then the
+#: ``redo`` states (nearest first) -- ◀ Previous version / Next version ▶ walk them, a new change is added at the end
 ART_HISTORY_KEY = 'art_history'
-#: the art steps kept per character (an older one, and the files only it kept, are removed)
-ART_HISTORY_LIMIT = 10
+#: no limit: every version is kept, and the files of every version (owner 2026-12-21: "ensure the logic preserves
+#: the versions")
+ART_HISTORY_LIMIT = None
+#: the art changes that edit the current version instead of making a new one (nothing is replaced or removed)
+ART_IN_PLACE_STEPS = ("Rename sheet", "Reorder pictures")
 #: ``Interactive_Images/references/history/<character>/``: the pictures an art change replaced or deleted
 HISTORY_SUBFOLDER = 'history'
 
@@ -2297,15 +2408,26 @@ def _drop_empty_history(refs, name):
 
 
 def push_art_step(output_dir, refs, name, label, before, now=None):
-    """Record an art change of ``name`` as one undo step (``label``; ``before`` its :func:`art_state` before the
-    change): the redo steps go, at most :data:`ART_HISTORY_LIMIT` steps stay, and the kept files nothing refers to
-    any more are deleted. Nothing is recorded when the art did not change. Returns True when a step was added."""
-    if before == art_state(refs, name):
+    """Record an art change of ``name`` as a new version (``label``; ``before`` its :func:`art_state` before the
+    change, which stays the version it was): the new art is added at the **end** of the versions and becomes the
+    current one -- the later versions (``redo``) are kept, never dropped. A rename or a reorder
+    (:data:`ART_IN_PLACE_STEPS`) edits the current version instead. Nothing is recorded when the art did not change.
+    Returns True when a version was added."""
+    if before == art_state(refs, name) or str(label or '') in ART_IN_PLACE_STEPS:
         return False
     history = _history(refs, name, create=True)
-    history['undo'].append({'label': str(label or ''), 'time': _now_iso(now), 'state': before})
-    del history['undo'][:-ART_HISTORY_LIMIT]
+    # 'made' / 'made_time': the change that made a version (its label in the versions list)
+    step = {'label': str(label or ''), 'time': _now_iso(now), 'state': before,
+            'made': history.get('made', ''), 'made_time': history.get('made_time', '')}
+    history['made'], history['made_time'] = str(label or ''), _now_iso(now)
+    if before['pictures'] or history['undo'] or history['redo']:   # (no art before: no empty version)
+        history['undo'].append(step)
+    # the versions after the one that was current stay, in their order, before the new one
+    history['undo'].extend(reversed(history['redo']))
     history['redo'] = []
+    if ART_HISTORY_LIMIT:
+        del history['undo'][:-ART_HISTORY_LIMIT]
+    _drop_empty_history(refs, name)
     prune_art_history(output_dir, refs)
     return True
 
@@ -2326,8 +2448,11 @@ def _step_back(output_dir, refs, name, take, give, now=None):
     step = history[take].pop()
     current = art_state(refs, name)
     _apply_art_state(output_dir, refs, name, step['state'])
-    history[give].append({'label': step['label'], 'time': _now_iso(now), 'state': current})
-    del history[give][:-ART_HISTORY_LIMIT]
+    history[give].append({'label': step['label'], 'time': _now_iso(now), 'state': current,
+                          'made': history.get('made', ''), 'made_time': history.get('made_time', '')})
+    history['made'], history['made_time'] = step.get('made', ''), step.get('made_time', '')
+    if ART_HISTORY_LIMIT:
+        del history[give][:-ART_HISTORY_LIMIT]
     _drop_empty_history(refs, name)
     prune_art_history(output_dir, refs)
     return step['label']
@@ -2342,6 +2467,145 @@ def undo_art(output_dir, refs, name, now=None):
 def redo_art(output_dir, refs, name, now=None):
     """**↷ Redo art**: make the last undone art change of ``name`` again. Returns its label, or None."""
     return _step_back(output_dir, refs, name, 'redo', 'undo', now)
+
+
+#: the card's version buttons (every GUI)
+PREVIOUS_VERSION_LABEL = "◀ Previous version"
+NEXT_VERSION_LABEL = "Next version ▶"
+VIEW_VERSIONS_LABEL = "🖼 View versions"
+VIEW_VERSIONS_TIP = "Open the Gallery on this character's art versions; pick one there with Use this version"
+USE_VERSION_LABEL = "✔ Use this version"
+#: Regenerate art's ▾ menu: how many versions to draw at once (each its own version; in parallel as the image
+#: requests allow)
+REGENERATE_VERSIONS_LABEL = "Versions to draw"
+REGENERATE_VERSIONS_TIP = ("Draw this many new versions of the art at once (in parallel, as Batch mode and the image "
+                           "key pool allow); each is kept as its own version, the current one stays until you pick")
+#: an input guard only (not a design limit)
+MAX_REGENERATE_VERSIONS = 99
+#: the gallery's Chapter filter item of one character's versions: ``__versions__|<character>``
+GALLERY_VERSIONS_PREFIX = '__versions__|'
+#: Gallery › a chapter picture's Regenerate image (every GUI): it is drawn again from its own prompt, ratio and
+#: reference images; the old picture is kept as a version (Interactive_Images/picture_versions)
+REGENERATE_IMAGE_LABEL = "🔄 Regenerate image"
+REGENERATE_IMAGE_TIP = ("Draw this picture again from its own prompt, ratio and reference images; the old picture is "
+                        "kept as a version")
+
+
+def art_versions(refs, name):
+    """``name``'s art versions in order: ``[{'index', 'label' (the change that made it), 'time', 'state', 'current'}]``
+    -- the ``undo`` states, the art on the card, then the ``redo`` states (an old undo / redo history reads the same
+    way: nothing to migrate, no picture lost). One version (the card's art) when there is no history."""
+    history = _history(refs, name) or {}
+    undo, redo = list(history.get('undo') or ()), list(history.get('redo') or ())
+    out = []
+    for i, step in enumerate(undo):
+        made = step.get('made') or (undo[i - 1]['label'] if i else '')
+        out.append({'label': made, 'time': step.get('made_time') or '', 'state': step['state']})
+    live_made = history.get('made') or (undo[-1]['label'] if undo else '')
+    out.append({'label': live_made, 'time': history.get('made_time') or '', 'state': art_state(refs, name),
+                'current': True})
+    for step in reversed(redo):
+        out.append({'label': step.get('made') or step['label'], 'time': step.get('made_time') or '',
+                    'state': step['state']})
+    for index, version in enumerate(out):
+        version['index'] = index
+        version['current'] = bool(version.get('current'))
+        version['label'] = version['label'] or "First art"
+    return out
+
+
+def art_version_position(refs, name):
+    """``(current index, count)`` of ``name``'s art versions."""
+    history = _history(refs, name) or {}
+    undo, redo = len(history.get('undo') or ()), len(history.get('redo') or ())
+    return undo, undo + 1 + redo
+
+
+def art_version_text(refs, name):
+    """The card's version indicator ("v2 / 5"); '' while there is no art and no other version."""
+    index, count = art_version_position(refs, name)
+    if count < 2 and not art_state(refs, name)['pictures']:
+        return ''
+    return f"v{index + 1} / {count}"
+
+
+def art_version_tooltip(refs, name, delta, today=None):
+    """◀ Previous version (``delta`` -1) / Next version ▶ (+1): which version it shows ("Show v1 (Generate art, 4
+    sheets from 21:15)"), or why there is none."""
+    index, count = art_version_position(refs, name)
+    target = index + int(delta)
+    if not 0 <= target < count:
+        return "This is the first version" if delta < 0 else "This is the last version"
+    version = art_versions(refs, name)[target]
+    state = version['state']
+    pictures, drawn = len(state['pictures']), len(state['generated'])
+    noun = ("sheet" if pictures == 1 else "sheets") if drawn == pictures else (
+        "picture" if pictures == 1 else "pictures")
+    when = f" from {_time_text(version['time'], today)}" if version['time'] else ''
+    what = f"{pictures} {noun}" if pictures else "no pictures"
+    return f"Show v{target + 1} ({version['label']}, {what}{when})"
+
+
+def switch_art_version(output_dir, refs, name, index, now=None):
+    """Make version ``index`` of ``name`` the current art (the card's pictures, what the chapter pictures use). No
+    version is removed and no file deleted: the pictures of the version left go to the history folder and come back
+    when it is picked again. Returns True when the current version changed."""
+    current, count = art_version_position(refs, name)
+    index = int(index)
+    if not 0 <= index < count or index == current:
+        return False
+    while current != index:
+        if _step_back(output_dir, refs, name, 'undo' if index < current else 'redo', 'redo' if index < current
+                      else 'undo', now) is None:
+            break
+        current = art_version_position(refs, name)[0]
+    return current == index
+
+
+def previous_art_version(output_dir, refs, name, now=None):
+    """**◀ Previous version**. Returns True when it changed."""
+    return switch_art_version(output_dir, refs, name, art_version_position(refs, name)[0] - 1, now)
+
+
+def next_art_version(output_dir, refs, name, now=None):
+    """**Next version ▶**. Returns True when it changed."""
+    return switch_art_version(output_dir, refs, name, art_version_position(refs, name)[0] + 1, now)
+
+
+def add_art_version(output_dir, refs, name, state, label, now=None):
+    """Add ``state`` (an :func:`art_state` whose pictures are on disk, made apart from the card: Regenerate art with
+    several versions) as a new version at the end, **not** the current one: its pictures go to the history folder,
+    where picking it finds them. Returns its index."""
+    state = _clean_art_state(state)
+    history = _history(refs, name, create=True)
+    folder, kept = interactive_dir(output_dir), history_dir(output_dir, _char_key(refs, name))
+    live = set(art_state(refs, name)['pictures'])
+    for rel in state['pictures']:
+        if rel not in live:
+            _move_file(os.path.join(folder, rel), kept)
+    when = _now_iso(now)
+    history['redo'].insert(0, {'label': str(label or ''), 'time': when, 'state': state, 'made': str(label or ''),
+                               'made_time': when})
+    return art_version_position(refs, name)[1] - 1
+
+
+def version_picture_path(output_dir, name, rel):
+    """Where the picture ``rel`` of a version of ``name`` is on disk: the card's own file (a name is never used twice),
+    else the history folder."""
+    folder = interactive_dir(output_dir)
+    live = os.path.join(folder, rel)
+    if os.path.isfile(live):
+        return live
+    kept = os.path.join(history_dir(output_dir, name), os.path.basename(rel))
+    if os.path.isfile(kept):
+        return kept
+    root = os.path.join(folder, REFERENCES_SUBFOLDER, HISTORY_SUBFOLDER)
+    if os.path.isdir(root):
+        for sub in sorted(os.listdir(root)):
+            found = os.path.join(root, sub, os.path.basename(rel))
+            if os.path.isfile(found):
+                return found
+    return live
 
 
 def can_undo_art(refs, name):
@@ -2431,9 +2695,9 @@ def picture_delete_confirmation(pictures):
     if len(pictures) == 1:
         name, label = pictures[0]
         return (f"Delete {name}'s picture \"{label}\"?\n"
-                f"↶ Undo art on {name}'s card brings it back.")
+                f"◀ Previous version on {name}'s card brings it back.")
     return (f"Delete {len(pictures)} character pictures?\n"
-            "↶ Undo art on each character's card brings them back.")
+            "◀ Previous version on each character's card brings them back.")
 
 
 #: why a picture cannot change now (a job draws, or a run works on the book)
@@ -2446,7 +2710,7 @@ REGENERATE_SHEET_TIP = "Draw this sheet again from the sheet it is drawn from; i
 REGENERATE_FROM_TIP = "Draw this sheet from another of its sheets (kept as the one it is drawn from)"
 RENAME_PICTURE_TIP = ("Your name for it, used in tooltips, the viewer, the gallery and the reference lines sent with "
                       "the chapter pictures (empty = the generated label)")
-DELETE_PICTURE_TIP = "Delete it (↶ Undo art brings it back)"
+DELETE_PICTURE_TIP = "Delete it (◀ Previous version brings it back)"
 
 
 def picture_state(refs, name, rel, busy=''):
@@ -2624,6 +2888,9 @@ STYLE_REFERENCE_NONE = 'none'
 STYLE_REFERENCE_CUSTOM = 'custom'
 #: each book's own picture (its cover unless one was picked: :func:`book_style_image`)
 STYLE_REFERENCE_BOOK = 'book'
+#: one of the pictures Interactive Images made for the book (the Gallery's; the first unless one was picked:
+#: :func:`generated_style_image`)
+STYLE_REFERENCE_GENERATED = 'generated'
 STYLE_REFERENCE_DEFAULT = 'halgakos_human'
 #: the folder beside this module that holds the built-in pictures (the PyInstaller specs and the Flet bundle's
 #: ``[data].files`` ship it)
@@ -2637,7 +2904,13 @@ STYLE_REFERENCE_BUILTINS = (
 #: The dropdown of both apps: ``(stored value, label)``
 STYLE_REFERENCE_OPTIONS = ((STYLE_REFERENCE_NONE, 'None'),) + tuple(
     (value, label) for value, label, _file in STYLE_REFERENCE_BUILTINS) + (
-    (STYLE_REFERENCE_BOOK, "Book's own image"), (STYLE_REFERENCE_CUSTOM, 'Your own image'))
+    (STYLE_REFERENCE_BOOK, "Book's own image"), (STYLE_REFERENCE_GENERATED, "Generated image"),
+    (STYLE_REFERENCE_CUSTOM, 'Your own image'))
+#: the thumbnail's text when the book has no picture for the choice
+STYLE_REFERENCE_NO_BOOK_IMAGES = "This book has no pictures"
+STYLE_REFERENCE_NO_GENERATED = "This book has no generated images"
+#: the picker's title of the "Generated image" art style (the Replace art picker)
+STYLE_REFERENCE_GENERATED_TITLE = "Art style: the book's generated images"
 #: The hint both apps show under the dropdown
 STYLE_REFERENCE_HINT = ("Attached as the art style to every character reference-sheet request, so the drawn characters "
                         "follow its look. A book's own art-style images (below) take its place; it counts against the "
@@ -2676,6 +2949,8 @@ def style_reference_choice_path(value, own_path='', output_dir=None, refs=None):
         return str(own_path or '').strip() or None
     if value == STYLE_REFERENCE_BOOK:
         return book_style_image(output_dir, refs)
+    if value == STYLE_REFERENCE_GENERATED:
+        return generated_style_image(output_dir, refs)
     return builtin_style_reference_path(value)
 
 
@@ -3337,16 +3612,66 @@ JSON_V1_DEFAULT_PROFILE_PROMPT = (
     'character.')
 
 
+#: the outfits profile default of 2026-12-18 (1232 characters), before "(only outfits whose clothes the passages
+#: describe)": it listed outfits whose clothes no passage gave, and their sheets copied the first one
+ANY_OUTFITS_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator.\n'
+    '{glossary_entry}\n'
+    '{gender}\n'
+    '{narrator}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Reply with only this JSON object, filled in:\n'
+    '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "other": ""}, "outfits":'
+    ' [{"name": "", "clothes": "", "shoes": "", "accessories": [""], "when": ""}], "accessories": '
+    '[{"item": "", "worn_on": "", "when": ""}], "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they '
+    'do not give. List every outfit they are known to wear in "outfits", the one they wear most often '
+    'first: "clothes" and "shoes" describe it in full (an outfit that differs only in its shoes is an '
+    'entry of its own), "accessories" names the accessories they wear with it, "when" says when they wear'
+    ' it. List each accessory once in "accessories" (masks, goggles, glasses, headbands, hats, earrings, '
+    'jewellery, gloves, bags), with "worn_on" the body part (head, face, ears, neck, wrist, hand). A '
+    'full-face mask or helmet is an accessory unless they always wear it. "other" is any other visible '
+    'feature that identifies them at a glance; "comment" is anything else about the character.')
+
+
+def _norm_prompt(text):
+    """``text`` with CRLF line endings and trailing whitespace dropped (to compare with a default)."""
+    return '\n'.join(line.rstrip() for line in str(text).replace('\r\n', '\n').strip().split('\n'))
+
+
 def upgrade_old_profile_prompt(text):
-    """A stored character profile prompt that is exactly an earlier default (the one that invented hair and eye
-    colours, the one-paragraph one, or the first JSON one with a single clothing detail) becomes the current
-    default; any text the user edited stays as it is."""
+    """A stored character profile prompt that is an earlier default (the one that invented hair and eye
+    colours, the one-paragraph one, the first JSON one with a single clothing detail, or
+    :data:`ANY_OUTFITS_PROFILE_PROMPT`, line endings ignored) becomes the current default; any text the user
+    edited stays as it is."""
     import prompt_defaults as pd
 
     if str(text) in (PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT,
-                     OUTFITS_DEFAULT_PROFILE_PROMPT):
+                     OUTFITS_DEFAULT_PROFILE_PROMPT) or _norm_prompt(text) == ANY_OUTFITS_PROFILE_PROMPT:
         return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
     return upgrade_profile_outfit_lines(text)
+
+
+#: the outfit / accessory sheet default of 2026-12-18 (490 characters), before "even where the attached sheet
+#: wears something else"
+PRIOR_REFERENCE_VARIANT_PROMPT = (
+    'Art style: the attached first reference sheet of {character_name}\n'
+    'Another reference sheet of {character_name}: the same character as the attached sheet, with the same'
+    ' face, hair, eyes, build and proportions, drawn the same way: full body from the front, side and '
+    'back, plus a close-up of the face, neutral pose, plain light background, no text.\n'
+    'Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n'
+    'Change only what this sheet wears: {sheet_outfit}\n'
+    '{reference_list}')
+
+
+def upgrade_old_reference_variant_prompt(text):
+    """A stored outfit / accessory sheet prompt that is :data:`PRIOR_REFERENCE_VARIANT_PROMPT` (line endings
+    ignored) becomes the current default; any text the user edited stays as it is."""
+    import prompt_defaults as pd
+
+    return pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT if _norm_prompt(
+        text) == PRIOR_REFERENCE_VARIANT_PROMPT else text
 
 
 def upgrade_profile_outfit_lines(text):
@@ -3422,6 +3747,9 @@ SHEETS_PRIORITY_MIGRATION = 'sheets_priority'
 #: 2026-12: the ``sheet_outfit_bare`` placeholder text's old default (no accessories at all) becomes the new one (the
 #: accessories the character wears in the attached art-style pictures stay)
 SHEET_ACCESSORIES_MIGRATION = 'sheet_outfit_accessories'
+#: 2026-12-21: the ``sheet_outfit_bare`` default of 2026-12-18 ("in the attached art-style pictures": an outfit
+#: sheet's only attached picture is the first sheet) becomes "in the attached pictures"
+SHEET_ATTACHED_PICTURES_MIGRATION = 'sheet_outfit_attached_pictures'
 
 
 def prompt_migration_pending(config, migration=SHEETS_PRIORITY_MIGRATION):
@@ -3438,9 +3766,9 @@ def mark_prompt_migration_done(config, migration=SHEETS_PRIORITY_MIGRATION):
 
 
 def upgrade_sheet_outfit_bare(text):
-    """A stored ``sheet_outfit_bare`` text that is exactly the old default becomes the new default; an edited
+    """A stored ``sheet_outfit_bare`` text that is exactly an old default becomes the new default; an edited
     text stays."""
-    return _SHEET_OUTFIT_BARE_TEXT if text == OLD_SHEET_OUTFIT_BARE_TEXT else text
+    return _SHEET_OUTFIT_BARE_TEXT if text in (OLD_SHEET_OUTFIT_BARE_TEXT, ART_STYLE_SHEET_OUTFIT_BARE_TEXT) else text
 
 
 #: 2026-12-20: the ``style_reference`` placeholder text's old default (draw in exactly this picture's style, which
@@ -3456,13 +3784,16 @@ def upgrade_style_reference_text(text):
 
 def _placeholder_text_migrations():
     """``[(migration id, placeholder text name, its old default, its new default)]``, oldest first."""
-    return [(SHEET_ACCESSORIES_MIGRATION, 'sheet_outfit_bare', OLD_SHEET_OUTFIT_BARE_TEXT, _SHEET_OUTFIT_BARE_TEXT),
+    return [(SHEET_ACCESSORIES_MIGRATION, 'sheet_outfit_bare', OLD_SHEET_OUTFIT_BARE_TEXT,
+             ART_STYLE_SHEET_OUTFIT_BARE_TEXT),
+            (SHEET_ATTACHED_PICTURES_MIGRATION, 'sheet_outfit_bare', ART_STYLE_SHEET_OUTFIT_BARE_TEXT,
+             _SHEET_OUTFIT_BARE_TEXT),
             (STYLE_REFERENCE_ART_ONLY_MIGRATION, 'style_reference', OLD_STYLE_REFERENCE_TEXT, _STYLE_REFERENCE_TEXT)]
 
 
 def migrate_placeholder_texts(config):
     """The one-time placeholder text migrations (:data:`SHEET_ACCESSORIES_MIGRATION`,
-    :data:`STYLE_REFERENCE_ART_ONLY_MIGRATION`): a stored text equal to the old default is replaced by the new
+    :data:`SHEET_ATTACHED_PICTURES_MIGRATION`, :data:`STYLE_REFERENCE_ART_ONLY_MIGRATION`): a stored text equal to the old default is replaced by the new
     default, then the migration is marked done (a later copy of the old text, typed by you, stays). Idempotent.
     Returns True when a stored text changed."""
     if not isinstance(config, dict):
@@ -3508,6 +3839,61 @@ def upgrade_old_object_reference_prompt(text):
     return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_REFERENCE_PROMPT if str(text) == OLD_OBJECT_REFERENCE_PROMPT else text
 
 
+#: the object profile default of 9.15.35 (a bare "unspecified" reply for a thing that cannot be seen, which lost the
+#: comment): a stored copy of it gets the current default
+PRIOR_OBJECT_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n'
+    'If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply '
+    'with only the word unspecified.\n'
+    '{glossary_entry}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Otherwise reply with only this JSON object, filled in:\n'
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+
+#: a draft of the current default that never shipped ("appearance": "unspecified" written into the one JSON object):
+#: a stored copy of it gets the current default too
+DRAFT_OBJECT_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n'
+    '{glossary_entry}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Reply with only this JSON object, filled in:\n'
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, write '
+    '"appearance": "unspecified" and still fill in "comment".\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+
+
+#: the object profile default of 2026-12-20 (the not-visible reply was {"appearance": "unspecified", ...}, before the
+#: profile's "type" field): a stored copy of it gets the current default
+UNTYPED_OBJECT_PROFILE_PROMPT = (
+    'Describe how {character_name} looks, for an illustrator. It is an object, not a person.\n'
+    '{glossary_entry}\n'
+    'Passages from the novel that mention {character_name}:\n'
+    '{passages}\n'
+    'Reply with only this JSON object, filled in:\n'
+    '{"appearance": {"shape": "", "size": "", "materials": "", "colours": "", "details": ""}, "comment": ""}\n'
+    'If {character_name} is not something that can be seen, such as a surname, title, concept, skill or term, reply '
+    'instead with only {"appearance": "unspecified", "comment": ""}, the comment filled in.\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any detail they do not give. "details" '
+    'is any visible feature that identifies it at a glance; "comment" is anything else about it.')
+
+
+def upgrade_old_object_profile_prompt(text):
+    """A stored object profile prompt that is an earlier default (:data:`PRIOR_OBJECT_PROFILE_PROMPT`,
+    :data:`DRAFT_OBJECT_PROFILE_PROMPT` or :data:`UNTYPED_OBJECT_PROFILE_PROMPT`, line endings and trailing
+    whitespace ignored) becomes the current default; any text the user edited stays as it is."""
+    import prompt_defaults as pd
+
+    if _norm_prompt(text) in (PRIOR_OBJECT_PROFILE_PROMPT, DRAFT_OBJECT_PROFILE_PROMPT, UNTYPED_OBJECT_PROFILE_PROMPT):
+        return pd.DEFAULT_INTERACTIVE_IMAGES_OBJECT_PROFILE_PROMPT
+    return text
+
+
 #: the reference-art default before the ``{reference_list}`` line
 PRIOR_DEFAULT_REFERENCE_PROMPT = (
     "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain "
@@ -3532,10 +3918,14 @@ def settings_from_config(config):
             value = upgrade_old_reference_prompt(value)
             if migrate and str(value).strip():
                 value = migrate_reference_prompt(value)
+        if value is not None and key == 'interactive_images_reference_variant_prompt':
+            value = upgrade_old_reference_variant_prompt(value)
         if value is not None and key == 'interactive_images_profile_prompt':
             value = upgrade_old_profile_prompt(value)
         if value is not None and key == 'interactive_images_object_reference_prompt':
             value = upgrade_old_object_reference_prompt(value)
+        if value is not None and key == 'interactive_images_object_profile_prompt':
+            value = upgrade_old_object_profile_prompt(value)
         return default if value is None else str(value)
 
     def nonblank(key, default):
@@ -3656,9 +4046,13 @@ _PROFILE_LINE_TEXT = '{name}: {profile}'
 _NARRATOR_LINE_TEXT = '{name} tells the story: "I" and "my" in the passages are {name}.'
 # owner-approved wording (2026-12-18)
 _PRIORITY_CHARACTERS_TEXT = 'Show these characters in more of the pictures, most important first: {names}.'
-# owner-approved wording (2026-12-18): the accessories the character wears in the attached art-style pictures stay
-_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this character wears in the attached art-style pictures: '
+# owner-approved wording (2026-12-18; "in the attached pictures" 2026-12-21): the accessories the character wears
+# in the attached pictures stay
+_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this character wears in the attached pictures: '
                            'no other mask, goggles, glasses, headband, hat or jewellery.')
+#: the ``sheet_outfit_bare`` default of 2026-12-18 (:data:`SHEET_ATTACHED_PICTURES_MIGRATION` replaces a stored copy)
+ART_STYLE_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this character wears in the attached '
+                                    'art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.')
 #: the ``sheet_outfit_bare`` default before 2026-12-18 (:data:`SHEET_ACCESSORIES_MIGRATION` replaces a stored copy)
 OLD_SHEET_OUTFIT_BARE_TEXT = '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.'
 # owner-approved wording (2026-12-20): the art-style picture is for the style only; the character is drawn as
@@ -3806,11 +4200,16 @@ def priority_characters_text(settings, names, refs):
 # ---------------------------------------------------------------------------------------------
 # "Fix this image" presets: the built-in ones (prompt_defaults) + the user's own (config
 # ``interactive_images_fix_user_presets``), the same store as the interactive style presets
-# (interactive_css_presets.user_presets / save_user_preset): built-ins are read-only
+# (interactive_css_presets.user_presets / save_user_preset). A built-in's text can be edited in place: the edit is
+# kept in ``interactive_images_fix_builtin_overrides`` ({name: text}, only the edited ones, so a new default text in a
+# later version still reaches the presets never edited) and Reset to default drops it
 # ---------------------------------------------------------------------------------------------
 
 FIX_USER_PRESETS_KEY = 'interactive_images_fix_user_presets'
 FIX_LAST_PRESET_KEY = 'interactive_images_fix_last_preset'
+FIX_BUILTIN_OVERRIDES_KEY = 'interactive_images_fix_builtin_overrides'
+FIX_RESET_LABEL = "Reset to default"
+FIX_RESET_TOOLTIP = "Put this built-in preset's own text back"
 #: The placeholder a fix text may hold: the reference images sent with it (the reference line text, one per image).
 FIX_PLACEHOLDERS = ('reference_list',)
 
@@ -3838,6 +4237,26 @@ def fix_user_presets(config):
             if isinstance(name, str) and name.strip() and isinstance(text, str)}
 
 
+def fix_builtin_overrides(config):
+    """``{built-in name: your text}``: the built-in presets whose text you edited."""
+    raw = (config or {}).get(FIX_BUILTIN_OVERRIDES_KEY) or {}
+    if not isinstance(raw, dict):
+        return {}
+    builtins = fix_builtin_presets()
+    return {name: text for name, text in raw.items() if name in builtins and isinstance(text, str)}
+
+
+def fix_preset_default(name):
+    """The built-in text of preset ``name`` (None for one of yours or an unknown name)."""
+    return fix_builtin_presets().get(name)
+
+
+def is_fix_preset_edited(config, name):
+    """Whether built-in preset ``name`` has your own text (Reset to default puts its text back)."""
+    default = fix_preset_default(name)
+    return default is not None and fix_builtin_overrides(config).get(name, default) != default
+
+
 def fix_preset_names(config=None):
     """Built-ins first, then the user's presets (sorted)."""
     builtins = fix_builtin_presets()
@@ -3849,7 +4268,7 @@ def fix_preset_text(config, name):
     """The text of fix preset ``name`` (None when unknown)."""
     builtins = fix_builtin_presets()
     if name in builtins:
-        return builtins[name]
+        return fix_builtin_overrides(config).get(name, builtins[name])
     return fix_user_presets(config).get(name)
 
 
@@ -3872,6 +4291,49 @@ def save_fix_preset(config, name, text):
     stored[name] = str(text)
     config[FIX_USER_PRESETS_KEY] = stored
     return name
+
+
+def set_fix_preset_text(config, name, text):
+    """Keep ``text`` as preset ``name``'s text: a built-in keeps it as your edit (its own text again drops the edit),
+    one of yours is updated. Returns whether the stored text changed; an unknown name or an empty text is refused."""
+    text = str(text or '')
+    if not text.strip():
+        raise ValueError("The preset text is empty")
+    default = fix_preset_default(name)
+    if default is not None:
+        overrides = fix_builtin_overrides(config)
+        before = overrides.get(name, default)
+        if text == default:
+            overrides.pop(name, None)
+        else:
+            overrides[name] = text
+        if overrides:
+            config[FIX_BUILTIN_OVERRIDES_KEY] = overrides
+        else:
+            config.pop(FIX_BUILTIN_OVERRIDES_KEY, None)
+        return before != text
+    stored = fix_user_presets(config)
+    if name not in stored:
+        raise ValueError(f"'{name}' is not a preset")
+    changed = stored[name] != text
+    stored[name] = text
+    config[FIX_USER_PRESETS_KEY] = stored
+    return changed
+
+
+def reset_fix_preset(config, name):
+    """**Reset to default**: built-in preset ``name`` gets its own text back. Returns that text (None: not a
+    built-in)."""
+    default = fix_preset_default(name)
+    if default is None:
+        return None
+    overrides = fix_builtin_overrides(config)
+    overrides.pop(name, None)
+    if overrides:
+        config[FIX_BUILTIN_OVERRIDES_KEY] = overrides
+    else:
+        config.pop(FIX_BUILTIN_OVERRIDES_KEY, None)
+    return default
 
 
 def delete_fix_preset(config, name):
@@ -4468,6 +4930,127 @@ def pick_state_text(entries, source, refs):
     return f"None picked: all {len(pool)}"
 
 
+# ---- Pick characters: how often each entry is mentioned ---------------------------------------------------------
+#: The Pick characters sort dropdown: by how often the book mentions each entry (the default), or glossary order.
+PICK_SORT_TEXTS = ("Most frequent", "Glossary order")
+PICK_SORT_FREQUENT, PICK_SORT_GLOSSARY = PICK_SORT_TEXTS
+#: The grey note beside the sort dropdown while the mentions are being counted (the list is in glossary order then).
+PICK_COUNTING_TEXT = "counting…"
+#: The tooltip of the sort dropdown.
+PICK_SORT_TOOLTIP = ("Most frequent: the entries the book's source text mentions most come first (every spelling and "
+                     "alias of an entry counts). Glossary order: the order of the glossary file.")
+
+_TAG_OR_COMMENT = re.compile(r'<!--.*?-->|<script\b.*?</script>|<style\b.*?</style>|<[^>]+>', re.S | re.I)
+
+
+def plain_text(html):
+    """``html`` as plain text for counting names: tags, comments, scripts and styles removed, entities read."""
+    import html as _html
+    text = str(html or '')
+    if '<' in text:
+        text = _TAG_OR_COMMENT.sub(' ', text)
+    return _html.unescape(text) if '&' in text else text
+
+
+def _has_latin(spelling):
+    return any(ch.isalpha() and ord(ch) < 0x250 for ch in spelling)
+
+
+def _trie_pattern(spellings):
+    """One regex that finds any of ``spellings`` (already folded), the longest one where several start at a place:
+    a trie (one branch per next character), so the whole book is read once however many entries there are."""
+    trie = {}
+    for spelling in spellings:
+        node = trie
+        for ch in spelling:
+            node = node.setdefault(ch, {})
+        node[''] = {}
+
+    def build(node):
+        branches = [re.escape(ch) + build(child) for ch, child in sorted(node.items()) if ch]
+        if not branches:
+            return ''
+        body = branches[0] if len(branches) == 1 else '(?:' + '|'.join(branches) + ')'
+        return '(?:' + body + ')?' if '' in node else body
+
+    source = build(trie)
+    return re.compile(source) if source else None
+
+
+def mention_counts(texts, spellings_by_name):
+    """``{name: how many times the texts mention it}``: ``spellings_by_name`` is ``{name: spellings}`` (any case);
+    one pass over the folded text with every spelling at once, the longest spelling winning where several start at
+    the same place (so "Kim Cheolsu" is one mention, not one of it and one of "Kim"). A spelling with Latin letters
+    must be a whole word (not "Mira" in "Mirage"); one in another script counts anywhere (no spaces to bound it), as
+    :func:`name_pattern` finds them. A one-character spelling is not counted (it is found inside other words). A
+    spelling several names share counts for each of them."""
+    owners = {}
+    counts = {}
+    for name, spellings in spellings_by_name.items():
+        counts[name] = 0
+        for spelling in {_norm_space(s).casefold() for s in spellings or ()}:
+            if len(spelling) >= 2:
+                owners.setdefault(spelling, []).append(name)
+    pattern = _trie_pattern(owners)
+    if pattern is None:
+        return counts
+    latin = {s for s in owners if _has_latin(s)}
+    hits = {}
+    for text in texts:
+        text = _norm_space(plain_text(text)).casefold()
+        if not text:
+            continue
+        size = len(text)
+        for match in pattern.finditer(text):
+            spelling = match.group()
+            if spelling in latin:
+                start, end = match.span()
+                if (start and (text[start - 1].isalnum() or text[start - 1] == '_')) or (
+                        end < size and (text[end].isalnum() or text[end] == '_')):
+                    continue
+            hits[spelling] = hits.get(spelling, 0) + 1
+    for spelling, count in hits.items():
+        for name in owners[spelling]:
+            counts[name] += count
+    return counts
+
+
+def pick_spellings(entries, names=None):
+    """``{name: every folded spelling of its glossary entries}`` (:func:`_name_spellings`: translated name, raw name,
+    aliases) of ``names`` (default: :func:`pick_pool_names`), from the glossary's spelling index."""
+    if names is None:
+        names = pick_pool_names(entries)
+    return {name: _name_spellings(entries, name) for name in names}
+
+
+def pick_spellings_fingerprint(spellings_by_name):
+    """A short key of ``{name: spellings}``: the count cache is used again only for the same names and spellings."""
+    digest = hashlib.sha1()
+    for name in spellings_by_name:
+        digest.update(name.encode('utf-8', 'replace'))
+        digest.update(b'\x00' + '\x01'.join(sorted(spellings_by_name[name])).encode('utf-8', 'replace') + b'\x02')
+    return digest.hexdigest()
+
+
+def frequency_order(names, counts):
+    """``names`` with the most mentioned first (``counts``: :func:`mention_counts`); ties keep their order."""
+    order = list(names)
+    if not counts:
+        return order
+    return sorted(order, key=lambda name: -int(counts.get(name) or 0))
+
+
+def pick_count_text(count):
+    """The mention count after a Pick characters name ("412", "12,345")."""
+    return f"{int(count or 0):,}"
+
+
+def pick_row_label(name, gender='', count=None):
+    """A Pick characters row: "Dr. Geum (Female) · 412" (no gender: no brackets; no count yet: no dot)."""
+    text = f"{name} ({gender})" if gender else str(name)
+    return text if count is None else f"{text} · {pick_count_text(count)}"
+
+
 def name_pattern(spellings, exact=()):
     """A case-insensitive regex that finds any of ``spellings`` in text, or None: a spelling with Latin letters
     must be a whole word (not "Mira" in "Mirage"); one in another script matches anywhere (no spaces to bound it).
@@ -4575,22 +5158,60 @@ def character_entries(entries, name):
     return list(_spelling_index(entries).get(folded, ()))
 
 
-def character_entry_text(entries, name, settings):
+def character_entry_text(entries, name, settings, previous_column=False):
     """``{glossary_entry}``: the character's glossary line (the entry with a description wins); '' when the
     glossary has no such entry (or the line text is empty). A character whose other names were folded into it
-    (:func:`merge_same_character_entries`) gets one more line per other name's glossary entry."""
+    (:func:`merge_same_character_entries`) gets one more line per other name's glossary entry. ``previous_column``:
+    each line's description also carries the entry's ``previous_descriptions`` column
+    (:func:`description_with_previous`; the profile prompts, :func:`profile_entry_text`)."""
     found = character_entries(entries, name)
     if not found:
         return ''
     entry = next((e for e in found if _norm_space(e.get('description'))), found[0])
-    line = glossary_entry_line(name, entry.get('description'), settings)
+    description = entry.get('description')
+    if previous_column:
+        # the earlier descriptions of every row of that name go with the one line the name gets
+        description = description_with_previous(
+            description, [item for e in found for item in (e.get(PREVIOUS_DESCRIPTIONS_KEY) or ())])
+    line = glossary_entry_line(name, description, settings)
     if not line:
         return ''
     lines = [line]
-    for other in folded_entry_lines(found, settings):
+    for other in folded_entry_lines(found, settings, previous_column):
         if other not in lines:
             lines.append(other)
     return '\n'.join(lines)
+
+
+#: the key :func:`load_glossary_entries` gives an entry for the earlier descriptions the Description tracker kept
+#: (a list, oldest first; the underscore keeps it out of glossary writes)
+PREVIOUS_DESCRIPTIONS_KEY = '_previous_descriptions'
+#: the name of the extra column the earlier descriptions go in (``description_tracking.FIELD``, the column glossary
+#: refinement sends)
+PREVIOUS_DESCRIPTIONS_FIELD = 'previous_descriptions'
+
+
+def description_with_previous(description, previous):
+    """``description`` plus the extra ``previous_descriptions`` column when ``previous`` (the Description tracker's
+    earlier descriptions, oldest first) has any: ``a young mage | previous_descriptions: a child | an orphan``. Data
+    only, the column's name and values (joined with ' | ', each once, never the current description); no added
+    words."""
+    current = _norm_space(description)
+    items = []
+    for item in previous or ():
+        text = _norm_space(item)
+        if text and text.casefold() != current.casefold() and all(text.casefold() != i.casefold() for i in items):
+            items.append(text)
+    if not items:
+        return current
+    column = PREVIOUS_DESCRIPTIONS_FIELD + ': ' + ' | '.join(items)
+    return current + ' | ' + column if current else column
+
+
+def profile_entry_text(entries, name, settings):
+    """``{glossary_entry}`` of the profile prompts: :func:`character_entry_text` whose lines also carry the
+    ``previous_descriptions`` column of the rows the Description tracker kept earlier descriptions of."""
+    return character_entry_text(entries, name, settings, previous_column=True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -4612,13 +5233,10 @@ def entry_types_from_config(config):
 
 def _entry_type_key(kind, entry_types):
     """The key of ``entry_types`` that glossary type ``kind`` names (case-insensitive; ``terms`` also matches the
-    entry type ``term`` and the other way round), or None."""
-    folded = {str(k).strip().lower(): k for k in entry_types or ()}
-    kind = str(kind or '').strip().lower()
-    for candidate in (kind, kind[:-1] if kind.endswith('s') else kind + 's'):
-        if candidate in folded:
-            return folded[candidate]
-    return None
+    entry type ``term`` and the other way round), or None (``glossary_document.entry_type_key``)."""
+    import glossary_document as gd
+
+    return gd.entry_type_key(kind, entry_types)
 
 
 def is_character_kind(kind, entry_types=None):
@@ -4626,16 +5244,10 @@ def is_character_kind(kind, entry_types=None):
     configuration (``entry_types``: :func:`entry_types_from_config`; None = the Glossary Manager's defaults:
     character, titles and nicknames; terms, surnames and locations are not; a type you added counts as you set
     it). A type the configuration does not list is a character only when it is ``character``; no type at all is
-    ``character``."""
+    ``character`` (``glossary_document.entry_type_has_gender``)."""
     import glossary_document as gd
 
-    if entry_types is None:
-        entry_types = gd.DEFAULT_ENTRY_TYPES
-    kind = str(kind or '').strip().lower() or 'character'
-    key = _entry_type_key(kind, entry_types)
-    if key is None:
-        key = 'character' if kind.rstrip('s') == 'character' else kind
-    return gd.editor_entry_has_gender({'type': key}, entry_types)
+    return gd.entry_type_has_gender(kind, entry_types)
 
 
 def entry_kind(entries, name):
@@ -4680,11 +5292,21 @@ NOT_VISIBLE_TOOLTIP = ("The profile reply said this is not something that can be
                        "sheet for it and its glossary line stays text. Ask again clears the mark.")
 
 
-def object_profile_unspecified(reply):
-    """True when an object profile reply is just the word ``unspecified``: case-insensitive, ignoring surrounding
-    quotes, a final full stop and whitespace. A JSON profile whose fields say unspecified is not (it is a thing
-    with no details given)."""
-    text = str(reply or '').strip()
+#: ``references.json`` key of the comments of the "Not a visible thing" entries (``{name: comment}``): the
+#: ``"comment"`` of a profile reply whose ``"appearance"`` was ``"unspecified"``
+NOT_VISIBLE_COMMENTS_KEY = 'not_visible_comments'
+
+
+#: a reply with ``"appearance": "unspecified"`` that is no JSON object (the braces left out)
+_APPEARANCE_UNSPECIFIED_RE = re.compile(r'"appearance"\s*:\s*"\s*unspecified\s*[.。]?\s*"', re.IGNORECASE)
+#: the ``"comment"`` string of such a reply (JSON escapes kept for json.loads)
+_COMMENT_RE = re.compile(r'"comment"\s*:\s*"((?:[^"\\]|\\.)*)"', re.IGNORECASE | re.DOTALL)
+
+
+def _bare_unspecified(text):
+    """True when ``text`` is just the word ``unspecified``: case-insensitive, ignoring surrounding quotes, a final
+    full stop and whitespace."""
+    text = str(text or '').strip()
     while True:
         cut = text.strip().strip('"\'`“”‘’«»')
         cut = cut[:-1] if cut.endswith(('.', '。')) else cut
@@ -4694,6 +5316,166 @@ def object_profile_unspecified(reply):
     return text.strip().casefold() == UNSPECIFIED
 
 
+def parse_not_visible_reply(reply):
+    """``(not visible, comment)`` of an object profile reply. A JSON object (code fences tolerated) whose
+    ``"appearance"`` is the string ``unspecified`` is not visible, with its ``"comment"``; so is the bare word
+    ``unspecified`` (the reply of the earlier prompt, no comment). A JSON profile whose fields say unspecified is
+    visible (a thing with no details given): ``(False, '')``."""
+    if _bare_unspecified(reply):
+        return True, ''
+    try:
+        data = extract_json_object(reply)
+    except PlanError:
+        # the prompt's own words without the braces: "appearance": "unspecified", "comment": "..."
+        text = str(reply or '')
+        if not _APPEARANCE_UNSPECIFIED_RE.search(text):
+            return False, ''
+        found = _COMMENT_RE.search(text)
+        if not found:
+            return True, ''
+        try:
+            comment = json.loads('"' + found.group(1) + '"')
+        except ValueError:
+            comment = found.group(1)
+        return True, _norm_space(comment)
+    appearance = data.get('appearance')
+    if isinstance(appearance, str) and _bare_unspecified(appearance):
+        comment = data.get('comment')
+        return True, _norm_space(comment) if isinstance(comment, str) else ''
+    return False, ''
+
+
+def object_profile_unspecified(reply):
+    """True when an object profile reply says the entry is not something that can be seen
+    (:func:`parse_object_type_reply`)."""
+    return parse_object_type_reply(reply)[0] == TYPE_OTHER
+
+
+# The profile's own type (separate from the glossary entry's type column): "Character" (an entry whose glossary
+# type has "Include gender field" on: set by Glossarion, the model is not asked), "Object" (a thing that can be
+# drawn) or "Other" (cannot be drawn: a concept, a skill, a surname... -- the "Not a visible thing" mark). The
+# object profile reply decides between Object and Other.
+PROFILE_TYPE_KEY = 'type'
+TYPE_CHARACTER, TYPE_OBJECT, TYPE_OTHER = 'Character', 'Object', 'Other'
+PROFILE_TYPES = (TYPE_CHARACTER, TYPE_OBJECT, TYPE_OTHER)
+#: what an entry's card shows for each type ("Other" keeps the words of the "Not a visible thing" mark)
+PROFILE_TYPE_LABELS = {TYPE_CHARACTER: TYPE_CHARACTER, TYPE_OBJECT: TYPE_OBJECT, TYPE_OTHER: NOT_VISIBLE_LABEL}
+#: a ``"type"`` value that is no JSON object (the braces left out): ``"type": "Other"``
+_TYPE_RE = re.compile(r'"type"\s*:\s*"\s*([A-Za-z]+)\s*[.。]?\s*"', re.IGNORECASE)
+
+
+def coerce_profile_type(value):
+    """``Character`` / ``Object`` / ``Other`` from a reply's ``"type"`` value (case and a final full stop
+    ignored), '' for anything else."""
+    text = str(value or '').strip().strip('"\'').rstrip('.。').strip().casefold()
+    return next((kind for kind in PROFILE_TYPES if kind.casefold() == text), '')
+
+
+def parse_object_type_reply(reply):
+    """``(type, comment)`` of an object profile reply: ``Other`` (not something that can be seen, with the reply's
+    ``"comment"``) or ``Object``. ``"type": "Other"`` (in a JSON object, or the prompt's own words without the
+    braces, or the bare word Other) is Other; ``"type": "Object"`` (or ``Character``: it can be drawn) is Object.
+    A reply with no type is read the way the earlier prompts asked: ``"appearance": "unspecified"`` or the bare
+    word ``unspecified`` is Other (:func:`parse_not_visible_reply`), anything else Object."""
+    if coerce_profile_type(reply) == TYPE_OTHER:
+        return TYPE_OTHER, ''
+    try:
+        data = extract_json_object(reply)
+    except PlanError:
+        data = None
+    if isinstance(data, dict) and PROFILE_TYPE_KEY in data:
+        kind = coerce_profile_type(data.get(PROFILE_TYPE_KEY))
+        if kind == TYPE_OTHER:
+            comment = data.get('comment')
+            return TYPE_OTHER, _norm_space(comment) if isinstance(comment, str) else ''
+        if kind:
+            return TYPE_OBJECT, ''
+    elif data is None:
+        found = _TYPE_RE.search(str(reply or ''))
+        if found and coerce_profile_type(found.group(1)) == TYPE_OTHER:
+            comment = _COMMENT_RE.search(str(reply or ''))
+            if not comment:
+                return TYPE_OTHER, ''
+            try:
+                text = json.loads('"' + comment.group(1) + '"')
+            except ValueError:
+                text = comment.group(1)
+            return TYPE_OTHER, _norm_space(text)
+    unseen, comment = parse_not_visible_reply(reply)
+    return (TYPE_OTHER, comment) if unseen else (TYPE_OBJECT, '')
+
+
+def profile_json_type(text):
+    """The ``"type"`` of a stored JSON profile (:func:`coerce_profile_type`), '' when it has none or is prose."""
+    value = parse_profile_json(text)
+    return coerce_profile_type(value.get(PROFILE_TYPE_KEY)) if value is not None else ''
+
+
+def with_profile_type(text, kind):
+    """A JSON profile with ``"type": kind`` as its first key (indented like :func:`normalize_profile_reply`); a
+    prose profile, or an unknown ``kind``, as it is."""
+    kind = coerce_profile_type(kind)
+    value = parse_profile_json(text)
+    if value is None or not kind:
+        return text
+    out = {PROFILE_TYPE_KEY: kind}
+    out.update((k, v) for k, v in value.items() if k != PROFILE_TYPE_KEY)
+    return json.dumps(out, ensure_ascii=False, indent=2)
+
+
+def profile_type(refs, entries, name, entry_types=None):
+    """The type of ``name``'s profile: ``Other`` for an entry marked "Not a visible thing", ``Character`` for an
+    entry whose glossary type has the gender field (and a character added by hand), else the stored profile's
+    ``"type"`` (``Object`` when it has none); '' for an object entry with no profile yet (the reply decides)."""
+    if is_not_visible(refs, name):
+        return TYPE_OTHER
+    if not is_object_entry(entries, name, entry_types):
+        return TYPE_CHARACTER
+    text = profile_text(refs, name)
+    if not text:
+        return ''
+    kind = profile_json_type(text)
+    return TYPE_OTHER if kind == TYPE_OTHER else TYPE_OBJECT
+
+
+def profile_type_label(refs, entries, name, entry_types=None):
+    """What an entry's card shows for its type (:data:`PROFILE_TYPE_LABELS`), '' when it is not known yet."""
+    return PROFILE_TYPE_LABELS.get(profile_type(refs, entries, name, entry_types), '')
+
+
+def migrate_profile_types(refs, entries, entry_types=None):
+    """Profiles saved before the ``"type"`` field get one (``refs`` mutated; the caller saves): ``Character`` for an
+    entry whose glossary type has the gender field, ``Object`` for the profile of any other entry (an object
+    profile), ``Other`` for a profile of an entry marked "Not a visible thing" (the mark itself is how an Other
+    entry is stored: it keeps no profile). A prose profile and a profile that has a type stay. Returns True when
+    ``refs`` changed."""
+    changed = False
+    for key, value in list(((refs or {}).get('profiles') or {}).items()):
+        if not isinstance(value, dict):
+            continue
+        text = str(value.get('text') or '')
+        if not text.strip() or parse_profile_json(text) is None or profile_json_type(text):
+            continue
+        if not is_object_entry(entries, key, entry_types):
+            kind = TYPE_CHARACTER
+        else:
+            kind = TYPE_OTHER if is_not_visible(refs, key) else TYPE_OBJECT
+        new = with_profile_type(text, kind)
+        if new != text:
+            value['text'] = new
+            changed = True
+    return changed
+
+
+def not_visible_comment(refs, name):
+    """The stored comment of "Not a visible thing" entry ``name`` ('' when none)."""
+    folded = _norm_space(name).casefold()
+    for key, value in ((refs or {}).get(NOT_VISIBLE_COMMENTS_KEY) or {}).items():
+        if _norm_space(key).casefold() == folded:
+            return str(value or '')
+    return ''
+
+
 def is_not_visible(refs, name):
     """True when ``name`` is marked "Not a visible thing" in the book's references."""
     stored = (refs or {}).get(NOT_VISIBLE_KEY) or ()
@@ -4701,13 +5483,36 @@ def is_not_visible(refs, name):
     return bool(folded) and any(_norm_space(item).casefold() == folded for item in stored)
 
 
-def set_not_visible(refs, name, flag=True):
-    """Mark (``flag``) or un-mark ``name`` as "Not a visible thing" in ``refs`` (mutated; the caller saves). Returns
-    True when ``refs`` changed."""
+def _set_not_visible_comment(refs, name, comment):
+    """Store (non-empty ``comment``) or remove ``name``'s "Not a visible thing" comment. Returns True on a change."""
+    stored = refs.get(NOT_VISIBLE_COMMENTS_KEY)
+    stored = dict(stored) if isinstance(stored, dict) else {}
+    before = dict(stored)
+    for key in [k for k in stored if _norm_space(k).casefold() == name.casefold()]:
+        stored.pop(key)
+    comment = _norm_space(comment)
+    if comment and name:
+        stored[name] = comment
+    if stored:
+        refs[NOT_VISIBLE_COMMENTS_KEY] = stored
+    else:
+        refs.pop(NOT_VISIBLE_COMMENTS_KEY, None)
+    return stored != before
+
+
+def set_not_visible(refs, name, flag=True, comment=''):
+    """Mark (``flag``, with the reply's ``comment``) or un-mark ``name`` as "Not a visible thing" in ``refs``
+    (mutated; the caller saves). Un-marking also removes the comment. Returns True when ``refs`` changed."""
     name = _norm_space(name)
     had = is_not_visible(refs, name)
-    if flag and (had or not name):
+    if flag and not name:
         return False
+    if flag and had:
+        return _set_not_visible_comment(refs, name, comment)
+    if not flag:
+        _set_not_visible_comment(refs, name, '')
+    else:
+        _set_not_visible_comment(refs, name, comment)
     stored = [item for item in (refs.get(NOT_VISIBLE_KEY) or ()) if _norm_space(item).casefold() != name.casefold()]
     if flag:
         stored.append(name)
@@ -5042,13 +5847,17 @@ def merge_same_character_entries(entries, tracker):
     return [entry for position, entry in enumerate(out) if position not in dropped]
 
 
-def folded_entry_lines(found, settings):
-    """The glossary lines of the other names folded into the entries ``found`` (:data:`SAME_CHARACTER_ENTRIES`)."""
+def folded_entry_lines(found, settings, previous_column=False):
+    """The glossary lines of the other names folded into the entries ``found`` (:data:`SAME_CHARACTER_ENTRIES`);
+    ``previous_column``: with each one's ``previous_descriptions`` column (:func:`description_with_previous`)."""
     lines = []
     for entry in found or ():
         for other in entry.get(SAME_CHARACTER_ENTRIES) or ():
             name = _norm_space(other.get('translated_name') or other.get('raw_name'))
-            line = glossary_entry_line(name, other.get('description'), settings) if name else ''
+            description = other.get('description')
+            if previous_column:
+                description = description_with_previous(description, other.get(PREVIOUS_DESCRIPTIONS_KEY))
+            line = glossary_entry_line(name, description, settings) if name else ''
             if line and line not in lines:
                 lines.append(line)
     return lines
@@ -5154,8 +5963,33 @@ _APPEARANCE_ALTERNATIVES = (
     r"jeans|dress|gown|robes?|cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|"
     r"earrings?|necklace|choker|collar|scarf|necktie|apron|blond|blonde|brunette|black-haired|white-haired|"
     r"silver-haired|red-haired|graying|greying|pale|tanned|youthful|elderly|wrinkles?|wrinkled|"
-    r"handsome|beautiful|appearance|looked like|looks like|resembled")
+    r"handsome|beautiful|appearance|looked like|looks like|resembled|"
+    r"stockings|tights|heels|sneakers|sandals|slippers|pajamas|cardigan|sweater|vest|helmet|goggles|headband|"
+    r"ribbon|hairpin|bracelet|"
+    r"looks no older|looked no older|looks older|looked older|looks younger|looked younger")
 APPEARANCE_WORDS = re.compile(r"\b(?:" + _APPEARANCE_ALTERNATIVES + r")\b", re.I)
+#: the appearance words that name a fixed trait of the body (hair, build, skin, age look): what a reference sheet
+#: needs most, so a mention with one goes before mentions that only name clothes or a gesture
+TRAIT_WORDS = frozenset((
+    "hair", "haired", "eyed", "lashes", "complexion", "freckles", "scar", "scars", "tattoo", "tattoos", "beard",
+    "mustache", "moustache", "stubble", "bald", "ponytail", "braid", "braids", "bangs", "curl", "curls", "curly",
+    "tall", "slender", "slim", "petite", "plump", "stout", "muscular", "build", "height", "figure", "blond", "blonde",
+    "brunette", "black-haired", "white-haired", "silver-haired", "red-haired", "graying", "greying", "pale", "tanned",
+    "youthful", "elderly", "wrinkle", "wrinkles", "wrinkled", "handsome", "beautiful", "looks no older",
+    "looked no older", "looks older", "looked older", "looks younger", "looked younger"))
+#: the appearance words that also name a gesture or a likeness ("narrowed her eyes", "a sour face", "resembled"):
+#: a mention whose new words are only these goes after one that names a trait or something worn
+GESTURE_WORDS = frozenset((
+    "eye", "eyes", "eyebrow", "eyebrows", "brow", "brows", "face", "faced", "features", "cheek", "cheeks", "lips",
+    "nose", "jaw", "chin", "forehead", "shoulders", "skin", "wore", "wearing", "wears", "dressed",
+    "looked like", "looks like", "resembled"))
+#: phrases that use an appearance word without describing looks ("wore a faint smile", "get under my skin",
+#: "grabbed him by the collar"): they count no appearance word
+NOT_LOOKS_PHRASES = re.compile(
+    r"\bunder\s+(?:[\w'-]+\s+)?skin\b"
+    r"|\b(?:wore|wearing|wears|wear)\s+(?:[\w'-]+\s+){0,3}?(?:smiles?|smirks?|grins?|frowns?|scowls?|expressions?|"
+    r"looks?)\b"
+    r"|\bby\s+the\s+collar\b|\bfigure\s+of\s+speech\b", re.I)
 #: what a character says aloud ("I" in a quote is the speaker, not the narrator)
 _QUOTED = re.compile(r'\u201c[^\u201d]*\u201d|"[^"]*"|\u300c[^\u300d]*\u300d|\u300e[^\u300f]*\u300f')
 #: first-person narration about the narrator's own looks: "my lab coat", "I threw on ...", a mirror
@@ -5186,8 +6020,40 @@ def narrator_looks(text):
 
 
 def appearance_words(text):
-    """The different appearance words of a paragraph (:data:`APPEARANCE_WORDS`), lower case."""
-    return {m.group(0).casefold() for m in APPEARANCE_WORDS.finditer(str(text or ''))}
+    """The different appearance words of a paragraph (:data:`APPEARANCE_WORDS`), lower case; a word inside a
+    phrase that does not describe looks (:data:`NOT_LOOKS_PHRASES`) is not counted."""
+    text = NOT_LOOKS_PHRASES.sub(' ', str(text or ''))
+    return {m.group(0).casefold() for m in APPEARANCE_WORDS.finditer(text)}
+
+
+#: "my" and the words it owns in narration ("threw on my invisibility cloak"): the narrator's things, not those of
+#: the character a passage is picked for
+_NARRATOR_MINE = re.compile(r"\bmy\b(?:\s+[\w'-]+){1,3}", re.I)
+
+
+def others_appearance_words(text):
+    """:func:`appearance_words` of a paragraph without what the narration says the narrator ("my") owns (quoted
+    speech is kept: "my" there is the speaker's): the words of a passage picked for a character who is not the
+    narrator."""
+    text = str(text or '')
+    out, last = [], 0
+    for quote in _QUOTED.finditer(text):
+        out.append(_NARRATOR_MINE.sub(' ', text[last:quote.start()]))
+        out.append(quote.group(0))
+        last = quote.end()
+    out.append(_NARRATOR_MINE.sub(' ', text[last:]))
+    return appearance_words(''.join(out))
+
+
+def trait_words(words):
+    """The trait words (:data:`TRAIT_WORDS`) of a set of appearance words."""
+    return {word for word in words if word in TRAIT_WORDS}
+
+
+def passage_rank(words):
+    """How much a set of appearance words tells an illustrator, for ranking passages: (trait words, words that
+    are no gesture -- traits and what is worn --, all words)."""
+    return len(trait_words(words)), sum(1 for word in words if word not in GESTURE_WORDS), len(words)
 
 
 def appearance_score(text):
@@ -5198,8 +6064,10 @@ def appearance_score(text):
 def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_tokens=None, budget=0, narrator=None):
     """``{name: [passage text]}``: for each character up to ``max_passages`` paragraphs that mention it (one of its
     spellings, or the regex given in their place: :func:`character_pattern`), in reading order. Every mention in
-    the book is weighed: the first one; then for half of the passages the ones with the most appearance words
-    (:func:`appearance_score`); then each time the one that adds the most appearance words the picked ones do not
+    the book is weighed: the first one; then for half of the passages the ones that tell the most
+    (:func:`passage_rank`: trait words of the body such as hair or build, then words for what is worn, then all
+    appearance words: :func:`appearance_score`); then each time the one that adds the most such words the picked
+    ones do not
     have yet (:func:`appearance_words`; ties: words that more of its mentions share -- what it wears most --, then
     more appearance words, then earlier), so a lab coat worn all the time is not crowded out by a few paragraphs
     about combat gear; then the others by appearance words and reading order. A mention whose next paragraph describes looks without naming anyone of the list
@@ -5230,33 +6098,34 @@ def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_token
             if narrator not in named[index] and narrator_looks(text):
                 named[index].add(narrator)
     for name in list(patterns) + ([narrator] if narrator is not None and narrator not in patterns else []):
+        # what the narration says the narrator owns ("my coat") tells nothing about another character's looks
+        looks = appearance_words if name == narrator else others_appearance_words
         mentions = []   # (score, index, passage)
         for index, text in enumerate(paragraphs):
             if name not in named[index]:
                 continue
-            passage, score = text, appearance_score(text)
+            passage = text
             if index + 1 < len(paragraphs) and not named[index + 1]:
                 extra = appearance_score(paragraphs[index + 1])
                 if extra:
-                    passage, score = text + ' ' + paragraphs[index + 1], appearance_score(
-                        text + ' ' + paragraphs[index + 1])
-            mentions.append((score, index, passage))
+                    passage = text + ' ' + paragraphs[index + 1]
+            mentions.append((len(looks(passage)), index, passage))
         if not mentions:
             continue
-        rest = [(m, appearance_words(m[2])) for m in mentions[1:]]
+        rest = [(m, looks(m[2])) for m in mentions[1:]]
         shared = {}   # appearance word -> how many of this character's mentions have it
         for _m, words in rest:
             for word in words:
                 shared[word] = shared.get(word, 0) + 1
-        by_score = sorted(rest, key=lambda r: (-r[0][0], r[0][1]))
+        by_score = sorted(rest, key=lambda r: tuple(-n for n in passage_rank(r[1])) + (r[0][1],))
         top = [r for r in by_score[:max(0, (limit + 1) // 2 - 1)] if r[0][0] > 0]
-        order, covered = [mentions[0]] + [m for m, _words in top], appearance_words(mentions[0][2])
+        order, covered = [mentions[0]] + [m for m, _words in top], looks(mentions[0][2])
         for _m, words in top:
             covered |= words
         rest = [r for r in rest if not any(r is t for t in top)]
         while rest:
-            best = max(rest, key=lambda r: (len(r[1] - covered), sum(shared[w] for w in r[1] - covered), r[0][0],
-                                            -r[0][1]))
+            best = max(rest, key=lambda r: passage_rank(r[1] - covered) + (
+                sum(shared[w] for w in r[1] - covered), r[0][0], -r[0][1]))
             if not best[1] - covered:
                 break
             order.append(best[0])
@@ -5457,7 +6326,9 @@ class InteractiveImagesProfiles(_profiles_base()):
             if cleaned['reference'].strip():
                 cleaned['reference'] = migrate_reference_prompt(cleaned['reference'])
         cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
+        cleaned['reference_variant'] = upgrade_old_reference_variant_prompt(cleaned.get('reference_variant', ''))
         cleaned['object_reference'] = upgrade_old_object_reference_prompt(cleaned.get('object_reference', ''))
+        cleaned['object_profile'] = upgrade_old_object_profile_prompt(cleaned.get('object_profile', ''))
         cleaned['art_style'] = upgrade_old_art_style(cleaned.get('art_style', ''))
         return cleaned
 
@@ -5552,6 +6423,34 @@ def glossary_resolver(config):
         return None
 
 
+def attach_previous_descriptions(entries, glossary_path, config=None):
+    """With the Description tracker on (``config``, else the environment), each entry the tracker beside
+    ``glossary_path`` kept earlier descriptions of gets them under :data:`PREVIOUS_DESCRIPTIONS_KEY` (the newest
+    "Max previous descriptions" of them, oldest first, never its current description). ``entries`` are changed in
+    place; returns how many got any."""
+    if not glossary_path or not entries:
+        return 0
+    try:
+        import description_tracking as dt
+    except Exception:
+        return 0
+    settings = dict(config) if hasattr(config, 'keys') else None
+    limit = dt.max_previous(settings)
+    if not dt.tracking_enabled(settings) or limit == 0:
+        return 0
+    tracker = dt.load_tracker(dt.tracker_path_for_glossary(str(glossary_path)))
+    count = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        previous = dt.newest(dt.previous_descriptions(tracker, entry.get('raw_name') or entry.get('translated_name'),
+                                                      entry.get('description') or ''), limit)
+        if previous:
+            entry[PREVIOUS_DESCRIPTIONS_KEY] = previous
+            count += 1
+    return count
+
+
 def load_glossary_entries(output_dir, path=None, owner=None, config=None):
     """The entries of the book's glossary (``path``, else :func:`find_book_glossary`). With the Relations Tracker on
     (``config``, else the owner's config, else the environment) the names its tracker links as one character are
@@ -5567,6 +6466,7 @@ def load_glossary_entries(output_dir, path=None, owner=None, config=None):
         return []
     if config is None and owner is not None:
         config = getattr(owner, 'config', None)
+    attach_previous_descriptions(entries, path, config)
     try:
         return merge_same_character_entries(entries, same_character_tracker(path, config))
     except Exception:

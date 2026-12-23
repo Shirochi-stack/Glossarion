@@ -68,6 +68,7 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/keys/pools", get(get_key_pools))
         .route("/api/keys/pools/export", get(export_key_pools))
         .route("/api/keys/pools/import", post(import_key_pools))
+        .route("/api/keys/pools/transcription/local-entry", post(ensure_local_transcription))
         .route("/api/keys/pools/{id}/toggle", patch(toggle_key_pool))
         .route("/api/keys/pools/{id}/reorder", post(reorder_pool_key))
         .route("/api/keys/pools/{id}/entry", post(add_pool_key))
@@ -109,6 +110,14 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/manga/deps", get(manga_deps_status))
         .route("/api/manga/deps/download", post(manga_deps_download))
         .route("/api/manga/deps/cancel", post(manga_deps_cancel))
+        // Glossary Name Check: what NER needs (status line + Install) and the existing-output review
+        .route("/api/glossary-names/ner", get(ner_status))
+        .route("/api/glossary-names/ner/install", post(ner_install))
+        .route("/api/glossary-names/ner/cancel", post(ner_cancel))
+        .route("/api/glossary-names/review", get(glossary_name_review))
+        .route("/api/glossary-names/apply", post(glossary_name_apply))
+        .route("/api/glossary-names/preview", post(glossary_name_preview))
+        .route("/api/glossary-names/report", get(glossary_name_report))
         // Interactive job answer hook
         .route("/api/jobs/{id}/answer", post(answer_job))
 }
@@ -120,11 +129,42 @@ async fn get_taxonomy(State(st): State<AppState>, headers: HeaderMap) -> Respons
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    let new_levels = glossarion_providers::gemini_levels::all_levels().split_off(glossarion_providers::gemini_levels::LEVELS.len());
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        glossarion_core::taxonomy::json(),
+        taxonomy_with_levels(&new_levels),
     )
         .into_response()
+}
+
+/// The settings taxonomy, with the thinking levels the poll found in Google's table added to the
+/// Gemini Thinking Effort list (`_add_new_thinking_levels`).
+fn taxonomy_with_levels(new_levels: &[String]) -> std::borrow::Cow<'static, str> {
+    fn add(value: &mut Value, new_levels: &[String]) {
+        match value {
+            Value::Object(map) => {
+                if map.get("key").and_then(Value::as_str) == Some("thinking_level") {
+                    if let Some(choices) = map.get_mut("choices").and_then(Value::as_array_mut) {
+                        choices.extend(new_levels.iter().map(|level| {
+                            json!([level, format!("{}{}", level[..1].to_ascii_uppercase(), &level[1..])])
+                        }));
+                    }
+                }
+                map.values_mut().for_each(|child| add(child, new_levels));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|child| add(child, new_levels)),
+            _ => {}
+        }
+    }
+    let text = glossarion_core::taxonomy::json();
+    if new_levels.is_empty() {
+        return text.into();
+    }
+    let Ok(mut taxonomy) = serde_json::from_str::<Value>(text) else {
+        return text.into();
+    };
+    add(&mut taxonomy, new_levels);
+    taxonomy.to_string().into()
 }
 
 async fn reset_category(
@@ -628,14 +668,25 @@ async fn glossary_attach(
             }
             did = true;
         } else if !path_str_bg.is_empty() && Path::new(&path_str_bg).is_file() {
-            added = st_bg
-                .glossary
-                .import_file(&book_id_bg, Path::new(&path_str_bg))
-                .unwrap_or(0);
+            let file = Path::new(&path_str_bg);
             if let Some(ref dir) = out_dir_bg {
-                let _ = st_bg.glossary.export_book_files(&book_id_bg, dir);
-                // The book now holds this file: a run does not load it again until it changes.
-                glossarion_core::glossary_files::remember_loaded_glossary(dir, Path::new(&path_str_bg));
+                // The book's glossary is this file, as in a run (`apply_run_glossary`).
+                let types = glossarion_core::glossary_output::custom_entry_types(&st_bg.config);
+                let items = glossarion_core::glossary::parse_glossary_file_items_typed(file, &types);
+                let loaded = items.and_then(|items| {
+                    let terms: Vec<_> = items.into_iter().map(|(t, _)| t).collect();
+                    st_bg.glossary.load_book_file(&book_id_bg, file, &terms, dir)
+                });
+                match loaded {
+                    Ok(n) => {
+                        added = n;
+                        // A run does not load it again until it changes.
+                        glossarion_core::glossary_files::remember_loaded_glossary(dir, file);
+                    }
+                    Err(e) => tracing::warn!("could not load {}: {e}", file.display()),
+                }
+            } else {
+                added = st_bg.glossary.import_file(&book_id_bg, file).unwrap_or(0);
             }
             // "Load Glossary" for this input: `manual_glossary_map[source] = file` (PySide6
             // `_resolve_glossary_for_env`). `manual_glossary_path` is left alone: it applies to
@@ -807,6 +858,21 @@ async fn get_key_pools(State(st): State<AppState>, headers: HeaderMap) -> Respon
     }
 }
 
+/// Opening the Transcription pool: the free local Whisper entry is added when it has none.
+async fn ensure_local_transcription(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let _guard = st.pool_lock.lock().unwrap();
+    if let Err(e) = glossarion_translator::transcription::ensure_local_entry(&st.config) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    match profiles::list_key_pools(&st.config) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn toggle_key_pool(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -925,6 +991,17 @@ async fn import_key_pools(
     }
 }
 
+/// `key_pool_service.UNTESTABLE_POOLS`: the key test is a chat request.
+fn untestable_pool(pool_id: &str) -> Option<&'static str> {
+    match pool_id {
+        "tts" => Some("Audio / TTS keys need a speech request; the key test sends a chat request, which speech models reject."),
+        "transcription" => Some(
+            "Transcription keys need an audio request; the key test sends a chat request, which transcription models reject.",
+        ),
+        _ => None,
+    }
+}
+
 async fn test_api_key(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -938,6 +1015,9 @@ async fn test_api_key(
         .get("pool_id")
         .and_then(|v| v.as_str())
         .unwrap_or("main");
+    if let Some(reason) = untestable_pool(pool_id) {
+        return Json(json!({ "ok": false, "message": reason, "latency_ms": 0 })).into_response();
+    }
     let index = body
         .get("index")
         .and_then(|v| v.as_u64())
@@ -1003,7 +1083,12 @@ async fn test_api_key(
     };
 
     let probe_res = if !model_id.trim().is_empty() {
-        adapter.complete(probe_req).await.map(|r| {
+        glossarion_providers::forget_sign_in_failures();
+        let answer = match adapter.sign_in(&probe_req, true, None).await {
+            Ok(()) => adapter.complete(probe_req).await,
+            Err(e) => Err(e),
+        };
+        answer.map(|r| {
             format!(
                 "Verified {} (reply: \"{}\")",
                 target_label,
@@ -1238,7 +1323,7 @@ async fn qa_chapters(
         out_chapters.push(json!({
             "id": ch.key,
             "title": ch.title,
-            "status": ch.status,
+            "status": ch.display_status(),
             "qa_failed": qa_failed,
             "qa_ignored": ch.is_qa_ignored(),
             "issue_count": issues.len(),
@@ -1283,6 +1368,8 @@ async fn qa_diff(
         trans_path: String::new(),
         paragraphs: Vec::new(),
         issues: Vec::new(),
+        source_unit_count: 0,
+        target_unit_count: 0,
     });
     Json(diff).into_response()
 }
@@ -1360,22 +1447,13 @@ async fn qa_allow_alias(
         if !aliases.iter().any(|a| a.eq_ignore_ascii_case(alias)) {
             aliases.push(alias.to_string());
         }
-        let updated = glossarion_core::glossary::NewGlossaryTerm {
-            source: existing.source.clone(),
-            translation: existing.translation.clone(),
-            category: existing.category.clone(),
-            gender: existing.gender.clone(),
-            note: existing.note.clone(),
-            aliases,
-            auto_inject: existing.auto_inject,
-            extra: existing.extra.clone(),
-        };
-        if let Err(e) = st.glossary.upsert_or_merge(&target_book, &updated, "", 1.0) {
+        let patch = Map::from_iter([("aliases".to_string(), json!(aliases))]);
+        if let Err(e) = st.glossary.update(existing.id, &patch) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         if target_book == book_id {
             if let Some(dir) = out_dir.as_deref() {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
         }
         crate::record_glossary_history(
@@ -1399,7 +1477,8 @@ pub(crate) fn build_qa_diff(
     folder: &str,
     chapter_key: &str,
 ) -> glossarion_qa::QaDiffData {
-    build_qa_diff_with_opts(st, folder, chapter_key, false)
+    // the SDLXLIFF review: the multiple-headers issue sits on the row holding the extra header
+    build_qa_diff_inner(st, folder, chapter_key, false, true)
 }
 
 /// A .txt or .pdf source: the QA Scanner checks such books in text file mode.
@@ -1413,6 +1492,16 @@ fn build_qa_diff_with_opts(
     folder: &str,
     chapter_key: &str,
     strict_terms: bool,
+) -> glossarion_qa::QaDiffData {
+    build_qa_diff_inner(st, folder, chapter_key, strict_terms, false)
+}
+
+fn build_qa_diff_inner(
+    st: &AppState,
+    folder: &str,
+    chapter_key: &str,
+    strict_terms: bool,
+    review: bool,
 ) -> glossarion_qa::QaDiffData {
     let book = st.db.get_book(folder).ok().flatten();
     let trans_path = resolve_chapter_file(st, folder, chapter_key);
@@ -1460,7 +1549,12 @@ fn build_qa_diff_with_opts(
         file_checks: checks,
         ..Default::default()
     };
-    glossarion_qa::analyze_chapter_diff(
+    let analyze = if review {
+        glossarion_qa::analyze_chapter_review
+    } else {
+        glossarion_qa::analyze_chapter_diff
+    };
+    analyze(
         chapter_key,
         &trans_path
             .map(|p| p.to_string_lossy().into_owned())
@@ -1501,6 +1595,170 @@ async fn epub_validate(
 // ---------------------------------------------------------------------------
 // SDLXLIFF Source -> Output Review Modal
 // ---------------------------------------------------------------------------
+/// The last number in a file name (PySide6's `_chapter_number_from_name`), 0 when it has none.
+fn chapter_number_from_name(name: &str) -> u64 {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    stem.split(|c: char| !c.is_ascii_digit())
+        .filter(|d| !d.is_empty())
+        .last()
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0)
+}
+
+/// PySide6's `nonreset_chapter_display_numbers`: once a positive number has appeared, a lower one
+/// (a file-name sequence restart) becomes the previous number + 1.
+fn nonreset_chapter_display_numbers(raw: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(raw.len());
+    let (mut started, mut previous) = (false, 0u64);
+    for &n in raw {
+        let n = if started && n < previous { previous + 1 } else { n };
+        out.push(n);
+        previous = n;
+        started |= n > 0;
+    }
+    out
+}
+
+/// The chapter list entry of the review, as PySide6's `_sidebar_label_for_piece` writes it:
+/// `[OPF position] Ch.chapter | source units -> output units`.
+fn review_sidebar_label(position: usize, chapter: u64, source_count: usize, target_count: usize) -> String {
+    format!("[{position:03}] Ch.{chapter:03} | {source_count} -> {target_count}")
+}
+
+/// A chapter's output file, resolved like `resolve_chapter_file` (without re-listing the chapters).
+fn chapter_output_path(output_folder: &str, ch: &glossarion_core::progress::ChapterProgress) -> Option<PathBuf> {
+    if !ch.output_file.is_empty() {
+        let joined = Path::new(output_folder).join(&ch.output_file);
+        if joined.is_file() {
+            return Some(joined);
+        }
+        let direct = PathBuf::from(&ch.output_file);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    let fallback = Path::new(output_folder).join(format!("chapter_{:04}.html", ch.spine_index + 1));
+    fallback.is_file().then_some(fallback)
+}
+
+/// (modified time, length) of a file, the cache stamp of its counts.
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+type CountCache = std::sync::Mutex<HashMap<String, ((u128, u64), usize)>>;
+
+/// Unit counts by file (and EPUB entry), kept while the file is unchanged: the review rebuilds the
+/// chapter list after every save, and a book has hundreds of chapters.
+fn review_count_cache() -> &'static CountCache {
+    static CACHE: std::sync::OnceLock<CountCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The review's `source -> output` unit counts of every chapter (PySide6's sidebar counter).
+fn review_sidebar_counts(
+    source_path: &str,
+    output_folder: &str,
+    chapters: &[glossarion_core::progress::ChapterProgress],
+) -> Vec<(usize, usize)> {
+    let cache = review_count_cache();
+    let cached = |key: &str, stamp: (u128, u64)| -> Option<usize> {
+        let map = cache.lock().ok()?;
+        map.get(key).filter(|(s, _)| *s == stamp).map(|(_, n)| *n)
+    };
+    let store = |key: String, stamp: (u128, u64), n: usize| {
+        if let Ok(mut map) = cache.lock() {
+            map.insert(key, (stamp, n));
+        }
+    };
+    let epub = Path::new(source_path);
+    let epub_stamp = if epub.is_file() { file_stamp(epub) } else { None };
+    let mut source_counts: Vec<Option<usize>> = vec![None; chapters.len()];
+    let mut from_epub: Vec<usize> = Vec::new();
+    for (i, ch) in chapters.iter().enumerate() {
+        let direct = Path::new(&ch.source_href);
+        if !ch.source_href.is_empty() && direct.is_file() {
+            if let Some(stamp) = file_stamp(direct) {
+                let key = format!("s|{}", ch.source_href);
+                source_counts[i] = Some(cached(&key, stamp).unwrap_or_else(|| {
+                    let n = std::fs::read_to_string(direct)
+                        .map(|h| glossarion_qa::review_source_unit_count(&h))
+                        .unwrap_or(0);
+                    store(key, stamp, n);
+                    n
+                }));
+            }
+        } else if let Some(stamp) = epub_stamp {
+            let key = format!("e|{source_path}|{}", ch.source_href);
+            match cached(&key, stamp) {
+                Some(n) => source_counts[i] = Some(n),
+                None => from_epub.push(i),
+            }
+        }
+    }
+    if let (Some(stamp), false) = (epub_stamp, from_epub.is_empty()) {
+        let hrefs: Vec<&str> = from_epub.iter().map(|&i| chapters[i].source_href.as_str()).collect();
+        let htmls = glossarion_core::epub::read_epub_chapters_html(epub, &hrefs);
+        for (&i, html) in from_epub.iter().zip(htmls) {
+            let n = html.map(|h| glossarion_qa::review_source_unit_count(&h)).unwrap_or(0);
+            store(format!("e|{source_path}|{}", chapters[i].source_href), stamp, n);
+            source_counts[i] = Some(n);
+        }
+    }
+    chapters
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let target = chapter_output_path(output_folder, ch)
+                .and_then(|p| {
+                    let stamp = file_stamp(&p)?;
+                    let key = format!("t|{}", p.display());
+                    Some(cached(&key, stamp).unwrap_or_else(|| {
+                        let n = std::fs::read_to_string(&p)
+                            .map(|h| glossarion_qa::review_target_unit_count(&h))
+                            .unwrap_or(0);
+                        store(key, stamp, n);
+                        n
+                    }))
+                })
+                .unwrap_or(0);
+            (source_counts[i].unwrap_or(0), target)
+        })
+        .collect()
+}
+
+/// The review label of every chapter: `[OPF position] Ch.chapter |` numbers as PySide6's
+/// `_review_label_from_metadata` computes them (the chapter number from the source file name, else
+/// the output file name, never going back once positive).
+fn review_chapter_numbers(chapters: &[glossarion_core::progress::ChapterProgress]) -> Vec<(usize, u64)> {
+    let raw: Vec<u64> = chapters
+        .iter()
+        .map(|ch| match chapter_number_from_name(&ch.source_href) {
+            0 => chapter_number_from_name(&ch.output_file),
+            n => n,
+        })
+        .collect();
+    let numbers = nonreset_chapter_display_numbers(&raw);
+    chapters
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let position = if ch.spine_index >= 0 { ch.spine_index as usize + 1 } else { i + 1 };
+            (position, numbers[i])
+        })
+        .collect()
+}
+
 fn build_sdlxliff_piece_with_key(
     st: &AppState,
     folder: &str,
@@ -1514,22 +1772,28 @@ fn build_sdlxliff_piece_with_key(
         .and_then(|k| chapters.iter().position(|c| c.key == k))
         .unwrap_or(index);
     let mut pieces = Vec::with_capacity(chapters.len());
+    let counts = review_sidebar_counts(&book.source_path, &book.output_folder, &chapters);
+    let numbers = review_chapter_numbers(&chapters);
     for (idx, ch) in chapters.iter().enumerate() {
+        let (source_count, target_count) = counts[idx];
+        let (position, chapter) = numbers[idx];
         pieces.push(json!({
             "index": idx,
             "label": ch.title,
+            // PySide6's chapter list entry: `[NNN] Ch.N | source units -> output units`
+            "sidebar_label": review_sidebar_label(position, chapter, source_count, target_count),
             "header": ch.title,
             "output_name": Path::new(&ch.output_file)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("chapter_{:04}.html", idx + 1)),
             "progress_key": ch.key,
-            "status_color": if ch.is_qa_ignored() { "pink" } else if ch.qa_failed { "red" } else if ch.status == "completed" { "green" } else { "yellow" },
+            "status_color": if ch.is_qa_ignored() { "pink" } else if ch.qa_failed { "red" } else if ch.is_completed() { "green" } else { "yellow" },
             "red_count": if ch.qa_failed { ch.qa_issues.len() } else { 0 },
             "yellow_count": 0,
             "purple_count": 0,
-            "source_count": 0,
-            "target_count": 0,
+            "source_count": source_count,
+            "target_count": target_count,
             "completed": ch.is_done(),
         }));
     }
@@ -1600,6 +1864,10 @@ fn build_sdlxliff_piece_with_key(
             json!({
                 "row_index": r_idx,
                 "tag_label": format!("¶{}", p.index),
+                // PySide6's per-entry HTML counter (p, p(2), h2(2), text for untagged text)
+                "source_tag_label": p.source_tag_label,
+                "target_tag_label": p.target_tag_label,
+                "untagged": p.untagged,
                 "source": p.source,
                 "target": p.translation,
                 "target_original": p.translation,
@@ -1643,18 +1911,19 @@ fn build_sdlxliff_piece_with_key(
     } else {
         "green"
     };
-    let target_count = diff
-        .paragraphs
-        .iter()
-        .filter(|p| !p.translation.is_empty())
-        .count();
+    let (source_count, target_count) = (diff.source_unit_count, diff.target_unit_count);
+    let sidebar_label = {
+        let (position, chapter) = review_chapter_numbers(&chapters)[active_idx];
+        review_sidebar_label(position, chapter, source_count, target_count)
+    };
     if let Some(entry) = pieces.get_mut(active_idx) {
         entry["status_color"] = json!(status_color);
         entry["red_count"] = json!(red_count);
         entry["yellow_count"] = json!(yellow_count);
         entry["purple_count"] = json!(purple_count);
-        entry["source_count"] = json!(diff.paragraphs.len());
+        entry["source_count"] = json!(source_count);
         entry["target_count"] = json!(target_count);
+        entry["sidebar_label"] = json!(sidebar_label);
     }
     let notepad_text = diff
         .paragraphs
@@ -1675,9 +1944,10 @@ fn build_sdlxliff_piece_with_key(
         "red_count": red_count,
         "yellow_count": yellow_count,
         "purple_count": purple_count,
-        "source_count": diff.paragraphs.len(),
+        "source_count": source_count,
         "target_count": target_count,
-        "completed": active.status == "completed",
+        "sidebar_label": sidebar_label,
+        "completed": active.is_completed(),
         "output_path": diff.trans_path,
         "notepad_html": "",
         "notepad_text": notepad_text,
@@ -2204,6 +2474,108 @@ async fn manga_models_download(
     }
 }
 
+async fn ner_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+async fn ner_install(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::name_check::start_ner_install(&st.paths.data_dir);
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+async fn ner_cancel(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::name_check::cancel_ner_install(&st.paths.data_dir);
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+#[derive(Deserialize)]
+struct NameCheckBookQuery {
+    book_id: String,
+}
+
+/// The last "Check glossary names in existing output…" result of a book (`null`: never checked).
+async fn glossary_name_review(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NameCheckBookQuery>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_review(&q.book_id) {
+        Ok(review) => Json(json!({ "review": review })).into_response(),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GlossaryNameApplyBody {
+    book_id: String,
+    #[serde(default)]
+    items: Vec<Value>,
+}
+
+/// "Apply checked": the checked rows' variants become the glossary names (each file backed up once).
+async fn glossary_name_apply(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GlossaryNameApplyBody>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.apply_glossary_name_fixes(&body.book_id, &body.items) {
+        Ok(done) => Json(done).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GlossaryNamePreviewBody {
+    book_id: String,
+    item: Value,
+}
+
+/// A finding's Preview: `{file, translation: [[before, hit, after]], source: [[...]] | null}`.
+async fn glossary_name_preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GlossaryNamePreviewBody>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_preview(&body.book_id, &body.item) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// The book's glossary_name_check/report.html ("Open report").
+async fn glossary_name_report(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NameCheckBookQuery>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_report(&q.book_id) {
+        Ok(Some(html)) => Json(json!({ "html": html })).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "No glossary name check report for this book yet."),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, &e.to_string()),
+    }
+}
+
 async fn manga_deps_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -2262,11 +2634,9 @@ async fn answer_job(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let answer = body
-        .as_ref()
-        .and_then(|Json(v)| v.get("answer").and_then(|b| b.as_bool()))
-        .unwrap_or(true);
-    match st.jobs.answer_question(&id, answer) {
+    // true / false for the glossary, an object for the questions about videos (null: closed)
+    let answer = body.as_ref().and_then(|Json(v)| v.get("answer").cloned()).unwrap_or(json!(true));
+    match st.jobs.answer_question(&id, answer.clone()) {
         Ok(delivered) => {
             Json(json!({ "ok": true, "delivered": delivered, "answer": answer })).into_response()
         }
@@ -2441,7 +2811,7 @@ async fn glossary_history_restore(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     crate::record_glossary_history(
         &st,
@@ -2486,4 +2856,81 @@ async fn glossary_history_clear(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     Json(build_glossary_history_view(&st, raw_ref, None)).into_response()
+}
+
+#[cfg(test)]
+mod review_list_tests {
+    use super::*;
+
+    fn chapter(spine: i64, source_href: &str, output_file: &str) -> glossarion_core::progress::ChapterProgress {
+        serde_json::from_value(json!({
+            "book_id": "b", "key": spine.to_string(), "spine_index": spine, "title": "t", "subtitle": "",
+            "source_href": source_href, "output_file": output_file, "status": "completed", "model": "",
+            "chunks": 1, "qa_failed": false, "qa_issues": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn chapter_list_counter_matches_pyside6_for_chapter_386() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().to_string_lossy().into_owned();
+        // chapter 386 "请假条": the source <p> came back as <h2> + <p>, with leaked reasoning
+        // outside any tag in between (PySide6 shows "[001] Ch.386 | 2 -> 5")
+        let source = tmp.path().join("chapter386.xhtml");
+        std::fs::write(&source, "<html><body><h2>请假条</h2><p>请假一天，明天恢复正常更新！！！！</p></body></html>").unwrap();
+        std::fs::write(
+            tmp.path().join("response_chapter0386.html"),
+            "<html><body><h2>Leave Note</h2><p>Taking one day off \u{2014} normal updates resume tomorrow!!!!</p>\n\
+             Wait, I must output only the translated text.\n<h2>Leave Note</h2><p>Taking one day off, normal updates resume tomorrow!!!!</p></body></html>",
+        )
+        .unwrap();
+        let source2 = tmp.path().join("chapter387.xhtml");
+        std::fs::write(&source2, "<p>一</p><p>二</p><p>三</p>").unwrap();
+        std::fs::write(tmp.path().join("response_chapter0387.html"), "<p>One</p><p>Two</p><p>Three</p>").unwrap();
+        let chapters = vec![
+            chapter(0, &source.to_string_lossy(), "response_chapter0386.html"),
+            chapter(1, &source2.to_string_lossy(), "response_chapter0387.html"),
+        ];
+        let counts = review_sidebar_counts("", &out, &chapters);
+        assert_eq!(counts, vec![(2, 5), (3, 3)]);
+        // a second call is served from the cache and gives the same numbers
+        assert_eq!(review_sidebar_counts("", &out, &chapters), counts);
+        let numbers = review_chapter_numbers(&chapters);
+        assert_eq!(numbers, vec![(1, 386), (2, 387)]);
+        let labels: Vec<String> =
+            numbers.iter().zip(&counts).map(|(&(pos, ch), &(s, t))| review_sidebar_label(pos, ch, s, t)).collect();
+        assert_eq!(labels, vec!["[001] Ch.386 | 2 -> 5", "[002] Ch.387 | 3 -> 3"]);
+        // the output changes: the count follows the file
+        std::fs::write(tmp.path().join("response_chapter0387.html"), "<p>One</p><p>Two</p>").unwrap();
+        assert_eq!(review_sidebar_counts("", &out, &chapters)[1], (3, 2));
+    }
+
+    #[test]
+    fn a_new_thinking_level_joins_the_effort_list() {
+        let choices = |text: &str| {
+            let tax: Value = serde_json::from_str(text).unwrap();
+            fn find(value: &Value) -> Option<Value> {
+                if value["key"] == "thinking_level" {
+                    return Some(value["choices"].clone());
+                }
+                match value {
+                    Value::Object(map) => map.values().find_map(find),
+                    Value::Array(items) => items.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            find(&tax).unwrap().as_array().unwrap().iter().map(|c| c[0].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(choices(&taxonomy_with_levels(&[])), glossarion_providers::gemini_levels::LEVELS);
+        assert_eq!(choices(&taxonomy_with_levels(&["ultra".into()])).last().unwrap(), "ultra");
+    }
+    #[test]
+    fn chapter_numbers_never_go_back_once_positive() {
+        assert_eq!(nonreset_chapter_display_numbers(&[0, 0, 1, 2, 1, 2, 10]), vec![0, 0, 1, 2, 3, 4, 10]);
+        assert_eq!(chapter_number_from_name("OEBPS/Text/Section0012_v2.xhtml"), 2);
+        assert_eq!(chapter_number_from_name("cover.xhtml"), 0);
+        let chapters = vec![chapter(4, "cover.xhtml", "response_cover.html"), chapter(-1, "x/ch7.html", "")];
+        assert_eq!(review_chapter_numbers(&chapters), vec![(5, 0), (2, 7)]);
+    }
 }

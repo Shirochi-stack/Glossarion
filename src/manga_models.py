@@ -70,6 +70,9 @@ __all__ = [
     "KIND_DETECTOR",
     "KIND_INPAINTER",
     "KIND_OCR",
+    "KIND_SUBTITLE_OCR",
+    "SUBTITLE_OCR_DETECTOR",
+    "subtitle_ocr_spec",
     "RAPIDOCR_MODELS",
     "rapidocr_model_sets",
     "rapidocr_model_keys",
@@ -148,6 +151,8 @@ KIND_OCR = "ocr"
 #: The English named-entity model the glossary name check (glossary_name_check / ner_names) runs on
 #: translated chapters; not a manga model, so the manga screens (which list per kind) never show it.
 KIND_NER = "ner"
+#: The recognizers and the detector that read picture subtitles (subtitle_ocr); not manga models either.
+KIND_SUBTITLE_OCR = "subtitle_ocr"
 
 HF_ENDPOINT_DEFAULT = "https://huggingface.co"
 USER_AGENT = "Glossarion"
@@ -597,6 +602,90 @@ _SPECS = (
         local_name="ner/bert-base-NER/config.json",
     ),
 )
+
+# Picture subtitles (subtitle_ocr): the models of the owner's ocrrr project (ocrrr-models/registry.rs).
+_MONKT = ("monkt/paddleocr-onnx", "7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65")
+_OPTICSWOLF = ("opticsWolf/rapidocr-ppocrv5-onnx", "d19f569c677b3b883276a901a2cefe1aaf0e36a6")
+_QOTA = ("atonlee/Qota-OCR", "b3e644a61b307b55d82839016576cbee03670d58")
+_JAPAN_V4 = ("cycloneboy/japan_PP-OCRv4_rec_infer", "8b74c9c49566cda5dee25c719bb85890363f1d49")
+#: (video_ocr_model value, title, repo, recognizer (file, sha256, size), characters (file, sha256, size))
+_SUBTITLE_OCR_ROWS = (
+    ("qota", "Qota-OCR: Korean + Chinese/Japanese/English", _QOTA,
+     ("onnx/model.onnx", "27ccd15d20a753652273a49e36b75530477687738dd503edce5f4e2b819a4d36", 26743431),
+     ("preprocessor_config.json", "fffcd60e1d556f2529efeb026797bbea269951c0f633812852c2aa33aa42e460", 333099)),
+    ("ppocrv5-korean", "PP-OCRv5 Korean", _MONKT,
+     ("languages/korean/rec.onnx", "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa", 13401252),
+     ("languages/korean/dict.txt", "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7", 47451)),
+    ("ppocrv5-chinese", "PP-OCRv5 Chinese + Japanese + English", _MONKT,
+     ("languages/chinese/rec.onnx", "26fa4f47060f58e25962b9af6beaee05c8182b90e026c4ecc6db165d9dfdc38a", 84468836),
+     ("languages/chinese/dict.txt", "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b", 74012)),
+    ("ppocrv5-chinese-mobile", "PP-OCRv5 mobile Chinese + Japanese + English", _OPTICSWOLF,
+     ("ppocrv5_rec_infer.onnx", "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092", 16534782),
+     ("ppocrv5_dict.txt", "1ea29636956177e400af712d9782e7693f3fb25f98617bed10479d2965a836fd", 92395)),
+    ("ppocrv4-japan", "PP-OCRv4 Japanese", _JAPAN_V4,
+     ("model.onnx", "bb0f23444c059d27a615c1a426414240bbd02d3658900d0455e007dc47d3e4a4", 9735983),
+     ("japan_dict.txt", "2a0842e81ef31d6a99d811a36fc12c33e37aa9406667ef1bd9b468f9108a66bf", 21731)),
+    ("ppocrv5-english", "PP-OCRv5 English", _MONKT,
+     ("languages/english/rec.onnx", "4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7", 7830888),
+     ("languages/english/dict.txt", "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6", 1416)),
+    ("ppocrv5-latin", "PP-OCRv5 Latin: French, German, Spanish...", _MONKT,
+     ("languages/latin/rec.onnx", "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409", 7862832),
+     ("languages/latin/dict.txt", "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff", 1634)),
+    ("ppocrv5-cyrillic", "PP-OCRv5 Cyrillic: Russian, Ukrainian...", _MONKT,
+     ("languages/eslav/rec.onnx", "dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee", 7870092),
+     ("languages/eslav/dict.txt", "3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb", 1663)),
+    ("ppocrv5-arabic", "PP-OCRv5 Arabic", _MONKT,
+     ("languages/arabic/rec.onnx", "7982d371612785238fd99080cff36354deaec84fdc6ff7da9c82af4243fa0c9a", 8978664),
+     ("languages/arabic/dict.txt", "637c27c88512c22089bef927b34ada08f748dc132ac70facd68d8202384c2726", 405)),
+    ("ppocrv5-greek", "PP-OCRv5 Greek", _MONKT,
+     ("languages/greek/rec.onnx", "13373f736dbb229e96945fc41c2573403d91503b0775c7b7294839e0c5f3a7a3", 7791200),
+     ("languages/greek/dict.txt", "31defc62c0c3ad3674a82da6192226a2ba98ef4ff014a7045cb88d59f9c3de31", 1103)),
+    ("ppocrv5-thai", "PP-OCRv5 Thai", _MONKT,
+     ("languages/thai/rec.onnx", "2b6e56b1872200349e227574c25aeb0e0f9af9b8356e9ff5f75ac543a535669a", 7873480),
+     ("languages/thai/dict.txt", "57f5406f94bb6688fb7077f7be65f08bbd71cecf48c01ea26c522cb5c4836b7a", 1767)),
+    ("ppocrv5-devanagari", "PP-OCRv5 Devanagari: Hindi, Marathi...", _MONKT,
+     ("languages/hindi/rec.onnx", "43df175fa3c877fbf7bcc4e5bd1e203e24ec450cd3ea96c9e802c86e39a4d4cf", 8980224),
+     ("languages/hindi/dict.txt", "b5f1be6d8bbff1a19fb96c5d4ca96a423380234bb7d2ce0e07b5838adb4d18ea", 508)),
+    ("ppocrv5-tamil", "PP-OCRv5 Tamil", _MONKT,
+     ("languages/tamil/rec.onnx", "fba9a00af746c8f3ef4f091cf966880222cd7245a60f6a953670593630c0ca4f", 8970084),
+     ("languages/tamil/dict.txt", "e93e694814afd9ff1e918b6f4bb4267fb4c65a9344ee5d7464f9135b90c0a270", 352)),
+    ("ppocrv5-telugu", "PP-OCRv5 Telugu", _MONKT,
+     ("languages/telugu/rec.onnx", "669946d9ad4de93e8d1b13f7e72c59cc2cc2de91bb24e22aad7503a6cc5757ee", 8976064),
+     ("languages/telugu/dict.txt", "ee9946a60d7701977474e89883694a4ca20eaa3868a23334bf7940dcd008f0f9", 429)),
+)
+#: The text detector they share: PP-OCRv5's small one. ocrrr's default is the 88 MB server detector, which is made for
+#: whole pages; on subtitle pictures the small one reads better and faster.
+SUBTITLE_OCR_DETECTOR = "subocr_detector"
+
+
+def _subtitle_ocr_specs():
+    def spec(key, title, repo, file, local_name, selector, companions=()):
+        return ModelSpec(key=key, kind=KIND_SUBTITLE_OCR, title=title, repo_id=repo[0], revision=repo[1],
+                         filename=file[0], sha256=file[1], size=file[2], cache_env="ONNX_CACHE_DIR",
+                         selector=selector, local_name=local_name, companions=companions,
+                         description="Reads picture subtitles (Settings > Subtitles).")
+
+    out = [spec(SUBTITLE_OCR_DETECTOR, "PP-OCRv5 text detector for subtitles", _OPTICSWOLF,
+                ("ppocrv5_det_infer.onnx", "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d", 4826518),
+                "subtitle_ocr/ppocrv5_mobile_det.onnx", "detector")]
+    for value, title, repo, model, characters in _SUBTITLE_OCR_ROWS:
+        folder = "rapidocr/Qota-OCR" if value == "qota" else f"subtitle_ocr/{value}"
+        name = "model.onnx" if value == "qota" else "rec.onnx"
+        text = characters[0] if value == "qota" else "dict.txt"
+        out.append(spec(f"subocr_{value}", title, repo, model, f"{folder}/{name}", value,
+                        (f"subocr_{value}_characters",)))
+        out.append(spec(f"subocr_{value}_characters", f"{title} · characters", repo, characters, f"{folder}/{text}",
+                        value))
+    return tuple(out)
+
+
+_SPECS += _subtitle_ocr_specs()
+
+
+def subtitle_ocr_spec(value: str) -> Optional[ModelSpec]:
+    """The recognizer a ``video_ocr_model`` value names (``ppocrv5-korean``), or None."""
+    return REGISTRY.get(f"subocr_{value}") if value != "detector" else None
+
 
 REGISTRY: Dict[str, ModelSpec] = {spec.key: spec for spec in _SPECS}
 _COMPANION_KEYS = frozenset(key for spec in _SPECS for key in spec.companions)

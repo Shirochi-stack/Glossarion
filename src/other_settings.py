@@ -239,7 +239,7 @@ def setup_other_settings_methods(gui_instance):
         '_create_prompt_management_section', '_create_processing_options_section',
         '_create_image_translation_section', '_create_anti_duplicate_section',
         '_create_payload_cleanup_section', '_create_custom_api_endpoints_section', '_create_debug_controls_section',
-        '_create_tts_reasoning_section',
+        '_create_tts_reasoning_section', '_create_subtitles_section',
         '_auto_update_payload_summary',
         '_create_output_settings_section', '_create_danger_zone_section',
         # Helper methods
@@ -437,7 +437,8 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
 
 
 def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, select_buttons=False, note=None,
-                           search=None, kinds=None, groups=None, group_texts=("All", "None")):
+                           search=None, kinds=None, groups=None, group_texts=("All", "None"), sorts=None,
+                           sort_tooltip=None):
     """The checkbox dialog of :func:`open_glossary_entry_types_dialog` (also Interactive Images' Pick characters):
     ``prompt``, one styled checkbox per ``(value, label)`` or ``(value, label, tooltip)`` of ``items`` (ticked when
     the value is in ``checked``), optionally Select all / Select none, and Save / Cancel. ``note``: a grey line under
@@ -446,7 +447,12 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     ``groups``: ``{value: group}`` ('' = none), shown after each label in brackets ("Mira (Female)"; the search
     still matches the label alone), adds one more dropdown after it: ``group_texts[0]``, each group with its count
     (the most used first), then ``group_texts[1]`` for the values without one (Pick characters: genders).
-    With any of them, only the boxes that match all stay shown, and Select all / Select none change only those. Not shown:
+    With any of them, only the boxes that match all stay shown, and Select all / Select none change only those.
+    ``sorts``: the names of the list's orders, a last dropdown (Pick characters: Most frequent / Glossary order) with
+    a grey note after it (``dlg.sort_note``, hidden until given a text); ``dlg.set_order(index, values)`` gives the
+    order of sort ``index`` (until then, and for an index never given one, ``items`` order) and
+    ``dlg.set_badges({value: text})`` puts " · text" after a box's label. A new order moves the boxes and keeps
+    their ticks. Not shown:
     ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order, hidden ones included),
     else None. ``dlg.checkboxes`` maps each value to its checkbox."""
     from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget,
@@ -459,8 +465,8 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     prompt_label = QLabel(prompt)
     prompt_label.setWordWrap(True)
     dlg_layout.addWidget(prompt_label)
-    dlg.search = dlg.kind_combo = dlg.group_combo = None
-    if search or kinds or groups:
+    dlg.search = dlg.kind_combo = dlg.group_combo = dlg.sort_combo = dlg.sort_note = None
+    if search or kinds or groups or sorts:
         filter_row = QHBoxLayout()
         if search:
             dlg.search = QLineEdit()
@@ -495,6 +501,21 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
                 dlg.group_combo.addItem(f"{group_texts[1]} ({missing})", '')
             style_combo(dlg.group_combo)
             filter_row.addWidget(dlg.group_combo)
+        if sorts:
+            from qt_widget_helpers import style_combo
+            dlg.sort_combo = QComboBox()
+            for text in sorts:
+                dlg.sort_combo.addItem(str(text))
+            if sort_tooltip:
+                dlg.sort_combo.setToolTip(sort_tooltip)
+            style_combo(dlg.sort_combo)
+            filter_row.addWidget(dlg.sort_combo)
+            dlg.sort_note = QLabel("")
+            dlg.sort_note.setStyleSheet("color: gray; font-size: 9pt;")
+            dlg.sort_note.hide()
+            filter_row.addWidget(dlg.sort_note)
+            if dlg.search is not None:
+                dlg.search.setMinimumWidth(130)   # the note must not squeeze the search to "Search n…"
         dlg_layout.addLayout(filter_row)
 
     scroll = QScrollArea()
@@ -504,11 +525,13 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     ticked = set(checked or ())
     dlg.checkboxes = {}
     labels = {}
+    texts = {}   # each box's own text (the badge goes after it)
     for item in items:
         value, label = item[0], item[1]
         labels[value] = str(label).casefold()
         group = (groups or {}).get(value) or ''
-        cb = self._create_styled_checkbox(f"{label} ({group})" if group else label)
+        texts[value] = f"{label} ({group})" if group else label
+        cb = self._create_styled_checkbox(texts[value])
         cb.setChecked(value in ticked)
         if len(item) > 2 and item[2]:
             cb.setToolTip(item[2])
@@ -541,6 +564,40 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
             dlg.kind_combo.currentIndexChanged.connect(_filter)
         if dlg.group_combo is not None:
             dlg.group_combo.currentIndexChanged.connect(_filter)
+    if dlg.sort_combo is not None:
+        orders = {}
+        first_box = 1 if scroll_layout.count() > len(dlg.checkboxes) + 1 else 0   # after "No matches"
+
+        def _apply_order(*_args):
+            order = orders.get(dlg.sort_combo.currentIndex()) or list(dlg.checkboxes)
+            boxes = [dlg.checkboxes[value] for value in order if value in dlg.checkboxes]
+            listed = {id(cb) for cb in boxes}
+            boxes += [cb for cb in dlg.checkboxes.values() if id(cb) not in listed]
+            current = [scroll_layout.itemAt(first_box + i).widget() for i in range(len(boxes))]
+            if current == boxes:
+                return
+            scroll_widget.setUpdatesEnabled(False)
+            try:
+                for cb in boxes:
+                    scroll_layout.removeWidget(cb)
+                for i, cb in enumerate(boxes):
+                    scroll_layout.insertWidget(first_box + i, cb)
+            finally:
+                scroll_widget.setUpdatesEnabled(True)
+
+        def _set_order(index, values):
+            orders[int(index)] = list(values or ())
+            if dlg.sort_combo.currentIndex() == int(index):
+                _apply_order()
+
+        def _set_badges(badges):
+            for value, cb in dlg.checkboxes.items():
+                badge = (badges or {}).get(value)
+                cb.setText(f"{texts[value]} · {badge}" if badge not in (None, '') else texts[value])
+
+        dlg.set_order = _set_order
+        dlg.set_badges = _set_badges
+        dlg.sort_combo.currentIndexChanged.connect(_apply_order)
     if note:
         note_label = QLabel(note)
         note_label.setWordWrap(True)
@@ -789,7 +846,7 @@ def _glossary_name_toggle_row(self, var_name, config_key, default, text, tooltip
     """One of the glossary name check's toggles, shared by Other Settings and the QA Scanner settings:
     each dialog builds a row; a change in one moves every other open row of the same setting (saved
     by either dialog's save_config). ``on_change(checked)`` runs for this row's own value (the QA
-    scanner's label follows "Use NER"); ``enabled=False`` shows it unchecked and greyed out."""
+    scanner's plural / tense rows); ``enabled=False`` shows it unchecked and greyed out."""
     from PySide6.QtWidgets import QHBoxLayout, QWidget
 
     if not hasattr(self, var_name):
@@ -934,27 +991,90 @@ def glossary_name_inflection_types_row(self, dialog_parent):
     return row
 
 
-def glossary_name_ner_row(self, on_change=None):
-    """"Use Named Entity Recognition model (NER)" (``glossary_name_check_use_ner_var``, default on);
-    greyed out with the reason in builds without ONNX Runtime."""
+def glossary_name_ner_status_label(self):
+    """The NER status beside a glossary name check toggle (Other Settings and the QA Scanner settings):
+    "NER installed" / "NER model not installed" / "NER not installed: ONNX Runtime missing" / "NER not
+    available in this build" (``glossary_name_check.NER_STATUS_TEXTS``, the same in Flet and the Rust app).
+    Every open label follows an install (``refresh_glossary_name_ner_status``)."""
+    from PySide6.QtWidgets import QLabel
+
+    label = QLabel()
+    label.setObjectName("glossary_name_ner_status")
+    labels = getattr(self, '_glossary_name_ner_status_labels', None)
+    if labels is None:
+        labels = self._glossary_name_ner_status_labels = []
+    labels.append(label)
+    refresh_glossary_name_ner_status(self)
+    return label
+
+
+def refresh_glossary_name_ner_status(self, state=None):
+    """Show ``state`` (None: ``ner_status()`` now) in every open NER status label."""
+    import glossary_name_check as name_check
+
+    state = state or name_check.ner_status()
+    ready = state == name_check.NER_READY
+    color = "#4caf50" if ready else ("#9e9e9e" if state == name_check.NER_UNSUPPORTED else "#e0a030")
+    text = ("✓ " if ready else "⚠ ") + name_check.NER_STATUS_TEXTS[state]
+    tooltip = ("The named-entity model (NER) finds the names in the translation." if ready else
+               "Without NER no names are checked." + (
+                   " Turning the check on offers the install (PyTorch is not needed)."
+                   if name_check.ner_needs_install(state) else ""))
+    for label in list(getattr(self, '_glossary_name_ner_status_labels', None) or ()):
+        try:
+            label.setText(text)
+            label.setStyleSheet(f"color: {color}; font-size: 9pt;")
+            label.setToolTip(tooltip)
+        except RuntimeError:  # its dialog was closed and deleted
+            self._glossary_name_ner_status_labels.remove(label)
+    return state
+
+
+def _ask_glossary_name_ner_install(parent, title, text):
+    """Install / Not now (a function of its own so tests answer it)."""
+    from PySide6.QtWidgets import QMessageBox
+    import glossary_name_check as name_check
+
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setIcon(QMessageBox.Question)
+    box.setText(text)
+    install = box.addButton(name_check.NER_INSTALL_BUTTON, QMessageBox.AcceptRole)
+    box.addButton(name_check.NER_INSTALL_LATER, QMessageBox.RejectRole)
+    box.exec()
+    return box.clickedButton() is install
+
+
+def offer_glossary_name_ner_install(self, parent):
+    """A glossary name check toggle was turned on: when NER is missing, ask (what it downloads; PyTorch is not
+    needed) and install it with progress and Cancel (``glossary_name_check.install_ner``: ONNX Runtime through
+    the Packages system when this build lacks it, then the model). The toggle stays on either way. Returns
+    True when NER is ready afterwards (or a restart finishes it), False when not, None when nothing was asked."""
+    from PySide6.QtWidgets import QMessageBox
+    import glossary_name_check as name_check
+
+    state = name_check.ner_status()
+    if not name_check.ner_needs_install(state):
+        return None
+    title, text = name_check.ner_install_question(state)
+    if not _ask_glossary_name_ner_install(parent, title, text):
+        return False
+
+    def work(progress_state, cancelled):
+        return name_check.install_ner(
+            progress=lambda line, percent: progress_state.update(text=line, value=percent, maximum=100),
+            cancel=cancelled)
+
+    from qt_widget_helpers import run_with_progress
     try:
-        import ner_names
-        ner_supported = ner_names.runtime_available()
-        ner_unsupported_reason = ner_names.UNSUPPORTED_REASON
-    except ImportError:
-        ner_supported, ner_unsupported_reason = False, "Not supported in this build"
-    if ner_supported:
-        return _glossary_name_toggle_row(
-            self, 'glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True,
-            "Use Named Entity Recognition model (NER)",
-            "Finds the names in each translated chapter with an English named-entity model\n"
-            "(person / place / organization; 104 MB, downloaded on first use).\n"
-            "Off: a capitalization heuristic finds them instead.", on_change=on_change)
-    return _glossary_name_toggle_row(
-        self, 'glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True,
-        f"Use Named Entity Recognition model (NER) — {ner_unsupported_reason}",
-        "This build has no ONNX Runtime (the NoCuda / Heavy builds and Glossarion Mobile have it).\n"
-        "The glossary name check uses its capitalization heuristic here.", enabled=False, on_change=on_change)
+        result = run_with_progress(parent, title, work, text="Installing NER…", thread_name="NerInstall")
+    except Exception as e:
+        result = None
+        QMessageBox.warning(parent, title, f"NER could not be installed:\n{e}")
+    refresh_glossary_name_ner_status(self)
+    if result and result.get("restart"):
+        QMessageBox.information(parent, title, name_check.NER_RESTART_NOTE)
+    return bool(result)
 
 
 def _glossary_name_workers_text(value):
@@ -998,8 +1118,8 @@ def glossary_name_workers_row(self):
         "checks them all; the cores are shared out between the checks (at most 4 each).<br>"
         "<b>Auto</b> (default): the QA Scanner's <i>Maximum parallel workers</i> ÷ 4 (2 with 8 "
         "workers, 4 with 16 or All cores).<br>"
-        "More is faster until the CPU is busy. The capitalization heuristic checks one chapter at a "
-        "time, and the check after each translated chapter is not affected.")
+        "More is faster until the CPU is busy. The check after each translated chapter is not "
+        "affected.")
     try:
         current_name_check_workers = max(0, min(name_check.max_chapter_workers(), int(
             getattr(self, 'glossary_name_check_workers_var', self.config.get('glossary_name_check_workers', 0)))))
@@ -2026,6 +2146,7 @@ def open_other_settings(self, *args, show=True):
         ("image_translation", lambda: self._create_image_translation_section(container)),
         ("anti_duplicate", lambda: self._create_anti_duplicate_section(container)),
         ("tts_reasoning", lambda: self._create_tts_reasoning_section(container)),
+        ("subtitles", lambda: self._create_subtitles_section(container)),
         ("payloads", lambda: self._create_payload_cleanup_section(container)),
         ("custom_api_endpoints", lambda: self._create_custom_api_endpoints_section(container)),
         ("debug_controls", lambda: self._create_debug_controls_section(container)),
@@ -4572,7 +4693,46 @@ def _create_response_handling_section(self, parent):
     btn_row_h.addWidget(btn_multi_key)
     btn_row_h.addStretch()
     section_v.addWidget(btn_row)
-    
+
+    # Separator
+    sep_async = QFrame()
+    sep_async.setFrameShape(QFrame.HLine)
+    sep_async.setFrameShadow(QFrame.Sunken)
+    section_v.addWidget(sep_async)
+
+    # Async Translator (provider batch API); it used to sit in the main window's bottom toolbar
+    async_title = QLabel("📦 Async Translator (Batch API)")
+    async_title.setStyleSheet("font-weight: bold; font-size: 11pt;")
+    section_v.addWidget(async_title)
+
+    async_desc = QLabel("Send the selected book through the provider's batch API (about 50% off); results arrive later.")
+    async_desc.setStyleSheet("color: gray; font-size: 10pt;")
+    async_desc.setContentsMargins(20, 0, 0, 5)
+    section_v.addWidget(async_desc)
+
+    async_row = QWidget()
+    async_row_h = QHBoxLayout(async_row)
+    async_row_h.setContentsMargins(20, 5, 0, 10)
+    self.async_translator_btn = QPushButton("📦 Async Translator")
+    self.async_translator_btn.setMinimumWidth(160)
+    self.async_translator_btn.setMaximumWidth(200)
+    self.async_translator_btn.setMinimumHeight(28)
+    self.async_translator_btn.setStyleSheet(
+        "QPushButton { "
+        "  background-color: #28a745; "
+        "  color: white; "
+        "  padding: 5px 12px; "
+        "  font-size: 10pt; "
+        "  font-weight: bold; "
+        "  border-radius: 3px; "
+        "} "
+        "QPushButton:hover { background-color: #218838; }"
+    )
+    self.async_translator_btn.clicked.connect(lambda: self.open_async_processing())
+    async_row_h.addWidget(self.async_translator_btn)
+    async_row_h.addStretch()
+    section_v.addWidget(async_row)
+
     # Separator
     sep5 = QFrame()
     sep5.setFrameShape(QFrame.HLine)
@@ -9388,14 +9548,15 @@ def _create_processing_options_section(self, parent):
     if not hasattr(self, 'glossary_name_check_var'):
         self.glossary_name_check_var = bool(self.config.get('glossary_name_check', False))
     if not hasattr(self, 'glossary_name_check_mode_var'):
-        self.glossary_name_check_mode_var = str(self.config.get('glossary_name_check_mode', 'auto'))
-    name_check_cb = self._create_styled_checkbox("Glossary Name Check After Translation (Experimental)")
+        self.glossary_name_check_mode_var = str(self.config.get('glossary_name_check_mode', 'review'))
+    import glossary_name_check as name_check
+    name_check_cb = self._create_styled_checkbox(name_check.TRANSLATION_TOGGLE_LABEL)
     try:
         name_check_cb.setChecked(bool(self.glossary_name_check_var))
     except Exception:
         pass
     name_check_cb.setToolTip(
-        "<b>Glossary Name Check After Translation (Experimental)</b><br><br>"
+        "<b>Glossary Name Check with NER After Translation (Experimental)</b><br><br>"
         "After each chapter is saved, every glossary name found in the source chapter is "
         "looked up in the translation. When it is missing, the translation is searched for "
         "a close spelling the model used instead (e.g. <i>Walter Argent</i> for glossary "
@@ -9407,17 +9568,28 @@ def _create_processing_options_section(self, parent):
         "Every finding is also listed in <i>glossary_name_check/report.html</i> in the book's output "
         "folder (fixed / to review, with context); the end of the run logs its path.<br><br>"
         "Uses the entry types set here for Emergency Glossary Compliance (it works without turning "
-        "that on) and its own minimum raw entry length (default 2; 0 = every length)."
+        "that on) and its own minimum raw entry length (default 2; 0 = every length).<br><br>"
+        + name_check.NER_TOGGLE_NOTE
     )
+    name_check_toggle_row = QWidget()
+    name_check_toggle_layout = QHBoxLayout(name_check_toggle_row)
+    name_check_toggle_layout.setContentsMargins(0, 0, 0, 0)
+    name_check_toggle_layout.setSpacing(10)
+    name_check_toggle_layout.addWidget(name_check_cb)
+    name_check_toggle_layout.addWidget(glossary_name_ner_status_label(self))
+    name_check_toggle_layout.addStretch()
     name_check_row = QWidget()
     name_check_row_layout = QHBoxLayout(name_check_row)
     name_check_row_layout.setContentsMargins(20, 0, 0, 0)
     name_check_row_layout.setSpacing(8)
     name_check_mode_combo = QComboBox()
-    name_check_mode_combo.addItems(["Auto-fix", "Review first"])
-    name_check_mode_combo.setFixedWidth(140)
+    # Review first (the default) lists findings; Auto-fix replaces close spellings (owner 2026-12-21)
+    name_check_modes = [name_check.MODE_REVIEW, name_check.MODE_AUTO]
+    name_check_mode_combo.addItems([name_check.MODE_LABELS[m] for m in name_check_modes])
+    name_check_mode_combo.setMinimumWidth(320)
+    name_check_mode_combo.setToolTip(name_check.MODE_TOOLTIP)
     name_check_mode_combo.setCurrentIndex(
-        1 if str(self.glossary_name_check_mode_var).lower() == 'review' else 0)
+        name_check_modes.index(name_check.mode_of(self.glossary_name_check_mode_var)))
     self._disable_combobox_mousewheel(name_check_mode_combo)
     name_check_row_layout.addWidget(name_check_mode_combo)
     name_check_row_layout.addStretch()
@@ -9461,10 +9633,8 @@ def _create_processing_options_section(self, parent):
     # "Names keep their numbers" (shared with the QA Scanner settings' name check)
     name_check_numbers_row = glossary_name_numbers_row(self)
 
-    # NER: an English named-entity model finds the names in the translation (ONNX Runtime builds:
-    # Heavy / NoCuda / mobile); without it the capitalization heuristic does. Plural / tense exclusion:
-    # a name in another plural / verb form is the same name. All shared with the QA Scanner settings.
-    name_check_ner_row = glossary_name_ner_row(self)
+    # NER (an English named-entity model) finds the names; its status sits beside the toggle. Plural / tense
+    # exclusion: a name in another plural / verb form is the same name. All shared with the QA Scanner settings.
     name_check_plural_row = glossary_name_plural_row(self)
     name_check_tense_row = glossary_name_tense_row(self)
     name_check_inflection_types_row = glossary_name_inflection_types_row(
@@ -9492,15 +9662,20 @@ def _create_processing_options_section(self, parent):
             name_check_plural_row.setVisible(checked)
             name_check_tense_row.setVisible(checked)
             name_check_inflection_types_row.setVisible(checked)
-            name_check_ner_row.setVisible(checked)
             name_check_desc.setVisible(checked)
             _refresh_glossary_scope_rows()
         except Exception:
             pass
     name_check_cb.toggled.connect(_on_name_check_toggle)
 
+    def _offer_ner_install(checked):
+        # turned on without NER: offer the install (ONNX Runtime + the model; never PyTorch)
+        if checked:
+            offer_glossary_name_ner_install(self, name_check_cb.window())
+    name_check_cb.clicked.connect(_offer_ner_install)
+
     def _on_name_check_mode_change(index):
-        self.glossary_name_check_mode_var = 'review' if index == 1 else 'auto'
+        self.glossary_name_check_mode_var = name_check_modes[index]
     name_check_mode_combo.currentIndexChanged.connect(_on_name_check_mode_change)
 
     # Separators around the glossary section (Emergency Glossary Compliance + Glossary Name Check)
@@ -9521,7 +9696,7 @@ def _create_processing_options_section(self, parent):
     left_v.addWidget(glossary_compliance_desc)
     left_v.addWidget(glossary_min_chars_row)
     left_v.addWidget(glossary_min_chars_desc)
-    left_v.addWidget(name_check_cb)
+    left_v.addWidget(name_check_toggle_row)
     left_v.addWidget(name_check_row)
     left_v.addWidget(name_check_min_chars_row)
     left_v.addWidget(name_check_autofix_level_row)
@@ -9530,7 +9705,6 @@ def _create_processing_options_section(self, parent):
     left_v.addWidget(name_check_plural_row)
     left_v.addWidget(name_check_tense_row)
     left_v.addWidget(name_check_inflection_types_row)
-    left_v.addWidget(name_check_ner_row)
     left_v.addWidget(name_check_desc)
     left_v.addWidget(glossary_compliance_row)
     left_v.addWidget(sep_glossary_bottom)
@@ -9548,7 +9722,6 @@ def _create_processing_options_section(self, parent):
     name_check_plural_row.setVisible(name_check_cb.isChecked())
     name_check_tense_row.setVisible(name_check_cb.isChecked())
     name_check_inflection_types_row.setVisible(name_check_cb.isChecked())
-    name_check_ner_row.setVisible(name_check_cb.isChecked())
     name_check_desc.setVisible(name_check_cb.isChecked())
     
     # Enable Decimal Chapter Detection
@@ -13445,6 +13618,25 @@ def _create_image_translation_section(self, parent):
     btn_gtool_scan_desc.setStyleSheet("color: gray; font-size: 9pt;")
     btn_gtool_scan_desc.setContentsMargins(0, 0, 0, 5)
     right_v.addWidget(btn_gtool_scan_desc)
+
+    gtool_plugin_code_cb = self._create_styled_checkbox("GTool: translate menu text in plugin code")
+    try:
+        gtool_plugin_code_cb.setChecked(bool(self.gtool_translate_plugin_code_var))
+    except Exception:
+        pass
+    def _on_gtool_plugin_code_toggle(checked):
+        try:
+            self.gtool_translate_plugin_code_var = bool(checked)
+        except Exception:
+            pass
+    gtool_plugin_code_cb.toggled.connect(_on_gtool_plugin_code_toggle)
+    right_v.addWidget(gtool_plugin_code_cb)
+
+    gtool_plugin_code_desc = QLabel("RPG Maker MV / MZ: also translate the menu and UI words written in the code of the game's plugins (js/plugins/*.js), such as Vocab.js.")
+    gtool_plugin_code_desc.setStyleSheet("color: gray; font-size: 9pt;")
+    gtool_plugin_code_desc.setContentsMargins(20, 0, 0, 5)
+    gtool_plugin_code_desc.setWordWrap(True)
+    right_v.addWidget(gtool_plugin_code_desc)
     
     # Image compression button
     btn_compression = QPushButton("🗜️ Configure Image Compression")
@@ -14050,11 +14242,11 @@ def _create_anti_duplicate_section(self, parent):
     # Store all tab frames for enable/disable
     self.anti_duplicate_tabs = [core_frame, bias_frame]
     
-    # Place the section at row 6, spanning both columns
+    # Place the section at row 7, spanning both columns
     try:
         grid = parent.layout()
         if grid:
-            grid.addWidget(section_box, 6, 0, 1, 2)
+            grid.addWidget(section_box, 7, 0, 1, 2)
     except Exception:
         # Fallback: just stack
         section_box.setParent(parent)
@@ -14430,7 +14622,7 @@ def _create_tts_reasoning_section(self, parent_frame):
     content_v.addWidget(self.tts_reasoning_voice_note_label)
     self.tts_reasoning_content.setVisible(self.tts_reasoning_enabled_checkbox.isChecked())   # no fade when built
 
-    # Row 5, above Anti-Duplicate Parameters (row 6), spanning both columns
+    # Row 5, above Subtitles (row 6), spanning both columns
     try:
         grid = parent_frame.layout()
         if grid:
@@ -14438,6 +14630,349 @@ def _create_tts_reasoning_section(self, parent_frame):
     except Exception:
         section_box.setParent(parent_frame)
     return section_box
+
+
+def _create_subtitles_section(self, parent_frame):
+    """Subtitles: how video and audio files are translated (subtitle_settings). The two questions of a run write the
+    same settings, so ``self._refresh_subtitles_section`` shows them again after a run asked."""
+    from PySide6.QtWidgets import QGroupBox, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QComboBox, QWidget
+    import subtitle_settings
+    import subtitle_style
+    import video_media
+    from qt_widget_helpers import style_combo
+    from subtitle_style_dialog import StyleDialog, StyleRow
+    from video_subtitle_dialogs import pick_languages
+
+    section_box = QGroupBox(subtitle_settings.SECTION_TITLE)
+    section_v = QVBoxLayout(section_box)
+    section_v.setContentsMargins(8, 8, 8, 8)
+    section_v.setSpacing(6)
+    about = QLabel(subtitle_settings.SECTION_ABOUT)
+    about.setWordWrap(True)
+    about.setStyleSheet("color: gray; font-size: 9pt;")
+    section_v.addWidget(about)
+
+    self.video_subtitle_ask_again_checkbox = self._create_styled_checkbox(subtitle_settings.ASK_AGAIN_LABEL)
+    self.video_subtitle_ask_again_checkbox.setChecked(bool(self.config.get('video_subtitle_ask_again', True)))
+    self.video_subtitle_ask_again_checkbox.setToolTip(_wrapped_tooltip_html(subtitle_settings.ASK_AGAIN_TIP))
+    section_v.addWidget(self.video_subtitle_ask_again_checkbox)
+
+    grid = QGridLayout()
+    grid.setHorizontalSpacing(8)
+    grid.setVerticalSpacing(6)
+    grid.setColumnStretch(4, 1)
+    section_v.addLayout(grid)
+
+    grid.addWidget(QLabel(subtitle_settings.SOURCE_LABEL), 0, 0)
+    self.video_subtitle_source_combo = QComboBox()
+    for source, label in subtitle_settings.SOURCES:
+        self.video_subtitle_source_combo.addItem(label, source)
+    self.video_subtitle_source_combo.setToolTip(_wrapped_tooltip_html(subtitle_settings.SOURCE_TIP))
+    self.video_subtitle_source_combo.setCurrentIndex(
+        max(0, self.video_subtitle_source_combo.findData(self.config.get('video_subtitle_source', 'ask'))))
+    grid.addWidget(self.video_subtitle_source_combo, 0, 1)
+
+    grid.addWidget(QLabel(subtitle_settings.LANGUAGE_LABEL), 0, 2)
+    self.video_subtitle_source_language_combo = QComboBox()
+    for code, name in subtitle_settings.audio_languages():
+        self.video_subtitle_source_language_combo.addItem(name, code)
+    self.video_subtitle_source_language_combo.setToolTip(_wrapped_tooltip_html(subtitle_settings.LANGUAGE_TIP))
+    self.video_subtitle_source_language_combo.setCurrentIndex(max(0, self.video_subtitle_source_language_combo.findData(
+        self.config.get('video_subtitle_source_language', 'auto'))))
+    grid.addWidget(self.video_subtitle_source_language_combo, 0, 3)
+    keys_btn = _create_preview_pool_button(self, 'transcription', subtitle_settings.KEYS_BUTTON, parent=section_box)
+    grid.addWidget(keys_btn, 0, 4, Qt.AlignLeft)
+
+    grid.addWidget(QLabel(subtitle_settings.MODE_LABEL), 1, 0)
+    self.video_output_mode_combo = QComboBox()
+    for mode, label in subtitle_settings.OUTPUT_MODES:
+        self.video_output_mode_combo.addItem(label, mode)
+    self.video_output_mode_combo.setCurrentIndex(
+        max(0, self.video_output_mode_combo.findData(self.config.get('video_output_mode', 'mux'))))
+    grid.addWidget(self.video_output_mode_combo, 1, 1)
+
+    grid.addWidget(QLabel(subtitle_settings.CONTAINER_LABEL), 1, 2)
+    self.video_output_container_combo = QComboBox()
+    for container, label in subtitle_settings.CONTAINERS:
+        self.video_output_container_combo.addItem(label, container)
+    self.video_output_container_combo.setCurrentIndex(
+        max(0, self.video_output_container_combo.findData(self.config.get('video_output_container', 'same'))))
+    grid.addWidget(self.video_output_container_combo, 1, 3)
+    self.video_container_warning_label = QLabel("⚠️ " + video_media.STYLE_WARNING)
+    self.video_container_warning_label.setWordWrap(True)
+    self.video_container_warning_label.setStyleSheet("color: #e0a040; font-size: 9pt;")
+    grid.addWidget(self.video_container_warning_label, 2, 1, 1, 4)
+
+    grid.addWidget(QLabel(subtitle_settings.OUTPUT_LANGUAGES_LABEL), 3, 0)
+    languages_row = QWidget()
+    languages_h = QHBoxLayout(languages_row)
+    languages_h.setContentsMargins(0, 0, 0, 0)
+    self.video_output_languages_label = QLabel("")
+    self.video_output_languages_label.setWordWrap(True)
+    self.video_output_languages_label.setStyleSheet("color: #9ec7ec;")
+    languages_h.addWidget(self.video_output_languages_label, 1)
+
+    def _choose_languages():
+        languages = pick_languages(self, self.config)
+        if languages is not None:
+            self.config['video_output_languages'] = languages
+            self._refresh_subtitles_section()
+
+    self.video_output_languages_btn = StyleDialog._button(subtitle_settings.OUTPUT_LANGUAGES_BUTTON, _choose_languages)
+    languages_h.addWidget(self.video_output_languages_btn)
+    grid.addWidget(languages_row, 3, 1, 1, 3)
+
+    grid.addWidget(QLabel(subtitle_settings.FORMAT_LABEL), 4, 0)
+    self.video_subtitle_output_format_combo = QComboBox()
+    for output_format, label in subtitle_style.FORMATS:
+        self.video_subtitle_output_format_combo.addItem(label, output_format)
+    self.video_subtitle_output_format_combo.setToolTip(_wrapped_tooltip_html(subtitle_settings.FORMAT_TIP))
+    self.video_subtitle_output_format_combo.setCurrentIndex(max(0, self.video_subtitle_output_format_combo.findData(
+        self.config.get('video_subtitle_output_format', 'same'))))
+    grid.addWidget(self.video_subtitle_output_format_combo, 4, 1)
+
+    # the style editor: video_subtitle_style_mode, _style, _override_styles and _font_file
+    self.video_subtitle_style_row = StyleRow(
+        subtitle_settings.style_values(subtitle_settings.load(self.config)),
+        lambda: self.config.get('video_subtitle_output_format', 'same'), self.config.update, section_box)
+    grid.addWidget(self.video_subtitle_style_row, 4, 2, 1, 3)
+
+    combos = {
+        'video_subtitle_source': self.video_subtitle_source_combo,
+        'video_subtitle_source_language': self.video_subtitle_source_language_combo,
+        'video_output_mode': self.video_output_mode_combo,
+        'video_output_container': self.video_output_container_combo,
+        'video_subtitle_output_format': self.video_subtitle_output_format_combo,
+    }
+
+    def _refresh():
+        """Show the settings again (a question of a run changed them)."""
+        settings = subtitle_settings.load(self.config)
+        try:
+            shown = {'video_subtitle_source': settings.source, 'video_subtitle_source_language': settings.source_language,
+                     'video_output_mode': settings.output_mode, 'video_output_container': settings.container,
+                     'video_subtitle_output_format': settings.output_format}
+            for key, value in shown.items():
+                combo = combos[key]
+                combo.blockSignals(True)
+                combo.setCurrentIndex(max(0, combo.findData(value)))
+                combo.blockSignals(False)
+            self.video_subtitle_ask_again_checkbox.blockSignals(True)
+            self.video_subtitle_ask_again_checkbox.setChecked(settings.ask_again)
+            self.video_subtitle_ask_again_checkbox.blockSignals(False)
+            self.video_output_languages_label.setText(subtitle_settings.languages_summary(self.config))
+            self.video_container_warning_label.setVisible(settings.container == 'same' and settings.output_mode == 'mux')
+            self.video_subtitle_style_row.show_values(subtitle_settings.style_values(settings))
+            refresh_ocr()
+        except RuntimeError:   # this dialog is gone
+            self._refresh_subtitles_section = lambda: None
+
+    self._refresh_subtitles_section = _refresh
+
+    def _save_combo(key):
+        self.config[key] = combos[key].currentData()
+        self._refresh_subtitles_section()
+
+    for key, combo in combos.items():
+        style_combo(combo)
+        combo.currentIndexChanged.connect(lambda _index, k=key: _save_combo(k))
+
+    def _on_ask_again(checked):
+        self.config['video_subtitle_ask_again'] = bool(checked)
+
+    self.video_subtitle_ask_again_checkbox.toggled.connect(_on_ask_again)
+    refresh_ocr = _create_subtitle_ocr_group(self, section_box)
+    _refresh()
+
+    # Row 6, under Text to Speech Reasoning, spanning both columns
+    parent_grid = parent_frame.layout()
+    if parent_grid:
+        parent_grid.addWidget(section_box, 6, 0, 1, 2)
+    else:
+        section_box.setParent(parent_frame)
+    return section_box
+
+
+def _create_subtitle_ocr_group(self, section_box):
+    """Subtitles > Picture subtitles (OCR): what reads PGS, VobSub and DVB tracks (subtitle_ocr). Returns the function
+    that shows the settings again."""
+    from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QLabel, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox
+    import subtitle_ocr
+    from qt_widget_helpers import open_qa_prompt_editor, style_combo
+    from subtitle_style_dialog import StyleDialog
+
+    section_v = section_box.layout()
+    section_v.addSpacing(6)
+    title = QLabel(subtitle_ocr.GROUP_TITLE)
+    title.setStyleSheet("font-weight: bold;")
+    section_v.addWidget(title)
+    about = QLabel(subtitle_ocr.GROUP_ABOUT)
+    about.setWordWrap(True)
+    about.setStyleSheet("color: gray; font-size: 9pt;")
+    section_v.addWidget(about)
+    grid = QGridLayout()
+    grid.setHorizontalSpacing(8)
+    grid.setVerticalSpacing(6)
+    grid.setColumnStretch(4, 1)
+    section_v.addLayout(grid)
+    custom = "custom"   # the row of the model list that asks for a Hugging Face name
+
+    # --- the model
+    grid.addWidget(QLabel(subtitle_ocr.MODEL_LABEL), 0, 0)
+    self.video_ocr_model_combo = model_combo = QComboBox()
+    model_combo.setToolTip(_wrapped_tooltip_html(subtitle_ocr.MODEL_TIP))
+    style_combo(model_combo)
+    grid.addWidget(model_combo, 0, 1, 1, 3)
+    self.video_ocr_keys_btn = _create_preview_pool_button(self, 'qa_scan', subtitle_ocr.KEYS_BUTTON, parent=section_box)
+    grid.addWidget(self.video_ocr_keys_btn, 0, 4, Qt.AlignLeft)
+    self.video_ocr_custom_edit = custom_edit = QLineEdit()
+    custom_edit.setPlaceholderText(subtitle_ocr.CUSTOM_HINT)
+    custom_edit.hide()
+    grid.addWidget(custom_edit, 1, 1, 1, 3)
+    self.video_ocr_custom_error = custom_error = QLabel("")
+    custom_error.setStyleSheet("color: #f07070; font-size: 9pt;")
+    custom_error.setWordWrap(True)
+    custom_error.hide()
+    grid.addWidget(custom_error, 1, 4)
+
+    # --- the language and the requests
+    grid.addWidget(QLabel(subtitle_ocr.LANGUAGE_LABEL), 2, 0)
+    self.video_ocr_language_combo = language_combo = QComboBox()
+    for language, label in subtitle_ocr.LANGUAGES:
+        language_combo.addItem(label, language)
+    language_combo.setToolTip(_wrapped_tooltip_html(subtitle_ocr.LANGUAGE_TIP))
+    style_combo(language_combo)
+    grid.addWidget(language_combo, 2, 1)
+    self.video_ocr_workers_label = QLabel(subtitle_ocr.WORKERS_LABEL)
+    grid.addWidget(self.video_ocr_workers_label, 2, 2)
+    requests = QHBoxLayout()
+    self.video_ocr_workers_spin = workers_spin = QSpinBox()
+    workers_spin.setRange(1, 64)
+    workers_spin.setToolTip(_wrapped_tooltip_html(subtitle_ocr.WORKERS_TIP))
+    requests.addWidget(workers_spin)
+    requests.addSpacing(12)
+    self.video_ocr_delay_label = QLabel(subtitle_ocr.DELAY_LABEL)
+    requests.addWidget(self.video_ocr_delay_label)
+    self.video_ocr_delay_spin = delay_spin = QDoubleSpinBox()
+    delay_spin.setRange(0.0, 600.0)
+    delay_spin.setSingleStep(0.5)
+    delay_spin.setDecimals(1)
+    requests.addWidget(delay_spin)
+    for spin in (workers_spin, delay_spin):
+        self._disable_spinbox_mousewheel(spin)
+    grid.addLayout(requests, 2, 3)
+
+    # --- what is done with the picture and the text
+    boxes = QGridLayout()
+    boxes.setHorizontalSpacing(24)
+    boxes.setColumnStretch(2, 1)
+    checkboxes = {}
+    for number, (key, label, tip) in enumerate((
+            ('video_ocr_use_detector', subtitle_ocr.DETECTOR_LABEL, subtitle_ocr.DETECTOR_TIP),
+            ('video_ocr_flatten_to_white', subtitle_ocr.FLATTEN_LABEL, subtitle_ocr.FLATTEN_TIP),
+            ('video_ocr_skip_pinyin_lines', subtitle_ocr.PINYIN_LABEL, subtitle_ocr.READINGS_TIP),
+            ('video_ocr_skip_romanization_lines', subtitle_ocr.ROMANIZATION_LABEL, subtitle_ocr.READINGS_TIP))):
+        checkboxes[key] = box = self._create_styled_checkbox(label)
+        box.setToolTip(_wrapped_tooltip_html(tip))
+        box.toggled.connect(lambda checked, k=key: self.config.__setitem__(k, bool(checked)))
+        boxes.addWidget(box, number // 2, number % 2)
+    self.video_ocr_checkboxes = checkboxes
+    section_v.addLayout(boxes)
+
+    # --- the two prompts of a vision model
+    def _edit_prompt(key, label, default):
+        def _save(text, _role):
+            self.config[key] = text
+
+        self._video_ocr_prompt_dialog = open_qa_prompt_editor(
+            section_box.window(), subtitle_ocr.GROUP_TITLE, label, self.config.get(key, default), default, _save)
+
+    prompts = QHBoxLayout()
+    self.video_ocr_system_prompt_btn = StyleDialog._button(
+        "📝 System Prompt", lambda: _edit_prompt('video_ocr_system_prompt', subtitle_ocr.SYSTEM_PROMPT_LABEL,
+                                                subtitle_ocr.DEFAULT_SYSTEM_PROMPT))
+    self.video_ocr_user_prompt_btn = StyleDialog._button(
+        "📝 User Prompt", lambda: _edit_prompt('video_ocr_user_prompt', subtitle_ocr.USER_PROMPT_LABEL,
+                                              subtitle_ocr.DEFAULT_USER_PROMPT))
+    for button in (self.video_ocr_system_prompt_btn, self.video_ocr_user_prompt_btn):
+        button.setToolTip(_wrapped_tooltip_html(subtitle_ocr.PROMPTS_TIP))
+        prompts.addWidget(button)
+    prompts.addStretch()
+    section_v.addLayout(prompts)
+
+    vision_only = (self.video_ocr_workers_label, workers_spin, self.video_ocr_delay_label, delay_spin,
+                   self.video_ocr_system_prompt_btn, self.video_ocr_user_prompt_btn)
+
+    def _refresh():
+        settings = subtitle_ocr.load(self.config)
+        rows = subtitle_ocr.model_choices(self.config) + [(custom, subtitle_ocr.CUSTOM_LABEL)]
+        shown = {language_combo: lambda: language_combo.setCurrentIndex(max(0, language_combo.findData(settings.language))),
+                 workers_spin: lambda: workers_spin.setValue(settings.workers),
+                 delay_spin: lambda: delay_spin.setValue(settings.api_delay),
+                 checkboxes['video_ocr_use_detector']:
+                     lambda: checkboxes['video_ocr_use_detector'].setChecked(settings.use_detector),
+                 checkboxes['video_ocr_flatten_to_white']:
+                     lambda: checkboxes['video_ocr_flatten_to_white'].setChecked(settings.flatten),
+                 checkboxes['video_ocr_skip_pinyin_lines']:
+                     lambda: checkboxes['video_ocr_skip_pinyin_lines'].setChecked(settings.skip_pinyin),
+                 checkboxes['video_ocr_skip_romanization_lines']:
+                     lambda: checkboxes['video_ocr_skip_romanization_lines'].setChecked(settings.skip_romanization)}
+
+        def _show_model():
+            if [(model_combo.itemData(i), model_combo.itemText(i)) for i in range(model_combo.count())] != rows:
+                model_combo.clear()
+                for value, label in rows:
+                    model_combo.addItem(label, value)
+            model_combo.setCurrentIndex(max(0, model_combo.findData(settings.model)))
+
+        shown[model_combo] = _show_model
+        for widget, show in shown.items():
+            widget.blockSignals(True)
+            show()
+            widget.blockSignals(False)
+        custom_edit.hide()
+        custom_error.hide()
+        for widget in vision_only:   # greyed out, not hidden: the window keeps its shape
+            widget.setEnabled(settings.uses_keys)
+        language_combo.setEnabled(settings.model == "auto")
+        checkboxes['video_ocr_use_detector'].setEnabled(not settings.uses_keys)
+
+    def _on_model(_index):
+        if model_combo.currentData() == custom:
+            settings = subtitle_ocr.load(self.config)
+            custom_edit.setText(settings.model[len(subtitle_ocr.CUSTOM_PREFIX):]
+                                if settings.model.startswith(subtitle_ocr.CUSTOM_PREFIX) else "")
+            custom_edit.show()
+            custom_edit.setFocus()
+            return
+        self.config['video_ocr_model'] = model_combo.currentData()
+        _refresh()
+
+    def _on_custom():
+        if not custom_edit.text().strip():
+            _refresh()
+            return
+        try:
+            self.config['video_ocr_model'] = subtitle_ocr.custom_choice(custom_edit.text())
+        except subtitle_ocr.OcrError as exc:
+            custom_error.setText(str(exc))
+            custom_error.show()
+            return
+        _refresh()
+
+    def _show_models():   # the entries of Vision Keys may have changed since
+        if model_combo.currentData() != custom:
+            _refresh()
+        QComboBox.showPopup(model_combo)
+
+    model_combo.showPopup = _show_models
+    model_combo.currentIndexChanged.connect(_on_model)
+    custom_edit.editingFinished.connect(_on_custom)
+    language_combo.currentIndexChanged.connect(
+        lambda _index: self.config.__setitem__('video_ocr_language', language_combo.currentData()))
+    workers_spin.valueChanged.connect(lambda value: self.config.__setitem__('video_ocr_workers', int(value)))
+    delay_spin.valueChanged.connect(lambda value: self.config.__setitem__('video_ocr_api_delay', float(value)))
+    return _refresh
 
 
 def _create_payload_cleanup_section(self, parent_frame):
@@ -14623,11 +15158,11 @@ def _create_payload_cleanup_section(self, parent_frame):
     open_row.addStretch()
     section_v.addLayout(open_row)
 
-    # Row 7, above Custom API Endpoints (row 8), spanning both columns
+    # Row 8, above Custom API Endpoints (row 9), spanning both columns
     try:
         grid = parent_frame.layout()
         if grid:
-            grid.addWidget(section_box, 7, 0, 1, 2)
+            grid.addWidget(section_box, 8, 0, 1, 2)
     except Exception:
         section_box.setParent(parent_frame)
 
@@ -15535,7 +16070,7 @@ def _create_custom_api_endpoints_section(self, parent_frame):
     try:
         grid = parent_frame.layout()
         if grid:
-            grid.addWidget(section_box, 8, 0, 1, 2)
+            grid.addWidget(section_box, 9, 0, 1, 2)
     except Exception:
         # Fallback: just stack
         section_box.setParent(parent_frame)

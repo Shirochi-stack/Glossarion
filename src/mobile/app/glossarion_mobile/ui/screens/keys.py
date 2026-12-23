@@ -1,7 +1,7 @@
 """Multi-Key Manager (``/settings/keys``, ``/settings/keys/<pool>``; UI_SPEC §4.12).
 
-All eleven pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
-fallback, glossary and the eight dedicated pools): rotation card (force rotation, every N
+All twelve pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
+fallback, glossary and the nine dedicated pools): rotation card (force rotation, every N
 requests), pool chips with the pool switch / description / count, key cards in rotation order
 (``ReorderableListView`` + drag handles), tap → ``KeyEditor``, long-press → selection with bulk
 enable / disable / test / remove / set contexts / "⏰ Schedule…" (``sheets.schedule_sheet.ScheduleSheet``
@@ -73,6 +73,7 @@ SLUG_TO_POOL = {
     "truncation_retry": "truncation_retry",
     "inpainter": "inpainter",
     "tts": "tts",
+    "transcription": "transcription",
 }
 POOL_TO_SLUG = {pool: slug for slug, pool in SLUG_TO_POOL.items()}
 IMPORT_EXTENSIONS = ("json",)
@@ -101,6 +102,7 @@ _CONFIG_KEYS = (
     ("truncation_retry", "Truncation Retry Keys", "Truncation retry", "truncation_retry_keys", "use_truncation_retry_keys"),
     ("inpainter", "Image Gen / Edit Keys", "Image gen/edit", "inpainter_keys", "use_inpainter_keys"),
     ("tts", "Audio / TTS Keys", "Audio/TTS", "tts_keys", "use_tts_keys"),
+    ("transcription", "Transcription Keys", "Transcription", "transcription_keys", "use_transcription_keys"),
 )
 
 
@@ -672,6 +674,18 @@ class KeysController:
 
     def set_setting(self, key: str, value: Any) -> None:
         self.store.set(key, value)
+
+    def open_pool(self, pool: str) -> None:
+        """A pool is shown: the Transcription pool gets its keyless local entry and is turned on when it has none
+        (``transcription_core.ensure_local_transcription_entry``, as on desktop)."""
+        spec = self.spec(pool)
+        if spec.id != "transcription":
+            return
+        import transcription_core
+
+        config = {spec.config_key: self.keys(pool)}
+        if transcription_core.ensure_local_transcription_entry(config):
+            self.store.set_many(config)
 
     def new_entry(self, pool: str = "main", api_key: str = "", model: str = "") -> dict:
         return self.backend.new_entry(api_key or "", model or "")
@@ -1259,6 +1273,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             header=ft.Column([rotation, self.chip_row, self.pool_header, self.selection_bar], spacing=8, tight=True),
             footer=self._footer(),
         )
+        self.controller.open_pool(self.pool)
         self.render()
         return self.list_view
 
@@ -1373,6 +1388,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
     def select_pool(self, pool_id: str) -> None:
         self.pool = pool_id
         self.selected.clear()
+        self.controller.open_pool(pool_id)
         self.render()
         _push(self.list_view)
         self.scroll_chip_into_view()
@@ -1439,8 +1455,12 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             ],
         )
         children: list = []
-        if spec.description:
-            children.append(ft.Text(spec.description, theme_style=ft.TextThemeStyle.BODY_SMALL,
+        description = spec.description
+        if spec.id == "transcription" and description:
+            import transcription_core
+            description = transcription_core.here(description)
+        if description:
+            children.append(ft.Text(description, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                     color=ft.Colors.ON_SURFACE_VARIANT))
         if spec.id == "fallback":
             children.append(toggle(label="Use Main GUI Key as Fallback #1",
@@ -1451,11 +1471,89 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
                                                 on_change=lambda e: self.controller.set_setting(
                                                     "fallback_key_shuffle", bool(e.control.value))),
                                       "Fallback Key Shuffle (skip keys on API delay cooldown)"))
+        if spec.id == "transcription":
+            children.append(self._transcription_run())
         if not self.controller.backend.available:
             children.append(ReasonChip(reason="Key service missing", detail=SERVICE_MISSING))
         heading = str(spec.extra.get("section_title") or spec.title)  # desktop group title
         return SectionCard(title=f"{heading} · {count}", icon="KEY", subtitle=None,
                            trailing=ft.Row([self.pool_switch, pool_menu], spacing=0, tight=True), children=children)
+
+    def _transcription_run(self) -> "ft.Control":
+        """Which entries transcribe and what koboldpull/ runs on (desktop: the combos of the same pool). A phone has no
+        second choice (Whisper runs in the app, or in the KoboldCpp of the user's PC); it gets the Whisper model and a
+        button that deletes its file instead."""
+        import koboldpull
+        import transcription_core as tc
+        from glossarion_mobile.ui.screens.local_ai import _real_phone
+
+        def picker(key: str, control_key: str, label: str, tip: str, value: str, choices: Sequence) -> "ft.Dropdown":
+            return ft.Dropdown(
+                value=value, dense=True, width=220, label=label, key=control_key, tooltip=tip,
+                options=[ft.DropdownOption(key=choice, text=text) for choice, text in choices],
+                on_select=lambda e: self.controller.set_setting(key, e.control.value))
+
+        saved = {key: self.controller.setting(key) for key in (tc.BACKEND_KEY, tc.DEVICE_KEY)}
+        self.backend_picker = picker(tc.BACKEND_KEY, "transcription-backend", "Transcribe with", tc.here(tc.BACKEND_TIP),
+                                     tc.saved_backend(saved), [(value, tc.here(text)) for value, text in tc.BACKENDS])
+        self.device_picker = picker(tc.DEVICE_KEY, "transcription-device", "koboldpull/ transcribes on", tc.DEVICE_TIP,
+                                    tc.saved_device(saved), tc.DEVICES)
+        shown = [self.backend_picker] if _real_phone() else [self.backend_picker, self.device_picker]
+        if koboldpull.on_device():
+            shown += self._whisper_model()
+        return ft.Container(ft.Row(shown, wrap=True, spacing=12, run_spacing=8,
+                                   vertical_alignment=ft.CrossAxisAlignment.CENTER), padding=ft.Padding.only(top=8))
+
+    def _whisper_model(self) -> list:
+        """The Whisper model of the pool's first ``koboldpull/`` entry, and its file on this phone."""
+        import koboldpull
+        import transcription_core as tc
+
+        models = {row["model"]: row for row in koboldpull.stt_models()}
+        entries = self.controller.keys("transcription")
+        at = next((n for n, entry in enumerate(entries) if tc.is_local_entry(entry)), None)
+        if at is None:
+            return []
+        current = str(entries[at].get("model") or "").strip()
+
+        def choose(e: Any) -> None:
+            _count, errors = self.controller.set_key_fields("transcription", [at], {"model": e.control.value})
+            if errors:
+                self.say(str(errors[0]))
+            self.render()
+            _push(self.list_view)
+
+        def label(row: Mapping[str, Any]) -> str:
+            return f"{row['name']} · {row['size'] / 1e6:.0f} MB" + (" ✓" if row["downloaded"] else "")
+
+        options = [(model, label(row)) for model, row in models.items()]
+        if current not in models:
+            options.insert(0, (current, current[len(tc.LOCAL_PREFIX):]))
+        self.whisper_picker = ft.Dropdown(
+            value=current, dense=True, width=300, label="Whisper model on this device", key="transcription-whisper",
+            tooltip="A larger model hears better and takes longer. ✓: downloaded. The others are downloaded when a video "
+                    "is transcribed, after asking.",
+            options=[ft.DropdownOption(key=model, text=text) for model, text in options], on_select=choose)
+        self.whisper_delete = ft.TextButton(
+            content="Delete its file", icon=ft.Icons.DELETE_OUTLINE, key="transcription-whisper-delete",
+            visible=bool(models.get(current, {}).get("downloaded")),
+            on_click=lambda e: self.spawn(self._delete_whisper(current)))
+        return [self.whisper_picker, self.whisper_delete]
+
+    async def _delete_whisper(self, model: str) -> None:
+        import koboldpull
+
+        try:
+            deleted = await self.io(koboldpull.delete_stt_model, model)
+        except koboldpull.KoboldPullError as exc:   # Whisper is working with it
+            self.say(str(exc))
+            return
+        except OSError as exc:
+            self.say(f"The file could not be deleted: {exc}")
+            return
+        self.say(f"{model.rpartition('/')[2]} is deleted." if deleted else "The file is not there any more.")
+        self.render()
+        _push(self.list_view)
 
     def _footer(self) -> "ft.Control":
         self.add_button = ft.FilledButton(content="Add key", icon=ft.Icons.ADD, on_click=lambda e: self.open_editor(None))

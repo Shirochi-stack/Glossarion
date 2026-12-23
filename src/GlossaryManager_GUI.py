@@ -2790,19 +2790,7 @@ class GlossaryManagerMixin:
                 selection-background-color: #5a9fd4;
             }
             
-            /* SpinBox styling */
-            QSpinBox, QDoubleSpinBox {
-                background-color: transparent;
-                color: white;
-                border: 1px solid #4a5568;
-                border-radius: 3px;
-                padding: 4px;
-            }
-            QSpinBox:disabled, QDoubleSpinBox:disabled {
-                background-color: #1a1a1a;
-                color: #666666;
-                border: 1px solid #3a3a3a;
-            }
+            /* No spin box rule: spin boxes stay native (a box-model rule breaks their buttons) */
             
             /* Slider styling */
             QSlider::groove:horizontal {
@@ -3245,6 +3233,17 @@ class GlossaryManagerMixin:
                     reopen_on_source_change = self.glossary_refinement_reopen_on_source_change_checkbox.isChecked()
                     self.config['glossary_refinement_reopen_on_source_change'] = bool(reopen_on_source_change)
                     self.glossary_refinement_reopen_on_source_change_var = bool(reopen_on_source_change)
+                if hasattr(self, 'glossary_description_tracker_checkbox'):
+                    description_tracker = self.glossary_description_tracker_checkbox.isChecked()
+                    self.config['glossary_description_tracker'] = bool(description_tracker)
+                    self.glossary_description_tracker_var = bool(description_tracker)
+                    self.config['glossary_description_tracker_mode'] = str(
+                        getattr(self, 'glossary_description_tracker_mode_var', 'characters') or 'characters')
+                    self.config['glossary_description_tracker_custom_types'] = list(
+                        getattr(self, 'glossary_description_tracker_custom_types_var', []) or [])
+                if hasattr(self, 'glossary_description_tracker_max_spinbox'):
+                    self.config['glossary_description_tracker_max'] = int(
+                        self.glossary_description_tracker_max_spinbox.value())
 
                 # Gender tracker false-positive controls
                 if hasattr(self, 'gender_noise_threshold_slider'):
@@ -8082,6 +8081,61 @@ Do not stop after the glossary."""
             "completed. You can still refine them manually from the Glossary Progress Manager."
         ))
         layout.addWidget(self.glossary_refinement_reopen_on_source_change_checkbox)
+
+        # Description tracker: keeps the descriptions dedup / merges / refinement replaced (it also feeds
+        # Interactive Images, so it stays usable while refinement itself is off)
+        tracker_row = QWidget()
+        tracker_layout = QHBoxLayout(tracker_row)
+        tracker_layout.setContentsMargins(0, 0, 0, 0)
+        tracker_layout.setSpacing(10)
+        self.glossary_description_tracker_checkbox = self._create_styled_checkbox("Description tracker")
+        self.glossary_description_tracker_checkbox.setObjectName('glossary_description_tracker_checkbox')
+        self.glossary_description_tracker_checkbox.setChecked(
+            bool(self.config.get('glossary_description_tracker', False))
+        )
+        self.glossary_description_tracker_checkbox.setToolTip(_wrapped_tooltip_html(
+            "Keeps the descriptions that deduplication, merges and refinement replaced in "
+            "<book>_description_tracker.json. Refinement gets them as an extra previous_descriptions column, "
+            "and Interactive Images Generate profile gets them in its context. Uses more tokens."
+        ))
+        tracker_layout.addWidget(self.glossary_description_tracker_checkbox)
+        from other_settings import glossary_entry_types_row
+        self.glossary_description_tracker_types_row = glossary_entry_types_row(
+            self, lambda: getattr(self, '_glossary_dialog', None) or parent, 'glossary_description_tracker_mode',
+            'glossary_description_tracker_custom_types', state=self,
+            types=lambda: list(getattr(self, 'custom_entry_types', None) or {}),
+            style_combo=self._apply_halgakos_combo_icons, margin=0, title="Custom Description Tracker Types",
+            prompt="Keep earlier descriptions for these entry types:")
+        self.glossary_description_tracker_types_row.setObjectName('glossary_description_tracker_types_row')
+        tracker_layout.addWidget(self.glossary_description_tracker_types_row, 1)
+        self.glossary_description_tracker_types_row.setEnabled(self.glossary_description_tracker_checkbox.isChecked())
+        self.glossary_description_tracker_checkbox.toggled.connect(self.glossary_description_tracker_types_row.setEnabled)
+        layout.addWidget(tracker_row)
+
+        # Max previous descriptions: how many of the kept descriptions refinement and Generate profile get (the
+        # newest; -1 = all, 0 = none). The plain spin box (relations_diagram_dialog._plain_spinbox), greyed with
+        # the entry types while the tracker is off.
+        from relations_diagram_dialog import _plain_spinbox
+        tracker_max_row = QWidget()
+        tracker_max_row.setObjectName('glossary_description_tracker_max_row')
+        tracker_max_layout = QHBoxLayout(tracker_max_row)
+        tracker_max_layout.setContentsMargins(0, 0, 0, 0)
+        tracker_max_layout.setSpacing(10)
+        tracker_max_tooltip = _wrapped_tooltip_html(
+            "How many earlier descriptions of an entry refinement and Interactive Images Generate profile get, "
+            "newest first kept. -1 = all. Default 3.")
+        tracker_max_label = QLabel("Max previous descriptions:")
+        tracker_max_label.setToolTip(tracker_max_tooltip)
+        tracker_max_layout.addWidget(tracker_max_label)
+        self.glossary_description_tracker_max_spinbox = _plain_spinbox(-1, 99, 3, width=80)
+        self.glossary_description_tracker_max_spinbox.setObjectName('glossary_description_tracker_max_spinbox')
+        self.glossary_description_tracker_max_spinbox.setValue(self.config.get('glossary_description_tracker_max', 3))
+        self.glossary_description_tracker_max_spinbox.setToolTip(tracker_max_tooltip)
+        tracker_max_layout.addWidget(self.glossary_description_tracker_max_spinbox)
+        tracker_max_layout.addStretch()
+        tracker_max_row.setEnabled(self.glossary_description_tracker_checkbox.isChecked())
+        self.glossary_description_tracker_checkbox.toggled.connect(tracker_max_row.setEnabled)
+        layout.addWidget(tracker_max_row)
 
         options_box = QGroupBox("Refinement Scope")
         options_layout = QVBoxLayout(options_box)

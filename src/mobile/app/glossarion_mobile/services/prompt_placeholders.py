@@ -332,7 +332,8 @@ def links_for_setting(key: str, source: Any) -> Optional[PlaceholderLinks]:
         return glossary_refinement_links(source)
     if key == "single_pass_glossary_header_prompt":
         return single_pass_links(source)
-    if key in REFINEMENT_KEYS:
+    # the Enhanced texts have no {html}: the prefix goes before the finished user message
+    if key in REFINEMENT_KEYS or key in ("refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix"):
         return refinement_links(source, user=False)
     if key in REFINEMENT_KEYS.values():
         return refinement_links(source, user=True)

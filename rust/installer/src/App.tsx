@@ -58,7 +58,14 @@ export function App({ api: injected }: { api?: Api }) {
     setAppsError("");
     setApps(null);
     try {
-      setApps(await api.listApps());
+      const list = await api.listApps();
+      setApps(list);
+      // a new install starts on an app this system can take (PySide6 is Windows only)
+      setWiz((w) => {
+        if (w.existing || list.find((a) => a.id === w.app)?.available) return w;
+        const first = list.find((a) => a.available);
+        return first ? { ...w, app: first.id, packages: [], folder: "" } : w;
+      });
     } catch (e) {
       setAppsError(String(e));
     }
@@ -118,13 +125,15 @@ export function App({ api: injected }: { api?: Api }) {
           wiz={wiz}
           onChange={(packages) => patch({ packages })}
           onBack={() => go(wiz.packagesOnly ? "manage" : "apps")}
+          // Change packages has no Folder screen: its Next starts the change at once
           onNext={() => (wiz.packagesOnly ? go("progress") : go("folder"))}
-          nextLabel={wiz.packagesOnly ? "Install" : "Next"}
+          nextLabel="Next"
         />
       )}
       {screen === "folder" && (
         <FolderScreen
           api={api}
+          os={info.os}
           wiz={wiz}
           onChange={patch}
           onBack={() => go("packages")}

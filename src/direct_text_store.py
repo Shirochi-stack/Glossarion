@@ -2190,8 +2190,28 @@ class ChatStoreMixin:
             shutil.copy2(glossary_path, target_path)
         return target_path
 
+    @staticmethod
+    def _video_result_files(root):
+        """The translated subtitles of a video or audio input under ``root`` (its folder, or the one above)."""
+        try:
+            folders = [root, *(entry.path for entry in os.scandir(root) if entry.is_dir())]
+        except (OSError, TypeError):
+            return []
+        folders = [folder for folder in folders if os.path.isfile(os.path.join(folder, "video_job.json"))]
+        if not folders:
+            return []
+        from video_subtitle_job import result_files
+
+        return [path for folder in folders for path in result_files(folder)
+                if path.lower().endswith(SUBTITLE_EXTENSIONS)]
+
     def _discover_generated_output(self):
         """Find the final translated artifact created inside the scoped temp root."""
+        # a video or audio input: the subtitles of the first finished language (the card lists every file)
+        media_files = ChatStoreMixin._video_result_files(self._temp_root)
+        if media_files:
+            self._expected_output = media_files[0]
+            return self._expected_output
         existing_expected = (
             self._expected_output
             if self._expected_output and os.path.isfile(self._expected_output)

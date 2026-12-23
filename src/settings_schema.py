@@ -259,6 +259,9 @@ SECTION_DEFS = (
     ("other.tts_reasoning", "Text to Speech Reasoning", "other_settings",
      "A text model writes a speaking direction (emotion, tone, pace) for read-aloud voices that take one. "
      "The reader's toggle is the same switch."),
+    ("other.subtitles", "Subtitles", "other_settings",
+     "Video and audio files: what is translated, what is made and how the subtitles look. The questions of a run "
+     "change these too."),
     ("other.endpoints", "Custom API Endpoints", "other_settings", ""),
     ("other.debug", "Debug Controls", "other_settings", ""),
     ("other.output", "Output Settings", "other_settings", ""),
@@ -298,6 +301,7 @@ SITE_TO_SECTION = {
     "other.anti_duplicate": "other.anti_duplicate.core",
     "other.endpoints": "other.endpoints",
     "other.tts_reasoning": "other.tts_reasoning",
+    "other.subtitles": "other.subtitles",
     "other.debug": "other.debug",
     "other.output": "other.output",
     "other.danger": "other.danger",
@@ -332,6 +336,7 @@ GROUP_SECTIONS = {
 SECTION_PATTERNS = (
     (r"^(context_window_size)$", None),
     (r"^tts_reasoning_", "other.tts_reasoning"),
+    (r"^video_(subtitle|output|ocr)_", "other.subtitles"),
     (r"^qa_scanner_settings\.", "qa.settings"),
     (r"^ai_hunter_config\.", "qa.ai_hunter"),
     (r"^manga_settings\.", "manga.settings"),
@@ -362,6 +367,8 @@ FALLBACK_PATTERNS = (
 )
 # Explicit key -> section placements (curated; win over everything else).
 SECTION_OVERRIDES = {
+    # the Description tracker row's Custom types (edited by the row's Configure… dialog)
+    "glossary_description_tracker_custom_types": "glossary.refinement",
     "model": "main.model",
     "api_key": "main.model",
     "active_profile": "main.prompt",
@@ -404,6 +411,8 @@ SECTION_OVERRIDES = {
     # the user's "Fix this image" presets and the last one used (Gallery > right-click > Fix this image…)
     "interactive_images_fix_user_presets": "internal.state",
     "interactive_images_fix_last_preset": "internal.state",
+    # your own text for built-in "Fix this image" presets you edited (Reset to default drops it)
+    "interactive_images_fix_builtin_overrides": "internal.state",
     # legacy keys that desktop startup migrates or removes (kept so old configs round-trip)
     "conservative_batching": "internal.state",
     "conservative_batch_multiplier": "internal.state",
@@ -666,7 +675,11 @@ CHOICES_OVERRIDES = {
     # the Interactive Images character list's entry types: the same Characters / All / Custom row
     "interactive_images_reference_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
     "interactive_images_auto_expand_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
-    "glossary_name_check_mode": (("auto", "Auto-fix"), ("review", "Review first")),  # name_check_mode_combo
+    # Glossary Refinement › Description tracker: the entry types whose earlier descriptions are kept
+    "glossary_description_tracker_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
+    # name_check_mode_combo (glossary_name_check.MODE_LABELS; Review first is the default, owner 2026-12-21)
+    "glossary_name_check_mode": (("review", "Review first (list findings; you fix them)"),
+                                 ("auto", "Auto-fix (replaces close spellings automatically, as Auto-fix strength allows)")),
     # GlossaryManager_GUI relations_history_mode_combo (_RELATIONS_HISTORY_MODES / _RELATIONS_HISTORY_LABELS)
     "glossary_relations_history_mode": (("previous", "Previous one only"), ("full", "Full history"),
                                         ("current", "Current only")),
@@ -736,6 +749,15 @@ CHOICES_OVERRIDES = {
     # tests/test_custom_image_references.py); a path of the user's own stays shown as custom
     "openai_endpoint_type": ("/chat/completions", "/images/generations", "/images/edits", "/v1/messages", "/v1/ocr",
                              "/{model_id}"),
+    # Other Settings › Subtitles (subtitle_style.FORMATS, pinned equal by tests/test_subtitle_style.py)
+    "video_subtitle_output_format": (("same", "Same as the subtitles"), ("srt", "SRT"), ("ass", "ASS"), ("vtt", "VTT")),
+    # ... › Picture subtitles (subtitle_ocr.LANGUAGES, pinned equal by tests/test_subtitle_ocr.py)
+    "video_ocr_language": (
+        ("auto", "Auto-detect"), ("korean", "Korean"), ("japanese", "Japanese"), ("chinese-simplified", "Chinese (Simplified)"),
+        ("chinese-traditional", "Chinese (Traditional)"), ("english", "English"),
+        ("latin", "Latin: French, German, Spanish..."), ("cyrillic", "Cyrillic: Russian, Ukrainian..."),
+        ("arabic", "Arabic"), ("greek", "Greek"), ("thai", "Thai"), ("devanagari", "Devanagari: Hindi, Marathi..."),
+        ("tamil", "Tamil"), ("telugu", "Telugu")),
 }
 
 # U9: types the generator inferred from a text widget although the stored value is structured
@@ -886,6 +908,57 @@ LABEL_FIXES = {
 
 # U9: tooltips of desktop controls the generator saw no tooltip for (copied from the control). Display only.
 TOOLTIP_OVERRIDES = {
+    # Refinement Prompt dialog › Enhanced tab
+    "refinement_enhanced_system_prompt": (
+        "Text added after the Full, Full + raw, or Failed system prompt when the chapter is refined as "
+        "Enhanced (html2text) text. Leave blank to send nothing."),
+    "refinement_enhanced_user_prefix": (
+        "Text inserted immediately before the user message when the chapter is refined as Enhanced "
+        "(html2text) text. Whitespace and line breaks are preserved; leave blank to send nothing."),
+    # Other Settings › Subtitles (subtitle_settings / subtitle_style texts; the languages and the style are buttons)
+    "video_subtitle_ask_again": (
+        "Off: a video uses the choices below without asking, and what \"Transcribe with\" in Transcription Keys says."),
+    "video_subtitle_source": "What a video's translation starts from: the subtitles it already has, or its speech.",
+    "video_subtitle_source_language": (
+        "The language spoken in the video, and the subtitle track to use when it has several."),
+    "video_subtitle_output_format": "The format of the translated subtitles, inside the video and as files.",
+    "video_output_languages": "The languages a video is translated into, in their order.",
+    "video_subtitle_style": (
+        "Font, colours, outline and position of the translated subtitles, as an ASS style. ASS keeps all of it; SRT "
+        "and VTT keep a part."),
+    "video_subtitle_override_styles": (
+        "ASS subtitles: every style of the file gets this look. Positions and effects written in the lines "
+        "stay. Off: ASS subtitles keep their own styles."),
+    "video_subtitle_font_file": (
+        "A .ttf, .otf or .ttc file. It is added to MKV videos, so the subtitles look the same on every player."),
+    # ... › Picture subtitles (OCR) (subtitle_ocr texts, pinned by tests/test_subtitle_ocr.py)
+    "video_ocr_model": (
+        "The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one "
+        "for the language of the subtitles. Vision Keys sends each picture to a vision model: the entries of that key "
+        "pool, or the main model while the pool is off."),
+    "video_ocr_language": (
+        "For the automatic model. Auto-detect uses the language the track says, or finds it in the pictures."),
+    "video_ocr_use_detector": (
+        "A small detector (5 MB) finds the lines in each picture. Off: the picture is cut into lines at its empty "
+        "rows. Used by the models that run on this computer."),
+    "video_ocr_flatten_to_white": (
+        "Subtitles are mostly white letters on nothing; OCR reads dark letters on white better."),
+    "video_ocr_skip_pinyin_lines": (
+        "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."),
+    "video_ocr_skip_romanization_lines": (
+        "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."),
+    "video_ocr_system_prompt": "What is sent with each picture, exactly as it is written here.",
+    "video_ocr_user_prompt": "What is sent with each picture, exactly as it is written here.",
+    "video_ocr_workers": "How many pictures are sent at the same time with Vision Keys.",
+    # Glossary Refinement › Description tracker: its entry-type dropdown and Custom types (taxonomy.json words)
+    "glossary_description_tracker_mode": (
+        "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
+        "Include gender field on), All, or Custom."),
+    "glossary_description_tracker_custom_types": "The entry types Custom keeps earlier descriptions of.",
+    # Glossary Refinement › Max previous descriptions (the spin box's tooltip is built in a variable)
+    "glossary_description_tracker_max": (
+        "How many earlier descriptions of an entry refinement and Interactive Images Generate profile get, newest "
+        "first kept. -1 = all. Default 3."),
     # Other Settings › Text to Speech Reasoning (the prompt editors carry no tooltip; their notes are labels)
     "tts_reasoning_paragraph_prompt": (
         "Sent once per clip in Per paragraph mode; {text} becomes the paragraph. The request holds this prompt "
@@ -899,10 +972,17 @@ TOOLTIP_OVERRIDES = {
         "After each chapter, finds glossary names the model spelled differently (e.g. Walter Argent for "
         "Valter Argent).\n"
         "Uses the Emergency Glossary Compliance entry types (works without that toggle) and its own minimum "
-        "length."),
-    "glossary_name_check_use_ner": (
-        "Finds the names in each translated chapter with an English named-entity model (person / place / "
-        "organization; 104 MB, downloaded on first use). Off: a capitalization heuristic finds them."),
+        "length.\n"
+        "Names in the translation are found with a named-entity recognition model (NER, 104 MB). Turning this "
+        "on installs what NER needs when it is missing; without NER no names are checked."),
+    # the QA Scanner settings' toggle (glossary_name_check.QA_TOGGLE_TOOLTIP; a test keeps them equal)
+    "qa_scanner_settings.check_glossary_names": (
+        "Flags chapters where a glossary name from the source chapter was translated with a different "
+        "spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
+        "Names are found with a named-entity recognition model (NER, 104 MB). Turning this on installs "
+        "what NER needs when it is missing; without NER no names are checked.\n"
+        "The settings below are the same as the name check's in Other Settings (a change in either "
+        "shows in both). Flagged chapters count as QA failures like other issues."),
     "glossary_name_check_min_chars": (
         "Glossary names shorter than this are not checked (default 2: a 1-character raw name such as 강 also "
         "occurs inside ordinary words; 0 = every length). Names under 3 characters are "
@@ -938,16 +1018,20 @@ TOOLTIP_OVERRIDES = {
         "forms can be different names, so real "
         "drift could be hidden."),
     "glossary_name_check_workers": (
-        "How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary "
-        "name review, up to this device's cores (they are shared out between the checks, at most 4 each). "
-        "0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4. The capitalization heuristic checks one "
-        "chapter at a time."),
+        "How many chapters the named-entity model (NER) checks at the same time in the QA scan and in Check "
+        "glossary names in existing output…, up to this device's cores (they are shared out between the "
+        "checks, at most 4 each). "
+        "0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4."),
     "glossary_name_check_autofix_level": (
         "Which findings Auto-fix replaces (and the review pre-checks). 1 Conservative: one close spelling of "
         "a character name. 2 Balanced: also the other entry types in scope. 3 Aggressive: every close "
         "spelling found, several per name and short names included."),
     "glossary_name_check_mode": (
-        "Auto-fix replaces one close spelling of a character name; Review first only logs what it finds."),
+        "Review first (default): nothing is changed. Findings are listed in the log and in "
+        "glossary_name_check/report.html; fix them with Check glossary names in existing output… "
+        "(Apply checked).\n"
+        "Auto-fix: after each chapter, the close spellings Auto-fix strength allows are replaced "
+        "automatically; anything less certain is only listed."),
     "glossary_refinement_chunking_mode": (
         "Send all entry types combines them within the token budget. If splitting is needed, "
         "characters and surnames are grouped first, followed by enabled gendered types, then other types. "
@@ -990,6 +1074,10 @@ VISIBLE_IF = {
     "vision_ocr_batch_size": "output_mode:vision_request",
     "vision_ocr_skip_translation": "output_mode:vision",
     "vision_ocr_keep_images": "output_mode:vision",
+    # Other Settings › Subtitles › Picture subtitles (OCR): what the chosen model uses
+    "video_ocr_language": "subtitle_ocr:auto",
+    "video_ocr_use_detector": "subtitle_ocr:local",
+    **{f"video_ocr_{name}": "subtitle_ocr:keys" for name in ("system_prompt", "user_prompt", "workers", "api_delay")},
     # Glossary Manager: the extraction prompt (modes with extraction), the append format
     # (Append Glossary on) and the Minimal tab's Targeted Extraction Settings (Minimal mode)
     "unified_auto_glosary_prompt3": "glossary:extraction_prompt",
@@ -1011,18 +1099,23 @@ VISIBLE_IF = {
 
 # Labels for settings the generator found no widget text for (curated, short).
 LABEL_OVERRIDES = {
+    # Refinement Prompt dialog › Enhanced tab (labels given to the shared tab builder)
+    "refinement_enhanced_system_prompt": "Enhanced (html2text) system prompt",
+    "refinement_enhanced_user_prefix": "Enhanced (html2text) user prefix",
     "payload_cleanup_limit_mb": "Payload cleanup limit (MB)",  # desktop: slider + field, "MB" after it
     "show_cmd": "Show CMD",  # desktop: an ON/OFF toggle button whose text is set at runtime (2026-11-07)
     "model": "Model",
     "api_key": "API key",
+    "use_qa_scan_keys": "Use Vision Keys",  # the pool's name in the key manager
+    "qa_scan_keys": "Vision Keys",
     "active_profile": "Prompt profile",
     "auto_glossary_mode": "Glossary mode",
     "glossary_name_check_mode": "Glossary name check mode",
-    # the QA scanner's toggle text says whether NER is installed (picked at runtime, 2026-10-27)
-    # (nested under qa_scanner_settings: the full key, or the label fell back to "Check glossary names")
+    # the name check toggles say they use NER (glossary_name_check.QA_TOGGLE_LABEL / TRANSLATION_TOGGLE_LABEL,
+    # owner 2026-12-21; nested under qa_scanner_settings: the full key)
     "qa_scanner_settings.check_glossary_names": "Check glossary names with NER (Experimental)",
+    "glossary_name_check": "Glossary Name Check with NER After Translation (Experimental)",
     # the name check toggles Other Settings and the QA scanner build with one shared row (2026-10-28)
-    "glossary_name_check_use_ner": "Use Named Entity Recognition model (NER)",
     "glossary_name_check_match_numbers": "Names keep their numbers",
     "glossary_name_check_plural_exclusion": "NER plural exclusion",
     "glossary_name_check_tense_exclusion": "NER tense exclusion (not recommended)",
@@ -1043,6 +1136,8 @@ LABEL_OVERRIDES = {
     "interactive_images_auto_expand": "Auto Expand Profiles",
     "interactive_images_auto_expand_mode": "Auto Expand Profiles entry types",
     "interactive_images_auto_expand_custom_types": "Custom Auto Expand Profiles entry types",
+    "glossary_description_tracker_mode": "Description tracker entry types",
+    "glossary_description_tracker_custom_types": "Custom Description tracker entry types",
     "interactive_images_reference_mode": "Character entry types",
     "interactive_images_reference_custom_types": "Custom character entry types",
     "interactive_images_reference_min_chars": "Minimum letters in the name",
@@ -1050,6 +1145,29 @@ LABEL_OVERRIDES = {
     "interactive_images_skip_unspecified_art": "No pictures of characters with no appearance",
     # Other Settings › Custom API Endpoints: a combo built by qt_widget_helpers.fill_endpoint_type_combo
     "openai_endpoint_type": "Endpoint Type",
+    # Other Settings › Subtitles (texts of subtitle_settings / subtitle_style, pinned by tests/test_subtitle_style.py)
+    "video_subtitle_ask_again": "Ask how to translate videos when a run starts",
+    "video_subtitle_source": "Translate",
+    "video_subtitle_source_language": "Video language",
+    "video_output_mode": "Output",
+    "video_output_container": "Output container",
+    "video_subtitle_output_format": "Subtitle format",
+    "video_output_languages": "Translate into",
+    "video_subtitle_style": "Style",
+    "video_subtitle_style_mode": "Subtitle look",
+    "video_subtitle_override_styles": "Override styles",
+    "video_subtitle_font_file": "Subtitle font file",
+    # Other Settings › Subtitles › Picture subtitles (OCR) (texts of subtitle_ocr, pinned by tests/test_subtitle_ocr.py)
+    "video_ocr_model": "Read with",
+    "video_ocr_language": "Subtitle language",
+    "video_ocr_use_detector": "Find the text lines first",
+    "video_ocr_flatten_to_white": "Dark text on white",
+    "video_ocr_skip_pinyin_lines": "Leave out pinyin lines",
+    "video_ocr_skip_romanization_lines": "Leave out romanization lines",
+    "video_ocr_system_prompt": "System prompt (Vision Keys)",
+    "video_ocr_user_prompt": "User prompt (Vision Keys)",
+    "video_ocr_workers": "Pictures at once",
+    "video_ocr_api_delay": "Delay between requests (s)",
 }
 
 
