@@ -8,6 +8,9 @@
 //! once always ask and wait for the answer, even while the window is hidden or minimised to the
 //! tray. Only a headless server no window ever polled (the command line) goes ahead, after the job's
 //! log shows the sizes, as Glossarion does without a registered dialog.
+//!
+//! A question can also have buttons of its own ([`ask_choice`]: the GPU build of KoboldCpp for
+//! transcription, the CPU, or an API key).
 
 use serde::Serialize;
 use std::collections::HashSet;
@@ -22,7 +25,14 @@ pub struct Item {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// One button of a question that is more than Download / Cancel.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Question {
     pub id: u64,
     pub title: String,
@@ -30,7 +40,16 @@ pub struct Question {
     pub items: Vec<Item>,
     pub total: u64,
     pub folder: String,
+    /// its own buttons, instead of Download / Cancel
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Choice>,
+    /// the text of its "Don't ask again" checkbox
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub remember: String,
 }
+
+/// The `choice` a Download button sends.
+const DOWNLOAD: &str = "download";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -46,7 +65,8 @@ pub enum Decision {
 
 struct State {
     next: u64,
-    pending: Vec<(Question, oneshot::Sender<bool>)>,
+    /// the answer is the choice's id, "" for Cancel
+    pending: Vec<(Question, oneshot::Sender<String>)>,
     declined: HashSet<String>,
     /// a window is there to ask: the desktop app's engine, or a window polled once
     client: bool,
@@ -102,6 +122,11 @@ fn watched() -> bool {
     lock().client
 }
 
+/// Whether a window is there to ask (else [`ask`] goes ahead and [`ask_choice`] must not be called).
+pub fn can_ask() -> bool {
+    watched()
+}
+
 /// The questions waiting for an answer.
 pub fn pending() -> Vec<Question> {
     lock().pending.iter().map(|(q, _)| q.clone()).collect()
@@ -109,13 +134,58 @@ pub fn pending() -> Vec<Question> {
 
 /// Answer question `id`; false when there is no such question.
 pub fn answer(id: u64, yes: bool) -> bool {
+    answer_choice(id, if yes { DOWNLOAD } else { "" })
+}
+
+/// Answer question `id` with one of its choices ("" when it was closed); false when there is no such
+/// question.
+pub fn answer_choice(id: u64, choice: &str) -> bool {
     let mut st = lock();
     let Some(pos) = st.pending.iter().position(|(q, _)| q.id == id) else {
         return false;
     };
     let (_, tx) = st.pending.remove(pos);
-    let _ = tx.send(yes);
+    let _ = tx.send(choice.to_string());
     true
+}
+
+/// Takes the question away again when the run that asked it stopped.
+struct Waiting(u64);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        lock().pending.retain(|(q, _)| q.id != self.0);
+    }
+}
+
+/// Put `question` up and wait for its answer: the choice's id, "" when it was closed.
+async fn wait_for(mut question: Question) -> String {
+    let (tx, rx) = oneshot::channel();
+    let waiting = {
+        let mut st = lock();
+        question.id = st.next;
+        st.next += 1;
+        let waiting = Waiting(question.id);
+        st.pending.push((question, tx));
+        waiting
+    };
+    let answer = rx.await.unwrap_or_default();
+    drop(waiting);
+    answer
+}
+
+/// Ask a question with buttons of its own and return the id of the one pressed, "" when it was closed.
+pub async fn ask_choice(title: &str, text: &str, choices: Vec<Choice>, remember: &str) -> String {
+    let known: Vec<String> = choices.iter().map(|c| c.id.clone()).collect();
+    let answer = wait_for(Question {
+        title: title.into(),
+        text: text.into(),
+        choices,
+        remember: remember.into(),
+        ..Default::default()
+    })
+    .await;
+    if known.contains(&answer) { answer } else { String::new() }
 }
 
 fn key_of(targets: &[String]) -> String {
@@ -139,25 +209,16 @@ pub async fn ask(title: &str, what: &str, items: &[Item], targets: &[String], fo
         tracing::info!("{line}");
         return Decision::GoUnasked(line);
     }
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut st = lock();
-        let id = st.next;
-        st.next += 1;
-        st.pending.push((
-            Question {
-                id,
-                title: title.to_string(),
-                text,
-                items: items.to_vec(),
-                total: items.iter().map(|i| i.size).sum(),
-                folder: folder.display().to_string(),
-            },
-            tx,
-        ));
-    }
-    let yes = rx.await.unwrap_or(false);
-    if !yes {
+    let answer = wait_for(Question {
+        title: title.to_string(),
+        text,
+        items: items.to_vec(),
+        total: items.iter().map(|i| i.size).sum(),
+        folder: folder.display().to_string(),
+        ..Default::default()
+    })
+    .await;
+    if answer != DOWNLOAD {
         lock().declined.insert(key);
         return Decision::Declined;
     }
@@ -217,5 +278,32 @@ mod tests {
         assert!(!answer(id, false), "answered once");
         assert_eq!(waiter.await.unwrap(), Decision::Declined);
         assert_eq!(ask("T", "W", &items(), &targets, Path::new("/x")).await, Decision::DeclinedEarlier);
+    }
+
+    async fn question(title: &str) -> Question {
+        for _ in 0..200 {
+            if let Some(q) = pending().into_iter().find(|q| q.title == title) {
+                return q;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no question {title}");
+    }
+
+    #[tokio::test]
+    async fn a_question_with_choices_returns_the_one_pressed_and_goes_away_when_its_run_stops() {
+        let choices = || vec![Choice { id: "gpu".into(), label: "Use GPU".into() }, Choice { id: "cpu".into(), label: "CPU".into() }];
+        for (pressed, expected) in [("cpu", "cpu"), ("", ""), ("download", "")] {
+            let waiter = tokio::spawn(async move { ask_choice("Choices", "Which?", choices(), "Don't ask again").await });
+            let q = question("Choices").await;
+            assert_eq!((q.choices.len(), q.remember.as_str()), (2, "Don't ask again"));
+            assert!(answer_choice(q.id, pressed));
+            assert_eq!(waiter.await.unwrap(), expected);
+        }
+        let waiter = tokio::spawn(async move { ask_choice("Stopped", "Which?", choices(), "").await });
+        let q = question("Stopped").await;
+        waiter.abort();
+        let _ = waiter.await;
+        assert!(!answer_choice(q.id, "gpu"));
     }
 }

@@ -4,6 +4,7 @@ use chrono::Utc;
 use rusqlite::params;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const SECRET_MASK: &str = "••••••••";
 
@@ -21,6 +22,7 @@ pub const POOL_ARRAY_KEYS: &[&str] = &[
     "ai_truncation_detection_keys",
     "inpainter_keys",
     "tts_keys",
+    "transcription_keys",
 ];
 
 fn is_secret_key(key: &str) -> bool {
@@ -360,6 +362,8 @@ fn backup_stamp(path: &Path) -> String {
 pub struct ConfigStore {
     db: Db,
     backups_dir: Option<PathBuf>,
+    /// Values this handle reads instead of the saved ones ([`ConfigStore::with_values`]).
+    values: Option<Arc<Map<String, Value>>>,
 }
 
 impl ConfigStore {
@@ -367,6 +371,7 @@ impl ConfigStore {
         Self {
             db,
             backups_dir: None,
+            values: None,
         }
     }
 
@@ -375,6 +380,7 @@ impl ConfigStore {
         Self {
             db,
             backups_dir: Some(backups_dir),
+            values: None,
         }
     }
 
@@ -382,7 +388,23 @@ impl ConfigStore {
         self.backups_dir.as_deref()
     }
 
+    /// The same settings, except that `values` are read instead of the saved ones: the settings of one part of a
+    /// run (a video's output language). Nothing of them is saved.
+    pub fn with_values(&self, values: Map<String, Value>) -> Self {
+        let mut all = self.values.as_deref().cloned().unwrap_or_default();
+        all.extend(values);
+        Self { values: Some(Arc::new(all)), ..self.clone() }
+    }
+
     pub fn get_all(&self) -> Result<Map<String, Value>> {
+        let mut all = self.saved()?;
+        if let Some(values) = &self.values {
+            all.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        Ok(all)
+    }
+
+    fn saved(&self) -> Result<Map<String, Value>> {
         self.db.with_conn(|c| {
             let mut stmt = c.prepare("SELECT key, value_json FROM settings")?;
             let rows = stmt.query_map([], |r| {
@@ -410,6 +432,9 @@ impl ConfigStore {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
+        if let Some(value) = self.values.as_ref().and_then(|v| v.get(key)) {
+            return Ok(Some(value.clone()));
+        }
         let direct = self.db.with_conn(|c| {
             let mut stmt = c.prepare("SELECT value_json FROM settings WHERE key = ?1")?;
             let mut rows = stmt.query_map(params![key], |r| r.get::<_, String>(0))?;
@@ -818,6 +843,34 @@ mod tests {
         assert_eq!(flag(), Some(json!(true)));
         set(json!(["Description", "power"]));
         assert_eq!(flag(), Some(json!(false)));
+    }
+
+    #[test]
+    fn a_run_reads_its_own_values_and_saves_none() {
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        let values = |pairs: Value| pairs.as_object().unwrap().clone();
+        cfg.patch(&values(json!({"output_language": "English", "delay": 2}))).unwrap();
+        let korean = cfg.with_values(values(json!({"output_language": "Korean"}))).with_values(values(json!({"extra": true})));
+        assert_eq!(korean.get_str("output_language").as_deref(), Some("Korean"));
+        assert_eq!((korean.get("delay").unwrap(), korean.get_bool_any(&["extra"], false)), (Some(json!(2)), true));
+        assert_eq!(korean.get_all().unwrap()["output_language"], "Korean");
+        assert_eq!(cfg.get_str("output_language").as_deref(), Some("English"));
+    }
+
+    #[test]
+    fn a_videos_languages_stay_out_of_the_library_and_go_with_it() {
+        let db = Db::open_in_memory().unwrap();
+        for id in ["v", "v::en", "v::ko", "w::en"] {
+            let row = json!({"id": id, "title": id, "translated_title": null, "author": "", "source_path": "", "output_folder": "",
+                "cover_href": null, "accent": "", "total_chapters": 0, "completed_chapters": 0, "status": "pending",
+                "created_at": 0, "updated_at": 0});
+            db.upsert_book(&serde_json::from_value(row).unwrap()).unwrap();
+        }
+        let listed: Vec<String> = db.list_books().unwrap().into_iter().map(|b| b.id).collect();
+        assert_eq!(listed, ["v"]);
+        assert_eq!(db.language_books("v").unwrap(), ["v::en", "v::ko"]);
+        assert!(db.delete_book("v").unwrap());
+        assert!(db.get_book("v::en").unwrap().is_none() && db.get_book("w::en").unwrap().is_some());
     }
 
     #[test]

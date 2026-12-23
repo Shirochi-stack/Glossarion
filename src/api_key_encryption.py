@@ -258,6 +258,7 @@ class APIKeyEncryption:
             'truncation_retry_keys',
             'inpainter_keys',
             'tts_keys',
+            'transcription_keys',
         ]
     
     def encrypt_config(self, config):

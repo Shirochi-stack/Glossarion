@@ -267,8 +267,18 @@ def test_app_paths_is_the_verbatim_translator_gui_block():
     assert imports == ["from app_paths import CONFIG_FILE, _APP_DIR, _atomic_json_write, _get_app_dir"]
 
 
+def _legacy_key_pool_source():
+    """The legacy source with the in-memory setup of the Transcription pool (2026-12-22, approved_changes)."""
+    from parity.approved_changes import _transcription_pool
+
+    text = legacy_source("src/translator_gui.py")
+    _env, (old, new) = _transcription_pool(12, "self.config")
+    assert text.count(old) == 1
+    return text.replace(old, new)
+
+
 def _legacy_key_pool_tries():
-    method = class_method(legacy_tree("src/translator_gui.py"), "TranslatorGUI", "_get_environment_variables")
+    method = class_method(ast.parse(_legacy_key_pool_source()), "TranslatorGUI", "_get_environment_variables")
     tries = [s for s in method.body if isinstance(s, ast.Try)]
     env_try = next(t for t in tries if "os.environ['USE_MULTI_KEYS'] = '1'" in ast.unparse(t))
     mem_try = next(t for t in tries if "set_in_memory_tts_keys" in ast.unparse(t))
@@ -276,12 +286,14 @@ def _legacy_key_pool_tries():
 
 
 #: Statements export_key_pool_env added after the move (2026-11-06): the Image gen/edit and Audio/TTS
-#: pool env, like the other dedicated pools (the in-memory setup already had both pools).
+#: pool env, like the other dedicated pools (the in-memory setup already had both pools); 2026-12-22: Transcription.
 KEY_POOL_ENV_ADDED = (
     "os.environ['USE_INPAINTER_KEYS'] = '1' if config.get('use_inpainter_keys', False) else '0'",
     "os.environ['INPAINTER_API_KEYS'] = json.dumps(config.get('inpainter_keys', []))",
     "os.environ['USE_TTS_KEYS'] = '1' if config.get('use_tts_keys', False) else '0'",
     "os.environ['TTS_API_KEYS'] = json.dumps(config.get('tts_keys', []))",
+    "os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if config.get('use_transcription_keys', False) else '0'",
+    "os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps(config.get('transcription_keys', []))",
 )
 
 
@@ -415,12 +427,12 @@ _POOL_FLAGS = (
     "use_multi_api_keys", "use_fallback_keys", "fallback_key_shuffle", "use_glossary_keys",
     "use_glossary_refinement_keys", "use_metadata_keys", "use_qa_scan_keys",
     "use_ai_truncation_detection_keys", "use_rolling_summary_keys", "use_truncation_retry_keys",
-    "use_inpainter_keys", "use_tts_keys", "force_key_rotation",
+    "use_inpainter_keys", "use_tts_keys", "use_transcription_keys", "force_key_rotation",
 )
 _POOL_LISTS = (
     "multi_api_keys", "glossary_keys", "glossary_refinement_keys", "metadata_keys", "qa_scan_keys",
     "ai_truncation_detection_keys", "rolling_summary_keys", "truncation_retry_keys", "inpainter_keys",
-    "tts_keys",
+    "tts_keys", "transcription_keys",
 )
 _POOL_ENV = (
     "USE_MULTI_KEYS", "USE_FALLBACK_KEYS", "FALLBACK_KEY_SHUFFLE", "USE_GLOSSARY_KEYS",
@@ -465,7 +477,7 @@ def _recording_client_module(calls: list) -> types.ModuleType:
         return classmethod(method)
 
     for pool in ("multi", "glossary", "glossary_refinement", "vision", "rolling_summary",
-                 "truncation_retry", "inpainter", "tts"):
+                 "truncation_retry", "inpainter", "tts", "transcription"):
         setattr(UnifiedClient, f"set_in_memory_{pool}_keys", _make(f"set_in_memory_{pool}_keys"))
         setattr(UnifiedClient, f"clear_in_memory_{pool}_keys", _make(f"clear_in_memory_{pool}_keys"))
     module.UnifiedClient = UnifiedClient
@@ -490,7 +502,7 @@ def test_key_pools_match_legacy_on_seeded_states(monkeypatch):
     import key_pools
 
     env_try, mem_try = _legacy_key_pool_tries()
-    text = legacy_source("src/translator_gui.py")
+    text = _legacy_key_pool_source()
     lines = text.split("\n")
     body = textwrap.dedent("\n".join(lines[env_try.lineno - 1:env_try.end_lineno]
                                      + lines[mem_try.lineno - 1:mem_try.end_lineno]))

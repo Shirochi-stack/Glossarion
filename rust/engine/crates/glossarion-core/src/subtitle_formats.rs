@@ -77,6 +77,19 @@ pub fn decode_subtitle(data: &[u8]) -> (String, bool) {
     }
 }
 
+/// The name of a font file (.ttf, .otf, the first of a .ttc) in a subtitle style; None when it is no font.
+pub fn font_family(data: &[u8]) -> Option<String> {
+    let face = ttf_parser::Face::parse(data, 0).ok()?;
+    let names = || face.names().into_iter().filter(|n| n.name_id == ttf_parser::name_id::FAMILY);
+    let latin = |n: ttf_parser::name::Name| n.name.iter().map(|b| *b as char).collect::<String>();
+    names()
+        .find(|n| n.is_unicode() && n.language_id == 0x0409) // English
+        .or_else(|| names().find(|n| n.is_unicode()))
+        .and_then(|n| n.to_string())
+        .or_else(|| names().next().map(latin))
+        .filter(|name| !name.trim().is_empty())
+}
+
 fn cp1252_char(b: u8) -> char {
     const HIGH: [u16; 32] = [
         0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,

@@ -314,8 +314,10 @@ def test_pipeline_mixin_inherits_the_runners_in_place_of_the_placeholders():
     import rpgmaker_job
     import translation_pipeline as tp
 
+    from video_subtitle_job import VideoSubtitleMixin
+
     assert tp.TranslationPipelineMixin.__bases__ == (tp.GlossaryPipelineMixin, image_job.ImageJobMixin,
-                                                     rpgmaker_job.RpgMakerJobMixin)
+                                                     rpgmaker_job.RpgMakerJobMixin, VideoSubtitleMixin)
     assert not hasattr(tp, "U7_PLACEHOLDERS")
     for name in rp.RUNNERS:
         assert name not in vars(tp.PipelineHooksMixin) and name not in tp.PIPELINE_HOOKS, name

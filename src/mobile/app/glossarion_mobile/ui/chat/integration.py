@@ -200,7 +200,9 @@ def _reader_workspace(folder: str, source: str = "") -> str:
     """
     if not folder or not os.path.isdir(folder):
         return ""
-    if os.path.isfile(os.path.join(folder, "translation_progress.json")):
+    from glossarion_mobile.services.workspace_sync import PROGRESS_FILE, VIDEO_RECORD, has_progress, is_video_folder
+
+    if has_progress(folder):
         return folder
     stem = os.path.splitext(os.path.basename(str(source or "")))[0].lower()
     candidates = []
@@ -209,7 +211,7 @@ def _reader_workspace(folder: str, source: str = "") -> str:
     except OSError:
         return ""
     for entry in entries:
-        progress = os.path.join(entry.path, "translation_progress.json")
+        progress = os.path.join(entry.path, VIDEO_RECORD if is_video_folder(entry.path) else PROGRESS_FILE)
         if entry.is_dir() and os.path.isfile(progress):
             if stem and entry.name.lower() == stem:
                 return entry.path
@@ -223,6 +225,10 @@ def _reader_workspace(folder: str, source: str = "") -> str:
 def _has_translation_progress(workspace: str) -> bool:
     """``translation_progress.json`` of ``workspace`` lists at least one chapter (blocking). The pipeline
     writes the file before its glossary pass, so an existing but empty one is no translation progress."""
+    from glossarion_mobile.services.workspace_sync import is_video_folder
+
+    if is_video_folder(workspace):
+        return True
     path = os.path.join(workspace, "translation_progress.json")
     try:
         with open(path, "r", encoding="utf-8") as handle:

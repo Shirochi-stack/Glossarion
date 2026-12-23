@@ -259,6 +259,9 @@ SECTION_DEFS = (
     ("other.tts_reasoning", "Text to Speech Reasoning", "other_settings",
      "A text model writes a speaking direction (emotion, tone, pace) for read-aloud voices that take one. "
      "The reader's toggle is the same switch."),
+    ("other.subtitles", "Subtitles", "other_settings",
+     "Video and audio files: what is translated, what is made and how the subtitles look. The questions of a run "
+     "change these too."),
     ("other.endpoints", "Custom API Endpoints", "other_settings", ""),
     ("other.debug", "Debug Controls", "other_settings", ""),
     ("other.output", "Output Settings", "other_settings", ""),
@@ -298,6 +301,7 @@ SITE_TO_SECTION = {
     "other.anti_duplicate": "other.anti_duplicate.core",
     "other.endpoints": "other.endpoints",
     "other.tts_reasoning": "other.tts_reasoning",
+    "other.subtitles": "other.subtitles",
     "other.debug": "other.debug",
     "other.output": "other.output",
     "other.danger": "other.danger",
@@ -332,6 +336,7 @@ GROUP_SECTIONS = {
 SECTION_PATTERNS = (
     (r"^(context_window_size)$", None),
     (r"^tts_reasoning_", "other.tts_reasoning"),
+    (r"^video_(subtitle|output|ocr)_", "other.subtitles"),
     (r"^qa_scanner_settings\.", "qa.settings"),
     (r"^ai_hunter_config\.", "qa.ai_hunter"),
     (r"^manga_settings\.", "manga.settings"),
@@ -744,6 +749,15 @@ CHOICES_OVERRIDES = {
     # tests/test_custom_image_references.py); a path of the user's own stays shown as custom
     "openai_endpoint_type": ("/chat/completions", "/images/generations", "/images/edits", "/v1/messages", "/v1/ocr",
                              "/{model_id}"),
+    # Other Settings › Subtitles (subtitle_style.FORMATS, pinned equal by tests/test_subtitle_style.py)
+    "video_subtitle_output_format": (("same", "Same as the subtitles"), ("srt", "SRT"), ("ass", "ASS"), ("vtt", "VTT")),
+    # ... › Picture subtitles (subtitle_ocr.LANGUAGES, pinned equal by tests/test_subtitle_ocr.py)
+    "video_ocr_language": (
+        ("auto", "Auto-detect"), ("korean", "Korean"), ("japanese", "Japanese"), ("chinese-simplified", "Chinese (Simplified)"),
+        ("chinese-traditional", "Chinese (Traditional)"), ("english", "English"),
+        ("latin", "Latin: French, German, Spanish..."), ("cyrillic", "Cyrillic: Russian, Ukrainian..."),
+        ("arabic", "Arabic"), ("greek", "Greek"), ("thai", "Thai"), ("devanagari", "Devanagari: Hindi, Marathi..."),
+        ("tamil", "Tamil"), ("telugu", "Telugu")),
 }
 
 # U9: types the generator inferred from a text widget although the stored value is structured
@@ -901,6 +915,41 @@ TOOLTIP_OVERRIDES = {
     "refinement_enhanced_user_prefix": (
         "Text inserted immediately before the user message when the chapter is refined as Enhanced "
         "(html2text) text. Whitespace and line breaks are preserved; leave blank to send nothing."),
+    # Other Settings › Subtitles (subtitle_settings / subtitle_style texts; the languages and the style are buttons)
+    "video_subtitle_ask_again": (
+        "Off: a video uses the choices below without asking, and what \"Transcribe with\" in Transcription Keys says."),
+    "video_subtitle_source": "What a video's translation starts from: the subtitles it already has, or its speech.",
+    "video_subtitle_source_language": (
+        "The language spoken in the video, and the subtitle track to use when it has several."),
+    "video_subtitle_output_format": "The format of the translated subtitles, inside the video and as files.",
+    "video_output_languages": "The languages a video is translated into, in their order.",
+    "video_subtitle_style": (
+        "Font, colours, outline and position of the translated subtitles, as an ASS style. ASS keeps all of it; SRT "
+        "and VTT keep a part."),
+    "video_subtitle_override_styles": (
+        "ASS subtitles: every style of the file gets this look. Positions and effects written in the lines "
+        "stay. Off: ASS subtitles keep their own styles."),
+    "video_subtitle_font_file": (
+        "A .ttf, .otf or .ttc file. It is added to MKV videos, so the subtitles look the same on every player."),
+    # ... › Picture subtitles (OCR) (subtitle_ocr texts, pinned by tests/test_subtitle_ocr.py)
+    "video_ocr_model": (
+        "The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one "
+        "for the language of the subtitles. Vision Keys sends each picture to a vision model: the entries of that key "
+        "pool, or the main model while the pool is off."),
+    "video_ocr_language": (
+        "For the automatic model. Auto-detect uses the language the track says, or finds it in the pictures."),
+    "video_ocr_use_detector": (
+        "A small detector (5 MB) finds the lines in each picture. Off: the picture is cut into lines at its empty "
+        "rows. Used by the models that run on this computer."),
+    "video_ocr_flatten_to_white": (
+        "Subtitles are mostly white letters on nothing; OCR reads dark letters on white better."),
+    "video_ocr_skip_pinyin_lines": (
+        "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."),
+    "video_ocr_skip_romanization_lines": (
+        "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."),
+    "video_ocr_system_prompt": "What is sent with each picture, exactly as it is written here.",
+    "video_ocr_user_prompt": "What is sent with each picture, exactly as it is written here.",
+    "video_ocr_workers": "How many pictures are sent at the same time with Vision Keys.",
     # Glossary Refinement › Description tracker: its entry-type dropdown and Custom types (taxonomy.json words)
     "glossary_description_tracker_mode": (
         "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
@@ -1025,6 +1074,10 @@ VISIBLE_IF = {
     "vision_ocr_batch_size": "output_mode:vision_request",
     "vision_ocr_skip_translation": "output_mode:vision",
     "vision_ocr_keep_images": "output_mode:vision",
+    # Other Settings › Subtitles › Picture subtitles (OCR): what the chosen model uses
+    "video_ocr_language": "subtitle_ocr:auto",
+    "video_ocr_use_detector": "subtitle_ocr:local",
+    **{f"video_ocr_{name}": "subtitle_ocr:keys" for name in ("system_prompt", "user_prompt", "workers", "api_delay")},
     # Glossary Manager: the extraction prompt (modes with extraction), the append format
     # (Append Glossary on) and the Minimal tab's Targeted Extraction Settings (Minimal mode)
     "unified_auto_glosary_prompt3": "glossary:extraction_prompt",
@@ -1053,6 +1106,8 @@ LABEL_OVERRIDES = {
     "show_cmd": "Show CMD",  # desktop: an ON/OFF toggle button whose text is set at runtime (2026-11-07)
     "model": "Model",
     "api_key": "API key",
+    "use_qa_scan_keys": "Use Vision Keys",  # the pool's name in the key manager
+    "qa_scan_keys": "Vision Keys",
     "active_profile": "Prompt profile",
     "auto_glossary_mode": "Glossary mode",
     "glossary_name_check_mode": "Glossary name check mode",
@@ -1090,6 +1145,29 @@ LABEL_OVERRIDES = {
     "interactive_images_skip_unspecified_art": "No pictures of characters with no appearance",
     # Other Settings › Custom API Endpoints: a combo built by qt_widget_helpers.fill_endpoint_type_combo
     "openai_endpoint_type": "Endpoint Type",
+    # Other Settings › Subtitles (texts of subtitle_settings / subtitle_style, pinned by tests/test_subtitle_style.py)
+    "video_subtitle_ask_again": "Ask how to translate videos when a run starts",
+    "video_subtitle_source": "Translate",
+    "video_subtitle_source_language": "Video language",
+    "video_output_mode": "Output",
+    "video_output_container": "Output container",
+    "video_subtitle_output_format": "Subtitle format",
+    "video_output_languages": "Translate into",
+    "video_subtitle_style": "Style",
+    "video_subtitle_style_mode": "Subtitle look",
+    "video_subtitle_override_styles": "Override styles",
+    "video_subtitle_font_file": "Subtitle font file",
+    # Other Settings › Subtitles › Picture subtitles (OCR) (texts of subtitle_ocr, pinned by tests/test_subtitle_ocr.py)
+    "video_ocr_model": "Read with",
+    "video_ocr_language": "Subtitle language",
+    "video_ocr_use_detector": "Find the text lines first",
+    "video_ocr_flatten_to_white": "Dark text on white",
+    "video_ocr_skip_pinyin_lines": "Leave out pinyin lines",
+    "video_ocr_skip_romanization_lines": "Leave out romanization lines",
+    "video_ocr_system_prompt": "System prompt (Vision Keys)",
+    "video_ocr_user_prompt": "User prompt (Vision Keys)",
+    "video_ocr_workers": "Pictures at once",
+    "video_ocr_api_delay": "Delay between requests (s)",
 }
 
 

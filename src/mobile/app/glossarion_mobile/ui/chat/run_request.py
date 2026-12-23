@@ -158,7 +158,7 @@ def prepare_direct_text_run(
     as-is, markup/subtitle/log files adapted to ``<stem>.txt``, the per-run manual
     glossary materialised in the temp root). Mobile passes ``temp_dir`` (an app folder
     that survives a restart, so Resume continues from ``translation_progress.json``) and
-    the extra attachment types the chat accepts (ZIP, SDLXLIFF, MP4).
+    the extra attachment types the chat accepts (ZIP, SDLXLIFF, video and audio).
 
     Blocking file I/O: call it off the UI loop. Raises ``FileNotFoundError`` when the
     attachment or the selected manual glossary is gone (desktop messages).

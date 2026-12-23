@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Helpers for the mobile wheelhouse (cryptography 50.0.2, Pillow 13.0.0, llama-cpp-python) in CI.
+"""Helpers for the mobile wheelhouse (cryptography 50.0.2, Pillow 13.0.0, llama-cpp-python, PyAV with FFmpeg,
+pywhispercpp) in CI.
 
 Stdlib only, Python 3.11+. Every pinned value comes from ``wheelhouse.toml`` (next to this
 file); ``assert-selftest`` also reads the pins in ``src/mobile/pyproject.toml``. The manifest
@@ -118,6 +119,11 @@ PILLOW_IOS_MODULES = PILLOW_MODULES + ("_avif", "_imagingcms")
 PILLOW_IOS_FEATURES = ("avif", "littlecms2")
 PYTHON_FRAMEWORK = "@rpath/Python.framework/Python"
 IOS_ALLOWED_DYLIB = re.compile(r"^(@rpath/Python\.framework/Python|/usr/lib/.+|/System/Library/.+)$")
+# PyAV's extension modules also link the FFmpeg dylibs of flet-libffmpeg (av/__init__.py loads those first).
+AV_DYLIB = re.compile(r"^@rpath/lib(av|sw)[a-z]+\.dylib$")
+# pywhispercpp: the module every CPU runs, and on arm64 devices the dotprod + fp16 one (recipes/pywhispercpp).
+WHISPER_MODULE, WHISPER_FAST_MODULE = "_pywhispercpp", "_pywhispercpp_fast"
+WHISPER_FAST_TARGETS = ("arm64-v8a", "iphoneos.arm64")
 # Static OpenSSL archives (stage-openssl keeps exactly the staged pair in the support tree).
 OPENSSL_ARCHIVES = ("libcrypto.a", "libssl.a")
 # C names of OpenSSL's API (libcrypto + libssl). A native module that imports one of these is
@@ -238,6 +244,9 @@ class Ctx:
                               f"{meta.get('ios_deployment_target')!r}, {self.manifest_path.name} has "
                               f"ios_deployment_target {self.ios_deployment_target_text!r} (set it in the "
                               f"recipe's iOS branch: forge passes no outer environment to the build)")
+        if meta.get("url", wheel.sdist_url) != wheel.sdist_url:
+            raise WheelsError(f"{path}/meta.yaml builds {meta['url']}, {self.manifest_path.name} has sdist_url "
+                              f"{wheel.sdist_url} (forge would download it itself, unchecked)")
         return path
 
     def needs_openssl(self, packages=None) -> bool:
@@ -245,8 +254,8 @@ class Ctx:
 
 
 def recipe_meta(path: Path) -> dict:
-    """package.name, package.version, build.number, whether requirements.host lists openssl and
-    build.script_env's IPHONEOS_DEPLOYMENT_TARGET (``ios_deployment_target``).
+    """package.name, package.version, build.number, source.url, whether requirements.host lists openssl
+    and build.script_env's IPHONEOS_DEPLOYMENT_TARGET (``ios_deployment_target``).
 
     A line-based read of our own forge recipes (no YAML parser in the stdlib). Lines that are
     comments (including the ``# {% if %}`` Jinja branches) are skipped, so a value set in any
@@ -270,6 +279,8 @@ def recipe_meta(path: Path) -> dict:
             out[m.group(1)] = m.group(2)
         elif section == "build" and indent == 2 and m and m.group(1) == "number":
             out["number"] = m.group(2)
+        elif section == "source" and indent == 2 and m and m.group(1) == "url":
+            out["url"] = m.group(2)
         elif section == "build" and sub == "script_env" and indent == 4 and m \
                 and m.group(1) == "IPHONEOS_DEPLOYMENT_TARGET":
             out["ios_deployment_target"] = m.group(2)
@@ -388,9 +399,11 @@ def fetch_plan(ctx: Ctx, packages, dest: Path, hexagon_dest: Path | None = None)
         url, locked = entry
         if locked != w.sdist_sha256:
             raise WheelsError(f"{w.name} {w.version}: uv.lock sdist sha256 {locked} != wheelhouse.toml {w.sdist_sha256}")
-        # forge's PythonPackageBuilder reads downloads/<recipe package.name>-<version>.tar.gz
-        forge_name = recipe_meta(ctx.recipe_dir(w) / "meta.yaml")["name"]
-        items.append((url, dest / f"{forge_name}-{w.version}.tar.gz", w.sdist_sha256))
+        # forge's PythonPackageBuilder reads downloads/<recipe package.name>-<version>.tar.gz, a recipe with a
+        # source.url (flet-libffmpeg) downloads/<the url's file name>
+        meta = recipe_meta(ctx.recipe_dir(w) / "meta.yaml")
+        name = meta["url"].rsplit("/", 1)[-1] if meta.get("url") else f"{meta['name']}-{w.version}.tar.gz"
+        items.append((url, dest / name, w.sdist_sha256))
     return items
 
 
@@ -1725,7 +1738,8 @@ def check_ios_binary(name: str, data: bytes, target: str, package: str, openssl:
         if version[:2] > limit:
             errors.append(f"{name}: minos {'.'.join(map(str, version))} ({cmd}) is above "
                           f"{'.'.join(map(str, limit))}")
-    bad = [d for d in macho["dylibs"] if not IOS_ALLOWED_DYLIB.match(d) or "clang_rt" in d]
+    bad = [d for d in macho["dylibs"] if not (IOS_ALLOWED_DYLIB.match(d) or (package == "av" and AV_DYLIB.match(d)))
+           or "clang_rt" in d]
     if bad:
         errors.append(f"{name}: links {bad} (only @rpath/Python.framework/Python and system libraries)")
     if package == "cryptography" and name.rsplit("/", 1)[-1].startswith("_rust."):
@@ -1758,6 +1772,15 @@ def verify_native_wheel(path: Path, package: str, target: str, openssl: str, min
                 if not errs:
                     notes.append(f"{path.name}: {name} {describe_macho(parse_macho(data))}")
             errors += [f"{path.name}: {e}" for e in errs]
+        if package == "pywhispercpp":
+            wanted = (WHISPER_MODULE,) + ((WHISPER_FAST_MODULE,) if target in WHISPER_FAST_TARGETS else ())
+            if sorted(n.split(".", 1)[0] for n in sos) != sorted(wanted):
+                errors.append(f"{path.name}: holds {sos}, expected exactly the modules {list(wanted)}")
+            for name in sos if target == "arm64-v8a" else ():
+                errs, note = _check_aarch64_features(f"{path.name}: {name}", zf.read(name),
+                                                     ("dotprod",) if WHISPER_FAST_MODULE in name else None)
+                errors += errs
+                notes += [note] if note else []
         if package == "pillow":
             # iOS: PyPI's official wheel; a build without AVIF / ImageCms is a reduced one (pypi.flet.dev's)
             for module in PILLOW_MODULES if cmw.platform_of(target) == "android" else PILLOW_IOS_MODULES:
@@ -1825,6 +1848,7 @@ def cmd_verify_native(ctx: Ctx, args) -> int:
 # ============================================================================ installed index packages
 # Native packages `flet build` installs from pypi.flet.dev (not from our wheelhouse) whose libraries we
 # check after every build: what pip put into build/site-packages/<arch> is what the app loads.
+FFMPEG_LIBS = ("libavutil", "libswresample", "libswscale", "libavcodec", "libavformat", "libavfilter", "libavdevice")
 IOS_LLAMA_LIBS = ("libggml-base", "libggml-cpu", "libggml-metal", "libggml", "libllama", "libmtmd")
 SITE_PROFILES = {
     # The built-in llama.cpp engine: pure ctypes over five shared libraries (our own build of forge's
@@ -1880,6 +1904,18 @@ SITE_PROFILES = {
         "min_build": 1000,
         "android_system": ("libc.so", "libm.so", "libdl.so", "liblog.so"),
         "android_cxx": "libc++_shared.so",
+    },
+    # FFmpeg for PyAV (recipes/flet-libffmpeg): plain C, seven shared libraries PyAV's modules link.
+    "flet-libffmpeg": {
+        "lib_dir": "opt/lib",
+        "libs": FFMPEG_LIBS,
+        "min_build": 1000,
+        "android_system": ("libc.so", "libm.so", "libdl.so", "libz.so", "liblog.so", "libandroid.so"),
+        "android_cxx": "libc++_shared.so",
+        # FFmpeg's configure links these to every library on Apple systems; all three are in iOS 13
+        "ios_frameworks": dict.fromkeys(FFMPEG_LIBS, ("CoreFoundation", "CoreVideo", "CoreMedia")),
+        # every library says how it was built (avutil_configuration()) and under which licence
+        "lgpl": True,
     },
 }
 
@@ -1973,6 +2009,16 @@ def _any_ndk(ctx: Ctx) -> Path | None:
             if ndks:
                 return ndks[-1]
     return None
+
+
+def lgpl_errors(name: str, data: bytes) -> list:
+    """FFmpeg's libraries must be the LGPL 2.1 build: no GPL, version 3 or non-free part switched on. Each carries its
+    licence and configure line as text."""
+    errors = [f"{name}: built with {flag.decode()}" for flag in (b"--enable-gpl", b"--enable-nonfree", b"--enable-version3")
+              if flag in data]
+    if b"LGPL version 2.1 or later" not in data:
+        errors.append(f"{name}: does not say \"LGPL version 2.1 or later\"")
+    return errors
 
 
 def _shared_libs(lib_dir: Path, platform: str) -> dict:
@@ -2180,6 +2226,8 @@ def verify_profile_wheel(path: Path, package: str, target: str, minos: tuple, st
             errors.append(f"{path.name}: {profile['lib_dir']} holds {sorted(libs)}, expected exactly "
                           f"{sorted(expected)}")
             libs = {k: v for k, v in libs.items() if k in expected}
+        if profile.get("lgpl"):
+            errors += [f"{path.name}: {e}" for lib in libs.values() for e in lgpl_errors(lib.name, lib.read_bytes())]
         if platform == "android":
             cxx, problem = stubs.libcxx(target) if stubs is not None else (None, "no NDK given")
             if cxx is None:

@@ -115,6 +115,7 @@ SPECIALISED_PROFILES = frozenset((
     "Original",
     "SDLXLIFF Editing v2",
     "Subtitle Translation",
+    "Transcription",
 ))
 TRANSLATION_GROUP = "Translation"
 SPECIALISED_GROUP = "Specialised"

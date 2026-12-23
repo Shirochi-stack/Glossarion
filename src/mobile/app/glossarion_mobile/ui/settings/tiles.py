@@ -278,6 +278,10 @@ class SettingTile:
         self.path = config_path(spec)  # nested settings live inside their parent object
         self.label = label_for(spec)
         self.help = help_line(spec)
+        if "this computer" in self.help:  # "this device" on a phone
+            import transcription_core
+
+            self.help = transcription_core.here(self.help)
         self.config = config if config is not None else EffectiveConfig(ctx.store)
         self.include_dependencies = include_dependencies
         self.available, self.unavailable_reason = ctx.schema.availability(self.key)
@@ -1033,6 +1037,149 @@ class DropdownTile(_ChoiceTile):
             self.choose(int(value))
 
 
+class VideoLanguageTile(DropdownTile):
+    """Subtitles › Video language: the list of the run's questions."""
+
+    def options(self) -> list[tuple[Any, str]]:
+        from subtitle_settings import audio_languages
+
+        return list(audio_languages())
+
+    def summary(self) -> str:
+        return dict(self.options()).get(self.value()) or super().summary()
+
+
+class VideoContainerTile(DropdownTile):
+    """Subtitles › Output container: "Same as input" says what an MP4 or WebM does to the style."""
+
+    def _badge_controls(self) -> list[ft.Control]:
+        import video_media
+
+        out = super()._badge_controls()
+        if self.value() == "same" and self.store.effective(("video_output_mode",)) != "files":
+            color = semantic("warning", False)
+            out.append(ft.Text("⚠️ " + video_media.STYLE_WARNING, theme_style=ft.TextThemeStyle.BODY_SMALL, color=color,
+                               key="container-style-warning"))
+        return out
+
+
+class SubtitleOcrModelTile(DropdownTile):
+    """Subtitles › Read with: the models of ``subtitle_ocr``; its last row asks for one from Hugging Face."""
+
+    inline_capable = False
+    CUSTOM = "custom"
+
+    def options(self) -> list[tuple[Any, str]]:
+        import subtitle_ocr
+
+        return subtitle_ocr.model_choices(self.config) + [(self.CUSTOM, subtitle_ocr.CUSTOM_LABEL)]
+
+    def summary(self) -> str:
+        return dict(self.options()).get(self.value() or "auto") or super().summary()
+
+    def build_editor_row(self) -> Optional[ft.Control]:
+        import subtitle_ocr
+
+        row = super().build_editor_row()
+        self.custom_field = commit_on_blur(
+            ft.TextField(color=ft.Colors.ON_SURFACE, value="", dense=True, visible=False, key="video-ocr-custom",
+                         hint_text=subtitle_ocr.CUSTOM_HINT, border_radius=tokens.RADII["field"]),
+            lambda _text: self.use_custom())
+        return ft.Column([row, self.custom_field], spacing=6, tight=True)
+
+    def refresh_value(self) -> None:
+        super().refresh_value()
+        self.custom_field.visible = False
+
+    def choose(self, index: int) -> bool:
+        import subtitle_ocr
+
+        options = self.options()
+        if not 0 <= index < len(options) or options[index][0] != self.CUSTOM:
+            return super().choose(index)
+        value, prefix = str(self.value() or ""), subtitle_ocr.CUSTOM_PREFIX
+        self.custom_field.value = value[len(prefix):] if value.startswith(prefix) else ""
+        self.custom_field.visible = True
+        self.ctx.push(self.control)
+        return False
+
+    def use_custom(self) -> bool:
+        import subtitle_ocr
+
+        text = str(self.custom_field.value or "").strip()
+        if not self.custom_field.visible:
+            return False
+        if not text:   # nothing typed: the choice of before
+            self.refresh()
+            return False
+        try:
+            return self.apply(subtitle_ocr.custom_choice(text))
+        except subtitle_ocr.OcrError as exc:
+            self.set_error(str(exc))
+            self.ctx.push(self.control)
+            return False
+
+
+class VideoLanguagesTile(SettingTile):
+    """Subtitles › Translate into: the languages to tick and drag into order, as in the "Video translation" question."""
+
+    kind = "list"
+
+    def summary(self) -> str:
+        from subtitle_settings import languages_summary
+
+        return languages_summary(self.config)
+
+    def activate(self) -> Any:
+        import subtitle_settings as ss
+        from glossarion_mobile.ui.settings.subtitle_style_editor import VideoLanguagesEditor
+
+        self.editor = VideoLanguagesEditor(
+            self.ctx, title=self.label, languages=ss.language_choices(ss.load(self.config).languages),
+            on_save=lambda ticked: self.save_from_editor(ss.kept_languages(self.config, ticked))).show()
+        return self.editor
+
+
+class SubtitleStyleTile(SettingTile):
+    """Subtitles › Style: opens the style editor, which writes the four style settings together."""
+
+    def values(self) -> dict:
+        import subtitle_settings as ss
+
+        return ss.style_values(ss.load(self.config))
+
+    def summary(self) -> str:
+        from subtitle_settings import style_summary
+
+        return style_summary(self.values())
+
+    @property
+    def stored(self) -> bool:
+        return any(self.store.has((key,)) for key in self.values())
+
+    def activate(self) -> Any:
+        from glossarion_mobile.ui.settings.subtitle_style_editor import SubtitleStyleEditor
+
+        self.editor = SubtitleStyleEditor(
+            self.ctx, values=self.values(), output_format=str(self.config.get("video_subtitle_output_format") or "same"),
+            on_save=self.save_values).show()
+        return self.editor
+
+    def save_values(self, values: dict) -> None:
+        self.store.set_many(values)
+        self.refresh()
+
+    def reset(self) -> bool:
+        if not self.editable or not self.stored:
+            return False
+        old = {key: value for key, value in self.values().items() if self.store.has((key,))}
+        for key in old:
+            self.store.unset((key,))
+        self.refresh()
+        self.ctx.say(f"{self.label} reset to default", "Undo", lambda: self.save_values(old))
+        return True
+
+
 class ContextModeTile(DropdownTile):
     """U9: the desktop Context Mode combo (Off · Contextual History · Rolling Summary (Replace) · Rolling
     Summary (Append)): not a config key - it shows ``settings_rules.context_mode`` of the stored flags and
@@ -1726,6 +1873,12 @@ TILE_CLASSES: dict[str, type] = {
 }
 
 
+#: Subtitles: the settings with a tile of their own
+VIDEO_TILES = {"video_subtitle_source_language": VideoLanguageTile, "video_output_container": VideoContainerTile,
+               "video_output_languages": VideoLanguagesTile, "video_subtitle_style": SubtitleStyleTile,
+               "video_ocr_model": SubtitleOcrModelTile}
+
+
 def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
               include_dependencies: bool = True) -> SettingTile:
     key = str(spec_attr(spec, "key", ""))
@@ -1755,6 +1908,8 @@ def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
         cls = CountRangeTile
     elif key == MODEL_KEY and len(config_path(spec)) == 1:
         cls = ModelTile
+    elif key in VIDEO_TILES:
+        cls = VIDEO_TILES[key]
     else:
         cls = TILE_CLASSES.get(tile_kind(spec, ctx.store.get(config_path(spec))), TextTile)
     return cls(spec, ctx, config=config, include_dependencies=include_dependencies)

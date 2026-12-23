@@ -1,4 +1,19 @@
-import type { CSSProperties, ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+
+/** Escape closes the dialog called `label`: only the one on top, and an open dropdown menu first. */
+export function useEscape(label: string, onClose: () => void, open = true) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector("[data-gl-portal-menu]")) return;
+      if ([...document.querySelectorAll(".modal-panel")].at(-1)?.getAttribute("aria-label") === label) close.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [label, open]);
+}
 
 /**
  * A dialog that fits the window at any size (styles: .modal-overlay / .modal-panel in tokens.css).

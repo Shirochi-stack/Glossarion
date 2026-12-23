@@ -194,6 +194,10 @@ class BookPageScreen(Screen):
         from glossarion_mobile.ui.library.update_tab import UpdateEpubTab
 
         self.overview = OverviewTab(self)
+        from glossarion_mobile.services.workspace_sync import is_video_folder
+
+        if is_video_folder(pm.book_workspace(self.service, self.book)):
+            from glossarion_mobile.ui.library.video_tab import VideoTab as ChaptersTab  # a video's stages
         self.chapters = ChaptersTab(self, initial_filter=self.initial_filter,
                                     initial_range=take_range_request(self.bid))  # U9 /retranslate <range>
         self.glossary_tab = GlossaryTab(self)
@@ -789,7 +793,7 @@ class BookPageScreen(Screen):
             return await self.translate_game()
         from glossarion_mobile.ui.library.translate_sheet import open_translate_sheet
 
-        return await open_translate_sheet(self.ctx, [self.book])
+        return await open_translate_sheet(self.ctx, [await self.ctx.io(pm.run_row, self.service, self.book)])
 
     async def translate_game(self) -> Optional[str]:
         """An RPG Maker game's page: the ``rpgmaker`` job continues with what is missing, failed or reset."""

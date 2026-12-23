@@ -3,10 +3,12 @@
 // same with a Yes / No box listing every file, its size and where it comes from. The desktop app's
 // engine always asks and waits for this box, even while the window is hidden in the tray; only a
 // headless server no window ever polled downloads without asking. A "No" is remembered by the
-// engine for this run.
+// engine for this run. A question can bring its own buttons and a "Don't ask again" box instead: the GPU
+// build of KoboldCpp for transcription, the CPU, or an API key.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/controls";
 import type { DownloadQuestion } from "../../lib/api";
+import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 
 export const POLL_MS = 3000;
@@ -14,6 +16,7 @@ export const POLL_MS = 3000;
 export function DownloadConfirm() {
   const api = useWorkspace((s) => s.api);
   const [question, setQuestion] = useState<DownloadQuestion | null>(null);
+  const [remember, setRemember] = useState(false);
   const answering = useRef(false);
 
   const poll = useCallback(async () => {
@@ -34,20 +37,28 @@ export function DownloadConfirm() {
   }, [api, poll]);
 
   const answer = useCallback(
-    async (accept: boolean) => {
+    async (accept: boolean, choice = "") => {
       if (!api || !question) return;
       answering.current = true;
       try {
-        await api.answerDownload(question.id, accept);
+        if (question.choices?.length) {
+          const { saved } = await api.answerQuestion(question.id, choice, remember);
+          if (Object.keys(saved ?? {}).length) {
+            useSettings.setState((s) => ({ config: { ...s.config, ...saved } }));
+          }
+        } else {
+          await api.answerDownload(question.id, accept);
+        }
       } catch {
         // already answered (another window): the next poll shows what is left
       } finally {
         answering.current = false;
         setQuestion(null);
+        setRemember(false);
         void poll();
       }
     },
-    [api, question, poll],
+    [api, question, remember, poll],
   );
 
   return (
@@ -58,6 +69,20 @@ export function DownloadConfirm() {
       confirmLabel="Download"
       onConfirm={() => void answer(true)}
       onCancel={() => void answer(false)}
-    />
+      choices={question?.choices}
+      onChoice={(id) => void answer(true, id)}
+    >
+      {question?.remember && (
+        <label className="mt-3 flex cursor-pointer items-center gap-2 text-[12.5px] text-fg">
+          <input
+            type="checkbox"
+            checked={remember}
+            onChange={(e) => setRemember(e.target.checked)}
+            className="h-3.5 w-3.5 accent-[var(--accent)]"
+          />
+          {question.remember}
+        </label>
+      )}
+    </ConfirmModal>
   );
 }

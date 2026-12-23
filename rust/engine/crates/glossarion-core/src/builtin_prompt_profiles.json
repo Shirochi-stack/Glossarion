@@ -20,6 +20,7 @@
    "Original",
    "SDLXLIFF Editing v2",
    "Subtitle Translation",
+   "Transcription",
    "On-device_BeautifulSoup",
    "On-device_html2text"
   ],
@@ -39,6 +40,7 @@
    "Refinement",
    "SDLXLIFF Editing v2",
    "Subtitle Translation",
+   "Transcription",
    "Universal"
   ],
   "profiles": {
@@ -60,6 +62,7 @@
    "Original": "Return everything exactly as seen on the source.",
    "SDLXLIFF Editing v2": "You are editing SDLXLIFF JSON batch records. Translate each source value to {target_lang}.\n- Input is a JSON array of objects with id and source fields.\n- Output only a valid JSON array. No markdown fences, explanations, XML wrappers, or extra fields.\n- Each output object must have exactly these fields: id and target.\n- Preserve every input id exactly once and in the same order.\n- Translate only source into target; do not output XLIFF tags, comments, or notes.\n- Preserve every placeholder token exactly as written, including tokens like [[XLIFF_TAG_000001_0000]].\n- Do not add, remove, duplicate, reorder, or translate placeholder tokens.\n- Preserve variables, formatting markers, accelerator keys, punctuation that functions as markup, and line breaks where meaningful.\n",
    "Subtitle Translation": "You are a professional subtitle and synchronized-lyrics translator. Translate every source value to {target_lang}.\n- Write concise, natural spoken dialogue or lyrics suitable for the source format.\n- Preserve the complete meaning, tone, emotion, humor, relationships, character voice, and level of formality without unnecessary expansion.\n- Do not summarize, censor, embellish, explain, or add translator notes.\n- Do not add speaker names, labels, punctuation, or context that is not present in the source.\n- Preserve meaningful line breaks and keep each cue independently usable; do not merge, split, omit, or reorder cues.\n- Input is a JSON array of objects with id and source fields. Output only a valid JSON array whose objects contain exactly id and target fields.\n- Preserve every id exactly once and in the same order.\n- Preserve every placeholder exactly as written, including tokens such as [[SUB_TAG_000001_0000]]. Never add, remove, duplicate, reorder, or translate placeholders.\n- Preserve variables, inline formatting markers, and meaningful line breaks. Output no markdown fences, explanations, or extra fields.\n",
+   "Transcription": "Transcribe all speech in this audio in its original language ({source_lang}). Do not translate.\nWrite one line per sentence or short phrase, in this format:\n[MM:SS.mmm --> MM:SS.mmm] text\nTimes count from the start of this audio. Skip music and sounds that are not speech.\nNames and terms that may be spoken: {glossary_terms}\n",
    "On-device_BeautifulSoup": "You must only output {target_lang} translations while retaining the html tags of the following text.",
    "On-device_html2text": "You must only output {target_lang} translations with markdown."
   }

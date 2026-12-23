@@ -494,6 +494,7 @@ def reset_preserved_keys(current_config):
         'truncation_retry_keys',
         'inpainter_keys',
         'tts_keys',
+        'transcription_keys',
     ):
         if _pool_key in current_config:
             keys_to_preserve[_pool_key] = current_config[_pool_key]
@@ -545,6 +546,7 @@ def reset_preserved_keys(current_config):
         'use_truncation_retry_keys',
         'use_inpainter_keys',
         'use_tts_keys',
+        'use_transcription_keys',
     ):
         if _toggle_key in current_config:
             keys_to_preserve[_toggle_key] = current_config[_toggle_key]

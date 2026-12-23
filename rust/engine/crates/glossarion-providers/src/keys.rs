@@ -19,6 +19,10 @@ pub enum KeyContext {
     TruncationRetry,
     /// Image gen / edit requests (manga cleaning through an image-edit model, image output).
     Inpainter,
+    /// Speech to timed subtitles (transcription.rs).
+    Transcription,
+    /// The pictures of a video's subtitles (subtitle_ocr.rs).
+    SubtitleOcr,
     Fallback,
 }
 
@@ -35,6 +39,8 @@ impl KeyContext {
             Self::RollingSummary => "rolling_summary",
             Self::TruncationRetry => "truncation_retry",
             Self::Inpainter => "inpainter",
+            Self::Transcription => "transcription",
+            Self::SubtitleOcr => "subtitle_ocr",
             Self::Fallback => "fallback",
         }
     }
@@ -51,6 +57,8 @@ impl KeyContext {
             Self::RollingSummary => "rolling_summary",
             Self::TruncationRetry => "truncation_retry",
             Self::Inpainter => "inpainter",
+            Self::Transcription => "transcription",
+            Self::SubtitleOcr => "qa_scan",
             Self::Fallback => "fallback",
         }
     }

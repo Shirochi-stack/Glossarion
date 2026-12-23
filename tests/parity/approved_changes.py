@@ -7328,6 +7328,42 @@ _NEW_BATCH_HEADER_PROMPT = _OLD_BATCH_HEADER_PROMPT.replace(
     "- Preserve the chapter number format exactly as shown.\n",
     "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n")
 
+# 2026-12-22 Transcription key pool (transcription_keys / use_transcription_keys, USE_TRANSCRIPTION_KEYS /
+# TRANSCRIPTION_API_KEYS) and the built-in "Transcription" prompt profile (video and audio files to subtitles).
+_TRANSCRIPTION_PROMPT = (
+    "Transcribe all speech in this audio in its original language ({source_lang}). Do not translate.\n"
+    "Write one line per sentence or short phrase, in this format:\n"
+    "[MM:SS.mmm --> MM:SS.mmm] text\n"
+    "Times count from the start of this audio. Skip music and sounds that are not speech.\n"
+    "Names and terms that may be spoken: {glossary_terms}\n")
+_TRANSCRIPTION_VAR_ROW = _after("        self.use_tts_keys_var = self.config.get('use_tts_keys', False)",
+                                "        self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)")
+_TRANSCRIPTION_PROFILE_LIST_ROW = _after('            "Subtitle Translation",', '            "Transcription",')
+_TRANSCRIPTION_DEFAULT_PROMPT_ROW = _after(
+    '            "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,',
+    f'            "Transcription": {_TRANSCRIPTION_PROMPT!r},')
+
+
+def _transcription_pool(indent, config):
+    """key_pools.export_key_pool_env / apply_key_pools_to_runtime (translator_gui before U1): the pool after Audio/TTS."""
+    pad = " " * indent
+    return [
+        _after(pad + f"os.environ['TTS_API_KEYS'] = json.dumps({config}.get('tts_keys', []))",
+               pad + f"os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if {config}.get('use_transcription_keys', False) else '0'",
+               pad + f"os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps({config}.get('transcription_keys', []))"),
+        (pad + "    UnifiedClient.clear_in_memory_tts_keys()\n" + pad[4:] + "except Exception:\n",
+         pad + "    UnifiedClient.clear_in_memory_tts_keys()\n"
+         + pad + f"if {config}.get('use_transcription_keys', False) and {config}.get('transcription_keys', []):\n"
+         + pad + "    UnifiedClient.set_in_memory_transcription_keys(\n"
+         + pad + f"        {config}.get('transcription_keys', []),\n"
+         + pad + f"        force_rotation={config}.get('force_key_rotation', True),\n"
+         + pad + f"        rotation_frequency={config}.get('rotation_frequency', 1),\n"
+         + pad + "    )\n"
+         + pad + "else:\n"
+         + pad + "    UnifiedClient.clear_in_memory_transcription_keys()\n"
+         + pad[4:] + "except Exception:\n"),
+    ]
+
 
 # 2026-12-21 Glossary name check is NER only: 'Use Named Entity Recognition model (NER)'
 # (glossary_name_check_use_ner / GLOSSARY_NAME_CHECK_USE_NER) is removed, Glossary Name Check Mode
@@ -9633,6 +9669,48 @@ APPROVED = (
                 "chapter numbers untranslated)",
         "source": _HEADER_NUMBER_LINE_ROWS,
         "values": {"batch_header_prompt": (_OLD_BATCH_HEADER_PROMPT, _NEW_BATCH_HEADER_PROMPT)},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New Transcription key pool (transcription_keys / use_transcription_keys, off): exported and set up like "
+                "the other dedicated pools; its page's 'Transcribe with' (video_transcribe_backend, ask) and "
+                "'koboldpull/ transcribes on' (transcription_local_device, ask), written only there and by \"Don't ask "
+                "again\" on the GPU question; new built-in 'Transcription' prompt profile after 'Subtitle Translation' "
+                "(always included, cannot be deleted)",
+        "source": {
+            "src/owner_state.py": [_TRANSCRIPTION_VAR_ROW, _TRANSCRIPTION_PROFILE_LIST_ROW,
+                                   _TRANSCRIPTION_DEFAULT_PROMPT_ROW],
+            "src/translator_gui.py": [_TRANSCRIPTION_VAR_ROW, _TRANSCRIPTION_PROFILE_LIST_ROW,
+                                      _TRANSCRIPTION_DEFAULT_PROMPT_ROW, *_transcription_pool(12, "self.config")],
+            "src/key_pools.py": _transcription_pool(8, "config"),
+        },
+        "values": {},
+        "inserts": [
+            {"parents": ("default_prompts", "prompt_profiles"), "after": "Subtitle Translation",
+             "key": "Transcription", "value": _TRANSCRIPTION_PROMPT},
+        ],
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New Other Settings section 'Subtitles' (row 6, the sections below move down one row) for video and audio "
+                "files: video_subtitle_ask_again (on; moved from the Transcription Keys page), video_subtitle_source "
+                "(ask), video_subtitle_source_language (auto), video_output_mode (mux), video_output_container (same), "
+                "video_output_languages ([]: the output language), video_subtitle_output_format (same), and the style "
+                "editor's video_subtitle_style_mode (keep), video_subtitle_style (''), video_subtitle_override_styles "
+                "(off) and video_subtitle_font_file (''). Written only by this section and by a run's questions "
+                "(self.config), read by subtitle_settings.load: no variable, no environment variable",
+        "source": {},
+        "values": {},
+    },
+    {
+        "date": "2026-12-22",
+        "what": "New group 'Picture subtitles (OCR)' at the end of Other Settings > Subtitles, read on this computer or "
+                "with the Vision Keys pool, whose description names them: video_ocr_model (auto), video_ocr_language (auto), video_ocr_use_detector (on), "
+                "video_ocr_flatten_to_white (on), video_ocr_skip_pinyin_lines (on), video_ocr_skip_romanization_lines (on), "
+                "video_ocr_system_prompt and video_ocr_user_prompt (the owner's ocrrr texts), video_ocr_workers (4) and "
+                "video_ocr_api_delay (0). Written only by this group (self.config), read by subtitle_ocr.load",
+        "source": {},
+        "values": {},
     },
     {
         "date": "2026-12-21",

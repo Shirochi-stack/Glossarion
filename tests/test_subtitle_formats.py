@@ -254,7 +254,11 @@ def _plan_model():
     spec = importlib.util.spec_from_file_location("_plan_model_for_subtitles", MOBILE / "ui" / "chat" / "plan_model.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    sys.path.insert(0, str(MOBILE.parent))   # it takes the video extensions from services/media_types.py
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(MOBILE.parent))
     return module
 
 

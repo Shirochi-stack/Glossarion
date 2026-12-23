@@ -242,7 +242,7 @@ class ModelDownloadRow:
 
 
 class ModelManagerSheet:
-    """Every downloadable model (detector, inpainting, OCR, the name check's NER model) with its row and the
+    """Every downloadable model (detector, inpainting, OCR, the name check's NER model, picture subtitles) with its row and the
     disk usage."""
 
     def __init__(self, ctx: Any, manager: svc.ModelManager, *, on_change: Optional[Callable[[Any], Any]] = None) -> None:
@@ -254,7 +254,7 @@ class ModelManagerSheet:
                              key="mm-usage")
         controls: list = []
         groups = (("detector", "Bubble detection"), ("inpaint", "Inpainting"), ("ocr", "OCR"),
-                  ("ner", "Glossary name check (NER)"))
+                  ("ner", "Glossary name check (NER)"), ("subtitle_ocr", "Picture subtitles"))
         entries = manager.entries()
         for kind, title in groups:
             members = [e for e in entries if e.kind == kind]
@@ -263,7 +263,7 @@ class ModelManagerSheet:
             controls.append(section_title(title))
             for entry in members:
                 row = ModelDownloadRow(ctx, manager, entry.id, key_prefix=f"mm-{entry.id}",
-                                       on_change=self._changed, allow_load=kind not in ("ocr", "ner"))
+                                       on_change=self._changed, allow_load=kind in ("detector", "inpaint"))
                 self.rows[entry.id] = row
                 controls.append(row.control)
         others = [e for e in entries if e.kind not in dict(groups)]

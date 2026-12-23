@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Crash-safe atomic file write: writes to a sibling `.tmp.<pid>` file then renames into place.
-fn atomic_write(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -491,24 +491,27 @@ enum CardWork {
     Fix { file: String, prompt: String },
 }
 
+/// Where the answer to the question of a waiting run goes ([`JobEngine::ask_question`]).
+pub(crate) type AnswerSlot = Arc<Mutex<Option<oneshot::Sender<Value>>>>;
+
 struct ActiveRun {
     info: JobInfo,
     cancel: CancellationToken,
     soft_stop: Arc<AtomicBool>,
-    answer_tx: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+    answer_tx: AnswerSlot,
 }
 
 #[derive(Clone)]
 pub struct JobEngine {
-    db: Db,
-    config: ConfigStore,
-    glossary: GlossaryStore,
-    progress: ProgressStore,
-    providers: Arc<Mutex<ProviderRegistry>>,
-    bus: EventBus,
+    pub(crate) db: Db,
+    pub(crate) config: ConfigStore,
+    pub(crate) glossary: GlossaryStore,
+    pub(crate) progress: ProgressStore,
+    pub(crate) providers: Arc<Mutex<ProviderRegistry>>,
+    pub(crate) bus: EventBus,
     state: Arc<Mutex<(Option<ActiveRun>, Vec<JobInfo>)>>,
     /// App data folder; the local manga models and fonts live under it. Empty when not set.
-    data_dir: Arc<PathBuf>,
+    pub(crate) data_dir: Arc<PathBuf>,
 }
 
 impl JobEngine {
@@ -547,8 +550,10 @@ impl JobEngine {
         }
     }
 
-    /// Answer an interactive job prompt (e.g. Glossary Review Gate).
-    pub fn answer_question(&self, job_id: &str, answer: bool) -> Result<bool> {
+    /// Answer an interactive job prompt: true / false for the Glossary Review Gate, an object for the questions about
+    /// videos (null: closed).
+    pub fn answer_question(&self, job_id: &str, answer: Value) -> Result<bool> {
+        let goes_on = !matches!(answer, Value::Null | Value::Bool(false));
         let tx_opt = {
             let mut guard = self.state.lock().unwrap();
             let Some(run) = guard.0.as_mut() else {
@@ -558,7 +563,7 @@ impl JobEngine {
                 return Ok(false);
             }
             run.info.question = None;
-            run.info.state = if answer { "running" } else { "stopping" }.into();
+            run.info.state = if goes_on { "running" } else { "stopping" }.into();
             let info = run.info.clone();
             let tx = run.answer_tx.lock().ok().and_then(|mut g| g.take());
             self.bus.publish(
@@ -584,7 +589,7 @@ impl JobEngine {
             // Unblock any pending review gate immediately on stop
             if let Ok(mut ans) = run.answer_tx.lock() {
                 if let Some(tx) = ans.take() {
-                    let _ = tx.send(false);
+                    let _ = tx.send(Value::Null);
                 }
             }
             if force || already_stopping {
@@ -717,7 +722,7 @@ impl JobEngine {
             .collect()
     }
 
-    fn update_job_phase(&self, job_id: &str, phase: &str) {
+    pub(crate) fn update_job_phase(&self, job_id: &str, phase: &str) {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(run) = guard.0.as_mut() {
                 if run.info.id == job_id {
@@ -743,7 +748,7 @@ impl JobEngine {
         );
     }
 
-    fn push_job_output(&self, job_id: &str, output_path: String) {
+    pub(crate) fn push_job_output(&self, job_id: &str, output_path: String) {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(run) = guard.0.as_mut() {
                 if run.info.id == job_id && !run.info.outputs.contains(&output_path) {
@@ -753,14 +758,7 @@ impl JobEngine {
         }
     }
 
-    fn register_run(
-        &self,
-        info: JobInfo,
-    ) -> Result<(
-        CancellationToken,
-        Arc<AtomicBool>,
-        Arc<Mutex<Option<oneshot::Sender<bool>>>>,
-    )> {
+    pub(crate) fn register_run(&self, info: JobInfo) -> Result<(CancellationToken, Arc<AtomicBool>, AnswerSlot)> {
         let cancel = CancellationToken::new();
         let soft_stop = Arc::new(AtomicBool::new(false));
         let answer_tx = Arc::new(Mutex::new(None));
@@ -782,6 +780,38 @@ impl JobEngine {
             json!({ "state": "running", "job": info }),
         );
         Ok((cancel, soft_stop, answer_tx))
+    }
+
+    /// Show a question of the run and wait for its answer; null when the run is stopped.
+    pub(crate) async fn ask_question(
+        &self,
+        job_id: &str,
+        book_id: &str,
+        phase: &str,
+        question: Value,
+        slot: &AnswerSlot,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let (tx, rx) = oneshot::channel::<Value>();
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(tx);
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(run) = guard.0.as_mut() {
+                run.info.state = "waiting".into();
+                run.info.phase = phase.into();
+                run.info.question = Some(question.clone());
+                let info = run.info.clone();
+                self.bus.publish("state", job_id, json!({ "state": "waiting", "job": info }));
+            }
+        }
+        let mut frame = question;
+        frame["book_id"] = json!(book_id);
+        self.bus.publish("question", job_id, frame);
+        tokio::select! {
+            _ = cancel.cancelled() => Value::Null,
+            answer = rx => answer.unwrap_or_default(),
+        }
     }
 
     /// Submit a translation pipeline job (supporting single or multi-file queues & full PipelineOptions).
@@ -863,6 +893,13 @@ impl JobEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             let mut overall: Result<()> = Ok(());
+            // Videos and audio files: their subtitles (or their speech) are what is translated (`video_job.rs`)
+            let (videos, mut video_errors) =
+                match engine.prepare_videos(&job_id, &books, &cancel, &soft_stop, &answer_tx).await {
+                    Ok(Some(prepared)) => prepared,
+                    Ok(None) => return engine.finish_job(&job_id, Ok(())),
+                    Err(e) => return engine.finish_job(&job_id, Err(e)),
+                };
             for (idx, book) in books.iter().enumerate() {
                 if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                     break;
@@ -883,14 +920,29 @@ impl JobEngine {
                         None,
                     );
                 }
-                if let Err(e) = engine
-                    .run_pipeline_for_book(
-                        &job_id, &book.id, &options, &cancel, &soft_stop, &answer_tx,
-                    )
-                    .await
-                {
-                    overall = Err(e);
-                    break;
+                let result = if let Some(video) = videos.get(&book.id) {
+                    let whole = PipelineOptions { chapter_keys: None, ..options.clone() };
+                    engine.run_video_book(&job_id, book, video, &whole, &cancel, &soft_stop, &answer_tx).await
+                } else if glossarion_core::db::language_book_parts(&book.id).is_some() {
+                    engine.run_language_book(&job_id, book, &options, &cancel, &soft_stop, &answer_tx).await
+                } else if crate::video_job::is_media(Path::new(&book.source_path)) && book.total_chapters <= 1 {
+                    continue; // a video that could not be prepared: its reason is in `video_errors`
+                } else {
+                    engine
+                        .run_pipeline_for_book(&job_id, &book.id, &options, &cancel, &soft_stop, &answer_tx)
+                        .await
+                        .map(|_| true)
+                };
+                if matches!(result, Ok(false)) && !cancel.is_cancelled() && !soft_stop.load(Ordering::SeqCst) {
+                    video_errors.push(format!("{}: not every language is finished", book.title));
+                }
+                match result {
+                    Err(e) if videos.contains_key(&book.id) => video_errors.push(e.to_string()), // the others go on
+                    Err(e) => {
+                        overall = Err(e);
+                        break;
+                    }
+                    Ok(_) => {}
                 }
             }
             if cancel.is_cancelled() {
@@ -898,20 +950,23 @@ impl JobEngine {
                     let _ = engine.progress.restore_in_progress_to_previous(&b.id);
                 }
             }
+            if let (Ok(()), Some(error)) = (&overall, video_errors.first()) {
+                overall = Err(anyhow!(error.clone()));
+            }
             engine.finish_job(&job_id, overall);
         });
 
         Ok(info)
     }
 
-    async fn run_pipeline_for_book(
+    pub(crate) async fn run_pipeline_for_book(
         &self,
         job_id: &str,
         book_id: &str,
         options: &PipelineOptions,
         cancel: &CancellationToken,
         soft_stop: &Arc<AtomicBool>,
-        answer_tx: &Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+        answer_tx: &AnswerSlot,
     ) -> Result<()> {
         let book = self
             .db
@@ -958,14 +1013,17 @@ impl JobEngine {
 
         // The glossary the user loaded for this file, or the one Auto-Mapping finds in a Glossary
         // folder (manual_glossary_map / append_glossary_auto_load / manual_glossary_path).
-        crate::glossary_files::apply_run_glossary(
-            &self.config,
-            &self.glossary,
-            &self.bus,
-            job_id,
-            &book,
-            &auto_glossary_mode,
-        );
+        // One language of a video has the video's, which `video_job.rs` put in.
+        if glossarion_core::db::language_book_parts(book_id).is_none() {
+            crate::glossary_files::apply_run_glossary(
+                &self.config,
+                &self.glossary,
+                &self.bus,
+                job_id,
+                &book,
+                &auto_glossary_mode,
+            );
+        }
         // Non-extracting modes fold the book into the unified glossary at the start of the run
         // (Balanced / Full / Minimal do it inside the extraction).
         let extraction_merges = !translate_only
@@ -1215,31 +1273,13 @@ impl JobEngine {
             ) && !cancel.is_cancelled()
                 && !soft_stop.load(Ordering::SeqCst)
             {
-                let (tx, rx) = oneshot::channel::<bool>();
-                if let Ok(mut g) = answer_tx.lock() {
-                    *g = Some(tx);
-                }
-                let q_payload = json!({
+                let question = json!({
                     "kind": "glossary_review",
                     "book_id": book.id,
                     "terms": summary_g.total_terms,
                     "path": Path::new(&book.output_folder).join("glossary.csv").to_string_lossy(),
                     "message": format!("Extracted {} glossary terms. Review them in the Glossary tab and approve to begin translation.", summary_g.total_terms),
                 });
-                if let Ok(mut guard) = self.state.lock() {
-                    if let Some(run) = guard.0.as_mut() {
-                        run.info.state = "waiting".into();
-                        run.info.phase = "Awaiting Glossary Approval".into();
-                        run.info.question = Some(q_payload.clone());
-                        let info = run.info.clone();
-                        self.bus.publish(
-                            "state",
-                            job_id,
-                            json!({ "state": "waiting", "job": info }),
-                        );
-                    }
-                }
-                self.bus.publish("question", job_id, q_payload);
                 self.bus.log_stage(
                     job_id,
                     book_id,
@@ -1253,11 +1293,9 @@ impl JobEngine {
                     None,
                 );
 
-                let approved = tokio::select! {
-                    _ = cancel.cancelled() => false,
-                    res = rx => res.unwrap_or(false),
-                };
-                if !approved {
+                let answer =
+                    self.ask_question(job_id, book_id, "Awaiting Glossary Approval", question, answer_tx, cancel).await;
+                if answer != json!(true) {
                     self.bus.log_stage(
                         job_id,
                         book_id,
@@ -1552,6 +1590,11 @@ impl JobEngine {
         self.update_job_phase(job_id, "Translating Images");
         let combined = rows.len() > 1;
         let mut rows = rows;
+        // a book made when pictures and videos were still translated together
+        for row in rows.extract_if(.., |r| crate::video_job::is_media(Path::new(&r.source_href))) {
+            let line = format!("⚠️ {}: add this file on its own to translate its subtitles or audio.", row.subtitle);
+            self.bus.log_stage(job_id, &book.id, "translate", "warn", "image_job", line, None);
+        }
         let picked = options.chapter_keys.as_ref().filter(|k| !k.is_empty());
         if let Some(keys) = picked {
             rows.retain(|r| keys.iter().any(|k| k == &r.key));
@@ -4891,7 +4934,7 @@ impl JobEngine {
         );
     }
 
-    async fn compile_book_output_inline(
+    pub(crate) async fn compile_book_output_inline(
         &self,
         job_id: &str,
         book: &BookRecord,
@@ -5430,11 +5473,22 @@ impl JobEngine {
 
         let engine = self.clone();
         let jid = job_id.clone();
+        let (books, chapter_keys) = match self.video_language_books(&book)? {
+            Some(languages) => (languages, None),
+            None => (vec![book], chapter_keys),
+        };
         tokio::spawn(async move {
-            let res = engine
-                .run_refinement(&jid, &book, &norm_mode, chapter_keys.as_deref(), false, true, force, true, &cancel, &soft_stop)
-                .await
-                .map(|_| ());
+            let mut res = Ok(());
+            for book in &books {
+                let engine = engine.for_book(book);
+                res = engine
+                    .run_refinement(&jid, book, &norm_mode, chapter_keys.as_deref(), false, true, force, true, &cancel, &soft_stop)
+                    .await
+                    .map(|_| ());
+                if res.is_err() || cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
             engine.finish_job(&job_id, res);
         });
         Ok(info)
@@ -5744,12 +5798,16 @@ impl JobEngine {
             .get_book(&book_id_or_path)?
             .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
         let job_id = Uuid::new_v4().to_string();
-        let (_, chapters) = self.progress.list_chapters(&book.id)?;
-        let out_dir = Path::new(&book.output_folder);
-        let scannable_count = chapters
-            .iter()
-            .filter(|c| !c.output_file.is_empty() && out_dir.join(&c.output_file).is_file())
-            .count();
+        let books = self.video_language_books(&book)?.unwrap_or_else(|| vec![book.clone()]);
+        let mut scannable_count = 0;
+        for book in &books {
+            let (_, chapters) = self.progress.list_chapters(&book.id)?;
+            let out_dir = Path::new(&book.output_folder);
+            scannable_count += chapters
+                .iter()
+                .filter(|c| !c.output_file.is_empty() && out_dir.join(&c.output_file).is_file())
+                .count();
+        }
         let info = JobInfo {
             id: job_id.clone(),
             kind: "qa".into(),
@@ -5773,29 +5831,37 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let res = match engine.run_qa_scan_inline(&jid, &book, &mode_str, None).await {
-                Ok(report) => {
-                    engine.update_job_progress(
-                        &jid,
-                        JobProgress {
-                            completed: report.total_chapters,
-                            total: report.total_chapters,
-                            failed: report.flagged_count,
-                            percent: 100.0,
-                            eta_seconds: None,
-                        },
-                    );
-                    let out_dir = Path::new(&book.output_folder);
-                    for name in ["qa_report.html", "qa_report.json"] {
-                        let p = out_dir.join(name);
-                        if p.is_file() {
-                            engine.push_job_output(&jid, p.to_string_lossy().into_owned());
+            let mut res = Ok(());
+            let (mut scanned, mut flagged) = (0, 0);
+            for book in &books {
+                match engine.for_book(book).run_qa_scan_inline(&jid, book, &mode_str, None).await {
+                    Ok(report) => {
+                        scanned += report.total_chapters;
+                        flagged += report.flagged_count;
+                        engine.update_job_progress(
+                            &jid,
+                            JobProgress {
+                                completed: scanned,
+                                total: scanned.max(scannable_count),
+                                failed: flagged,
+                                percent: 100.0,
+                                eta_seconds: None,
+                            },
+                        );
+                        let out_dir = Path::new(&book.output_folder);
+                        for name in ["qa_report.html", "qa_report.json"] {
+                            let p = out_dir.join(name);
+                            if p.is_file() {
+                                engine.push_job_output(&jid, p.to_string_lossy().into_owned());
+                            }
                         }
                     }
-                    Ok(())
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
                 }
-                Err(e) => Err(e),
-            };
+            }
             engine.finish_job(&job_id, res);
         });
         Ok(info)
@@ -5974,6 +6040,9 @@ impl JobEngine {
             .db
             .get_book(&book_id_or_path)?
             .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        if self.video_language_books(&book)?.is_some() || glossarion_core::db::language_book_parts(&book.id).is_some() {
+            return self.submit_video_output(&book.id);
+        }
         let job_id = Uuid::new_v4().to_string();
         let (_, chapters) = self.progress.list_chapters(&book.id)?;
         let info = JobInfo {
@@ -7736,7 +7805,7 @@ impl JobEngine {
         Ok(())
     }
 
-    fn finish_job(&self, job_id: &str, result: Result<()>) {
+    pub(crate) fn finish_job(&self, job_id: &str, result: Result<()>) {
         let mut guard = self.state.lock().unwrap();
         if let Some(mut run) = guard.0.take() {
             let cancelled = run.cancel.is_cancelled() || run.soft_stop.load(Ordering::SeqCst);

@@ -361,6 +361,33 @@ async fn intercept_generated_media(
     }
 }
 
+/// A saved key-pool entry as the rotator takes it.
+pub(crate) fn pool_entry(item: profiles::RawPoolEntry, id: i64) -> KeyPoolEntry {
+    KeyPoolEntry {
+        id,
+        keyless: glossarion_providers::keys::is_keyless_provider(&item.provider),
+        name: item.name,
+        provider: item.provider,
+        api_key: item.api_key,
+        model: item.model,
+        custom_endpoint: item.custom_endpoint,
+        enabled: item.enabled,
+        cooldown_until: 0,
+        temperature: item.temperature,
+        reasoning_effort: item.reasoning_effort,
+        thinking_budget: item.thinking_budget,
+        max_output_tokens: item.max_output_tokens,
+        cooldown_secs: item.cooldown_secs,
+        api_call_delay_ms: item.api_call_delay_ms,
+        api_call_delay_max_ms: item.api_call_delay_max_ms,
+        disabled_contexts: item.disabled_contexts,
+        request_parameters: item.request_parameters,
+        disable_schedule: item.disable_schedule,
+        queue_schedule: item.queue_schedule,
+        ..Default::default()
+    }
+}
+
 fn raw_entries_to_pool(
     raw: Vec<profiles::RawPoolEntry>,
     start_id: &mut i64,
@@ -368,30 +395,7 @@ fn raw_entries_to_pool(
 ) -> Vec<KeyPoolEntry> {
     let mut out = Vec::new();
     for item in raw {
-        let keyless = glossarion_providers::keys::is_keyless_provider(&item.provider);
-        let entry = KeyPoolEntry {
-            id: *start_id,
-            name: item.name,
-            provider: item.provider,
-            api_key: item.api_key,
-            model: item.model,
-            custom_endpoint: item.custom_endpoint,
-            enabled: item.enabled,
-            cooldown_until: 0,
-            temperature: item.temperature,
-            reasoning_effort: item.reasoning_effort,
-            thinking_budget: item.thinking_budget,
-            max_output_tokens: item.max_output_tokens,
-            cooldown_secs: item.cooldown_secs,
-            api_call_delay_ms: item.api_call_delay_ms,
-            api_call_delay_max_ms: item.api_call_delay_max_ms,
-            disabled_contexts: item.disabled_contexts,
-            request_parameters: item.request_parameters,
-            disable_schedule: item.disable_schedule,
-            queue_schedule: item.queue_schedule,
-            keyless,
-            ..Default::default()
-        };
+        let entry = pool_entry(item, *start_id);
         if entry.is_eligible_for(context) {
             out.push(entry);
             *start_id += 1;
@@ -545,6 +549,8 @@ pub fn build_context_rotators(
         KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],
         KeyContext::Translation => vec!["multi"],
         KeyContext::Inpainter => vec!["inpainter", "multi"],
+        KeyContext::Transcription => vec!["transcription", "multi"],
+        KeyContext::SubtitleOcr => vec!["qa_scan", "multi"],
         KeyContext::Fallback => vec!["fallback"],
     };
 
@@ -2063,8 +2069,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     return Err(last_err);
                 }
 
-                // 2. Empty response -> treat as retryable
-                if resp.text.trim().is_empty() {
+                // 2. Empty response -> treat as retryable. A subtitle picture can have no text: subtitle_ocr.rs decides.
+                let reason = resp.finish_reason.as_deref();
+                let ended = crate::subtitle_ocr::finished(reason) || is_truncated_finish_reason(reason);
+                if resp.text.trim().is_empty() && !(ctx.stage == "subtitle_ocr" && ended) {
                     let msg = format!(
                         "Provider returned an empty response (finish_reason={})",
                         resp.finish_reason.as_deref().unwrap_or("unknown")

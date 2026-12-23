@@ -576,9 +576,14 @@ export function KeyValueField({ value, onChange, disabled }: {
 }
 
 /** In-app modal replacing broken `window.confirm()` on Linux WebKitGTK. */
-export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel }: {
+export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel, choices, onChoice, children }: {
   open: boolean; title: string; message: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean;
   onConfirm: () => void; onCancel: () => void;
+  /** Several answers instead of one Confirm button, one under the other; the first is the suggested one. */
+  choices?: Array<{ id: string; label: string }>;
+  onChoice?: (id: string) => void;
+  /** More controls between the message and the buttons. */
+  children?: ReactNode;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -591,6 +596,25 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
     <Modal onClose={onCancel} label={title} maxWidth={400} scroll className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
       <p className="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-muted">{message}</p>
+      {choices?.length ? (
+        <div className="mt-4 flex flex-col gap-1.5">
+          {choices.map((c, i) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => onChoice?.(c.id)}
+              className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] ${
+                i === 0
+                  ? "bg-accent font-semibold text-white hover:opacity-95"
+                  : "border border-hairline bg-card font-medium text-fg hover:bg-card-hover"
+              }`}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {children}
       <div className="mt-5 flex justify-end gap-2">
         <button
           type="button"
@@ -599,15 +623,17 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
         >
           {cancelLabel}
         </button>
-        <button
-          type="button"
-          onClick={onConfirm}
-          className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 ${
-            danger ? "bg-danger" : "bg-accent"
-          }`}
-        >
-          {confirmLabel}
-        </button>
+        {!choices?.length && (
+          <button
+            type="button"
+            onClick={onConfirm}
+            className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 ${
+              danger ? "bg-danger" : "bg-accent"
+            }`}
+          >
+            {confirmLabel}
+          </button>
+        )}
       </div>
     </Modal>
   );

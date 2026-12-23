@@ -905,7 +905,7 @@ pub struct KeyPoolsView {
     pub pools: Vec<KeyPoolInfo>,
 }
 
-/// 11 dedicated key pools matching Legacy Glossarion's context-routed architecture.
+/// The key pools: the primary one and 12 dedicated ones, matching Legacy Glossarion's context-routed architecture.
 pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "multi",
@@ -945,7 +945,7 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "qa_scan",
         "QA Scan Pool",
-        "Dedicated keys for AI-assisted QA scans, truncation detection, and quick-fix checks.",
+        "Dedicated keys for AI-assisted QA scans, truncation detection, quick-fix checks, and picture subtitles of videos (Vision Keys under Settings > Subtitles).",
         "qa_scan_keys",
         "use_qa_scan_keys",
     ),
@@ -990,6 +990,13 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "Keys for read-aloud and the Audio output mode: Inworld, an OpenAI-compatible or local /audio/speech server, Gemini, Google Cloud (a google-tts model with the Google Cloud credentials file), a koboldpull/ KoboldCpp voice model, or the local Halgakos voice.",
         "tts_keys",
         "use_tts_keys",
+    ),
+    (
+        "transcription",
+        "Transcription Pool",
+        "Speech to subtitles: a koboldpull/ Whisper model on this computer (no API key), Groq or OpenAI Whisper, Mistral Voxtral, a Gemini model, or your own /audio/transcriptions server.",
+        "transcription_keys",
+        "use_transcription_keys",
     ),
 ];
 
@@ -1649,7 +1656,7 @@ mod tests {
         serde_json::from_str(BUILTIN_PROMPTS_JSON).unwrap()
     }
 
-    const PYSIDE_ORDER: [&str; 20] = [
+    const PYSIDE_ORDER: [&str; 21] = [
         "Universal",
         "Refinement",
         "Korean_BeautifulSoup",
@@ -1668,6 +1675,7 @@ mod tests {
         "Original",
         "SDLXLIFF Editing v2",
         "Subtitle Translation",
+        "Transcription",
         "On-device_BeautifulSoup",
         "On-device_html2text",
     ];
@@ -1693,14 +1701,14 @@ mod tests {
         let view = list_profiles(&cfg).unwrap();
         assert_eq!(view.profiles, PYSIDE_ORDER);
         assert_eq!(builtin_profile_names(), PYSIDE_ORDER);
-        assert_eq!(pyside_protected_profile_names().len(), 15);
+        assert_eq!(pyside_protected_profile_names().len(), 16);
         assert!(view.items.iter().all(|i| i.builtin && i.protected && !i.modified));
 
         save_profile(&cfg, "Aaa custom", "my text", None).unwrap();
         let view = list_profiles(&cfg).unwrap();
-        assert_eq!(view.profiles.len(), 21);
+        assert_eq!(view.profiles.len(), 22);
         assert_eq!(view.profiles[0], "Universal");
-        assert_eq!(view.profiles[20], "Aaa custom");
+        assert_eq!(view.profiles[21], "Aaa custom");
         let custom = view.items.last().unwrap();
         assert!(!custom.builtin && !custom.protected);
         assert_eq!(view.active, "Aaa custom");

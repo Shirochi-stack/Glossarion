@@ -14,6 +14,7 @@ import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
+import { ocrRowShown, SUBTITLE_CONTROLS, SUBTITLE_NOTES, SubtitlesIntro } from "../video/SubtitleSettings";
 import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
 import { CheckExistingOutputRow, NER_TOGGLE_KEYS, NerToggleExtras, QA_NAME_CHECK_KEY } from "../glossary-names/GlossaryNameCheck";
 import { CARD_GAP, cardGridLayout } from "./settingsGrid";
@@ -77,7 +78,9 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
 
   if (info && info.visible === false) return null;
   const locked = !!info?.locked;
-  const wide = stacked || isWide(meta, value);
+  const Control = SUBTITLE_CONTROLS[meta.key] ?? SettingControl;
+  const Note = SUBTITLE_NOTES[meta.key];
+  const wide = stacked || (Control === SettingControl && isWide(meta, value));
   const ner = NER_TOGGLE_KEYS.has(meta.key);
   const row = (
     <div
@@ -109,10 +112,11 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
             {locked ? info!.locked : meta.readonly || meta.tooltip}
           </div>
         )}
+        {Note && <Note />}
         {ner && <NerToggleExtras on={Boolean(value)} />}
       </div>
       <div className={wide ? "w-full" : "justify-self-end"}>
-        <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
+        <Control meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
       </div>
     </div>
   );
@@ -521,6 +525,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
   const showCloudPanel = !results && cat.id === "general" && sub?.title === "Library & Tools";
   const showPayloadsPanel = !results && ((cat.id === "network" && sub?.title === "Payloads & Debug") || (cat.id === "output" && sub?.title === "EPUB & Diagnostics"));
   const showContextModePanel = !results && cat.id === "context" && sub?.title === "Rolling Summary";
+  const showSubtitlesIntro = !results && cat.id === "output" && sub?.title === "Subtitles";
   const showInteractivePanel = !results && cat.id === "output" && sub?.title === "Interactive Images";
   // Interactive Images: the Which Characters settings sit in the panel's settings column, left of the cards
   const whichCharacters = showInteractivePanel ? groups.find((g) => g.title === "Which Characters") : undefined;
@@ -652,6 +657,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
               </section>
             )}
             {showPayloadsPanel && <PayloadsActionsPanel />}
+            {showSubtitlesIntro && <SubtitlesIntro />}
             {showInteractivePanel && (
               <InteractiveImagesPanel whichCharacters={whichCharacters && {
                 title: whichCharacters.title,
@@ -706,7 +712,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                   >
                     {/* the Description tracker's entry types (TOGGLED_TYPE_ROWS) */}
                     {g.items
-                      .filter((m) => typeRowShown(m.key, config))
+                      .filter((m) => typeRowShown(m.key, config) && ocrRowShown(m.key, config))
                       .map((m) => <SettingRow key={m.key} meta={m} dimmed={typeRowDimmed(m.key, config)} />)}
                   </Card>
                 );

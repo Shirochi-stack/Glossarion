@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import {
   Api,
+  isVideoQuestion,
   type BookCard,
   type GlossarySummary,
   type JobInfo,
@@ -134,7 +135,7 @@ interface WorkspaceStore {
     params?: Record<string, unknown>,
   ) => Promise<void>;
   stopJob: (force?: boolean) => Promise<void>;
-  answerQuestion: (answer: boolean) => Promise<void>;
+  answerQuestion: (answer: unknown) => Promise<void>;
   clearLogs: () => Promise<void>;
 }
 
@@ -608,16 +609,19 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
                     currentJob: {
                       ...s.currentJob,
                       state: "waiting",
-                      question: {
-                        type: typeof data.type === "string" ? data.type : "glossary_review",
-                        path: typeof data.path === "string" ? data.path : undefined,
-                      },
+                      question: isVideoQuestion(data)
+                        ? s.currentJob.question ?? data
+                        : {
+                            type: typeof data.type === "string" ? data.type : "glossary_review",
+                            path: typeof data.path === "string" ? data.path : undefined,
+                          },
                     },
                   }
                 : {},
             );
             if (!frame.replayed) {
-              void notifyOS("Glossarion — Review Required", "Glossary extraction finished and is waiting for your approval.");
+              if (isVideoQuestion(data)) void notifyOS(`Glossarion — ${String(data.title)}`, "The translation waits for your answer.");
+              else void notifyOS("Glossarion — Review Required", "Glossary extraction finished and is waiting for your approval.");
             }
           } else if (frame.kind === "result") {
             const st = String(data.state ?? "");

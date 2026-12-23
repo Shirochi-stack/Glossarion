@@ -77,6 +77,7 @@ __all__ = [
 ]
 
 PROGRESS_FILE = "translation_progress.json"
+VIDEO_RECORD = "video_job.json"  # ``video_subtitle_job.RECORD_NAME``: a video's folder (one workspace per language in it)
 METADATA_FILE = "metadata.json"
 
 #: The workspace's own glossary folder (``glossary_progress_core`` searches ``<root>/<book>/Glossary``).
@@ -120,6 +121,15 @@ def run_root_of(path: Any) -> str:
         if os.path.basename(parent).casefold() == RUN_ROOTS_DIR:
             return current
         current = parent
+
+
+def is_video_folder(folder: Any) -> bool:
+    return bool(folder) and os.path.isfile(os.path.join(str(folder), VIDEO_RECORD))
+
+
+def has_progress(folder: Any) -> bool:
+    """``folder`` is a workspace: it holds a translation's progress, or a video's."""
+    return bool(folder) and (os.path.isfile(os.path.join(str(folder), PROGRESS_FILE)) or is_video_folder(folder))
 
 
 def same_dir(a: Any, b: Any) -> bool:
@@ -675,8 +685,9 @@ def adopt_workspace(folder: str, target_root: str, source: str = "") -> dict:
     try:
         os.makedirs(target_root, exist_ok=True)
         if os.path.exists(target):
-            if not os.path.isdir(target) or not (same_book(target, folder, source)
-                                                 or _same_book_unpointed(target, folder, source)):
+            video = is_video_folder(folder) or is_video_folder(target)  # two of them are never joined
+            if video or not os.path.isdir(target) or not (same_book(target, folder, source)
+                                                          or _same_book_unpointed(target, folder, source)):
                 return {"status": "kept", "target": target, "reason": DIFFERENT_BOOK}
             status = join_workspace(folder, target)
             if not status:

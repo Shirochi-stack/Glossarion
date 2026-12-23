@@ -8,10 +8,11 @@ environment variables and installs the in-memory pools on
 ``unified_api_client.UnifiedClient`` (avoids the Windows env-var size limit).
 
 Added after the move: ``export_key_pool_env`` also exports the Image gen/edit
-(``USE_INPAINTER_KEYS`` / ``INPAINTER_API_KEYS``) and Audio/TTS (``USE_TTS_KEYS`` /
-``TTS_API_KEYS``) pools, like the other dedicated pools. Without them a run reads an
+(``USE_INPAINTER_KEYS`` / ``INPAINTER_API_KEYS``), Audio/TTS (``USE_TTS_KEYS`` /
+``TTS_API_KEYS``) and Transcription (``USE_TRANSCRIPTION_KEYS`` /
+``TRANSCRIPTION_API_KEYS``) pools, like the other dedicated pools. Without them a run reads an
 old or missing toggle from the environment and sends image / speech requests with the
-main key although the pool is on (the last four statements of its try).
+main key although the pool is on (the last six statements of its try).
 
 GUI-free; must stay importable on Python 3.10 without Qt.
 """
@@ -59,6 +60,8 @@ def export_key_pool_env(config):
         os.environ['INPAINTER_API_KEYS'] = json.dumps(config.get('inpainter_keys', []))
         os.environ['USE_TTS_KEYS'] = '1' if config.get('use_tts_keys', False) else '0'
         os.environ['TTS_API_KEYS'] = json.dumps(config.get('tts_keys', []))
+        os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if config.get('use_transcription_keys', False) else '0'
+        os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps(config.get('transcription_keys', []))
     except Exception:
         pass
 
@@ -147,5 +150,15 @@ def apply_key_pools_to_runtime(config, *, export_env=True):
             )
         else:
             UnifiedClient.clear_in_memory_tts_keys()
+
+        # Configure Transcription key pool (speech to subtitles).
+        if config.get('use_transcription_keys', False) and config.get('transcription_keys', []):
+            UnifiedClient.set_in_memory_transcription_keys(
+                config.get('transcription_keys', []),
+                force_rotation=config.get('force_key_rotation', True),
+                rotation_frequency=config.get('rotation_frequency', 1),
+            )
+        else:
+            UnifiedClient.clear_in_memory_transcription_keys()
     except Exception:
         pass

@@ -306,6 +306,7 @@ class GlossarionWeb:
         
         # Default prompts from the GUI (same as translator_gui.py)
         from subtitle_processor import DEFAULT_SUBTITLE_TRANSLATION_PROMPT
+        from transcription_core import DEFAULT_PROMPT as DEFAULT_TRANSCRIPTION_PROMPT
 
         self.default_prompts = {
             "Universal": (
@@ -486,6 +487,7 @@ class GlossarionWeb:
                 "- Preserve variables, formatting markers, accelerator keys, punctuation that functions as markup, and line breaks where meaningful.\n"
             ),
             "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,
+            "Transcription": DEFAULT_TRANSCRIPTION_PROMPT,
         }
         
         # Load profiles from config and merge with defaults

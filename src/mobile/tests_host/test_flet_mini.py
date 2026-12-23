@@ -251,7 +251,8 @@ def test_every_desktop_platform_gets_the_same_extra_packages_as_the_phones():
         deps = set(flet[platform]["dependencies"])
         assert {"psutil==7.2.2", "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
                 "llama-cpp-python==0.3.37"} <= deps, platform
-        assert android - {"psutil==7.2.2"} <= deps, platform
+        # a computer reads videos with the ffmpeg program and transcribes with KoboldCpp
+        assert android - {"psutil==7.2.2", "av==19.0.2", "flet-libffmpeg==8.1.3", "pywhispercpp==1.5.1"} <= deps, platform
         assert ("flet-glossarion-webview-windows==0.1.0" in deps) is (platform == "windows"), platform
         assert not any(re.search(r"hexagon|htp|npu|qnn", d, re.I) for d in deps), platform
     assert flet["macos"]["target_arch"] == ["arm64"]

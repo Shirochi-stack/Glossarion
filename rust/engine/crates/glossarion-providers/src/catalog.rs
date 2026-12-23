@@ -507,6 +507,19 @@ pub fn api_provider_manifests() -> Vec<ProviderManifest> {
             .adapter(AdapterKind::OllamaPull)
             .no_key()
             .no_poll()
+            // suggestions of `model_options` (LOCAL_CHAT_MODEL_TAGS, then LOCAL_VISION_MODEL_TAGS: Vision Keys)
+            .models(&[
+                "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b",
+                "qwen3:8b", "qwen3:14b", "qwen2.5:0.5b", "qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "qwen2.5:14b",
+                "qwen2.5-coder:0.5b", "qwen2.5-coder:1.5b", "qwen2.5-coder:3b", "qwen2.5-coder:7b",
+                "qwen2.5-coder:14b", "gemma4:e2b", "gemma4:e4b", "gemma4:12b", "gemma3:1b", "gemma3:4b",
+                "gemma3:12b", "gemma3n:e2b", "gemma3n:e4b", "llama3.2:1b", "llama3.2:3b", "llama3.1:8b",
+                "mistral:7b", "mistral-nemo:12b", "phi4-mini:3.8b", "phi4:14b", "phi3:3.8b", "deepseek-r1:1.5b",
+                "deepseek-r1:7b", "deepseek-r1:8b", "deepseek-r1:14b", "granite4.2:3b", "granite4.2:8b",
+                "ministral-3:3b", "ministral-3:8b", "ministral-3:14b", "translategemma:4b", "translategemma:12b",
+                "cogito:3b", "cogito:8b", "olmo-3:7b", "dolphin3:8b",
+                "qwen2.5vl", "llama3.2-vision", "minicpm-v", "llava", "granite3.2-vision",
+            ])
             .done(),
         B::new("koboldpull", "KoboldCpp (managed)", "http://127.0.0.1:5011")
             .adapter(AdapterKind::KoboldPull)

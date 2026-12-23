@@ -1,0 +1,78 @@
+{
+  "routes": [
+    {"model": "koboldpull/whisper-large-v3-turbo", "kind": "koboldpull", "sent": "koboldpull/whisper-large-v3-turbo", "url": "", "max_bytes": 20000000},
+    {"model": "groq/whisper-large-v3-turbo", "kind": "openai", "sent": "whisper-large-v3-turbo", "url": "https://api.groq.com/openai/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "whisper-large-v3", "kind": "openai", "sent": "whisper-large-v3", "url": "https://api.groq.com/openai/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "whisper-1", "kind": "openai", "sent": "whisper-1", "url": "https://api.openai.com/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "openai/whisper-1", "kind": "openai", "sent": "whisper-1", "url": "https://api.openai.com/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "voxtral-mini-latest", "kind": "mistral", "sent": "voxtral-mini-latest", "url": "https://api.mistral.ai/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "mistral/voxtral-mini-transcribe-2507", "kind": "mistral", "sent": "voxtral-mini-transcribe-2507", "url": "https://api.mistral.ai/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "gemini-2.5-flash", "kind": "gemini", "sent": "gemini-2.5-flash", "url": "", "max_bytes": 14000000},
+    {"model": "models/gemini-2.5-pro", "kind": "gemini", "sent": "gemini-2.5-pro", "url": "", "max_bytes": 14000000},
+    {"model": "my-whisper", "endpoint": "http://localhost:8000/v1/", "kind": "openai", "sent": "my-whisper", "url": "http://localhost:8000/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "my-whisper", "endpoint": "http://localhost:8000/v1/audio/transcriptions", "kind": "openai", "sent": "my-whisper", "url": "http://localhost:8000/v1/audio/transcriptions", "max_bytes": 25000000},
+    {"model": "gpt-4o-transcribe", "error": "returns no times"},
+    {"model": "openai/gpt-4o-mini-transcribe", "endpoint": "https://example.com/v1", "error": "returns no times"},
+    {"model": "gpt-5.4", "error": "can't transcribe audio"},
+    {"model": "", "error": "This entry can't transcribe audio"}
+  ],
+  "fields": [
+    {"model": "groq/whisper-large-v3-turbo", "language": "Japanese", "hint": "Aoi, Ren",
+     "fields": [["model", "whisper-large-v3-turbo"], ["response_format", "verbose_json"], ["timestamp_granularities[]", "segment"], ["language", "ja"], ["prompt", "Aoi, Ren"]]},
+    {"model": "whisper-1", "language": "auto", "hint": "",
+     "fields": [["model", "whisper-1"], ["response_format", "verbose_json"], ["timestamp_granularities[]", "segment"]]},
+    {"model": "voxtral-mini-latest", "language": "ja", "hint": "Aoi",
+     "fields": [["model", "voxtral-mini-latest"], ["timestamp_granularities", "segment"]]},
+    {"model": "koboldpull/whisper-large-v3-turbo", "language": "ko-KR", "hint": "",
+     "fields": [["model", "whisper-large-v3-turbo"], ["response_format", "verbose_json"], ["timestamp_granularities[]", "segment"], ["language", "ko"], ["suppress_non_speech", "true"]]}
+  ],
+  "prompts": [
+    {"template": "Speech in {source_lang}.\nNames: {glossary_terms}\n", "language": "ja", "terms": ["Aoi", " ", "Ren"], "text": "Speech in Japanese.\nNames: Aoi, Ren", "hint": "Aoi, Ren"},
+    {"template": "Speech in {source_lang}.\nNames: {glossary_terms}\n", "language": "", "terms": [], "text": "Speech in auto-detect.", "hint": ""},
+    {"template": "Only the speech.", "language": "xx", "terms": ["Aoi"], "text": "Only the speech.", "hint": ""},
+    {"template": "", "language": "en", "terms": ["Aoi"], "text": "", "hint": ""}
+  ],
+  "responses": [
+    {"data": {"text": "a b", "segments": [{"start": 0, "end": 1.5, "text": " Hello\n there "}, {"start": 1.5, "end": 1.5, "text": "no time"}, {"start": 2.0004, "end": 3.9996, "text": "Bye"}, {"start": null, "end": 5, "text": "x"}, {"start": 5, "end": 6, "text": " "}]},
+     "cues": [[0, 1500, "Hello there"], [2000, 4000, "Bye"]]},
+    {"data": {"text": "", "segments": []}, "cues": []},
+    {"data": {"text": "words"}, "error": "returned text without times"}
+  ],
+  "lines": [
+    {"text": "```\n[00:01.250 --> 00:03.5] Hello.\n[1:02:03.004 --> 1:02:05] Later\nand more\n12\n```", "cues": [[1250, 3500, "Hello."], [3723004, 3725000, "Later and more"]]},
+    {"text": "- 00:01 - 00:04: 안녕하세요\n[75:10,5 -> 75:12,250] こんにちは", "cues": [[1000, 4000, "안녕하세요"], [4510500, 4512250, "こんにちは"]]},
+    {"text": "[00:05.000 --> 00:04.000] backwards\n[00:06.000 --> 00:07.000]", "error": "returned text without times"},
+    {"text": "", "cues": []},
+    {"text": "There is no speech.", "error": "returned text without times"}
+  ],
+  "merge": [
+    {"parts": [[0, 60, [[0, 1000, "One"], [59000, 65000, "Two"]]], [60, null, [[500, 2000, "Three"]]]],
+     "cues": [[0, 1000, "One"], [59000, 60000, "Two"], [60500, 62000, "Three"]]},
+    {"parts": [[0, null, [[0, 1000, "La"], [1000, 2000, "la"], [2000, 3000, "La"], [3000, 4000, "la"], [4000, 5000, "Hi"], [5000, 6000, "Hi"], [6000, 7000, "Hi"]]]],
+     "cues": [[0, 1000, "La"], [4000, 5000, "Hi"], [5000, 6000, "Hi"], [6000, 7000, "Hi"]]},
+    {"parts": [[10.5, null, [[2000, 5000, "B"], [0, 3000, "A"]]]],
+     "cues": [[10500, 12500, "A"], [12500, 15500, "B"]]}
+  ],
+  "split": [
+    {"cue": [0, 5000, "Short line."], "cues": [[0, 5000, "Short line."]]},
+    {"cue": [0, 60000, "One word"], "cues": [[0, 60000, "One word"]]},
+    {"cue": [0, 10000, "I went to the market this morning. Then it rained, so I ran all the way home."],
+     "cues": [[0, 4473, "I went to the market this morning."], [4473, 10000, "Then it rained, so I ran all the way home."]]},
+    {"cue": [1000, 9000, "The price was 3.5 dollars and nobody at the counter could explain why"],
+     "cues": [[1000, 5235, "The price was 3.5 dollars and nobody"], [5235, 9000, "at the counter could explain why"]]},
+    {"cue": [0, 8000, "昨日は雨が降っていました。だから私は家で本を読んでいました。"],
+     "cues": [[0, 3466, "昨日は雨が降っていました。"], [3466, 8000, "だから私は家で本を読んでいました。"]]}
+  ],
+  "srt": [
+    {"cues": [[0, 1500, "Hello"], [3723004, 3725000, "Later"]],
+     "text": "1\n00:00:00,000 --> 00:00:01,500\nHello\n\n2\n01:02:03,004 --> 01:02:05,000\nLater\n"},
+    {"cues": [], "text": ""}
+  ],
+  "entries": [
+    {"keys": [], "changed": true, "models": ["koboldpull/whisper-large-v3-turbo"], "local": 1, "api": 0},
+    {"keys": [{"api_key": "k", "model": "groq/whisper-large-v3-turbo"}], "changed": true,
+     "models": ["groq/whisper-large-v3-turbo", "koboldpull/whisper-large-v3-turbo"], "local": 1, "api": 1},
+    {"keys": [{"api_key": "", "model": "KoboldPull/whisper-tiny", "enabled": false}, {"api_key": "k", "model": "whisper-1"}], "changed": false,
+     "models": ["KoboldPull/whisper-tiny", "whisper-1"], "local": 1, "api": 1}
+  ]
+}

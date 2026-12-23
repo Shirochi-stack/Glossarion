@@ -1429,7 +1429,16 @@ MOVED_STREAM = (
 )
 #: Split into data builders + card formatters (checked by behaviour, not text).
 SPLIT_BUILDERS = ("_build_attachment_action_card", "_build_attachment_extraction_summary")
-NEW_STORE_METHODS = ("_attachment_card_actions", "_init_chat_sessions", "_prepare_direct_text_input")
+NEW_STORE_METHODS = ("_attachment_card_actions", "_init_chat_sessions", "_prepare_direct_text_input", "_video_result_files")
+#: 2026-12-22: a video or audio attachment's result is the subtitles of its languages (video_subtitle_job)
+VIDEO_RESULT_EDIT = (
+    '    """Find the final translated artifact created inside the scoped temp root."""\n',
+    '    """Find the final translated artifact created inside the scoped temp root."""\n'
+    "    # a video or audio input: the subtitles of the first finished language (the card lists every file)\n"
+    "    media_files = ChatStoreMixin._video_result_files(self._temp_root)\n"
+    "    if media_files:\n"
+    "        self._expected_output = media_files[0]\n"
+    "        return self._expected_output\n")
 #: Mobile-only knobs of _prepare_direct_text_input (U3 Integrate); the defaults are the dialog's
 #: behaviour: ``mkdtemp(dir=None)`` is the OS temp dir and no extra type is passed through.
 MOBILE_PREPARE_KNOBS = ("_DIRECT_TEXT_TEMP_PARENT", "_EXTRA_PASS_THROUGH_EXTENSIONS")
@@ -1669,6 +1678,9 @@ def _expected_move(name, legacy_text):
     text = legacy_text
     if name in MOVED_STORE:
         text = text.replace("_InputOutputDialog.", "ChatStoreMixin.")
+    if name == "_discover_generated_output":
+        assert text.count(VIDEO_RESULT_EDIT[0]) == 1
+        text = text.replace(*VIDEO_RESULT_EDIT)
     if name == "_effective_run_glossary_path":
         for old, new in RUN_ENV_KNOB_EDITS:
             assert text.count(_dedent4(old)) == 1, old

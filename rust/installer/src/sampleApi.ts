@@ -25,7 +25,7 @@ function packagesFor(id: AppChoice["id"]): PackageList {
   const groups: [string, string][] = [["mandatory", "Mandatory"], ["recommended", "Recommended"], ["optional", "Optional"]];
   const base = pkg("app", "Glossarion", `The app itself (${a.title}).`, "mandatory", a.size / MB);
   if (id === "flet") {
-    return { app: id, app_size: a.size, packages: [base], groups, gpu_name: null, note: "Everything Flet can do is built in, so there is nothing to add here." };
+    return { app: id, app_size: a.size, packages: [base], groups, gpu_name: null, note: "There is nothing to add here for Flet. You can add packages such as Video subtitles (ffmpeg) later in the app, in Settings > App updates > Packages." };
   }
   const gpu = "NVIDIA GeForce RTX 4070";
   const list = [
@@ -43,6 +43,9 @@ function packagesFor(id: AppChoice["id"]): PackageList {
       pkg("local_voice", "Local voice engine", "Reads books aloud with the Halgakos voice on this computer.", "optional", 150, { needs_any: ["pytorch", "gpu"], approx: true }),
     );
   }
+  list.push(id === "rust"
+    ? pkg("ffmpeg", "Video subtitles (ffmpeg)", "Reads video and audio files, adds translated subtitles to them and makes Interactive Images GIFs (ffmpeg and ffprobe).", "optional", 56)
+    : pkg("ffmpeg", "Video subtitles (ffmpeg)", "Reads video and audio files and adds translated subtitles to them (ffmpeg and ffprobe).", "optional", 56, { approx: true }));
   return { app: id, app_size: a.size, packages: list, groups, gpu_name: gpu, note: "" };
 }
 

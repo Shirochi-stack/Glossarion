@@ -368,7 +368,7 @@ U7_IMPORTERS = {
 # in the Lite/standard specs, where translator_gui's find_spec("manga_integration") must stay False.
 U8_MANGA_MODULES = (
     "manga_settings_defaults", "manga_env", "manga_files_core", "manga_runner", "manga_editor_core",
-    "manga_models", "google_vision_rest", "azure_document_intelligence_rest",
+    "google_vision_rest", "azure_document_intelligence_rest",
     # the Hayai OCR provider's onnxruntime recognizer (ocr_manager imports it lazily)
     "hayai_ocr",
 )
@@ -497,6 +497,8 @@ def test_u8_manga_modules_follow_the_manga_spec_tiers():
         for name in U8_MANGA_MODULES:
             assert (SRC_DIR / f"{name}.py").is_file(), name
             assert (files.count(name), modules.count(name)) == want, (spec.name, name)
+        # the model catalog and downloader has no manga dependency: subtitle OCR uses it in every build
+        assert (files.count("manga_models"), modules.count("manga_models")) == (1, 1), spec.name
         if want == (0, 0):
             for shipped in set(files) | set(modules):
                 if (SRC_DIR / f"{shipped}.py").is_file():
