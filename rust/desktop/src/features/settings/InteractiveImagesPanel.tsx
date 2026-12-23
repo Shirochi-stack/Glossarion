@@ -38,7 +38,11 @@ export function entryPreview(text: string, lines = 2, chars = 240): [string, boo
 /** A card's glossary text, cut to a couple of lines behind Read more (a merged character has a line per name). */
 function CardEntry({ name, text }: { name: string; text: string }) {
   const [open, setOpen] = useState(false);
-  useEffect(() => setOpen(false), [text]);
+  const [shown, setShown] = useState(text);
+  if (shown !== text) {   // a new text starts cut (an effect also ran after the first render and undid an early click)
+    setShown(text);
+    setOpen(false);
+  }
   if (!text || text === name) return null;
   const [short, cut] = entryPreview(text);
   return (

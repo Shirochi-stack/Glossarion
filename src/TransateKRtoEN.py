@@ -349,6 +349,8 @@ from translation_artifacts import (
     translation_artifact_target_fragment,
 )
 from refinement_prompts import (
+    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,
+    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,
     DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_HEADER,
@@ -1986,6 +1988,8 @@ class TranslationConfig:
         _full_with_raw_user = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_USER_PROMPT")
         _full_with_raw_raw_header = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_RAW_HEADER")
         _full_with_raw_raw_footer = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_RAW_FOOTER")
+        _enhanced_system = _prompt_env_raw("REFINEMENT_ENHANCED_SYSTEM_PROMPT")
+        _enhanced_user_prefix = _prompt_env_raw("REFINEMENT_ENHANCED_USER_PREFIX")
         _partial_system = _prompt_env_raw("REFINEMENT_PARTIAL_SYSTEM_PROMPT")
         _partial_user = _prompt_env_raw("REFINEMENT_PARTIAL_USER_PROMPT")
         _partial_b_system = _prompt_env_raw("REFINEMENT_PARTIAL_B_SYSTEM_PROMPT")
@@ -2041,6 +2045,17 @@ class TranslationConfig:
             DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER
             if _full_with_raw_raw_footer is None
             else str(_full_with_raw_raw_footer)
+        )
+        # Blank on purpose sends nothing; only an unset variable means the default.
+        self.REFINEMENT_ENHANCED_SYSTEM_PROMPT = (
+            DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT
+            if _enhanced_system is None
+            else str(_enhanced_system).strip()
+        )
+        self.REFINEMENT_ENHANCED_USER_PREFIX = (
+            DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX
+            if _enhanced_user_prefix is None
+            else str(_enhanced_user_prefix)
         )
         self.REFINEMENT_PARTIAL_SYSTEM_PROMPT = partial_system_prompt
         self.REFINEMENT_PARTIAL_USER_PROMPT = partial_user_prompt
@@ -15185,7 +15200,8 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
     """Glossary Name Check After Translation (experimental, GLOSSARY_NAME_CHECK).
 
     Auto-fix mode rewrites the saved chapter when exactly one close spelling of a
-    character name replaced the glossary name; Review first mode only logs.
+    character name replaced the glossary name; Review first mode (the default) only logs.
+    Names are found with the NER model only; without it nothing is checked.
     """
     try:
         import glossary_name_check as name_check
@@ -15200,7 +15216,9 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
         if not entries:
             return
         auto_fix = name_check.auto_fix_from_env()
-        ner = name_check.resolve_ner(name_check.use_ner_from_env(), print)
+        ner = name_check.resolve_ner(print)
+        if ner is None:
+            return  # NER only: resolve_ner logged why no names are checked
         result, replaced = name_check.check_and_fix_file(
             output_path, name_check.html_to_text(source_html), entries, auto_fix=auto_fix, ner=ner,
             record=True)
@@ -21298,14 +21316,13 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
             qa_issues_text=qa_issues_text,
         ).strip()
         if enhanced:
-            enhanced_system = (
-                "For this request, the input is the translated chapter converted through the Enhanced "
-                "html2text extraction path, so it may be markdown/plain text with preserved HTML snippets "
-                "such as images or ruby. Refine that markdown/plain text directly, preserve its structure "
-                "and any embedded valid HTML snippets, and return only the refined markdown/plain text. "
-                "Do not wrap it in a full HTML document."
-            )
-            refine_system = f"{refine_system}\n\n{enhanced_system}"
+            enhanced_system = _format_refinement_prompt(
+                getattr(config, "REFINEMENT_ENHANCED_SYSTEM_PROMPT", DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT),
+                None,
+                qa_issues_text=qa_issues_text,
+            ).strip()
+            if enhanced_system:
+                refine_system = f"{refine_system}\n\n{enhanced_system}"
         refine_system = refine_system.strip()
 
         # Append glossary (with compression) to the refinement system prompt,
@@ -21347,11 +21364,11 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
             qa_issues_text=qa_issues_text,
         )
         if enhanced:
-            refine_user = (
-                "Refine only this enhanced extraction markdown/plain text. "
-                "Return only the refined markdown/plain text.\n\n"
-                f"{refine_user}"
-            )
+            refine_user = _format_refinement_prompt(
+                getattr(config, "REFINEMENT_ENHANCED_USER_PREFIX", DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX),
+                None,
+                qa_issues_text=qa_issues_text,
+            ) + refine_user
 
         messages = []
         if refine_system:

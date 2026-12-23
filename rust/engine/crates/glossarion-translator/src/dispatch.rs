@@ -945,7 +945,10 @@ pub fn resolve_thinking_params(
             }
         }
         "gemini" | "authgem" => {
-            if cfg.get_bool_any(&["enable_gemini_thinking"], true) {
+            // a thinking budget of 0 turns thinking off too
+            let budget = cfg.get("thinking_budget").ok().flatten();
+            let budget_off = budget.is_some_and(|v| v.as_i64() == Some(0) || v.as_str().map(str::trim) == Some("0"));
+            if cfg.get_bool_any(&["enable_gemini_thinking"], true) && !budget_off {
                 (
                     cfg_effort_or("thinking_level", "high"),
                     cfg_i64_budget("thinking_budget"),
@@ -1003,6 +1006,80 @@ pub fn resolve_thinking_params(
                 (cfg_effort_opt("reasoning_effort"), cfg_i64_budget("thinking_budget"))
             }
         }
+    }
+}
+
+/// The provider whose thinking settings a request follows: Gemini on Vertex AI uses the Gemini ones.
+fn thinking_provider<'a>(manifest: &'a glossarion_providers::ProviderManifest, model: &str) -> &'a str {
+    let model = model.to_ascii_lowercase();
+    match manifest.adapter {
+        AdapterKind::Vertex | AdapterKind::AuthGemVertex if model.contains("gemini") && !model.contains("image") => {
+            "gemini"
+        }
+        _ => &manifest.id,
+    }
+}
+
+/// The thinking settings of one request (`req.reasoning_effort`, `req.thinking_budget`), for the
+/// provider and model of the key it goes out with. Gemini thinking that is off goes out as the effort
+/// `off` (the Gemini adapters send what the model takes for it): a request without any thinking
+/// settings thinks at the model's default level.
+fn apply_thinking(
+    cfg: &ConfigStore,
+    stage: &str,
+    tag: &str,
+    manifest: &glossarion_providers::ProviderManifest,
+    key: &KeyPoolEntry,
+    req: &mut CompletionRequest,
+) {
+    // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
+    // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
+    // unless this stage explicitly disabled thinking in Settings.
+    let stage_thinking_disabled = (stage == "manga_ocr"
+        && cfg.get_bool_any(
+            &["manga_settings.ocr.manga_ocr_disable_thinking"],
+            true,
+        ))
+        || (stage == "manga_manual_translate"
+            && cfg.get_bool_any(
+                &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
+                true,
+            ))
+        || (stage == "glossary"
+            && cfg.get_bool_any(
+                &["disable_glossary_thinking", "glossary_disable_thinking"],
+                false,
+            ));
+    if !stage_thinking_disabled {
+        // Book title, metadata and TOC requests think a little (Lightweight thinking level)
+        // when their "skip thinking" switch is on.
+        let thinking_provider = thinking_provider(manifest, &req.model);
+        let (resolved_eff, resolved_bud) =
+            if crate::request_settings::lightweight_context(cfg, stage, tag).is_some() {
+                crate::request_settings::lightweight_thinking(cfg, thinking_provider, &req.model)
+            } else {
+                resolve_thinking_params(cfg, thinking_provider)
+            };
+        req.reasoning_effort = resolved_eff;
+        req.thinking_budget = resolved_bud;
+    }
+    let gemini = matches!(manifest.adapter, AdapterKind::Gemini | AdapterKind::Vertex | AdapterKind::AuthGemVertex)
+        && req.model.to_ascii_lowercase().contains("gemini");
+    if let Some(ref re) = key.reasoning_effort {
+        if matches!(re.to_ascii_lowercase().as_str(), "off" | "none") {
+            req.reasoning_effort = None;
+            if gemini {
+                req.thinking_budget = None;
+            }
+        } else {
+            req.reasoning_effort = Some(re.clone());
+        }
+    }
+    if let Some(tb) = key.thinking_budget {
+        req.thinking_budget = if tb == 0 { None } else { Some(tb) };
+    }
+    if gemini && req.reasoning_effort.is_none() && req.thinking_budget.is_none() {
+        req.reasoning_effort = Some("off".into());
     }
 }
 
@@ -1461,49 +1538,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         if let Some(over) = route.base_url_override.clone() {
             req.base_url_override = over;
         }
-        // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
-        // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
-        // unless this stage explicitly disabled thinking in Settings.
-        let stage_thinking_disabled = (ctx.stage == "manga_ocr"
-            && ctx.config.get_bool_any(
-                &["manga_settings.ocr.manga_ocr_disable_thinking"],
-                true,
-            ))
-            || (ctx.stage == "manga_manual_translate"
-                && ctx.config.get_bool_any(
-                    &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
-                    true,
-                ))
-            || (ctx.stage == "glossary"
-                && ctx.config.get_bool_any(
-                    &["disable_glossary_thinking", "glossary_disable_thinking"],
-                    false,
-                ));
-        if !stage_thinking_disabled {
-            // Book title, metadata and TOC requests think a little (Lightweight thinking level)
-            // when their "skip thinking" switch is on.
-            let (resolved_eff, resolved_bud) =
-                if crate::request_settings::lightweight_context(ctx.config, ctx.stage, ctx.tag).is_some() {
-                    crate::request_settings::lightweight_thinking(ctx.config, &manifest.id, &model_id)
-                } else {
-                    resolve_thinking_params(ctx.config, &manifest.id)
-                };
-            req.reasoning_effort = resolved_eff;
-            req.thinking_budget = resolved_bud;
-        }
         if let Some(t) = chosen_entry.temperature {
             req.temperature = Some(t);
         }
-        if let Some(ref re) = chosen_entry.reasoning_effort {
-            if matches!(re.to_ascii_lowercase().as_str(), "off" | "none") {
-                req.reasoning_effort = None;
-            } else {
-                req.reasoning_effort = Some(re.clone());
-            }
-        }
-        if let Some(tb) = chosen_entry.thinking_budget {
-            req.thinking_budget = if tb == 0 { None } else { Some(tb) };
-        }
+        apply_thinking(ctx.config, ctx.stage, ctx.tag, &manifest, &chosen_entry, &mut req);
         if let Some(mt) = chosen_entry.max_output_tokens {
             req.max_tokens = Some(mt);
         }
@@ -1748,13 +1786,18 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             .max_tokens
             .map(|m| format!(", max_tok={m}"))
             .unwrap_or_default();
-        let effort_hint = req
-            .reasoning_effort
+        // The level or budget the request carries for this key's model, and the level that is set when
+        // the model does not take that one.
+        let glossarion_providers::adapter::SentThinking {
+            effort: sent_effort,
+            budget: sent_budget,
+            note: level_note,
+        } = glossarion_providers::adapter::sent_thinking(&manifest, &req);
+        let effort_hint = sent_effort
             .as_deref()
             .map(|e| format!(", effort={e}"))
             .unwrap_or_default();
-        let budget_hint = req
-            .thinking_budget
+        let budget_hint = sent_budget
             .map(|b| format!(", think_budget={b}"))
             .unwrap_or_default();
         let stream_hint = if req.stream {
@@ -1763,17 +1806,17 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             ", stream=off"
         };
 
-        let thinking_label = if let Some(b) = req.thinking_budget {
-            if b > 0 {
-                format!("thinking budget={b}")
-            } else {
-                "thinking disabled".into()
+        let thinking_label = if let Some(b) = sent_budget {
+            match b {
+                0 => "thinking disabled".into(),
+                b if b < 0 => "thinking budget=dynamic".into(),
+                b => format!("thinking budget={b}"),
             }
-        } else if let Some(ref e) = req.reasoning_effort {
+        } else if let Some(ref e) = sent_effort {
             if matches!(e.trim().to_ascii_lowercase().as_str(), "off" | "none" | "") {
                 "thinking disabled".into()
             } else {
-                format!("reasoning={e}")
+                format!("reasoning={e}{level_note}")
             }
         } else {
             "thinking disabled".into()
@@ -1804,8 +1847,8 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     "user_chars": req.messages.last().map(|m| m.content.chars().count()).unwrap_or(0),
                     "temperature": req.temperature,
                     "max_tokens": req.max_tokens,
-                    "reasoning_effort": req.reasoning_effort,
-                    "thinking_budget": req.thinking_budget,
+                    "reasoning_effort": sent_effort,
+                    "thinking_budget": sent_budget,
                     "endpoint": req.base_url_override.as_deref().unwrap_or(&manifest.base_url),
                 })),
             );
@@ -2655,6 +2698,290 @@ mod tests {
         cfg
     }
 
+    /// A mock Gemini API: `(model, API key, thinkingConfig)` of every request, in arrival order.
+    type GeminiSeen = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    async fn gemini_server() -> (String, GeminiSeen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = GeminiSeen::default();
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = recorded.clone();
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+                    let (head, body) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let header = |name: &str| {
+                            head.lines()
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                                .map(|(_, v)| v.trim().to_string())
+                                .unwrap_or_default()
+                        };
+                        let len: usize = header("content-length").parse().unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            let model = head.split("/models/").nth(1).and_then(|r| r.split(':').next()).unwrap_or("");
+                            break (
+                                (model.to_string(), header("x-goog-api-key")),
+                                serde_json::from_slice::<Value>(&buf[end + 4..end + 4 + len]).unwrap_or_default(),
+                            );
+                        }
+                    };
+                    let thinking = body.pointer("/generationConfig/thinkingConfig").cloned().unwrap_or_default();
+                    seen.lock().unwrap().push((head.0, head.1, thinking));
+                    let text = json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]},
+                        "finishReason": "STOP"}]})
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// Sends one parallel request per entry of `keys` through the real key rotation with the thinking
+    /// level set to `xhigh`: what the server got, sorted, and the "API call in progress" lines.
+    async fn rotate(keys: Vec<Value>) -> (Vec<(String, String, Value)>, Vec<String>) {
+        rotate_with(keys, &[]).await
+    }
+
+    /// [`rotate`] with other settings on top.
+    async fn rotate_with(keys: Vec<Value>, settings: &[(&str, Value)]) -> (Vec<(String, String, Value)>, Vec<String>) {
+        let (base, seen) = gemini_server().await;
+        let sends = keys.len();
+        let keys: Vec<Value> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut key)| {
+                key["name"] = json!(format!("K{}", i + 1));
+                key["api_key"] = json!(format!("fake-{}", i + 1));
+                key["provider"] = json!("gemini");
+                key
+            })
+            .collect();
+        let mut all = vec![
+            ("model", json!("gemini-helium")),
+            ("thinking_level", json!("xhigh")),
+            ("enable_gemini_thinking", json!(true)),
+            ("use_multi_api_keys", json!(true)),
+            ("multi_api_keys", json!(keys)),
+            ("force_key_rotation", json!(true)),
+            ("rotation_frequency", json!(1)),
+            ("use_main_key_fallback", json!(false)),
+            ("use_fallback_keys", json!(false)),
+            ("enable_streaming", json!(false)),
+            ("delay", json!(0)),
+        ];
+        all.extend_from_slice(settings);
+        let cfg = checks_cfg(&all);
+        let dir = tempfile::tempdir().unwrap();
+        // Gemini keys ignore custom endpoints: the provider itself points at the mock server.
+        let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+        let mut gemini = registry.get("gemini").unwrap().clone();
+        gemini.base_url = base.clone();
+        registry.save_manifest(gemini).unwrap();
+        for key in &keys {
+            let (manifest, _) = registry.resolve_for_key("gemini", key["model"].as_str().unwrap(), "gemini-helium");
+            assert_eq!(manifest.effective_base_url(), base);
+        }
+        let providers = Arc::new(Mutex::new(registry));
+        let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "gemini-helium");
+        let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
+        let base_req = CompletionRequest {
+            messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: "text".into() }],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let calls = (0..sends).map(|_| {
+            dispatch_completion(DispatchContext {
+                config: &cfg,
+                providers: &providers,
+                rotators: &rotators,
+                default_model_spec: "gemini-helium",
+                base_req: &base_req,
+                max_retries: 1,
+                cancel: &cancel,
+                soft_stop: None,
+                bus: Some(&bus),
+                job_id: "job",
+                book_id: "book",
+                stage: "translate",
+                tag: "ch",
+                chapter_key: "ch",
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+        });
+        for result in futures::future::join_all(calls).await {
+            result.unwrap();
+        }
+        let mut lines = Vec::new();
+        while let Ok(frame) = events.try_recv() {
+            let text = frame.data.to_string();
+            if text.contains("API call in progress") {
+                lines.push(text);
+            }
+        }
+        let mut got = seen.lock().unwrap().clone();
+        got.sort_by(|a, b| a.1.cmp(&b.1));
+        (got, lines)
+    }
+
+    fn levels(got: &[(String, String, Value)]) -> Vec<(String, String, String)> {
+        got.iter()
+            .map(|(m, k, t)| (m.clone(), k.clone(), t["thinkingLevel"].as_str().unwrap_or("").to_string()))
+            .collect()
+    }
+
+    /// Reported: rotating keys, gemini-helium, thinking level xhigh, and requests went out with high.
+    #[tokio::test]
+    async fn every_rotating_gemini_key_sends_the_thinking_level_set_in_settings() {
+        let models = ["gemini-helium", "gemini-4-hydrogen", "gemini-helium", "gemini-4-neon"];
+        let (got, lines) = rotate(models.iter().map(|m| json!({"model": m})).collect()).await;
+        let expected: Vec<(String, String, String)> = models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.to_string(), format!("fake-{}", i + 1), "XHIGH".to_string()))
+            .collect();
+        assert_eq!(levels(&got), expected);
+        assert_eq!(lines.len(), 4);
+        for (i, model) in models.iter().enumerate() {
+            let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
+            assert!(line.contains("reasoning=xhigh") && line.contains(&format!("model={model}")), "{line}");
+        }
+    }
+
+    /// A model that has no xhigh gets the nearest level it has, and the log shows that level.
+    #[tokio::test]
+    async fn the_log_shows_the_level_a_model_without_xhigh_really_gets() {
+        let (got, lines) = rotate(vec![json!({"model": "gemini-helium"}), json!({"model": "gemini-4-argon"})]).await;
+        assert_eq!(levels(&got).iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["XHIGH", "HIGH"]);
+        let argon = lines.iter().find(|l| l.contains("model=gemini-4-argon")).unwrap();
+        assert!(argon.contains("(reasoning=high, lowered from xhigh ·"), "{argon}");
+        // the model that takes the level names it alone
+        let helium = lines.iter().find(|l| l.contains("model=gemini-helium")).unwrap();
+        assert!(helium.contains("(reasoning=xhigh ·"), "{helium}");
+    }
+
+    /// Every request of a model that lowers the level says so, not only the first one.
+    #[tokio::test]
+    async fn every_request_line_names_the_level_it_was_lowered_from() {
+        let (_, lines) = rotate((0..3).map(|_| json!({"model": "gemini-4-argon"})).collect()).await;
+        assert_eq!(lines.iter().filter(|l| l.contains("reasoning=high, lowered from xhigh")).count(), 3);
+    }
+
+    /// The next gemini-helium: a new id is not in the table yet, and its levels are not guessed.
+    #[tokio::test]
+    async fn a_model_the_levels_table_does_not_have_is_sent_the_level_set_in_settings() {
+        let models = ["gemini-7-krypton", "gemini-lithium", "gemini-4-carbon"];
+        let (got, _) = rotate(models.iter().map(|m| json!({"model": m})).collect()).await;
+        assert_eq!(levels(&got).iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["XHIGH", "XHIGH", "HIGH"]);
+    }
+
+    /// A key's own level (its effort, or a `thinking_config` custom parameter as PySide6 saves it)
+    /// is sent for that key only.
+    #[tokio::test]
+    async fn a_level_set_on_one_key_wins_for_that_key_only() {
+        let (got, lines) = rotate(vec![
+            json!({"model": "gemini-helium"}),
+            json!({"model": "gemini-helium", "reasoning_effort": "low"}),
+            json!({"model": "gemini-helium", "request_parameters": {"thinking_config": {"thinking_level": "medium"}}}),
+        ])
+        .await;
+        let sent = levels(&got);
+        assert_eq!((sent[0].2.as_str(), sent[1].2.as_str()), ("XHIGH", "LOW"));
+        assert_eq!(sent[2].2.to_ascii_lowercase(), "medium");
+        assert!(lines.iter().all(|l| !l.contains(" from ")), "{lines:?}");
+    }
+
+    /// What thinking off sends (`gemini_request_thinking`): the model, its level and its budget.
+    const THINKING_OFF: [(&str, Option<&str>, Option<i64>); 9] = [
+        ("gemini-4-neon", Some("LOW"), None),
+        ("gemini-4-carbon", Some("LOW"), None),
+        ("gemini-helium", Some("LOW"), None),
+        ("gemini-3-pro-preview", Some("LOW"), None),
+        ("gemini-3-flash-preview", Some("MINIMAL"), None),
+        // a Flash model without minimal
+        ("gemini-3.8-flash", Some("LOW"), None),
+        // not in the levels table yet
+        ("gemini-5-krypton-flash", Some("MINIMAL"), None),
+        ("gemini-2.5-flash", None, Some(0)),
+        // cannot turn thinking off
+        ("gemini-2.5-pro", None, Some(128)),
+    ];
+
+    /// Thinking off was sent as no thinking settings at all: the model then thought at its default
+    /// level, and the log said "thinking disabled".
+    #[tokio::test]
+    async fn thinking_off_is_sent_to_the_gemini_api() {
+        for off in [("enable_gemini_thinking", json!(false)), ("thinking_budget", json!(0))] {
+            let keys = THINKING_OFF.iter().map(|(model, ..)| json!({"model": model})).collect();
+            let (got, lines) = rotate_with(keys, &[off]).await;
+            for (i, (model, level, budget)) in THINKING_OFF.iter().enumerate() {
+                let (sent_model, _, thinking) = &got[i];
+                assert_eq!(sent_model, model);
+                assert_eq!(thinking["thinkingLevel"].as_str(), *level, "{model}");
+                assert_eq!(thinking["thinkingBudget"].as_i64(), *budget, "{model}");
+                let label = match (level, budget) {
+                    (Some(level), _) => format!("(reasoning={}, raised from off ·", level.to_lowercase()),
+                    (None, Some(0)) => "(thinking disabled ·".into(),
+                    (None, budget) => format!("(thinking budget={} ·", budget.unwrap()),
+                };
+                let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
+                assert!(line.contains(&label), "{line}");
+            }
+        }
+    }
+
+    /// The same settings on vertex/ and authgem-vertex/ (nothing is sent: Vertex has no test address).
+    #[test]
+    fn thinking_off_is_the_same_on_vertex() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::load(dir.path()).unwrap();
+        let thinking = |settings: &[(&str, Value)], stage: &str, key: Option<&str>, spec: &str| {
+            let (manifest, model) = registry.resolve_model(spec);
+            let mut req = CompletionRequest { model, ..Default::default() };
+            let key = KeyPoolEntry { reasoning_effort: key.map(String::from), ..Default::default() };
+            apply_thinking(&checks_cfg(settings), stage, "ch", manifest, &key, &mut req);
+            let body = glossarion_providers::adapter_apis::vertex_gemini_body(&req);
+            let sent = body["generationConfig"]["thinkingConfig"].clone();
+            assert_eq!(sent, glossarion_providers::adapter::gemini_thinking_config(&req).unwrap_or_default());
+            (sent["thinkingLevel"].as_str().map(String::from), sent["thinkingBudget"].as_i64())
+        };
+        let stored = ("thinking_level", json!("xhigh"));
+        let off = [stored.clone(), ("enable_gemini_thinking", json!(false))];
+        for route in ["vertex", "authgem-vertex"] {
+            for (model, level, budget) in THINKING_OFF {
+                let spec = format!("{route}/{model}");
+                let expected = (level.map(String::from), budget);
+                assert_eq!(thinking(&off, "translate", None, &spec), expected, "{spec}");
+                // thinking switched off for one stage or one key only
+                let ocr = thinking(&[stored.clone()], "manga_ocr", None, &spec);
+                assert_eq!(ocr, expected, "{spec}");
+                let key = thinking(&[stored.clone()], "translate", Some("off"), &spec);
+                assert_eq!(key, expected, "{spec}");
+            }
+            let on = thinking(&[stored.clone()], "translate", None, &format!("{route}/gemini-4-neon"));
+            assert_eq!(on, (Some("XHIGH".into()), None));
+        }
+    }
+
     #[test]
     fn response_checks_follow_the_settings_like_unified_api_client() {
         // defaults: empty-response heuristic off, missing finish reason allowed, 1000-char refusal limit
@@ -2852,6 +3179,22 @@ mod tests {
             resolve_thinking_params(&cfg, "anthropic"),
             (Some("medium".into()), Some(10_000))
         );
+    }
+
+    #[test]
+    fn gemini_on_vertex_follows_the_gemini_thinking_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::load(dir.path()).unwrap();
+        for (spec, provider) in [
+            ("vertex/gemini-helium", "gemini"),
+            ("authgem-vertex/gemini-helium", "gemini"),
+            ("vertex_ai/claude-sonnet-4@20250514", "vertex"),
+            ("vertex/gemini-3-pro-image-preview", "vertex"),
+            ("gemini-helium", "gemini"),
+        ] {
+            let (manifest, model) = registry.resolve_model(spec);
+            assert_eq!(thinking_provider(manifest, &model), provider, "{spec}");
+        }
     }
 
     #[test]

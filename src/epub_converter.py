@@ -5408,7 +5408,9 @@ class EPUBCompiler:
             entries = name_check.load_entries(glossary_path, **name_check.settings_from_env()) if glossary_path else None
             if not entries:
                 return None
-            ner = name_check.resolve_ner(name_check.use_ner_from_env(), self.log)
+            ner = name_check.resolve_ner(self.log)
+            if ner is None:
+                return None  # NER only: resolve_ner logged why no names are checked
             return name_check, entries, name_check.auto_fix_from_env(), ner
         except Exception as e:
             self.log(f"⚠️ Glossary name check failed: {e}")

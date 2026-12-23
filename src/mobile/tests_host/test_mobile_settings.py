@@ -1884,7 +1884,10 @@ def test_settings_feature_wires_screens_lifecycle_and_job_banner(app_env, monkey
                 "glossary_relations_fresh_defaults": ["glossary_enable_relations_tracker",
                                                       "glossary_minimal_include_relations"],
                 # 2026-12-13 owner: "for new users remove the surname active entry type" (apply_fresh_entry_types)
-                "custom_entry_types": __import__("extract_glossary_from_epub").fresh_custom_entry_types()}
+                "custom_entry_types": __import__("extract_glossary_from_epub").fresh_custom_entry_types(),
+                # the glossary name check upgrade is recorded even on a fresh install, so an Auto-fix picked
+                # later is never turned into Review first (glossary_name_check.migrate_config)
+                "glossary_name_check_migrations": ["mode_review_default"]}
             assert app.lifecycle and app.lifecycle[-1].endswith("hide")  # the app's own handler still ran
 
             # JobStrip -> "Changes apply to the next run"; the model key -> chat header context

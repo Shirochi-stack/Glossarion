@@ -6979,12 +6979,11 @@ def run_glossary_name_check(folder_path, results, qa_settings, log=print, *, epu
     sources = " + ".join([os.path.basename(glossary_path)] + [
         origin for _path, origin in name_check.glossary_layers(glossary_path, layer_settings)[1:]])
     log(f"\n📖 Glossary name check (experimental): {len(entries.entries)} entries from {sources}")
-    use_ner = qa_settings.get("_glossary_name_use_ner")
-    ner = name_check.resolve_ner(name_check.use_ner_from_env() if use_ner is None else use_ner, log)
+    ner = name_check.resolve_ner(log)
+    if ner is None:
+        return 0  # NER only: resolve_ner logged why no names are checked
     workers = name_check.chapter_workers(ner, chosen=qa_settings.get("_glossary_name_workers") or 0)
-    log(f"   🔎 Names found with "
-        + (f"the named-entity model (NER), {workers} chapter(s) at once" if ner is not None
-           else "the capitalization heuristic"))
+    log(f"   🔎 Names found with the named-entity model (NER), {workers} chapter(s) at once")
     # progress: a line every tenth of the chapters (at most every 15 s apart) and the last one
     shown = {"done": 0, "at": time.monotonic()}
     shown_lock = threading.Lock()

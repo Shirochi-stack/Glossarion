@@ -18,6 +18,7 @@ import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { Modal } from "../../components/Modal";
 import { ReviewModal } from "../review/ReviewModal";
+import { CHECK_EXISTING_LABEL, useGlossaryNamesDialog } from "../glossary-names/GlossaryNameCheck";
 
 type PillKey = "lang" | "chunk" | "context" | "glossary" | "temp" | "multipass" | "batch" | "run_menu" | "run_opts" | "log_menu" | null;
 
@@ -306,6 +307,7 @@ export function TranslateWorkspace() {
   const programmaticScrollRef = useRef(false);
   const [logReady, setLogReady] = useState(false);
 
+  const showGlossaryNames = useGlossaryNamesDialog((s) => s.show);
   const activeBook = useMemo(() => {
     if (!activeBookPath) return undefined;
     const base = activeBookPath.split(/[\\/]/).pop()?.toLowerCase() ?? "";
@@ -773,6 +775,14 @@ export function TranslateWorkspace() {
                     >
                       <span>Run QA Scan</span>
                       <span className="text-[11px] text-muted">HTML + JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setOpenPill(null); showGlossaryNames(activeBook?.id); }}
+                      className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+                    >
+                      <span>{CHECK_EXISTING_LABEL}</span>
+                      <span className="text-[11px] text-muted">NER</span>
                     </button>
                     <button
                       type="button"

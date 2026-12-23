@@ -1,0 +1,562 @@
+[
+ {
+  "markup": "<p>Walter's sword. Walter&#39;s shield. Walter’s horse. Walter&apos;s cloak and Walter&rsquo;s boots.</p>",
+  "source": "발터의 검. 발터의 방패.",
+  "variants": [
+   "Walter's"
+  ],
+  "raw": "발터",
+  "translation": [
+   [
+    "",
+    "Walter's",
+    " sword. Walter's shield. Walter’s horse. Walter's cloak and Walter’s boots."
+   ],
+   [
+    "Walter's sword. ",
+    "Walter's",
+    " shield. Walter’s horse. Walter's cloak and Walter’s boots."
+   ],
+   [
+    "Walter's sword. Walter's shield. ",
+    "Walter’s",
+    " horse. Walter's cloak and Walter’s boots."
+   ],
+   [
+    "Walter's sword. Walter's shield. Walter’s horse. ",
+    "Walter's",
+    " cloak and Walter’s boots."
+   ],
+   [
+    "Walter's sword. Walter's shield. Walter’s horse. Walter's cloak and ",
+    "Walter’s",
+    " boots."
+   ]
+  ],
+  "source_snippets": [
+   [
+    "",
+    "발터",
+    "의 검. 발터의 방패."
+   ],
+   [
+    "발터의 검. ",
+    "발터",
+    "의 방패."
+   ]
+  ]
+ },
+ {
+  "markup": "Walter Argent<br/>stood still while the rain fell on Walter Argent",
+  "source": "발터 아르겐트",
+  "variants": [
+   "Walter Argent"
+  ],
+  "raw": "발터 아르겐트",
+  "translation": [
+   [
+    "",
+    "Walter Argent",
+    " stood still while the rain fell on Walter Argent"
+   ],
+   [
+    "Walter Argent stood still while the rain fell on ",
+    "Walter Argent",
+    ""
+   ]
+  ],
+  "source_snippets": [
+   [
+    "",
+    "발터 아르겐트",
+    ""
+   ]
+  ]
+ },
+ {
+  "markup": "<p>word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 Walter Argent word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 Valtar Argent word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 Walter Argent.</p>",
+  "source": "그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 발터 아르겐트그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 발터 아르겐트그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. ",
+  "variants": [
+   "Walter Argent",
+   "Valtar Argent"
+  ],
+  "raw": "발터 아르겐트",
+  "translation": [
+   [
+    "…ord27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 ",
+    "Walter Argent",
+    " word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 w…"
+   ],
+   [
+    "…ord27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 ",
+    "Valtar Argent",
+    " word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 w…"
+   ],
+   [
+    "…ord27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 ",
+    "Walter Argent",
+    "."
+   ]
+  ],
+  "source_snippets": [
+   [
+    "그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. ",
+    "발터 아르겐트",
+    "그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 발터 아르겐트그는 성…"
+   ],
+   [
+    "…렸다. 발터 아르겐트그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. ",
+    "발터 아르겐트",
+    "그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다."
+   ]
+  ]
+ },
+ {
+  "markup": "<p>The   gate\n\n opened and\tWalter Argent\n   drew   the\r\nblade.</p>\n<p>  Then   Walter Argent  \n left.</p>",
+  "source": "성문이\n\n열리고   발터 아르겐트가\t검을   뽑았다.\n",
+  "variants": [
+   "Walter Argent"
+  ],
+  "raw": "발터 아르겐트",
+  "translation": [
+   [
+    "The gate opened and ",
+    "Walter Argent",
+    " drew the blade. Then Walter Argent left."
+   ],
+   [
+    "The gate opened and Walter Argent drew the blade. Then ",
+    "Walter Argent",
+    " left."
+   ]
+  ],
+  "source_snippets": [
+   [
+    "성문이 열리고 ",
+    "발터 아르겐트",
+    "가 검을 뽑았다."
+   ]
+  ]
+ },
+ {
+  "markup": "<p>Elisia smiled.</p>",
+  "source": "그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 엘리시아가 웃었다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 엘리시아",
+  "variants": [
+   "Elisia"
+  ],
+  "raw": "엘리시아",
+  "translation": [
+   [
+    "",
+    "Elisia",
+    " smiled."
+   ]
+  ],
+  "source_snippets": [
+   [
+    "…깃발이 흔들렸다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. ",
+    "엘리시아",
+    "가 웃었다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. 그는 성…"
+   ],
+   [
+    "…깃발이 흔들렸다. 그는 성문 앞에 서서 오랫동안 아무 말도 하지 않았다. 바람이 불었고 깃발이 흔들렸다. ",
+    "엘리시아",
+    ""
+   ]
+  ]
+ },
+ {
+  "markup": "<p>Line 0: Walter Argent waits. Line 1: Walter Argent waits. Line 2: Walter Argent waits. Line 3: Walter Argent waits. Line 4: Walter Argent waits. Line 5: Walter Argent waits. Line 6: Walter Argent waits. Line 7: Walter Argent waits. Line 8: Walter Argent waits. Line 9: Walter Argent waits. Line 10: Walter Argent waits. Line 11: Walter Argent waits. Line 12: Walter Argent waits. Line 13: Walter Argent waits. Line 14: Walter Argent waits. Line 15: Walter Argent waits. Line 16: Walter Argent waits. Line 17: Walter Argent waits. Line 18: Walter Argent waits. Line 19: Walter Argent waits. Line 20: Walter Argent waits. Line 21: Walter Argent waits. Line 22: Walter Argent waits. Line 23: Walter Argent waits. Line 24: Walter Argent waits. Line 25: Walter Argent waits. Line 26: Walter Argent waits. Line 27: Walter Argent waits. Line 28: Walter Argent waits. Line 29: Walter Argent waits. Line 30: Walter Argent waits. Line 31: Walter Argent waits. Line 32: Walter Argent waits. Line 33: Walter Argent waits. Line 34: Walter Argent waits. Line 35: Walter Argent waits. Line 36: Walter Argent waits. Line 37: Walter Argent waits. Line 38: Walter Argent waits. Line 39: Walter Argent waits. Line 40: Walter Argent waits. Line 41: Walter Argent waits. Line 42: Walter Argent waits. Line 43: Walter Argent waits. Line 44: Walter Argent waits. Line 45: Walter Argent waits. Line 46: Walter Argent waits. Line 47: Walter Argent waits. Line 48: Walter Argent waits. Line 49: Walter Argent waits. Line 50: Walter Argent waits. Line 51: Walter Argent waits. Line 52: Walter Argent waits. Line 53: Walter Argent waits. Line 54: Walter Argent waits. Line 55: Walter Argent waits. Line 56: Walter Argent waits. Line 57: Walter Argent waits. Line 58: Walter Argent waits. Line 59: Walter Argent waits.</p>",
+  "source": "0번 발터 아르겐트 1번 발터 아르겐트 2번 발터 아르겐트 3번 발터 아르겐트 4번 발터 아르겐트 5번 발터 아르겐트 6번 발터 아르겐트 7번 발터 아르겐트 8번 발터 아르겐트 9번 발터 아르겐트 10번 발터 아르겐트 11번 발터 아르겐트 12번 발터 아르겐트 13번 발터 아르겐트 14번 발터 아르겐트 15번 발터 아르겐트 16번 발터 아르겐트 17번 발터 아르겐트 18번 발터 아르겐트 19번 발터 아르겐트 20번 발터 아르겐트 21번 발터 아르겐트 22번 발터 아르겐트 23번 발터 아르겐트 24번 발터 아르겐트 25번 발터 아르겐트 26번 발터 아르겐트 27번 발터 아르겐트 28번 발터 아르겐트 29번 발터 아르겐트",
+  "variants": [
+   "Walter Argent"
+  ],
+  "raw": "발터 아르겐트",
+  "translation": [
+   [
+    "Line 0: ",
+    "Walter Argent",
+    " waits. Line 1: Walter Argent waits. Line 2: Walter Argent waits. Line 3: Walter Argent wa…"
+   ],
+   [
+    "Line 0: Walter Argent waits. Line 1: ",
+    "Walter Argent",
+    " waits. Line 2: Walter Argent waits. Line 3: Walter Argent waits. Line 4: Walter Argent wa…"
+   ],
+   [
+    "Line 0: Walter Argent waits. Line 1: Walter Argent waits. Line 2: ",
+    "Walter Argent",
+    " waits. Line 3: Walter Argent waits. Line 4: Walter Argent waits. Line 5: Walter Argent wa…"
+   ],
+   [
+    "…0: Walter Argent waits. Line 1: Walter Argent waits. Line 2: Walter Argent waits. Line 3: ",
+    "Walter Argent",
+    " waits. Line 4: Walter Argent waits. Line 5: Walter Argent waits. Line 6: Walter Argent wa…"
+   ],
+   [
+    "…1: Walter Argent waits. Line 2: Walter Argent waits. Line 3: Walter Argent waits. Line 4: ",
+    "Walter Argent",
+    " waits. Line 5: Walter Argent waits. Line 6: Walter Argent waits. Line 7: Walter Argent wa…"
+   ],
+   [
+    "…2: Walter Argent waits. Line 3: Walter Argent waits. Line 4: Walter Argent waits. Line 5: ",
+    "Walter Argent",
+    " waits. Line 6: Walter Argent waits. Line 7: Walter Argent waits. Line 8: Walter Argent wa…"
+   ],
+   [
+    "…3: Walter Argent waits. Line 4: Walter Argent waits. Line 5: Walter Argent waits. Line 6: ",
+    "Walter Argent",
+    " waits. Line 7: Walter Argent waits. Line 8: Walter Argent waits. Line 9: Walter Argent wa…"
+   ],
+   [
+    "…4: Walter Argent waits. Line 5: Walter Argent waits. Line 6: Walter Argent waits. Line 7: ",
+    "Walter Argent",
+    " waits. Line 8: Walter Argent waits. Line 9: Walter Argent waits. Line 10: Walter Argent w…"
+   ],
+   [
+    "…5: Walter Argent waits. Line 6: Walter Argent waits. Line 7: Walter Argent waits. Line 8: ",
+    "Walter Argent",
+    " waits. Line 9: Walter Argent waits. Line 10: Walter Argent waits. Line 11: Walter Argent…"
+   ],
+   [
+    "…6: Walter Argent waits. Line 7: Walter Argent waits. Line 8: Walter Argent waits. Line 9: ",
+    "Walter Argent",
+    " waits. Line 10: Walter Argent waits. Line 11: Walter Argent waits. Line 12: Walter Argent…"
+   ],
+   [
+    "…: Walter Argent waits. Line 8: Walter Argent waits. Line 9: Walter Argent waits. Line 10: ",
+    "Walter Argent",
+    " waits. Line 11: Walter Argent waits. Line 12: Walter Argent waits. Line 13: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 9: Walter Argent waits. Line 10: Walter Argent waits. Line 11: ",
+    "Walter Argent",
+    " waits. Line 12: Walter Argent waits. Line 13: Walter Argent waits. Line 14: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 10: Walter Argent waits. Line 11: Walter Argent waits. Line 12: ",
+    "Walter Argent",
+    " waits. Line 13: Walter Argent waits. Line 14: Walter Argent waits. Line 15: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 11: Walter Argent waits. Line 12: Walter Argent waits. Line 13: ",
+    "Walter Argent",
+    " waits. Line 14: Walter Argent waits. Line 15: Walter Argent waits. Line 16: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 12: Walter Argent waits. Line 13: Walter Argent waits. Line 14: ",
+    "Walter Argent",
+    " waits. Line 15: Walter Argent waits. Line 16: Walter Argent waits. Line 17: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 13: Walter Argent waits. Line 14: Walter Argent waits. Line 15: ",
+    "Walter Argent",
+    " waits. Line 16: Walter Argent waits. Line 17: Walter Argent waits. Line 18: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 14: Walter Argent waits. Line 15: Walter Argent waits. Line 16: ",
+    "Walter Argent",
+    " waits. Line 17: Walter Argent waits. Line 18: Walter Argent waits. Line 19: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 15: Walter Argent waits. Line 16: Walter Argent waits. Line 17: ",
+    "Walter Argent",
+    " waits. Line 18: Walter Argent waits. Line 19: Walter Argent waits. Line 20: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 16: Walter Argent waits. Line 17: Walter Argent waits. Line 18: ",
+    "Walter Argent",
+    " waits. Line 19: Walter Argent waits. Line 20: Walter Argent waits. Line 21: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 17: Walter Argent waits. Line 18: Walter Argent waits. Line 19: ",
+    "Walter Argent",
+    " waits. Line 20: Walter Argent waits. Line 21: Walter Argent waits. Line 22: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 18: Walter Argent waits. Line 19: Walter Argent waits. Line 20: ",
+    "Walter Argent",
+    " waits. Line 21: Walter Argent waits. Line 22: Walter Argent waits. Line 23: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 19: Walter Argent waits. Line 20: Walter Argent waits. Line 21: ",
+    "Walter Argent",
+    " waits. Line 22: Walter Argent waits. Line 23: Walter Argent waits. Line 24: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 20: Walter Argent waits. Line 21: Walter Argent waits. Line 22: ",
+    "Walter Argent",
+    " waits. Line 23: Walter Argent waits. Line 24: Walter Argent waits. Line 25: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 21: Walter Argent waits. Line 22: Walter Argent waits. Line 23: ",
+    "Walter Argent",
+    " waits. Line 24: Walter Argent waits. Line 25: Walter Argent waits. Line 26: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 22: Walter Argent waits. Line 23: Walter Argent waits. Line 24: ",
+    "Walter Argent",
+    " waits. Line 25: Walter Argent waits. Line 26: Walter Argent waits. Line 27: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 23: Walter Argent waits. Line 24: Walter Argent waits. Line 25: ",
+    "Walter Argent",
+    " waits. Line 26: Walter Argent waits. Line 27: Walter Argent waits. Line 28: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 24: Walter Argent waits. Line 25: Walter Argent waits. Line 26: ",
+    "Walter Argent",
+    " waits. Line 27: Walter Argent waits. Line 28: Walter Argent waits. Line 29: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 25: Walter Argent waits. Line 26: Walter Argent waits. Line 27: ",
+    "Walter Argent",
+    " waits. Line 28: Walter Argent waits. Line 29: Walter Argent waits. Line 30: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 26: Walter Argent waits. Line 27: Walter Argent waits. Line 28: ",
+    "Walter Argent",
+    " waits. Line 29: Walter Argent waits. Line 30: Walter Argent waits. Line 31: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 27: Walter Argent waits. Line 28: Walter Argent waits. Line 29: ",
+    "Walter Argent",
+    " waits. Line 30: Walter Argent waits. Line 31: Walter Argent waits. Line 32: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 28: Walter Argent waits. Line 29: Walter Argent waits. Line 30: ",
+    "Walter Argent",
+    " waits. Line 31: Walter Argent waits. Line 32: Walter Argent waits. Line 33: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 29: Walter Argent waits. Line 30: Walter Argent waits. Line 31: ",
+    "Walter Argent",
+    " waits. Line 32: Walter Argent waits. Line 33: Walter Argent waits. Line 34: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 30: Walter Argent waits. Line 31: Walter Argent waits. Line 32: ",
+    "Walter Argent",
+    " waits. Line 33: Walter Argent waits. Line 34: Walter Argent waits. Line 35: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 31: Walter Argent waits. Line 32: Walter Argent waits. Line 33: ",
+    "Walter Argent",
+    " waits. Line 34: Walter Argent waits. Line 35: Walter Argent waits. Line 36: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 32: Walter Argent waits. Line 33: Walter Argent waits. Line 34: ",
+    "Walter Argent",
+    " waits. Line 35: Walter Argent waits. Line 36: Walter Argent waits. Line 37: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 33: Walter Argent waits. Line 34: Walter Argent waits. Line 35: ",
+    "Walter Argent",
+    " waits. Line 36: Walter Argent waits. Line 37: Walter Argent waits. Line 38: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 34: Walter Argent waits. Line 35: Walter Argent waits. Line 36: ",
+    "Walter Argent",
+    " waits. Line 37: Walter Argent waits. Line 38: Walter Argent waits. Line 39: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 35: Walter Argent waits. Line 36: Walter Argent waits. Line 37: ",
+    "Walter Argent",
+    " waits. Line 38: Walter Argent waits. Line 39: Walter Argent waits. Line 40: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 36: Walter Argent waits. Line 37: Walter Argent waits. Line 38: ",
+    "Walter Argent",
+    " waits. Line 39: Walter Argent waits. Line 40: Walter Argent waits. Line 41: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 37: Walter Argent waits. Line 38: Walter Argent waits. Line 39: ",
+    "Walter Argent",
+    " waits. Line 40: Walter Argent waits. Line 41: Walter Argent waits. Line 42: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 38: Walter Argent waits. Line 39: Walter Argent waits. Line 40: ",
+    "Walter Argent",
+    " waits. Line 41: Walter Argent waits. Line 42: Walter Argent waits. Line 43: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 39: Walter Argent waits. Line 40: Walter Argent waits. Line 41: ",
+    "Walter Argent",
+    " waits. Line 42: Walter Argent waits. Line 43: Walter Argent waits. Line 44: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 40: Walter Argent waits. Line 41: Walter Argent waits. Line 42: ",
+    "Walter Argent",
+    " waits. Line 43: Walter Argent waits. Line 44: Walter Argent waits. Line 45: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 41: Walter Argent waits. Line 42: Walter Argent waits. Line 43: ",
+    "Walter Argent",
+    " waits. Line 44: Walter Argent waits. Line 45: Walter Argent waits. Line 46: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 42: Walter Argent waits. Line 43: Walter Argent waits. Line 44: ",
+    "Walter Argent",
+    " waits. Line 45: Walter Argent waits. Line 46: Walter Argent waits. Line 47: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 43: Walter Argent waits. Line 44: Walter Argent waits. Line 45: ",
+    "Walter Argent",
+    " waits. Line 46: Walter Argent waits. Line 47: Walter Argent waits. Line 48: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 44: Walter Argent waits. Line 45: Walter Argent waits. Line 46: ",
+    "Walter Argent",
+    " waits. Line 47: Walter Argent waits. Line 48: Walter Argent waits. Line 49: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 45: Walter Argent waits. Line 46: Walter Argent waits. Line 47: ",
+    "Walter Argent",
+    " waits. Line 48: Walter Argent waits. Line 49: Walter Argent waits. Line 50: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 46: Walter Argent waits. Line 47: Walter Argent waits. Line 48: ",
+    "Walter Argent",
+    " waits. Line 49: Walter Argent waits. Line 50: Walter Argent waits. Line 51: Walter Argent…"
+   ],
+   [
+    "…Walter Argent waits. Line 47: Walter Argent waits. Line 48: Walter Argent waits. Line 49: ",
+    "Walter Argent",
+    " waits. Line 50: Walter Argent waits. Line 51: Walter Argent waits. Line 52: Walter Argent…"
+   ]
+  ],
+  "source_snippets": [
+   [
+    "0번 ",
+    "발터 아르겐트",
+    " 1번 발터 아르겐트 2번 발터 아르겐트 3번 발터 아르겐트 4번 발터 아르겐트 5번 발터 아르겐트 6번 발…"
+   ],
+   [
+    "0번 발터 아르겐트 1번 ",
+    "발터 아르겐트",
+    " 2번 발터 아르겐트 3번 발터 아르겐트 4번 발터 아르겐트 5번 발터 아르겐트 6번 발터 아르겐트 7번 발…"
+   ],
+   [
+    "0번 발터 아르겐트 1번 발터 아르겐트 2번 ",
+    "발터 아르겐트",
+    " 3번 발터 아르겐트 4번 발터 아르겐트 5번 발터 아르겐트 6번 발터 아르겐트 7번 발터 아르겐트 8번 발…"
+   ],
+   [
+    "0번 발터 아르겐트 1번 발터 아르겐트 2번 발터 아르겐트 3번 ",
+    "발터 아르겐트",
+    " 4번 발터 아르겐트 5번 발터 아르겐트 6번 발터 아르겐트 7번 발터 아르겐트 8번 발터 아르겐트 9번 발…"
+   ],
+   [
+    "0번 발터 아르겐트 1번 발터 아르겐트 2번 발터 아르겐트 3번 발터 아르겐트 4번 ",
+    "발터 아르겐트",
+    " 5번 발터 아르겐트 6번 발터 아르겐트 7번 발터 아르겐트 8번 발터 아르겐트 9번 발터 아르겐트 10번…"
+   ],
+   [
+    "0번 발터 아르겐트 1번 발터 아르겐트 2번 발터 아르겐트 3번 발터 아르겐트 4번 발터 아르겐트 5번 ",
+    "발터 아르겐트",
+    " 6번 발터 아르겐트 7번 발터 아르겐트 8번 발터 아르겐트 9번 발터 아르겐트 10번 발터 아르겐트 11번…"
+   ],
+   [
+    "…트 1번 발터 아르겐트 2번 발터 아르겐트 3번 발터 아르겐트 4번 발터 아르겐트 5번 발터 아르겐트 6번 ",
+    "발터 아르겐트",
+    " 7번 발터 아르겐트 8번 발터 아르겐트 9번 발터 아르겐트 10번 발터 아르겐트 11번 발터 아르겐트 12…"
+   ],
+   [
+    "…트 2번 발터 아르겐트 3번 발터 아르겐트 4번 발터 아르겐트 5번 발터 아르겐트 6번 발터 아르겐트 7번 ",
+    "발터 아르겐트",
+    " 8번 발터 아르겐트 9번 발터 아르겐트 10번 발터 아르겐트 11번 발터 아르겐트 12번 발터 아르겐트 1…"
+   ],
+   [
+    "…트 3번 발터 아르겐트 4번 발터 아르겐트 5번 발터 아르겐트 6번 발터 아르겐트 7번 발터 아르겐트 8번 ",
+    "발터 아르겐트",
+    " 9번 발터 아르겐트 10번 발터 아르겐트 11번 발터 아르겐트 12번 발터 아르겐트 13번 발터 아르겐트…"
+   ],
+   [
+    "…트 4번 발터 아르겐트 5번 발터 아르겐트 6번 발터 아르겐트 7번 발터 아르겐트 8번 발터 아르겐트 9번 ",
+    "발터 아르겐트",
+    " 10번 발터 아르겐트 11번 발터 아르겐트 12번 발터 아르겐트 13번 발터 아르겐트 14번 발터 아르겐트…"
+   ],
+   [
+    "…5번 발터 아르겐트 6번 발터 아르겐트 7번 발터 아르겐트 8번 발터 아르겐트 9번 발터 아르겐트 10번 ",
+    "발터 아르겐트",
+    " 11번 발터 아르겐트 12번 발터 아르겐트 13번 발터 아르겐트 14번 발터 아르겐트 15번 발터 아르겐트…"
+   ],
+   [
+    "…6번 발터 아르겐트 7번 발터 아르겐트 8번 발터 아르겐트 9번 발터 아르겐트 10번 발터 아르겐트 11번 ",
+    "발터 아르겐트",
+    " 12번 발터 아르겐트 13번 발터 아르겐트 14번 발터 아르겐트 15번 발터 아르겐트 16번 발터 아르겐트…"
+   ],
+   [
+    "…번 발터 아르겐트 8번 발터 아르겐트 9번 발터 아르겐트 10번 발터 아르겐트 11번 발터 아르겐트 12번 ",
+    "발터 아르겐트",
+    " 13번 발터 아르겐트 14번 발터 아르겐트 15번 발터 아르겐트 16번 발터 아르겐트 17번 발터 아르겐트…"
+   ],
+   [
+    "…발터 아르겐트 9번 발터 아르겐트 10번 발터 아르겐트 11번 발터 아르겐트 12번 발터 아르겐트 13번 ",
+    "발터 아르겐트",
+    " 14번 발터 아르겐트 15번 발터 아르겐트 16번 발터 아르겐트 17번 발터 아르겐트 18번 발터 아르겐트…"
+   ],
+   [
+    "…발터 아르겐트 10번 발터 아르겐트 11번 발터 아르겐트 12번 발터 아르겐트 13번 발터 아르겐트 14번 ",
+    "발터 아르겐트",
+    " 15번 발터 아르겐트 16번 발터 아르겐트 17번 발터 아르겐트 18번 발터 아르겐트 19번 발터 아르겐트…"
+   ],
+   [
+    "…발터 아르겐트 11번 발터 아르겐트 12번 발터 아르겐트 13번 발터 아르겐트 14번 발터 아르겐트 15번 ",
+    "발터 아르겐트",
+    " 16번 발터 아르겐트 17번 발터 아르겐트 18번 발터 아르겐트 19번 발터 아르겐트 20번 발터 아르겐트…"
+   ],
+   [
+    "…발터 아르겐트 12번 발터 아르겐트 13번 발터 아르겐트 14번 발터 아르겐트 15번 발터 아르겐트 16번 ",
+    "발터 아르겐트",
+    " 17번 발터 아르겐트 18번 발터 아르겐트 19번 발터 아르겐트 20번 발터 아르겐트 21번 발터 아르겐트…"
+   ],
+   [
+    "…발터 아르겐트 13번 발터 아르겐트 14번 발터 아르겐트 15번 발터 아르겐트 16번 발터 아르겐트 17번 ",
+    "발터 아르겐트",
+    " 18번 발터 아르겐트 19번 발터 아르겐트 20번 발터 아르겐트 21번 발터 아르겐트 22번 발터 아르겐트…"
+   ],
+   [
+    "…발터 아르겐트 14번 발터 아르겐트 15번 발터 아르겐트 16번 발터 아르겐트 17번 발터 아르겐트 18번 ",
+    "발터 아르겐트",
+    " 19번 발터 아르겐트 20번 발터 아르겐트 21번 발터 아르겐트 22번 발터 아르겐트 23번 발터 아르겐트…"
+   ],
+   [
+    "…발터 아르겐트 15번 발터 아르겐트 16번 발터 아르겐트 17번 발터 아르겐트 18번 발터 아르겐트 19번 ",
+    "발터 아르겐트",
+    " 20번 발터 아르겐트 21번 발터 아르겐트 22번 발터 아르겐트 23번 발터 아르겐트 24번 발터 아르겐트…"
+   ]
+  ]
+ },
+ {
+  "markup": "<html><head><style>.x{content:'Walter Argent'}</style><script>var n = 'Walter Argent';</script></head><body><p class=\"Walter Argent\">Wal<b>ter</b> Argentine, -Walter Argent, Walter Argents and &quot;Walter Argent&quot; &amp; friends</p><p>Walter Argent_2 Walter&nbsp;Argent</p></body></html>",
+  "source": "<p>발터 아르겐트</p>",
+  "variants": [
+   "Walter Argent"
+  ],
+  "raw": "발터 아르겐트",
+  "translation": [
+   [
+    "Wal ter Argentine, -Walter Argent, Walter Argents and \"",
+    "Walter Argent",
+    "\" & friends Walter Argent_2 Walter Argent"
+   ]
+  ],
+  "source_snippets": [
+   [
+    "<p>",
+    "발터 아르겐트",
+    "</p>"
+   ]
+  ]
+ },
+ {
+  "markup": "<p>Nobody here.</p>",
+  "source": "아무도 없다.",
+  "variants": [
+   "Walter Argent"
+  ],
+  "raw": "발터 아르겐트",
+  "translation": [],
+  "source_snippets": []
+ }
+]

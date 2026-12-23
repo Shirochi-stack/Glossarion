@@ -1,6 +1,6 @@
 """Gemini thinking levels from the model catalog poll: Google's models list has no levels, its thinking docs do; the
 poll reads that table in the background, saves it next to model_catalog_cache.json, and the lookup prefers it over
-the built-in copy (family rules last). Never fetched during a request."""
+the built-in copy (a model in neither gets the level that is set). Never fetched during a request."""
 import json
 import sys
 import time
@@ -65,7 +65,7 @@ def test_a_poll_saves_the_table_and_the_lookup_prefers_it(tmp_path):
     assert count == 4 and fetched == [gp.GEMINI_THINKING_DOC_URLS[0]]
     saved = json.loads(Path(path).read_text(encoding='utf-8'))
     assert saved['models']['gemini-5-krypton'] == ['minimal', 'medium', 'high']
-    # a model only the poll knows: its documented levels, not the family rule
+    # a model only the poll knows: its documented levels
     assert gp.gemini_supported_thinking_levels('gemini-5-krypton') == ('minimal', 'medium', 'high')
     assert gp.gemini_thinking_level('gemini-5-krypton', 'low') == 'minimal'
     # built-in rows the poll did not list stay
@@ -100,7 +100,24 @@ def test_a_failed_or_changed_page_keeps_the_saved_and_built_in_tables(tmp_path):
     assert gp.poll_gemini_thinking_levels(path, force=True, fetch=broken).models == 0
     assert not Path(path).exists()
     assert gp.gemini_supported_thinking_levels('gemini-3-pro-preview') == ('low', 'high')       # built-in
-    assert gp.gemini_supported_thinking_levels('gemini-4-boron') == ('low', 'medium', 'high')    # family rule
+    assert gp.gemini_supported_thinking_levels('gemini-4-boron') == gp.GEMINI_THINKING_LEVELS    # in neither
+
+
+def test_a_polled_row_wins_over_the_built_in_one(tmp_path):
+    path = str(tmp_path / gp.GEMINI_THINKING_CACHE_FILENAME)
+    row = "| gemini-4-carbon | On | {} |\n| gemini-3-pro-preview "
+    assert gp.gemini_thinking_level('gemini-4-carbon', 'xhigh') == 'high'          # built-in
+    gp.poll_gemini_thinking_levels(path, fetch=lambda url, t: DOC.replace(
+        "| gemini-3-pro-preview ", row.format("low, medium, high, xhigh")))
+    assert gp.gemini_thinking_level('gemini-4-carbon', 'xhigh') == 'xhigh'
+    # and a new model is lowered as soon as Google's table says it lacks the level
+    assert gp.gemini_thinking_level('gemini-5-krypton', 'xhigh') == 'high'
+    assert gp.gemini_thinking_level('gemini-5-xenon', 'xhigh') == 'xhigh'
+
+
+def test_the_first_page_asked_is_the_current_address():
+    """ai.google.dev/gemini-api/docs/thinking moved to aistudio.google.com/docs/thinking (301)."""
+    assert gp.GEMINI_THINKING_DOC_URLS[0] == "https://aistudio.google.com/docs/thinking.md"
 
 
 def test_the_catalog_poll_refreshes_the_levels_only_when_a_gemini_catalog_came_back(tmp_path, monkeypatch):
@@ -175,6 +192,11 @@ def test_the_log_line_lists_several_levels_and_shortens_long_model_lists():
     message = gp.new_thinking_levels_message({'ultra': ['a', 'b', 'c', 'd', 'e'], 'max': ['f']})
     assert message == ("🧠 New Gemini thinking levels found and added: ultra (a, b, c, +2 more); max (f)")
     assert gp.new_thinking_levels_message({}) == ''
+
+
+def test_a_note_next_to_a_level_does_not_hide_it():
+    doc = DOC.replace("| minimal, medium, high |", "| `minimal`, medium (default), high, and xhigh (beta, paid) |")
+    assert gp.parse_thinking_levels_doc(doc)['gemini-5-krypton'] == ('minimal', 'medium', 'high', 'xhigh')
 
 
 def test_words_that_are_not_level_names_are_ignored():

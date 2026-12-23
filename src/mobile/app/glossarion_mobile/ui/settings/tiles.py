@@ -1409,46 +1409,63 @@ class StreamingTile(SwitchTile):
         return "\n\n".join(line.strip() for line in lines if line.strip())
 
 
-#: QA Scanner Settings › "Check glossary names" (nested under qa_scanner_settings) and the NER toggle it follows
+#: the glossary name check switches: QA Scanner Settings › "Check glossary names with NER" (nested under
+#: qa_scanner_settings) and Other Settings' "Glossary Name Check with NER After Translation"
 GLOSSARY_NAMES_KEY = "qa_scanner_settings.check_glossary_names"
-_USE_NER_KEY = "glossary_name_check_use_ner"
+GLOSSARY_NAME_CHECK_KEY = "glossary_name_check"
+GLOSSARY_NAME_SWITCH_KEYS = (GLOSSARY_NAMES_KEY, GLOSSARY_NAME_CHECK_KEY)
 
 
 class GlossaryNamesTile(SwitchTile):
-    """"Check glossary names": the desktop QA Scanner settings' text for whether NER does the check
-    (``glossary_name_check.ner_toggle_label``: with NER / not installed / not supported / off, following
-    "Use Named Entity Recognition model (NER)"), and switching it on while the NER model is not on the
-    device asks to download it (``qa_glossary_names.offer_ner_download``, the manga model question)."""
+    """A glossary name check switch (owner 2026-12-21: NER only, no "Use NER" switch): the desktop's label
+    (``glossary_name_check.QA_TOGGLE_LABEL`` / ``TRANSLATION_TOGGLE_LABEL``) with the NER status line under it
+    ("NER installed" / "NER model not installed" / ...: ``NER_STATUS_TEXTS``, the PySide6 and Rust words);
+    switching it on without NER offers the install (``qa_glossary_names.offer_ner_install``: the model with
+    progress and Cancel, or ONNX Runtime through Packages on a computer build without it; never PyTorch)."""
 
-    def use_ner(self) -> bool:
-        value = self.store.effective((_USE_NER_KEY,))
-        return True if value is None else bool(value)
+    ner_state = ""
 
     def refresh(self, push: bool = True) -> None:
         try:
             import glossary_name_check as name_check
 
-            self.label = name_check.ner_toggle_label(self.use_ner())
+            self.label = (name_check.QA_TOGGLE_LABEL if self.key == GLOSSARY_NAMES_KEY
+                          else name_check.TRANSLATION_TOGGLE_LABEL)
+            self.ner_state = name_check.ner_status()
         except Exception:
             log.debug("NER status for the glossary name check failed", exc_info=True)
         self.title_text.value = self.label
         super().refresh(push=push)
 
+    def _badge_controls(self) -> list:
+        out = super()._badge_controls()
+        try:
+            import glossary_name_check as name_check
+
+            text = name_check.NER_STATUS_TEXTS[self.ner_state]
+        except Exception:
+            return out
+        ready = self.ner_state == "ready"
+        color = semantic("success" if ready else "warning", False)
+        out.insert(0, ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE if ready else ft.Icons.INFO_OUTLINE, size=14, color=color),
+                              ft.Text(text, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=color,
+                                      key=f"gn-ner-status-{self.key}")], spacing=4, tight=True))
+        return out
+
     def apply(self, raw: Any) -> bool:
         turned_on = bool(raw) and not bool(self.value())
         applied = super().apply(raw)
-        if applied and turned_on and self.use_ner():
-            from glossarion_mobile.ui.tools.qa_glossary_names import ner_needs_download, offer_ner_download
+        if applied and turned_on and self.ner_state in ("no_model", "no_runtime"):
+            from glossarion_mobile.ui.tools.qa_glossary_names import offer_ner_install
 
-            if ner_needs_download():
-                self.ctx.spawn(self._offer_download(offer_ner_download))
+            self.ctx.spawn(self._offer_install(offer_ner_install))
         return applied
 
-    async def _offer_download(self, offer: Any) -> None:
+    async def _offer_install(self, offer: Any) -> None:
         try:
             await offer(self.ctx)
         except Exception:
-            log.exception("the NER model download question failed")
+            log.exception("the NER install question failed")
         self.refresh()
 
 
@@ -1881,7 +1898,7 @@ def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
         cls = ContextModeTile
     elif key == STREAMING_KEY and getattr(spec, "virtual", "") == "streaming":
         cls = StreamingTile
-    elif key == GLOSSARY_NAMES_KEY:
+    elif key in GLOSSARY_NAME_SWITCH_KEYS:
         cls = GlossaryNamesTile
     elif key == PROFILE_KEY and len(config_path(spec)) == 1:
         cls = ProfileTile

@@ -98,13 +98,12 @@ class FrozenDesktopTables:
             ('emergency_glossary_compliance_custom_types', ['emergency_glossary_compliance_custom_types_var'], [], list),
             ('emergency_glossary_compliance_min_chars', ['emergency_glossary_compliance_min_chars_var'], 3, lambda v: max(0, min(10, safe_int(v, 3)))),
             ('glossary_name_check', ['glossary_name_check_var'], False, bool),
-            ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'auto', str),
+            ('glossary_name_check_mode', ['glossary_name_check_mode_var'], 'review', str),
             ('glossary_name_check_min_chars', ['glossary_name_check_min_chars_var'], 2, lambda v: max(0, min(10, safe_int(v, 2)))),
             ('glossary_name_check_autofix_level', ['glossary_name_check_autofix_level_var'], 1, lambda v: max(1, min(3, safe_int(v, 1)))),
             ('payload_cleanup_limit_mb', ['payload_cleanup_limit_mb_var'], 400, lambda v: max(0, safe_int(v, 400))),
             ('payload_summary_auto_update', ['payload_summary_auto_update_var'], False, bool),
             ('payload_summary_decode_images', ['payload_summary_decode_images_var'], False, bool),
-            ('glossary_name_check_use_ner', ['glossary_name_check_use_ner_var'], True, bool),
             ('glossary_name_check_match_numbers', ['glossary_name_check_match_numbers_var'], True, bool),
             ('glossary_name_check_workers', ['glossary_name_check_workers_var'], 0, lambda v: max(0, min(32, safe_int(v, 0)))),
             ('glossary_name_check_plural_exclusion', ['glossary_name_check_plural_exclusion_var'], True, bool),
@@ -206,6 +205,8 @@ class FrozenDesktopTables:
             ('refinement_full_with_raw_raw_role', ['refinement_full_with_raw_raw_role_var'], 'assistant', lambda v: str(v).strip().lower() if str(v).strip().lower() in REFINEMENT_RAW_PROMPT_ROLES else 'assistant'),
             ('refinement_full_with_raw_raw_header', ['refinement_full_with_raw_raw_header'], getattr(self, 'default_refinement_full_with_raw_raw_header', ''), str),
             ('refinement_full_with_raw_raw_footer', ['refinement_full_with_raw_raw_footer'], getattr(self, 'default_refinement_full_with_raw_raw_footer', ''), str),
+            ('refinement_enhanced_system_prompt', ['refinement_enhanced_system_prompt'], getattr(self, 'default_refinement_enhanced_system_prompt', ''), str),
+            ('refinement_enhanced_user_prefix', ['refinement_enhanced_user_prefix'], getattr(self, 'default_refinement_enhanced_user_prefix', ''), str),
             ('refinement_failed_system_prompt', ['refinement_failed_system_prompt'], getattr(self, 'default_refinement_failed_system_prompt', ''), str),
             ('refinement_failed_user_prompt', ['refinement_failed_user_prompt'], getattr(self, 'default_refinement_failed_user_prompt', ''), str),
             ('refinement_partial_system_prompt', ['refinement_partial_system_prompt'], getattr(self, 'default_refinement_partial_system_prompt', ''), str),
@@ -257,6 +258,7 @@ class FrozenDesktopTables:
             ('image_chunk_min_overlap_pixels', ['image_chunk_min_overlap_pixels_var'], 80, lambda v: max(80, safe_int(v, 80))),
             ('image_smart_chunking', ['image_smart_chunking_var'], True, bool),
             ('vision_ocr_fuzzy_chunk_dedupe', ['vision_ocr_fuzzy_chunk_dedupe_var'], False, bool),
+            ('gtool_translate_plugin_code', ['gtool_translate_plugin_code_var'], True, bool),
 
             # Batching
             ('batch_translation', ['batch_checkbox', 'batch_translation_var'], True, bool),
@@ -575,7 +577,6 @@ class FrozenDesktopTables:
             ('emergency_image_restore_var', 'emergency_image_restore', False),
             ('emergency_glossary_compliance_var', 'emergency_glossary_compliance', False),
             ('glossary_name_check_var', 'glossary_name_check', False),
-            ('glossary_name_check_use_ner_var', 'glossary_name_check_use_ner', True),
             ('glossary_name_check_match_numbers_var', 'glossary_name_check_match_numbers', True),
             ('glossary_name_check_plural_exclusion_var', 'glossary_name_check_plural_exclusion', True),
             ('glossary_name_check_tense_exclusion_var', 'glossary_name_check_tense_exclusion', False),
@@ -651,7 +652,7 @@ class FrozenDesktopTables:
             ('break_split_count_var', 'break_split_count', ''),
             ('auto_glossary_mode_var', 'auto_glossary_mode', 'balanced'),
             ('emergency_glossary_compliance_mode_var', 'emergency_glossary_compliance_mode', 'characters'),
-            ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'auto'),
+            ('glossary_name_check_mode_var', 'glossary_name_check_mode', 'review'),
             ('gemini_safety_threshold_var', 'gemini_safety_threshold', 'BLOCK_NONE'),
         ]
         return str_vars

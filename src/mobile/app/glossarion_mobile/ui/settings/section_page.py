@@ -235,6 +235,15 @@ class SectionPage(Screen):
             from glossarion_mobile.ui.settings.qa_layout import qa_settings_layout
 
             self.specs, self.headings, self.tab_ranges = qa_settings_layout(specs)
+            # under the name check switch, like the desktop QA Scanner settings: the on-demand check
+            # (Tools › Check Glossary Names; it lists, nothing changes before Apply checked)
+            import glossary_name_check as name_check
+
+            self.after_tiles.setdefault("qa_scanner_settings.check_glossary_names", ft.Container(
+                content=ft.OutlinedButton(content=name_check.FIX_BUTTON_LABEL, icon=ft.Icons.SPELLCHECK,
+                                          key="qa-settings-glossary-names",
+                                          on_click=lambda e: self.ctx.go("tools.glossary-names")),
+                padding=ft.Padding.only(left=tokens.SPACING["md"], bottom=tokens.SPACING["sm"])))
         elif self.section_id == MANGA_SECTION:  # the desktop manga dialog's tabs (then Rendering · General)
             self.specs, self.headings, self.tab_ranges = manga_settings_layout(specs)
         elif curated:  # UI_SPEC §4.15 curated section: its own sub-headings, in its order

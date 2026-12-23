@@ -344,6 +344,29 @@ describe("InteractiveImagesPanel", () => {
     expect(screen.getByTestId("entry-Mira").textContent).toContain("…");
   });
 
+  it("keeps Read more open when it is clicked as soon as the card shows", async () => {
+    const api = makeApi();
+    const long = ["Mira: A lantern keeper", "Lamp Girl: her nickname", "The Keeper: her title"].join("\n");
+    api.interactiveReferences.mockImplementation(async () => ({ ...refs, characters: [{ ...refs.characters[0], entry: long }] }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    // the click comes with the DOM change, before the effects of that render have run
+    const clicked = new Promise<void>((resolve) => {
+      const watch = new MutationObserver(() => {
+        const more = screen.queryByRole("button", { name: "Read more" });
+        if (!more) return;
+        watch.disconnect();
+        more.click();
+        resolve();
+      });
+      watch.observe(document.body, { childList: true, subtree: true });
+    });
+    render(<InteractiveImagesPanel />);
+    await clicked;
+    expect(await screen.findByRole("button", { name: "Show less" })).toBeTruthy();
+    expect(screen.getByTestId("entry-Mira").textContent).toBe(long);
+  });
+
   it("folds every card into one row and keeps the open ones across a new list", async () => {
     const api = makeApi();
     const card = (name: string, extra: Partial<InteractiveReferences["characters"][number]> = {}) => ({

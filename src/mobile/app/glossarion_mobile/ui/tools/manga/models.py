@@ -30,14 +30,15 @@ _SHEETS = itertools.count(1)  # a new key per sheet (never a reused id())
 
 async def ensure_models(ctx: Any, manager: svc.ModelManager, config: dict, *, kinds: Optional[Sequence[str]] = None,
                         action: str = "This run", in_run: bool = False,
-                        model_ids: Optional[Sequence[str]] = None) -> bool:
+                        model_ids: Optional[Sequence[str]] = None, confirmed: bool = False) -> bool:
     """Before a run or an editor step: the models it loads (``manga_models.missing_models`` for the
     config, limited to ``kinds``; or the registry keys ``model_ids``, e.g. the glossary name check's NER
     model) that are not on the device yet. The first use asks — Download
     (now, with progress in the model sheet), Download in the run (the job downloads them first,
     verified and resumable, with its progress and Stop: ``services.manga.ensure_run_models``) or
     Cancel. ``in_run`` (Files › Run, owner 2026-10-21): the run downloads them all; the question only
-    says how much data that is (Start / Cancel). True: go on."""
+    says how much data that is (Start / Cancel). ``confirmed``: the caller asked already (the name check's
+    "Install NER?"), download now. True: go on."""
     if not manager.available:
         return True
     try:
@@ -62,7 +63,8 @@ async def ensure_models(ctx: Any, manager: svc.ModelManager, config: dict, *, ki
                            "runs; Stop keeps a partial download for the next run.",
                            (("cancel", "Cancel", "text"), ("run", "Start", "filled")), key="manga-models-confirm")
         return answer == "run"
-    answer = await ask(ctx, "Download models",
+    answer = "download" if confirmed else await ask(
+                       ctx, "Download models",
                        f"{action} needs {names}{f' ({size})' if size else ''}, not downloaded on this device yet. "
                        "Download now? Models are kept for later runs.",
                        (("cancel", "Cancel", "text"), ("run", "Download in the run", "text"),

@@ -6,7 +6,7 @@ What does not work, or works differently from Glossarion, in the Rust app (`rust
 
 - **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF (with its images; scanned PDFs as page images), HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats, single pictures and videos (`.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`); translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection, the AI thinking-preamble check, AI image review, image-link repair by image identity and the sentence-embedding truncation check; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation, vision OCR and its OCR source prepass; the manga pipeline (RT-DETR ONNX or YOLOv8 TorchScript bubble detector, OCR including RapidOCR builtin and DocTR, LaMa cleaning or your own .onnx inpainter, typesetting); RPG Maker; text-to-speech (including the local Halgakos voice, KoboldCpp voices and Google Cloud TTS), Google Drive sync, sharing hosts, the relations diagram and its gender decisions, the book review generator, Interactive Images (pictures, GIFs, CSS style classes, narration and the editors), image/video/audio/refinement output modes, the unified and parallel-EPUB glossaries, request scheduling; key pools with rotation, fallback and truncation-retry keys; importing Glossarion's encrypted `ENC:` keys; Async Batch for OpenAI-compatible, Anthropic, Gemini, Groq and Mistral; most providers (rows 19-25 below); updates.
 - **Still missing:** `autharena/` (cannot work without PySide6's Python worker and a Qt WebEngine browser, row 24); EasyOCR and Qwen2-VL OCR, MAT's own checkpoint and non-ONNX inpainting files (row 7); CSS layout in PDF output and PySide6's layout PDF render modes (rows 12 and 18); a few Interactive Images and image-job extras (rows 12 and 13); the encrypted Antigravity account file (row 23); the Ollama Settings dialog (row 16).
-- **Settings:** after the three settings rounds (#375, #388 and round 3), none of the 926 settings in taxonomy.json is shown and read by nothing (486 before #375, 80 after it, 13 after #388). 48 settings that nothing reads are in the hidden list, each with its reason, plus 2 that the desktop app keeps as state. The read settings that still behave differently from PySide6 are listed in section 1.
+- **Settings:** after the three settings rounds (#375, #388 and round 3), none of the 938 settings in taxonomy.json is shown and read by nothing (486 before #375, 80 after it, 13 after #388). 48 settings that nothing reads are in the hidden list, each with its reason, plus 2 that the desktop app keeps as state. The read settings that still behave differently from PySide6 are listed in section 1.
 - **Prompts:** the built-in prompt texts that no setting can change are listed in section 3.
 
 ## 1. Settings that do nothing
@@ -15,8 +15,8 @@ Glossarion Rust shows every setting in `rust/engine/crates/glossarion-core/src/t
 
 | | main before #375 | after #375 | after round 2 (#388) | after round 3 |
 |---|---|---|---|---|
-| Settings in taxonomy.json (categories plus `hidden`) | 919 | 919 (282 nested under `manga_settings`, `qa_scanner_settings` and `ai_hunter_config`) | 919 | **929** (4 Interactive Images media settings, 3 duplicate-retry prompt texts and the 2 reference-sheet counts added, among others) |
-| Read by the engine (script) | 446 | 785 | 844 | **854** |
+| Settings in taxonomy.json (categories plus `hidden`) | 919 | 919 (282 nested under `manga_settings`, `qa_scanner_settings` and `ai_hunter_config`) | 919 | **938** (4 Interactive Images media settings, 3 duplicate-retry prompt texts and the 2 reference-sheet counts added, among others) |
+| Read by the engine (script) | 446 | 785 | 844 | **866** |
 | Not read by the engine (script) | 473 | 134 | 75 | **72** |
 | Shown in the Settings screen and not read by the engine (script) | 447 | 98 | 35 | **22** |
 | Of those, read another way (see below) | | 20 | 22 | 22 |
@@ -108,11 +108,9 @@ The owner's rule is that no fixed sentences get added to model requests: every p
 
 | # | Where | Text (start) | Setting / Python |
 |---|---|---|---|
-| 1 | `refinement.rs:185` | "Translate remaining untranslated foreign text naturally" (the issue text for each fragment in partial modes) | none |
-| 2 | `refinement.rs:980` | `<!-- QA: ... -->` before each fragment in `partial.b` | none |
-| 3 | `glossarion-translator/src/tsettings.rs:22` | "[Instruction: Update the rolling summary using any prior summary context provided ...]" | fixed in Python too (`TransateKRtoEN.py`) |
-| 4 | `providers/src/adapter_authnd.rs:561` | "System instructions:" (puts the system prompt in front of the first user message). The Opera adapter adds similar role labels; `adapter_authgem.rs` `build_prompt` writes the `[system]`, `[user]` and `[assistant]` headers exactly as `authds_auth.build_prompt` does (no header for a single message). | fixed in Python too |
-| 5 | `providers/src/adapter_ocagy.rs:25`, `:315` | "Act only as a text-generation backend for Glossarion ..." and the `<SYSTEM_INSTRUCTIONS>` wrapper | fixed in Python too (`ocagy_cli.py`) |
+| 1 | `glossarion-translator/src/tsettings.rs:22` | "[Instruction: Update the rolling summary using any prior summary context provided ...]" | fixed in Python too (`TransateKRtoEN.py`) |
+| 2 | `providers/src/adapter_authnd.rs:561` | "System instructions:" (puts the system prompt in front of the first user message). The Opera adapter adds similar role labels; `adapter_authgem.rs` `build_prompt` writes the `[system]`, `[user]` and `[assistant]` headers exactly as `authds_auth.build_prompt` does (no header for a single message). | fixed in Python too |
+| 3 | `providers/src/adapter_ocagy.rs:25`, `:315` | "Act only as a text-generation backend for Glossarion ..." and the `<SYSTEM_INSTRUCTIONS>` wrapper | fixed in Python too (`ocagy_cli.py`) |
 
 The prompt profile, glossary prompt and refinement prompt defaults are PySide6's own texts, generated from the Python sources into `glossarion-core/src/builtin_prompt_profiles.json` by `rust/scripts/sync_prompt_profiles.py` (rerun it when a Python default changes). They are the editable defaults of settings (`system_prompt` and the 21 built-in profiles, `manual_glossary_prompt3`, `unified_auto_glosary_prompt3`, `refinement_*_system_prompt`, `metadata_batch_prompt`), not hidden text. Glossary prompt placeholders are filled as PySide6's builders fill them with default settings (entry types, custom fields, description, gender context and relations toggles are not read yet). The `drive.rs` folder note is UI text, not a model request.
 

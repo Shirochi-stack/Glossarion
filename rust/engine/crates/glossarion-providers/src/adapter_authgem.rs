@@ -1560,7 +1560,8 @@ impl AuthGemAdapter {
         let models = page.load_models().await?;
         let model = resolve_web_model(&models, &actual_model)?;
         let thinking = web_thinking_level(&req);
-        let level = format!("{}{}", thinking[..1].to_ascii_uppercase(), &thinking[1..]);
+        let note = crate::adapter::sent_thinking(&self.manifest, &req).note;
+        let level = format!("{}{}{note}", thinking[..1].to_ascii_uppercase(), &thinking[1..]);
         if model.name == DEFAULT_WEB_MODEL {
             emit_status(
                 &on_delta,

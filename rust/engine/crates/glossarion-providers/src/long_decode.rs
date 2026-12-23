@@ -87,6 +87,48 @@ pub fn uses_thinking_level(model: &str) -> bool {
         || gemini_model_id(model).starts_with("gemini-robotics-er-")
 }
 
+/// Older text models that think by a token budget (`_supports_thinking`: Gemini 2.5 and 2.0 Flash Thinking).
+pub fn thinks_by_budget(model: &str) -> bool {
+    let id = gemini_model_id(model);
+    (id.contains("gemini-2.5") || id.contains("gemini-2.0-flash-thinking")) && !id.contains("image")
+}
+
+/// `gemini_supported_thinking_levels`: the levels `model` accepts by Google's table (polled, else
+/// built in), every level for a model the table does not have. Empty for models that do not use
+/// levels.
+pub fn supported_thinking_levels(model: &str) -> Vec<String> {
+    if uses_thinking_level(model) { crate::gemini_levels::supported(&gemini_model_id(model)) } else { Vec::new() }
+}
+
+/// `gemini_thinking_level`: the level to send for `model`. An unknown value becomes `high`; a level
+/// Google's table says the model lacks becomes the nearest one it has. A model the table does not
+/// have is sent the level unchanged.
+pub fn thinking_level(model: &str, level: &str) -> String {
+    if uses_thinking_level(model) {
+        crate::gemini_levels::level_for(&gemini_model_id(model), level)
+    } else {
+        crate::gemini_levels::known_level(level)
+    }
+}
+
+/// `gemini_request_thinking` with thinking off: the `(level, budget)` sent for `model`. A model that
+/// cannot turn thinking off gets the least instead: `minimal` for Flash and `low` for the others, as
+/// far as the model takes them, and a budget of 128 for Gemini 2.5 Pro. Neither for a model without
+/// thinking settings.
+pub fn thinking_off(model: &str) -> (Option<String>, Option<u32>) {
+    let id = gemini_model_id(model);
+    if id.contains("image") {
+        (None, None)
+    } else if uses_thinking_level(model) {
+        let least = if id.contains("flash") { "minimal" } else { "low" };
+        (Some(thinking_level(model, least)), None)
+    } else if thinks_by_budget(model) {
+        (None, Some(if id.contains("gemini-2.5-pro") { 128 } else { 0 }))
+    } else {
+        (None, None)
+    }
+}
+
 /// `gemini_ignores_sampling`: Gemini 3.5 and later and unnumbered ids ignore temperature, top_p
 /// and top_k; Gemini 3 and 3.1 still use them.
 pub fn ignores_sampling(model: &str) -> bool {
@@ -230,6 +272,28 @@ mod tests {
         assert!(uses_thinking_level("gemini-4-argon") && ignores_sampling("gemini-4-argon"));
         assert!(uses_thinking_level("gemini-3.1-pro-preview") && !ignores_sampling("gemini-3.1-pro-preview"));
         assert!(uses_thinking_level("gemini-robotics-er-2-preview"));
+    }
+
+    #[test]
+    fn thinking_levels_follow_gemini_policy() {
+        for (model, level, sent) in [
+            ("gemini-helium", "xhigh", "xhigh"),
+            ("models/gemini-helium", "minimal", "minimal"),
+            ("gemini-4-hydrogen", "XHIGH", "xhigh"),
+            ("gemini-4-neon-latest", "xhigh", "xhigh"),
+            ("gemini-4-neon", "minimal", "low"),
+            ("gemini-4-argon", "xhigh", "high"),
+            ("gemini-krypton", "xhigh", "xhigh"),
+            ("vertex/gemini-6-xenon@001", "xhigh", "xhigh"),
+            ("gemini-3-pro-preview-11-2025", "medium", "high"),
+            ("gemini-3-flash", "xhigh", "high"),
+            ("gemini-3-flash", "minimal", "minimal"),
+            ("gemini-3.1-flash-lite-image", "low", "minimal"),
+            ("gemini-4-argon", "nonsense", "high"),
+        ] {
+            assert_eq!(thinking_level(model, level), sent, "{model} {level}");
+        }
+        assert!(supported_thinking_levels("gemini-2.5-pro").is_empty());
     }
 
     #[test]

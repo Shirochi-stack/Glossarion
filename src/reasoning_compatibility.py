@@ -7,6 +7,19 @@ EFFORT_ORDER = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ult
 NO_NONE_SUPPORT = (r'(?:^|/)gpt-?6(?:[.-]|$)',)
 
 
+def effort_change_note(configured, sent):
+    """What a request's log line adds after the thinking level or effort it sends, when that is not the one that is
+    set: ``, lowered from xhigh`` / ``, raised from minimal``; ``''`` when they are the same."""
+    configured, sent = (str(value or '').strip().lower() for value in (configured, sent))
+    order = {'off': 0, 'heavy': EFFORT_ORDER.index('max'), **{name: n for n, name in enumerate(EFFORT_ORDER)}}
+    before, after = order.get(configured), order.get(sent)
+    if not configured or configured == sent or (before is not None and before == after):
+        return ''
+    if before is None or after is None:
+        return f', instead of {configured}'
+    return f", {'lowered' if after < before else 'raised'} from {configured}"
+
+
 class ReasoningEffortRejected(RuntimeError):
     """A permanent reasoning validation failure; repeating it cannot help."""
     status_code = 400

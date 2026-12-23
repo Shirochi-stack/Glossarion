@@ -33,7 +33,7 @@ import requests
 import browser_driver
 import mobile_runtime
 from reasoning_compatibility import (
-    ReasoningEffortRejected, normalize_none_effort, call_with_reasoning_retry,
+    ReasoningEffortRejected, normalize_none_effort, call_with_reasoning_retry, effort_change_note,
 )
 from request_parameters import normalize_request_parameters
 
@@ -1287,10 +1287,12 @@ def _apply_reasoning_payload(
     payload["chat_template_kwargs"] = kwargs
 
 
-def _reasoning_payload_status(payload: Dict[str, Any]) -> str:
-    """Describe controls present in the request, without inventing an effort."""
+def _reasoning_payload_status(payload: Dict[str, Any], configured_effort: str = "") -> str:
+    """Describe controls present in the request, without inventing an effort. An effort that is not the one that is
+    set (``configured_effort``) names that one too."""
     if 'reasoning_effort' in payload:
-        return f" (reasoning_effort: {payload['reasoning_effort']})"
+        note = effort_change_note(configured_effort, payload['reasoning_effort'])
+        return f" (reasoning_effort: {payload['reasoning_effort']}{note})"
     kwargs = payload.get('chat_template_kwargs') or {}
     if kwargs.get('enable_thinking') is False:
         return " (thinking disabled)"
@@ -1305,7 +1307,7 @@ def reasoning_status_label(model_path: str) -> str:
     payload = {'model': model_path}
     _apply_reasoning_payload(payload, model_path)
     normalize_none_effort(payload)
-    return _reasoning_payload_status(payload)
+    return _reasoning_payload_status(payload, _reasoning_effort())
 
 
 def _get_session() -> requests.Session:
@@ -2581,7 +2583,9 @@ def _post_prediction(
     normalize_none_effort(payload, lambda message: _log(log_fn, message))
     if suppress_chat_template_kwargs:
         payload.pop("chat_template_kwargs", None)
-    payload.update(normalize_request_parameters(request_parameters))
+    key_parameters = normalize_request_parameters(request_parameters)
+    payload.update(key_parameters)
+    configured_effort = str(key_parameters.get("reasoning_effort") or _reasoning_effort())
     if "max_tokens" in payload:
         known_limit = _endpoint_output_token_limit(metadata)
         try:
@@ -2676,6 +2680,7 @@ def _post_prediction(
             request, url=url, headers=request_headers, timeout=timeout,
             connect_timeout=connect_timeout, stream=stream, log_fn=log_fn,
             log_stream=log_stream, progress_label=progress_label, max_tokens=request.get('max_tokens'),
+            configured_effort=configured_effort,
         )
 
     def reduce_to_endpoint_limit(request, failure):
@@ -2730,7 +2735,7 @@ def _send_prediction_payload(
     payload: Dict[str, Any], *, url: str, headers: Dict[str, str],
     timeout: int, connect_timeout: Optional[float], stream: bool,
     log_fn: Optional[Callable[[str], None]], log_stream: Optional[bool],
-    progress_label: Optional[str], max_tokens: Optional[int],
+    progress_label: Optional[str], max_tokens: Optional[int], configured_effort: str = "",
 ) -> Dict[str, Any]:
     """Send the prepared payload, preserving HTTP error details for effort repair."""
     if progress_label:
@@ -2739,7 +2744,7 @@ def _send_prediction_payload(
         progress_label = re.sub(
             r" \((?:thinking (?:enabled|disabled)|reasoning_effort:|parallel reasoning:)[^)]*\)$",
             "", progress_label,
-        ) + _reasoning_payload_status(payload)
+        ) + _reasoning_payload_status(payload, configured_effort)
     request_started = time.time()
     if _is_cancelled():
         raise RuntimeError("stream cancelled")

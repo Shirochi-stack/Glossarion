@@ -26,6 +26,7 @@ pub mod adapter_search_opera;
 pub mod auth;
 pub mod catalog;
 pub mod download_confirm;
+pub mod gemini_levels;
 pub mod gguf;
 pub mod google_auth;
 pub mod keys;

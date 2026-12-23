@@ -193,7 +193,6 @@ HELPER_ROW_KEYS = {
     "glossary_name_plural_row": ("glossary_name_check_plural_exclusion",),
     "glossary_name_tense_row": ("glossary_name_check_tense_exclusion",),
     "glossary_name_inflection_types_row": ("glossary_name_check_inflection_skip_types",),
-    "glossary_name_ner_row": ("glossary_name_check_use_ner",),
 }
 # Shared widget-row builders called like a local helper row: ``f("Label:", value, '<config key>', on_change)``
 # (the label and the config key are read from the call's constant arguments).

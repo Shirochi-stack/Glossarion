@@ -24,6 +24,10 @@ _CHOICE_CODE = 102           # Show Choices
 _COND_CODE = 111             # Conditional Branch
 _NAME_CODE = 320             # Change Name (rare)
 _NICKNAME_CODE = 324         # Change Nickname
+_PROFILE_CODE = 325          # Change Profile
+_PLUGIN_MV_CODE = 356        # Plugin Command (MV): one "Command arg arg" line
+_PLUGIN_MZ_CODE = 357        # Plugin Command (MZ): [plugin, command, label, args]
+_SCRIPT_CODES = {111, 122, 355, 655}  # Conditional Branch, Control Variables, Script: may hold script code
 
 # Data files that contain translatable fields
 _DB_FILES = [
@@ -38,6 +42,8 @@ _TRANSLATABLE_FIELDS = ["name", "description", "message1", "message2",
 
 # System.json specific translatable paths
 _SYSTEM_FIELDS = ["gameTitle"]
+# Name lists of System.json the engine itself shows (Equip screen, skill command names)
+_SYSTEM_NAME_LISTS = ["equipTypes", "skillTypes"]
 _SYSTEM_TERMS_FIELDS = [
     "basic", "commands", "params", "messages"
 ]
@@ -132,11 +138,152 @@ def _is_translatable(text: str) -> bool:
     return True
 
 
-def _extract_event_strings(commands: list) -> List[Tuple[str, str]]:
+# ------------------------------------------------------------
+# Which plugin text is shown to the player
+# ------------------------------------------------------------
+# Plugin command arguments (codes 356 / 357) and plugin parameters mix display text with file
+# names, scenario ids, switch names and script code. Translating one of those breaks the game,
+# so a string is only taken when its parameter name or the string itself says it is text.
+
+# Chinese / Japanese / Korean letters
+_HAS_CJK = re.compile(
+    r'[\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u3400-\u9FFF\uAC00-\uD7AF\uFF66-\uFF9F]')
+
+# Words of a parameter name ("messageText", "Help_Text"). The last one decides: "eventText" is
+# text, "textFile" a file.
+_DISPLAY_WORDS = frozenset(
+    "text message msg title caption description desc help hint tooltip dialogue dialog sentence "
+    "speech subtitle vocab content notice speaker choice line".split())
+_TECHNICAL_WORDS = frozenset(
+    "id key file filename image img picture pic icon font face sprite sound se bgm bgs me voice "
+    "audio music movie video switch variable var script code eval js func function class symbol "
+    "scene color colour path folder dir directory event scenario map tag note meta regex pattern "
+    "plugin type mode animation motion command url align position layer target condition formula "
+    "sort category group parameter param arg arrayfunc arrayeval".split())
+_DISPLAY_WORDS_CJK = ("テキスト", "メッセージ", "文章", "文言", "説明", "説明文", "表示名", "タイトル",
+                      "文字列", "ヘルプ", "セリフ", "台詞", "텍스트", "메시지", "설명", "文本", "说明", "描述", "标题")
+_TECHNICAL_WORDS_CJK = ("ファイル", "画像", "ピクチャ", "スイッチ", "変数", "スクリプト", "フォント", "番号",
+                        "識別子", "色", "カラー", "キー", "イベント", "タグ", "フォルダ", "シーン", "パス", "ID",
+                        "파일", "이미지", "스위치", "변수", "文件", "图片", "开关", "变量", "脚本")
+
+# A sentence, or text with an escape code: nobody names a switch or a file like that
+_SENTENCE = re.compile(r'[。！？!?…「」『』\n]|\\[A-Za-z]+\[\d+\]')
+_SCRIPT_CODE = re.compile(
+    r'\$(?:game|data|plugin)|\bfunction\s*\(|=>|\bthis\.|\breturn\b[^\n]*;|\b(?:var|let|const)\s+\w+\s*=|'
+    r'[=!]==?|&&|\|\||\b\w+\.\w+\(|^\s*//')
+_FILE_NAME = re.compile(
+    r'^\S*\.(?:png|jpe?g|webp|gif|bmp|svg|ogg|mp3|wav|m4a|mp4|webm|avi|json|js|txt|csv|css|html?|'
+    r'ttf|otf|woff2?|rpgmvp|rpgmvo|rpgmvm|png_|ogg_|m4a_|efkefc)$|^(?:www/)?(?:img|audio|movies|fonts|data|js)/',
+    re.IGNORECASE)
+
+
+# The type some plugins (VisuStella MZ) add to a parameter name: "Text:str", "Help:json",
+# "List:arraystruct". ":func" and ":eval" stay on the name: they mean script code.
+_PARAM_TYPE = re.compile(r':(?:array)?(?:str|json|num|struct)$', re.IGNORECASE)
+
+
+def _name_words(name: str) -> List[str]:
+    """The words of ``messageText``, ``Help_Text``, ``MEVolume``, lower case."""
+    return [w.lower() for w in re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+', name)]
+
+
+def _param_kind(name: str) -> str:
+    """'display', 'technical' or 'neutral': what a plugin parameter's name says about its value."""
+    name = _PARAM_TYPE.sub('', str(name or "").strip())
+    if _HAS_CJK.search(name):
+        bare = re.sub(r'[\s\d_:：()（）-]+$', '', name)
+        for words, kind in ((_DISPLAY_WORDS_CJK, "display"), (_TECHNICAL_WORDS_CJK, "technical")):
+            if bare.endswith(words):
+                return kind
+        return "technical" if any(w in bare for w in _TECHNICAL_WORDS_CJK) else "neutral"
+    words = _name_words(name)
+
+    def known(word, group):
+        return word in group or (word.endswith("s") and word[:-1] in group)
+
+    if words[-2:] == ["display", "name"]:
+        return "display"
+    if words and known(words[-1], _DISPLAY_WORDS):
+        return "display"
+    if any(known(w, _TECHNICAL_WORDS) for w in words):
+        return "technical"
+    return "neutral"
+
+
+def _is_display_text(name: str, text: str, refs: "GameReferences" = None) -> bool:
+    """Is *text*, the value of the plugin parameter *name*, shown to the player?
+
+    * never: numbers, file names and paths, script code, anything under a technical name
+      (id, file, switch, variable, script, image, se, ...);
+    * a display name (text, message, title, description, help, ...): yes when it holds CJK letters
+      or at least two words, and is not a scenario name;
+    * any other name: only a CJK sentence (or text with an escape code) that is not the name of
+      something in the game (a scenario, switch, variable, event, map or file).
+    """
+    if not _is_translatable(text):
+        return False
+    stripped = text.strip()
+    if _FILE_NAME.search(stripped) or _SCRIPT_CODE.search(stripped):
+        return False
+    kind = _param_kind(name)
+    if kind == "technical":
+        return False
+    has_cjk = bool(_HAS_CJK.search(stripped))
+    if kind == "display":
+        return ((has_cjk or bool(re.search(r'[A-Za-z]{2,}\s+[A-Za-z]', stripped)))
+                and not (refs and refs.is_scenario(stripped)))
+    is_sentence = bool(_SENTENCE.search(stripped)) or len(stripped.split()) >= 3
+    return has_cjk and is_sentence and not (refs and refs.is_reference(stripped))
+
+
+_NOT_JSON = object()
+
+
+def _embedded_json(text: str):
+    """The value of a string that holds JSON itself (MZ struct / list / note arguments), or _NOT_JSON."""
+    if text[:1] not in '{["':
+        return _NOT_JSON
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return _NOT_JSON
+    return value if isinstance(value, (dict, list, str)) else _NOT_JSON
+
+
+def _escape_pointer(part) -> str:
+    return str(part).replace("~", "~0").replace("/", "~1").replace("#", "~2")
+
+
+def _split_pointer(pointer: str) -> List[str]:
+    """Parts of a JSON pointer made with _escape_pointer ("~j", the step into embedded JSON, stays)."""
+    return [p if p == "~j" else p.replace("~2", "#").replace("~1", "/").replace("~0", "~")
+            for p in pointer.split("/")[1:]]
+
+
+def _iter_param_texts(value, name: str, pointer: str):
+    """(innermost parameter name, pointer, text) of every string in a plugin parameter value."""
+    if isinstance(value, str):
+        inner = _embedded_json(value)
+        if inner is _NOT_JSON:
+            yield name, pointer, value
+        else:
+            yield from _iter_param_texts(inner, name, pointer + "/~j")
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            yield from _iter_param_texts(item, name, f"{pointer}/{i}")
+    elif isinstance(value, dict):
+        for k, item in value.items():
+            yield from _iter_param_texts(item, k, f"{pointer}/{_escape_pointer(k)}")
+
+
+def _extract_event_strings(commands: list, refs: "GameReferences" = None) -> List[Tuple[str, str]]:
     """Extract translatable strings from RPG Maker event command list.
 
     Groups consecutive code-401 lines into single message blocks so the AI
     translates each dialog box as one unit instead of line-by-line.
+    Script code (355/655), comments (108/408) and the editor's copy of a plugin
+    command's arguments (657) are never read. *refs* names what plugin command
+    arguments must not touch (see _is_display_text).
     Returns list of (key_suffix, text) tuples.
     """
     results = []
@@ -196,6 +343,25 @@ def _extract_event_strings(commands: list) -> List[Tuple[str, str]]:
             if isinstance(nick, str) and _is_translatable(nick):
                 results.append((f"chnick_{i}", nick))
 
+        elif code == _PROFILE_CODE and len(params) >= 2:
+            # Change Profile — params = [actor_id, new_profile]
+            profile = params[1]
+            if isinstance(profile, str) and _is_translatable(profile):
+                results.append((f"chprofile_{i}", profile))
+
+        elif code == _PLUGIN_MZ_CODE and len(params) >= 4:
+            # MZ plugin command — only the arguments, never the plugin / command names
+            for name, ptr, text in _iter_param_texts(params[3], "", "/3"):
+                if _is_display_text(name, text, refs):
+                    results.append((f"plugarg_{i}{ptr}", text))
+
+        elif code == _PLUGIN_MV_CODE and params and isinstance(params[0], str):
+            # MV plugin command — "Command arg arg"; the command says what its words are
+            tokens = params[0].split(" ")
+            for ti, token in enumerate(tokens[1:], 1):
+                if _HAS_CJK.search(token) and _is_display_text(tokens[0], token, refs):
+                    results.append((f"plugtok_{i}_{ti}", token))
+
         elif code == _COND_CODE and len(params) >= 4 and params[0] == 4:
             # Conditional Branch subtype 4: Actor name check
             # params = [4, actor_id, condition_type, name_string]
@@ -208,8 +374,8 @@ def _extract_event_strings(commands: list) -> List[Tuple[str, str]]:
     return results
 
 
-def extract_map_strings(data_dir: str, log: Callable = print
-                        ) -> Dict[str, Dict[str, str]]:
+def extract_map_strings(data_dir: str, log: Callable = print,
+                        refs: "GameReferences" = None) -> Dict[str, Dict[str, str]]:
     """Extract all translatable strings from Map*.json files.
 
     Returns {filename: {key: original_text}} where key encodes location.
@@ -222,8 +388,7 @@ def extract_map_strings(data_dir: str, log: Callable = print
     for mf in map_files:
         path = os.path.join(data_dir, mf)
         try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data = _read_game_json(path)[0]
         except Exception as e:
             log(f"⚠️ Failed to read {mf}: {e}")
             continue
@@ -248,7 +413,7 @@ def extract_map_strings(data_dir: str, log: Callable = print
                 if not page or not isinstance(page, dict):
                     continue
                 cmds = page.get("list", [])
-                for key_suffix, text in _extract_event_strings(cmds):
+                for key_suffix, text in _extract_event_strings(cmds, refs):
                     key = f"event_{ev_idx}_page_{pg_idx}_{key_suffix}"
                     strings[key] = text
 
@@ -259,8 +424,8 @@ def extract_map_strings(data_dir: str, log: Callable = print
     return all_strings
 
 
-def extract_db_strings(data_dir: str, log: Callable = print
-                       ) -> Dict[str, Dict[str, str]]:
+def extract_db_strings(data_dir: str, log: Callable = print,
+                       refs: "GameReferences" = None) -> Dict[str, Dict[str, str]]:
     """Extract translatable strings from database JSON files."""
     all_strings = {}
 
@@ -269,8 +434,7 @@ def extract_db_strings(data_dir: str, log: Callable = print
         if not os.path.exists(path):
             continue
         try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data = _read_game_json(path)[0]
         except Exception as e:
             log(f"⚠️ Failed to read {db_file}: {e}")
             continue
@@ -283,6 +447,15 @@ def extract_db_strings(data_dir: str, log: Callable = print
                 val = data.get(field, "")
                 if _is_translatable(val):
                     strings[field] = val
+            currency = data.get("currencyUnit", "")
+            if isinstance(currency, str) and len(currency.strip()) > 1 and _is_translatable(currency):
+                strings["currencyUnit"] = currency
+            for field in _SYSTEM_NAME_LISTS:
+                names = data.get(field)
+                for idx, val in enumerate(names if isinstance(names, list) else []):
+                    if isinstance(val, str) and _is_translatable(val) \
+                            and not (refs and refs.in_note_tag(val)):
+                        strings[f"{field}_{idx}"] = val
             # Terms
             terms = data.get("terms", {})
             for section in _SYSTEM_TERMS_FIELDS:
@@ -305,7 +478,7 @@ def extract_db_strings(data_dir: str, log: Callable = print
                     if _is_translatable(ev_name):
                         strings[f"ce_{idx}_name"] = ev_name
                     cmds = event.get("list", [])
-                    for key_suffix, text in _extract_event_strings(cmds):
+                    for key_suffix, text in _extract_event_strings(cmds, refs):
                         strings[f"ce_{idx}_{key_suffix}"] = text
         else:
             # Standard DB array (Actors, Items, etc.)
@@ -322,6 +495,888 @@ def extract_db_strings(data_dir: str, log: Callable = print
             all_strings[db_file] = strings
             log(f"   📦 {db_file}: {len(strings)} strings")
 
+    return all_strings
+
+
+# ============================================================
+# MV / MZ text outside the fixed database and map fields
+# ============================================================
+# Many games keep their dialogue in files of their own (scenario/*.json, extra data/*.json) that
+# a plugin hands to the interpreter. They are found by what they hold, lists of RPG Maker event
+# commands, not by name. Troops.json (battle event pages) is one of them too.
+
+# Folders never searched: saves, GTool's own output, the browser runtime
+_SKIP_SCAN_DIRS = {"save", "gtool_translation", "translated_data", "locales", "node_modules",
+                   "swiftshader", ".git"}
+# Key of a string in such a file: "<JSON pointer to the command list>#<command suffix>"
+_LIBRARY_KEY = re.compile(r'((?:/[^#]*)?)#(.+)', re.DOTALL)
+_FONT_PATCH_PLUGIN = "GTool_FontPatch"
+
+
+def _read_game_json(path: str):
+    """(data, text) of a game's JSON file; a UTF-8 byte order mark is accepted."""
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        text = f.read()
+    return json.loads(text[1:] if text.startswith('\ufeff') else text), text
+
+
+def _write_game_json(path: str, data, original_text: str):
+    """Write patched game data back like the original: same byte order mark, compact if it was."""
+    compact = not re.search(r'(?<!\\)": ', original_text)
+    text = json.dumps(data, ensure_ascii=False, separators=(',', ':') if compact else None)
+    try:
+        payload = text.encode('utf-8')
+    except UnicodeEncodeError:  # a lone surrogate escape: keep escapes for the whole file
+        payload = json.dumps(data, separators=(',', ':') if compact else None).encode('ascii')
+    if original_text.startswith('\ufeff'):
+        payload = b'\xef\xbb\xbf' + payload
+    with open(path, 'wb') as f:
+        f.write(payload)
+
+
+def _is_event_list(value) -> bool:
+    """A list of RPG Maker event commands: every item has code, indent and parameters."""
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(c, dict) and isinstance(c.get("code"), int) and "indent" in c
+                    and isinstance(c.get("parameters"), list) for c in value))
+
+
+def _iter_event_lists(value, pointer: str = ""):
+    """(pointer, commands) of every event command list in *value*, in document order."""
+    if _is_event_list(value):
+        yield pointer, value
+    elif isinstance(value, (list, dict)):
+        items = value.items() if isinstance(value, dict) else enumerate(value)
+        for k, item in items:
+            if isinstance(item, (list, dict)):
+                yield from _iter_event_lists(item, f"{pointer}/{_escape_pointer(k)}")
+
+
+def find_event_libraries(game_dir: str, data_dir: str, log: Callable = print) -> Dict[str, object]:
+    """{path from the game folder: data} of every JSON file that holds event command lists,
+    apart from the database and map files the extractors above read."""
+    found = {}
+    data_dir = os.path.abspath(data_dir)
+    for root, dirs, files in os.walk(os.path.abspath(game_dir)):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _SKIP_SCAN_DIRS)
+        in_data = os.path.normcase(root) == os.path.normcase(data_dir)
+        if not in_data and "System.json" in files and "MapInfos.json" in files:
+            files, dirs[:] = [], []  # a second copy of the data folder: never pay for it twice
+        for name in sorted(files):
+            if not name.lower().endswith(".json"):
+                continue
+            if in_data and (name in _DB_FILES or re.match(r'^Map\d+\.json$', name)):
+                continue
+            path = os.path.join(root, name)
+            rel = os.path.relpath(path, game_dir).replace(os.sep, '/')
+            try:
+                with open(path, 'rb') as f:
+                    raw = f.read()
+                if b'"code"' not in raw or b'"parameters"' not in raw or b'"indent"' not in raw:
+                    continue
+                data = json.loads(raw.decode('utf-8-sig'))
+                if next(_iter_event_lists(data), None) is None:
+                    continue
+            except (OSError, ValueError, RecursionError) as e:
+                log(f"   ⚠️ Could not read {rel}: {e}")
+                continue
+            found[rel if '/' in rel else f"./{rel}"] = data
+    return found
+
+
+class GameReferences:
+    """Names the game looks things up by: a translation of one of them would not be found again."""
+
+    def __init__(self, game_dir: str, data_dir: str, libraries: Dict[str, object] = None):
+        self._game_dir, self._data_dir = game_dir, data_dir
+        self._libraries = libraries or {}
+        self._names = None
+        self._tags = None
+        self._words = None
+        self._scenarios = {part for data in self._libraries.values()
+                           for pointer, _commands in _iter_event_lists(data)
+                           for part in _split_pointer(pointer) if not part.isdigit()}
+
+    def _data(self, name):
+        try:
+            return _read_game_json(os.path.join(self._data_dir, name))[0]
+        except (OSError, ValueError):
+            return None
+
+    def _load_names(self):
+        names = set(self._scenarios)
+        system = self._data("System.json")
+        if isinstance(system, dict):
+            for field in ("switches", "variables"):
+                names.update(v for v in system.get(field) or [] if isinstance(v, str))
+        for file in ("CommonEvents.json", "MapInfos.json", "Troops.json"):
+            entries = self._data(file)
+            for entry in entries if isinstance(entries, list) else []:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    names.add(entry["name"])
+        for root, dirs, files in os.walk(self._game_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in _SKIP_SCAN_DIRS]
+            names.update(dirs)
+            for file in files:
+                names.add(file)
+                names.add(file.split(".", 1)[0])
+        return {n.strip() for n in names if n.strip()}
+
+    def is_scenario(self, text: str) -> bool:
+        """Is *text* the name an event library keeps a command list under?"""
+        return text.strip() in self._scenarios
+
+    def is_reference(self, text: str) -> bool:
+        """Is *text* the name of a switch, variable, event, map, scenario or file?"""
+        if self._names is None:
+            self._names = self._load_names()
+        text = text.strip()
+        return text in self._names or re.split(r'[\\/]', text)[-1] in self._names
+
+    def in_note_tag(self, text: str) -> bool:
+        """Does a database note tag use *text*? Inline (``<Equip Slot: ...>``) or on the lines
+        between two tags (``<Equip Slot>`` ... ``</Equip Slot>``)."""
+        if self._tags is None:
+            tags = []
+            for file in _DB_FILES:
+                entries = self._data(file)
+                for entry in entries if isinstance(entries, list) else []:
+                    if isinstance(entry, dict) and isinstance(entry.get("note"), str):
+                        tags += re.findall(r'<.*>', entry["note"], re.DOTALL)  # first tag to last
+            self._tags = "\n".join(tags)
+        return text in self._tags
+
+    def in_command(self, text: str) -> bool:
+        """Is *text* a word of a plugin command, a whole argument of one, or a string of a script call?"""
+        if self._words is None:
+            words = set()
+            maps = [f for f in os.listdir(self._data_dir) if re.match(r'^Map\d+\.json$', f)]
+            for data in [*self._libraries.values(), *map(self._data, ["CommonEvents.json", *sorted(maps)])]:
+                for _pointer, commands in _iter_event_lists(data):
+                    for command in commands:
+                        code, params = command["code"], command["parameters"]
+                        if code == _PLUGIN_MV_CODE and params and isinstance(params[0], str):
+                            words.update(params[0].split(" "))
+                        elif code == _PLUGIN_MZ_CODE and len(params) >= 4:
+                            words.update(value.strip() for _n, _p, value in _iter_param_texts(params[3], "", ""))
+                        elif code in _SCRIPT_CODES:
+                            for script in params:
+                                if isinstance(script, str):
+                                    words.update(a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", script))
+            self._words = words
+        return text in self._words
+
+
+def extract_library_strings(libraries: Dict[str, object], refs: "GameReferences" = None,
+                            log: Callable = print) -> Dict[str, Dict[str, str]]:
+    """Translatable strings of the find_event_libraries files, keyed by path from the game folder."""
+    all_strings = {}
+    for rel, data in libraries.items():
+        strings = {}
+        for pointer, commands in _iter_event_lists(data):
+            for key_suffix, text in _extract_event_strings(commands, refs):
+                # nothing to translate in "……" or in a speaker like "\N[74]A"
+                plain = _ESC_PATTERN.sub('', text).strip()
+                if any(c.isalpha() for c in plain) and not (len(plain) == 1 and plain.isascii()):
+                    strings[f"{pointer}#{key_suffix}"] = text
+        if strings:
+            all_strings[rel] = strings
+            log(f"   📜 {rel}: {len(strings)} strings (event scripts)")
+    return all_strings
+
+
+# -- js/plugins.js: the parameters set in the Plugin Manager ----------------
+
+def _is_plugins_js(filename: str) -> bool:
+    return filename.replace("\\", "/").endswith("js/plugins.js")
+
+
+def _read_plugins_js(path: str):
+    """(text, plugins, (start, end)) of js/plugins.js: ``var $plugins = [...]`` with its array's span."""
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        text = f.read()
+    match = re.search(r'\$plugins\s*=\s*(?=\[)', text)
+    if not match:
+        raise ValueError("no $plugins array")
+    plugins, end = json.JSONDecoder().raw_decode(text, match.end())
+    return text, plugins, (match.end(), end)
+
+
+def _write_plugins_js(path: str, text: str, plugins: list, span: Tuple[int, int]):
+    """Replace the array, one plugin per line as the editor writes it; the rest of the file stays."""
+    newline = '\r\n' if '\r\n' in text else '\n'
+    rows = [json.dumps(p, ensure_ascii=False, separators=(',', ':')) for p in plugins]
+    array = '[' + newline + (',' + newline).join(rows) + newline + ']'
+    payload = (text[:span[0]] + array + text[span[1]:]).encode('utf-8')
+    with open(path, 'wb') as f:
+        f.write(payload)
+
+
+def extract_plugin_param_strings(game_dir: str, data_dir: str, refs: "GameReferences" = None,
+                                 log: Callable = print) -> Dict[str, Dict[str, str]]:
+    """Display text among the parameters of the enabled plugins (key: /plugin name/parameter...)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(data_dir)), "js", "plugins.js")
+    if not os.path.isfile(path):
+        return {}
+    rel = os.path.relpath(path, game_dir).replace(os.sep, '/')
+    try:
+        _text, plugins, _span = _read_plugins_js(path)
+    except (OSError, ValueError, RecursionError) as e:
+        log(f"   ⚠️ Could not read {rel}: {e}")
+        return {}
+    strings = {}
+    seen = set()
+    for plugin in plugins:
+        if not isinstance(plugin, dict):
+            continue
+        name = plugin.get("name")
+        if name in seen or not plugin.get("status") or name == _FONT_PATCH_PLUGIN:
+            continue
+        seen.add(name)
+        for param, ptr, text in _iter_param_texts(
+                plugin.get("parameters"), "", f"/{_escape_pointer(name)}"):
+            if _is_display_text(param, text, refs):
+                strings[ptr] = text
+    if not strings:
+        return {}
+    log(f"   🧩 {rel}: {len(strings)} strings (plugin parameters)")
+    return {rel: strings}
+
+
+# -- js/plugins/*.js: menu and UI words written in the plugins' own code -------
+#
+# Some plugins keep their words in code: ``TextManager.save = 'セーブ'``, ``title: '回想'``,
+# ``this.drawText('体験版', ...)``. The files are split into tokens (never run, never searched with a
+# regular expression), and a string literal is only taken when the code around it says it is text for
+# the player. Strings the code compares, looks up, logs or names files with stay as they are.
+# rust/engine/crates/glossarion-translator/src/rpg_plugin_code.rs is the same code in Rust.
+
+class _JsError(ValueError):
+    """The code could not be split into tokens: the file is left alone."""
+
+
+@dataclass
+class _JsToken:
+    kind: str  # id, num, str, tpl, regex, or op
+    text: str
+    start: int
+    end: int
+    value: Optional[str] = None  # of a string; of a template with %1, %2 ... for its ${...}
+    holes: List[str] = field(default_factory=list)  # the ${...} of a template, as written
+    outer: int = -1  # index of the bracket this token is in
+    pair: int = -1  # of a bracket: the other one
+
+
+_JS_TOKEN = re.compile(
+    r'(?P<skip>[\s\ufeff]+|//[^\n\r\u2028\u2029]*|/\*.*?\*/)'
+    r'|(?P<num>\.?[0-9](?:[eE][+-]|[\w.])*)'
+    r'|(?P<id>(?:[\w$#]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]+\})+)'
+    r'''|(?P<str>'(?:[^'\\\r\n]|\\\r\n|\\.)*'|"(?:[^"\\\r\n]|\\\r\n|\\.)*")'''
+    r'|(?P<op>\.\.\.|=>|===|!==|==|!=|\?\?=|\|\|=|&&=|\?\?|\|\||&&|\?\.(?![0-9])|>>>=|<<=|>>=|\*\*=|<=|>='
+    r'|\+\+|--|[-+*/%&|^]=|[-+*/%&|^~!<>=?:;,.@()\[\]{}])', re.DOTALL)
+_JS_REGEX = re.compile(r'/(?![*/])(?:[^\\/\[\r\n]|\\[^\r\n]|\[(?:[^\]\\\r\n]|\\[^\r\n])*\])+/\w*')
+_JS_ESCAPE = re.compile(r'\\(u\{[0-9A-Fa-f]+\}|u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|\r\n|.)', re.DOTALL)
+_JS_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', 'v': '\v', '0': '\0',
+               '\n': '', '\r': '', '\r\n': '', '\u2028': '', '\u2029': ''}
+_JS_KEYWORDS = frozenset(
+    "return case throw typeof in of else do new delete void instanceof await yield if while for with switch "
+    "function var let const default extends".split())
+_JS_COMPARE = frozenset(("==", "===", "!=", "!=="))
+_JS_ASSIGN = frozenset(("=", "+=", "||=", "??=", "&&="))
+_JS_LOGIC = frozenset(("?", "&&", "||", "??"))
+
+# Calls that hand a string on: String('x'), '%1個'.format(n), 'x'.concat(y)
+_JS_PASS_CALLS = frozenset("String format concat replace replaceAll trim toString padStart padEnd repeat".split())
+# Calls that look something up by the string
+_JS_LOOKUP_CALLS = frozenset(
+    "indexOf lastIndexOf includes contains startsWith endsWith match matchAll test search split RegExp "
+    "localeCompare getItem setItem removeItem require parameters registerCommand has get equals".split())
+_JS_LIST_LOOKUPS = frozenset("indexOf lastIndexOf includes contains".split())
+# Calls that write to the developer console
+_JS_LOG_CALLS = frozenset("log warn error info debug trace assert".split())
+# drawText, setHelpText, showMessage, addTextLine: something is done with a text word
+_JS_DRAW_VERBS = frozenset(
+    "draw show set add push display write render put print open say measure".split())
+_JS_DRAW_WORDS = frozenset(
+    "text message msg title caption label help hint tooltip notice toast popup dialog dialogue".split())
+_JS_DRAW_CALLS = frozenset("alert confirm textWidth textSizeEx".split())
+# playBgm({name: 'x'}), new Sprite_Picture({title: 'x'}): what such a call gets names a sound or a picture
+_JS_MEDIA_WORDS = frozenset(
+    "bgm bgs me se sound audio bitmap picture image img movie video sprite animation file".split())
+# The objects that hold a game's vocabulary
+_JS_VOCAB = frozenset("textmanager vocab vocabs vocabulary terms i18n l10n locale locales translations".split())
+_JS_LABEL_WORDS = frozenset("label labels".split())
+_JS_NAME_WORDS = frozenset("name names".split())
+# A table of files, sounds or keys: nothing in its rows is text
+_JS_FILE_WORDS = frozenset(
+    "file files filename image images img picture pictures pic pics icon icons sprite sprites sound sounds se bgm "
+    "bgs me audio music movie movies video path paths folder folders dir key keys tag tags switch switches variable "
+    "variables command commands regex pattern patterns font fonts color colors motion motions animation "
+    "animations".split())
+# Values under these names are data, also in a vocabulary: a font family, the parameters of an event command
+_JS_DATA_WORDS = frozenset("face family parameters".split())
+# The source of a regular expression, JSON, or a ``key:value`` setting inside a string
+_JS_DATA_TEXT = re.compile(r'\(\?[:=!<]|\\[wdsb][+*?)\]]|\[\^|\.[*+]|^[\[{]\s*[\\"{\[]|^[a-z]\w*:[^\s/]')
+_JS_CLOSING = frozenset(")]}）］｝〕〉》」』】")  # five of them in one string: a list of characters
+
+# The enabled plugins in a js/plugins.js that somebody edited, so that it is no valid JSON any more
+_JS_ENABLED = re.compile(r'\bname"?\s*:\s*"([^"\\]+)"\s*,\s*"?status"?\s*:\s*true\b')
+
+
+def _js_unescape(raw: str) -> str:
+    def one(m):
+        code = m.group(1)
+        if len(code) > 2 and code[0] in "ux":
+            number = int(code[1:].strip("{}"), 16)
+            return chr(number) if number <= 0x10FFFF else m.group()
+        return _JS_ESCAPES.get(code, code)
+    text = _JS_ESCAPE.sub(one, raw)
+    if any('\ud800' <= c <= '\udfff' for c in text):  # two \uXXXX of one character
+        text = text.encode('utf-16', 'surrogatepass').decode('utf-16', 'replace')
+    return text
+
+
+def _js_escape(text: str, quote: str) -> str:
+    """*text* as the inside of a string literal with these quotes."""
+    out = []
+    for c in text:
+        if c in ('\\', quote) or (quote == '`' and c == '$'):
+            out.append('\\' + c)
+        elif c in '\n\r\t':
+            out.append({'\n': '\\n', '\r': '\\r', '\t': '\\t'}[c])
+        elif c < ' ' or c in '\u2028\u2029' or '\ud800' <= c <= '\udfff':
+            out.append(f'\\u{ord(c):04x}')
+        else:
+            out.append(c)
+    return ''.join(out)
+
+
+def _js_template(code: str, start: int) -> _JsToken:
+    """The template literal at *start*. Its ``${...}`` become %1, %2 ... in the value."""
+    pos, value, holes = start + 1, [], []
+    piece = pos
+    while pos < len(code):
+        c = code[pos]
+        if c == '\\':
+            pos += 2
+        elif c == '`':
+            value.append(_js_unescape(code[piece:pos].replace('\r\n', '\n')))
+            text = ''.join(v if isinstance(v, str) else f"%{v}" for v in value)
+            if holes and any('%' in v for v in value if isinstance(v, str)):
+                text = None  # its own % would be taken for a place holder
+            return _JsToken('tpl', code[start:pos + 1], start, pos + 1, text, holes)
+        elif code.startswith('${', pos):
+            value.append(_js_unescape(code[piece:pos].replace('\r\n', '\n')))
+            _tokens, end = _js_tokens(code, pos + 2, nested=True)
+            holes.append(code[pos:end])
+            value.append(len(holes))
+            pos = piece = end
+        else:
+            pos += 1
+    raise _JsError("a template literal does not end")
+
+
+def _js_tokens(code: str, pos: int = 0, nested: bool = False) -> Tuple[List[_JsToken], int]:
+    """(tokens, end) of JavaScript code; *nested*: up to the ``}`` that ends a template's ``${``."""
+    tokens, stack = [], []
+    while pos < len(code):
+        last = tokens[-1] if tokens else None
+        if code[pos] == '`':
+            token = _js_template(code, pos)
+        else:
+            m = None
+            if code[pos] == '/' and _js_regex_may_start(tokens, last):
+                m = _JS_REGEX.match(code, pos)
+            if m:
+                token = _JsToken('regex', m.group(), pos, m.end())
+            else:
+                m = _JS_TOKEN.match(code, pos)
+                if not m:
+                    raise _JsError(f"unexpected {code[pos]!r} at {pos}")
+                if m.lastgroup == 'skip':
+                    pos = m.end()
+                    continue
+                token = _JsToken(m.lastgroup, m.group(), pos, m.end())
+                if token.kind == 'str':
+                    token.value = _js_unescape(token.text[1:-1])
+        token.outer = stack[-1] if stack else -1
+        if token.kind == 'op' and token.text in ')]}':
+            if not stack:
+                if nested and token.text == '}':
+                    return tokens, token.end
+                raise _JsError(f"unexpected {token.text} at {pos}")
+            opened = tokens[stack[-1]]
+            if opened.text + token.text not in ('()', '[]', '{}'):
+                raise _JsError(f"unexpected {token.text} at {pos}")
+            opened.pair, token.pair, token.outer = len(tokens), stack.pop(), opened.outer
+        elif token.kind == 'op' and token.text in '([{':
+            stack.append(len(tokens))
+        tokens.append(token)
+        pos = token.end
+    if stack or nested:
+        raise _JsError("a bracket is not closed")
+    return tokens, pos
+
+
+def _js_regex_may_start(tokens: List[_JsToken], last: Optional[_JsToken]) -> bool:
+    if last is None:
+        return True
+    if last.kind == 'op':
+        if last.text == ')':  # if (x) /re/.test(y)
+            before = tokens[last.pair - 1] if last.pair > 0 else None
+            return before is not None and before.text in ("if", "while", "for", "with")
+        return last.text not in (']', '++', '--')
+    return last.kind == 'id' and last.text in _JS_KEYWORDS
+
+
+class _JsUse:
+    """How the code uses one string literal.
+
+    ``kind``: 'lookup' (compared, a key, searched for), 'log', 'call' (an argument nothing is known
+    about), 'media' (of a call for a sound or a picture), 'draw' (an argument of drawText and the like), 'named' (it is the value of a variable, a
+    property or a function: ``names``, innermost first, ``owners`` the objects they belong to), or ''.
+    ``row``: it stands in a list next to numbers (a data table), ``twice``: more than once there.
+    """
+
+    def __init__(self, tokens: List[_JsToken], index: int):
+        self.names, self.owners, self.row, self.twice = [], [], False, False
+        self.in_list = False
+        self._t = tokens
+        self.kind = self._read(index)
+
+    # -- helpers ------------------------------------------------------------
+
+    def _text(self, i: int) -> str:
+        """The operator or word at *i*; '' for a literal or past the ends."""
+        return self._t[i].text if 0 <= i < len(self._t) and self._t[i].kind in ('op', 'id') else ''
+
+    def _is_name(self, i: int) -> bool:
+        return 0 <= i < len(self._t) and self._t[i].kind == 'id' and self._t[i].text not in _JS_KEYWORDS
+
+    def _path(self, end: int) -> Tuple[List[str], int]:
+        """(parts, index of the first token) of the member path that ends at *end*: a.b('c')['d']."""
+        parts, i = [], end
+        while i >= 0:
+            t = self._t[i]
+            if t.kind == 'op' and t.text == ']':
+                inside = self._t[t.pair + 1:i]
+                parts.append(inside[0].value if len(inside) == 1 and inside[0].kind == 'str' else '')
+                i = t.pair - 1
+                if self._text(i) not in (')', ']') and not self._is_name(i):
+                    return parts[::-1], i + 1
+                continue
+            if t.kind == 'op' and t.text == ')':
+                i = t.pair - 1
+                if self._text(i) != ']' and not self._is_name(i):
+                    return parts[::-1], i + 1  # (function () { ... })
+                continue
+            if t.kind == 'id':
+                parts.append(t.text)
+            elif t.kind not in ('str', 'tpl', 'regex'):
+                return parts[::-1], i + 1
+            if self._text(i - 1) not in ('.', '?.'):
+                return parts[::-1], i
+            i -= 2
+        return parts[::-1], 0
+
+    def _name(self, parts: List[str]):
+        while parts and not parts[-1]:  # labels[0] = 'x'
+            parts = parts[:-1]
+        if parts:
+            self.names.append(parts[-1])
+            self.owners += parts[:-1]
+
+    def _function_name(self, before: int):
+        """Name of the function whose ``(`` or arrow parameter list follows the token *before*."""
+        i = before
+        if self._text(i) == 'function' or self._text(i) == '*':
+            i -= 1
+            if self._text(i) == 'function':
+                i -= 1
+        elif self._is_name(i) and self._text(i - 1) in ('function', '*'):
+            self.names.append(self._t[i].text)  # function name(
+            return
+        elif self._is_name(i) and self._text(i) != 'async':
+            self.names.append(self._t[i].text)  # name( of a class or an object
+            return
+        if self._text(i) == 'async':
+            i -= 1
+        if self._text(i) in _JS_ASSIGN:
+            self._name(self._path(i - 1)[0])
+        elif self._text(i) == ':' and i > 0:
+            self._name([self._t[i - 1].value or self._t[i - 1].text])
+
+    def _enclosing_function(self, i: int):
+        """Name the function a ``return`` at *i* belongs to."""
+        o = self._t[i].outer
+        while o >= 0:
+            if self._t[o].text == '{':
+                if self._text(o - 1) == '=>':
+                    return self._arrow(o - 1)
+                if self._text(o - 1) == ')':
+                    before = self._t[o - 1].pair - 1
+                    if self._text(before) not in ("if", "while", "for", "with", "switch", "catch"):
+                        return self._function_name(before)
+            o = self._t[o].outer
+
+    def _arrow(self, i: int):
+        first = self._t[i - 1].pair if self._text(i - 1) == ')' else i - 1
+        self._function_name(first - 1)
+
+    # -- the walk -------------------------------------------------------------
+
+    def _left(self, i: int, compare: bool):
+        """(index of the token that says what the value is for, compared?) left of *i* in its bracket."""
+        i -= 1
+        while i >= 0 and self._t[i].pair <= i:  # up to the bracket the value is in
+            t = self._t[i]
+            if self._new_statement(i + 1):
+                return i, False
+            if t.kind == 'op':
+                if t.text in ')]}':
+                    if t.text == '}' and self._text(i + 1) not in ('.', '?.', '['):
+                        return i, False
+                    i = t.pair - 1
+                    continue
+                if t.text in _JS_COMPARE and compare:
+                    return i, True
+                if t.text in _JS_LOGIC:
+                    compare = False  # c === 'x' ? 'yes' : 'no': only the first is compared
+                elif t.text in _JS_ASSIGN or t.text in (',', ';', '=>', '(', '[', '{'):
+                    return i, False
+                elif t.text == ':':
+                    question = self._question(i)
+                    if question < 0:
+                        return i, False
+                    i, compare = question, False
+            elif t.kind == 'id' and t.text in ('return', 'case', 'throw', 'else', 'do', 'default', 'yield'):
+                return i, False
+            i -= 1
+        return i, False
+
+    def _new_statement(self, i: int) -> bool:
+        """Does the token at *i* start a statement without a ``;`` before it? (two values in a row)"""
+        if not 0 < i < len(self._t) or self._t[i].kind == 'op' or self._t[i].text in ('in', 'of', 'instanceof'):
+            return False
+        before = self._t[i - 1]
+        return before.text in (')', ']', '}') if before.kind == 'op' else before.text not in _JS_KEYWORDS
+
+    def _question(self, i: int) -> int:
+        """The ``?`` of the ``:`` at *i*, or -1 when it belongs to a key or a case."""
+        j, depth, inner = i - 1, 0, self._t[i].outer
+        while j > inner:
+            t = self._t[j]
+            if t.kind == 'op' and t.text in ')]}':
+                j = t.pair
+            elif t.text == ':' and t.kind == 'op':
+                depth += 1
+            elif t.text == '?' and t.kind == 'op':
+                if not depth:
+                    return j
+                depth -= 1
+            elif t.kind == 'op' and t.text in (',', ';') or t.kind == 'id' and t.text in ('case', 'default'):
+                return -1
+            j -= 1
+        return -1
+
+    def _right(self, i: int) -> str:
+        """'lookup' when the value that ends at *i* is compared or searched to the right."""
+        i += 1
+        while i < len(self._t):
+            t = self._t[i]
+            if self._new_statement(i):
+                return ''
+            if t.kind == 'op':
+                if t.text in _JS_COMPARE:
+                    return 'lookup'
+                if t.text in ('.', '?.'):
+                    if self._text(i + 1) in _JS_LOOKUP_CALLS:
+                        return 'lookup'
+                elif t.text in '([{':
+                    i = t.pair
+                elif t.text in ')]},;:' or t.text in _JS_LOGIC or t.text == '=>':
+                    return ''
+            elif t.kind == 'id' and t.text in ('in', 'instanceof'):
+                return 'lookup'
+            i += 1
+        return ''
+
+    def _read(self, index: int) -> str:
+        t, lo, hi = self._t, index, index
+        if t[index].kind == 'tpl' and (self._is_name(index - 1) or self._text(index - 1) in (')', ']')):
+            return 'call'  # a tagged template
+        while True:
+            o = t[lo].outer
+            if not self.names and self._right(hi):
+                return 'lookup'
+            at, compared = self._left(lo, not self.names)
+            if compared:
+                return 'lookup'
+            sign = self._text(at)
+            if at != o and at >= 0:
+                if sign == 'case':
+                    return 'lookup'
+                if sign == 'throw':
+                    return 'log'
+                if sign == 'return':
+                    self._enclosing_function(at)
+                    return 'named' if self.names else ''
+                if sign == '=>':
+                    self._arrow(at)
+                    return 'named' if self.names else ''
+                if sign in _JS_ASSIGN:
+                    self._name(self._path(at - 1)[0])
+                    return 'named' if self.names else ''
+                if sign == ':' and o >= 0 and t[o].text == '{' and self._text(at - 2) in ('{', ','):
+                    if any(x.outer == o and x.text in ("volume", "pitch") for x in t[o + 1:t[o].pair]):
+                        return 'call'  # {name: 'x', volume: 90}: a sound
+                    key = t[at - 1]
+                    if key.kind == 'id' or key.kind == 'str':
+                        self.names.append(key.value or key.text)
+                    lo, hi = o, t[o].pair
+                    continue
+                if sign != ',' or o < 0 or t[o].text == '{':
+                    if t[index + 1:index + 2] and self._text(index + 1) == ':' and o >= 0 and t[o].text == '{':
+                        return 'lookup'  # a key: {'x': ...}
+                    return 'named' if self.names else ''
+            elif o < 0:
+                return 'named' if self.names else ''
+            # an item of a list, an argument, or in brackets of its own
+            if t[o].text == '{':
+                if self._text(hi + 1) == ':':
+                    return 'lookup'
+                return 'named' if self.names else ''
+            callee = self._is_name(o - 1) or self._text(o - 1) in (')', ']') or (
+                o > 0 and t[o - 1].kind in ('str', 'tpl'))
+            if t[o].text == '[':
+                if callee:
+                    return 'lookup'
+                self._list(o, index)
+                lo, hi = o, t[o].pair
+                continue
+            if callee or self._text(o - 1) == '?.':
+                kind, first = self._call(o, lo)
+                if kind != 'pass':
+                    if kind in ('log', 'media') or not self.names:
+                        return kind
+                    return 'named'
+                lo, hi = first, t[o].pair
+                continue
+            if self._text(o - 1) in _JS_KEYWORDS - {"return", "case", "throw", "typeof", "in", "of", "else", "do",
+                                                    "await", "yield", "default"}:
+                return 'named' if self.names else ''  # switch ('x'), function ('x')
+            lo, hi = o, t[o].pair
+
+    def _list(self, o: int, index: int):
+        """The literal stands in the list that opens at *o*: a row of a data table, or a plain list?"""
+        items = [x for x in self._t[o + 1:self._t[o].pair] if x.outer == o]
+        self.in_list = True
+        if not self.names and any(x.kind == 'num' for x in items):
+            self.row = True
+        if sum(x.value is not None and x.value == self._t[index].value for x in items) > 1:
+            self.twice = True
+
+    def _call(self, o: int, lo: int) -> Tuple[str, int]:
+        """(kind, first token of the call) for an argument of the call whose ``(`` is at *o*."""
+        parts, first = self._path(o - 1 if self._text(o - 1) != '?.' else o - 2)
+        name = parts[-1] if parts else ''
+        position = sum(1 for x in self._t[o + 1:lo] if x.outer == o and x.kind == 'op' and x.text == ',')
+        owners = [p.lower() for p in parts[:-1]]
+        if name in _JS_LOG_CALLS or name.endswith("Error") or "console" in owners:
+            return 'log', first
+        if name in _JS_LOOKUP_CALLS or name in ("replace", "replaceAll") and position == 0:
+            return 'lookup', first
+        if name in _JS_PASS_CALLS:
+            return 'pass', first
+        if name in ("push", "unshift") and len(parts) > 1:
+            if not self.names:
+                self._name(parts[:-1])
+            return 'named', first
+        if name == "addCommand":
+            return ('draw' if position == 0 else 'lookup'), first
+        words = _name_words(name)
+        if name in _JS_DRAW_CALLS or (name == "add" and "$gamemessage" in owners) or (
+                words and words[0] in _JS_DRAW_VERBS and _JS_DRAW_WORDS.intersection(words)):
+            return 'draw', first
+        return ('media' if _JS_MEDIA_WORDS.intersection(words) else 'call'), first
+
+
+class PluginCode:
+    """One plugin file: its string literals with CJK letters and how the code uses them."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.tokens, _end = _js_tokens(text[1:] if text.startswith('\ufeff') else text)
+        self.offset = int(text.startswith('\ufeff'))
+        self.lookups, self.arguments = set(), set()  # values compared or looked up / passed to unknown calls
+        self._searched = {self.tokens[i - 2].text for i in range(2, len(self.tokens))
+                          if self.tokens[i].text in _JS_LIST_LOOKUPS and self.tokens[i - 1].text in ('.', '?.')
+                          and self.tokens[i - 2].kind == 'id'}
+        self.literals = []  # (key, token, use)
+        line, per_line, at = 1, {}, 0
+        for i, token in enumerate(self.tokens):
+            if token.kind == 'id' and _HAS_CJK.search(token.text):
+                self.lookups.add(token.text)
+            for hole in token.holes:
+                self._inner_uses(hole)
+            if token.kind not in ('str', 'tpl'):
+                continue
+            line += text.count('\n', at, token.start + self.offset)
+            at = token.start + self.offset
+            per_line[line] = per_line.get(line, 0) + 1
+            if token.value and _HAS_CJK.search(token.value):
+                use = self._use(self.tokens, i)
+                self.literals.append((f"L{line}_{per_line[line]}", token, use))
+
+    def _use(self, tokens, i) -> _JsUse:
+        use = _JsUse(tokens, i)
+        if use.in_list and use.kind == 'named' and self._searched.intersection(use.names):
+            use.kind = 'lookup'
+        value = tokens[i].value.strip()
+        if use.kind == 'lookup':
+            self.lookups.add(value)
+        elif use.kind in ('call', 'media'):
+            self.arguments.add(value)
+        return use
+
+    def _inner_uses(self, hole: str):
+        """Strings inside a template's ``${...}``: never translated, but they may be lookups."""
+        tokens, _end = _js_tokens(hole[2:-1])
+        for i, token in enumerate(tokens):
+            for inner in token.holes:
+                self._inner_uses(inner)
+            if token.value and _HAS_CJK.search(token.value):
+                self._use(tokens, i)
+
+    def strings(self, lookups: set, arguments: set, refs: "GameReferences" = None) -> Dict[str, str]:
+        """{key: text} of the literals shown to the player. *lookups* / *arguments*: of all plugins."""
+        return {key: token.value for key, token, use in self.literals
+                if _is_ui_literal(token.value, use, lookups, arguments, refs)}
+
+    def patched(self, translations: Dict[str, str]) -> Tuple[str, List[str]]:
+        """(the code with these literals replaced, keys that could not be). Checks its own result."""
+        by_key = {key: token for key, token, _use in self.literals}
+        out, at, done, failed = [], 0, [], []
+        code = self.text[self.offset:]
+        for key in sorted(translations, key=lambda k: by_key[k].start if k in by_key else -1):
+            token = by_key.get(key)
+            literal = _js_literal(token, translations[key]) if token else None
+            if literal is None:
+                failed.append(key)
+                continue
+            out += [code[at:token.start], literal]
+            at = token.end
+            done.append(token)
+        result = ''.join(out) + code[at:]
+        changed = {id(token) for token in done}
+        tokens, _end = _js_tokens(result)
+        if len(tokens) != len(self.tokens) or any(
+                new.kind != old.kind or (new.text != old.text and id(old) not in changed)
+                or new.holes != old.holes and sorted(new.holes) != sorted(old.holes)
+                for new, old in zip(tokens, self.tokens)):
+            raise _JsError("the patched code would not be the same program")
+        return self.text[:self.offset] + result, failed
+
+
+def _js_literal(token: _JsToken, translated: str) -> Optional[str]:
+    """The literal with *translated* in it: same quotes, same spaces around the text, same ``${...}``."""
+    original = token.value
+    core = original.strip()
+    lead = original[:len(original) - len(original.lstrip())]
+    trail = original[len(lead) + len(core):]
+    text, quote = lead + translated.strip() + trail, token.text[0]
+    if not token.holes:
+        return quote + _js_escape(text, quote) + quote
+    pieces = re.split(r'%(\d+)', text)
+    if sorted(int(n) for n in pieces[1::2]) != list(range(1, len(token.holes) + 1)):
+        return None  # a place holder was lost or doubled
+    return quote + ''.join(token.holes[int(p) - 1] if i % 2 else _js_escape(p, quote)
+                           for i, p in enumerate(pieces)) + quote
+
+
+def _is_ui_literal(text: str, use: _JsUse, lookups: set, arguments: set, refs: "GameReferences" = None) -> bool:
+    """Is a string literal of a plugin's code shown to the player?
+
+    * never: a string that is compared, a key, or searched for anywhere in the plugins; a console
+      message; a file name, script code, a pattern or JSON; an argument of a call nothing is known about;
+    * yes: what is drawn (drawText, addCommand, ...), or set in the game's vocabulary (TextManager);
+    * by the name of its variable, property or function: yes under a display name (title, helpText,
+      label); never under a technical one (file, se, switch);
+    * a name, a row of a data table, or a sentence under any other name: only when it is not the name
+      of something in the game and no plugin passes it on.
+    """
+    stripped = text.strip()
+    if (not _HAS_CJK.search(stripped) or not _is_translatable(text) or stripped in lookups
+            or _FILE_NAME.search(stripped) or _SCRIPT_CODE.search(stripped)
+            or _JS_DATA_TEXT.search(stripped) or len(_JS_CLOSING.intersection(stripped)) >= 5):
+        return False
+    if use.kind == 'draw':
+        return True
+    if use.kind != 'named':
+        return False
+    name = use.names[0]
+    words, kind = _name_words(name), _param_kind(name)
+    if words and words[-1] in _JS_DATA_WORDS:
+        return False
+    if any(p.lower() in _JS_VOCAB for p in use.names + use.owners):
+        return True
+    if kind == "technical":
+        if not use.row or _JS_FILE_WORDS.intersection(words):
+            return False
+    elif kind == "display" or (words and words[-1] in _JS_LABEL_WORDS) or any(
+            _param_kind(p) == "display" for p in use.names[1:] + use.owners):
+        return not (refs and refs.is_scenario(stripped))
+    if (len(stripped) < 2 or '_' in stripped or words[:1] == ["log"] or use.twice or stripped in arguments
+            or refs and (refs.is_reference(stripped) or refs.in_note_tag(stripped) or refs.in_command(stripped))):
+        return False
+    return use.row or bool(words and words[-1] in _JS_NAME_WORDS) or bool(_SENTENCE.search(stripped))
+
+
+def _is_plugin_code(filename: str) -> bool:
+    return "js/plugins/" in filename.replace("\\", "/") and filename.lower().endswith(".js")
+
+
+def _enabled_plugins(path: str) -> List[str]:
+    """Names of the enabled plugins of js/plugins.js, in load order."""
+    try:
+        plugins = _read_plugins_js(path)[1]
+        names = [p.get("name") for p in plugins if isinstance(p, dict) and p.get("status") is True]
+    except (OSError, ValueError, RecursionError):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                names = _JS_ENABLED.findall(f.read())
+        except (OSError, ValueError):
+            return []
+    return list(dict.fromkeys(n for n in names if isinstance(n, str) and n))
+
+
+def _read_plugin_code(path: str) -> PluginCode:
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        return PluginCode(f.read())
+
+
+def extract_plugin_code_strings(game_dir: str, data_dir: str, refs: "GameReferences" = None,
+                                log: Callable = print) -> Dict[str, Dict[str, str]]:
+    """Text for the player written in the code of the enabled plugins (js/plugins/*.js)."""
+    js_dir = os.path.join(os.path.dirname(os.path.abspath(data_dir)), "js")
+    files = {}
+    for name in _enabled_plugins(os.path.join(js_dir, "plugins.js")):
+        path = os.path.join(js_dir, "plugins", f"{name}.js")
+        if name == _FONT_PATCH_PLUGIN or not os.path.isfile(path):
+            continue
+        rel = os.path.relpath(path, game_dir).replace(os.sep, '/')
+        try:
+            files.setdefault(rel, _read_plugin_code(path))
+        except (OSError, ValueError, RecursionError) as e:
+            log(f"   ⚠️ Could not read {rel}: {e}")
+    lookups = set().union(*(code.lookups for code in files.values()))
+    arguments = set().union(*(code.arguments for code in files.values()))
+    all_strings = {}
+    for rel, code in files.items():
+        strings = code.strings(lookups, arguments, refs)
+        if strings:
+            all_strings[rel] = strings
+            log(f"   🧩 {rel}: {len(strings)} strings (plugin code)")
     return all_strings
 
 
@@ -841,9 +1896,32 @@ def extract_rm2k3_maps(game_dir: str, log: Callable = print
     return all_strings
 
 
-def extract_all(game_dir: str, log: Callable = print
+# Subfolder of originals_backup for files of the game folder itself ("./story.json"): a backup
+# without a subfolder is a data file of an older version
+_ROOT_BACKUP = "_game_root"
+
+
+def _backup_name(filename: str) -> str:
+    """Path inside originals_backup of a translation map file (undone by _restore_destination)."""
+    return f"{_ROOT_BACKUP}/{filename[2:]}" if filename.startswith("./") else filename
+
+
+def _restore_destination(rel: str, data_dir: str, game_dir: str) -> str:
+    """Where a file of originals_backup goes back to: its path from the game folder, or the data
+    folder for a legacy backup without a subfolder."""
+    folder, _, name = rel.replace(os.sep, '/').rpartition('/')
+    if folder == _ROOT_BACKUP:
+        return os.path.join(game_dir, name)
+    return os.path.join(game_dir if folder else data_dir, rel)
+
+
+def extract_all(game_dir: str, log: Callable = print, plugin_code: bool = True
                 ) -> Tuple[str, str, Dict[str, Dict[str, str]]]:
-    """Full extraction pipeline. Returns (version, data_dir, all_strings)."""
+    """Full extraction pipeline. Returns (version, data_dir, all_strings).
+
+    *plugin_code*: also the menu and UI words in the code of the plugins (js/plugins/*.js, MV / MZ;
+    the ``gtool_translate_plugin_code`` setting).
+    """
     version, data_dir = detect_version(game_dir)
     if version == RPGMakerVersion.UNKNOWN:
         log("❌ Could not detect RPG Maker version")
@@ -867,12 +1945,7 @@ def extract_all(game_dir: str, log: Callable = print
         if backed_files:
             log(f"🔄 Restoring {len(backed_files)} original files from backup...")
             for src, rel in backed_files:
-                # If rel has no subdirectory (flat/legacy backup), restore to data_dir
-                # If rel has subdirectory structure (new format), restore relative to game_dir
-                if os.path.dirname(rel):
-                    dst = os.path.join(game_dir, rel)
-                else:
-                    dst = os.path.join(data_dir, rel)
+                dst = _restore_destination(rel, data_dir, game_dir)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(src, dst)
             log("✅ Originals restored — extracting from clean data")
@@ -880,10 +1953,17 @@ def extract_all(game_dir: str, log: Callable = print
     # Compute the relative path from game root to data dir (e.g. "www/data" or "data")
     data_prefix = os.path.relpath(data_dir, game_dir).replace(os.sep, '/')
 
+    extra_strings = {}  # keyed by their path from the game folder already
     if version in (RPGMakerVersion.MV, RPGMakerVersion.MZ):
-        db_strings = extract_db_strings(data_dir, log)
-        map_strings = extract_map_strings(data_dir, log)
+        libraries = find_event_libraries(game_dir, data_dir, log)
+        refs = GameReferences(game_dir, data_dir, libraries)
+        db_strings = extract_db_strings(data_dir, log, refs)
+        map_strings = extract_map_strings(data_dir, log, refs)
         all_strings = {**db_strings, **map_strings}
+        extra_strings = extract_library_strings(libraries, refs, log)
+        extra_strings.update(extract_plugin_param_strings(game_dir, data_dir, refs, log))
+        if plugin_code:
+            extra_strings.update(extract_plugin_code_strings(game_dir, data_dir, refs, log))
     elif version == RPGMakerVersion.VX_ACE:
         log("📦 Parsing Ruby Marshal (.rvdata2) files...")
         all_strings = extract_marshal_data(data_dir, '.rvdata2', log)
@@ -915,6 +1995,7 @@ def extract_all(game_dir: str, log: Callable = print
             prefixed_key = f"{data_prefix}/{filename}"
             prefixed[prefixed_key] = strings
         all_strings = prefixed
+    all_strings.update(extra_strings)
 
     total = sum(len(v) for v in all_strings.values())
     log(f"📊 Total extractable strings: {total}")
@@ -1362,10 +2443,7 @@ def apply_translations(data_dir: str, trans_map_path: str,
         if backed_files:
             log(f"🔄 Restoring {len(backed_files)} original files from backup before patching...")
             for src, rel in backed_files:
-                if os.path.dirname(rel):
-                    dst = os.path.join(game_dir, rel)
-                else:
-                    dst = os.path.join(data_dir, rel)
+                dst = _restore_destination(rel, data_dir, game_dir)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(src, dst)
 
@@ -1387,16 +2465,25 @@ def apply_translations(data_dir: str, trans_map_path: str,
             _first_path_logged = True
         if not os.path.exists(file_path):
             continue
+        is_plugins_js = _is_plugins_js(filename)
+        is_plugin_code = _is_plugin_code(filename)
+        if (is_plugins_js or is_plugin_code) and not any(e.get("translated") for e in entries.values()):
+            continue  # not a data file: leave it (and its backup) alone unless it changes
 
         # Backup original — preserve subfolder structure
-        backup_path = os.path.join(backup_dir, filename)
+        backup_path = os.path.join(backup_dir, _backup_name(filename))
         os.makedirs(os.path.dirname(backup_path), exist_ok=True)
         if not os.path.exists(backup_path):
             shutil.copy2(file_path, backup_path)
 
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            if is_plugins_js:
+                raw, data, span = _read_plugins_js(file_path)
+            elif is_plugin_code:
+                patched_code, failed_code_keys = _read_plugin_code(file_path).patched(
+                    {k: e["translated"] for k, e in entries.items() if e.get("translated")})
+            else:
+                data, raw = _read_game_json(file_path)
         except Exception as e:
             log(f"⚠️ Failed to read {filename}: {e}")
             continue
@@ -1412,7 +2499,13 @@ def apply_translations(data_dir: str, trans_map_path: str,
 
             # Use basename for type detection (keys may be prefixed: www/data/Map001.json)
             base = os.path.basename(filename)
-            if base.startswith("Map"):
+            if is_plugins_js:
+                result = _patch_plugin_param(data, key, translated)
+            elif is_plugin_code:
+                result = int(key not in failed_code_keys)
+            elif _LIBRARY_KEY.match(key):
+                result = _patch_library_entry(data, key, translated)
+            elif base.startswith("Map"):
                 result = _patch_map_entry(data, key, translated)
             elif base == "System.json":
                 result = _patch_system_entry(data, key, translated)
@@ -1428,8 +2521,13 @@ def apply_translations(data_dir: str, trans_map_path: str,
                 failed_patch_keys.append((filename, key))
 
         if file_patched > 0:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False)
+            if is_plugins_js:
+                _write_plugins_js(file_path, raw, data, span)
+            elif is_plugin_code:
+                with open(file_path, 'w', encoding='utf-8', newline='') as f:
+                    f.write(patched_code)
+            else:
+                _write_game_json(file_path, data, raw)
             patched += file_patched
 
         # Per-file log with breakdown
@@ -2672,6 +3770,114 @@ def _wrap_to_lines(text: str, num_lines: int) -> list:
     return lines
 
 
+def _set_param_text(container, parts: List[str], translated: str) -> bool:
+    """Set the string at *parts* (_split_pointer) in a plugin parameter value, re-encoding any
+    embedded JSON on the way ("~j")."""
+    index = int(parts[0]) if isinstance(container, list) else parts[0]
+    current = container[index]
+    if len(parts) == 1:
+        if not isinstance(current, str):
+            return False
+        container[index] = translated
+        return True
+    if parts[1] != "~j":
+        return _set_param_text(current, parts[1:], translated)
+    holder = [json.loads(current)]
+    if not _set_param_text(holder, ["0"] + parts[2:], translated):
+        return False
+    container[index] = json.dumps(holder[0], ensure_ascii=False, separators=(',', ':'))
+    return True
+
+
+def _patch_event_command(cmd_list: list, suffix: str, translated: str) -> int:
+    """Patch the text an _extract_event_strings suffix names into its event command list."""
+    m = re.match(r'(speaker|msg|choice|chname|chnick|chprofile|cond|plugarg|plugtok)_(\d+)'
+                 r'(?:_(\d+))?(/.*)?$', suffix, re.DOTALL)
+    if not m:
+        return 0
+    kind, first = m.group(1), int(m.group(2))
+    second = int(m.group(3)) if m.group(3) else None
+    try:
+        cmd = cmd_list[first]
+        code, params = cmd.get("code", 0), cmd.get("parameters", [])
+
+        if kind == "msg":
+            # Message block of commands first..second
+            num_lines = second - first + 1
+            # Split translated text into the same number of lines
+            trans_lines = translated.split("\n")
+            if len(trans_lines) < num_lines and num_lines > 1:
+                # AI returned fewer lines — word-wrap to fill original line count
+                full_text = " ".join(ln.strip() for ln in trans_lines if ln.strip())
+                trans_lines = _wrap_to_lines(full_text, num_lines)
+            elif len(trans_lines) > num_lines:
+                # Merge excess lines into the last slot
+                trans_lines = trans_lines[:num_lines - 1] + [" ".join(trans_lines[num_lines - 1:])]
+            for offset in range(num_lines):
+                if first + offset < len(cmd_list):
+                    line = cmd_list[first + offset]
+                    if isinstance(line, dict) and line.get("code", 0) in _DIALOG_CODES:
+                        line["parameters"][0] = trans_lines[offset]
+            return 1
+
+        if kind == "speaker" and code == 101 and len(params) > 4:
+            params[4] = translated
+            return 1
+
+        if kind == "choice" and code == _CHOICE_CODE:
+            choices = params[0]
+            if isinstance(choices, list) and second < len(choices):
+                choices[second] = translated
+                return 1
+
+        change_code = {"chname": _NAME_CODE, "chnick": _NICKNAME_CODE, "chprofile": _PROFILE_CODE}.get(kind)
+        if change_code and code == change_code and len(params) >= 2:
+            params[1] = translated
+            return 1
+
+        if kind == "cond" and code == _COND_CODE:
+            # Conditional Branch (actor name check)
+            if len(params) >= 4 and params[0] == 4 and params[2] == 1:
+                params[3] = translated
+                return 1
+
+        if kind == "plugarg" and code == _PLUGIN_MZ_CODE and m.group(4):
+            return int(_set_param_text(params, _split_pointer(m.group(4)), translated))
+
+        if kind == "plugtok" and code == _PLUGIN_MV_CODE:
+            tokens = params[0].split(" ")
+            # The engine splits the line at spaces: no-break spaces keep the text one argument
+            tokens[second] = re.sub(r'\s+', '\u00a0', translated.strip())
+            params[0] = " ".join(tokens)
+            return 1
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return 0
+
+
+def _patch_library_entry(data, key: str, translated: str) -> int:
+    """Patch a string of an event library file (key: _LIBRARY_KEY)."""
+    pointer, suffix = _LIBRARY_KEY.match(key).groups()
+    try:
+        for part in _split_pointer(pointer):
+            data = data[int(part)] if isinstance(data, list) else data[part]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+    return _patch_event_command(data, suffix, translated) if isinstance(data, list) else 0
+
+
+def _patch_plugin_param(plugins: list, key: str, translated: str) -> int:
+    """Patch a plugin parameter (key: /plugin name/parameter...)."""
+    parts = _split_pointer(key)
+    for plugin in plugins:
+        if isinstance(plugin, dict) and plugin.get("name") == parts[0] and plugin.get("status"):
+            try:
+                return int(_set_param_text(plugin["parameters"], parts[1:], translated))
+            except (IndexError, KeyError, TypeError, ValueError):
+                return 0
+    return 0
+
+
 def _patch_map_entry(data: dict, key: str, translated: str) -> int:
     """Patch a single map entry with translated text."""
     if key == "displayName":
@@ -2687,117 +3893,29 @@ def _patch_map_entry(data: dict, key: str, translated: str) -> int:
             return 1
         return 0
 
-    # Speaker name: event_E_page_P_speaker_I
-    m = re.match(r'event_(\d+)_page_(\d+)_speaker_(\d+)', key)
+    # Text of an event command: event_E_page_P_<suffix of _extract_event_strings>
+    m = re.match(r'event_(\d+)_page_(\d+)_(.+)', key, re.DOTALL)
     if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
         try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == 101 and len(cmd.get("parameters", [])) > 4:
-                cmd["parameters"][4] = translated
-                return 1
+            cmd_list = data["events"][int(m.group(1))]["pages"][int(m.group(2))]["list"]
         except (IndexError, KeyError, TypeError):
-            pass
-
-    # Grouped message block: event_E_page_P_msg_S_E
-    m = re.match(r'event_(\d+)_page_(\d+)_msg_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_start = int(m.group(3))
-        cmd_end = int(m.group(4))
-        try:
-            cmd_list = data["events"][ev_idx]["pages"][pg_idx]["list"]
-            num_lines = cmd_end - cmd_start + 1
-            # Split translated text into the same number of lines
-            trans_lines = translated.split("\n")
-            if len(trans_lines) < num_lines and num_lines > 1:
-                # AI returned fewer lines — word-wrap to fill original line count
-                full_text = " ".join(ln.strip() for ln in trans_lines if ln.strip())
-                trans_lines = _wrap_to_lines(full_text, num_lines)
-            elif len(trans_lines) > num_lines:
-                # Merge excess lines into the last slot
-                trans_lines = trans_lines[:num_lines - 1] + [" ".join(trans_lines[num_lines - 1:])]
-            for offset in range(num_lines):
-                ci = cmd_start + offset
-                if ci < len(cmd_list):
-                    cmd = cmd_list[ci]
-                    if isinstance(cmd, dict) and cmd.get("code", 0) in _DIALOG_CODES:
-                        cmd["parameters"][0] = trans_lines[offset]
-            return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Choice: event_E_page_P_choice_I_C
-    m = re.match(r'event_(\d+)_page_(\d+)_choice_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        choice_idx = int(m.group(4))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _CHOICE_CODE:
-                choices = cmd["parameters"][0]
-                if isinstance(choices, list) and choice_idx < len(choices):
-                    choices[choice_idx] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Name: event_E_page_P_chname_I
-    m = re.match(r'event_(\d+)_page_(\d+)_chname_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Nickname: event_E_page_P_chnick_I
-    m = re.match(r'event_(\d+)_page_(\d+)_chnick_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NICKNAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Conditional Branch (actor name check): event_E_page_P_cond_I
-    m = re.match(r'event_(\d+)_page_(\d+)_cond_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        pg_idx = int(m.group(2))
-        cmd_idx = int(m.group(3))
-        try:
-            cmd = data["events"][ev_idx]["pages"][pg_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _COND_CODE:
-                params = cmd.get("parameters", [])
-                if len(params) >= 4 and params[0] == 4 and params[2] == 1:
-                    params[3] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
+            return 0
+        return _patch_event_command(cmd_list, m.group(3), translated)
 
     return 0
 
 
 def _patch_system_entry(data: dict, key: str, translated: str) -> int:
-    if key in _SYSTEM_FIELDS:
+    if key in _SYSTEM_FIELDS or key == "currencyUnit":
         data[key] = translated
         return 1
+    m = re.match(r'(equipTypes|skillTypes)_(\d+)$', key)
+    if m:
+        names, idx = data.get(m.group(1)), int(m.group(2))
+        if isinstance(names, list) and idx < len(names):
+            names[idx] = translated
+            return 1
+        return 0
     m = re.match(r'terms_(\w+)_(.+)', key)
     if m:
         section, sub = m.group(1), m.group(2)
@@ -2825,100 +3943,14 @@ def _patch_common_event(data: list, key: str, translated: str) -> int:
             return 1
         return 0
 
-    # Speaker name: ce_E_speaker_I
-    m = re.match(r'ce_(\d+)_speaker_(\d+)', key)
+    # Text of an event command: ce_E_<suffix of _extract_event_strings>
+    m = re.match(r'ce_(\d+)_(.+)', key, re.DOTALL)
     if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
         try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == 101 and len(cmd.get("parameters", [])) > 4:
-                cmd["parameters"][4] = translated
-                return 1
+            cmd_list = data[int(m.group(1))]["list"]
         except (IndexError, KeyError, TypeError):
-            pass
-
-    # Grouped message block: ce_E_msg_S_E
-    m = re.match(r'ce_(\d+)_msg_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_start = int(m.group(2))
-        cmd_end = int(m.group(3))
-        try:
-            cmd_list = data[ev_idx]["list"]
-            num_lines = cmd_end - cmd_start + 1
-            trans_lines = translated.split("\n")
-            if len(trans_lines) < num_lines and num_lines > 1:
-                full_text = " ".join(ln.strip() for ln in trans_lines if ln.strip())
-                trans_lines = _wrap_to_lines(full_text, num_lines)
-            elif len(trans_lines) > num_lines:
-                trans_lines = trans_lines[:num_lines - 1] + [" ".join(trans_lines[num_lines - 1:])]
-            for offset in range(num_lines):
-                ci = cmd_start + offset
-                if ci < len(cmd_list):
-                    cmd = cmd_list[ci]
-                    if isinstance(cmd, dict) and cmd.get("code", 0) in _DIALOG_CODES:
-                        cmd["parameters"][0] = trans_lines[offset]
-            return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Choice: ce_E_choice_I_C
-    m = re.match(r'ce_(\d+)_choice_(\d+)_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        choice_idx = int(m.group(3))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _CHOICE_CODE:
-                choices = cmd["parameters"][0]
-                if isinstance(choices, list) and choice_idx < len(choices):
-                    choices[choice_idx] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Name: ce_E_chname_I
-    m = re.match(r'ce_(\d+)_chname_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Change Nickname: ce_E_chnick_I
-    m = re.match(r'ce_(\d+)_chnick_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _NICKNAME_CODE and len(cmd.get("parameters", [])) >= 2:
-                cmd["parameters"][1] = translated
-                return 1
-        except (IndexError, KeyError, TypeError):
-            pass
-
-    # Conditional Branch (actor name check): ce_E_cond_I
-    m = re.match(r'ce_(\d+)_cond_(\d+)', key)
-    if m:
-        ev_idx = int(m.group(1))
-        cmd_idx = int(m.group(2))
-        try:
-            cmd = data[ev_idx]["list"][cmd_idx]
-            if cmd.get("code", 0) == _COND_CODE:
-                params = cmd.get("parameters", [])
-                if len(params) >= 4 and params[0] == 4 and params[2] == 1:
-                    params[3] = translated
-                    return 1
-        except (IndexError, KeyError, TypeError):
-            pass
+            return 0
+        return _patch_event_command(cmd_list, m.group(2), translated)
 
     return 0
 

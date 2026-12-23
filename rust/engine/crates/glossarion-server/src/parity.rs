@@ -110,6 +110,14 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/manga/deps", get(manga_deps_status))
         .route("/api/manga/deps/download", post(manga_deps_download))
         .route("/api/manga/deps/cancel", post(manga_deps_cancel))
+        // Glossary Name Check: what NER needs (status line + Install) and the existing-output review
+        .route("/api/glossary-names/ner", get(ner_status))
+        .route("/api/glossary-names/ner/install", post(ner_install))
+        .route("/api/glossary-names/ner/cancel", post(ner_cancel))
+        .route("/api/glossary-names/review", get(glossary_name_review))
+        .route("/api/glossary-names/apply", post(glossary_name_apply))
+        .route("/api/glossary-names/preview", post(glossary_name_preview))
+        .route("/api/glossary-names/report", get(glossary_name_report))
         // Interactive job answer hook
         .route("/api/jobs/{id}/answer", post(answer_job))
 }
@@ -121,11 +129,42 @@ async fn get_taxonomy(State(st): State<AppState>, headers: HeaderMap) -> Respons
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    let new_levels = glossarion_providers::gemini_levels::all_levels().split_off(glossarion_providers::gemini_levels::LEVELS.len());
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        glossarion_core::taxonomy::json(),
+        taxonomy_with_levels(&new_levels),
     )
         .into_response()
+}
+
+/// The settings taxonomy, with the thinking levels the poll found in Google's table added to the
+/// Gemini Thinking Effort list (`_add_new_thinking_levels`).
+fn taxonomy_with_levels(new_levels: &[String]) -> std::borrow::Cow<'static, str> {
+    fn add(value: &mut Value, new_levels: &[String]) {
+        match value {
+            Value::Object(map) => {
+                if map.get("key").and_then(Value::as_str) == Some("thinking_level") {
+                    if let Some(choices) = map.get_mut("choices").and_then(Value::as_array_mut) {
+                        choices.extend(new_levels.iter().map(|level| {
+                            json!([level, format!("{}{}", level[..1].to_ascii_uppercase(), &level[1..])])
+                        }));
+                    }
+                }
+                map.values_mut().for_each(|child| add(child, new_levels));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|child| add(child, new_levels)),
+            _ => {}
+        }
+    }
+    let text = glossarion_core::taxonomy::json();
+    if new_levels.is_empty() {
+        return text.into();
+    }
+    let Ok(mut taxonomy) = serde_json::from_str::<Value>(text) else {
+        return text.into();
+    };
+    add(&mut taxonomy, new_levels);
+    taxonomy.to_string().into()
 }
 
 async fn reset_category(
@@ -2428,6 +2467,108 @@ async fn manga_models_download(
     }
 }
 
+async fn ner_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+async fn ner_install(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::name_check::start_ner_install(&st.paths.data_dir);
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+async fn ner_cancel(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::name_check::cancel_ner_install(&st.paths.data_dir);
+    Json(glossarion_translator::name_check::ner_status(&st.paths.data_dir)).into_response()
+}
+
+#[derive(Deserialize)]
+struct NameCheckBookQuery {
+    book_id: String,
+}
+
+/// The last "Check glossary names in existing output…" result of a book (`null`: never checked).
+async fn glossary_name_review(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NameCheckBookQuery>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_review(&q.book_id) {
+        Ok(review) => Json(json!({ "review": review })).into_response(),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GlossaryNameApplyBody {
+    book_id: String,
+    #[serde(default)]
+    items: Vec<Value>,
+}
+
+/// "Apply checked": the checked rows' variants become the glossary names (each file backed up once).
+async fn glossary_name_apply(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GlossaryNameApplyBody>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.apply_glossary_name_fixes(&body.book_id, &body.items) {
+        Ok(done) => Json(done).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GlossaryNamePreviewBody {
+    book_id: String,
+    item: Value,
+}
+
+/// A finding's Preview: `{file, translation: [[before, hit, after]], source: [[...]] | null}`.
+async fn glossary_name_preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GlossaryNamePreviewBody>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_preview(&body.book_id, &body.item) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// The book's glossary_name_check/report.html ("Open report").
+async fn glossary_name_report(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NameCheckBookQuery>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match st.jobs.glossary_name_report(&q.book_id) {
+        Ok(Some(html)) => Json(json!({ "html": html })).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "No glossary name check report for this book yet."),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, &e.to_string()),
+    }
+}
+
 async fn manga_deps_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -2758,6 +2899,25 @@ mod review_list_tests {
         assert_eq!(review_sidebar_counts("", &out, &chapters)[1], (3, 2));
     }
 
+    #[test]
+    fn a_new_thinking_level_joins_the_effort_list() {
+        let choices = |text: &str| {
+            let tax: Value = serde_json::from_str(text).unwrap();
+            fn find(value: &Value) -> Option<Value> {
+                if value["key"] == "thinking_level" {
+                    return Some(value["choices"].clone());
+                }
+                match value {
+                    Value::Object(map) => map.values().find_map(find),
+                    Value::Array(items) => items.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            find(&tax).unwrap().as_array().unwrap().iter().map(|c| c[0].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(choices(&taxonomy_with_levels(&[])), glossarion_providers::gemini_levels::LEVELS);
+        assert_eq!(choices(&taxonomy_with_levels(&["ultra".into()])).last().unwrap(), "ultra");
+    }
     #[test]
     fn chapter_numbers_never_go_back_once_positive() {
         assert_eq!(nonreset_chapter_display_numbers(&[0, 0, 1, 2, 1, 2, 10]), vec![0, 0, 1, 2, 3, 4, 10]);

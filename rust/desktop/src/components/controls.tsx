@@ -576,8 +576,8 @@ export function KeyValueField({ value, onChange, disabled }: {
 }
 
 /** In-app modal replacing broken `window.confirm()` on Linux WebKitGTK. */
-export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", danger = false, onConfirm, onCancel, choices, onChoice, children }: {
-  open: boolean; title: string; message: string; confirmLabel?: string; danger?: boolean;
+export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel, choices, onChoice, children }: {
+  open: boolean; title: string; message: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean;
   onConfirm: () => void; onCancel: () => void;
   /** Several answers instead of one Confirm button, one under the other; the first is the suggested one. */
   choices?: Array<{ id: string; label: string }>;
@@ -621,7 +621,7 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", d
           onClick={onCancel}
           className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
         >
-          Cancel
+          {cancelLabel}
         </button>
         {!choices?.length && (
           <button
@@ -675,6 +675,11 @@ function NumberField({ meta, value, onChange, disabled }: {
   );
 }
 
+/** A text whose default has line breaks stays a multi-line box when it is emptied. */
+export function isMultilineDefault(meta: SettingMeta): boolean {
+  return typeof meta.default === "string" && meta.default.includes("\n");
+}
+
 function StringField({ meta, value, onChange, disabled, placeholder }: {
   meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean; placeholder?: string;
 }) {
@@ -687,7 +692,7 @@ function StringField({ meta, value, onChange, disabled, placeholder }: {
     if (isMaskedSecret && text.trim() === "") return;
     if (text !== str) onChange(text);
   };
-  const long = /prompt|pattern|template|css|sequences/i.test(meta.key) || str.length > 72 || str.includes("\n");
+  const long = /prompt|pattern|template|css|sequences/i.test(meta.key) || str.length > 72 || str.includes("\n") || isMultilineDefault(meta);
   if (long && !meta.secret) {
     return (
       <textarea

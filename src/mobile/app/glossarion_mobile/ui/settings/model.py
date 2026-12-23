@@ -200,6 +200,7 @@ CURATED_SECTIONS: tuple = (
                        "refinement_failed_user_prompt", "refinement_full_with_raw_system_prompt",
                        "refinement_full_with_raw_user_prompt", "refinement_full_with_raw_raw_header",
                        "refinement_full_with_raw_raw_footer", "refinement_full_with_raw_raw_role",
+                       "refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix",
                        "refinement_partial_system_prompt", "refinement_partial_user_prompt",
                        "refinement_partial_b_system_prompt", "refinement_partial_b_user_prompt",
                        "refinement_partial_b2_system_prompt", "refinement_partial_b2_user_prompt")),

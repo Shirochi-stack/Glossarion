@@ -1,5 +1,6 @@
 """Gemini: the system prompt as a native system_instruction (Gemma < 4 and image output keep the old text), and the
-thinking levels each model accepts (Google's documented table, family rules for models not in it)."""
+thinking levels each model accepts (Google's documented table; a model not in it gets the level that is set)."""
+import json
 import sys
 from pathlib import Path
 
@@ -10,6 +11,11 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 import gemini_policy as gp  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_polled_table(monkeypatch):
+    monkeypatch.setattr(gp, '_POLLED_THINKING_LEVELS', {})     # not this computer's saved copy
 
 
 # ---- native system instruction -----------------------------------------------------------------------------------
@@ -68,6 +74,10 @@ def test_every_documented_model_gets_its_documented_levels(model, levels):
     ('gemini-3.1-flash-lite-image', 'low', 'minimal'),   # minimal / high only
     ('gemini-3.1-flash-lite-image', 'medium', 'high'),
     ('gemini-3-flash-preview', 'nonsense', 'high'),
+    ('gemini-3.7-flash', 'minimal', 'low'),              # docs/models/gemini-3.7-flash: minimal returns an error
+    ('gemini-3.5-flash', 'xhigh', 'high'),
+    ('gemini-3.1-flash-image', 'medium', 'high'),
+    ('gemini-3.1-pro-preview-customtools', 'xhigh', 'high'),
 ])
 def test_an_unsupported_level_becomes_the_nearest_supported_one(model, level, sent):
     assert gp.gemini_thinking_level(model, level) == sent
@@ -78,12 +88,49 @@ def test_an_unsupported_level_becomes_the_nearest_supported_one(model, level, se
     ('models/gemini-3.1-pro-preview', ('low', 'medium', 'high')),
     ('gemini-4-hydrogen-latest', ('low', 'medium', 'high', 'xhigh')),
     ('gemini-3.6-flash:thinking', ('minimal', 'low', 'medium', 'high')),
-    ('gemini-4-boron', ('low', 'medium', 'high')),                      # not listed: Gemini 4 rule
-    ('gemini-3.9-flash', ('low', 'medium', 'high')),                    # not listed: 3.8+ flash rule
-    ('gemini-robotics-er-3', ('minimal', 'low', 'medium', 'high')),
+    ('gemini-3.8-flash-001', ('low', 'medium', 'high')),
+    ('gemini-3.5-flash-extra-low', ('minimal', 'low', 'medium', 'high')),   # Antigravity's effort suffixes
+    ('antigravity/gemini-3.1-pro-high', ('low', 'medium', 'high')),
+    ('gemini-3.1-flash-image-preview', ('minimal', 'high')),
 ])
-def test_ids_not_in_the_table_use_the_closest_listed_id_or_the_family_rules(model, levels):
+def test_a_release_of_a_listed_model_has_its_levels(model, levels):
     assert gp.gemini_supported_thinking_levels(model) == levels
+
+
+@pytest.mark.parametrize('model', [
+    'gemini-5-krypton', 'gemini-lithium', 'models/gemini-lithium-preview', 'gemini-4-boron', 'gemini-4.5-carbon',
+    'gemini-3.9-flash', 'gemini-robotics-er-3',
+    # another model that only shares the beginning of its name with a listed one
+    'gemini-3.8-flash-lite', 'gemini-4-carbon-ultra', 'gemini-3.1-pro-image',
+])
+def test_a_model_the_table_does_not_have_gets_every_level_unchanged(model):
+    """gemini-helium was sent high for a stored xhigh, because a rule guessed the levels of an unlisted id."""
+    assert gp.gemini_supported_thinking_levels(model) == gp.GEMINI_THINKING_LEVELS
+    for level in gp.GEMINI_THINKING_LEVELS:
+        assert gp.gemini_thinking_level(model, level) == level
+    assert gp.gemini_thinking_level(model, 'nonsense') == 'high'
+
+
+@pytest.mark.parametrize('model,level,sent', [
+    ('gemini-lithium', 'xhigh', 'XHIGH'), ('gemini-5-krypton-pro', 'minimal', 'MINIMAL'),
+    ('gemini-4-carbon', 'xhigh', 'HIGH'), ('gemini-3.1-pro-preview', 'minimal', 'LOW'),
+])
+def test_the_authgem_payload_carries_the_level(model, level, sent, monkeypatch):
+    import authgem_auth
+    monkeypatch.setenv('ENABLE_GEMINI_THINKING', '1')
+    monkeypatch.setenv('GEMINI_THINKING_LEVEL', level)
+    monkeypatch.delenv('THINKING_BUDGET', raising=False)
+    payload = json.dumps(authgem_auth._build_gemini_request_body([{'role': 'user', 'content': 'Hello'}], model=model))
+    assert f'"thinkingLevel": "{sent}"' in payload
+
+
+def test_the_openai_endpoint_carries_the_level(monkeypatch):
+    from unified_api_client import UnifiedClient
+    monkeypatch.setenv('ENABLE_GEMINI_THINKING', '1')
+    monkeypatch.setenv('GEMINI_THINKING_LEVEL', 'xhigh')
+    build = UnifiedClient._build_gemini_openai_thinking_config
+    assert build('gemini-lithium')['thinking_level'] == 'XHIGH'
+    assert build('gemini-4-carbon')['thinking_level'] == 'HIGH'
 
 
 def test_models_without_levels_are_left_alone():

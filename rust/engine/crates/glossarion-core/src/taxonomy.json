@@ -1413,6 +1413,50 @@
               "visible_rule": null
             },
             {
+              "key": "refinement_enhanced_system_prompt",
+              "label": "Enhanced (html2text) System Prompt",
+              "tooltip": "Text added after the Full, Full + raw, or Failed system prompt when the chapter is refined as Enhanced (html2text) text. Leave blank to send nothing.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "For this request, the input is the translated chapter converted through the Enhanced html2text extraction path, so it may be markdown/plain text with preserved HTML snippets such as images or ruby. Refine that markdown/plain text directly, preserve its structure and any embedded valid HTML snippets, and return only the refined markdown/plain text. Do not wrap it in a full HTML document.",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "models",
+              "subtab": "Multipass & Refinement",
+              "section": "main.run",
+              "group": "Enhanced (html2text) Prompts",
+              "sort_rank": 25,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "refinement_enhanced_user_prefix",
+              "label": "Enhanced (html2text) User Prefix",
+              "tooltip": "Text inserted immediately before the user message when the chapter is refined as Enhanced (html2text) text. Whitespace and line breaks are preserved; leave blank to send nothing.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "Refine only this enhanced extraction markdown/plain text. Return only the refined markdown/plain text.\n\n",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "models",
+              "subtab": "Multipass & Refinement",
+              "section": "main.run",
+              "group": "Enhanced (html2text) Prompts",
+              "sort_rank": 25,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "refinement_failed_system_prompt",
               "label": "Refinement Failed System Prompt",
               "tooltip": "",
@@ -3003,7 +3047,7 @@
           "settings": [
             {
               "key": "glossary_name_check_autofix_level",
-              "label": "Auto-fix Strength",
+              "label": "Auto-fix strength",
               "tooltip": "Which findings Auto-fix replaces (and the review pre-checks). 1 Conservative: one close spelling of a character name. 2 Balanced: also the other entry types in scope. 3 Aggressive: every close spelling found, several per name and short names included.",
               "type": "int",
               "widget": "int",
@@ -3104,8 +3148,8 @@
             },
             {
               "key": "glossary_name_check_workers",
-              "label": "Chapters Checked at Once",
-              "tooltip": "How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary name review, up to this device's cores (they are shared out between the checks, at most 4 each). 0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4. The capitalization heuristic checks one chapter at a time.",
+              "label": "Chapters checked at once",
+              "tooltip": "How many chapters the named-entity model (NER) checks at the same time in the QA scan and in Check glossary names in existing output…, up to this device's cores (they are shared out between the checks, at most 4 each). 0 = Auto: the QA Scanner's Maximum parallel workers ÷ 4.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -3696,8 +3740,8 @@
             },
             {
               "key": "glossary_name_check",
-              "label": "Glossary Name Check After Translation (Experimental)",
-              "tooltip": "After each chapter, finds glossary names the model spelled differently (e.g. Walter Argent for Valter Argent).\nUses the Emergency Glossary Compliance entry types (works without that toggle) and its own minimum length.",
+              "label": "Glossary Name Check with NER After Translation (Experimental)",
+              "tooltip": "After each chapter, finds glossary names the model spelled differently (e.g. Walter Argent for Valter Argent).\nUses the Emergency Glossary Compliance entry types (works without that toggle) and its own minimum length.\nNames in the translation are found with a named-entity recognition model (NER, 104 MB). Turning this on installs what NER needs when it is missing; without NER no names are checked.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -3718,20 +3762,20 @@
             },
             {
               "key": "glossary_name_check_mode",
-              "label": "Glossary Name Check Mode",
-              "tooltip": "Auto-fix replaces one close spelling of a character name; Review first only logs what it finds.",
+              "label": "Glossary name check mode",
+              "tooltip": "Review first (default): nothing is changed. Findings are listed in the log and in glossary_name_check/report.html; fix them with Check glossary names in existing output… (Apply checked).\nAuto-fix: after each chapter, the close spellings Auto-fix strength allows are replaced automatically; anything less certain is only listed.",
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
-              "default": "auto",
+              "default": "review",
               "choices": [
                 [
-                  "auto",
-                  "Auto-fix"
+                  "review",
+                  "Review first (list findings; you fix them)"
                 ],
                 [
-                  "review",
-                  "Review first"
+                  "auto",
+                  "Auto-fix (replaces close spellings automatically, as Auto-fix strength allows)"
                 ]
               ],
               "min": null,
@@ -3771,7 +3815,7 @@
             },
             {
               "key": "glossary_name_check_min_chars",
-              "label": "Name Check Minimum Raw Entry Length",
+              "label": "Name check minimum raw entry length",
               "tooltip": "Glossary names shorter than this are not checked (default 2: a 1-character raw name such as 강 also occurs inside ordinary words; 0 = every length). Names under 3 characters are only reported, never fixed automatically, unless they differ just in spacing or hyphens.",
               "type": "int",
               "widget": "int",
@@ -3793,7 +3837,7 @@
             },
             {
               "key": "glossary_name_check_match_numbers",
-              "label": "Names Keep Their Numbers",
+              "label": "Names keep their numbers",
               "tooltip": "A spelling with another number, or none, is never taken for a glossary name ('Demon Kings' is not '72 Demon Kings'), and a name whose number is glued to the word before it ('the72 Demon Kings', a missing space) counts as found. Off: numbers are ignored when names are compared.",
               "type": "bool",
               "widget": "bool",
@@ -3815,7 +3859,7 @@
             },
             {
               "key": "glossary_name_check_plural_exclusion",
-              "label": "NER Plural Exclusion",
+              "label": "NER plural exclusion",
               "tooltip": "A glossary name in its plural (or singular) is the same name, word by word: 'Heroes of the Sword' for 'Hero of the Sword', 'Beastmen' for 'Beastman', 'Wolves' for 'Wolf'. Irregular and classical plurals come from a fixed list; the plural counts wherever it is in the chapter, tagged by NER or not. Not for the types 'Skip plural / tense exclusion for' lists (Character and Nicknames by default; 'Luca' is not 'Lucas'). English output only. Off: only an -s / -es / -ies at the end of the whole name counts.",
               "type": "bool",
               "widget": "bool",
@@ -3837,7 +3881,7 @@
             },
             {
               "key": "glossary_name_check_tense_exclusion",
-              "label": "NER Tense Exclusion (Not Recommended)",
+              "label": "NER tense exclusion (not recommended)",
               "tooltip": "Not recommended: a glossary name in another verb form is the same name ('Fallen Angel' / 'Falling Angel', and 'will' + verb inside a title). One word may differ, never into another glossary name, and not for the types 'Skip plural / tense exclusion for' lists. English output only. Two verb forms can be different names, so real drift could be hidden.",
               "type": "bool",
               "widget": "bool",
@@ -4185,7 +4229,7 @@
             },
             {
               "key": "glossary_name_check_inflection_skip_types",
-              "label": "Skip Plural / Tense Exclusion for",
+              "label": "Skip plural / tense exclusion for",
               "tooltip": "Entry types whose names never count in another plural or verb form: personal names, where 'Luca' is not 'Lucas'. Default Character and Nicknames (the gender types but titles); a custom entry type you add is not skipped until you tick it here.",
               "type": "list",
               "widget": "tags",
@@ -4304,28 +4348,6 @@
               "secret": false,
               "lock_rule": null,
               "visible_rule": "extraction:enhanced"
-            },
-            {
-              "key": "glossary_name_check_use_ner",
-              "label": "Use Named Entity Recognition Model (NER)",
-              "tooltip": "Finds the names in each translated chapter with an English named-entity model (person / place / organization; 104 MB, downloaded on first use). Off: a capitalization heuristic finds them.",
-              "type": "bool",
-              "widget": "bool",
-              "managed_by": "",
-              "default": true,
-              "choices": null,
-              "min": null,
-              "max": null,
-              "category": "extraction",
-              "subtab": "Engine & Filtering",
-              "section": "other.processing",
-              "group": "Processing Options",
-              "sort_rank": 100,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
             }
           ]
         },
@@ -5214,6 +5236,28 @@
               "subtab": "Images & Vision",
               "section": "other.image",
               "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "gtool_translate_plugin_code",
+              "label": "GTool: Translate Menu Text in Plugin Code",
+              "tooltip": "RPG Maker MV / MZ: also translate the menu and UI words written in the code of the game's plugins (js/plugins/*.js), such as Vocab.js.",
+              "type": "bool",
+              "widget": "bool",
+              "managed_by": "",
+              "default": true,
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "extraction",
+              "subtab": "Images & Vision",
+              "section": "other.image",
+              "group": "Image Translation & Vision API",
               "sort_rank": 100,
               "hidden": false,
               "readonly": "",
@@ -9418,8 +9462,8 @@
             },
             {
               "key": "qa_scanner_settings.check_glossary_names",
-              "label": "Check Glossary Names with NER (Experimental)",
-              "tooltip": "Flags chapters where a glossary name from the source chapter was translated with a\ndifferent spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\nNames are found with a named-entity recognition model (NER, 104 MB, downloaded on\nfirst use); \"Use Named Entity Recognition model (NER)\" below turns it off for a\ncapitalization heuristic (builds without ONNX Runtime always use the heuristic).\nThe settings below are the same as the name check's in Other Settings (a change in\neither shows in both). Flagged chapters count as QA failures like other issues.",
+              "label": "Check glossary names with NER (Experimental)",
+              "tooltip": "Flags chapters where a glossary name from the source chapter was translated with a different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\nNames are found with a named-entity recognition model (NER, 104 MB). Turning this on installs what NER needs when it is missing; without NER no names are checked.\nThe settings below are the same as the name check's in Other Settings (a change in either shows in both). Flagged chapters count as QA failures like other issues.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
