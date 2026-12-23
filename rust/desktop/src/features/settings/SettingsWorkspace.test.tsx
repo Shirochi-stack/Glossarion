@@ -261,6 +261,8 @@ describe("Settings workspace", () => {
       categories: [{ id: "extraction", title: "Extraction", icon: "settings", subtabs: [{ title: "Glossary", settings: [
         meta({ key: "glossary_name_check_min_chars", label: "Name check minimum raw entry length", type: "int", widget: "slider",
           unit: "characters", default: 2, min: 0, max: 10, category: "extraction", subtab: "Glossary" }),
+        meta({ key: "glossary_gender_noise_threshold", label: "Ignore Rare Gender Flips", type: "int", widget: "slider",
+          unit: "%", default: 10, min: 0, max: 100, category: "extraction", subtab: "Glossary" }),
       ] }] }],
     };
     const patch = vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null }));
@@ -284,5 +286,10 @@ describe("Settings workspace", () => {
     fireEvent.pointerUp(slider);
     await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
     expect(patch.mock.calls[0][0]).toMatchObject({ glossary_name_check_min_chars: 0 });
+    const flips = screen.getByRole("slider", { name: "Ignore Rare Gender Flips" }) as HTMLInputElement;
+    expect([flips.min, flips.max, flips.value]).toEqual(["0", "100", "10"]);
+    expect(screen.getByText("10%")).toBeTruthy();
+    fireEvent.change(flips, { target: { value: "0" } });
+    expect(screen.getByText("0%")).toBeTruthy();
   });
 });

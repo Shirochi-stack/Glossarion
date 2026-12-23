@@ -681,8 +681,8 @@ function NumberField({ meta, value, onChange, disabled }: {
   );
 }
 
-/** PySide6's "minimum length" slider (`glossary_min_chars_slider_row`): whole numbers with the value spelled out
- * beside it. The value is saved when the handle is let go, not at every step of a drag. */
+/** PySide6's "minimum length" slider (`glossary_min_chars_slider_row`) and its percentage slider ("Ignore rare
+ * gender flips"): whole numbers with the value spelled out beside it. The value is saved when the handle is let go, not at every step of a drag. */
 function SliderField({ meta, value, onChange, disabled }: {
   meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean;
 }) {
@@ -695,7 +695,7 @@ function SliderField({ meta, value, onChange, disabled }: {
   const commit = () => {
     if (current !== saved) onChange(current);
   };
-  const text = current === 0 ? "0 (no minimum)" : `${current} ${meta.unit ?? ""}`.trim();
+  const text = meta.unit === "%" ? `${current}%` : current === 0 ? "0 (no minimum)" : `${current} ${meta.unit ?? ""}`.trim();
   return (
     <span className="inline-flex items-center gap-3">
       <input
