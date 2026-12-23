@@ -253,4 +253,36 @@ describe("Settings workspace", () => {
     expect(rowOf("glossary_description_tracker_custom_types")!.getAttribute("aria-disabled")).toBeNull();
     expect(order().indexOf("glossary_description_tracker_max")).toBe(order().indexOf("glossary_description_tracker_custom_types") + 1);
   });
+
+  it("a minimum length setting is PySide6's slider: spelled out, saved once when let go", async () => {
+    const min: Taxonomy = {
+      total: 1,
+      hidden: [],
+      categories: [{ id: "extraction", title: "Extraction", icon: "settings", subtabs: [{ title: "Glossary", settings: [
+        meta({ key: "glossary_name_check_min_chars", label: "Name check minimum raw entry length", type: "int", widget: "slider",
+          unit: "characters", default: 2, min: 0, max: 10, category: "extraction", subtab: "Glossary" }),
+      ] }] }],
+    };
+    const patch = vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null }));
+    const api = {
+      taxonomy: async () => min,
+      config: async () => ({ config: {}, state: {}, path: "x" }),
+      backups: async () => ({ backups: [] }),
+      patch,
+    } as unknown as Api;
+    useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "" });
+    await useSettings.getState().init(api);
+    useSettings.getState().setCategory("extraction", "Glossary");
+    render(<AppShell />);
+    const slider = (await screen.findByRole("slider", { name: "Name check minimum raw entry length" })) as HTMLInputElement;
+    expect([slider.min, slider.max, slider.value]).toEqual(["0", "10", "2"]);
+    expect(screen.getByText("2 characters")).toBeTruthy();
+    fireEvent.change(slider, { target: { value: "5" } });
+    fireEvent.change(slider, { target: { value: "0" } });
+    expect(screen.getByText("0 (no minimum)")).toBeTruthy();
+    expect(useSettings.getState().config.glossary_name_check_min_chars).toBeUndefined();
+    fireEvent.pointerUp(slider);
+    await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
+    expect(patch.mock.calls[0][0]).toMatchObject({ glossary_name_check_min_chars: 0 });
+  });
 });
