@@ -15,6 +15,7 @@ use base64::Engine as _;
 use futures::StreamExt;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::{ChatMessage, CompletionRequest, ImageAttachment, ProviderRegistry};
 use image::{GrayImage, ImageEncoder, Luma, Rgb, RgbImage};
 use serde_json::Value;
@@ -949,14 +950,16 @@ async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -
     let max_tokens = s.output_token_limit(env.config);
     let language = s.target_language.as_str();
     let joined: String = texts.join("\n");
+    // the page's own glossary only, matched against OCR text (which drops most Korean spaces)
     let glossary_block = if env.config.get_bool_any(&["manga_no_glossary", "no_glossary"], false) {
         String::new()
     } else {
-        env.glossary
-            .format_glossary_prompt(env.book_id, &joined, None, 12_000, true)
-            .map(|g| g.prompt_block)
-            .unwrap_or_default()
+        let request =
+            GlossaryRequest { book_id: env.book_id, source_text: Some(&joined), ocr_source: true, book_only: true, ..Default::default() };
+        env.glossary.request_block(&request).map(|g| g.prompt_block).unwrap_or_default()
     };
+    let append_prompt = crate::tsettings::Settings::new(env.config).prompt("append_glossary_prompt", "");
+    let with_glossary = |system: String| crate::tsettings::with_glossary(&system, &glossary_block, &append_prompt);
     let main_prompt = glossarion_core::profiles::apply_split_marker_instruction(
         &glossarion_core::profiles::active_system_prompt(env.config),
         "",
@@ -967,7 +970,7 @@ async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -
             system.push_str("\n\n");
             system.push_str(&apply_language(&main_prompt, language));
         }
-        system.push_str(&glossary_block);
+        let system = with_glossary(system);
         let user = texts
             .iter()
             .enumerate()
@@ -986,8 +989,7 @@ async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -
         }
         return Ok(parsed.into_iter().map(|p| p.unwrap_or_default()).collect());
     }
-    let mut system = apply_language(&main_prompt, language);
-    system.push_str(&glossary_block);
+    let system = with_glossary(apply_language(&main_prompt, language));
     let mut out = Vec::with_capacity(texts.len());
     for (i, t) in texts.iter().enumerate() {
         if env.cancel.is_cancelled() {

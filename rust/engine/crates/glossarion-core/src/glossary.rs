@@ -95,12 +95,6 @@ pub enum UpsertOutcome {
     Skipped,
 }
 
-#[derive(Debug, Clone)]
-pub struct GlossaryMatchResult {
-    pub term: GlossaryTerm,
-    pub tier: u8,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct GlossaryInjection {
     pub prompt_block: String,
@@ -228,30 +222,6 @@ fn is_cjk_char(c: char) -> bool {
         0x1100..=0x11FF | // Hangul Jamo
         0x3130..=0x318F   // Hangul Compat
     )
-}
-
-fn is_ascii_word_term(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii())
-}
-
-fn contains_ascii_word(haystack_lc: &str, needle_lc: &str) -> bool {
-    if needle_lc.is_empty() {
-        return false;
-    }
-    let bytes = haystack_lc.as_bytes();
-    let nlen = needle_lc.len();
-    let mut start = 0;
-    while let Some(pos) = haystack_lc[start..].find(needle_lc) {
-        let abs = start + pos;
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-        let right_idx = abs + nlen;
-        let right_ok = right_idx >= bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
 }
 
 /// Normalized similarity in `[0.0, 1.0]` using Levenshtein edit distance on chars.
@@ -977,8 +947,6 @@ pub struct GlossaryRefinementProgress {
     pub updated_at: i64,
 }
 
-const NO_ALIASES: &[String] = &[];
-
 /// "Enable Automatic Backups Before Modifications" (`glossary_auto_backup`, default on): before an
 /// editor operation changes the book's glossary, write its entries to
 /// `Backups/glossary_<operation>_<YYYYMMDD_HHMMSS>.json` next to the book's `glossary.csv`, keeping
@@ -1038,7 +1006,10 @@ pub fn read_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
             .map(|v| v.into_iter().map(|(t, _)| t).collect())
             .unwrap_or_default(),
         _ => std::fs::read_to_string(path)
-            .map(|s| parse_extraction_response(&s).terms)
+            .map(|s| {
+                parse_token_efficient_file(&s, &crate::glossary_output::entry_types_from_value(None))
+                    .unwrap_or_else(|| parse_extraction_response(&s).terms)
+            })
             .unwrap_or_default(),
     };
     let terms: Vec<GlossaryTerm> = parsed
@@ -1062,161 +1033,17 @@ pub fn read_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
     terms
 }
 
-/// One chapter's text, prepared once for matching many glossary entries.
-struct Haystack {
-    text: String,
-    lower: String,
-    despaced: String,
-    cjk_counts: HashMap<char, usize>,
-}
-
-impl Haystack {
-    fn new(plain: &str) -> Self {
-        let mut cjk_counts = HashMap::new();
-        for c in plain.chars() {
-            if is_cjk_char(c) {
-                *cjk_counts.entry(c).or_insert(0) += 1;
-            }
-        }
-        Self {
-            text: plain.to_string(),
-            lower: plain.to_lowercase(),
-            despaced: despaced(plain),
-            cjk_counts,
-        }
-    }
-}
-
-/// The whole-term tiers: 5 exact, 4 casefolded, 3 without spaces (CJK), 2 without a name
-/// honorific.
-fn whole_term_tier(h: &Haystack, src: &str) -> Option<u8> {
-    let src = src.trim();
-    if src.is_empty() {
-        return None;
-    }
-    let src_lc = src.to_lowercase();
-    if is_ascii_word_term(src) {
-        if contains_ascii_word(&h.text, src) {
-            return Some(5);
-        }
-        return contains_ascii_word(&h.lower, &src_lc).then_some(4);
-    }
-    if h.text.contains(src) {
-        return Some(5);
-    }
-    if h.lower.contains(&src_lc) {
-        return Some(4);
-    }
-    let src_desp = despaced(src);
-    if src_desp.chars().count() >= 2 && h.despaced.contains(&src_desp) {
-        return Some(3);
-    }
-    let stripped = strip_honorifics(src);
-    let stripped_desp = despaced(&stripped);
-    if stripped != src && stripped_desp.chars().count() >= 2 && h.despaced.contains(&stripped_desp)
-    {
-        return Some(2);
-    }
-    None
-}
-
-fn part_present(h: &Haystack, part: &str) -> bool {
-    let lc = part.to_lowercase();
-    if is_ascii_word_term(part) {
-        contains_ascii_word(&h.lower, &lc)
-    } else {
-        h.text.contains(part) || h.lower.contains(&lc)
-    }
-}
-
-/// Precise Term Matching for one term: the tier it is present at, or None. `translated` is the
-/// entry's translation (None when `term` is itself the translation: then only the whole term
-/// counts). Entries in the whole-term scope must appear whole, except that one part of a
-/// gender-enabled entry's name may stand for it when it is a name (`NameIndex`). Out of scope, any
-/// part of two or more characters counts, and a single CJK character of a gender-enabled entry
-/// when it occurs at most three times in the chapter.
-#[allow(clippy::too_many_arguments)]
-fn tiered_match(
-    h: &Haystack,
-    term: &str,
-    aliases: &[String],
-    is_gender: bool,
-    entry_type: &str,
-    translated: Option<&str>,
-    scope: &crate::glossary_rules::StrictScope,
-    index: &crate::glossary_rules::NameIndex,
-    address_terms: &[&str],
-) -> Option<u8> {
-    let term = term.trim();
-    if term.is_empty() {
-        return None;
-    }
-    if let Some(t) = whole_term_tier(h, term) {
-        return Some(t);
-    }
-    // An alias is a whole alternative name of the entry.
-    if aliases
-        .iter()
-        .any(|a| !a.trim().is_empty() && whole_term_tier(h, a).is_some())
-    {
-        return Some(1);
-    }
-    let folded = term.to_lowercase();
-    let parts = crate::glossary_rules::name_parts(&folded);
-    if parts.len() < 2 {
-        return None;
-    }
-    if !scope.covers(entry_type, is_gender) {
-        for part in parts {
-            let n = part.chars().count();
-            if n >= 2 {
-                if part_present(h, part) {
-                    return Some(1);
-                }
-            } else if is_gender {
-                if let Some(c) = part.chars().next() {
-                    let hits = h.cjk_counts.get(&c).copied().unwrap_or(0);
-                    if is_cjk_char(c) && (1..=3).contains(&hits) {
-                        return Some(0);
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    if is_gender && translated.is_some() {
-        for part in parts {
-            if part.chars().count() >= 2
-                && part_present(h, part)
-                && index.is_name_part(part, address_terms)
-            {
-                return Some(1);
-            }
-        }
-    }
-    None
-}
-
-/// Up to 40 characters either side of the term's first occurrence ("Log Match Differences").
-fn shadow_context(plain: &str, term: &str) -> String {
-    let Some(pos) = plain.find(term) else {
-        return String::new();
-    };
-    let before: String = plain[..pos]
-        .chars()
-        .rev()
-        .take(40)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let after: String = plain[pos..].chars().take(term.chars().count() + 40).collect();
-    format!("{before}{after}").split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 impl GlossaryStore {
     pub fn new(db: Db) -> Self {
         Self { db, logs_dir: None }
+    }
+
+    pub(crate) fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub(crate) fn logs_dir(&self) -> Option<&Path> {
+        self.logs_dir.as_deref()
     }
 
     pub fn with_logs_dir(mut self, logs_dir: std::path::PathBuf) -> Self {
@@ -1692,416 +1519,6 @@ impl GlossaryStore {
             }
         }
         Ok((self.delete_many(&to_delete)?, folded))
-    }
-
-    /// 6-tier script-aware glossary matcher over plain text extracted from chapter HTML.
-    /// Layers book glossary over `"global"` glossary (book terms win on source collision)
-    /// and applies zero-match relaxation if strict tiers match nothing.
-    pub fn match_terms_for_text(
-        &self,
-        book_id: &str,
-        source_html_or_text: &str,
-        include_global: bool,
-    ) -> Result<(Vec<GlossaryMatchResult>, usize, bool)> {
-        let mut combined = self.list(book_id)?;
-        if include_global && book_id != "global" {
-            let existing: HashSet<String> = combined.iter().map(|t| despaced(&t.source)).collect();
-            for gt in self.list("global").unwrap_or_default() {
-                if !existing.contains(&despaced(&gt.source)) {
-                    combined.push(gt);
-                }
-            }
-        }
-        let total = combined.len();
-        if total == 0 {
-            return Ok((Vec::new(), 0, false));
-        }
-        let settings = crate::glossary_rules::CompressionSettings::from_config(&self.settings());
-        let (matches, relaxed) = self.select_terms(&combined, source_html_or_text, &settings);
-        Ok((matches, total, relaxed))
-    }
-
-    /// Which of `terms` are sent with this source text, by the compression settings
-    /// ("Compress Glossary Prompt", "Precise Term Matching" and its whole-term scope, "Consider
-    /// Translated Column", "Log Match Differences"), highest tier first.
-    pub fn select_terms(
-        &self,
-        terms: &[GlossaryTerm],
-        source_html_or_text: &str,
-        settings: &crate::glossary_rules::CompressionSettings,
-    ) -> (Vec<GlossaryMatchResult>, bool) {
-        use crate::glossary_rules::{MatchEngine, NameIndex, StrictScope};
-        let active: Vec<&GlossaryTerm> = terms
-            .iter()
-            .filter(|t| t.auto_inject && !t.source.trim().is_empty())
-            .collect();
-        if !settings.compress {
-            // Compression off: the whole glossary is sent.
-            let matches = active
-                .into_iter()
-                .map(|t| GlossaryMatchResult {
-                    term: t.clone(),
-                    tier: 5,
-                })
-                .collect();
-            return (matches, false);
-        }
-
-        let plain = strip_html_to_text(source_html_or_text);
-        let hay = Haystack::new(&plain);
-        let mut index = NameIndex::default();
-        if settings.scope != StrictScope::None {
-            for t in &active {
-                index.add(t.source.trim());
-            }
-        }
-        let address: Vec<&str> = HONORIFIC_SUFFIXES.to_vec();
-
-        let run = |scope: &StrictScope, shadow: bool| -> Vec<GlossaryMatchResult> {
-            let mut out = Vec::new();
-            let mut shadow_rows: Vec<serde_json::Value> = Vec::new();
-            for t in &active {
-                let is_gender = settings.types.is_gender_entry(&t.category, &t.gender);
-                let decide = |term: &str, translated: Option<&str>| -> Option<u8> {
-                    match settings.engine {
-                        MatchEngine::New => tiered_match(
-                            &hay,
-                            term,
-                            if translated.is_some() { t.aliases.as_slice() } else { NO_ALIASES },
-                            is_gender,
-                            &t.category,
-                            translated,
-                            scope,
-                            &index,
-                            &address,
-                        ),
-                        MatchEngine::Legacy | MatchEngine::Shadow => {
-                            crate::glossary_rules::legacy_text_contains_term(&plain, term, is_gender)
-                                .then_some(5)
-                        }
-                    }
-                };
-                let src = t.source.trim();
-                let tr = t.translation.trim();
-                let mut tier = decide(src, Some(tr));
-                let hit = tier.is_some();
-                if shadow && settings.engine == MatchEngine::Shadow {
-                    let new_tier = tiered_match(
-                        &hay, src, &t.aliases, is_gender, &t.category, Some(tr), scope, &index,
-                        &address,
-                    );
-                    if new_tier.is_some() != hit {
-                        shadow_rows.push(serde_json::json!({
-                            "ts": Utc::now().timestamp(),
-                            "entry_type": t.category,
-                            "raw_name": src,
-                            "translated_name": tr,
-                            "is_character": is_gender,
-                            "legacy": hit,
-                            "new": new_tier.is_some(),
-                            "new_tier": new_tier.map(|x| x as i64).unwrap_or(-1),
-                            "context": shadow_context(&plain, src),
-                        }));
-                    }
-                }
-                if tier.is_none() && settings.consider_translated && !tr.is_empty() && tr != src {
-                    tier = decide(tr, None);
-                }
-                if let Some(tier) = tier {
-                    out.push(GlossaryMatchResult {
-                        term: (*t).clone(),
-                        tier,
-                    });
-                }
-            }
-            if !shadow_rows.is_empty() {
-                let path = crate::glossary_rules::shadow_log_file(self.logs_dir.as_deref());
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                {
-                    use std::io::Write;
-                    for row in shadow_rows {
-                        let _ = writeln!(f, "{row}");
-                    }
-                }
-            }
-            out
-        };
-
-        let mut matches = run(&settings.scope, true);
-
-        // Zero-match relaxation (Precise Term Matching only): first a part of a multi-word entry
-        // counts again, then any casefolded substring.
-        let mut relaxed = false;
-        if matches.is_empty() && settings.engine == MatchEngine::New {
-            if settings.scope != StrictScope::None {
-                matches = run(&StrictScope::None, false);
-            }
-            if matches.is_empty() {
-                for t in &active {
-                    if hay.lower.contains(&t.source.trim().to_lowercase()) {
-                        matches.push(GlossaryMatchResult {
-                            term: (*t).clone(),
-                            tier: 0,
-                        });
-                    }
-                }
-            }
-            relaxed = !matches.is_empty();
-        }
-
-        // Sort highest tier first, then longest source first
-        matches.sort_by(|a, b| {
-            b.tier.cmp(&a.tier).then_with(|| {
-                b.term
-                    .source
-                    .chars()
-                    .count()
-                    .cmp(&a.term.source.chars().count())
-            })
-        });
-
-        (matches, relaxed)
-    }
-
-    /// The glossary extension's entries for this source text ("Add Additional Glossary" with
-    /// "Additional Glossary Path"), empty when it is off or the file cannot be read.
-    pub fn extension_matches(&self, book_id: &str, source_html: &str) -> Vec<GlossaryMatchResult> {
-        let cfg = self.settings();
-        if !cfg.get_bool_any(&["add_additional_glossary"], false) {
-            return Vec::new();
-        }
-        let Some(path) = cfg
-            .get_str("additional_glossary_path")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
-            return Vec::new();
-        };
-        let terms = load_extension_terms(Path::new(&path));
-        if terms.is_empty() {
-            return Vec::new();
-        }
-        let own: HashSet<String> = self
-            .list(book_id)
-            .unwrap_or_default()
-            .iter()
-            .map(|t| t.source.trim().to_lowercase())
-            .collect();
-        let terms: Vec<GlossaryTerm> = terms
-            .into_iter()
-            .filter(|t| !own.contains(&t.source.trim().to_lowercase()))
-            .collect();
-        let settings = crate::glossary_rules::CompressionSettings::from_config(&cfg);
-        self.select_terms(&terms, source_html, &settings).0
-    }
-
-    /// The unified glossary's entries that match this text (`unified_glossary.prompt_terms`).
-    pub fn unified_matches(&self, book_id: &str, source_html: &str) -> Vec<GlossaryMatchResult> {
-        let cfg = self.settings();
-        if !crate::unified_glossary::enabled(&cfg) {
-            return Vec::new();
-        }
-        let mut sent: HashSet<String> = self
-            .list(book_id)
-            .unwrap_or_default()
-            .iter()
-            .map(|t| t.source.trim().to_lowercase())
-            .collect();
-        if cfg.get_bool_any(&["add_additional_glossary"], false) {
-            if let Some(path) = cfg
-                .get_str("additional_glossary_path")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            {
-                sent.extend(
-                    load_extension_terms(Path::new(&path))
-                        .iter()
-                        .map(|t| t.source.trim().to_lowercase()),
-                );
-            }
-        }
-        let terms = crate::unified_glossary::prompt_terms(&cfg, self, book_id, &sent);
-        if terms.is_empty() {
-            return Vec::new();
-        }
-        let settings = crate::glossary_rules::CompressionSettings::from_config(&cfg);
-        self.select_terms(&terms, source_html, &settings).0
-    }
-
-    /// Legacy-compatible convenience wrapper returning matched terms.
-    pub fn terms_for_text(&self, book_id: &str, source_text: &str) -> Result<Vec<GlossaryTerm>> {
-        let (matched, _, _) = self.match_terms_for_text(book_id, source_text, true)?;
-        Ok(matched.into_iter().map(|m| m.term).collect())
-    }
-
-    /// Format matched glossary entries into a compact, category-grouped, token-budgeted prompt block.
-    /// When `exclude_applied_in_translated` is provided (Multipass Refinement), omits entries whose
-    /// `translation` already appears in the translated draft.
-    pub fn format_glossary_prompt(
-        &self,
-        book_id: &str,
-        source_html: &str,
-        exclude_applied_in_translated: Option<&str>,
-        max_chars_budget: usize,
-        include_global: bool,
-    ) -> Result<GlossaryInjection> {
-        self.format_glossary_prompt_with_genders(
-            book_id,
-            source_html,
-            exclude_applied_in_translated,
-            max_chars_budget,
-            include_global,
-            None,
-        )
-    }
-
-    /// [`Self::format_glossary_prompt`] with the Relations & Gender Tracker applied
-    /// (glossary_compressor `_gender_variant_allowed` / `_emitted_gender`): a gendered entry is
-    /// sent with the gender the tracker gives this chapter ("Ignore Rare Gender Flips" and "Bias"),
-    /// and of an Auto name's male / female rows only the chapter's own one is sent.
-    pub fn format_glossary_prompt_with_genders(
-        &self,
-        book_id: &str,
-        source_html: &str,
-        exclude_applied_in_translated: Option<&str>,
-        max_chars_budget: usize,
-        include_global: bool,
-        genders: Option<&crate::gender_tracking::GenderContext>,
-    ) -> Result<GlossaryInjection> {
-        let (mut matched, total_in_glossary, relaxed) =
-            self.match_terms_for_text(book_id, source_html, include_global)?;
-        // "Add Additional Glossary": the glossary extension is sent alongside, filtered by the
-        // same compression settings, without the raw names the book's glossary already has.
-        let ext = self.extension_matches(book_id, source_html);
-        matched.extend(ext);
-        // "Enable Unified Glossary": the cross-novel glossary is sent after the book's glossary and
-        // the extension, without the raw names those already carry.
-        matched.extend(self.unified_matches(book_id, source_html));
-        let matched_count = matched.len();
-        if matched.is_empty() {
-            return Ok(GlossaryInjection {
-                total_in_glossary,
-                relaxed,
-                ..Default::default()
-            });
-        }
-
-        let translated_lc =
-            exclude_applied_in_translated.map(|s| strip_html_to_text(s).to_lowercase());
-        let mut excluded_applied_count = 0usize;
-        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut injected_count = 0usize;
-        let mut used_chars = 0usize;
-        let budget = max_chars_budget.max(1000);
-
-        // The gender variants each raw name has among the matched rows (`_remember_available_gender`).
-        let mut available: HashMap<String, Vec<String>> = HashMap::new();
-        let gender_types = genders.map(|_| crate::glossary_output::custom_entry_types(&self.settings()));
-        if genders.is_some() {
-            for m in &matched {
-                let g = crate::gender_tracking::normalize_gender(&m.term.gender);
-                if crate::gender_tracking::is_unknown_gender(&g) {
-                    continue;
-                }
-                let list = available
-                    .entry(crate::gender_tracking::tracker_key(&m.term.source))
-                    .or_default();
-                if !list.contains(&g) {
-                    list.push(g);
-                }
-            }
-        }
-
-        for m in matched {
-            let t = m.term;
-            if let Some(ref tr_text) = translated_lc {
-                let tr_needle = t.translation.trim().to_lowercase();
-                if !tr_needle.is_empty() && tr_text.contains(&tr_needle) {
-                    excluded_applied_count += 1;
-                    continue;
-                }
-            }
-            let cat = if t.category.trim().is_empty() {
-                "General".to_string()
-            } else {
-                t.category.trim().to_string()
-            };
-            let mut gender_text = t.gender.trim().to_string();
-            if let (Some(ctx), Some(types)) = (genders, gender_types.as_ref()) {
-                let avail = available
-                    .get(&crate::gender_tracking::tracker_key(&t.source))
-                    .cloned()
-                    .unwrap_or_default();
-                if !ctx.variant_allowed(&t.source, &t.gender, &avail) {
-                    continue;
-                }
-                let is_gender_entry =
-                    crate::gender_tracking::type_has_gender(types, &t.category) || !gender_text.is_empty();
-                let emitted = ctx.emitted_gender(&t.source, &t.gender, &avail);
-                if is_gender_entry && ctx.excluded(&t.source) {
-                    // "Exclude Gender Column": the row is sent without a gender
-                    gender_text.clear();
-                } else if is_gender_entry && crate::gender_tracking::BINARY_GENDERS.contains(&emitted.as_str()) {
-                    gender_text = crate::gender_tracking::display_gender(&emitted);
-                }
-            }
-            let gender_tag = if gender_text.is_empty() {
-                String::new()
-            } else {
-                format!(" [{gender_text}]")
-            };
-            let note_tag = if t.note.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", t.note.trim())
-            };
-            let line = format!(
-                "* {} = {}{}{}",
-                t.source, t.translation, gender_tag, note_tag
-            );
-            if used_chars + line.len() + 2 > budget && injected_count > 0 {
-                break;
-            }
-            used_chars += line.len() + 2;
-            grouped.entry(cat).or_default().push(line);
-            injected_count += 1;
-        }
-
-        if injected_count == 0 {
-            return Ok(GlossaryInjection {
-                total_in_glossary,
-                matched_count,
-                excluded_applied_count,
-                injected_count: 0,
-                relaxed,
-                prompt_block: String::new(),
-            });
-        }
-
-        let mut prompt_block =
-            String::from("\n\nGlossary (use these exact translations strictly):\n");
-        for (cat, lines) in grouped {
-            prompt_block.push_str(&format!("=== {} ===\n", cat.to_uppercase()));
-            for l in lines {
-                prompt_block.push_str(&l);
-                prompt_block.push('\n');
-            }
-        }
-
-        Ok(GlossaryInjection {
-            prompt_block,
-            total_in_glossary,
-            matched_count,
-            excluded_applied_count,
-            injected_count,
-            relaxed,
-        })
     }
 
     /// Atomically mirror a book's SQLite glossary to `<output_folder>/glossary.csv` (and `glossary.json`
@@ -3000,54 +2417,109 @@ pub fn parse_glossary_file_items_typed(
     }
 }
 
-/// The entries of a token-efficient glossary file (`=== SECTION ===` headers with `* raw = translated`
-/// lines), each section read back as its entry type; None when the text is not one.
+/// Take the trailing `(power: x, rank: y)` groups of custom column values off a token-efficient
+/// line's text (`_pull_custom_tails`); a group naming no known column is part of the text.
+fn pull_custom_tails<'t>(text: &'t str, fields: &[String], extra: &mut BTreeMap<String, String>) -> &'t str {
+    let mut text = text.trim_end();
+    while let Some(inner) = text.strip_suffix(')') {
+        let Some(open) = inner.rfind(['(', ')']).filter(|i| inner[*i..].starts_with('(')) else {
+            break;
+        };
+        let before = inner[..open].trim_end();
+        if before.len() == open {
+            break;
+        }
+        // a comma starts the next column only when a `name:` follows it
+        let mut parts: Vec<String> = Vec::new();
+        for piece in inner[open + 1..].split(',') {
+            match parts.last_mut() {
+                Some(last) if !piece.contains(':') => {
+                    last.push(',');
+                    last.push_str(piece);
+                }
+                _ => parts.push(piece.to_string()),
+            }
+        }
+        let values: Vec<(String, String)> = parts
+            .iter()
+            .filter_map(|part| part.split_once(':'))
+            .filter_map(|(key, value)| {
+                let field = fields.iter().find(|f| f.trim().to_lowercase() == key.trim().to_lowercase())?;
+                Some((field.trim().to_string(), value.trim().to_string()))
+            })
+            .collect();
+        if values.is_empty() {
+            break;
+        }
+        extra.extend(values);
+        text = before;
+    }
+    text
+}
+
+/// The entries of a token-efficient glossary file (`_parse_token_efficient_glossary`): `=== SECTION
+/// ===` headers with `* raw = translated [gender]: description` lines, or the older
+/// `* translated (raw) [gender]: description` ones. Each section is read back as its entry type; None
+/// when the text is not such a file.
 fn parse_token_efficient_file(
     text: &str,
     types: &[crate::glossary_output::EntryTypeConfig],
 ) -> Option<Vec<NewGlossaryTerm>> {
-    let text = text.trim_start_matches('\u{FEFF}');
-    let has_section = text.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("===") && t.ends_with("===") && t.len() > 6
-    });
-    let has_bullet = text.lines().any(|l| l.trim_start().starts_with("* "));
-    if !has_section || !has_bullet {
+    const COLUMNS: &str = "glossary columns:";
+    let is_columns = |l: &str| l.to_lowercase().starts_with(COLUMNS);
+    let lines = || text.trim_start_matches('\u{FEFF}').lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines().next()?;
+    if !(is_columns(first) || first.starts_with("===") || first.starts_with("* ")) {
         return None;
     }
-    // "Glossary Columns: raw_name, translated_name, gender, description, power": the custom columns
-    // after gender, the ones in brackets on each line.
-    let mut fields: Vec<String> = vec!["description".into()];
-    if let Some(line) = text
-        .lines()
-        .map(str::trim)
-        .find(|l| l.to_ascii_lowercase().starts_with("glossary columns:"))
-    {
-        fields = line["glossary columns:".len()..]
-            .split(',')
-            .map(|c| c.trim().to_string())
-            .filter(|c| {
-                !c.is_empty()
-                    && !matches!(c.to_ascii_lowercase().as_str(), "raw_name" | "translated_name" | "gender")
-            })
-            .collect();
+    // the columns after the four standard ones, whose values stand in brackets on each line
+    let mut fields: Vec<String> = Vec::new();
+    let mut category = crate::glossary_output::type_for_section("terms", types);
+    let mut terms = Vec::new();
+    for line in lines() {
+        if is_columns(line) {
+            fields = line
+                .split_once(':')
+                .map(|(_, columns)| columns)
+                .unwrap_or("")
+                .split(',')
+                .map(|c| c.trim().to_string())
+                .filter(|c| {
+                    !c.is_empty()
+                        && !matches!(
+                            c.to_lowercase().as_str(),
+                            "raw_name" | "translated_name" | "gender" | "description"
+                        )
+                })
+                .collect();
+        } else if line.starts_with("===") && line.ends_with("===") && line.len() > 6 {
+            category = crate::glossary_output::type_for_section(line, types);
+        } else if line.starts_with("* ") {
+            let mut extra = BTreeMap::new();
+            let (head, description) = crate::glossary_compressor::split_token_entry(line);
+            let head = pull_custom_tails(head, &fields, &mut extra);
+            let (head, gender) = crate::glossary_compressor::split_gender(head);
+            let head = pull_custom_tails(head, &fields, &mut extra);
+            let (raw, translated) = crate::glossary_compressor::split_names(head);
+            let note = pull_custom_tails(description, &fields, &mut extra);
+            if raw.is_empty() || translated.is_empty() {
+                continue;
+            }
+            extra.retain(|_, value| !value.is_empty());
+            terms.push(NewGlossaryTerm {
+                source: raw.to_string(),
+                translation: translated.to_string(),
+                category: category.clone(),
+                gender: gender.to_string(),
+                aliases: Vec::new(),
+                note: note.trim().to_string(),
+                auto_inject: true,
+                extra,
+            });
+        }
     }
-    let parsed = parse_extraction_response_for(text, &fields);
-    if parsed.terms.is_empty() {
-        return None;
-    }
-    Some(
-        parsed
-            .terms
-            .into_iter()
-            .map(|mut t| {
-                t.category = crate::glossary_output::type_for_section(&t.category, types);
-                t
-            })
-            .collect(),
-    )
+    (!terms.is_empty()).then_some(terms)
 }
-
 /// The custom column values of a JSON glossary entry: its other text fields (and a Glossarion Rust
 /// `extra` object).
 fn json_entry_extra(item: &serde_json::Value) -> BTreeMap<String, String> {
@@ -3213,6 +2685,7 @@ fn is_likely_headerless_category(c0: &str, c1: &str, c2: &str, len: usize) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glossary_request::GlossaryRequest;
 
     #[test]
     fn parses_json_csv_unit_sep_and_bullet_glossary() {
@@ -3307,19 +2780,47 @@ mod tests {
         // Source text uses honorific-stripped name + 성좌
         let src = "<p>김독자는 성좌를 바라보았다.</p>";
         let inj = store
-            .format_glossary_prompt(
-                "b1",
-                src,
-                Some("<p>Kim Dokja looked at the star.</p>"),
-                8000,
-                false,
-            )
+            .request_block(&GlossaryRequest {
+                book_id: "b1",
+                source_text: Some(src),
+                translated_text: Some("<p>Kim Dokja looked at the star.</p>"),
+                ..Default::default()
+            })
             .unwrap();
         assert_eq!(inj.matched_count, 2);
         assert_eq!(inj.excluded_applied_count, 1); // Kim Dokja already present in translated draft
         assert_eq!(inj.injected_count, 1);
         assert!(inj.prompt_block.contains("Constellation"));
         assert!(!inj.prompt_block.contains("Kim Dokja"));
+    }
+
+    #[test]
+    fn both_token_efficient_line_formats_are_read_from_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("glossary.csv");
+        std::fs::write(
+            &path,
+            "Glossary Columns: translated_name, raw_name, gender, description, power\n\n=== CHARACTERS ===\n\
+             * Harin (하린) [female]: a swordswoman (retired)\n\
+             * 카렌 = Karen [Male] (power: ice, wind): a mage\n\
+             * no names here\n=== TERMS ===\n* Mage Tower (north wing) (마탑)\n* 성문 = City Gate: old (power: 3)\n",
+        )
+        .unwrap();
+        let rows: Vec<_> = parse_glossary_file_items(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| (t.source, t.translation, t.category, t.gender, t.note, t.extra.get("power").cloned().unwrap_or_default()))
+            .collect();
+        let row = |cells: [&str; 6]| cells.map(String::from).into();
+        assert_eq!(
+            rows,
+            vec![
+                row(["하린", "Harin", "character", "female", "a swordswoman (retired)", ""]),
+                row(["카렌", "Karen", "character", "Male", "a mage", "ice, wind"]),
+                row(["마탑", "Mage Tower (north wing)", "term", "", "", ""]),
+                row(["성문", "City Gate", "term", "", "old", "3"]),
+            ]
+        );
     }
 
     #[test]
@@ -3549,13 +3050,20 @@ mod tests {
         }
     }
 
+    fn request(store: &GlossaryStore, text: &str) -> String {
+        let req = GlossaryRequest { book_id: "b1", source_text: Some(text), ..Default::default() };
+        store.request_block(&req).unwrap().prompt_block
+    }
+
     fn matched_sources(store: &GlossaryStore, text: &str) -> Vec<String> {
-        let (m, _, _) = store.match_terms_for_text("b1", text, false).unwrap();
-        let mut v: Vec<String> = m.into_iter().map(|r| r.term.source).collect();
+        let mut v: Vec<String> = request(store, text)
+            .lines()
+            .filter(|l| l.starts_with("* "))
+            .map(|l| crate::glossary_compressor::parse_token_entry(l).raw)
+            .collect();
         v.sort();
         v
     }
-
     #[test]
     fn compress_glossary_prompt_off_sends_every_entry() {
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
@@ -3645,8 +3153,8 @@ mod tests {
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
         store.add("b1", &term("성좌", "Constellation", "term")).unwrap();
         let text = "<p>성좌와 마왕</p>";
-        let inj = store.format_glossary_prompt("b1", text, None, 8000, false).unwrap();
-        assert!(!inj.prompt_block.contains("Demon King"));
+        let block = request(&store, text);
+        assert!(!block.contains("Demon King"));
         set(
             &store,
             &[
@@ -3654,10 +3162,10 @@ mod tests {
                 ("additional_glossary_path", serde_json::json!(ext.to_string_lossy())),
             ],
         );
-        let inj = store.format_glossary_prompt("b1", text, None, 8000, false).unwrap();
-        assert!(inj.prompt_block.contains("Demon King"));
-        assert!(inj.prompt_block.contains("Constellation"));
-        assert!(!inj.prompt_block.contains("Star Lord"));
+        let block = request(&store, text);
+        assert!(block.contains("Demon King"));
+        assert!(block.contains("Constellation"));
+        assert!(!block.contains("Star Lord"));
     }
 
     #[test]

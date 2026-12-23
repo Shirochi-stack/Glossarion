@@ -15,6 +15,7 @@ pub mod glossary_matching;
 pub mod glossary_rules;
 pub mod glossary_output;
 pub mod glossary_prompt;
+pub mod glossary_request;
 pub mod glossary_translit;
 pub mod html_book;
 pub mod image_codec;

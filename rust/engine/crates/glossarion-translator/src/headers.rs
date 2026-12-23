@@ -14,7 +14,9 @@ use crate::events::EventBus;
 use anyhow::Result;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::epub::{extract_html_heading, is_generic_chapter_stem};
-use glossarion_core::glossary::GlossaryTerm;
+use glossarion_core::gender_tracking::GenderContext;
+use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::{ChatMessage, CompletionRequest, ProviderRegistry};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -727,49 +729,6 @@ pub fn apply_headers_to_html_dir(
     stats
 }
 
-/// Build a concise glossary reference snippet containing only terms whose source text appears
-/// in any of the chapter titles in `batch`.
-///
-/// The lead-in is the Glossary Append Prompt setting (the same text Glossarion puts in front of a glossary).
-fn build_batch_glossary_hint(
-    batch: &[(usize, String)],
-    glossary: &[GlossaryTerm],
-    lead_in: &str,
-) -> String {
-    if glossary.is_empty() {
-        return String::new();
-    }
-    let combined: String = batch
-        .iter()
-        .map(|(_, t)| t.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut lines = Vec::new();
-    let mut seen = HashSet::new();
-    for term in glossary {
-        let src = term.source.trim();
-        let tr = term.translation.trim();
-        if src.is_empty() || tr.is_empty() || !seen.insert(src) {
-            continue;
-        }
-        if combined.contains(src) {
-            lines.push(format!("- {src} => {tr}"));
-            if lines.len() >= 120 {
-                break;
-            }
-        }
-    }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\n{}\n{}",
-            lead_in.trim_end_matches('\n'),
-            lines.join("\n")
-        )
-    }
-}
-
 /// The titles of a request as PySide6 sends them (`json.dumps(batch, ensure_ascii=False, indent=2)`):
 /// in chapter order. A `serde_json::Map` sorts its keys as text, which put "10" and "100" before "2".
 fn header_batch_json(batch: &[(usize, String)]) -> String {
@@ -874,7 +833,7 @@ pub async fn translate_book_headers(
     book_id: &str,
     output_dir: &Path,
     spine: &[SpineHeaderInfo],
-    glossary: &[GlossaryTerm],
+    glossary: &GlossaryStore,
     model_spec: &str,
     force_retranslate: bool,
     update_html_files: bool,
@@ -1049,16 +1008,23 @@ pub async fn translate_book_headers(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let glossary_hint = build_batch_glossary_hint(
-                    &batch,
-                    glossary,
-                    &crate::tsettings::Settings::new(config).prompt("append_glossary_prompt", ""),
-                );
-                let user_msg = format!("{user_prompt_base}{glossary_hint}\n\n{}", header_batch_json(&batch));
+                let titles = header_batch_json(&batch);
+                let genders = batch.first().and_then(|(number, _)| {
+                    GenderContext::for_chapter(config, &output_dir.join("glossary.csv"), Some(*number as f64), "")
+                });
+                let request = GlossaryRequest {
+                    book_id,
+                    source_text: Some(&titles),
+                    genders: genders.as_ref(),
+                    ..Default::default()
+                };
+                let (system_prompt, _) =
+                    crate::tsettings::system_with_glossary(config, glossary, &system_prompt, &request);
+                let user_msg = format!("{user_prompt_base}\n\n{titles}");
 
                 let req = CompletionRequest {
                     model: model_spec.to_string(),
-                    system_prompt: system_prompt.clone(),
+                    system_prompt,
                     messages: vec![ChatMessage {
                         role: "user".into(),
                         content: user_msg,

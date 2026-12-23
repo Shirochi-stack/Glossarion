@@ -15,7 +15,9 @@ use chrono::Utc;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db};
 use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html};
+use glossarion_core::gender_tracking::GenderContext;
 use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_core::progress::{compute_budget_fingerprint, wrap_chunk_html, ProgressStore};
 use glossarion_providers::{
     ChatMessage, CompletionRequest, KeyContext, ProviderRegistry,
@@ -2449,64 +2451,22 @@ impl JobEngine {
                     return;
                 }
 
-                // Dynamic per-chapter glossary matching (re-reads SQLite LIVE so Single Pass Ch 1 terms feed Ch 2!)
-                let mut prompt = system_prompt.clone();
-                if !no_glossary {
-                    // The Relations & Gender Tracker's gender for this chapter ("Ignore Rare Gender
-                    // Flips", "Bias"), when the book has a tracker.
-                    let gender_ctx = glossarion_core::gender_tracking::GenderContext::for_chapter(
-                        &engine.config,
-                        &Path::new(&book_clone.output_folder).join("glossary.csv"),
-                        Some((ch.spine_index + 1) as f64),
-                        &ch.source_href,
-                    );
-                    if let Ok(inj) = engine.glossary.format_glossary_prompt_with_genders(
-                        &book_id,
-                        &raw_html,
-                        None,
-                        16_000,
-                        true,
-                        gender_ctx.as_ref(),
-                    ) {
-                        if ts.append_glossary && !inj.prompt_block.is_empty() {
-                            prompt.push_str(&crate::tsettings::apply_append_glossary_prompt(
-                                &inj.prompt_block,
-                                &ts.append_glossary_prompt,
-                            ));
-                        }
-                        if !ts.append_glossary {
-                            // Append Glossary is off: no glossary text of any kind is sent.
-                        } else if let Ok((matched, _, _)) =
-                            engine.glossary.match_terms_for_text(&book_id, &raw_html, true)
-                        {
-                            let terms_only: Vec<_> = matched.into_iter().map(|m| m.term).collect();
-                            let gr_block = crate::postprocess::build_gender_and_relations_context(
-                                &engine.config,
-                                &terms_only,
-                            );
-                            if !gr_block.is_empty() {
-                                prompt.push_str(&gr_block);
-                            }
-                        }
-                        let relax_hint = if inj.relaxed { " (relaxed fallback)" } else { "" };
-                        engine.bus.log_stage(
-                            &job_id,
-                            &book_id,
-                            "glossary",
-                            "info",
-                            "glossary_match",
-                            format!(
-                                "🔍 [{}] Glossary: {}/{} terms matched → {} injected ({} tok){relax_hint}",
-                                ch.title,
-                                inj.matched_count,
-                                inj.total_in_glossary,
-                                inj.injected_count,
-                                count_tokens(&inj.prompt_block)
-                            ),
-                            None,
-                        );
-                    }
-                } else {
+                // The Relations & Gender Tracker's gender for this chapter ("Ignore Rare Gender Flips",
+                // "Bias"), when the book has a tracker.
+                let gender_ctx = GenderContext::for_chapter(
+                    &engine.config,
+                    &Path::new(&book_clone.output_folder).join("glossary.csv"),
+                    Some((ch.spine_index + 1) as f64),
+                    &ch.source_href,
+                );
+                // With the Vision OCR source prepass the glossary is matched against the chapter's OCR text.
+                let ocr_source = crate::vision_prepass::read_ocr_chapter(
+                    &engine.config,
+                    Path::new(&book_clone.output_folder),
+                    ch.spine_index,
+                )
+                .map(|html| glossarion_core::glossary::strip_html_to_text(&html));
+                if no_glossary {
                     engine.bus.log_stage(
                         &job_id,
                         &book_id,
@@ -2567,7 +2527,6 @@ impl JobEngine {
                 let live_heading = extract_live_heading(&raw_html).unwrap_or_else(|| ch.title.clone());
                 let content_hash = compute_content_hash(&raw_html);
                 let src_tokens = count_tokens(&raw_html);
-                let sys_tokens = count_tokens(&prompt);
                 let send_html = chapter_filters.apply(&raw_html);
                 let (model_source, heading_origins) = extraction.source_for_model_with_headings(&send_html);
                 let mut chunks = extraction.split_chunks(&model_source, chunk_budget, ts.break_split_count);
@@ -2711,6 +2670,43 @@ impl JobEngine {
                         None => chunk,
                     };
                     let chunk_tok = count_tokens(&chunk);
+                    // The glossary this chunk needs, matched against the text that is sent. It is read
+                    // again each time, so the entries of the chapters before (Single Pass) are in it.
+                    let prompt = if no_glossary {
+                        system_prompt.clone()
+                    } else {
+                        let request = GlossaryRequest {
+                            book_id: &book_id,
+                            source_text: Some(ocr_source.as_deref().unwrap_or(&chunk)),
+                            genders: gender_ctx.as_ref(),
+                            ..Default::default()
+                        };
+                        let (prompt, inj) = crate::tsettings::system_with_glossary(
+                            &engine.config,
+                            &engine.glossary,
+                            &system_prompt,
+                            &request,
+                        );
+                        if ts.append_glossary {
+                            let relax_hint = if inj.relaxed { " (relaxed fallback)" } else { "" };
+                            engine.bus.log_stage(
+                                &job_id,
+                                &book_id,
+                                "glossary",
+                                "info",
+                                "glossary_match",
+                                format!(
+                                    "🔍 [{tag}] Glossary: {} entries, {} injected ({} tok){relax_hint}",
+                                    inj.total_in_glossary,
+                                    inj.injected_count,
+                                    count_tokens(&inj.prompt_block)
+                                ),
+                                None,
+                            );
+                        }
+                        prompt
+                    };
+                    let sys_tokens = count_tokens(&prompt);
                     let mut messages = prior_turns.clone();
                     let parts = crate::tsettings::build_chunk_prompt_parts(
                         &ts,
@@ -3849,9 +3845,18 @@ impl JobEngine {
                 thinking_budget: meta_thinking_budget,
                 ..Default::default()
             };
-            let send = |system: String, user: String, tag: &'static str| {
+            // The glossary, matched against the original text; no chapter, so the gender seen most often
+            let gender_ctx = GenderContext::for_book(&self.config, &Path::new(&book.output_folder).join("glossary.csv"));
+            let send = |system: String, user: String, source: String, tag: &'static str| {
                 let mut req = base_req.clone();
-                req.system_prompt = system;
+                let request = GlossaryRequest {
+                    book_id: &book.id,
+                    source_text: Some(&source),
+                    genders: gender_ctx.as_ref(),
+                    ..Default::default()
+                };
+                req.system_prompt =
+                    crate::tsettings::system_with_glossary(&self.config, &self.glossary, &system, &request).0;
                 req.messages = vec![ChatMessage { role: "user".into(), content: user }];
                 let rotators = &rotators;
                 let model_spec = &model_spec;
@@ -3886,7 +3891,7 @@ impl JobEngine {
             // 1. metadata_separate / parallel: the title on its own, with the book title prompts
             if title_needs_llm && !together {
                 let (system, user) = crate::metadata::title_request(&self.config, &target_lang, &book.title);
-                match send(system, user, "book_title").await {
+                match send(system, user, book.title.clone(), "book_title").await {
                     Ok((text, secs)) => {
                         elapsed += secs;
                         match crate::metadata::clean_title_response(&text) {
@@ -3906,7 +3911,7 @@ impl JobEngine {
                     }
                     let (system, user) =
                         crate::metadata::field_request(&self.config, &target_lang, "description", &json!(orig_desc));
-                    Some(send(system, user, "metadata description").await)
+                    Some(send(system, user, orig_desc.clone(), "metadata description").await)
                 };
                 let subj_fut = async {
                     if !subjects_need_llm {
@@ -3914,7 +3919,7 @@ impl JobEngine {
                     }
                     let (system, user) =
                         crate::metadata::field_request(&self.config, &target_lang, "subject", &json!(orig_subjects));
-                    Some(send(system, user, "metadata subject").await)
+                    Some(send(system, user, serde_json::to_string_pretty(&orig_subjects).unwrap_or_default(), "metadata subject").await)
                 };
                 let (desc_res, subj_res) = tokio::join!(desc_fut, subj_fut);
                 match desc_res {
@@ -3957,7 +3962,7 @@ impl JobEngine {
                     let (system_prompt, user_message) =
                         glossarion_core::profiles::metadata_batch_request(&self.config, &target_lang, &fields);
                     let title_in_batch = fields.contains_key("title");
-                    match send(system_prompt, user_message, "metadata").await {
+                    match send(system_prompt, user_message, serde_json::to_string_pretty(&fields).unwrap_or_default(), "metadata").await {
                         Ok((text, secs)) => {
                             elapsed += secs;
                             let raw = text.trim();
@@ -4796,10 +4801,6 @@ impl JobEngine {
         })
         .await?;
 
-        let mut glossary = self.glossary.list(&book.id).unwrap_or_default();
-        if glossary.is_empty() {
-            glossary = self.glossary.list("global").unwrap_or_default();
-        }
         let model_spec = self
             .config
             .get_str("model")
@@ -4820,7 +4821,7 @@ impl JobEngine {
             &book.id,
             Path::new(&book.output_folder),
             &spine,
-            &glossary,
+            &self.glossary,
             &model_spec,
             force_retranslate,
             // `update_html_headers`: off keeps the translated headers in translated_headers.txt only
@@ -6524,13 +6525,26 @@ impl JobEngine {
                         read_chapter_source(Path::new(&book.source_path), &ch.source_href)
                     {
                         if !glossarion_qa::split_paragraphs(&raw).is_empty() {
-                            let mut sys = sys_base.clone();
-                            if let Ok(inj) = engine
-                                .glossary
-                                .format_glossary_prompt(&book.id, &raw, None, 12_000, true)
-                            {
-                                sys.push_str(&inj.prompt_block);
-                            }
+                            // the book's glossary only, like PySide6's batch
+                            let genders = GenderContext::for_chapter(
+                                &engine.config,
+                                &Path::new(&book.output_folder).join("glossary.csv"),
+                                Some((ch.spine_index + 1) as f64),
+                                &ch.source_href,
+                            );
+                            let request = GlossaryRequest {
+                                book_id: &book.id,
+                                source_text: Some(&raw),
+                                genders: genders.as_ref(),
+                                book_only: true,
+                                ..Default::default()
+                            };
+                            let (sys, _) = crate::tsettings::system_with_glossary(
+                                &engine.config,
+                                &engine.glossary,
+                                &sys_base,
+                                &request,
+                            );
                             items.push(crate::batch::BatchItem {
                                 custom_id: ch.key.clone(),
                                 system_prompt: sys,
@@ -7293,8 +7307,8 @@ impl JobEngine {
                 let out_dir = rpg_rows::output_dir(&root);
                 std::fs::create_dir_all(&out_dir)?;
 
-                // Target language, prompt, temperature, token limits and glossary come from the same
-                // settings as the book translator.
+                // Target language, prompt, temperature and token limits come from the same settings as the
+                // book translator. PySide6 sends no glossary with a game.
                 let language = engine.config.get_str("output_language").unwrap_or_else(|| "English".into());
                 let base_prompt = glossarion_core::profiles::fill_translation_system_prompt(
                     &glossarion_core::profiles::active_system_prompt(&engine.config),
@@ -7306,8 +7320,6 @@ impl JobEngine {
                 // max(500, (limit - 200) / compression factor) tokens (factor 3.0 when not positive).
                 let max_out = crate::tsettings::max_output_tokens(&engine.config) as usize;
                 let budget = rpg_rows::chunk_budget(&engine.config);
-                let glossary_book = book.id.clone();
-                let use_glossary = !engine.config.get_bool_any(&["rpgmaker_no_glossary", "no_glossary"], false);
 
                 let mut failed_files = 0usize;
                 for (idx, file) in files.iter().enumerate() {
@@ -7370,21 +7382,9 @@ impl JobEngine {
                             continue;
                         }
                         rows.chunk(&row, "in_progress", &saved, &model_spec);
-                        let mut system = base_prompt.clone();
-                        if use_glossary {
-                            if let Ok(inj) = engine.glossary.format_glossary_prompt(
-                                &glossary_book,
-                                &chunk_texts.join("\n"),
-                                None,
-                                12_000,
-                                true,
-                            ) {
-                                system.push_str(&inj.prompt_block);
-                            }
-                        }
                         let req = CompletionRequest {
                             model: model_spec.clone(),
-                            system_prompt: system,
+                            system_prompt: base_prompt.clone(),
                             messages: vec![ChatMessage {
                                 role: "user".into(),
                                 content: chunk.prompt.clone(),

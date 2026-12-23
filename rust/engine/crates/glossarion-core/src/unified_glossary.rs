@@ -161,8 +161,9 @@ pub fn detect_entries_language(terms: &[GlossaryTerm]) -> String {
     detect_text_language(&names.join(" "))
 }
 
-/// `resolve_source_language`: "all" when combining, the configured language, else detected.
-pub fn resolve_source_language(cfg: &ConfigStore, entries: &[GlossaryTerm]) -> String {
+/// `resolve_source_language`: "all" when combining, the configured language, the language detected
+/// for the book, the script of its entries, else "other".
+pub fn resolve_source_language(cfg: &ConfigStore, store: &GlossaryStore, book_id: &str, entries: &[GlossaryTerm]) -> String {
     if combine_all_enabled(cfg) {
         return "all".into();
     }
@@ -170,12 +171,40 @@ pub fn resolve_source_language(cfg: &ConfigStore, entries: &[GlossaryTerm]) -> S
     if configured != "auto" {
         return configured;
     }
-    detect_entries_language(entries)
+    book_language(store, book_id).unwrap_or_else(|| detect_entries_language(entries))
 }
 
-/// The book's folder key: resolved from its entries and remembered for its requests.
-pub fn book_key(cfg: &ConfigStore, book_id: &str, entries: &[GlossaryTerm]) -> String {
-    let key = folder_key(&resolve_source_language(cfg, entries), &target_language(cfg));
+/// The book's own language: `detected_language` of its metadata.json (PySide6 writes it when it
+/// extracts the chapters), else the script of its first ten chapters.
+fn book_language(store: &GlossaryStore, book_id: &str) -> Option<String> {
+    let book = store.db().get_book(book_id).ok().flatten()?;
+    let meta = std::fs::read_to_string(Path::new(&book.output_folder).join("metadata.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let detected = ["detected_language", "source_language"]
+        .iter()
+        .filter_map(|k| meta.as_ref()?.get(k)?.as_str())
+        .find_map(normalize_language);
+    if detected.is_some() {
+        return detected;
+    }
+    let (_, chapters) = crate::progress::ProgressStore::new(store.db().clone()).list_chapters(book_id).ok()?;
+    let mut sample = String::new();
+    for chapter in chapters.iter().take(10) {
+        let href = Path::new(&chapter.source_href);
+        let html = if href.is_file() {
+            std::fs::read_to_string(href).unwrap_or_default()
+        } else {
+            crate::epub::read_epub_chapter_html(Path::new(&book.source_path), &chapter.source_href).unwrap_or_default()
+        };
+        sample.extend(crate::glossary::strip_html_to_text(&html).trim().chars().take(5000));
+        sample.push('\n');
+    }
+    Some(detect_text_language(&sample)).filter(|l| l != "other")
+}
+/// The book's folder key: resolved once and remembered for its requests.
+pub fn book_key(cfg: &ConfigStore, store: &GlossaryStore, book_id: &str, entries: &[GlossaryTerm]) -> String {
+    let key = folder_key(&resolve_source_language(cfg, store, book_id, entries), &target_language(cfg));
     if let Ok(mut g) = RESOLVED_KEYS.lock() {
         g.get_or_insert_with(HashMap::new).insert(book_id.to_string(), key.clone());
     }
@@ -740,7 +769,7 @@ pub fn sync_phase(cfg: &ConfigStore, store: &GlossaryStore, book_id: &str, stage
     }
     let shared = gf::shared_glossary_dir(cfg)?;
     let entries = store.list(book_id).unwrap_or_default();
-    let key = book_key(cfg, book_id, &entries);
+    let key = book_key(cfg, store, book_id, &entries);
     let result = if stage == "start" && generate_enabled(cfg) {
         rebuild(cfg, store, &shared, Some(&key), Some(book_id), false, log)
     } else {
@@ -760,24 +789,17 @@ pub fn prompt_glossary_path(cfg: &ConfigStore, store: &GlossaryStore, book_id: &
     let shared = gf::shared_glossary_dir(cfg)?;
     let key = remembered_key(book_id).unwrap_or_else(|| {
         let entries = store.list(book_id).unwrap_or_default();
-        folder_key(&resolve_source_language(cfg, &entries), &target_language(cfg))
+        book_key(cfg, store, book_id, &entries)
     });
     let csv = unified_paths(&shared, &key).2;
     (csv.is_file() || csv.with_extension("json").is_file()).then_some(csv)
 }
 
-/// The unified entries a request may carry: not book-title / gendered rows (toggle) and none whose
-/// raw name the request already sends (`book_raw_names`).
-pub fn prompt_terms(cfg: &ConfigStore, store: &GlossaryStore, book_id: &str, already_sent: &HashSet<String>) -> Vec<GlossaryTerm> {
-    let Some(path) = prompt_glossary_path(cfg, store, book_id) else {
-        return Vec::new();
-    };
-    strip_non_shareable(cfg, load_unified(&path))
-        .into_iter()
-        .filter(|t| !already_sent.contains(&raw_key(&t.source)))
-        .collect()
+/// The unified glossary's text for a request, as the file has it (written out from its JSON when
+/// only that is there).
+pub fn prompt_glossary_text(path: &Path, export: &crate::glossary_output::ExportOptions) -> Option<String> {
+    crate::py_text::read_text(path).or_else(|| export.render(&load_unified(path)).ok())
 }
-
 /// For the settings page: the folder, its entry count and the book count.
 pub fn status(cfg: &ConfigStore, store: &GlossaryStore) -> Value {
     let shared = gf::shared_glossary_dir(cfg);
@@ -824,6 +846,7 @@ pub fn to_new_term(t: &GlossaryTerm) -> NewGlossaryTerm {
 mod tests {
     use super::*;
     use crate::db::Db;
+    use crate::glossary_request::GlossaryRequest;
 
     fn term(src: &str, tr: &str, cat: &str, gender: &str) -> NewGlossaryTerm {
         NewGlossaryTerm {
@@ -897,10 +920,11 @@ mod tests {
         assert_eq!(terms.len(), 2);
         assert!(terms.iter().any(|t| t.translation == "Mage Tower"));
         // Requests leave out the raw names the book already sends.
-        let sent: HashSet<String> = ["검성".to_string()].into_iter().collect();
-        let extra = prompt_terms(&cfg, &store, "b2", &sent);
-        assert_eq!(extra.len(), 1);
-        assert_eq!(extra[0].source, "마탑");
+        store.add("b3", &term("검성", "Saint of the Sword", "term", "")).unwrap();
+        let req = GlossaryRequest { book_id: "b3", source_text: Some("검성이 마탑에 왔다."), ..Default::default() };
+        let block = store.request_block(&req).unwrap().prompt_block;
+        assert!(block.contains("* 검성 = Saint of the Sword") && !block.contains("Sword Saint"), "{block}");
+        assert!(block.contains("* 마탑 = Mage Tower"), "{block}");
     }
 
     #[test]
@@ -925,7 +949,7 @@ mod tests {
         let (_t, store, cfg) = setup(&[("enable_unified_glossary", json!(false))]);
         store.add("b1", &term("마탑", "Magic Tower", "term", "")).unwrap();
         assert!(sync_phase(&cfg, &store, "b1", "start", &mut |_| {}).is_none());
-        assert!(prompt_terms(&cfg, &store, "b1", &HashSet::new()).is_empty());
+        assert!(prompt_glossary_path(&cfg, &store, "b1").is_none());
     }
 
     #[test]

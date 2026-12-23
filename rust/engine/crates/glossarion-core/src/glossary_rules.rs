@@ -9,7 +9,7 @@
 
 use crate::config::ConfigStore;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 // ─── Entry types ────────────────────────────────────────────────────────────────────────────────
@@ -770,57 +770,6 @@ pub fn legacy_text_contains_term(text: &str, term: &str, is_character: bool) -> 
         }
     }
     false
-}
-
-/// The separately usable parts of a multi-part name (`name_parts`).
-pub fn name_parts(term: &str) -> Vec<&str> {
-    term.split(|c: char| {
-        c.is_whitespace() || matches!(c, '\u{30FB}' | '\u{00B7}' | '\u{2022}' | '\u{2027}' | '=')
-    })
-    .filter(|p| !p.is_empty())
-    .collect()
-}
-
-/// `GlossaryNameIndex`: may one part of a gender-enabled entry's name stand for the entry?
-#[derive(Debug, Default)]
-pub struct NameIndex {
-    own: HashSet<String>,
-    share: HashMap<String, usize>,
-}
-
-impl NameIndex {
-    pub const SHARED_LIMIT: usize = 3;
-
-    pub fn add(&mut self, raw: &str) {
-        let folded = raw.trim().to_lowercase();
-        if folded.is_empty() {
-            return;
-        }
-        let parts: HashSet<&str> = name_parts(&folded).into_iter().collect();
-        if parts.len() > 1 {
-            for p in &parts {
-                *self.share.entry(p.to_string()).or_insert(0) += 1;
-            }
-        }
-        self.own.insert(folded);
-    }
-
-    /// Not an entry of its own, no digits (ranks, numbers), not a form of address, and not shared
-    /// by `SHARED_LIMIT` or more entries.
-    pub fn is_name_part(&self, part: &str, address_terms: &[&str]) -> bool {
-        let p = part.trim().to_lowercase();
-        if p.is_empty() || self.own.contains(&p) {
-            return false;
-        }
-        if p.chars().any(|c| c.is_numeric()) {
-            return false;
-        }
-        let bare = p.trim_start_matches('-');
-        if address_terms.iter().any(|a| a.trim_start_matches('-') == bare) {
-            return false;
-        }
-        self.share.get(&p).copied().unwrap_or(0) < Self::SHARED_LIMIT
-    }
 }
 
 /// Where "Log Match Differences" writes: `<logs>/glossary_match_shadow/<run>.jsonl`.
