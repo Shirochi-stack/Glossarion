@@ -1214,7 +1214,7 @@ export function GlossaryWorkspace() {
             <RotateCcw size={12} /> Reset Glossary
           </button>
           <button
-            disabled={!data?.duplicates}
+            disabled={!data?.rows.length}
             onClick={() => void handleDeduplicate()}
             className="rounded-[7px] border border-hairline bg-card px-3 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
           >

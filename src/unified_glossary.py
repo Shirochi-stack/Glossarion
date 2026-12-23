@@ -679,6 +679,7 @@ def _incremental_merge(book, existing):
         index_by_raw.setdefault(raw, idx)
         index_by_key.setdefault(_raw_key(entry), idx)
 
+    chinese = extractor._raw_names_are_chinese(entry.get("raw_name") or "" for entry in existing + book)
     merged = list(existing)
     added = []
     replaced = 0
@@ -690,7 +691,7 @@ def _incremental_merge(book, existing):
             is_duplicate, _score, best_raw = extractor._find_best_duplicate_match(
                 cleaned, seen, threshold, use_rapidfuzz, entry,
                 _config=config, _partial_gender_only=partial_gender_only,
-                _config_no_partial=config_no_partial, _seen_lower_names=seen_lower,
+                _config_no_partial=config_no_partial, _seen_lower_names=seen_lower, _chinese=chinese,
             )
             if is_duplicate:
                 idx = index_by_raw.get(best_raw)

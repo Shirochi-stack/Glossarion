@@ -6,7 +6,7 @@ use crate::dispatch::{
 use crate::eta::EtaEstimator;
 use crate::events::EventBus;
 use crate::glossary_engine::{
-    build_single_pass_system_prompt, harvest_and_sync_glossary_recorded, run_auto_glossary_extraction,
+    build_single_pass_system_prompt, harvest_and_sync_glossary, run_auto_glossary_extraction,
     run_glossary_extraction, run_glossary_refinement, split_single_pass_response,
 };
 use crate::refinement::run_multipass_refinement;
@@ -2036,10 +2036,6 @@ impl JobEngine {
                 None => fp,
             }
         };
-        let fuzzy_threshold = self
-            .config
-            .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
-            .clamp(0.70, 1.0);
         let context_mode = ts.context_mode.clone();
         let (reasoning_effort, thinking_budget) =
             resolve_thinking_params(&self.config, &manifest.id);
@@ -2942,14 +2938,13 @@ impl JobEngine {
                                         format!("Single Pass glossary – {tag} dedup"),
                                     )
                                     .chunk(c_idx + 1, total_chunks);
-                                    harvest_and_sync_glossary_recorded(
+                                    harvest_and_sync_glossary(
                                         &engine.glossary,
                                         &engine.bus,
                                         &job_id,
                                         &book_clone,
                                         &tag,
                                         &gb,
-                                        fuzzy_threshold,
                                         &history,
                                     );
                                 }

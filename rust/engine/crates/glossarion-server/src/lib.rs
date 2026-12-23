@@ -3169,35 +3169,23 @@ async fn deduplicate_glossary(
     }
     // Remove Duplicates is a dedup pass of the diff history (the file as it was is recorded first)
     let gpath = glossary_file_path_for(&st, &book_id, out_dir.as_deref());
-    let pass_before = if glossary_history::is_enabled(&st.config) {
+    if glossary_history::is_enabled(&st.config) {
         let terms = st.glossary.list(&book_id).unwrap_or_default();
         let _ = glossary_history::catch_up(&gpath, &terms, &st.config, "outside");
-        Some(terms)
-    } else {
-        None
-    };
-    // the Description tracker keeps the descriptions of the rows Remove Duplicates drops (PySide6
-    // skip_duplicate_entries(glossary_path=...) -> _record_dedup_descriptions)
-    let description_tracker = glossarion_core::description_tracker::TrackerSettings::from_map(
-        &st.config.get_all().unwrap_or_default(),
-    )
-    .enabled;
-    let descriptions_before = match (&pass_before, description_tracker) {
-        (_, false) => None,
-        (Some(terms), true) => Some(terms.clone()),
-        (None, true) => Some(st.glossary.list(&book_id).unwrap_or_default()),
-    };
-    let (removed, folded) = st.glossary.deduplicate_logged(&book_id).unwrap_or_default();
-    if let Some(before) = &pass_before {
-        let after = st.glossary.list(&book_id).unwrap_or_default();
-        let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
-        let _ = glossary_history::record_dedup(&gpath, &info, before, &after, &st.config);
     }
-    if let Some(before) = &descriptions_before {
-        use glossarion_translator::glossary_engine::{record_replaced_descriptions, tracked_rows};
-        let after = st.glossary.list(&book_id).unwrap_or_default();
-        record_replaced_descriptions(&st.config, &gpath, &tracked_rows(before), &tracked_rows(&after), "dedup", None, &folded);
-    }
+    let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
+    let removed = match glossarion_translator::glossary_engine::merge_and_record(
+        &st.glossary,
+        &gpath,
+        &book_id,
+        &[],
+        Default::default(),
+        Some(&info),
+        None,
+    ) {
+        Ok(report) => report.removed,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     if let Some(ref dir) = out_dir {
         let _ = st.glossary.export_book_files(&book_id, dir);
     }

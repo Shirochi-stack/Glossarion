@@ -17,6 +17,7 @@
 //! each book's glossary in SQLite, so the books are the glossaries there.
 use crate::config::ConfigStore;
 use crate::glossary::{GlossaryStore, GlossaryTerm, NewGlossaryTerm};
+use crate::glossary_dedup::{deduplicate, match_existing, DedupSettings, Row};
 use crate::glossary_files as gf;
 use crate::glossary_history::{self, PassInfo};
 use anyhow::Result;
@@ -177,17 +178,24 @@ pub fn resolve_source_language(cfg: &ConfigStore, store: &GlossaryStore, book_id
 /// The book's own language: `detected_language` of its metadata.json (PySide6 writes it when it
 /// extracts the chapters), else the script of its first ten chapters.
 fn book_language(store: &GlossaryStore, book_id: &str) -> Option<String> {
+    metadata_language(store, book_id)
+        .or_else(|| Some(detect_text_language(&chapter_sample(store, book_id)?)).filter(|l| l != "other"))
+}
+
+fn metadata_language(store: &GlossaryStore, book_id: &str) -> Option<String> {
     let book = store.db().get_book(book_id).ok().flatten()?;
     let meta = std::fs::read_to_string(Path::new(&book.output_folder).join("metadata.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let detected = ["detected_language", "source_language"]
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())?;
+    ["detected_language", "source_language"]
         .iter()
-        .filter_map(|k| meta.as_ref()?.get(k)?.as_str())
-        .find_map(normalize_language);
-    if detected.is_some() {
-        return detected;
-    }
+        .filter_map(|k| meta.get(k)?.as_str())
+        .find_map(normalize_language)
+}
+
+/// The start of a book's first ten chapters.
+fn chapter_sample(store: &GlossaryStore, book_id: &str) -> Option<String> {
+    let book = store.db().get_book(book_id).ok().flatten()?;
     let (_, chapters) = crate::progress::ProgressStore::new(store.db().clone()).list_chapters(book_id).ok()?;
     let mut sample = String::new();
     for chapter in chapters.iter().take(10) {
@@ -200,8 +208,27 @@ fn book_language(store: &GlossaryStore, book_id: &str) -> Option<String> {
         sample.extend(crate::glossary::strip_html_to_text(&html).trim().chars().take(5000));
         sample.push('\n');
     }
-    Some(detect_text_language(&sample)).filter(|l| l != "other")
+    Some(sample)
 }
+
+/// `_is_cjk_source_detected` for a book ("Filter CJK script entries"): its metadata's language, else the
+/// script of its first chapters (read once per session). None when neither says anything.
+pub fn book_source_is_cjk(store: &GlossaryStore, book_id: &str) -> Option<bool> {
+    static BY_CHAPTERS: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+    if let Some(language) = metadata_language(store, book_id) {
+        return Some(matches!(language.as_str(), "chinese" | "japanese" | "korean"));
+    }
+    let mut known = BY_CHAPTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_with(HashMap::new);
+    if let Some(cjk) = known.get(book_id) {
+        return Some(*cjk);
+    }
+    let sample = chapter_sample(store, book_id).filter(|s| !s.trim().is_empty())?;
+    let cjk = crate::glossary_rules::sample_is_cjk(&sample, 50_000);
+    known.insert(book_id.to_string(), cjk);
+    Some(cjk)
+}
+
 /// The book's folder key: resolved once and remembered for its requests.
 pub fn book_key(cfg: &ConfigStore, store: &GlossaryStore, book_id: &str, entries: &[GlossaryTerm]) -> String {
     let key = folder_key(&resolve_source_language(cfg, store, book_id, entries), &target_language(cfg));
@@ -266,6 +293,7 @@ fn signature(cfg: &ConfigStore, key: &str) -> Value {
         "exclude_gender": exclude_gender_entries(cfg),
         "fuzzy_threshold": cfg.get_f64_any(&["glossary_fuzzy_threshold"], 0.90),
         "algorithm": cfg.get_str("glossary_duplicate_algorithm").unwrap_or_else(|| "auto".into()),
+        "dedupe_translations": "1",
         "legacy_csv": cfg.get_bool_any(&["glossary_use_legacy_csv"], false),
     })
 }
@@ -351,86 +379,49 @@ pub fn strip_non_shareable(cfg: &ConfigStore, terms: Vec<GlossaryTerm>) -> Vec<G
 // Deduplication
 // ---------------------------------------------------------------------------------------------
 
-struct Matcher {
-    dup: crate::glossary_rules::DuplicateConfig,
-    honorifics: bool,
+fn dedup_settings(cfg: &ConfigStore) -> DedupSettings {
+    DedupSettings { alias_aware: false, ..DedupSettings::from_config(cfg) }
 }
 
-impl Matcher {
-    fn new(cfg: &ConfigStore) -> Self {
-        let threshold = cfg.get_f64_any(&["glossary_fuzzy_threshold"], 0.90);
-        Self {
-            dup: crate::glossary_rules::DuplicateConfig::from_config(cfg, threshold),
-            honorifics: !cfg.get_bool_any(&["glossary_disable_honorifics_filter"], false),
-        }
-    }
-
-    fn clean(&self, s: &str) -> String {
-        if self.honorifics {
-            crate::glossary::strip_honorifics(s)
-        } else {
-            s.trim().to_string()
-        }
-    }
-
-    /// The index in `seen` this entry duplicates (exact raw name, else the best fuzzy match).
-    fn find(&self, term: &GlossaryTerm, seen: &[(String, String, usize)], by_key: &HashMap<String, usize>) -> Option<usize> {
-        if let Some(i) = by_key.get(&raw_key(&term.source)) {
-            return Some(*i);
-        }
-        let cleaned = self.clean(&term.source);
-        let mut best: Option<(f64, usize)> = None;
-        for (other, other_type, idx) in seen {
-            let score = self.dup.similarity_for_types(&cleaned, other, &term.category, other_type);
-            if score >= self.dup.threshold && best.is_none_or(|(b, _)| score > b) {
-                best = Some((score, *idx));
-            }
-        }
-        best.map(|(_, i)| i)
-    }
+/// The entries a deduplication left.
+fn deduped_terms(settings: &DedupSettings, entries: Vec<GlossaryTerm>) -> Vec<GlossaryTerm> {
+    let rows = deduplicate(settings, entries.iter().map(Row::from), None).rows;
+    rows.into_iter()
+        .map(|row| GlossaryTerm {
+            source: row.raw,
+            translation: row.translated,
+            category: row.kind,
+            gender: row.gender,
+            note: row.note,
+            extra: row.extra,
+            ..entries[row.origin].clone()
+        })
+        .collect()
 }
 
-/// `_full_dedupe`: keep the first of each duplicate group (the current book goes first).
+/// `_full_dedupe`: the glossary's deduplication without alias matching and without a gender tracker
+/// (the current book goes first).
 pub fn full_dedupe(cfg: &ConfigStore, entries: Vec<GlossaryTerm>) -> Vec<GlossaryTerm> {
-    let m = Matcher::new(cfg);
-    let mut out: Vec<GlossaryTerm> = Vec::new();
-    let mut seen: Vec<(String, String, usize)> = Vec::new();
-    let mut by_key: HashMap<String, usize> = HashMap::new();
-    for t in entries {
-        if m.find(&t, &seen, &by_key).is_some() {
-            continue;
-        }
-        let idx = out.len();
-        seen.push((m.clean(&t.source), t.category.clone(), idx));
-        by_key.entry(raw_key(&t.source)).or_insert(idx);
-        out.push(t);
-    }
-    out
+    deduped_terms(&dedup_settings(cfg), entries)
 }
 
 /// `_incremental_merge`: a book entry that matches a unified row replaces it, one that matches
 /// nothing is appended; the unified rows are not compared with one another again.
 pub fn incremental_merge(cfg: &ConfigStore, book: Vec<GlossaryTerm>, existing: Vec<GlossaryTerm>) -> Vec<GlossaryTerm> {
-    let book = full_dedupe(cfg, book);
+    let settings = dedup_settings(cfg);
+    let book = deduped_terms(&settings, book);
     if existing.is_empty() {
         return book;
     }
-    let m = Matcher::new(cfg);
-    let mut seen = Vec::with_capacity(existing.len());
-    let mut by_key = HashMap::new();
-    for (i, e) in existing.iter().enumerate() {
-        seen.push((m.clean(&e.source), e.category.clone(), i));
-        by_key.entry(raw_key(&e.source)).or_insert(i);
-    }
+    let rows = |terms: &[GlossaryTerm]| terms.iter().map(Row::from).collect::<Vec<_>>();
+    let places = match_existing(&settings, &rows(&book), &rows(&existing));
     let mut merged = existing;
-    let mut added = Vec::new();
-    for t in book {
-        match m.find(&t, &seen, &by_key) {
-            Some(i) => merged[i] = t,
-            None => added.push(t),
+    for (term, place) in book.into_iter().zip(places) {
+        match place {
+            Some(i) => merged[i] = term,
+            None => merged.push(term),
         }
     }
-    merged.extend(added);
     merged
 }
 

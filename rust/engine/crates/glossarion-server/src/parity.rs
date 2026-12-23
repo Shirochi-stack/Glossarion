@@ -1401,17 +1401,8 @@ async fn qa_allow_alias(
         if !aliases.iter().any(|a| a.eq_ignore_ascii_case(alias)) {
             aliases.push(alias.to_string());
         }
-        let updated = glossarion_core::glossary::NewGlossaryTerm {
-            source: existing.source.clone(),
-            translation: existing.translation.clone(),
-            category: existing.category.clone(),
-            gender: existing.gender.clone(),
-            note: existing.note.clone(),
-            aliases,
-            auto_inject: existing.auto_inject,
-            extra: existing.extra.clone(),
-        };
-        if let Err(e) = st.glossary.upsert_or_merge(&target_book, &updated, "", 1.0) {
+        let patch = Map::from_iter([("aliases".to_string(), json!(aliases))]);
+        if let Err(e) = st.glossary.update(existing.id, &patch) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         if target_book == book_id {

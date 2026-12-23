@@ -314,7 +314,7 @@ fn kana_kind(c: char) -> Kana {
 
 /// `_has_japanese_prose`: kana make up a real share (5%) of the kana and kanji. The middle dot is
 /// skipped: Chinese text uses it inside transliterated names.
-fn has_japanese_prose(text: &str) -> bool {
+pub(crate) fn has_japanese_prose(text: &str) -> bool {
     let (mut kana, mut han) = (0usize, 0usize);
     for c in text.chars().filter(|c| *c as u32 >= 0x3040) {
         if c != '\u{30FB}' && kana_kind(c) != Kana::No {

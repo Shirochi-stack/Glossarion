@@ -388,14 +388,20 @@ impl ExportOptions {
             .unwrap_or(false)
     }
 
-    /// The entries sorted as `save_glossary_csv` sorts them: by type order, then raw name.
-    fn sorted<'a>(&self, terms: &'a [GlossaryTerm]) -> Vec<&'a GlossaryTerm> {
+    /// Where an entry stands in the glossary file (`save_glossary_csv`): by type, then raw name. An
+    /// extraction run's own list has the book title first (`book_first`).
+    pub(crate) fn sort_key(&self, term: &GlossaryTerm, book_first: bool) -> (usize, String) {
+        let order = match term.category.trim() {
+            "book" if book_first => 0,
+            kind => self.type_order(kind) + 1,
+        };
+        (order, term.source.to_lowercase())
+    }
+
+    /// The entries in the glossary file's order.
+    pub fn sorted<'a>(&self, terms: &'a [GlossaryTerm]) -> Vec<&'a GlossaryTerm> {
         let mut out: Vec<&GlossaryTerm> = terms.iter().collect();
-        out.sort_by(|a, b| {
-            self.type_order(&a.category)
-                .cmp(&self.type_order(&b.category))
-                .then_with(|| a.source.to_lowercase().cmp(&b.source.to_lowercase()))
-        });
+        out.sort_by_cached_key(|t| self.sort_key(t, false));
         out
     }
 

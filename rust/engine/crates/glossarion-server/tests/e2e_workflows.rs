@@ -1993,3 +1993,118 @@ async fn an_rpg_maker_game_shows_its_files_and_chunks_in_the_progress_manager() 
     server_task.abort();
     mock_task.abort();
 }
+
+/// Runs "Extract Glossary" and then the refinement on a book of three chapters whose answers repeat names;
+/// returns the glossary's names after each and the deduplications the diff history has.
+async fn extract_and_refine(settings: Value) -> (Vec<Vec<[String; 3]>>, Vec<String>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|call, _idx| {
+        let row = |rows: &str| format!("type,raw_name,translated_name,gender\n{rows}\n");
+        let reply = if call.user_prompt.contains("第一城") {
+            row("character,岳临渊,Yue Linyuan,\nterm,青铜古镜,Bronze Mirror,")
+        } else if call.user_prompt.contains("第二城") {
+            row("character,岳临渊,Yue Linyuan,male")
+        } else if call.user_prompt.contains("第三城") {
+            row("term,古铜宝鉴,Bronze Mirror,\nterm,寒霜剑,Frost Sword,")
+        } else {
+            row("character,岳临渊,Yue Linyuan,male\ncharacter,岳临渊大侠,Yue Linyuan,male\nterm,青铜古镜,Old Mirror,\nterm,寒霜剑,Frost Sword,")
+        };
+        (StatusCode::OK, vec![], json_chat_reply(&reply), false)
+    });
+    let (mock_url, _calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-dedup".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone()).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+    let mut config = json!({
+        "model": "mockllm/test-1", "delay": 0, "api_key": "sk-dedup", "auto_glossary_mode": "balanced",
+        "enable_streaming": false, "multipass_mode": false, "glossary_diff_tracking": true, "glossary_request_merge_count": 1,
+    });
+    config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+    client.patch(format!("{base}/api/config")).bearer_auth(&token).json(&config).send().await.unwrap();
+
+    let body = "<p>岳临渊手持寒霜剑与青铜古镜,走进城门。古铜宝鉴在月光下闪着微光。</p>";
+    let chapters: Vec<String> = ["第一城", "第二城", "第三城"].iter().map(|c| format!("<p>{c}</p>{body}")).collect();
+    let epub = build_sample_epub(
+        tmp.path(),
+        "repeats.epub",
+        vec![("Ch1", &chapters[0]), ("Ch2", &chapters[1]), ("Ch3", &chapters[2])],
+    );
+    let import = json!({ "paths": [epub.to_string_lossy()] });
+    client.post(format!("{base}/api/library/import")).bearer_auth(&token).json(&import).send().await.unwrap();
+    let get = |path: &'static str| client.get(format!("{base}{path}")).bearer_auth(&token);
+    let library: Value = get("/api/library").send().await.unwrap().json().await.unwrap();
+    let folder = PathBuf::from(library["books"][0]["output_folder"].as_str().unwrap());
+    let book = library["books"][0]["id"].as_str().unwrap().to_string();
+
+    let mut names = Vec::new();
+    for params in [json!({"action": "extract"}), json!({"action": "refine", "enable_refinement": true})] {
+        let job = json!({ "kind": "glossary", "inputs": [epub.to_string_lossy()], "params": params });
+        let job: Value =
+            client.post(format!("{base}/api/jobs")).bearer_auth(&token).json(&job).send().await.unwrap().json().await.unwrap();
+        let ended = wait_for_job_state(&client, &base, &token, job["id"].as_str().unwrap(), &["done", "failed"]).await;
+        assert_eq!(ended["state"], "done");
+        let glossary: Value =
+            get("/api/glossary").query(&[("book", &book)]).send().await.unwrap().json().await.unwrap();
+        names.push(
+            glossary["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| ["source", "translation", "gender"].map(|k| r[k].as_str().unwrap_or("").to_string()))
+                .collect(),
+        );
+    }
+    let mut passes: Vec<_> = glossarion_core::glossary_history::versions(&folder.join("glossary.csv"))
+        .into_iter()
+        .filter(|v| v.kind == "dedup")
+        .collect();
+    passes.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.id.cmp(&b.id)));
+    let passes = passes.into_iter().map(|v| format!("{} {}->{}", v.context, v.entries_before.unwrap_or(0), v.entries)).collect();
+    server_task.abort();
+    mock_task.abort();
+    (names, passes)
+}
+
+/// PySide6 deduplicates the glossary after every batch (Minimal: once, at the end), and in the refinement
+/// every entry type and then the whole glossary.
+#[tokio::test]
+async fn repeated_names_are_deduplicated_where_pyside6_does_it() {
+    let extracted = [["岳临渊", "Yue Linyuan", "male"], ["青铜古镜", "Bronze Mirror", ""], ["寒霜剑", "Frost Sword", ""]];
+    // the parallel requests of one batch are stored as they arrive; both orders give these rows
+    let (names, passes) =
+        extract_and_refine(json!({"batch_translation": true, "batch_size": 2, "glossary_batch_size": 2})).await;
+    assert_eq!(names[0], extracted);
+    assert_eq!(names[1], [["岳临渊", "Yue Linyuan", "male"], ["青铜古镜", "Old Mirror", ""], ["寒霜剑", "Frost Sword", ""]]);
+    assert_eq!(
+        passes,
+        [
+            "Glossary extraction – batch 1/2 dedup (2 chapters, parallel requests) 3->2",
+            "Glossary extraction – batch 2/2 dedup (1 chapter, parallel requests) 4->3",
+            "Glossary refinement – character entries dedup (1 chunk(s) of 1 entries) 2->1",
+            "Glossary refinement – term entries dedup (1 chunk(s) of 2 entries) 2->2",
+            "Glossary refinement – final merge dedup (character, term) 3->3",
+        ]
+    );
+    let (names, passes) = extract_and_refine(json!({"batch_translation": false})).await;
+    assert_eq!(names[0], extracted);
+    assert_eq!(
+        passes[..3],
+        [
+            "Glossary extraction – chapter 1 dedup (sequential) 2->2",
+            "Glossary extraction – chapter 2 dedup (sequential) 3->2",
+            "Glossary extraction – chapter 3 dedup (sequential) 4->3",
+        ]
+    );
+    let (names, passes) = extract_and_refine(json!({"auto_glossary_mode": "minimal"})).await;
+    assert_eq!(names[0].len(), 2);
+    assert_eq!(
+        passes[..2],
+        [
+            "Glossary extraction – chunk 1/1 (2 entries, sequential requests) 0->2",
+            "Glossary extraction – dedup (single request) 2->2",
+        ]
+    );
+}

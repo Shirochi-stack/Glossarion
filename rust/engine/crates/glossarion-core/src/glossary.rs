@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GlossaryTerm {
     pub id: i64,
     pub book_id: String,
@@ -32,7 +32,7 @@ fn default_one() -> i64 {
 }
 
 /// A custom column map as stored (`extra_json`): blank values left out.
-fn extra_to_json(extra: &BTreeMap<String, String>) -> String {
+pub(crate) fn extra_to_json(extra: &BTreeMap<String, String>) -> String {
     let kept: BTreeMap<&str, &str> = extra
         .iter()
         .map(|(k, v)| (k.trim(), v.trim()))
@@ -45,20 +45,31 @@ fn extra_from_json(raw: &str) -> BTreeMap<String, String> {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
-/// The custom column values of an existing entry with the new entry's values filled in where the
-/// existing one has none (a merge keeps what is there, as for gender and description).
-fn merged_extra(existing: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut out = existing.clone();
-    for (k, v) in new {
-        if v.trim().is_empty() {
-            continue;
-        }
-        let slot = out.entry(k.clone()).or_default();
-        if slot.trim().is_empty() {
-            *slot = v.trim().to_string();
-        }
-    }
-    out
+/// Insert one row; returns its id.
+pub(crate) fn insert_term(c: &rusqlite::Connection, term: &GlossaryTerm) -> Result<i64> {
+    c.prepare_cached(
+        r#"
+        INSERT INTO glossary_terms (
+            book_id, source, translation, category, gender, aliases_json,
+            note, auto_inject, occurrences, first_chapter, updated_at, extra_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        "#,
+    )?
+    .execute(params![
+        term.book_id,
+        term.source,
+        term.translation,
+        term.category,
+        term.gender,
+        serde_json::to_string(&term.aliases)?,
+        term.note,
+        if term.auto_inject { 1 } else { 0 },
+        term.occurrences,
+        term.first_chapter,
+        Utc::now().timestamp(),
+        extra_to_json(&term.extra),
+    ])?;
+    Ok(c.last_insert_rowid())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -80,19 +91,27 @@ pub struct NewGlossaryTerm {
     pub extra: BTreeMap<String, String>,
 }
 
+impl From<&GlossaryTerm> for NewGlossaryTerm {
+    fn from(t: &GlossaryTerm) -> Self {
+        Self {
+            source: t.source.clone(),
+            translation: t.translation.clone(),
+            category: t.category.clone(),
+            gender: t.gender.clone(),
+            aliases: t.aliases.clone(),
+            note: t.note.clone(),
+            auto_inject: t.auto_inject,
+            extra: t.extra.clone(),
+        }
+    }
+}
+
 fn default_category() -> String {
     "Character".to_string()
 }
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpsertOutcome {
-    Added(i64),
-    Merged(i64),
-    Skipped,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -192,6 +211,8 @@ pub fn strip_html_to_text(html: &str) -> String {
         .replace("&#39;", "'")
 }
 
+/// Minimal's "Remove honorifics from extracted names" (the duplicate check has its own list:
+/// [`crate::glossary_dedup::remove_honorifics`]).
 pub fn strip_honorifics(s: &str) -> String {
     let mut cur = s.trim().to_string();
     for suf in HONORIFIC_SUFFIXES {
@@ -206,13 +227,6 @@ pub fn strip_honorifics(s: &str) -> String {
     cur
 }
 
-fn despaced(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '・' | '·' | '•' | '‧' | '\u{3000}'))
-        .collect::<String>()
-        .to_lowercase()
-}
-
 fn is_cjk_char(c: char) -> bool {
     matches!(c as u32,
         0x3040..=0x30FF | // Hiragana / Katakana
@@ -222,43 +236,6 @@ fn is_cjk_char(c: char) -> bool {
         0x1100..=0x11FF | // Hangul Jamo
         0x3130..=0x318F   // Hangul Compat
     )
-}
-
-/// Normalized similarity in `[0.0, 1.0]` using Levenshtein edit distance on chars.
-pub fn normalized_similarity(a: &str, b: &str) -> f64 {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
-    let n = b_chars.len();
-    if m == 0 && n == 0 {
-        return 1.0;
-    }
-    if m == 0 || n == 0 {
-        return 0.0;
-    }
-    if a_chars == b_chars {
-        return 1.0;
-    }
-    // Fast length-bound prune
-    let max_len = m.max(n);
-    if max_len > 64 {
-        return if a == b { 1.0 } else { 0.0 };
-    }
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
-    for i in 1..=m {
-        curr[0] = i;
-        for j in 1..=n {
-            let cost = if a_chars[i - 1] == b_chars[j - 1] {
-                0
-            } else {
-                1
-            };
-            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    1.0 - (prev[n] as f64 / max_len as f64)
 }
 
 fn strip_fences_and_thinking(raw: &str) -> String {
@@ -1129,181 +1106,21 @@ impl GlossaryStore {
         term: &NewGlossaryTerm,
         chapter_ref: &str,
     ) -> Result<i64> {
-        let now = Utc::now().timestamp();
-        let aliases_json = serde_json::to_string(&term.aliases)?;
-        self.db.with_conn(|c| {
-            c.execute(
-                r#"
-                INSERT INTO glossary_terms (
-                    book_id, source, translation, category, gender, aliases_json,
-                    note, auto_inject, occurrences, first_chapter, updated_at, extra_json
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)
-                "#,
-                params![
-                    book_id,
-                    term.source.trim(),
-                    term.translation.trim(),
-                    term.category.trim(),
-                    term.gender.trim(),
-                    aliases_json,
-                    term.note.trim(),
-                    if term.auto_inject { 1 } else { 0 },
-                    chapter_ref,
-                    now,
-                    extra_to_json(&term.extra),
-                ],
-            )?;
-            Ok(c.last_insert_rowid())
-        })
-    }
-
-    /// Fuzzy-aware upsert/merge matching Legacy's `skip_duplicate_entries`:
-    /// strips honorifics, checks exact + fuzzy similarity (`threshold`, default 0.90),
-    /// increments `occurrences`, and enriches missing `gender`/`note`/`aliases` on merge.
-    pub fn upsert_or_merge(
-        &self,
-        book_id: &str,
-        term: &NewGlossaryTerm,
-        chapter_ref: &str,
-        fuzzy_threshold: f64,
-    ) -> Result<UpsertOutcome> {
-        let src = term.source.trim();
-        let tr = term.translation.trim();
-        if src.is_empty() || tr.is_empty() {
-            return Ok(UpsertOutcome::Skipped);
-        }
-        let existing = self.list(book_id)?;
-        let cfg = self.settings();
-        let dedup = crate::glossary_rules::DedupSettings::from_config(&cfg);
-        let dup_cfg = crate::glossary_rules::DuplicateConfig::from_config(&cfg, fuzzy_threshold);
-        // "Disable honorifics filtering": names are compared with their honorifics.
-        let clean = |s: &str| -> String {
-            if dedup.disable_honorifics_filter {
-                s.trim().to_string()
-            } else {
-                strip_honorifics(s)
-            }
+        let row = GlossaryTerm {
+            id: 0,
+            book_id: book_id.into(),
+            source: term.source.trim().into(),
+            translation: term.translation.trim().into(),
+            category: term.category.trim().into(),
+            gender: term.gender.trim().into(),
+            aliases: term.aliases.clone(),
+            note: term.note.trim().into(),
+            auto_inject: term.auto_inject,
+            occurrences: 1,
+            first_chapter: chapter_ref.into(),
+            extra: term.extra.clone(),
         };
-        let clean_new = clean(src);
-        let norm_new = despaced(&clean_new);
-
-        let mut matched: Option<&GlossaryTerm> = None;
-        for ex in &existing {
-            if ex.source.trim().eq_ignore_ascii_case(src) {
-                matched = Some(ex);
-                break;
-            }
-            let norm_ex = despaced(&clean(&ex.source));
-            if !norm_new.is_empty() && norm_new == norm_ex {
-                matched = Some(ex);
-                break;
-            }
-        }
-
-        // Alias-aware name matching: a given name and the full name it is part of are kept as two
-        // entries (not merged as near-duplicates); the shorter one takes the matching part of the
-        // full name's translation.
-        let mut term = term.clone();
-        let mut alias_kept = false;
-        if matched.is_none() && dedup.alias_aware && dedup.alias_allowed(&term.category) {
-            let new_key = crate::glossary_rules::alias_raw_key(&clean_new);
-            for ex in &existing {
-                if !dedup.alias_allowed(&ex.category) {
-                    continue;
-                }
-                let ex_key = crate::glossary_rules::alias_raw_key(&clean(&ex.source));
-                let Some((new_is_short, pos)) =
-                    crate::glossary_rules::alias_relation(&new_key, &ex_key)
-                else {
-                    continue;
-                };
-                alias_kept = true;
-                if new_is_short {
-                    if let Some(t) = crate::glossary_rules::aligned_alias_translation(
-                        &term.translation,
-                        &ex.translation,
-                        pos,
-                    ) {
-                        term.translation = t;
-                    }
-                } else if let Some(t) = crate::glossary_rules::aligned_alias_translation(
-                    &ex.translation,
-                    &term.translation,
-                    pos,
-                ) {
-                    let mut patch = serde_json::Map::new();
-                    patch.insert("translation".into(), serde_json::Value::String(t));
-                    self.update(ex.id, &patch)?;
-                }
-                break;
-            }
-        }
-
-        // Near-duplicates by "Duplicate Detection Algorithm" (`glossary_duplicate_algorithm`).
-        if matched.is_none() && !alias_kept {
-            let cmp_new = clean_new.trim();
-            for ex in &existing {
-                let cmp_ex = clean(&ex.source);
-                if cmp_new.chars().count() >= 2
-                    && cmp_ex.trim().chars().count() >= 2
-                    && dup_cfg.similarity_for_types(cmp_new, cmp_ex.trim(), &term.category, &ex.category)
-                        >= dup_cfg.threshold
-                {
-                    matched = Some(ex);
-                    break;
-                }
-            }
-        }
-        let term = &term;
-
-        if let Some(ex) = matched {
-            let now = Utc::now().timestamp();
-            let mut merged_aliases = ex.aliases.clone();
-            if !ex.source.trim().eq_ignore_ascii_case(src)
-                && !merged_aliases.iter().any(|a| a.eq_ignore_ascii_case(src))
-            {
-                merged_aliases.push(src.to_string());
-            }
-            for a in &term.aliases {
-                if !a.trim().is_empty() && !merged_aliases.iter().any(|x| x.eq_ignore_ascii_case(a))
-                {
-                    merged_aliases.push(a.trim().to_string());
-                }
-            }
-            let new_gender = if ex.gender.trim().is_empty() && !term.gender.trim().is_empty() {
-                term.gender.trim().to_string()
-            } else {
-                ex.gender.clone()
-            };
-            let new_note = if ex.note.trim().is_empty() && !term.note.trim().is_empty() {
-                term.note.trim().to_string()
-            } else {
-                ex.note.clone()
-            };
-            let aliases_json = serde_json::to_string(&merged_aliases)?;
-            let extra_json = extra_to_json(&merged_extra(&ex.extra, &term.extra));
-            self.db.with_conn(|c| {
-                c.execute(
-                    r#"
-                    UPDATE glossary_terms
-                    SET occurrences = occurrences + 1,
-                        gender = ?1,
-                        note = ?2,
-                        aliases_json = ?3,
-                        updated_at = ?4,
-                        extra_json = ?6
-                    WHERE id = ?5
-                    "#,
-                    params![new_gender, new_note, aliases_json, now, ex.id, extra_json],
-                )?;
-                Ok(())
-            })?;
-            return Ok(UpsertOutcome::Merged(ex.id));
-        }
-
-        let id = self.add_with_chapter(book_id, term, chapter_ref)?;
-        Ok(UpsertOutcome::Added(id))
+        self.db.with_conn(|c| insert_term(c, &row))
     }
 
     pub fn replace_all(&self, book_id: &str, terms: &[NewGlossaryTerm]) -> Result<usize> {
@@ -1441,84 +1258,6 @@ impl GlossaryStore {
             }
             Ok(removed)
         })
-    }
-
-    pub fn count_duplicates(&self, book_id: &str) -> Result<usize> {
-        let all = self.list(book_id)?;
-        let mut seen = HashSet::new();
-        let mut dupes = 0usize;
-        for t in all {
-            let k = despaced(&strip_honorifics(&t.source));
-            if k.is_empty() || !seen.insert(k) {
-                dupes += 1;
-            }
-        }
-        Ok(dupes)
-    }
-
-    pub fn deduplicate(&self, book_id: &str) -> Result<usize> {
-        self.deduplicate_fuzzy(book_id, 0.90)
-    }
-
-    pub fn deduplicate_fuzzy(&self, book_id: &str, threshold: f64) -> Result<usize> {
-        self.deduplicate_fuzzy_logged(book_id, threshold).map(|(removed, _)| removed)
-    }
-
-    /// [`Self::deduplicate`] that also returns the `(kept, dropped)` raw names of each row it folded into an earlier
-    /// one (the Description tracker gives the dropped row's description to the kept row; PySide6 `dedup_log`).
-    pub fn deduplicate_logged(&self, book_id: &str) -> Result<(usize, Vec<(String, String)>)> {
-        self.deduplicate_fuzzy_logged(book_id, 0.90)
-    }
-
-    /// [`Self::deduplicate_fuzzy`] with the `(kept, dropped)` raw names ([`Self::deduplicate_logged`]).
-    pub fn deduplicate_fuzzy_logged(&self, book_id: &str, threshold: f64) -> Result<(usize, Vec<(String, String)>)> {
-        let all = self.list(book_id)?;
-        let mut folded: Vec<(String, String)> = Vec::new();
-        let cfg = self.settings();
-        let dedup = crate::glossary_rules::DedupSettings::from_config(&cfg);
-        let dup_cfg = crate::glossary_rules::DuplicateConfig::from_config(&cfg, threshold);
-        let mut kept: Vec<(String, String, GlossaryTerm)> = Vec::new();
-        let mut to_delete = Vec::new();
-        for t in all {
-            let cleaned = if dedup.disable_honorifics_filter {
-                t.source.trim().to_string()
-            } else {
-                strip_honorifics(&t.source)
-            };
-            let norm = despaced(&cleaned);
-            if norm.is_empty() {
-                to_delete.push(t.id);
-                continue;
-            }
-            let alias_key = crate::glossary_rules::alias_raw_key(&cleaned);
-            let dup = kept.iter().find(|(kn, kc, kt)| {
-                if kn == &norm {
-                    return true;
-                }
-                if dedup.alias_aware
-                    && dedup.alias_allowed(&t.category)
-                    && dedup.alias_allowed(&kt.category)
-                    && crate::glossary_rules::alias_relation(
-                        &alias_key,
-                        &crate::glossary_rules::alias_raw_key(kc),
-                    )
-                    .is_some()
-                {
-                    return false;
-                }
-                cleaned.trim().chars().count() >= 2
-                    && kc.trim().chars().count() >= 2
-                    && dup_cfg.similarity_for_types(kc.trim(), cleaned.trim(), &kt.category, &t.category)
-                        >= dup_cfg.threshold
-            });
-            if let Some((_, _, kt)) = dup {
-                folded.push((kt.source.clone(), t.source.clone()));
-                to_delete.push(t.id);
-            } else {
-                kept.push((norm, cleaned, t));
-            }
-        }
-        Ok((self.delete_many(&to_delete)?, folded))
     }
 
     /// Atomically mirror a book's SQLite glossary to `<output_folder>/glossary.csv` (and `glossary.json`
@@ -1966,226 +1705,26 @@ impl GlossaryStore {
         Ok((removed_terms, removed_progress))
     }
 
-    /// Fast single-transaction bulk upsert with O(1) exact + honorific-stripped deduplication.
-    /// Replaces O(N²) per-row table scans + per-row commits during CSV/JSON imports and copies.
-    /// Returns `(added_count, merged_count)`.
-    pub fn bulk_upsert_terms_detailed(
-        &self,
-        book_id: &str,
-        items: &[(NewGlossaryTerm, String)],
-    ) -> Result<(usize, usize)> {
-        if items.is_empty() {
-            return Ok((0, 0));
-        }
-
-        struct IndexedEntry {
-            id: i64,
-            source: String,
-            gender: String,
-            note: String,
-            aliases: Vec<String>,
-            extra: BTreeMap<String, String>,
-        }
-
-        let existing = self.list(book_id)?;
-        let mut entries: Vec<IndexedEntry> = Vec::with_capacity(existing.len() + items.len());
-        let mut exact_map: HashMap<String, usize> =
-            HashMap::with_capacity(existing.len() + items.len());
-        let mut norm_map: HashMap<String, usize> =
-            HashMap::with_capacity(existing.len() + items.len());
-
-        for ex in existing {
-            let idx = entries.len();
-            let exact_key = ex.source.trim().to_ascii_lowercase();
-            let norm_key = despaced(&strip_honorifics(ex.source.trim()));
-            if !exact_key.is_empty() {
-                exact_map.entry(exact_key).or_insert(idx);
-            }
-            if !norm_key.is_empty() {
-                norm_map.entry(norm_key).or_insert(idx);
-            }
-            entries.push(IndexedEntry {
-                id: ex.id,
-                source: ex.source,
-                gender: ex.gender,
-                note: ex.note,
-                aliases: ex.aliases,
-                extra: ex.extra,
-            });
-        }
-
-        let now = Utc::now().timestamp();
-        let mut added = 0usize;
-        let mut merged = 0usize;
-
-        self.db.with_conn(|c| {
-            let tx = c.unchecked_transaction()?;
-            {
-                let mut insert_stmt = tx.prepare(
-                    r#"
-                    INSERT INTO glossary_terms (
-                        book_id, source, translation, category, gender, aliases_json,
-                        note, auto_inject, occurrences, first_chapter, updated_at, extra_json
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)
-                    "#,
-                )?;
-                let mut update_stmt = tx.prepare(
-                    r#"
-                    UPDATE glossary_terms
-                    SET occurrences = occurrences + 1,
-                        gender = ?1,
-                        note = ?2,
-                        aliases_json = ?3,
-                        updated_at = ?4,
-                        extra_json = ?6
-                    WHERE id = ?5
-                    "#,
-                )?;
-
-                for (term, chapter_ref) in items {
-                    let src = term.source.trim();
-                    let tr = term.translation.trim();
-                    if src.is_empty() || tr.is_empty() {
-                        continue;
-                    }
-                    let exact_key = src.to_ascii_lowercase();
-                    let norm_key = despaced(&strip_honorifics(src));
-
-                    let match_idx = exact_map
-                        .get(&exact_key)
-                        .copied()
-                        .or_else(|| {
-                            if norm_key.is_empty() {
-                                None
-                            } else {
-                                norm_map.get(&norm_key).copied()
-                            }
-                        });
-
-                    if let Some(idx) = match_idx {
-                        let ex = &mut entries[idx];
-                        if !ex.source.trim().eq_ignore_ascii_case(src)
-                            && !ex.aliases.iter().any(|a| a.eq_ignore_ascii_case(src))
-                        {
-                            ex.aliases.push(src.to_string());
-                        }
-                        for a in &term.aliases {
-                            let at = a.trim();
-                            if !at.is_empty()
-                                && !ex.aliases.iter().any(|x| x.eq_ignore_ascii_case(at))
-                            {
-                                ex.aliases.push(at.to_string());
-                            }
-                        }
-                        if ex.gender.trim().is_empty() && !term.gender.trim().is_empty() {
-                            ex.gender = term.gender.trim().to_string();
-                        }
-                        if ex.note.trim().is_empty() && !term.note.trim().is_empty() {
-                            ex.note = term.note.trim().to_string();
-                        }
-                        ex.extra = merged_extra(&ex.extra, &term.extra);
-                        let aliases_json = serde_json::to_string(&ex.aliases)?;
-                        update_stmt.execute(params![
-                            ex.gender,
-                            ex.note,
-                            aliases_json,
-                            now,
-                            ex.id,
-                            extra_to_json(&ex.extra),
-                        ])?;
-                        merged += 1;
-                    } else {
-                        let cat = {
-                            let c_trim = term.category.trim();
-                            if c_trim.is_empty() {
-                                "Other"
-                            } else {
-                                c_trim
-                            }
-                        };
-                        let aliases_clean: Vec<String> = term
-                            .aliases
-                            .iter()
-                            .map(|a| a.trim())
-                            .filter(|a| !a.is_empty())
-                            .map(String::from)
-                            .collect();
-                        let aliases_json = serde_json::to_string(&aliases_clean)?;
-                        insert_stmt.execute(params![
-                            book_id,
-                            src,
-                            tr,
-                            cat,
-                            term.gender.trim(),
-                            aliases_json,
-                            term.note.trim(),
-                            if term.auto_inject { 1 } else { 0 },
-                            chapter_ref,
-                            now,
-                            extra_to_json(&term.extra),
-                        ])?;
-                        let id = tx.last_insert_rowid();
-                        let new_idx = entries.len();
-                        exact_map.entry(exact_key).or_insert(new_idx);
-                        if !norm_key.is_empty() {
-                            norm_map.entry(norm_key).or_insert(new_idx);
-                        }
-                        entries.push(IndexedEntry {
-                            id,
-                            source: src.to_string(),
-                            gender: term.gender.trim().to_string(),
-                            note: term.note.trim().to_string(),
-                            aliases: aliases_clean,
-                            extra: term.extra.clone(),
-                        });
-                        added += 1;
-                    }
-                }
-            }
-            tx.commit()?;
-            Ok(())
-        })?;
-
-        Ok((added, merged))
-    }
-
     /// Copy all terms from `from_book_id` into `to_book_id` (used when attaching global glossary to a book).
     pub fn copy_to_book(&self, from_book_id: &str, to_book_id: &str) -> Result<usize> {
         if from_book_id == to_book_id {
             return Ok(0);
         }
         let terms = self.list(from_book_id)?;
-        let items: Vec<(NewGlossaryTerm, String)> = terms
-            .into_iter()
-            .map(|t| {
-                (
-                    NewGlossaryTerm {
-                        source: t.source,
-                        translation: t.translation,
-                        category: t.category,
-                        gender: t.gender,
-                        aliases: t.aliases,
-                        note: t.note,
-                        auto_inject: t.auto_inject,
-                        extra: t.extra,
-                    },
-                    t.first_chapter,
-                )
-            })
-            .collect();
-        let (added, _) = self.bulk_upsert_terms_detailed(to_book_id, &items)?;
-        Ok(added)
+        let items: Vec<(NewGlossaryTerm, String)> =
+            terms.iter().map(|t| (NewGlossaryTerm::from(t), t.first_chapter.clone())).collect();
+        Ok(self.merge_terms(to_book_id, &items, &Default::default())?.added)
     }
 
     /// Import a legacy CSV or JSON glossary file into a book's glossary table.
     /// Reads CSV headers dynamically (supporting custom categories like `Epithet`, `Species`,
-    /// `Rank`, `Surname`, `Term`, etc.) and commits all entries in a single fast SQLite transaction.
+    /// `Rank`, `Surname`, `Term`, etc.); the entries are deduplicated with the book's
+    /// ([`Self::merge_terms`]). Returns how many entries the file gave.
     pub fn import_file(&self, book_id: &str, path: &Path) -> Result<usize> {
         let types = crate::glossary_output::custom_entry_types(&self.settings());
         let items = parse_glossary_file_items_typed(path, &types)?;
-        let (added, merged) = self.bulk_upsert_terms_detailed(book_id, &items)?;
-        Ok(added + merged)
+        let report = self.merge_terms(book_id, &items, &Default::default())?;
+        Ok(report.added + report.merged)
     }
 }
 
@@ -2840,7 +2379,9 @@ mod tests {
         csv_body.push_str("Surname,顾,Gu,,Surname of Gu Ran.\n");
         csv_body.push_str("Term,窥阴症,Voyeurism,,Psychological disorder.\n");
         for i in 0..1500 {
-            csv_body.push_str(&format!("Item,道具{i},Artifact {i},,Desc {i}\n"));
+            let name: String = [i / 100, i / 10 % 10, i % 10].iter().zip([0x4E00, 0x5200, 0x6200])
+                .flat_map(|(n, base)| std::iter::repeat_n(char::from_u32(base + *n as u32).unwrap(), 2)).collect();
+            csv_body.push_str(&format!("Item,{name},Artifact {i},,Desc {i}\n"));
         }
         std::fs::write(&csv_path, &csv_body).unwrap();
 
@@ -2941,14 +2482,14 @@ mod tests {
         let id = store.add("b", &term).unwrap();
         assert_eq!(store.list("b").unwrap()[0].extra.get("power").map(String::as_str), Some("Fire"));
 
-        // A merge keeps the stored value and fills the missing ones.
-        term.extra = BTreeMap::from([
-            ("power".to_string(), "Ice".to_string()),
-            ("rank".to_string(), "S".to_string()),
-        ]);
-        store.upsert_or_merge("b", &term, "", 0.9).unwrap();
+        // The richer row's columns stay.
+        term.extra = BTreeMap::from([("power".to_string(), "Ice".to_string())]);
+        store.merge_terms("b", &[(term.clone(), String::new())], &Default::default()).unwrap();
+        assert_eq!(store.list("b").unwrap()[0].extra.get("power").map(String::as_str), Some("Fire"));
+        term.extra.insert("rank".to_string(), "S".to_string());
+        store.merge_terms("b", &[(term.clone(), String::new())], &Default::default()).unwrap();
         let extra = store.list("b").unwrap()[0].extra.clone();
-        assert_eq!(extra.get("power").map(String::as_str), Some("Fire"));
+        assert_eq!(extra.get("power").map(String::as_str), Some("Ice"));
         assert_eq!(extra.get("rank").map(String::as_str), Some("S"));
 
         // The editor saves the whole map; blank values are dropped.
@@ -2989,9 +2530,9 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert_or_merge(
+            .merge_terms(
                 "b1",
-                &NewGlossaryTerm {
+                &[(NewGlossaryTerm {
                     source: "顾燃".into(),
                     translation: "Gu Ran".into(),
                     category: "Character".into(),
@@ -3000,9 +2541,8 @@ mod tests {
                     note: "Protagonist".into(),
                     auto_inject: true,
                     extra: Default::default(),
-                },
-                "Chapter 2",
-                0.95,
+                }, "Chapter 2".into())],
+                &Default::default(),
             )
             .unwrap();
 
@@ -3168,36 +2708,29 @@ mod tests {
         assert!(!block.contains("Star Lord"));
     }
 
+    /// How many of one new row a merge keeps.
+    fn added(store: &GlossaryStore, term: NewGlossaryTerm) -> usize {
+        store.merge_terms("b1", &[(term, "c1".into())], &Default::default()).unwrap().added
+    }
+
     #[test]
     fn duplicate_algorithm_honorifics_and_alias_aware_merging() {
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
         // Word order differs: only token-sort (auto / balanced) sees one name.
         set(&store, &[("glossary_duplicate_algorithm", serde_json::json!("basic"))]);
-        store.upsert_or_merge("b1", &term("Park Jisung", "Park Jisung", "character"), "c1", 0.9).unwrap();
-        let out = store
-            .upsert_or_merge("b1", &term("Jisung Park", "Jisung Park", "character"), "c1", 0.9)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Added(_)));
+        assert_eq!(added(&store, term("Park Jisung", "A", "character")), 1);
+        assert_eq!(added(&store, term("Jisung Park", "B", "character")), 1);
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
         set(&store, &[("glossary_duplicate_algorithm", serde_json::json!("balanced"))]);
-        store.upsert_or_merge("b1", &term("Park Jisung", "Park Jisung", "character"), "c1", 0.9).unwrap();
-        let out = store
-            .upsert_or_merge("b1", &term("Jisung Park", "Jisung Park", "character"), "c1", 0.9)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Merged(_)));
+        assert_eq!(added(&store, term("Park Jisung", "A", "character")), 1);
+        assert_eq!(added(&store, term("Jisung Park", "B", "character")), 0);
         // Honorifics: 유카리님 is 유카리 unless the filter is disabled.
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
         set(&store, &[("glossary_duplicate_algorithm", serde_json::json!("strict"))]);
-        store.upsert_or_merge("b1", &term("유카리", "Yukari", "character"), "c1", 0.9).unwrap();
-        let out = store
-            .upsert_or_merge("b1", &term("유카리님", "Lady Yukari", "character"), "c1", 0.9)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Merged(_)));
+        assert_eq!(added(&store, term("유카리", "Yukari", "character")), 1);
+        assert_eq!(added(&store, term("유카리님", "Yukari-nim", "character")), 0);
         set(&store, &[("glossary_disable_honorifics_filter", serde_json::json!(true))]);
-        let out = store
-            .upsert_or_merge("b1", &term("유카리씨", "Yukari-ssi", "character"), "c1", 0.9)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Added(_)));
+        assert_eq!(added(&store, term("유카리씨", "Yukari-ssi", "character")), 1);
 
         // Alias-aware: the given name is kept and takes the full name's romanization.
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
@@ -3205,21 +2738,16 @@ mod tests {
             &store,
             &[
                 ("glossary_duplicate_algorithm", serde_json::json!("aggressive")),
+                ("glossary_partial_ratio_weight", serde_json::json!(1.0)),
                 ("glossary_alias_aware_name_matching", serde_json::json!(true)),
             ],
         );
-        store.upsert_or_merge("b1", &term("김상현", "Kim Sang-hyun", "character"), "c1", 0.9).unwrap();
-        let out = store
-            .upsert_or_merge("b1", &term("상현", "Sanghyeon", "character"), "c1", 0.9)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Added(_)));
+        assert_eq!(added(&store, term("김상현", "Kim Sang-hyun", "character")), 1);
+        assert_eq!(added(&store, term("상현", "Sanghyeon", "character")), 1);
         let all = store.list("b1").unwrap();
         assert!(all.iter().any(|t| t.source == "상현" && t.translation == "Sang-hyun"));
         // Gender-only (default): a non-gendered type gets no alias treatment.
-        let out = store
-            .upsert_or_merge("b1", &term("김상", "Kim Sang", "term"), "c1", 0.9)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Merged(_)));
+        assert_eq!(added(&store, term("김상", "Kim Sang", "term")), 0);
     }
 
     #[test]
@@ -3227,9 +2755,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
         assert!(auto_backup_glossary_file(&store, "b1", tmp.path(), "before_clean").is_none());
-        store
-            .upsert_or_merge("b1", &term("린", "Lin", "character"), "c1", 0.9)
-            .unwrap();
+        store.add("b1", &term("린", "Lin", "character")).unwrap();
         let made = auto_backup_glossary_file(&store, "b1", tmp.path(), "before_clean").unwrap();
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&made).unwrap()).unwrap();
@@ -3306,24 +2832,13 @@ mod tests {
     #[test]
     fn partial_ratio_settings_drive_the_merge() {
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
-        store.add("b1", &g2_term("character", "Lin", "Lin", "")).unwrap();
+        store.add("b1", &g2_term("character", "Lin", "Lynn", "")).unwrap();
         // default weight 0.45: the substring score never reaches the 0.90 threshold
-        let out = store
-            .upsert_or_merge("b1", &g2_term("character", "Linfeng", "Linfeng", ""), "c1", 0.90)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Added(_)));
-
+        assert_eq!(added(&store, g2_term("character", "Linfeng", "Lin feng", "")), 1);
         g2_set(&store, "glossary_partial_ratio_weight", serde_json::json!(1.0));
-        let out = store
-            .upsert_or_merge("b1", &g2_term("character", "Linmei", "Linmei", ""), "c1", 0.90)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Merged(_)));
-
+        assert_eq!(added(&store, g2_term("character", "Linmei", "Lin mei", "")), 0);
         // gender-only: a term is not a gendered type, so the substring matcher stays off
         g2_set(&store, "glossary_partial_ratio_gender_only", serde_json::json!(true));
-        let out = store
-            .upsert_or_merge("b1", &g2_term("term", "Linhua", "Linhua", ""), "c1", 0.90)
-            .unwrap();
-        assert!(matches!(out, UpsertOutcome::Added(_)));
+        assert_eq!(added(&store, g2_term("term", "Linhua", "Lin hua", "")), 1);
     }
 }
