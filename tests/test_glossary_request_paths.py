@@ -120,7 +120,7 @@ def _drive(work, name):
     os.chdir(work)
     os.environ.update({key: str(value) for key, value in env.items()})
     os.environ.update({"input_path": str(book), "EPUB_PATH": str(book), "OUTPUT_DIRECTORY": str(work),
-                       "GLOSSARION_HTTP_LOG": "0", "SKIP_EPUB_BUILD": "1", "ENABLE_POST_TRANSLATION_SCAN": "0"})
+                       "GLOSSARION_HTTP_LOG": "0", "ENABLE_POST_TRANSLATION_SCAN": "0"})
     import TransateKRtoEN
 
     TransateKRtoEN.main(log_callback=lambda *a: None, stop_callback=lambda: False)
@@ -129,7 +129,9 @@ def _drive(work, name):
 
 
 def run(tmp_path, name):
-    env = dict(os.environ)
+    # only what a process needs to start: a setting another test left in os.environ is not this test's input
+    env = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "PATH", "PATHEXT", "COMSPEC", "WINDIR",
+                                                                "PYTHONPATH", "LD_LIBRARY_PATH", "TEMP", "TMP", "TMPDIR")}
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "OUTPUT_DIRECTORY", "GLOSSARION_LIBRARY_DIR",
                 "GLOSSARION_DATA_DIR"):
         env[key] = str(tmp_path)
