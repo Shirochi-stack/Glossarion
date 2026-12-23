@@ -668,14 +668,25 @@ async fn glossary_attach(
             }
             did = true;
         } else if !path_str_bg.is_empty() && Path::new(&path_str_bg).is_file() {
-            added = st_bg
-                .glossary
-                .import_file(&book_id_bg, Path::new(&path_str_bg))
-                .unwrap_or(0);
+            let file = Path::new(&path_str_bg);
             if let Some(ref dir) = out_dir_bg {
-                let _ = st_bg.glossary.export_book_files(&book_id_bg, dir);
-                // The book now holds this file: a run does not load it again until it changes.
-                glossarion_core::glossary_files::remember_loaded_glossary(dir, Path::new(&path_str_bg));
+                // The book's glossary is this file, as in a run (`apply_run_glossary`).
+                let types = glossarion_core::glossary_output::custom_entry_types(&st_bg.config);
+                let items = glossarion_core::glossary::parse_glossary_file_items_typed(file, &types);
+                let loaded = items.and_then(|items| {
+                    let terms: Vec<_> = items.into_iter().map(|(t, _)| t).collect();
+                    st_bg.glossary.load_book_file(&book_id_bg, file, &terms, dir)
+                });
+                match loaded {
+                    Ok(n) => {
+                        added = n;
+                        // A run does not load it again until it changes.
+                        glossarion_core::glossary_files::remember_loaded_glossary(dir, file);
+                    }
+                    Err(e) => tracing::warn!("could not load {}: {e}", file.display()),
+                }
+            } else {
+                added = st_bg.glossary.import_file(&book_id_bg, file).unwrap_or(0);
             }
             // "Load Glossary" for this input: `manual_glossary_map[source] = file` (PySide6
             // `_resolve_glossary_for_env`). `manual_glossary_path` is left alone: it applies to
@@ -1436,22 +1447,13 @@ async fn qa_allow_alias(
         if !aliases.iter().any(|a| a.eq_ignore_ascii_case(alias)) {
             aliases.push(alias.to_string());
         }
-        let updated = glossarion_core::glossary::NewGlossaryTerm {
-            source: existing.source.clone(),
-            translation: existing.translation.clone(),
-            category: existing.category.clone(),
-            gender: existing.gender.clone(),
-            note: existing.note.clone(),
-            aliases,
-            auto_inject: existing.auto_inject,
-            extra: existing.extra.clone(),
-        };
-        if let Err(e) = st.glossary.upsert_or_merge(&target_book, &updated, "", 1.0) {
+        let patch = Map::from_iter([("aliases".to_string(), json!(aliases))]);
+        if let Err(e) = st.glossary.update(existing.id, &patch) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         if target_book == book_id {
             if let Some(dir) = out_dir.as_deref() {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
         }
         crate::record_glossary_history(
@@ -2809,7 +2811,7 @@ async fn glossary_history_restore(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     crate::record_glossary_history(
         &st,

@@ -95,7 +95,7 @@ pub struct GlossaryPromptSettings {
     pub placeholder_texts: Map<String, Value>,
 }
 
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Bool(b) => *b,
         Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
@@ -153,6 +153,16 @@ pub fn string_list(value: Option<Value>) -> Vec<String> {
     }
 }
 
+/// `relations_tracking.field_name` for the setting's value.
+pub fn relations_field_name(setting: &str) -> String {
+    let value = setting.trim();
+    let rel = &spec().relations;
+    if value.is_empty() || rel.reserved_fields.iter().any(|r| *r == value.to_lowercase()) {
+        return rel.default_field.clone();
+    }
+    value.to_string()
+}
+
 impl GlossaryPromptSettings {
     /// The settings from `get(config key)`; a missing value reads as PySide6 reads a missing
     /// environment value (no custom fields, toggles off, English, the default entry types).
@@ -203,12 +213,7 @@ impl GlossaryPromptSettings {
     /// `relations_tracking.field_name`: the relations column's name ("relations" when empty or when it
     /// names a built-in glossary column).
     pub fn relations_field(&self) -> String {
-        let value = self.relations_field_setting.trim();
-        let rel = &spec().relations;
-        if value.is_empty() || rel.reserved_fields.iter().any(|r| *r == value.to_lowercase()) {
-            return rel.default_field.clone();
-        }
-        value.to_string()
+        relations_field_name(&self.relations_field_setting)
     }
 
     /// `is_relations_field`.

@@ -29,7 +29,6 @@ use futures::StreamExt;
 use glossarion_core::book_formats;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{language_book_parts, BookRecord, LANGUAGE_BOOK_MARK};
-use glossarion_core::glossary::NewGlossaryTerm;
 use glossarion_core::progress::ChapterProgress;
 use glossarion_providers::local_models::{SttStop, STT_BACKEND_KEY};
 use regex::Regex;
@@ -1402,22 +1401,6 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
     tokio::task::spawn_blocking(work).await.map_err(|e| anyhow!(e.to_string()))?
 }
 
-fn as_new_terms(terms: Vec<glossarion_core::glossary::GlossaryTerm>) -> Vec<NewGlossaryTerm> {
-    terms
-        .into_iter()
-        .map(|t| NewGlossaryTerm {
-            source: t.source,
-            translation: t.translation,
-            category: t.category,
-            gender: t.gender,
-            aliases: t.aliases,
-            note: t.note,
-            auto_inject: t.auto_inject,
-            extra: t.extra,
-        })
-        .collect()
-}
-
 /// The settings one language of a video is translated with: this language, plain text output, and from the second
 /// language on no names of its own (all languages share the glossary the first one, `first`, made).
 fn language_values(cfg: &ConfigStore, name: &str, first: &str) -> Map<String, Value> {
@@ -2004,11 +1987,8 @@ impl JobEngine {
         let first = at == 0;
         let base = format!("{tag}/{}.{tag}{}", stem_of(Path::new(&video.source_path)), extension_of(Path::new(&book.source_path)));
         let engine = self.for_language(languages, at);
-        let terms = as_new_terms(self.glossary.list(&video.id)?);
-        if !terms.is_empty() {
-            self.glossary.replace_all(&book.id, &terms)?;
-            let _ = self.glossary.export_book_files(&book.id, Path::new(&book.output_folder));
-        }
+        let (of_video, of_language) = ((&*video.id, folder.as_path()), (&*book.id, Path::new(&book.output_folder)));
+        self.glossary.copy_book(of_video, of_language)?;
         let mut options = PipelineOptions { auto_compile: Some(false), ..options.clone() };
         options.skip_glossary_extract |= !first;
         let mut result = engine.run_pipeline_for_book(job_id, &book.id, &options, cancel, soft_stop, answers).await;
@@ -2016,11 +1996,7 @@ impl JobEngine {
             let _ = self.progress.restore_in_progress_to_previous(&book.id);
         }
         if first {
-            let made = as_new_terms(self.glossary.list(&book.id)?);
-            if !made.is_empty() {
-                self.glossary.replace_all(&video.id, &made)?;
-                let _ = self.glossary.export_book_files(&video.id, &folder);
-            }
+            self.glossary.copy_book(of_language, of_video)?;
         }
         if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
             change_language(&folder, tag, json!({"status": "pending"}))?;

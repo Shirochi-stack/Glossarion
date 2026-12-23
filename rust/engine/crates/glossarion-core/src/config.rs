@@ -649,6 +649,7 @@ impl ConfigStore {
         };
         let mut expanded = expand_aliases(updates);
         let existing = self.get_all().unwrap_or_default();
+        expanded.extend(crate::relations_settings::dependent_updates(&existing, updates));
         if !updates.contains_key("custom_field_description_removed") {
             if let Some(new_fields) = updates.get("custom_glossary_fields") {
                 if let Some(flag) = description_removed_update(&existing, new_fields) {
@@ -806,6 +807,7 @@ impl ConfigStore {
             let (mut clean, encrypted_warnings) = (dec.settings, dec.skipped);
             // PySide6's one-time upgrades of old keys (legacy_structure, strict gender matching, XHTML PDF mode)
             crate::legacy_settings::upgrade_legacy_settings(&mut clean);
+            crate::relations_settings::apply_fresh_defaults(&mut clean);
             let count = clean.len();
             self.patch(&clean)?;
             return Ok((count, encrypted_warnings));

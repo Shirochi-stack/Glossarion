@@ -5,6 +5,7 @@ mod glossary_files_routes;
 mod interactive_images_routes;
 mod parity;
 mod payload_images;
+mod relations_layout_route;
 mod relations_view;
 mod runtime_deps;
 mod sdlxliff_review;
@@ -206,6 +207,10 @@ impl AppState {
                 }
             }
         }
+        // No config of any kind: the Relations Tracker toggles start on, as PySide6's fresh config has them.
+        if config.get_all().map(|m| m.is_empty()).unwrap_or(false) {
+            let _ = config.patch(&glossarion_core::relations_settings::fresh_settings());
+        }
         // Interactive Images, once: the saved planner / reference prompts get their new
         // {priority_characters} / "This sheet" lines and the profile prompt its outfits JSON
         // (PySide6 InteractiveImagesProfiles' one-time migration); a line removed later stays removed.
@@ -362,6 +367,7 @@ pub fn build_router(state: AppState) -> Router {
     // The Interactive Images editors (references, prompts, styles)
     let router = interactive_images_routes::attach(router);
     let router = video_routes::attach(router);
+    let router = relations_layout_route::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)
@@ -431,13 +437,21 @@ async fn patch_config(
         .cloned()
         .unwrap_or(body);
     match st.config.patch_with_backup(&updates) {
-        Ok((cfg, backup)) => Json(json!({
-            "applied": updates,
-            "state": {},
-            "backup": backup,
-            "config": cfg,
-        }))
-        .into_response(),
+        Ok((cfg, backup)) => {
+            // Saving one of these changes the others too (the Relations Tracker's column).
+            let mut applied = updates;
+            let linked = ["glossary_enable_relations_tracker", "glossary_relations_field_name", "custom_glossary_fields"];
+            if linked.iter().any(|k| applied.contains_key(*k)) {
+                applied.extend(linked.iter().filter_map(|k| Some((k.to_string(), cfg.get(*k)?.clone()))));
+            }
+            Json(json!({
+                "applied": applied,
+                "state": {},
+                "backup": backup,
+                "config": cfg,
+            }))
+            .into_response()
+        }
         Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
 }
@@ -2269,6 +2283,7 @@ async fn import_library(
             let import_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, usize)> {
                 let n = st_bg.glossary.import_file(&bid_bg, &path_bg)?;
                 if let Some(ref dir) = out_bg {
+                    glossarion_core::tracker_files::carry(&path_bg, &dir.join("glossary.csv"));
                     let _ = st_bg.glossary.export_book_files(&bid_bg, dir);
                 }
                 if n > 0 {
@@ -2909,7 +2924,7 @@ async fn add_glossary_entry(
     match st.glossary.add(&book_id, &body.entry) {
         Ok(id) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
             record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);
@@ -2965,19 +2980,21 @@ async fn patch_glossary_entry(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
-    let old_translation = st
+    let before = st
         .glossary
         .list(&book_id)
         .ok()
-        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id))
-        .map(|t| t.translation);
+        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id));
     match st.glossary.update(entry_id, &body.fields) {
         Ok(()) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                if let Some(before) = before.as_ref().filter(|_| body.fields.contains_key("gender")) {
+                    relations_view::gender_edited(&st, &book_id, dir, before);
+                }
+                let _ = st.glossary.save_edited_files(&book_id, dir);
                 // "Update output files on save": the changed translated name in the book's files too
                 let new_translation = body.fields.get("translation").and_then(|v| v.as_str());
-                if let (Some(old), Some(new)) = (old_translation, new_translation) {
+                if let (Some(old), Some(new)) = (before.map(|t| t.translation), new_translation) {
                     if glossarion_core::glossary_output::update_html_on_save(&st.config) {
                         let (files, repl) = glossarion_core::glossary_output::update_output_files(
                             dir,
@@ -3051,7 +3068,7 @@ async fn delete_glossary_entries(
             .glossary
             .clear_book_glossary(&book_id, out_dir.as_deref(), false);
     } else if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
     st.bus
@@ -3110,7 +3127,7 @@ async fn replace_glossary_entries(
     ) {
         Ok(replaced) => {
             if let Some(ref dir) = out_dir {
-                let _ = st.glossary.export_book_files(&book_id, dir);
+                let _ = st.glossary.save_edited_files(&book_id, dir);
             }
             if replaced > 0 {
                 record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
@@ -3161,6 +3178,10 @@ async fn reset_glossary(
     {
         Ok((removed_terms, removed_progress)) => {
             if !body.progress_only {
+                // the names it tracked go with it (PySide6's Delete Glossary)
+                if let Some(dir) = out_dir.as_deref() {
+                    glossarion_core::tracker_files::remove(&dir.join("glossary.csv"));
+                }
                 record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "reset");
             }
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);
@@ -3204,37 +3225,25 @@ async fn deduplicate_glossary(
     }
     // Remove Duplicates is a dedup pass of the diff history (the file as it was is recorded first)
     let gpath = glossary_file_path_for(&st, &book_id, out_dir.as_deref());
-    let pass_before = if glossary_history::is_enabled(&st.config) {
+    if glossary_history::is_enabled(&st.config) {
         let terms = st.glossary.list(&book_id).unwrap_or_default();
         let _ = glossary_history::catch_up(&gpath, &terms, &st.config, "outside");
-        Some(terms)
-    } else {
-        None
-    };
-    // the Description tracker keeps the descriptions of the rows Remove Duplicates drops (PySide6
-    // skip_duplicate_entries(glossary_path=...) -> _record_dedup_descriptions)
-    let description_tracker = glossarion_core::description_tracker::TrackerSettings::from_map(
-        &st.config.get_all().unwrap_or_default(),
-    )
-    .enabled;
-    let descriptions_before = match (&pass_before, description_tracker) {
-        (_, false) => None,
-        (Some(terms), true) => Some(terms.clone()),
-        (None, true) => Some(st.glossary.list(&book_id).unwrap_or_default()),
-    };
-    let (removed, folded) = st.glossary.deduplicate_logged(&book_id).unwrap_or_default();
-    if let Some(before) = &pass_before {
-        let after = st.glossary.list(&book_id).unwrap_or_default();
-        let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
-        let _ = glossary_history::record_dedup(&gpath, &info, before, &after, &st.config);
     }
-    if let Some(before) = &descriptions_before {
-        use glossarion_translator::glossary_engine::{record_replaced_descriptions, tracked_rows};
-        let after = st.glossary.list(&book_id).unwrap_or_default();
-        record_replaced_descriptions(&st.config, &gpath, &tracked_rows(before), &tracked_rows(&after), "dedup", None, &folded);
-    }
-    if let Some(ref dir) = out_dir {
-        let _ = st.glossary.export_book_files(&book_id, dir);
+    let info = glossary_history::PassInfo::dedup("dedup_editor", "Glossary Editor – Remove Duplicates");
+    let removed = match glossarion_translator::glossary_engine::merge_and_record(
+        &st.glossary,
+        &gpath,
+        &book_id,
+        &[],
+        Default::default(),
+        Some(&info),
+        None,
+    ) {
+        Ok(report) => report.removed,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Some(dir) = out_dir.as_ref().filter(|_| removed > 0) {
+        let _ = st.glossary.save_edited_files(&book_id, dir);
     }
     if removed > 0 {
         record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "deduplicate");

@@ -20,6 +20,7 @@ use base64::Engine as _;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::BookRecord;
 use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_core::progress::{ChapterProgress, ProgressStore};
 use glossarion_providers::{ChatMessage, CompletionRequest, ImageAttachment, KeyContext, ProviderRegistry};
 use serde_json::{json, Value};
@@ -255,27 +256,11 @@ pub fn system_prompt(cfg: &ConfigStore, glossary: &GlossaryStore, book_id: &str)
     } else {
         ""
     };
-    let mut system =
+    let system =
         glossarion_core::profiles::apply_split_marker_instruction(&glossarion_core::profiles::active_system_prompt(cfg), split);
-    let mode = glossarion_core::glossary_rules::auto_glossary_mode(cfg).unwrap_or_default();
-    if s.boolean("append_glossary", true) && !mode.trim().eq_ignore_ascii_case("no_glossary") {
-        let block = glossary
-            .format_glossary_prompt(book_id, "", None, 12_000, true)
-            .map(|g| g.prompt_block)
-            .unwrap_or_default();
-        let append_prompt = s.prompt_allow_blank("append_glossary_prompt", "");
-        let block = crate::tsettings::apply_append_glossary_prompt(&block, &append_prompt);
-        if !block.is_empty() {
-            if system.is_empty() {
-                system = block.trim_start_matches('\n').to_string();
-            } else {
-                system.push_str(&block);
-            }
-        }
-    }
-    system
+    let request = GlossaryRequest { book_id, book_only: true, ..Default::default() };
+    crate::tsettings::system_with_glossary(cfg, glossary, &system, &request).0
 }
-
 /// The picture title request: `(system, user)`. `book_title_system_prompt` (blank = the translation
 /// system prompt) and `book_title_prompt` with the name (blank = the name alone), `{target_lang}`
 /// filled with the output language.

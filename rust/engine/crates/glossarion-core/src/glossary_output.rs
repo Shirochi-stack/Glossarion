@@ -11,6 +11,7 @@
 //! - "Skip identical entries (translated = raw)" (`glossary_skip_identical_entries`).
 
 use crate::config::ConfigStore;
+use crate::gender_tracking::file_cells;
 use crate::glossary::GlossaryTerm;
 use serde_json::Value;
 
@@ -324,6 +325,15 @@ pub fn persisted_custom_fields(config: &ConfigStore) -> Vec<String> {
     crate::glossary_prompt::persisted_custom_fields(&settings)
 }
 
+/// Whether a glossary file's text is the CSV table (or JSON), not the token-efficient text.
+pub fn is_table(text: &str) -> bool {
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().trim_start_matches('\u{feff}');
+    !(first.is_empty()
+        || first.to_lowercase().starts_with("glossary columns:")
+        || first.starts_with("===")
+        || first.starts_with("* "))
+}
+
 /// `custom_glossary_fields`, the glossary's extra columns. PySide6 start-up (_init_config_state) seeds
 /// ['description'] while the list is empty, unless the user removed that column
 /// (`custom_field_description_removed`).
@@ -388,14 +398,20 @@ impl ExportOptions {
             .unwrap_or(false)
     }
 
-    /// The entries sorted as `save_glossary_csv` sorts them: by type order, then raw name.
-    fn sorted<'a>(&self, terms: &'a [GlossaryTerm]) -> Vec<&'a GlossaryTerm> {
+    /// Where an entry stands in the glossary file (`save_glossary_csv`): the book title, then by type and
+    /// raw name.
+    pub(crate) fn sort_key(&self, term: &GlossaryTerm) -> (usize, String) {
+        let order = match term.category.trim() {
+            "book" if !self.entry_types.iter().any(|t| t.name == "book") => 0,
+            kind => self.type_order(kind) + 1,
+        };
+        (order, term.source.to_lowercase())
+    }
+
+    /// The entries in the glossary file's order.
+    pub fn sorted<'a>(&self, terms: &'a [GlossaryTerm]) -> Vec<&'a GlossaryTerm> {
         let mut out: Vec<&GlossaryTerm> = terms.iter().collect();
-        out.sort_by(|a, b| {
-            self.type_order(&a.category)
-                .cmp(&self.type_order(&b.category))
-                .then_with(|| a.source.to_lowercase().cmp(&b.source.to_lowercase()))
-        });
+        out.sort_by_cached_key(|t| self.sort_key(t));
         out
     }
 
@@ -424,8 +440,58 @@ impl ExportOptions {
         }
     }
 
+    /// The text the editor saves over `file` (`write_token_csv`): the entries as they stand, the sections
+    /// as `file` has them and new ones last, with the gender of every type. A table stays a table.
+    pub fn render_edited(&self, terms: &[&GlossaryTerm], file: &str) -> anyhow::Result<String> {
+        if is_table(file) {
+            return self.csv_table(terms, true);
+        }
+        let extra: Vec<&String> =
+            self.custom_fields.iter().filter(|f| !f.trim().eq_ignore_ascii_case("description")).collect();
+        let columns = ["raw_name", "translated_name", "gender", "description"].into_iter();
+        let columns: Vec<&str> = columns.chain(self.custom_fields.iter().map(String::as_str)).collect();
+        let mut sections: Vec<(String, Vec<String>)> = file
+            .lines()
+            .filter(|l| l.trim_start().starts_with("==="))
+            .map(|l| (l.trim().trim_matches('=').trim().to_string(), Vec::new()))
+            .collect();
+        for t in terms {
+            let mut line = format!("* {} = {}", t.source, t.translation);
+            let (gender, note) = file_cells(&t.gender, &t.note);
+            if !gender.is_empty() {
+                line.push_str(&format!(" [{gender}]"));
+            }
+            let tail: Vec<String> = extra
+                .iter()
+                .filter_map(|f| t.extra.get(*f).filter(|v| !v.is_empty()).map(|v| format!("{f}: {v}")))
+                .collect();
+            if !note.is_empty() {
+                line.push_str(&format!(": {note}"));
+            }
+            if !tail.is_empty() {
+                line.push_str(if note.is_empty() { ": " } else { " | " });
+                line.push_str(&tail.join(" | "));
+            }
+            let own = self.section_name(&t.category);
+            let here = |name: &str| name == own || type_for_section(name, &self.entry_types) == t.category;
+            match sections.iter_mut().find(|(name, _)| here(name)) {
+                Some((_, lines)) => lines.push(line),
+                None => sections.push((own, vec![line])),
+            }
+        }
+        let mut out = format!("Glossary Columns: {}\n\n", columns.join(", "));
+        for (name, lines) in sections.iter().filter(|(_, lines)| !lines.is_empty()) {
+            out.push_str(&format!("=== {name} ===\n{}\n\n", lines.join("\n")));
+        }
+        Ok(format!("{}\n", out.trim_end()))
+    }
+
     /// The legacy CSV: `type,raw_name,translated_name,gender` and the custom fields.
     pub fn render_legacy_csv(&self, terms: &[GlossaryTerm]) -> anyhow::Result<String> {
+        self.csv_table(&self.sorted(terms), false)
+    }
+
+    fn csv_table(&self, terms: &[&GlossaryTerm], every_gender: bool) -> anyhow::Result<String> {
         let desc = self.description_field();
         let mut header: Vec<String> = ["type", "raw_name", "translated_name", "gender"]
             .iter()
@@ -436,20 +502,21 @@ impl ExportOptions {
         {
             let mut wtr = csv::WriterBuilder::new().flexible(true).from_writer(&mut buf);
             wtr.write_record(&header)?;
-            for t in self.sorted(terms) {
+            for t in terms {
+                let (gender, note) = file_cells(&t.gender, &t.note);
                 let mut row: Vec<String> = vec![
                     t.category.clone(),
                     t.source.clone(),
                     t.translation.clone(),
-                    if self.has_gender(&t.category) {
-                        t.gender.clone()
+                    if every_gender || self.has_gender(&t.category) {
+                        gender
                     } else {
                         String::new()
                     },
                 ];
                 for f in &self.custom_fields {
                     if desc == Some(f.as_str()) {
-                        row.push(t.note.clone());
+                        row.push(note.clone());
                     } else {
                         row.push(t.extra.get(f).cloned().unwrap_or_default());
                     }
@@ -492,8 +559,9 @@ impl ExportOptions {
             let gendered = self.has_gender(entry_type);
             for t in entries {
                 let mut line = format!("* {} = {}", t.source, t.translation);
-                if gendered && !t.gender.is_empty() && t.gender != "Unknown" {
-                    line.push_str(&format!(" [{}]", t.gender));
+                let (gender, note) = file_cells(&t.gender, &t.note);
+                if gendered && !gender.is_empty() && gender != "Unknown" {
+                    line.push_str(&format!(" [{gender}]"));
                 }
                 // The other custom columns follow in brackets: `: description (power: x, rank: y)`.
                 let parts: Vec<String> = self
@@ -505,8 +573,8 @@ impl ExportOptions {
                         (!value.is_empty()).then(|| format!("{f}: {value}"))
                     })
                     .collect();
-                if desc.is_some() && !t.note.trim().is_empty() {
-                    line.push_str(&format!(": {}", t.note.trim()));
+                if desc.is_some() && !note.is_empty() {
+                    line.push_str(&format!(": {note}"));
                     if !parts.is_empty() {
                         line.push_str(&format!(" ({})", parts.join(", ")));
                     }

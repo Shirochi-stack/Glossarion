@@ -10,7 +10,9 @@ import functools
 import hashlib
 import re
 import argparse
-from glossary_matching import recover_glossary_row_breaks, section_name_for_type, type_for_section
+from glossary_matching import (
+    HAN, _has_japanese_prose, recover_glossary_row_breaks, script_of, section_name_for_type, type_for_section,
+)
 from gender_tracking import display_gender as _display_gender, normalize_entries_gender as _normalize_entries_gender
 from gender_tracking import looks_like_gender_value as _shared_looks_like_gender_value
 from gender_tracking import is_name_only_header as _is_name_only_header, name_only_row as _name_only_row
@@ -7064,10 +7066,31 @@ def _dedupe_worker(item, all_items, fuzzy_threshold, use_rapidfuzz):
     return (entry, raw_name, cleaned_name, is_dup, best_score, best_match)
 
 
+def _raw_names_are_chinese(raw_names):
+    """True unless kana make up a real share of the names: names in kanji are told from Chinese ones by the rest
+    of the glossary."""
+    return not _has_japanese_prose("".join(str(name) for name in raw_names))
+
+
+def _extends_short_chinese_name(name_a, name_b):
+    """True when one of two names in Chinese characters is the other plus more characters and the shorter one has
+    at most two: 乔治 (George) and 乔治娜 (Georgina) are two people, however high the similarity of such short
+    names."""
+    short, long = sorted((name_a, name_b), key=len)
+    return (
+        0 < len(short) <= 2 and len(short) < len(long) and short in long
+        and all(script_of(ch) == HAN for ch in long)
+    )
+
+
 def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, use_rapidfuzz, current_entry=None,
                                 _config=None, _partial_gender_only=None, _config_no_partial=None,
-                                _seen_lower_names=None):
+                                _seen_lower_names=None, _chinese=None):
     """Find the best duplicate match using multi-algorithm fuzzy matching.
+
+    Two very short Chinese names of which one only extends the other (_extends_short_chinese_name)
+    never match. ``_chinese``: the glossary's names are Chinese (_raw_names_are_chinese; None = decide
+    from ``seen_raw_names``).
     
     Performance: when RapidFuzz is available, uses C++ batch comparison
     (process.extract) as a pre-filter, reducing full multi-algorithm
@@ -7077,6 +7100,14 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         return (False, 0.0, None)
     
     name_lower = cleaned_name.lower()
+
+    def kept_apart(seen_clean):
+        nonlocal _chinese
+        if _chinese is False or not _extends_short_chinese_name(cleaned_name, seen_clean):
+            return False
+        if _chinese is None:
+            _chinese = _raw_names_are_chinese([cleaned_name] + [item[1] for item in seen_raw_names])
+        return _chinese
     
     # Use advanced multi-algorithm detection if configured
     use_advanced = os.getenv('GLOSSARY_USE_ADVANCED_DETECTION', '1') == '1'
@@ -7131,6 +7162,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
                 for idx in candidate_indices:
                     seen_item = seen_raw_names[idx]
                     seen_clean = seen_item[0]
+                    if kept_apart(seen_clean):
+                        continue
                     seen_original = seen_item[1]
                     seen_entry = seen_item[2] if len(seen_item) > 2 else None
                     
@@ -7150,6 +7183,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
             # ── Small list fallback: Python loop is acceptable for ≤10 items ──
             for seen_item in seen_raw_names:
                 seen_clean = seen_item[0]
+                if kept_apart(seen_clean):
+                    continue
                 seen_original = seen_item[1]
                 seen_entry = seen_item[2] if len(seen_item) > 2 else None
                 compare_config = config
@@ -7192,12 +7227,14 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
                 score_cutoff=fuzzy_threshold * 100
             )
             
-            if result:
-                matched_name, score, idx = result
+            if not result:
+                return (False, 0.0, None)
+            matched_name, score, idx = result
+            if not kept_apart(seen_raw_names[idx][0]):
                 best_score = score / 100.0
                 best_match = seen_raw_names[idx][1]  # Get original name
                 return (True, best_score, best_match)
-            return (False, 0.0, None)
+            # the best name is kept apart: look through the others below
         
         # For smaller lists, use simple loop (less overhead)
         best_score = 0.0
@@ -7205,6 +7242,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         
         for seen_item in seen_raw_names:
             seen_clean = seen_item[0]
+            if kept_apart(seen_clean):
+                continue
             seen_original = seen_item[1]
             score = fuzz.ratio(name_lower, seen_clean.lower()) / 100.0
             if score >= fuzzy_threshold and score > best_score:
@@ -7221,6 +7260,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         
         for seen_item in seen_raw_names:
             seen_clean = seen_item[0]
+            if kept_apart(seen_clean):
+                continue
             seen_original = seen_item[1]
             score = difflib.SequenceMatcher(None, name_lower, seen_clean.lower()).ratio()
             if score >= fuzzy_threshold and score > best_score:
@@ -7268,6 +7309,7 @@ def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, d
     except ImportError:
         pass
     _cached_alias_enabled = _alias_aware_name_matching_enabled()
+    _cached_chinese = _raw_names_are_chinese(entry.get('raw_name', '') for entry in glossary)
     
     for entry in glossary:
         # Get raw_name and clean it
@@ -7362,7 +7404,8 @@ def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, d
         is_duplicate, best_score, best_match = _find_best_duplicate_match(
             cleaned_name, seen_raw_names, fuzzy_threshold, use_rapidfuzz, entry,
             _config=_cached_config, _partial_gender_only=_cached_partial_gender_only,
-            _config_no_partial=_cached_config_no_partial, _seen_lower_names=seen_lower_names
+            _config_no_partial=_cached_config_no_partial, _seen_lower_names=seen_lower_names,
+            _chinese=_cached_chinese
         )
         
         if is_duplicate:

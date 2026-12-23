@@ -15,6 +15,8 @@ use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use futures::StreamExt;
 use glossarion_core::config::ConfigStore;
+use glossarion_core::relations_view::RequestChapter;
+use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::ImageAttachment;
 use image::DynamicImage;
 use regex::Regex;
@@ -527,13 +529,11 @@ pub async fn translate_image_bytes_cached(
         ),
         &language,
     );
-    let glossary = env
-        .glossary
-        .format_glossary_prompt(env.book_id, "", None, 12_000, true)
-        .map(|g| g.prompt_block)
-        .unwrap_or_default();
-    let system = format!("{main_prompt}{glossary}");
-
+    // the whole glossary with a picture; the OCR text, once there is one, says which entries are needed
+    let system_for = |source_text: Option<&str>, chapter: Option<&RequestChapter>| {
+        let request = GlossaryRequest { book_id: env.book_id, source_text, chapter, ..Default::default() };
+        crate::tsettings::system_with_glossary(env.config, env.glossary, &main_prompt, &request).0
+    };
     if s.vision_mode {
         // OCR-first: read the image (or take its text from the OCR cache), then translate the text
         let Some(ocr) = ocr_image_bytes(env, s, bytes, tag, cache).await? else {
@@ -554,6 +554,13 @@ pub async fn translate_image_bytes_cached(
         } else {
             String::new()
         };
+        // with the OCR source prepass, the text of the whole chapter
+        let folder = env.glossary.glossary_path(env.book_id).and_then(|p| p.parent().map(Path::to_path_buf));
+        let chapter_text = cache.zip(folder.as_deref()).and_then(|(id, dir)| {
+            crate::vision_prepass::read_ocr_chapter(env.config, dir, id.chapter_num as i64 - 1)
+                .map(|html| glossarion_core::glossary::strip_html_to_text(&html))
+        });
+        let system = system_for(Some(chapter_text.as_deref().unwrap_or(&ocr.text)), env.chapter);
         let user = fill(&s.translation_user_prompt, &[("context", context), ("ocr_text", ocr.text)]);
         let raw = env
             .call("image_translate", &format!("{tag}#translate"), &system, &user, Vec::new(), max_tokens)
@@ -562,6 +569,7 @@ pub async fn translate_image_bytes_cached(
         return Ok(if text.is_empty() { None } else { Some(ImageText { text, long_text }) });
     }
 
+    let system = system_for(None, None);
     let original_format = glossarion_core::image_codec::sniff_format(bytes);
     let img = prepare_image(Some(env), s, bytes, tag)?;
     let (w, h) = (img.width(), img.height());

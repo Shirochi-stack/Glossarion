@@ -137,6 +137,8 @@ pub struct RefinementSummary {
     pub backups_created: usize,
 }
 
+use glossarion_core::relations_view::RequestChapter;
+
 /// What a run refines and how.
 #[derive(Debug, Clone, Default)]
 pub struct RefinementOptions<'a> {
@@ -149,6 +151,8 @@ pub struct RefinementOptions<'a> {
     /// The Multipass toggle is on (PySide6 `MULTIPASS_MODE`): QA-failed chapters whose issues are
     /// not foreign characters are left alone.
     pub multipass_active: bool,
+    /// The chapter this run translated last. PySide6's refinement requests have its genders.
+    pub last_translated: Option<&'a RequestChapter>,
     /// A chapter range is set: metadata.json / TOC / header artifacts are not added (Partial.b/b2).
     pub range_active: bool,
 }
@@ -280,7 +284,7 @@ struct Ctx<'a> {
     thinking_budget: Option<u32>,
     write_sdlxliff: bool,
     use_glossary: bool,
-    append_glossary_prompt: String,
+    last_translated: Option<&'a RequestChapter>,
     exclude_applied_glossary: bool,
     extraction: crate::extraction::ExtractionSettings,
     emergency_image_restore: bool,
@@ -338,38 +342,40 @@ impl<'a> Ctx<'a> {
                 || text.contains("skipped before api call"))
     }
 
-    /// The glossary block for a request (`build_system_prompt`): compressed against the raw source
-    /// of what is refined plus the text sent, without entries the translation already carries.
-    fn glossary_block(&self, compression_raw: &str, html: &str, label: &str) -> String {
+    /// The system prompt with the glossary for a request (`build_system_prompt`): compressed against
+    /// the raw source of what is refined plus the text sent, without entries the translation already
+    /// carries.
+    fn with_glossary(&self, system: &str, compression_raw: &str, html: &str, label: &str) -> String {
         if !self.use_glossary {
-            return String::new();
+            return system.to_string();
         }
         let source = if compression_raw.trim().is_empty() {
             html.to_string()
         } else {
             format!("{compression_raw}\n\n{html}")
         };
-        let exclude = self.exclude_applied_glossary.then_some(html);
-        match self.glossary.format_glossary_prompt(&self.book.id, &source, exclude, 16_000, true) {
-            Ok(inj) => {
-                self.log(
-                    "info",
-                    "refine_glossary",
-                    format!(
-                        "🔍 [Refine {label}] Glossary: {}/{} matched, {} already applied & excluded → {} injected",
-                        inj.matched_count, inj.total_in_glossary, inj.excluded_applied_count, inj.injected_count
-                    ),
-                );
-                if inj.prompt_block.is_empty() {
-                    String::new()
-                } else {
-                    crate::tsettings::apply_append_glossary_prompt(&inj.prompt_block, &self.append_glossary_prompt)
-                }
-            }
-            Err(_) => String::new(),
-        }
+        let (system, inj) = crate::tsettings::system_with_glossary(
+            self.config,
+            self.glossary,
+            system,
+            &glossarion_core::glossary_request::GlossaryRequest {
+                book_id: &self.book.id,
+                source_text: Some(&source),
+                translated_text: self.exclude_applied_glossary.then_some(html),
+                gender_chapter: self.last_translated,
+                ..Default::default()
+            },
+        );
+        self.log(
+            "info",
+            "refine_glossary",
+            format!(
+                "🔍 [Refine {label}] Glossary: {}/{} matched, {} already applied & excluded → {} injected",
+                inj.matched_count, inj.total_in_glossary, inj.excluded_applied_count, inj.injected_count
+            ),
+        );
+        system
     }
-
     /// `_build_refinement_messages`: the mode's system prompt (with `{qa_issues}`) and glossary, the
     /// Full + raw source message, the assistant prompt, then the mode's user prompt with the HTML.
     fn build_request(&self, html: &str, qa_issues: &str, raw_content: Option<&str>, compression_raw: &str, label: &str, enhanced: bool) -> CompletionRequest {
@@ -382,7 +388,7 @@ impl<'a> Ctx<'a> {
             (true, Some(raw)) => raw,
             _ => compression_raw,
         };
-        system.push_str(&self.glossary_block(compression_raw, html, label));
+        let system = self.with_glossary(&system, compression_raw, html, label);
         let mut messages = Vec::new();
         if let Some(raw) = raw_content {
             if let Some(m) = crate::tsettings::refinement_raw_source_message(self.config, raw) {
@@ -1301,7 +1307,7 @@ where
         thinking_budget,
         write_sdlxliff: config.get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true),
         use_glossary: !no_glossary && ts.append_glossary,
-        append_glossary_prompt: ts.append_glossary_prompt.clone(),
+        last_translated: opts.last_translated,
         exclude_applied_glossary: config.get_bool_any(&["compress_glossary_multipass_exclude_matching"], true),
         extraction: crate::extraction::ExtractionSettings::load(config, &model_spec),
         emergency_image_restore: s.boolean("emergency_image_restore", false),

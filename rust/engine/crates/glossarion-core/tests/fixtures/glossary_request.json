@@ -1,0 +1,1372 @@
+{
+ "match": [
+  {
+   "name": "ko-particle",
+   "text": "하린이 문을 열었다.",
+   "term": "하린",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-honorific",
+   "text": "하린님께서 오셨다.",
+   "term": "하린",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-term-honorific",
+   "text": "하린이 웃었다.",
+   "term": "하린님",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "honorific",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-inside-word",
+   "text": "우하린마을에 갔다.",
+   "term": "하린",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "cjk_boundary"
+   }
+  },
+  {
+   "name": "ko-compound-noun",
+   "text": "마탑주가 웃었다.",
+   "term": "마탑",
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "cjk_boundary"
+   }
+  },
+  {
+   "name": "ko-verb-ending",
+   "text": "고려하면 그렇다.",
+   "term": "고려",
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-one-syllable",
+   "text": "그는 신을 믿었다.",
+   "term": "신",
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-spaced-name",
+   "text": "김 하린이 왔다.",
+   "term": "김하린",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "no_occurrence"
+   }
+  },
+  {
+   "name": "ko-name-part-translit",
+   "text": "카렌이 웃었다.",
+   "term": "카렌 도르",
+   "translated": "Karen Dor",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "token",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-name-part-translated",
+   "text": "마법사가 웃었다.",
+   "term": "붉은 마법사",
+   "translated": "Red Mage",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "generic_name_part"
+   }
+  },
+  {
+   "name": "ko-name-part-own-entry",
+   "text": "카렌이 웃었다.",
+   "term": "카렌 도르",
+   "translated": "Karen Dor",
+   "names": [
+    "카렌"
+   ],
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "generic_name_part"
+   }
+  },
+  {
+   "name": "ko-name-part-address",
+   "text": "선배가 웃었다.",
+   "term": "카렌 선배",
+   "translated": "Senior Karen",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "generic_name_part"
+   }
+  },
+  {
+   "name": "ko-term-part",
+   "text": "넥서스가 움직였다.",
+   "term": "넥서스 기사단",
+   "translated": "Nexus Knights",
+   "type": "terms",
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "below_min_tier"
+   }
+  },
+  {
+   "name": "ko-term-part-scope-none",
+   "text": "넥서스가 움직였다.",
+   "term": "넥서스 기사단",
+   "translated": "Nexus Knights",
+   "type": "terms",
+   "scope": "none",
+   "expected": {
+    "matched": true,
+    "rule": "token",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-term-part-scope-custom",
+   "text": "넥서스가 움직였다.",
+   "term": "넥서스 기사단",
+   "translated": "Nexus Knights",
+   "type": "term",
+   "scope": "custom",
+   "scope_types": [
+    "terms"
+   ],
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "below_min_tier"
+   }
+  },
+  {
+   "name": "ko-ocr-no-spaces",
+   "text": "그리고하린이문을열었다",
+   "term": "하린",
+   "ocr": true,
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ko-ocr-off",
+   "text": "그리고하린이문을열었다",
+   "term": "하린",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "cjk_boundary"
+   }
+  },
+  {
+   "name": "ko-width",
+   "text": "ＡＢＣ 길드가 왔다.",
+   "term": "ABC 길드",
+   "expected": {
+    "matched": true,
+    "rule": "normalized",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "zh-verb-after",
+   "text": "利奥拔出长剑。",
+   "term": "利奥",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "zh-particle-after",
+   "text": "利奥的剑断了。",
+   "term": "利奥",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "zh-inside-word",
+   "text": "大地震来了。",
+   "term": "大地",
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "zh-one-char-clean",
+   "text": "林说道。",
+   "term": "林",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "zh-one-char-in-word",
+   "text": "森林很大。",
+   "term": "林",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "cjk_boundary"
+   }
+  },
+  {
+   "name": "zh-one-char-surname",
+   "text": "林师兄来了。",
+   "term": "林",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "zh-dot-name",
+   "text": "埃利·奥特笑了。",
+   "term": "埃利奥特",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "no_occurrence"
+   }
+  },
+  {
+   "name": "zh-dot-in-term",
+   "text": "埃利奥特笑了。",
+   "term": "埃利·奥特",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "despaced",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "zh-dot-part",
+   "text": "埃利笑了。",
+   "term": "埃利·奥特",
+   "translated": "Eli Ott",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "token",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ja-particle",
+   "text": "花凛は笑った。",
+   "term": "花凛",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ja-kanji-after",
+   "text": "花凛城に着いた。",
+   "term": "花凛",
+   "is_name": true,
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "cjk_boundary"
+   }
+  },
+  {
+   "name": "ja-honorific",
+   "text": "花凛ちゃんが笑った。",
+   "term": "花凛",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ja-katakana-run",
+   "text": "アレンジを変えた。",
+   "term": "アレン",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ja-katakana",
+   "text": "アレンが笑った。",
+   "term": "アレン",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ja-middle-dot",
+   "text": "アレン・ベルが笑った。",
+   "term": "アレン・ベル",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ja-middle-dot-part",
+   "text": "ベルが笑った。",
+   "term": "アレン・ベル",
+   "translated": "Allen Bell",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "token",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ja-half-width",
+   "text": "ｱﾚﾝが笑った。",
+   "term": "アレン",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "normalized",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "en-word",
+   "text": "The Ark sailed.",
+   "term": "Ark",
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "en-inside-word",
+   "text": "The Arkadian sailed.",
+   "term": "Ark",
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "word_boundary"
+   }
+  },
+  {
+   "name": "en-case",
+   "text": "the ark sailed.",
+   "term": "ARK",
+   "expected": {
+    "matched": true,
+    "rule": "normalized",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "en-hyphen",
+   "text": "The Star-Ark sailed.",
+   "term": "Star Ark",
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": "below_min_tier"
+   }
+  },
+  {
+   "name": "ru-word",
+   "text": "Анна пришла.",
+   "term": "Анна",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "ru-inside-word",
+   "text": "Марианна пришла.",
+   "term": "анна",
+   "is_name": true,
+   "expected": {
+    "matched": true,
+    "rule": "exact",
+    "reject_reason": ""
+   }
+  },
+  {
+   "name": "blank-term",
+   "text": "하린이 왔다.",
+   "term": "  ",
+   "expected": {
+    "matched": false,
+    "rule": "",
+    "reject_reason": ""
+   }
+  }
+ ],
+ "transliteration": [
+  {
+   "name": "ko-name",
+   "part": "카렌",
+   "translated": "Karen Dor",
+   "expected": {
+    "verdict": true
+   }
+  },
+  {
+   "name": "ko-word",
+   "part": "마법사",
+   "translated": "Red Mage",
+   "expected": {
+    "verdict": false
+   }
+  },
+  {
+   "name": "ko-one",
+   "part": "린",
+   "translated": "Lin Dor",
+   "expected": {
+    "verdict": true
+   }
+  },
+  {
+   "name": "ko-liz",
+   "part": "리즈",
+   "translated": "Liz Orten",
+   "expected": {
+    "verdict": true
+   }
+  },
+  {
+   "name": "ko-sibling",
+   "part": "도르",
+   "translated": "Karen Dor",
+   "siblings": [
+    "카렌",
+    "도르"
+   ],
+   "expected": {
+    "verdict": true
+   }
+  },
+  {
+   "name": "ja-name",
+   "part": "アレン",
+   "translated": "Allen Bell",
+   "expected": {
+    "verdict": true
+   }
+  },
+  {
+   "name": "ja-word",
+   "part": "ナイト",
+   "translated": "Black Horse",
+   "expected": {
+    "verdict": false
+   }
+  },
+  {
+   "name": "han",
+   "part": "花凛",
+   "translated": "Karin",
+   "expected": {
+    "verdict": null
+   }
+  },
+  {
+   "name": "non-latin",
+   "part": "카렌",
+   "translated": "卡伦",
+   "expected": {
+    "verdict": null
+   }
+  },
+  {
+   "name": "empty",
+   "part": "카렌",
+   "translated": "",
+   "expected": {
+    "verdict": null
+   }
+  }
+ ],
+ "compress": [
+  {
+   "name": "token",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린이 마탑에 왔다.",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-crlf",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\r\n\r\n=== CHARACTERS ===\r\n* 하린 = Harin [Female]: a swordswoman (not a knight)\r\n* 카렌 도르 = Karen Dor [male]\r\n* 서준 = Seojun\r\n\r\n=== TERMS ===\r\n* 마탑 = Mage Tower: where mages live\r\n* 넥서스 기사단 = Nexus Knights\r\n* 그 = That\r\n",
+   "source": "하린이 마탑에 왔다.",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\r\n\r\n=== CHARACTERS ===\r\n* 하린 = Harin [Female]: a swordswoman (not a knight)\r\n\r\n=== TERMS ===\r\n* 마탑 = Mage Tower: where mages live\r",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-nothing",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "아무 일도 없었다.",
+   "expected": {
+    "text": "",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-older-format",
+   "glossary": "=== CHARACTERS ===\n* Harin (하린) [female]: a swordswoman\n* Karen Dor (카렌 도르) [male]\n* Mage Tower (upper floor) (마탑)\n=== TERMS ===\n* Nexus Knights (넥서스 기사단)\n",
+   "source": "하린이 마탑에 왔다. 넥서스 기사단이 있었다.",
+   "expected": {
+    "text": "=== CHARACTERS ===\n* Harin (하린) [Female]: a swordswoman\n* Mage Tower (upper floor) (마탑)\n=== TERMS ===\n* Nexus Knights (넥서스 기사단)",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-custom-column",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description, power\n\n=== CHARACTERS ===\n* 하린 = Harin [Female] (power: ice, rank: 1): a swordswoman\n* 서준 = Seojun (power: fire)\n",
+   "source": "하린이 왔다.",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description, power\n\n=== CHARACTERS ===\n* 하린 = Harin [Female] (power: ice, rank: 1) [Female]: a swordswoman",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-no-header",
+   "glossary": "=== TERMS ===\n* 마탑 = Mage Tower\n* 성문 = City Gate\n",
+   "source": "하린이 마탑에 왔다.",
+   "expected": {
+    "text": "=== TERMS ===\n* 마탑 = Mage Tower",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-relaxed-part",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 넥서스 기사단 = Nexus Knights\n",
+   "source": "넥서스가 움직였다.",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 넥서스 기사단 = Nexus Knights",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "token-relaxed-compound",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 마탑 = Mage Tower\n",
+   "source": "마탑주가 웃었다.",
+   "expected": {
+    "text": "",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "legacy-csv",
+   "glossary": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,Female,a swordswoman\ncharacter,카렌 도르,Karen Dor,male,\nterm,마탑,Mage Tower,,where, mages live\n",
+   "source": "하린이 마탑에 왔다.",
+   "expected": {
+    "text": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,Female,a swordswoman\nterm,마탑,Mage Tower,,where, mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "legacy-csv-separator",
+   "glossary": "type\u001fraw_name\u001ftranslated_name\u001fgender\ncharacter\u001f하린\u001fHarin\u001ffemale\nterm\u001f마탑\u001fMage Tower\u001f\n",
+   "source": "하린이 마탑에 왔다.",
+   "expected": {
+    "text": "type\u001fraw_name\u001ftranslated_name\u001fgender\ncharacter\u001f하린\u001fHarin\u001fFemale\nterm\u001f마탑\u001fMage Tower",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "legacy-csv-no-header",
+   "glossary": "character,하린,Harin,female\nterm,마탑,Mage Tower,\n",
+   "source": "하린이 왔다.",
+   "expected": {
+    "text": "character,하린,Harin,female",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "free-text",
+   "glossary": "# People\n- 하린 (Harin): a swordswoman\n  she carries the old sword\n- 카렌: Karen\n\n# Places\n1. 마탑 -> Mage Tower\n| 넥서스 | Nexus |\njust a note about nothing\n",
+   "source": "하린이 마탑에 왔다.",
+   "expected": {
+    "text": "# People\n- 하린 (Harin): a swordswoman\n  she carries the old sword",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "free-text-nothing",
+   "glossary": "# People\n- 하린 (Harin): a swordswoman\n  she carries the old sword\n- 카렌: Karen\n\n# Places\n1. 마탑 -> Mage Tower\n| 넥서스 | Nexus |\njust a note about nothing\n",
+   "source": "아무 일도 없었다.",
+   "expected": {
+    "text": "",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "free-text-automatic-mode",
+   "glossary": "# People\n- 하린 (Harin): a swordswoman\n  she carries the old sword\n- 카렌: Karen\n\n# Places\n1. 마탑 -> Mage Tower\n| 넥서스 | Nexus |\njust a note about nothing\n",
+   "source": "하린이 마탑에 왔다.",
+   "settings": {
+    "auto_glossary_mode": "balanced"
+   },
+   "expected": {
+    "text": "# People\n- 하린 (Harin): a swordswoman\n  she carries the old sword\n- 카렌: Karen\n\n# Places\n1. 마탑 -> Mage Tower\n| 넥서스 | Nexus |\njust a note about nothing\n",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "precise-off",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "넥서스가 하린마을로 갔다.",
+   "settings": {
+    "compress_glossary_precise_matching": false
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 넥서스 기사단 = Nexus Knights",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "strict-none",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "넥서스가 하린에게 갔다.",
+   "settings": {
+    "compress_glossary_strict_matching_mode": "none"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 넥서스 기사단 = Nexus Knights",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "strict-gender",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "넥서스가 하린에게 갔다.",
+   "settings": {
+    "compress_glossary_strict_matching_mode": "gender"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 넥서스 기사단 = Nexus Knights",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "strict-custom",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "넥서스가 하린에게 갔다.",
+   "settings": {
+    "compress_glossary_strict_matching_mode": "custom",
+    "compress_glossary_strict_matching_custom_types": [
+     "characters"
+    ]
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 넥서스 기사단 = Nexus Knights",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "translated-column-off",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "Harin은 마탑에 갔다.",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "translated-column-on",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "Harin은 마탑에 갔다.",
+   "settings": {
+    "compress_glossary_consider_translated_column": true
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "allowlist",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린이 마탑에 왔다.",
+   "allowlist": {
+    "always_keep": [
+     "서준"
+    ],
+    "always_drop": [
+     " 마탑 "
+    ]
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 서준 = Seojun\n",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "excluded-names",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린이 마탑에 왔다.",
+   "file": "glossary_extension.csv",
+   "exclude": [
+    "하린"
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "excluded-names-whole",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": " ",
+   "file": "glossary_extension.csv",
+   "exclude": [
+    "하린"
+   ],
+   "keep_all": true,
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 카렌 도르 = Karen Dor [Male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "already-applied",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린과 서준이 마탑에 왔다.",
+   "translated_text": "<p>Harin came to the mage-tower.</p>",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 서준 = Seojun\n",
+    "excluded_applied": 2
+   }
+  },
+  {
+   "name": "already-applied-whole-words",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린과 서준이 마탑에 왔다.",
+   "translated_text": "<p>Seojunho and HARIN's friend.</p>",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 1
+   }
+  },
+  {
+   "name": "already-applied-all",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린이 왔다.",
+   "translated_text": "Harin came.",
+   "expected": {
+    "text": "",
+    "excluded_applied": 1
+   }
+  },
+  {
+   "name": "ocr",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "그리고하린이마탑에왔다",
+   "ocr": true,
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "unified",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린이 넥서스 기사단의 마탑에 왔다. 그 사람이다.",
+   "file": "glossary_unified.csv",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "unified-with-gender",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "하린이 카렌과 마탑에 왔다.",
+   "file": "glossary_unified.csv",
+   "settings": {
+    "unified_glossary_exclude_gender_entries": false
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "unified-not-relaxed",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "넥서스와 마탑주가 왔다.",
+   "file": "glossary_unified.csv",
+   "expected": {
+    "text": "",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "unified-precise-off",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+   "source": "넥서스와 마탑주가 왔다. 그 사람이다.",
+   "file": "glossary_unified.csv",
+   "settings": {
+    "compress_glossary_precise_matching": false
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-chapter-1",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Male]\n* 하린 = Harin [Female]\n",
+   "source": "하린이 왔다.",
+   "tracker": {
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "chapter_num": 1,
+    "chapter_file": "c1.xhtml"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Male]",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-chapter-3",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Male]\n* 하린 = Harin [Female]\n",
+   "source": "하린이 왔다.",
+   "tracker": {
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "chapter_num": 3,
+    "chapter_file": "c3.xhtml"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-one-row-chapter-3",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Male]\n",
+   "source": "하린이 왔다.",
+   "tracker": {
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "chapter_num": 3,
+    "chapter_file": "c3.xhtml"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-book",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]\n",
+   "source": "하린이 왔다.",
+   "tracker": {
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "use_storage_gender": true
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Male]",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-decision",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin: a swordswoman\n",
+   "source": "하린이 왔다.",
+   "tracker": {
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ],
+     "decision": "female"
+    }
+   },
+   "chapter": {
+    "chapter_num": 1
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-excluded",
+   "glossary": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,Female,a swordswoman\ncharacter,카렌 도르,Karen Dor,male,\nterm,마탑,Mage Tower,,where, mages live\n",
+   "source": "하린이 왔다.",
+   "tracker": {
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      },
+      {
+       "gender": "female",
+       "chapter_num": 3,
+       "chapter_file": "c3.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 4,
+       "chapter_file": "c4.xhtml"
+      }
+     ],
+     "decision": "exclude"
+    }
+   },
+   "chapter": {
+    "chapter_num": 1
+   },
+   "expected": {
+    "text": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,,a swordswoman",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "zh-edges",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 利奥 = Leo [Male]\n* 林 = Lin [Female]\n=== TERMS ===\n* 大地 = Earth\n",
+   "source": "利奥拔出长剑，走进森林。",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 利奥 = Leo [Male]",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "covered-dropped",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 利奥 = Leo [Male]\n* 埃利奥特 = Elliot [Male]\n",
+   "source": "埃利奥特笑了。埃利奥特走了。",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 埃利奥特 = Elliot [Male]",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "covered-stands-alone",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 利奥 = Leo [Male]\n* 埃利奥特 = Elliot [Male]\n",
+   "source": "埃利奥特笑了。利奥走了。",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 利奥 = Leo [Male]\n* 埃利奥特 = Elliot [Male]",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "covered-gender-kept",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 利奥 = Leo [Male]\n* 埃利奥特 = Elliot\n",
+   "source": "埃利奥特笑了。",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 利奥 = Leo [Male]\n* 埃利奥特 = Elliot",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "covered-pinned",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n* 埃利奥特 = Elliot\n",
+   "source": "埃利奥特笑了。",
+   "allowlist": {
+    "always_keep": [
+     "利奥"
+    ]
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n* 埃利奥特 = Elliot",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "covered-precise-off",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n* 埃利奥特 = Elliot\n",
+   "source": "埃利奥特笑了。",
+   "settings": {
+    "compress_glossary_precise_matching": false
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n* 埃利奥特 = Elliot",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "covered-longer-not-sent",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n* 埃利奥特 = Elliot\n",
+   "source": "埃利奥特笑了。",
+   "allowlist": {
+    "always_drop": [
+     "埃利奥特"
+    ]
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "covered-overlap",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 白云 = White Cloud\n* 天白云山 = Sky Hill\n* 云山 = Cloud Hill\n",
+   "source": "天白云山很高。",
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 天白云山 = Sky Hill",
+    "excluded_applied": 0
+   }
+  }
+ ],
+ "merge": [
+  {
+   "name": "sections-joined",
+   "source": "하린 마탑",
+   "pieces": [
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n"
+    },
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 성문 = City Gate\n\n=== PLACES ===\n* 별궁 = Star Palace\n",
+     "file": "glossary_extension.csv"
+    }
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n* 성문 = City Gate\n\n=== PLACES ===\n* 별궁 = Star Palace"
+   }
+  },
+  {
+   "name": "covered-across",
+   "source": "埃利奥特拔出长剑。",
+   "pieces": [
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 埃利奥特 = Elliot [Male]\n"
+    },
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n* 长剑 = Longsword\n",
+     "file": "glossary_unified.csv"
+    }
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 埃利奥特 = Elliot [Male]\n\n=== TERMS ===\n* 长剑 = Longsword"
+   }
+  },
+  {
+   "name": "covered-by-extension",
+   "source": "埃利奥特拔出长剑。",
+   "pieces": [
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n* 长剑 = Longsword\n"
+    },
+    {
+     "text": "type,raw_name,translated_name,gender\ncharacter,埃利奥特,Elliot,male\n",
+     "file": "glossary_extension.csv"
+    }
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 长剑 = Longsword\n\ntype,raw_name,translated_name,gender\ncharacter,埃利奥特,Elliot,male"
+   }
+  },
+  {
+   "name": "section-emptied",
+   "source": "埃利奥特笑了。",
+   "pieces": [
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 埃利奥特 = Elliot\n"
+    },
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== TERMS ===\n* 利奥 = Leo\n",
+     "file": "glossary_unified.csv"
+    }
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 埃利奥特 = Elliot"
+   }
+  },
+  {
+   "name": "other-columns",
+   "source": "하린",
+   "pieces": [
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n"
+    },
+    {
+     "text": "Glossary Columns: raw_name, power\n\n=== TERMS ===\n* 성문 = City Gate\n",
+     "file": "glossary_extension.csv"
+    }
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n\nGlossary Columns: raw_name, power\n\n=== TERMS ===\n* 성문 = City Gate"
+   }
+  },
+  {
+   "name": "relations-column",
+   "source": "하린",
+   "extra_columns": [
+    "relations"
+   ],
+   "pieces": [
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description, relations\n\n=== TERMS ===\n* 성문 = City Gate\n"
+    },
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+     "file": "glossary_unified.csv"
+    }
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description, relations\n\n=== TERMS ===\n* 성문 = City Gate\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun"
+   }
+  },
+  {
+   "name": "csv-pieces",
+   "source": "하린",
+   "pieces": [
+    {
+     "text": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,Female,a swordswoman\ncharacter,카렌 도르,Karen Dor,male,\nterm,마탑,Mage Tower,,where, mages live\n"
+    },
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+     "file": "glossary_unified.csv"
+    }
+   ],
+   "expected": {
+    "text": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,Female,a swordswoman\ncharacter,카렌 도르,Karen Dor,male,\nterm,마탑,Mage Tower,,where, mages live\n\nGlossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That"
+   }
+  },
+  {
+   "name": "one-empty",
+   "source": "하린",
+   "pieces": [
+    {
+     "text": ""
+    },
+    {
+     "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That\n",
+     "file": "glossary_unified.csv"
+    }
+   ],
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a swordswoman (not a knight)\n* 카렌 도르 = Karen Dor [male]\n* 서준 = Seojun\n\n=== TERMS ===\n* 마탑 = Mage Tower: where mages live\n* 넥서스 기사단 = Nexus Knights\n* 그 = That"
+   }
+  },
+  {
+   "name": "no-section-first",
+   "source": "하린",
+   "pieces": [
+    {
+     "text": "=== TERMS ===\n* 성문 = City Gate\n"
+    },
+    {
+     "text": "* 하린 = Harin\n",
+     "file": "glossary_unified.csv"
+    }
+   ],
+   "expected": {
+    "text": "* 하린 = Harin\n\n=== TERMS ===\n* 성문 = City Gate"
+   }
+  }
+ ]
+}

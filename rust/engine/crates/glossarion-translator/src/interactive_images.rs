@@ -2408,7 +2408,7 @@ pub fn profile_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> Strin
 }
 
 pub fn load_relations_tracker(cfg: &Map<String, Value>, out_dir: &Path) -> Option<Value> {
-    use glossarion_core::relations_links as links;
+    use glossarion_core::relations_tracking as links;
     if !cfg.get(links::CONFIG_ENABLE).map(py_bool).unwrap_or(false) {
         return None;
     }
@@ -2421,7 +2421,7 @@ pub fn load_relations_tracker(cfg: &Map<String, Value>, out_dir: &Path) -> Optio
 /// planned names of any of them resolve to the main) and `linked` keeps each other row's name and
 /// description. No tracker, or no links: the rows are returned unchanged.
 pub fn merge_linked_entries(entries: Vec<GEntry>, tracker: Option<&Value>) -> Vec<GEntry> {
-    use glossarion_core::relations_links as links;
+    use glossarion_core::relations_tracking as links;
     let Some(tracker) = tracker else { return entries };
     let groups = links::character_groups(tracker);
     if groups.is_empty() {

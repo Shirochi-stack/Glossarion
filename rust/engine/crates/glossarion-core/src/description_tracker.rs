@@ -119,13 +119,13 @@ pub fn newest(mut items: Vec<String>, limit: i64) -> Vec<String> {
 
 /// `X_glossary.csv` -> `X_description_tracker.json`; `glossary.*` -> `description_tracker.json`.
 pub fn tracker_path_for_glossary(glossary_path: &Path) -> PathBuf {
-    let relations = crate::relations_links::tracker_path_for_glossary(glossary_path);
+    let relations = crate::relations_tracking::tracker_path_for_glossary(glossary_path);
     let dir = relations.parent().map(Path::to_path_buf).unwrap_or_default();
     let name = relations.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if name.eq_ignore_ascii_case(crate::relations_links::TRACKER_BASENAME) {
+    if name.eq_ignore_ascii_case(crate::relations_tracking::TRACKER_BASENAME) {
         return dir.join(TRACKER_BASENAME);
     }
-    let stem = name.strip_suffix(crate::relations_links::TRACKER_SUFFIX).unwrap_or(&name).to_string();
+    let stem = name.strip_suffix(crate::relations_tracking::TRACKER_SUFFIX).unwrap_or(&name).to_string();
     dir.join(format!("{stem}{TRACKER_SUFFIX}"))
 }
 
