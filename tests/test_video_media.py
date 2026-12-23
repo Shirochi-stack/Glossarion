@@ -531,7 +531,8 @@ def test_real_mp4_same_container_and_mkv(engine, media, tmp_path):
 
 
 def test_real_styled_vtt(engine, media, tmp_path):
-    """ffmpeg 6.1 finds no line in a VTT file with a STYLE block; the ASS track made from it keeps lines and look."""
+    """Some ffmpeg builds (6.1 on Windows) find no line in a VTT file with a STYLE block, newer ones do; no VTT track keeps
+    the look. The ASS track made from it keeps both."""
     import subtitle_style as st
 
     style = "Style: Mine,Comic Test,70,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1"
@@ -545,7 +546,7 @@ def test_real_styled_vtt(engine, media, tmp_path):
         assert made.subtitles[0].codec == codec
         back = Path(vm.extract_subtitle(made, made.subtitles[0], str(tmp_path / f"{codec}_back"))).read_text("utf-8")
         assert ("Comic Test" in back) is kept
-        assert ("there" in back) is (kept or engine.name == "PyAV")   # the newer FFmpeg there finds the VTT's lines
+        assert "there" in back or not kept
 
 
 def test_real_avi_and_audio_files(engine, media, tmp_path):
