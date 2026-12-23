@@ -96,6 +96,19 @@ def stop_requested(should_stop):
         return False
 
 
+def remember_stop(should_stop):
+    """``should_stop`` that stays true once it was: work a stopped request left on its own thread must not
+    go on (download, launch, open a browser) when the next run clears the Stop flags."""
+    stopped = threading.Event()
+
+    def check():
+        if not stopped.is_set() and stop_requested(should_stop):
+            stopped.set()
+        return stopped.is_set()
+
+    return check
+
+
 def call_unless_stopped(fn, should_stop, poll_interval=0.1, name="glossarion-stoppable"):
     """Return ``fn()``, or raise ``StopRequested`` as soon as ``should_stop()`` is true.
 

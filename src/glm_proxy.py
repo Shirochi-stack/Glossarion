@@ -1325,21 +1325,13 @@ def ensure_proxy_running(
     """
     if should_stop is None:
         return _ensure_proxy_running(log_fn, account_id, auto_login, notify_started, startup_timeout, None)
-    stopped = threading.Event()
-
-    def stop_seen() -> bool:
-        # Once the request saw the Stop, its start and login below end too, even when a new run
-        # already cleared the flags.
-        if not stopped.is_set() and mobile_runtime.stop_requested(should_stop):
-            stopped.set()
-        return stopped.is_set()
-
+    should_stop = mobile_runtime.remember_stop(should_stop)
     try:
         return mobile_runtime.call_unless_stopped(
             lambda: _ensure_proxy_running(
-                log_fn, account_id, auto_login, notify_started, startup_timeout, stop_seen,
+                log_fn, account_id, auto_login, notify_started, startup_timeout, should_stop,
             ),
-            stop_seen,
+            should_stop,
             name="GlmProxyStart",
         )
     except mobile_runtime.StopRequested:

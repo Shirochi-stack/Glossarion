@@ -3334,6 +3334,7 @@ def ensure_proxy_running(
     """
     if should_stop is None:
         return _ensure_proxy_running(log_fn, notify_started, force_update_check, None)
+    should_stop = mobile_runtime.remember_stop(should_stop)
     try:
         return mobile_runtime.call_unless_stopped(
             lambda: _ensure_proxy_running(log_fn, notify_started, force_update_check, should_stop),
