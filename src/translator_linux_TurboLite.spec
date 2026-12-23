@@ -1307,6 +1307,7 @@ hiddenimports = list(set(hiddenimports))
 hiddenimports.append('websocket')
 
 excludes = [
+    'av', 'av.*',  # PyAV: only the phone app uses it (desktop runs the ffmpeg program)
     # POE (no longer needed; imports guarded by try/except)
     'poe_api_wrapper', 'poe_api_wrapper.*',
     'ballyregan', 'ballyregan.*',
