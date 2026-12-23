@@ -32,7 +32,7 @@ import threading
 import wave
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -874,7 +874,13 @@ class FfmpegBackend(MediaBackend):
         return times
 
     def extract_audio(self, path: str, stream: Stream, out: str, cancel: Any = None) -> None:
-        self._ffmpeg(audio_args(path, stream, out), path, cancel)
+        track = out + ".nut"
+        try:
+            self._ffmpeg(track_args(path, stream, track), path, cancel)
+            self._ffmpeg(audio_args(track, out), path, cancel)
+        finally:
+            with suppress(OSError):
+                os.remove(track)
 
     def detect_silences(self, path: str, noise_db: float, min_seconds: float,
                         cancel: Any = None) -> List[Tuple[float, float]]:
@@ -1340,9 +1346,22 @@ def picture_args(track: str, canvas: Tuple[int, int], out: str) -> List[str]:
             "-enc_time_base", "1:1000", "-c:v", "png", "-compression_level", "1", "-f", "image2", "-frame_pts", "1", out]
 
 
-def audio_args(path: str, stream: Stream, out: str) -> List[str]:
-    return ["-i", path, "-map", f"0:{stream.index}", "-af", "aresample=async=1:first_pts=0", "-ac", "1",
-            "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", "-bitexact", "-f", "wav", out]
+#: A temporary track starts at this second: its format has no times below 0, where an encoder's first samples can be.
+_TRACK_START = 10
+
+
+def track_args(path: str, stream: Stream, track: str) -> List[str]:
+    """The audio in one format, each piece with its time. ffmpeg starts its filters again when the format changes
+    (stereo to 5.1, or a damaged packet that looks like another format), so ``aresample=async`` can't run here: it
+    would put the time so far into the track as silence, at every change."""
+    return ["-i", path, "-map", f"0:{stream.index}", "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le",
+            "-output_ts_offset", str(_TRACK_START), "-f", "nut", track]
+
+
+def audio_args(track: str, out: str) -> List[str]:
+    """The WAV of such a track: silence before a late start and in gaps."""
+    return ["-copyts", "-i", track, "-af", f"aresample=async=1:first_pts={_TRACK_START * SAMPLE_RATE}", "-c:a",
+            "pcm_s16le", "-bitexact", "-f", "wav", out]
 
 
 def silence_args(path: str, noise_db: float, min_seconds: float) -> List[str]:

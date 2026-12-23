@@ -918,6 +918,27 @@ fn whole_file<T>(out: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T
     result
 }
 
+/// A temporary track starts at this second: its format has no times below 0, where an encoder's first samples can be.
+const TRACK_START: u32 = 10;
+
+/// The audio in one format, each piece with its time. ffmpeg starts its filters again when the format changes (stereo to
+/// 5.1, or a damaged packet that looks like another format), so `aresample=async` can't run here: it would put the time so
+/// far into the track as silence, at every change.
+fn track_args(path: &Path, stream: &Stream, track: &Path) -> Vec<String> {
+    let mut args = vec!["-i".to_string(), text(path)];
+    args.extend(strings(&["-map", &format!("0:{}", stream.index), "-ac", "1", "-ar", &SAMPLE_RATE.to_string()]));
+    args.extend(strings(&["-c:a", "pcm_s16le", "-output_ts_offset", &TRACK_START.to_string(), "-f", "nut", &text(track)]));
+    args
+}
+
+/// The WAV of such a track: silence before a late start and in gaps.
+fn audio_args(track: &Path, out: &Path) -> Vec<String> {
+    let resample = format!("aresample=async=1:first_pts={}", TRACK_START * SAMPLE_RATE);
+    let mut args = strings(&["-copyts", "-i", &text(track), "-af", &resample, "-c:a", "pcm_s16le", "-bitexact", "-f", "wav"]);
+    args.push(text(out));
+    args
+}
+
 fn last_line(text: &str) -> &str {
     text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error")
 }
@@ -1084,11 +1105,12 @@ impl FfmpegTools {
     pub fn extract_audio(&self, info: &MediaInfo, out: &Path, stream: Option<&Stream>, cancel: Cancel) -> Result<()> {
         let stream = stream.or_else(|| pick_audio(info, "")).ok_or_else(|| anyhow!("{} has no audio track.", info.name()))?;
         whole_file(out, |partial| {
-            let mut args = vec!["-i".to_string(), text(&info.path)];
-            args.extend(strings(&["-map", &format!("0:{}", stream.index), "-af", "aresample=async=1:first_pts=0", "-ac", "1"]));
-            args.extend(strings(&["-ar", &SAMPLE_RATE.to_string(), "-c:a", "pcm_s16le", "-bitexact", "-f", "wav"]));
-            args.push(partial.to_string_lossy().into_owned());
-            self.run(args, &info.path, "error", cancel)
+            let track = partial.with_file_name(format!("{}.nut", name_of(partial)));
+            let made = self
+                .run(track_args(&info.path, stream, &track), &info.path, "error", cancel)
+                .and_then(|_| self.run(audio_args(&track, partial), &info.path, "error", cancel));
+            let _ = std::fs::remove_file(&track);
+            made
         })?;
         Ok(())
     }
@@ -1467,6 +1489,25 @@ mod tests {
         assert!(silences.len() == 1 && (silences[0].0 - 1.5).abs() < 0.1 && (silences[0].1 - 2.5).abs() < 0.1, "{silences:?}");
         let parts = tools.split_audio(&wav, &at("parts"), WAV_HEADER + 3 * BYTES_PER_SECOND, None).unwrap();
         assert!(parts.len() == 2 && (parts[0].0.end - 2.0).abs() < 0.1, "{parts:?}");
+
+        // damaged AC3 packets that say mono in a stereo track: what comes after them stays at its time in the file
+        let damaged = path("damaged.mkv");
+        let tone = "sine=frequency=440:duration=12,volume='if(between(t,9,10),0,1)':eval=frame";
+        make(vec!["-f", "lavfi", "-i", tone, "-ar", "48000", "-ac", "2", "-c:a", "ac3", &damaged]);
+        let args = strings(&["-v", "error", "-select_streams", "a:0", "-show_packets", "-of", "json", &damaged]);
+        let (_, packets, _) = ffmpeg_deps::run_output(&tools.ffprobe, &args, None).unwrap();
+        let packets: Value = serde_json::from_slice(&packets).unwrap();
+        let mut data = std::fs::read(&damaged).unwrap();
+        for number in [100, 160, 220] {
+            let start: usize = packets["packets"][number]["pos"].as_str().unwrap().parse().unwrap();
+            data[start + 4 + 6] = data[start + 4 + 6] & 0x1f | 0x20; // after the block's own header
+        }
+        std::fs::write(&damaged, data).unwrap();
+        let late = tools.probe(&at("damaged.mkv"), None).unwrap();
+        let wav = at("damaged.wav");
+        tools.extract_audio(&late, &wav, None, None).unwrap();
+        let silences: Vec<_> = tools.detect_silences(&wav, None).unwrap().iter().map(|s| (s.0.round(), s.1.round())).collect();
+        assert_eq!((wav_seconds(&wav).unwrap().round(), silences), (12.0, vec![(9.0, 10.0)]));
 
         // Stop, and a file that is no video
         cancel.cancel();

@@ -674,6 +674,22 @@ def test_real_damaged_audio_is_skipped(engine, ff, tmp_path, codec, args, place)
     assert abs(vm.wav_seconds(vm.extract_audio(info, str(tmp_path / "a.wav"))) - 6) < 0.2
 
 
+@pytest.mark.parametrize("codec, args, place, mask, bits", [
+    ("ac3", ["ac3"], 6, 0x1F, 0x20), ("eac3", ["eac3"], 4, 0xF1, 0x02), ("mp3", ["libmp3lame"], 3, 0xFF, 0xC0)])
+def test_real_damaged_audio_that_looks_like_another_format(engine, ff, tmp_path, codec, args, place, mask, bits):
+    """A damaged header can say mono in a stereo track. What comes after it stays at its time in the file."""
+    path = tmp_path / "in.mkv"
+    ff._ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=12,volume='if(between(t,9,10),0,1)':eval=frame",
+                "-ar", "48000", "-ac", "2", "-c:a", *args, str(path)], "test")
+    damage(ff, path, "a", (100, 160, 220), lambda data: data[:place] + bytes([data[place] & mask | bits]) + data[place + 1:])
+    info = vm.probe(str(path))
+    assert [s.codec for s in info.audio] == [codec]
+    wav = vm.extract_audio(info, str(tmp_path / "a.wav"))
+    assert abs(vm.wav_seconds(wav) - 12) < 0.1
+    assert [(round(start), round(end)) for start, end in vm.detect_silences(wav)] == [(9, 10)]
+    assert sorted(os.listdir(tmp_path)) == ["a.wav", "in.mkv"]
+
+
 def test_real_track_that_is_all_damaged_is_an_error(engine, ff, tmp_path):
     path = tmp_path / "in.mkv"
     ff._ffmpeg(["-f", "lavfi", "-i", "sine=duration=2", "-c:a", "flac", str(path)], "test")
@@ -754,10 +770,10 @@ def test_real_tv_recording(engine, ff, media, tmp_path):
     out = vm.mux(info, [vm.MuxTrack(str(media / "a.srt"), "English")], at("tv.mkv"))
     made = vm.probe(out)
     assert 10 < made.duration < 12.5 and [s.codec for s in made.streams] == ["mpeg2video", "ac3", "subrip"]
-    if engine.name == "PyAV":   # the program starts the 5.1 part again from zero, with silence before it
-        wav = vm.extract_audio(info, at("tv.wav"))
-        first, second = vm.detect_silences(wav)
-        assert abs(vm.wav_seconds(wav) - made.duration) < 0.5 and abs(second[0] - first[0] - 6) < 0.3
+    wav = vm.extract_audio(info, at("tv.wav"))
+    first, second = vm.detect_silences(wav)
+    assert abs(vm.wav_seconds(wav) - made.duration) < 0.5 and abs(second[0] - first[0] - 6) < 0.3
+    if engine.name == "PyAV":
         from av.subtitles.subtitle import BitmapSubtitle
         if not hasattr(BitmapSubtitle, "palette"):
             return   # so is the aspect ratio
