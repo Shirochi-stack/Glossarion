@@ -15,7 +15,7 @@ use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use futures::StreamExt;
 use glossarion_core::config::ConfigStore;
-use glossarion_core::gender_tracking::GenderContext;
+use glossarion_core::relations_view::RequestChapter;
 use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::ImageAttachment;
 use image::DynamicImage;
@@ -530,8 +530,8 @@ pub async fn translate_image_bytes_cached(
         &language,
     );
     // the whole glossary with a picture; the OCR text, once there is one, says which entries are needed
-    let system_for = |source_text: Option<&str>, genders: Option<&GenderContext>| {
-        let request = GlossaryRequest { book_id: env.book_id, source_text, genders, ..Default::default() };
+    let system_for = |source_text: Option<&str>, chapter: Option<&RequestChapter>| {
+        let request = GlossaryRequest { book_id: env.book_id, source_text, chapter, ..Default::default() };
         crate::tsettings::system_with_glossary(env.config, env.glossary, &main_prompt, &request).0
     };
     if s.vision_mode {
@@ -560,11 +560,7 @@ pub async fn translate_image_bytes_cached(
             crate::vision_prepass::read_ocr_chapter(env.config, dir, id.chapter_num as i64 - 1)
                 .map(|html| glossarion_core::glossary::strip_html_to_text(&html))
         });
-        let genders = folder.as_deref().and_then(|dir| {
-            let chapter_num = cache.map(|id| id.chapter_num as f64);
-            GenderContext::for_chapter(env.config, &dir.join("glossary.csv"), chapter_num, "")
-        });
-        let system = system_for(Some(chapter_text.as_deref().unwrap_or(&ocr.text)), genders.as_ref());
+        let system = system_for(Some(chapter_text.as_deref().unwrap_or(&ocr.text)), env.chapter);
         let user = fill(&s.translation_user_prompt, &[("context", context), ("ocr_text", ocr.text)]);
         let raw = env
             .call("image_translate", &format!("{tag}#translate"), &system, &user, Vec::new(), max_tokens)

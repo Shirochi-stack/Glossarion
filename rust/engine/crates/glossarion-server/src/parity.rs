@@ -672,6 +672,7 @@ async fn glossary_attach(
                 .import_file(&book_id_bg, Path::new(&path_str_bg))
                 .unwrap_or(0);
             if let Some(ref dir) = out_dir_bg {
+                glossarion_core::tracker_files::carry(Path::new(&path_str_bg), &dir.join("glossary.csv"));
                 let _ = st_bg.glossary.export_book_files(&book_id_bg, dir);
                 // The book now holds this file: a run does not load it again until it changes.
                 glossarion_core::glossary_files::remember_loaded_glossary(dir, Path::new(&path_str_bg));

@@ -344,6 +344,7 @@ pub fn apply_run_glossary(
         return AppliedGlossary::Empty(path);
     }
     let n = store.replace_all(&book.id, &terms).unwrap_or(0);
+    glossarion_core::tracker_files::carry(&path, &out_dir.join("glossary.csv"));
     let _ = store.export_book_files(&book.id, out_dir);
     gf::remember_loaded_glossary(out_dir, &path);
     log(format!(

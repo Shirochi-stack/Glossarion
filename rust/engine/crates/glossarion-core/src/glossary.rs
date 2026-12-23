@@ -122,6 +122,8 @@ pub struct GlossaryInjection {
     pub excluded_applied_count: usize,
     pub injected_count: usize,
     pub relaxed: bool,
+    /// What the Relations Tracker added, for the log.
+    pub relations_log: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -238,7 +240,7 @@ fn is_cjk_char(c: char) -> bool {
     )
 }
 
-fn strip_fences_and_thinking(raw: &str) -> String {
+pub fn strip_fences_and_thinking(raw: &str) -> String {
     static THINK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = THINK_RE.get_or_init(|| {
         regex::Regex::new(r"(?is)<(?:think|thinking|thought|reasoning)\b[^>]*>.*?</(?:think|thinking|thought|reasoning)>").unwrap()
@@ -345,6 +347,50 @@ fn push_row(
         if let Some(last) = out.last_mut() {
             last.extra = extra;
         }
+    }
+}
+
+/// The columns of an answer's own header row (`type,raw_name,translated_name,...`).
+struct ResponseHeader {
+    columns: Vec<String>,
+    /// The custom ones, in order.
+    fields: Vec<String>,
+}
+
+impl ResponseHeader {
+    fn read(cells: &[&str]) -> Option<Self> {
+        let columns: Vec<String> =
+            cells.iter().map(|c| c.trim().trim_matches('"').to_string()).filter(|c| !c.is_empty()).collect();
+        let has = |name: &str| columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+        if !["type", "raw_name", "translated_name"].iter().all(|name| has(name)) {
+            return None;
+        }
+        let base = |c: &String| ["type", "raw_name", "translated_name", "gender"].iter().any(|b| c.eq_ignore_ascii_case(b));
+        Some(Self { fields: columns.iter().filter(|c| !base(c)).cloned().collect(), columns })
+    }
+
+    /// Add a row whose cells are in the header's order. What a description with an unquoted separator
+    /// spills over the columns stays in the description.
+    fn push(&self, out: &mut Vec<NewGlossaryTerm>, skipped: &mut usize, cells: &[&str], sep: &str) {
+        let at = |name: &str| self.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+        let spilled = if cells.len() > self.columns.len() { at("description") } else { None };
+        let spill = spilled.map(|d| cells[d..].join(sep));
+        let cell = |i: usize| match (&spill, spilled) {
+            (Some(text), Some(d)) if i >= d => if i == d { text.as_str() } else { "" },
+            _ => cells.get(i).copied().unwrap_or(""),
+        };
+        let named = |name: &str| at(name).map(cell).unwrap_or("");
+        let rest: Vec<&str> = self.fields.iter().map(|f| named(f)).collect();
+        push_row(
+            out,
+            skipped,
+            named("raw_name"),
+            named("translated_name"),
+            named("type"),
+            named("gender"),
+            &rest,
+            &self.fields,
+        );
     }
 }
 
@@ -642,9 +688,14 @@ pub fn parse_extraction_response_for(raw: &str, fields: &[String]) -> ParsedGlos
     if cleaned.contains('\u{001F}') || cleaned.contains("\\x1F") {
         result.format = "unit_separator".into();
         let normalized = cleaned.replace("\\x1F", "\u{001F}");
+        let mut header = None;
         for line in normalized.lines() {
             let parts: Vec<&str> = line.split('\u{001F}').map(str::trim).collect();
-            if parts.len() >= 3 {
+            if let Some(found) = ResponseHeader::read(&parts) {
+                header = Some(found);
+            } else if let Some(header) = header.as_ref().filter(|_| parts.len() >= 3) {
+                header.push(&mut result.terms, &mut result.skipped, &parts, "\u{001F}");
+            } else if parts.len() >= 3 {
                 push_row(
                     &mut result.terms,
                     &mut result.skipped,
@@ -738,6 +789,7 @@ pub fn parse_extraction_response_for(raw: &str, fields: &[String]) -> ParsedGlos
         .from_reader(cleaned.as_bytes());
     let mut csv_terms = Vec::new();
     let mut csv_skipped = 0usize;
+    let mut header = None;
     for rec in rdr.records().flatten() {
         // Guard: never let broken JSON lines get split by comma into corrupt glossary entries!
         let first_col = rec.get(0).unwrap_or("").trim();
@@ -749,7 +801,15 @@ pub fn parse_extraction_response_for(raw: &str, fields: &[String]) -> ParsedGlos
             csv_skipped += 1;
             continue;
         }
-        if rec.len() >= 3 {
+        let cells: Vec<&str> = rec.iter().collect();
+        if let Some(found) = ResponseHeader::read(&cells) {
+            header = Some(found);
+            continue;
+        }
+        if let Some(header) = header.as_ref().filter(|_| rec.len() >= 3) {
+            let sep = if delimiter == b'\t' { "\t" } else { "," };
+            header.push(&mut csv_terms, &mut csv_skipped, &cells, sep);
+        } else if rec.len() >= 3 {
             // Detect whether col0 is a category (`type,raw_name,translated_name[,gender,note]`) or `raw,trans,cat`
             let c0 = rec.get(0).unwrap_or("").trim();
             let c1 = rec.get(1).unwrap_or("").trim();
@@ -1260,9 +1320,22 @@ impl GlossaryStore {
         })
     }
 
+    /// Save a book's glossary: settle it with the Relations & Gender Tracker
+    /// ([`Self::settle_with_trackers`]), then write its files.
+    pub fn export_book_files(
+        &self,
+        book_id: &str,
+        output_folder: &Path,
+    ) -> Result<(usize, std::path::PathBuf, std::path::PathBuf)> {
+        if let Err(e) = self.settle_with_trackers(book_id, &output_folder.join("glossary.csv")) {
+            tracing::warn!("could not settle the glossary with its trackers: {e}");
+        }
+        self.write_book_files(book_id, output_folder)
+    }
+
     /// Atomically mirror a book's SQLite glossary to `<output_folder>/glossary.csv` (and `glossary.json`
     /// with "Output legacy JSON format"), in the format the glossary settings choose.
-    pub fn export_book_files(
+    pub fn write_book_files(
         &self,
         book_id: &str,
         output_folder: &Path,

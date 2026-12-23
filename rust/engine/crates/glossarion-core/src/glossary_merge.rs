@@ -7,12 +7,13 @@
 
 use crate::gender_tracking;
 use crate::glossary::{insert_term, extra_to_json, GlossaryStore, GlossaryTerm, NewGlossaryTerm};
-use crate::glossary_dedup::{deduplicate, DedupSettings, Deduped, Row};
+use crate::glossary_dedup::{collapse_gender_variants, deduplicate, DedupSettings, Deduped, Row};
 use crate::glossary_output::ExportOptions;
+use crate::relations_tracking::{self, GlossaryName};
 use anyhow::Result;
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The order the rows are deduplicated in (an earlier row keeps its names).
@@ -45,6 +46,8 @@ pub struct MergeOptions {
     pub without_tracker: bool,
     /// Only let the new rows take the place of older ones ([`RowOrder::NewFirst`]).
     pub only_replace: bool,
+    /// Only fold the male and female rows the gender tracker decides.
+    pub only_genders: bool,
 }
 
 /// What a merge did.
@@ -182,6 +185,38 @@ impl GlossaryStore {
         self.merge_terms(book_id, &[], &MergeOptions::default())
     }
 
+    /// What saving a glossary does with its trackers: a name the gender tracker saw as male and as
+    /// female (or whose gender the user set or excluded) is one row, then both trackers take over the
+    /// glossary's names (`resolve_glossary_gender_variants`, `sync_gender_tracker_with_glossary`,
+    /// `sync_relations_tracker_with_glossary`).
+    pub fn settle_with_trackers(&self, book_id: &str, glossary_csv: &Path) -> Result<()> {
+        let cfg = self.settings();
+        let has_genders = gender_tracking::load_for_glossary(&cfg, glossary_csv).is_some();
+        let has_relations = relations_tracking::tracker_path_for_glossary(glossary_csv).is_file()
+            && cfg.get_bool_any(&[relations_tracking::CONFIG_ENABLE], false);
+        if has_genders {
+            let options = MergeOptions {
+                glossary_csv: Some(glossary_csv.to_path_buf()),
+                only_genders: true,
+                ..Default::default()
+            };
+            self.merge_terms(book_id, &[], &options)?;
+        }
+        if has_genders || has_relations {
+            let export = ExportOptions::from_config(&cfg);
+            let mut terms = self.list(book_id)?;
+            terms.sort_by_cached_key(|t| export.sort_key(t, false));
+            let names: Vec<_> =
+                terms.iter().map(|t| (t.category.clone(), t.source.clone(), t.translation.clone())).collect();
+            gender_tracking::sync_tracker_file(&cfg, glossary_csv, &names)?;
+            if has_relations {
+                let names: Vec<GlossaryName> = terms.iter().map(Into::into).collect();
+                relations_tracking::sync_file(glossary_csv, &names).map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(())
+    }
+
     /// How many rows [`Self::deduplicate`] would remove.
     pub fn count_duplicates(&self, book_id: &str) -> Result<usize> {
         Ok(self.plan_merge(book_id, &[], &MergeOptions::default())?.report.removed)
@@ -276,8 +311,15 @@ impl GlossaryStore {
             .filter(|_| !options.without_tracker)
             .and_then(|csv| gender_tracking::load_for_glossary(&cfg, &csv));
         let rows = report.before.iter().map(Row::from);
-        let deduped = if options.only_replace {
-            Deduped { rows: rows.enumerate().map(|(origin, row)| Row { origin, ..row }).collect(), folded: Vec::new() }
+        let deduped = if options.only_replace || options.only_genders {
+            let rows = rows.enumerate().map(|(origin, row)| Row { origin, ..row }).collect();
+            let rows = match &tracker {
+                Some(tracker) if options.only_genders => {
+                    collapse_gender_variants(&self.dedup_settings(book_id), rows, tracker)
+                }
+                _ => rows,
+            };
+            Deduped { rows, folded: Vec::new() }
         } else {
             deduplicate(&self.dedup_settings(book_id), rows, tracker.as_ref())
         };

@@ -31,7 +31,9 @@ pub mod pdf_writer;
 pub mod profiles;
 pub mod progress;
 pub mod py_text;
-pub mod relations_links;
+pub mod relations_settings;
+pub mod relations_tracking;
+pub mod relations_view;
 pub mod sdlxliff;
 pub mod sdlxliff_book;
 pub mod sidecar;
@@ -41,6 +43,7 @@ pub mod srt;
 pub mod subtitle_formats;
 pub mod text_fixes;
 pub mod taxonomy;
+pub mod tracker_files;
 pub mod txt;
 pub mod unified_glossary;
 

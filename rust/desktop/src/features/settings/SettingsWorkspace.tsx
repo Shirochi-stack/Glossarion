@@ -16,6 +16,7 @@ import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
 import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
 import { CheckExistingOutputRow, NER_TOGGLE_KEYS, NerToggleExtras, QA_NAME_CHECK_KEY } from "../glossary-names/GlossaryNameCheck";
+import { CUSTOM_FIELDS_KEY, CustomGlossaryFields, RELATIONS_TOGGLE, RelationsPromptQuestion, RelationsTrackerExtras } from "./RelationsSettings";
 import { CARD_GAP, cardGridLayout } from "./settingsGrid";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
@@ -51,6 +52,7 @@ function typeRowShown(key: string, config: Record<string, unknown>): boolean {
 
 /** True for the dropdown, Custom types and `extra` rows of a [`TOGGLED_TYPE_ROWS`] entry whose toggle is off. */
 function typeRowDimmed(key: string, config: Record<string, unknown>): boolean {
+  if (key === "glossary_relations_history_mode") return !config[RELATIONS_TOGGLE];
   const row = TOGGLED_TYPE_ROWS.find((r) => r.mode === key || r.custom === key || !!r.extra?.includes(key));
   if (!row) return false;
   const value = config[row.toggle];
@@ -112,10 +114,22 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
         {ner && <NerToggleExtras on={Boolean(value)} />}
       </div>
       <div className={wide ? "w-full" : "justify-self-end"}>
-        <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
+        {meta.key === CUSTOM_FIELDS_KEY ? (
+          <CustomGlossaryFields label={meta.label} value={value} disabled={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
+        ) : (
+          <SettingControl meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
+        )}
       </div>
     </div>
   );
+  if (meta.key === RELATIONS_TOGGLE) {
+    return (
+      <div>
+        {row}
+        <RelationsTrackerExtras />
+      </div>
+    );
+  }
   if (meta.key !== QA_NAME_CHECK_KEY || !value) return row;
   return (
     <>
@@ -716,6 +730,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             </>}
           </div>
         </div>
+        <RelationsPromptQuestion />
         {!showAbout && <Footer />}
       </main>
     </div>

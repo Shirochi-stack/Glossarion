@@ -515,47 +515,103 @@ export interface SdlxliffPieceResponse {
   result?: { translated: number; error: string; message: string };
 }
 
-export interface RelationsNode {
+/** A name of the tracker; `id` is its tracker key. */
+export interface RelationsName {
   id: string;
   raw_name: string;
   label: string;
+  /** False: not (or no longer) in the glossary. */
+  listed?: boolean;
+}
+
+export interface RelationsNode extends RelationsName {
   gender: string;
   degree: number;
   listed: boolean;
   gender_only: boolean;
+  /** The description written at the shown chapter. */
+  description?: string | null;
 }
 
 export interface RelationsEdge {
   a: string;
   b: string;
-  label_ab: string;
-  label_ba: string;
-  former_ab: string[];
-  former_ba: string[];
+  /** The label as drawn, and who is what to whom. */
+  text: string;
+  lines: string[];
   changed: boolean;
-  since: number | string | null;
-  /** A same-character link: one of the two is another name of the other (`same_main`). */
+  /** One of the two is another name of the other (`main`). */
   same_character?: boolean;
-  same_main?: string | null;
+  main: string | null;
 }
 
-/** One character under several names (tracker keys). */
-export interface SameCharacterGroup {
-  main: string;
-  aliases: string[];
-}
-
+/** The Relations & Gender Tracker window at a chapter (`/api/relations/graph`). */
 export interface RelationsGraph {
   found: boolean;
-  message?: string;
+  message: string;
   nodes: RelationsNode[];
   edges: RelationsEdge[];
-  same_character_groups?: SameCharacterGroup[];
-  chapters: [number | null, number | null];
-  mode?: string;
-  has_gender_tracker?: boolean;
+  /** Every chapter's names and relations: what the picture is laid out by. */
+  arrange: { nodes: { id: string; label: string }[]; edges: { a: string; b: string; text: string }[] };
+  chapters: [number, number] | null;
+  view: { hidden: string[]; show_relations: boolean; show_gender: boolean };
+  /** Every name drawn at some chapter, and every name a relation can be given to. */
+  names: RelationsName[];
+  known_names: RelationsName[];
+  /** Changes when a tracker or the glossary does. */
+  stamp: string;
+  /** The window's last edit, which Undo takes back. */
+  undo: string | null;
 }
 
+export interface TrackedDescription {
+  chapter_num: number | null;
+  chapter_file?: string;
+  text: string;
+}
+
+export interface TrackedRelation {
+  target_key: string;
+  target_raw: string;
+  target_translated: string;
+  current: string;
+  timeline: { label: string; from_chapter: number | null; to_chapter: number | null }[];
+  /** Labels seen once that the tracker ignores. */
+  blips: { label: string; chapter_num: number | null; chapter_file?: string; flip?: boolean }[];
+}
+
+/** One character up to a chapter (`/api/relations/history`). */
+export interface RelationsHistory {
+  gender_text: string;
+  gender: { current?: string; source?: string };
+  written: TrackedDescription | null;
+  earlier: TrackedDescription[];
+  /** "chapter": the description is recorded per chapter; else it is the glossary's. */
+  source: string;
+  descriptions: TrackedDescription[];
+  same_character: { is_main: boolean; others: string[] } | null;
+  relations: TrackedRelation[];
+}
+
+/** One edit of the trackers: `what` names it for Undo. */
+export interface RelationsEdit {
+  op: string;
+  what: string;
+  raw_name?: string;
+  translated?: string;
+  other?: string;
+  other_translated?: string;
+  chapter?: number | null;
+  chapter_file?: string;
+  [field: string]: unknown;
+}
+
+/** The glossary prompts that lack `{relations_instruction}`: the warning, the line to add, the question. */
+export interface RelationsPromptCheck {
+  warning: string;
+  line: string;
+  question: string;
+}
 /** The "Resolve Tracked Gender" dialog's content (`/api/relations/gender`). */
 export interface GenderResolution {
   found: boolean;
@@ -804,23 +860,6 @@ export interface InteractiveStyles {
   class_vocabulary: string[];
   presets: Array<{ name: string; builtin: boolean; css: string; classes: string[] }>;
   warnings?: string[];
-}
-
-export interface RelationsHistory {
-  found: boolean;
-  raw_name?: string;
-  relations: Array<{
-    target: string;
-    target_raw: string;
-    target_translated: string;
-    runs: Array<{ label: string; from_chapter: number | null; to_chapter: number | null; count: number }>;
-  }>;
-  descriptions: Array<{ chapter_num: number | null; chapter_file: string; text: string }>;
-  gender: {
-    current: string;
-    source: string;
-    timeline: Array<{ gender: string; span: string; count: number }>;
-  } | null;
 }
 
 /** The Review panel's view of the selection's review files (/api/review/*). */
@@ -1720,29 +1759,23 @@ export class Api {
       method: "POST",
       body: JSON.stringify(patch),
     });
-  relationsGraph = (body: {
-    folder: string;
-    up_to_chapter?: number | null;
-    show_unlisted?: boolean;
-    show_gender?: boolean;
-    mode?: "previous" | "full" | "current";
-  }) =>
-    this.request<RelationsGraph>("/api/relations/graph", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  relationsHistory = (body: { folder: string; raw_name: string; up_to_chapter?: number | null }) =>
-    this.request<RelationsHistory>("/api/relations/history", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  /** Link `alias` as another name of `main` (tracker keys or raw names), or unlink the two. */
-  setSameCharacter = (body: { folder: string; main: string; alias: string; linked: boolean }) =>
-    this.request<{ ok: boolean; changed: boolean }>("/api/relations/same-character", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  genderStatuses = (folder: string) =>
+  private relations = <T>(what: string, body: object) =>
+    this.request<T>(`/api/relations/${what}`, { method: "POST", body: JSON.stringify(body) });
+  /** `window` names the open window: its Undo list is its own. */
+  relationsGraph = (body: { folder: string; window: string; chapter: number | null; show_unlisted: boolean; show_former: boolean }) =>
+    this.relations<RelationsGraph>("graph", body);
+  relationsHistory = (body: { folder: string; raw_name: string; chapter: number | null }) =>
+    this.relations<RelationsHistory>("history", body);
+  /** What b is to a, and what a is to b. */
+  relationsLabels = (body: { folder: string; a: string; b: string; chapter: number | null }) =>
+    this.relations<{ ab: string; ba: string }>("labels", body);
+  relationsStamp = (folder: string) => this.relations<{ stamp: string }>("stamp", { folder });
+  relationsEdit = (body: RelationsEdit & { folder: string; window: string }) =>
+    this.relations<{ changed: boolean }>("edit", body);
+  relationsUndo = (folder: string, window: string) =>
+    this.relations<{ undone: boolean; message: string }>("undo", { folder, window });
+  relationsPrompts = (reset = false) => this.relations<RelationsPromptCheck>("prompts", { reset });
+  /** The rows of tracked names, by row id. */  genderStatuses = (folder: string) =>
     this.request<{ found: boolean; statuses: Record<string, GenderStatus> }>("/api/relations/gender/statuses", {
       method: "POST",
       body: JSON.stringify({ folder }),

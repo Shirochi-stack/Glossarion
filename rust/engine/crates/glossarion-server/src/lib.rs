@@ -205,6 +205,10 @@ impl AppState {
                 }
             }
         }
+        // No config of any kind: the Relations Tracker toggles start on, as PySide6's fresh config has them.
+        if config.get_all().map(|m| m.is_empty()).unwrap_or(false) {
+            let _ = config.patch(&glossarion_core::relations_settings::fresh_settings());
+        }
         // Interactive Images, once: the saved planner / reference prompts get their new
         // {priority_characters} / "This sheet" lines and the profile prompt its outfits JSON
         // (PySide6 InteractiveImagesProfiles' one-time migration); a line removed later stays removed.
@@ -429,13 +433,21 @@ async fn patch_config(
         .cloned()
         .unwrap_or(body);
     match st.config.patch_with_backup(&updates) {
-        Ok((cfg, backup)) => Json(json!({
-            "applied": updates,
-            "state": {},
-            "backup": backup,
-            "config": cfg,
-        }))
-        .into_response(),
+        Ok((cfg, backup)) => {
+            // Saving one of these changes the others too (the Relations Tracker's column).
+            let mut applied = updates;
+            let linked = ["glossary_enable_relations_tracker", "glossary_relations_field_name", "custom_glossary_fields"];
+            if linked.iter().any(|k| applied.contains_key(*k)) {
+                applied.extend(linked.iter().filter_map(|k| Some((k.to_string(), cfg.get(*k)?.clone()))));
+            }
+            Json(json!({
+                "applied": applied,
+                "state": {},
+                "backup": backup,
+                "config": cfg,
+            }))
+            .into_response()
+        }
         Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
 }
@@ -2234,6 +2246,7 @@ async fn import_library(
             let import_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, usize)> {
                 let n = st_bg.glossary.import_file(&bid_bg, &path_bg)?;
                 if let Some(ref dir) = out_bg {
+                    glossarion_core::tracker_files::carry(&path_bg, &dir.join("glossary.csv"));
                     let _ = st_bg.glossary.export_book_files(&bid_bg, dir);
                 }
                 if n > 0 {
@@ -2930,19 +2943,21 @@ async fn patch_glossary_entry(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
-    let old_translation = st
+    let before = st
         .glossary
         .list(&book_id)
         .ok()
-        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id))
-        .map(|t| t.translation);
+        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id));
     match st.glossary.update(entry_id, &body.fields) {
         Ok(()) => {
             if let Some(ref dir) = out_dir {
+                if let Some(before) = before.as_ref().filter(|_| body.fields.contains_key("gender")) {
+                    relations_view::gender_edited(&st, &book_id, dir, before);
+                }
                 let _ = st.glossary.export_book_files(&book_id, dir);
                 // "Update output files on save": the changed translated name in the book's files too
                 let new_translation = body.fields.get("translation").and_then(|v| v.as_str());
-                if let (Some(old), Some(new)) = (old_translation, new_translation) {
+                if let (Some(old), Some(new)) = (before.map(|t| t.translation), new_translation) {
                     if glossarion_core::glossary_output::update_html_on_save(&st.config) {
                         let (files, repl) = glossarion_core::glossary_output::update_output_files(
                             dir,
@@ -3126,6 +3141,10 @@ async fn reset_glossary(
     {
         Ok((removed_terms, removed_progress)) => {
             if !body.progress_only {
+                // the names it tracked go with it (PySide6's Delete Glossary)
+                if let Some(dir) = out_dir.as_deref() {
+                    glossarion_core::tracker_files::remove(&dir.join("glossary.csv"));
+                }
                 record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "reset");
             }
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);

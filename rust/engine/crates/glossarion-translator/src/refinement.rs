@@ -349,12 +349,6 @@ impl<'a> Ctx<'a> {
         } else {
             format!("{compression_raw}\n\n{html}")
         };
-        let genders = glossarion_core::gender_tracking::GenderContext::for_chapter(
-            self.config,
-            &self.out_dir.join("glossary.csv"),
-            None,
-            "",
-        );
         let (system, inj) = crate::tsettings::system_with_glossary(
             self.config,
             self.glossary,
@@ -363,7 +357,6 @@ impl<'a> Ctx<'a> {
                 book_id: &self.book.id,
                 source_text: Some(&source),
                 translated_text: self.exclude_applied_glossary.then_some(html),
-                genders: genders.as_ref(),
                 ..Default::default()
             },
         );

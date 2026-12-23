@@ -15,6 +15,8 @@ use crate::glossary_matching::{Prepared, TranslatedText};
 use crate::glossary_output::ExportOptions;
 use crate::glossary_rules::CompressionSettings;
 use crate::py_text;
+use crate::relations_tracking;
+use crate::relations_view::{self, RequestChapter};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,8 +33,8 @@ pub struct GlossaryRequest<'a> {
     pub source_text: Option<&'a str>,
     /// The translation so far (refinement): entries already applied in it are left out.
     pub translated_text: Option<&'a str>,
-    /// The Relations & Gender Tracker's genders for this chapter.
-    pub genders: Option<&'a GenderContext>,
+    /// The chapter of the request, whose genders and relations the Relations & Gender Tracker gives.
+    pub chapter: Option<&'a RequestChapter>,
     /// The text was read by OCR, which drops most Korean word spaces (manga pages).
     pub ocr_source: bool,
     /// Without the extension and the unified glossary (manga pages, async batch).
@@ -45,7 +47,6 @@ struct Source<'a> {
     path: Option<PathBuf>,
     exclude: HashSet<String>,
     aliases: Option<&'a HashMap<String, Vec<String>>>,
-    genders: Option<&'a GenderContext>,
     max_whole_chars: Option<usize>,
 }
 
@@ -87,7 +88,6 @@ impl GlossaryStore {
             path: path.clone(),
             exclude: HashSet::new(),
             aliases: Some(&aliases),
-            genders: req.genders,
             max_whole_chars: None,
         }];
         if !req.book_only {
@@ -99,7 +99,6 @@ impl GlossaryStore {
                         path: path.as_ref().map(|p| p.with_file_name("glossary_extension.csv")).or(Some(file.clone())),
                         exclude: sent.clone(),
                         aliases: None,
-                        genders: None,
                         max_whole_chars: None,
                     });
                     sent.extend(raw_names(&load_extension_terms(&file)));
@@ -112,7 +111,6 @@ impl GlossaryStore {
                         path: Some(file),
                         exclude: sent,
                         aliases: None,
-                        genders: None,
                         max_whole_chars: Some(MAX_WHOLE_UNIFIED_CHARS),
                     });
                 }
@@ -125,11 +123,13 @@ impl GlossaryStore {
         let mut out = GlossaryInjection { total_in_glossary: rows.len(), ..Default::default() };
         let mut texts: Vec<String> = Vec::new();
         for (n, s) in sources.iter().enumerate() {
+            // each glossary's genders are those of the tracker beside it
+            let genders = s.path.as_deref().and_then(|p| GenderContext::for_request(&cfg, p, req.chapter));
             let opts = CompressOptions {
                 glossary_path: s.path.as_deref(),
                 exclude_raw_names: Some(&s.exclude),
                 translated_text: translated.as_ref(),
-                genders: s.genders,
+                genders: genders.as_ref(),
                 ocr_source: req.ocr_source,
                 aliases: s.aliases,
                 logs_dir: self.logs_dir(),
@@ -150,6 +150,14 @@ impl GlossaryStore {
             out.relaxed |= n == 0 && piece.relaxed;
             texts.push(piece.text);
         }
+        // only the book's own glossary gets the relations column
+        let relations = path.as_deref().and_then(|p| relations_column(&cfg, p, &texts[0], req.chapter?));
+        let mut extra_column = None;
+        if let Some((text, line, field)) = relations {
+            out.relations_log = Some(line);
+            extra_column = (text != texts[0]).then_some(field);
+            texts[0] = text;
+        }
         if let (Some(prepared), true) = (&prepared, texts.len() > 1) {
             // A short name that is only there inside a longer name another glossary sends.
             let pieces = texts
@@ -161,9 +169,30 @@ impl GlossaryStore {
         }
         out.injected_count = texts.iter().map(|t| count_entries(t)).sum();
         out.matched_count = out.injected_count + out.excluded_applied_count;
-        out.prompt_block = merge_glossary_texts(&texts, &[]);
+        out.prompt_block = merge_glossary_texts(&texts, extra_column.as_deref().as_slice());
         Ok(out)
     }
+}
+
+/// `_inject_glossary_relations`: the glossary text with what the Relations Tracker (when it is on)
+/// knows up to `chapter`, the line for the log and the column's name.
+fn relations_column(
+    cfg: &crate::config::ConfigStore,
+    glossary_path: &Path,
+    text: &str,
+    chapter: &RequestChapter,
+) -> Option<(String, String, String)> {
+    if !cfg.get_bool_any(&[relations_tracking::CONFIG_ENABLE], false) {
+        return None;
+    }
+    let tracker = relations_tracking::load_for_glossary(glossary_path)?;
+    let mode = cfg.get_str(relations_tracking::CONFIG_HISTORY_MODE).unwrap_or_default();
+    let field = crate::glossary_prompt::relations_field_name(
+        &cfg.get_str(relations_tracking::CONFIG_FIELD).unwrap_or_default(),
+    );
+    let (text, stats) =
+        relations_view::inject_relations_column(text, &tracker, chapter, &field, relations_view::history_mode(&mode))?;
+    Some((text, stats.log_line(), field))
 }
 
 fn raw_names(terms: &[GlossaryTerm]) -> HashSet<String> {
@@ -278,6 +307,55 @@ mod tests {
         assert_eq!(block(&store, Some("늑대가 서준을 보았다.")), "");
         let whole = block(&store, None);
         assert!(whole.contains("하린") && !whole.contains("서준"));
+    }
+
+    /// The trackers of the book speak for the chapter of the request; the extension has its own.
+    #[test]
+    fn a_request_carries_the_genders_and_relations_known_at_its_chapter() {
+        let ext_dir = tempfile::tempdir().unwrap();
+        let ext = ext_dir.path().join("more.csv");
+        std::fs::write(&ext, "Glossary Columns: translated_name (raw_name) [gender]\n=== CHARACTERS ===\n* Doyun (도윤) [male]\n").unwrap();
+        let (dir, store) = store(&[
+            ("glossary_enable_relations_tracker", json!(true)),
+            ("add_additional_glossary", json!(true)),
+            ("additional_glossary_path", json!(ext.to_string_lossy())),
+        ]);
+        store.add("b1", &term("하린", "Harin", "character", "Female")).unwrap();
+        store.add("b1", &term("서연", "Seoyeon", "character", "Female")).unwrap();
+        let folder = dir.path().join("Book");
+        let place = |n: i64| json!({"chapter_index": n - 1, "chapter_num": n, "chapter_file": format!("c{n}.xhtml")});
+        let seen = |n: i64, field: &str, value: &str| {
+            let mut o = place(n);
+            o[field] = json!(value);
+            o
+        };
+        let relations = json!({"version": 1, "entries": {"서연": {"raw_name": "서연", "translated_name": "Seoyeon", "relations": {
+            "하린": {"target_raw": "하린", "target_translated": "Harin",
+                    "occurrences": [seen(1, "label", "Rival"), seen(4, "label", "Friend")]}}}}});
+        std::fs::write(folder.join("relations_tracker.json"), relations.to_string()).unwrap();
+        let genders = json!({"entries": {"하린": {"raw_name": "하린", "decision": "auto", "genders": {},
+            "occurrences": [seen(1, "gender", "male"), seen(4, "gender", "female")]}}});
+        std::fs::write(folder.join("gender_gender_tracker.json"), genders.to_string()).unwrap();
+        let send = |chapter: Option<&RequestChapter>| {
+            let req = GlossaryRequest { book_id: "b1", source_text: Some("하린, 서연, 도윤"), chapter, ..Default::default() };
+            store.request_block(&req).unwrap()
+        };
+        let at = |n: i64| RequestChapter { num: Some(n as f64), file: format!("c{n}.xhtml"), ..Default::default() };
+        let early = send(Some(&at(1)));
+        assert!(early.prompt_block.contains("* 하린 = Harin [Male]"), "{}", early.prompt_block);
+        assert!(early.prompt_block.contains("Rival") && !early.prompt_block.contains("Friend"), "{}", early.prompt_block);
+        assert!(early.prompt_block.contains("도윤"));
+        assert!(early.relations_log.unwrap().contains("up to Ch. 1"));
+        let late = send(Some(&at(4))).prompt_block;
+        assert!(late.contains("하린 = Harin [Female]") && late.contains("Friend"), "{late}");
+        // no chapter, or the book title: no relations
+        let title = RequestChapter { whole_book: true, ..Default::default() };
+        for chapter in [None, Some(&title)] {
+            let sent = send(chapter);
+            assert!(!sent.prompt_block.contains("Rival") && sent.relations_log.is_none());
+        }
+        store.settings().patch(&[("glossary_enable_relations_tracker".into(), json!(false))].into_iter().collect()).unwrap();
+        assert!(!send(Some(&at(4))).prompt_block.contains("Friend"));
     }
 
     #[test]

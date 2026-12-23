@@ -654,7 +654,7 @@ fn align_variant_translations(settings: &DedupSettings, rows: &mut [Row]) {
 
 /// `collapse_tracked_gender_variants`: one row for each name the tracker saw as male and as female,
 /// or whose decision is "Exclude Gender Column", with the gender the tracker resolves to.
-fn collapse_gender_variants(settings: &DedupSettings, rows: Vec<Row>, tracker: &Value) -> Vec<Row> {
+pub fn collapse_gender_variants(settings: &DedupSettings, rows: Vec<Row>, tracker: &Value) -> Vec<Row> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {

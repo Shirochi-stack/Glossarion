@@ -14,7 +14,7 @@ use crate::events::EventBus;
 use anyhow::Result;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::epub::{extract_html_heading, is_generic_chapter_stem};
-use glossarion_core::gender_tracking::GenderContext;
+use glossarion_core::relations_view::RequestChapter;
 use glossarion_core::glossary::GlossaryStore;
 use glossarion_core::glossary_request::GlossaryRequest;
 use glossarion_providers::{ChatMessage, CompletionRequest, ProviderRegistry};
@@ -1009,13 +1009,11 @@ pub async fn translate_book_headers(
                     break;
                 }
                 let titles = header_batch_json(&batch);
-                let genders = batch.first().and_then(|(number, _)| {
-                    GenderContext::for_chapter(config, &output_dir.join("glossary.csv"), Some(*number as f64), "")
-                });
+                let chapter = batch.first().map(|(number, _)| RequestChapter { num: Some(*number as f64), ..Default::default() });
                 let request = GlossaryRequest {
                     book_id,
                     source_text: Some(&titles),
-                    genders: genders.as_ref(),
+                    chapter: chapter.as_ref(),
                     ..Default::default()
                 };
                 let (system_prompt, _) =

@@ -7,7 +7,7 @@
 //! are romanized by rule; Han characters cannot be, and `None` means "cannot tell".
 
 use crate::py_text;
-use crate::relations_links::sequence_ratio;
+use crate::relations_tracking::sequence_ratio;
 use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 

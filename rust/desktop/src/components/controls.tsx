@@ -338,14 +338,20 @@ export function SelectDropdown({ options, value, onChange, disabled, label, clas
 }
 
 /** Interactive tag-chip editor for list settings (eliminates raw JSON `[]` brackets!). */
-export function TagListField({ label, value, onChange, disabled }: {
+export function TagListField({ label, value, onChange, disabled, renderItem, refuse }: {
   label: string; value: unknown; onChange: (v: string[]) => void; disabled: boolean;
+  /** Another chip for an item; null: the usual one. */
+  renderItem?: (item: string) => ReactNode;
+  /** True: the typed item is not added. */
+  refuse?: (item: string) => boolean;
 }) {
   const items = Array.isArray(value) ? value.map((x) => String(x)) : [];
   const [draft, setDraft] = useState("");
   const add = () => {
     const clean = draft.trim();
-    if (!clean || items.includes(clean)) return;
+    if (!clean) return;
+    if (refuse?.(clean)) return setDraft("");
+    if (items.includes(clean)) return;
     onChange([...items, clean]);
     setDraft("");
   };
@@ -353,7 +359,7 @@ export function TagListField({ label, value, onChange, disabled }: {
     <div className="w-full space-y-2">
       {items.length > 0 ? (
         <div className="flex flex-wrap gap-1.5">
-          {items.map((item, idx) => (
+          {items.map((item, idx) => renderItem?.(item) ?? (
             <span
               key={`${item}-${idx}`}
               className="inline-flex items-center gap-1.5 rounded-[6px] border border-hairline bg-field px-2.5 py-1 text-[12px] text-fg"

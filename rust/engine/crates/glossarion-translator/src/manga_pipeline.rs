@@ -40,6 +40,8 @@ pub struct PageEnv<'a> {
     pub settings: &'a MangaSettings,
     /// Advanced > RAM cap: the gate before reading, mask creation and inpainting.
     pub ram_gate: Option<&'a crate::manga_ram::RamGate>,
+    /// The book chapter the page belongs to.
+    pub chapter: Option<&'a glossarion_core::relations_view::RequestChapter>,
 }
 
 impl PageEnv<'_> {

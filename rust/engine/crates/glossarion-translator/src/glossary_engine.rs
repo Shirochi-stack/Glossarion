@@ -18,9 +18,10 @@ use glossarion_core::glossary_history::{self, PassInfo};
 use glossarion_core::glossary_merge::{MergeOptions, MergeReport, RowOrder};
 use glossarion_core::profiles;
 use glossarion_core::progress::ChapterProgress;
+use glossarion_core::relations_tracking::{self, ChapterUnit, RecordBatch, RecordChapter, RelationRow};
 use glossarion_providers::{ChatMessage, CompletionRequest, KeyContext, ProviderRegistry};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -121,12 +122,16 @@ pub fn harvest_and_sync_glossary(
     chapter_label: &str,
     raw_block: &str,
     history: &PassInfo,
+    place: &ChapterPlace,
 ) {
-    let (parsed, skipped) = harvested_terms(glossary, book, raw_block, false);
+    let harvest = harvested_terms(glossary, book, raw_block, false);
     let (mut added, mut merged) = (0, 0);
-    if !parsed.terms.is_empty() {
-        let items = with_chapter(&parsed.terms, chapter_label);
+    if !harvest.parsed.terms.is_empty() {
+        let items = with_chapter(&harvest.parsed.terms, chapter_label);
         let gpath = book_glossary_csv(book);
+        let config = glossary.settings();
+        record_relation_rows(&config, bus, job_id, book, &harvest.relations, &[(place, "")]);
+        record_gender_observations(&config, &gpath, &book.source_path, &harvest.parsed.terms, &[(place, "")]);
         let chapter = chapter_label.trim().parse().ok();
         let options = MergeOptions::default();
         match merge_and_record(glossary, &gpath, &book.id, &items, options, Some(history), chapter) {
@@ -134,7 +139,8 @@ pub fn harvest_and_sync_glossary(
             Err(e) => tracing::warn!("could not merge the entries into the glossary: {e}"),
         }
     }
-    report_harvest(glossary, bus, job_id, book, chapter_label, raw_block, &parsed, (added, merged, skipped));
+    let total = glossary.export_book_files(&book.id, Path::new(&book.output_folder)).map(|(n, _, _)| n).ok();
+    report_harvest(glossary, bus, job_id, book, chapter_label, raw_block, &harvest, (added, merged), total);
 }
 
 fn with_chapter(terms: &[NewGlossaryTerm], chapter_label: &str) -> Vec<(NewGlossaryTerm, String)> {
@@ -223,34 +229,119 @@ struct RunTrack {
     batches_total: std::sync::atomic::AtomicUsize,
 }
 
+/// Where the Relations & Gender Tracker files a chapter: its place in the book's chapters (from 0), its
+/// number and its file name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChapterPlace {
+    pub index: i64,
+    pub num: i64,
+    pub file: String,
+}
+
+impl ChapterPlace {
+    fn recorded(&self) -> RecordChapter {
+        RecordChapter { index: json!(self.index), num: json!(self.num), file: self.file.clone() }
+    }
+}
+
+/// `_chapter_positions`: the places of an extraction's `chapters`, by chapter key. In an EPUB the
+/// number is the last one in the file name; with "Use Spine Order" it is the place among
+/// `reading_order`'s files (file, special). Every other source counts its chapters.
+fn chapter_places(
+    use_spine_order: bool,
+    chapters: &[&ChapterProgress],
+    reading_order: &[(String, bool)],
+) -> HashMap<String, ChapterPlace> {
+    use crate::chapter_numbers::{base_name, last_number, strip_last_extension};
+    let mut spine: HashMap<String, i64> = HashMap::new();
+    if use_spine_order {
+        for (at, (file, _)) in reading_order.iter().filter(|(_, special)| !special).enumerate() {
+            let name = base_name(file);
+            spine.insert(strip_last_extension(&name).to_string(), at as i64 + 1);
+            spine.insert(name, at as i64 + 1);
+        }
+    }
+    let files: Vec<String> = chapters.iter().map(|c| base_name(&c.source_href)).collect();
+    let in_spine = |file: &str| spine.get(file).or_else(|| spine.get(strip_last_extension(file))).copied();
+    let by_spine = files.iter().any(|f| in_spine(f).is_some());
+    chapters
+        .iter()
+        .zip(files)
+        .enumerate()
+        .map(|(i, (ch, file))| {
+            let index = i as i64;
+            let num = if by_spine {
+                in_spine(&file)
+            } else if reading_order.is_empty() {
+                None
+            } else {
+                last_number(strip_last_extension(&file))
+            };
+            (ch.key.clone(), ChapterPlace { index, num: num.unwrap_or(index + 1), file })
+        })
+        .collect()
+}
+
+/// What a request's answer gives.
+struct Harvest {
+    /// The entries the glossary takes.
+    parsed: ParsedGlossaryResponse,
+    /// How many were left out.
+    skipped: usize,
+    /// The entries as the Relations Tracker reads them (empty while it is off).
+    relations: Vec<RelationRow>,
+}
+
 /// The entries of a request's answer that the glossary takes: the parser's checks, the entry type and
-/// script filters and, in Minimal, "Remove honorifics from extracted names". Also returns how many
-/// were left out.
-fn harvested_terms(
-    glossary: &GlossaryStore,
-    book: &BookRecord,
-    raw_block: &str,
-    minimal: bool,
-) -> (ParsedGlossaryResponse, usize) {
+/// script filters and, in Minimal, "Remove honorifics from extracted names".
+fn harvested_terms(glossary: &GlossaryStore, book: &BookRecord, raw_block: &str, minimal: bool) -> Harvest {
+    let config = glossary.settings();
+    let settings = crate::glossary_settings::prompt_settings(&config);
+    let mut fields = crate::glossary_settings::response_custom_fields(&config, minimal);
+    let mut relations = Vec::new();
+    let mut answer = std::borrow::Cow::from(raw_block);
+    if minimal && fields.iter().any(|f| settings.is_relations_field(f)) {
+        let known: Vec<String> = glossary.list(&book.id).unwrap_or_default().iter().map(|t| t.source.clone()).collect();
+        let (rest, rows) = without_relations(raw_block, &fields, &settings.relations_field(), &known);
+        fields.retain(|f| !settings.is_relations_field(f));
+        (answer, relations) = (rest.into(), rows);
+    }
+    let mut parsed = parse_extraction_response_for(&answer, &fields);
+    let before = parsed.terms.len() + parsed.skipped;
+    let source_is_cjk = || glossarion_core::unified_glossary::book_source_is_cjk(glossary, &book.id);
+    filter_extracted_terms(&config, &mut parsed.terms, source_is_cjk, &mut parsed.warnings);
+    crate::glossary_settings::filter_harvested_terms(&config, &mut parsed.terms, minimal);
+    if settings.relations_tracker && !minimal {
+        relations = parsed.terms.iter().map(|t| relation_row(t, &settings)).collect();
+    }
     // The rows' cells after gender are the prompt's custom columns; the relations column (the
     // Relations Tracker's) is not kept in the glossary.
-    let settings = glossary.settings();
-    let mut parsed =
-        parse_extraction_response_for(raw_block, &crate::glossary_settings::response_custom_fields(&settings, minimal));
-    let kept_fields = glossarion_core::glossary_output::persisted_custom_fields(&settings);
+    let kept_fields = glossarion_core::glossary_output::persisted_custom_fields(&config);
     for t in &mut parsed.terms {
         t.extra.retain(|k, _| kept_fields.iter().any(|f| f == k));
     }
-    let before = parsed.terms.len() + parsed.skipped;
-    let source_is_cjk = || glossarion_core::unified_glossary::book_source_is_cjk(glossary, &book.id);
-    filter_extracted_terms(&settings, &mut parsed.terms, source_is_cjk, &mut parsed.warnings);
-    crate::glossary_settings::filter_harvested_terms(&settings, &mut parsed.terms, minimal);
-    let skipped = before - parsed.terms.len();
-    (parsed, skipped)
+    Harvest { skipped: before - parsed.terms.len(), parsed, relations }
 }
 
-/// An extraction request's entries, stored as they came; the run deduplicates them with the batch.
-/// Returns the entries (what the gender tracker records).
+/// A Minimal answer without its relations column (`custom` are the prompt's columns after gender), and
+/// its rows that had a relations cell. An answer in JSON is left as it is.
+fn without_relations(answer: &str, custom: &[String], field: &str, known: &[String]) -> (String, Vec<RelationRow>) {
+    let text = glossarion_core::glossary::strip_fences_and_thinking(answer);
+    if text.starts_with(['[', '{']) {
+        return (text, Vec::new());
+    }
+    let text = text.replace("\\x1F", "\u{1f}").replace("\\x1f", "\u{1f}");
+    let sep = ['\u{1f}', '\t'].into_iter().find(|c| text.contains(*c)).unwrap_or(',');
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let base = ["type", "raw_name", "translated_name", "gender"].map(String::from);
+    let columns: Vec<String> = base.into_iter().chain(custom.iter().cloned()).collect();
+    let known = known.iter().map(|raw| relations_tracking::tracker_key(raw));
+    let (lines, rows) = relations_tracking::detach_relations_cells(&lines, sep, &columns, field, known);
+    (lines.join("\n"), rows)
+}
+
+/// An extraction request's entries, stored as they came; the run deduplicates them with the batch and
+/// settles them with the trackers then.
 fn harvest_request(
     glossary: &GlossaryStore,
     bus: &EventBus,
@@ -259,18 +350,20 @@ fn harvest_request(
     chapter_label: &str,
     raw_block: &str,
     minimal: bool,
-) -> Vec<NewGlossaryTerm> {
-    let (parsed, skipped) = harvested_terms(glossary, book, raw_block, minimal);
-    let added = glossary.append_terms(&book.id, &with_chapter(&parsed.terms, chapter_label)).unwrap_or_else(|e| {
-        tracing::warn!("could not store the glossary entries: {e}");
-        0
-    });
-    report_harvest(glossary, bus, job_id, book, chapter_label, raw_block, &parsed, (added, 0, skipped));
-    parsed.terms
+) -> Harvest {
+    let harvest = harvested_terms(glossary, book, raw_block, minimal);
+    let added =
+        glossary.append_terms(&book.id, &with_chapter(&harvest.parsed.terms, chapter_label)).unwrap_or_else(|e| {
+            tracing::warn!("could not store the glossary entries: {e}");
+            0
+        });
+    let total = glossary.write_book_files(&book.id, Path::new(&book.output_folder)).map(|(n, _, _)| n).ok();
+    report_harvest(glossary, bus, job_id, book, chapter_label, raw_block, &harvest, (added, 0), total);
+    harvest
 }
 
-/// Write the glossary files and tell the log and the open windows what a request gave
-/// (`(added, merged, skipped)`).
+/// Tell the log and the open windows what a request gave (`(added, merged)`) and how many entries the
+/// glossary has now.
 #[allow(clippy::too_many_arguments)]
 fn report_harvest(
     glossary: &GlossaryStore,
@@ -279,14 +372,11 @@ fn report_harvest(
     book: &BookRecord,
     chapter_label: &str,
     raw_block: &str,
-    parsed: &ParsedGlossaryResponse,
-    (added, merged, skipped): (usize, usize, usize),
+    Harvest { parsed, skipped, .. }: &Harvest,
+    (added, merged): (usize, usize),
+    total: Option<usize>,
 ) {
-    let total = glossary
-        .export_book_files(&book.id, Path::new(&book.output_folder))
-        .map(|(n, _, _)| n)
-        .unwrap_or_else(|_| glossary.list(&book.id).map(|v| v.len()).unwrap_or(0));
-
+    let total = total.unwrap_or_else(|| glossary.list(&book.id).map(|v| v.len()).unwrap_or(0));
     for warn in &parsed.warnings {
         bus.log_stage(
             job_id,
@@ -334,6 +424,36 @@ fn report_harvest(
     );
 }
 
+/// The relations and descriptions of one answer in the Relations Tracker, each at the chapter of the
+/// request (`chapters`, with their texts) that shows it (`_record_relations_batches`).
+fn record_relation_rows(
+    config: &ConfigStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    rows: &[RelationRow],
+    chapters: &[(&ChapterPlace, &str)],
+) {
+    if rows.is_empty() || !config.get_bool_any(&[relations_tracking::CONFIG_ENABLE], false) {
+        return;
+    }
+    let batches = match chapters {
+        [(only, _)] => vec![RecordBatch { chapter: only.recorded(), rows: rows.to_vec() }],
+        _ => {
+            let units: Vec<ChapterUnit> =
+                chapters.iter().map(|(place, text)| ChapterUnit { chapter: place.recorded(), text }).collect();
+            relations_tracking::bucket_by_chapter(rows, &units, 0)
+        }
+    };
+    let (level, lines) = match relations_tracking::record_batches(&book_glossary_csv(book), &book.source_path, &batches) {
+        Ok(lines) => ("info", lines),
+        Err(e) => ("warn", vec![format!("⚠️ Could not record relations: {e}")]),
+    };
+    for line in lines {
+        bus.log_stage(job_id, &book.id, "glossary", level, "relations", line, None);
+    }
+}
+
 /// `update_gender_tracker` for one request's entries: each entry is recorded at the first chapter of
 /// the request whose text contains its raw name (else the request's first chapter), as PySide6
 /// buckets a merged request's entries.
@@ -342,84 +462,30 @@ fn record_gender_observations(
     glossary_csv: &Path,
     source_path: &str,
     terms: &[NewGlossaryTerm],
-    chapters: &[(&ChapterProgress, String)],
+    chapters: &[(&ChapterPlace, &str)],
 ) {
     use glossarion_core::gender_tracking::{update_tracker_file, ChapterRef, Observed};
-    if terms.is_empty() || glossarion_core::gender_tracking::tracking_disabled(config) {
+    if terms.is_empty() || chapters.is_empty() || glossarion_core::gender_tracking::tracking_disabled(config) {
         return;
     }
-    let mut buckets: Vec<(Option<usize>, Vec<Observed<'_>>)> = Vec::new();
+    let mut buckets: Vec<Vec<Observed<'_>>> = chapters.iter().map(|_| Vec::new()).collect();
     for t in terms {
         let raw = t.source.trim();
-        let at = if chapters.is_empty() {
-            None
-        } else {
-            Some(
-                chapters
-                    .iter()
-                    .position(|(_, text)| !raw.is_empty() && text.contains(raw))
-                    .unwrap_or(0),
-            )
-        };
-        let obs = Observed {
+        let at = chapters.iter().position(|(_, text)| !raw.is_empty() && text.contains(raw)).unwrap_or(0);
+        buckets[at].push(Observed {
             raw_name: &t.source,
             translated_name: &t.translation,
             gender: &t.gender,
             entry_type: &t.category,
-        };
-        match buckets.iter_mut().find(|(k, _)| *k == at) {
-            Some((_, v)) => v.push(obs),
-            None => buckets.push((at, vec![obs])),
-        }
+        });
     }
-    for (at, entries) in buckets {
-        let chapter = match at {
-            Some(i) => {
-                let ch = chapters[i].0;
-                ChapterRef {
-                    index: Some(ch.spine_index),
-                    num: Some(ch.spine_index + 1),
-                    file: ch.source_href.clone(),
-                }
-            }
-            None => ChapterRef::default(),
-        };
+    for ((place, _), entries) in chapters.iter().zip(buckets).filter(|(_, entries)| !entries.is_empty()) {
+        let chapter = ChapterRef { index: Some(place.index), num: Some(place.num), file: place.file.clone() };
         if let Err(e) = update_tracker_file(config, glossary_csv, source_path, &entries, &chapter) {
             tracing::warn!("could not write the gender tracker: {e}");
         }
     }
 }
-
-/// After extraction (`resolve_glossary_gender_variants` + `sync_gender_tracker_with_glossary`):
-/// a name with male and female observations gets the tracker's resolved gender, and the tracker's
-/// raw / translated names follow the glossary.
-fn settle_tracked_genders(config: &ConfigStore, glossary: &GlossaryStore, book: &BookRecord) {
-    use glossarion_core::gender_tracking as gt;
-    let glossary_csv = Path::new(&book.output_folder).join("glossary.csv");
-    let Some(tracker) = gt::load_for_glossary(config, &glossary_csv) else {
-        return;
-    };
-    let Ok(terms) = glossary.list(&book.id) else { return };
-    let types = glossarion_core::glossary_output::custom_entry_types(config);
-    let rows: Vec<(i64, String, String)> = terms
-        .iter()
-        .filter(|t| gt::type_has_gender(&types, &t.category))
-        .map(|t| (t.id, t.source.clone(), t.gender.clone()))
-        .collect();
-    for (id, gender) in gt::resolved_gender_updates(&tracker, &rows) {
-        let mut patch = serde_json::Map::new();
-        patch.insert("gender".into(), json!(gender));
-        let _ = glossary.update(id, &patch);
-    }
-    let names: Vec<(String, String, String)> = terms
-        .iter()
-        .map(|t| (t.category.clone(), t.source.clone(), t.translation.clone()))
-        .collect();
-    if let Err(e) = gt::sync_tracker_file(config, &glossary_csv, &names) {
-        tracing::warn!("could not write the gender tracker: {e}");
-    }
-}
-
 /// Minimal mode's filtered text in request-sized pieces: whole, or at "Chapter Split Threshold"
 /// characters, or (threshold 0) by lines to the input token budget.
 fn filtered_text_chunks(text: &str, chapter_split: bool, split_chars: usize, token_budget: usize) -> Vec<String> {
@@ -1100,6 +1166,7 @@ where
         .unwrap_or_default();
 
     let mut target_chapters: Vec<&ChapterProgress> = chapters.iter().collect();
+    let mut spine: Vec<(String, bool)> = Vec::new();
     // An EPUB's special files are left out (`extract_glossary_from_epub`), decided over the book's
     // whole reading order so "Never Consider in Between Files as Special" sees its real boundaries.
     if book.source_path.to_ascii_lowercase().ends_with(".epub") {
@@ -1112,12 +1179,9 @@ where
             reading_order = ordered.iter().map(|c| c.source_href.clone()).collect();
         }
         let flags = crate::chapter_rules::glossary_special_file_flags(config, &reading_order);
-        let special: HashSet<&str> = reading_order
-            .iter()
-            .zip(flags)
-            .filter(|(_, special)| *special)
-            .map(|(name, _)| name.as_str())
-            .collect();
+        spine = reading_order.into_iter().zip(flags).collect();
+        let special: HashSet<&str> =
+            spine.iter().filter(|(_, special)| *special).map(|(name, _)| name.as_str()).collect();
         let before = target_chapters.len();
         target_chapters.retain(|c| !special.contains(c.source_href.as_str()));
         let skipped = before - target_chapters.len();
@@ -1136,6 +1200,7 @@ where
     if max_chapters_cfg > 0 && target_chapters.len() > max_chapters_cfg {
         target_chapters.truncate(max_chapters_cfg);
     }
+    let places = chapter_places(config.get_bool_any(&["use_spine_order"], false), &target_chapters, &spine);
     let pending_chapters: Vec<&ChapterProgress> = target_chapters
         .iter()
         .copied()
@@ -1297,10 +1362,13 @@ where
             ..Default::default()
         };
         let report = merge_and_record(glossary, glossary_csv, &book.id, &[], options, info.as_ref(), chapter)?;
-        let total = glossary
-            .export_book_files(&book.id, Path::new(&book.output_folder))
-            .map(|(n, _, _)| n)
-            .unwrap_or(report.after.len());
+        // Minimal's own passes save the glossary as it is, without its trackers
+        let folder = Path::new(&book.output_folder);
+        let saved = match order {
+            RowOrder::Run | RowOrder::File => glossary.export_book_files(&book.id, folder),
+            _ => glossary.write_book_files(&book.id, folder),
+        };
+        let total = saved.map(|(n, _, _)| n).unwrap_or(report.after.len());
         if report.removed > 0 {
             bus.emit_glossary_updated(job_id, &book.id, report.added, report.merged, total, Vec::new());
         }
@@ -1315,24 +1383,31 @@ where
         );
         Ok::<MergeReport, anyhow::Error>(report)
     };
-    // One request's entries: stored, then observed by the gender tracker. Each Minimal request is a
-    // version of its own in the diff history. Returns how many entries it gave.
-    let record_chunk = |batch: usize,
-                        part: usize,
-                        parts: usize,
-                        harvest: &mut dyn FnMut() -> Vec<NewGlossaryTerm>,
-                        observe: &dyn Fn(&[NewGlossaryTerm])|
-     -> usize {
+    // Minimal's relations, recorded together at the end of the run.
+    let minimal_relations: Mutex<Vec<RelationRow>> = Mutex::new(Vec::new());
+    let minimal_tracking = is_minimal && crate::glossary_settings::prompt_settings(config).minimal_tracking();
+    // One request's entries: stored, then recorded by the trackers at the request's chapters. Each
+    // Minimal request is a version of its own in the diff history, and its genders are not tracked.
+    // Returns how many entries it gave.
+    let record_chunk = |batch: usize, part: usize, parts: usize, tag: &str, answer: &str, chapters: &[(&ChapterPlace, &str)]| -> usize {
         let before = (is_minimal && !is_minimal_prepass && glossary_history::is_enabled(config))
             .then(|| glossary.list(&book.id).unwrap_or_default());
-        let terms = harvest();
+        let Harvest { parsed: ParsedGlossaryResponse { terms, .. }, relations, .. } =
+            harvest_request(glossary, bus, job_id, book, tag, answer, is_minimal);
         if let Some(before) = before {
             let info = PassInfo::dedup(dedup_op, "").batch_chunk(batch + 1, total_batches, part + 1, parts);
             let context = format!("{history_source} – chunk {} ({} entries, {request_mode} requests)", info.chunk, terms.len());
             let after = glossary.list(&book.id).unwrap_or_default();
             glossary_history::record_dedup(glossary_csv, &PassInfo { context, ..info }, &before, &after, config);
         }
-        observe(&terms);
+        if !is_minimal {
+            record_relation_rows(config, bus, job_id, book, &relations, chapters);
+            record_gender_observations(config, glossary_csv, &book.source_path, &terms, chapters);
+        } else if minimal_tracking {
+            if let Ok(mut all) = minimal_relations.lock() {
+                all.extend(relations);
+            }
+        }
         terms.len()
     };
     let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
@@ -1375,6 +1450,7 @@ where
             let context_msgs = context_msgs.clone();
             let record_chunk = &record_chunk;
             let filtered_failed = &filtered_failed;
+            let places = &places;
             let model_spec = model_spec.clone();
             let g_reasoning_effort = g_reasoning_effort.clone();
             let processed_ref = &processed_atomic;
@@ -1461,18 +1537,14 @@ where
                             return Ok(exchanges);
                         }
                     };
-                    record_chunk(b_idx, 0, 1, &mut || {
-                        harvest_request(glossary, bus, job_id, book, &tag, &res.response.text, is_minimal)
-                    }, &|terms| {
-                        record_gender_observations(config, glossary_csv, &book.source_path, terms, filtered_texts)
-                    });
+                    record_chunk(b_idx, 0, 1, &tag, &res.response.text, &[]);
                     exchanges.push((text, res.response.text.clone()));
                     return Ok(exchanges);
                 }
 
                 // Build full text for this merged group (chunked properly if huge, never truncated!)
                 let mut combined_html = String::new();
-                let mut chapter_texts: Vec<(&ChapterProgress, String)> = Vec::new();
+                let mut chapter_plain: Vec<(&ChapterPlace, String)> = Vec::new();
                 for ch in &batch {
                     let html = glossary_source_html(config, book, source_epub, ch);
                     let plain = strip_html_to_text(&html);
@@ -1497,8 +1569,10 @@ where
                         combined_html.push_str("\n\n---\n\n");
                     }
                     combined_html.push_str(&format!("<p>[{}]</p>\n{}", ch.title, html));
-                    chapter_texts.push((*ch, plain));
+                    chapter_plain.push((&places[&ch.key], plain));
                 }
+                let chapter_texts: Vec<(&ChapterPlace, &str)> =
+                    chapter_plain.iter().map(|(place, text)| (*place, text.as_str())).collect();
 
                 if combined_html.trim().is_empty() {
                     let done_now = processed_ref.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
@@ -1621,11 +1695,7 @@ where
                         },
                     );
 
-                    batch_added += record_chunk(b_idx, c_idx, chunks.len(), &mut || {
-                        harvest_request(glossary, bus, job_id, book, &tag, &res.response.text, is_minimal)
-                    }, &|terms| {
-                        record_gender_observations(config, glossary_csv, &book.source_path, terms, &chapter_texts)
-                    });
+                    batch_added += record_chunk(b_idx, c_idx, chunks.len(), &tag, &res.response.text, &chapter_texts);
                     exchanges.push((plain_chunk, res.response.text.clone()));
                 }
 
@@ -1656,7 +1726,7 @@ where
         }
         if !is_minimal && glossary.last_id(&book.id)? > wave_start {
             let (n, chapters) = (wave_idx + 1, wave.iter().map(|(_, group, _)| group.len()).sum::<usize>());
-            let chapter = (chapters == 1).then(|| wave[0].1[0].spine_index + 1);
+            let chapter = (chapters == 1).then(|| places[&wave[0].1[0].key].num);
             let unit = if chapters == 1 { "chapter" } else { "chapters" };
             let context = if cancel.is_cancelled() {
                 format!("stopped during batch {n}/{total_waves} dedup")
@@ -1742,7 +1812,7 @@ where
                 n => format!("final dedup after {n} chunks ({request_mode} requests)"),
             };
             let chapter = pending_chapters.as_slice();
-            let chapter = if let [only] = chapter { Some(only.spine_index + 1) } else { None };
+            let chapter = if let [only] = chapter { Some(places[&only.key].num) } else { None };
             deduplicate(RowOrder::NewFirst, run_start, chapter, Some(context))?
         };
         total_added += report.added;
@@ -1775,8 +1845,22 @@ where
         }
     }
 
-    // Tracker-confirmed gender conflicts resolved, tracker names synced with the glossary.
-    settle_tracked_genders(config, glossary, book);
+    let relations = minimal_relations.into_inner().unwrap_or_default();
+    if !relations.is_empty() {
+        // Minimal's requests carry no chapter: each relation is filed under the first chapter of the
+        // book that shows it
+        let numbers = crate::runner::book_chapter_numbers(config, book, chapters);
+        let units: Vec<(ChapterPlace, String)> = target_chapters
+            .iter()
+            .map(|ch| {
+                let place = places[&ch.key].clone();
+                let num = if is_minimal_prepass { place.num } else { numbers.actual(ch) };
+                (ChapterPlace { num, ..place }, strip_html_to_text(&glossary_source_html(config, book, source_epub, ch)))
+            })
+            .collect();
+        let units: Vec<(&ChapterPlace, &str)> = units.iter().map(|(place, text)| (place, text.as_str())).collect();
+        record_relation_rows(config, bus, job_id, book, &relations, &units);
+    }
 
     processed = processed_atomic.load(Ordering::SeqCst);
 
@@ -1788,8 +1872,13 @@ where
         }
     }
 
-    let final_total = glossary
-        .export_book_files(&book.id, Path::new(&book.output_folder))
+    let folder = Path::new(&book.output_folder);
+    let saved = if is_minimal && !is_minimal_prepass {
+        glossary.write_book_files(&book.id, folder)
+    } else {
+        glossary.export_book_files(&book.id, folder)
+    };
+    let final_total = saved
         .map(|(n, _, _)| n)
         .unwrap_or_else(|_| glossary.list(&book.id).map(|v| v.len()).unwrap_or(0));
 
@@ -1960,12 +2049,28 @@ fn with_tracker_relations(
     settings: &glossarion_core::glossary_prompt::GlossaryPromptSettings,
     glossary_path: &Path,
 ) {
-    use glossarion_core::relations_links as links;
+    use glossarion_core::relations_tracking as links;
     let cells = links::refinement_cells_for_glossary(glossary_path);
     for t in terms {
         t.extra.retain(|k, _| !settings.is_relations_field(k));
         let cell = cells.get(&links::tracker_key(&t.source)).cloned().unwrap_or_default();
         t.extra.insert(field.to_string(), cell);
+    }
+}
+
+/// A new entry as the Relations Tracker reads it: with its relations cell, which the glossary never
+/// holds.
+fn relation_row(
+    t: &NewGlossaryTerm,
+    settings: &glossarion_core::glossary_prompt::GlossaryPromptSettings,
+) -> glossarion_core::relations_tracking::RelationRow {
+    let cell = t.extra.iter().find(|(k, v)| settings.is_relations_field(k) && !v.trim().is_empty());
+    glossarion_core::relations_tracking::RelationRow {
+        raw_name: t.source.clone(),
+        translated_name: t.translation.clone(),
+        kind: t.category.clone(),
+        relations: cell.map(|(_, v)| v.clone()).unwrap_or_default(),
+        description: t.note.clone(),
     }
 }
 
@@ -1977,20 +2082,8 @@ fn record_refinement_relations(
     settings: &glossarion_core::glossary_prompt::GlossaryPromptSettings,
     glossary_path: &Path,
 ) -> Option<(&'static str, String)> {
-    use glossarion_core::relations_links as links;
-    let rows: Vec<links::RefinementRow> = terms
-        .iter()
-        .map(|t| links::RefinementRow {
-            raw_name: t.source.clone(),
-            translated_name: t.translation.clone(),
-            cell: t
-                .extra
-                .iter()
-                .find(|(k, v)| settings.is_relations_field(k) && !v.trim().is_empty())
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default(),
-        })
-        .collect();
+    use glossarion_core::relations_tracking as links;
+    let rows: Vec<links::RelationRow> = terms.iter().map(|t| relation_row(t, settings)).collect();
     for t in terms.iter_mut() {
         t.extra.retain(|k, _| !settings.is_relations_field(k));
     }
@@ -3651,7 +3744,7 @@ mod settings_tests {
     /// never kept in the glossary.
     #[test]
     fn refinement_sends_the_tracker_relations_and_records_the_links_it_adds() {
-        use glossarion_core::relations_links as links;
+        use glossarion_core::relations_tracking as links;
         let tmp = tempfile::tempdir().unwrap();
         let gpath = tmp.path().join("glossary.csv");
         let tracker = serde_json::json!({"version": 1, "entries": {
@@ -3892,6 +3985,7 @@ mod diff_history_tests {
             "Chapter 1 2/3",
             "type,raw_name,translated_name,gender\ncharacter,아서,Arthur,male\n",
             &info,
+            &ChapterPlace { index: 2, num: 3, file: "c3.xhtml".into() },
         );
         let rows = glossary_history::versions(&dir.path().join("glossary.csv"));
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -3906,7 +4000,154 @@ mod diff_history_tests {
         let mut off = serde_json::Map::new();
         off.insert(glossary_history::SETTING_TRACKING.into(), serde_json::json!(false));
         store.settings().patch(&off).unwrap();
-        harvest_and_sync_glossary(&store, &bus, "job", &book, "c", "character,미라,Mira,female", &info);
+        harvest_and_sync_glossary(&store, &bus, "job", &book, "c", "character,미라,Mira,female", &info, &ChapterPlace::default());
         assert_eq!(glossary_history::versions(&dir.path().join("glossary.csv")).len(), 1);
+    }
+
+    fn chapter(key: &str, spine_index: i64, href: String) -> ChapterProgress {
+        ChapterProgress { key: key.into(), spine_index, title: format!("Chapter {key}"), source_href: href, ..blank_chapter() }
+    }
+
+    fn blank_chapter() -> ChapterProgress {
+        serde_json::from_value(json!({
+            "book_id": "book", "key": "", "spine_index": 0, "title": "", "subtitle": "", "source_href": "",
+            "output_file": "", "status": "pending", "previous_status": "", "model": "", "key_identifier": "",
+            "chunks": 0, "qa_failed": false, "qa_issues": [], "qa_issue_previews": [], "content_hash": "",
+            "refinement_status": "", "refinement_model": "", "updated_at": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn chapters_are_numbered_as_pyside6_does_when_it_extracts() {
+        let files = ["OEBPS/cover.xhtml", "OEBPS/notice.xhtml", "OEBPS/ch_012.xhtml", "OEBPS/v2_ch013.xhtml"];
+        let chapters: Vec<ChapterProgress> =
+            files.iter().enumerate().map(|(i, f)| chapter(&i.to_string(), i as i64, f.to_string())).collect();
+        let order: Vec<(String, bool)> = files.iter().map(|f| (f.to_string(), f.contains("cover"))).collect();
+        // the cover is a special file, so it is not extracted
+        let extracted: Vec<&ChapterProgress> = chapters[1..].iter().collect();
+        let numbers = |spine_order: bool, order: &[(String, bool)]| -> Vec<(i64, i64, String)> {
+            let places = chapter_places(spine_order, &extracted, order);
+            extracted.iter().map(|c| &places[&c.key]).map(|p| (p.index, p.num, p.file.clone())).collect()
+        };
+        let row = |i: i64, n: i64, f: &str| (i, n, f.to_string());
+        assert_eq!(
+            numbers(false, &order),
+            [row(0, 1, "notice.xhtml"), row(1, 12, "ch_012.xhtml"), row(2, 13, "v2_ch013.xhtml")]
+        );
+        assert_eq!(
+            numbers(true, &order),
+            [row(0, 1, "notice.xhtml"), row(1, 2, "ch_012.xhtml"), row(2, 3, "v2_ch013.xhtml")]
+        );
+        // no reading order: not an EPUB
+        assert_eq!(
+            numbers(true, &[]),
+            [row(0, 1, "notice.xhtml"), row(1, 2, "ch_012.xhtml"), row(2, 3, "v2_ch013.xhtml")]
+        );
+    }
+
+    const HEADER: &str = "type,raw_name,translated_name,gender,relations";
+
+    /// Extract three small chapters with `mode`; `reply` answers each request. Returns the run's folder.
+    async fn extract(mode: &str, extra: serde_json::Value, reply: crate::refinement::tests::Reply) -> crate::refinement::tests::Env {
+        let server = crate::refinement::tests::server(reply, None).await;
+        let mut settings = json!({
+            "glossary_enable_relations_tracker": true, "custom_glossary_fields": ["relations"],
+            "glossary_minimal_include_relations": true, "compress_glossary_prompt": true,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            settings[k] = v.clone();
+        }
+        let e = crate::refinement::tests::env(&server.base, settings);
+        let mut chapters = Vec::new();
+        for (i, text) in ["하린이 도윤을 만났다.", "도윤은 서연을 보았다.", "하린과 서연은 자매였다."].iter().enumerate() {
+            let file = e.out.join(format!("part{}.html", i + 1));
+            std::fs::write(&file, format!("<html><body><p>{text}</p></body></html>")).unwrap();
+            chapters.push(chapter(&format!("{}", i + 1), i as i64, file.to_string_lossy().into_owned()));
+        }
+        run_glossary_extraction(
+            &e.config, &e.glossary, &e.providers, &e.bus, "job", &e.book, &chapters, mode,
+            &CancellationToken::new(), &AtomicBool::new(false), |_, _| {},
+        )
+        .await
+        .unwrap();
+        e
+    }
+
+    fn tracker(e: &crate::refinement::tests::Env, name: &str) -> serde_json::Value {
+        std::fs::read_to_string(e.out.join(name)).map(|t| serde_json::from_str(&t).unwrap()).unwrap_or_default()
+    }
+
+    /// `(label, chapter_num)` of what the first name is told to be to the second.
+    fn relation(t: &serde_json::Value, a: &str, b: &str) -> Vec<(String, i64)> {
+        let seen = t["entries"][a]["relations"][b]["occurrences"].as_array().cloned().unwrap_or_default();
+        seen.iter().map(|o| (o["label"].as_str().unwrap().into(), o["chapter_num"].as_i64().unwrap())).collect()
+    }
+
+    #[tokio::test]
+    async fn an_extraction_records_genders_and_relations_by_chapter_and_settles_the_rows() {
+        let e = extract(
+            "balanced",
+            json!({"glossary_request_merge_count": 2, "glossary_dedup_algorithm": "auto"}),
+            Arc::new(|index, _| match index {
+                0 => format!("{HEADER}\ncharacter,하린,Harin,female,도윤: Friend\ncharacter,도윤,Doyun,male,서연: Teacher"),
+                _ => format!("{HEADER}\ncharacter,하린,Harin,male,서연: Older sister\ncharacter,서연,Seoyeon,female,"),
+            }),
+        )
+        .await;
+        let relations = tracker(&e, "relations_tracker.json");
+        // each relation is filed at the chapter of its request that shows both names
+        assert_eq!(relation(&relations, "도윤", "하린"), [("Friend".to_string(), 1)]);
+        assert_eq!(relation(&relations, "서연", "도윤"), [("Teacher".to_string(), 2)]);
+        assert_eq!(relation(&relations, "서연", "하린"), [("Older sister".to_string(), 3)]);
+        let genders = tracker(&e, "gender_gender_tracker.json");
+        let seen: Vec<(&str, i64)> = genders["entries"]["하린"]["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| (o["gender"].as_str().unwrap(), o["chapter_num"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(seen, [("female", 1), ("male", 3)]);
+        // one row for a name seen with both genders, and no relations column in the glossary
+        let rows = e.glossary.list("book").unwrap();
+        assert_eq!(rows.iter().filter(|t| t.source == "하린").count(), 1, "{rows:?}");
+        assert!(!std::fs::read_to_string(e.out.join("glossary.csv")).unwrap().contains("Friend"));
+    }
+
+    #[tokio::test]
+    async fn a_minimal_run_records_its_relations_at_the_end_and_no_genders() {
+        let e = extract(
+            "minimal",
+            json!({"glossary_request_merge_count": 3, "glossary_use_smart_filter": false}),
+            Arc::new(|_, _| format!("{HEADER}\ncharacter,하린,Harin,female,서연: Older sister\ncharacter,서연,Seoyeon,female,")),
+        )
+        .await;
+        assert_eq!(relation(&tracker(&e, "relations_tracker.json"), "서연", "하린"), [("Older sister".to_string(), 3)]);
+        assert!(tracker(&e, "gender_gender_tracker.json").is_null());
+        let off = extract(
+            "balanced",
+            json!({"glossary_enable_relations_tracker": false}),
+            Arc::new(|_, _| "type,raw_name,translated_name,gender\ncharacter,하린,Harin,female".into()),
+        )
+        .await;
+        assert!(tracker(&off, "relations_tracker.json").is_null() && !tracker(&off, "gender_gender_tracker.json").is_null());
+    }
+
+    #[test]
+    fn a_single_pass_answer_is_recorded_at_its_chapter() {
+        let e = crate::refinement::tests::env("http://127.0.0.1:9", json!({
+            "glossary_enable_relations_tracker": true, "custom_glossary_fields": ["relations"],
+        }));
+        let info = PassInfo::dedup("dedup_single_pass", "x");
+        let place = ChapterPlace { index: 6, num: 7, file: "c7.xhtml".into() };
+        let answer = |gender: &str| format!("{HEADER}\ncharacter,하린,Harin,{gender},도윤: Friend");
+        for gender in ["male", "female", "female"] {
+            harvest_and_sync_glossary(&e.glossary, &e.bus, "job", &e.book, "7", &answer(gender), &info, &place);
+        }
+        assert_eq!(relation(&tracker(&e, "relations_tracker.json"), "도윤", "하린"), [("Friend".to_string(), 7)]);
+        let seen = &tracker(&e, "gender_gender_tracker.json")["entries"]["하린"]["occurrences"][0];
+        assert_eq!((seen["chapter_index"].as_i64(), seen["chapter_file"].as_str()), (Some(6), Some("c7.xhtml")));
+        let rows = e.glossary.list("book").unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
     }
 }

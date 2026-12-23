@@ -15,10 +15,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub use crate::relations_tracking::{FileEdit, UndoProblem};
+
 use serde_json::{json, Value};
 
 use crate::config::ConfigStore;
 use crate::glossary_output::EntryTypeConfig;
+use crate::py_text;
+use crate::relations_view::RequestChapter;
+use crate::tracker_files::{self as files, basename, guard, num, py_str, text};
 
 pub const BINARY_GENDERS: [&str; 2] = ["male", "female"];
 
@@ -71,7 +76,30 @@ pub fn display_gender(value: &str) -> String {
 
 /// `tracker_key`: the raw name, trimmed and case-folded.
 pub fn tracker_key(raw_name: &str) -> String {
-    raw_name.trim().to_lowercase()
+    py_text::casefold(py_text::strip(raw_name))
+}
+
+/// Earlier versions of this app lower-cased the keys: they are case-folded when a tracker is read.
+pub(crate) fn fold_keys(tracker: &mut Value) {
+    fn fold(map: &mut Value, inner: Option<&str>) {
+        let Some(map) = map.as_object_mut() else { return };
+        let old: Vec<String> = map.keys().filter(|k| py_text::casefold(k) != **k).cloned().collect();
+        for key in old {
+            let folded = py_text::casefold(&key);
+            if !map.contains_key(&folded) {
+                let value = map.remove(&key).unwrap_or_default();
+                map.insert(folded, value);
+            }
+        }
+        for item in map.values_mut() {
+            if let Some(child) = inner.and_then(|name| item.get_mut(name)) {
+                fold(child, None);
+            }
+        }
+    }
+    if let Some(entries) = tracker.get_mut("entries") {
+        fold(entries, Some("relations"));
+    }
 }
 
 /// `tracker_path_for_glossary`: `x_glossary.csv` → `x_gender_tracker.json`, `glossary.csv` →
@@ -129,28 +157,29 @@ pub fn load_for_glossary(config: &ConfigStore, glossary_path: &Path) -> Option<V
     if tracking_disabled(config) {
         return None;
     }
-    let text = std::fs::read_to_string(tracker_path_for_glossary(glossary_path)).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    v.get("entries").filter(|e| e.is_object())?;
-    Some(v)
+    let path = tracker_path_for_glossary(glossary_path);
+    path.is_file().then(|| read_tracker(&path)).flatten()
+}
+
+/// `read_gender_tracker`: an empty tracker when the file is missing, None when it is there and cannot
+/// be read now.
+pub fn read_tracker(path: &Path) -> Option<Value> {
+    if !path.exists() {
+        return Some(json!({"version": 2, "entries": {}}));
+    }
+    let mut data = files::read_json(path)?;
+    let map = data.as_object_mut()?;
+    map.entry("version").or_insert(json!(1));
+    if !map.entry("entries").or_insert_with(|| json!({})).is_object() {
+        return None;
+    }
+    fold_keys(&mut data);
+    Some(data)
 }
 
 /// `load_tracker`: the file, or an empty version-2 tracker.
 pub fn load_tracker(path: &Path) -> Value {
-    let empty = || json!({"version": 2, "entries": {}});
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return empty();
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(mut m)) => {
-            m.entry("version").or_insert(json!(1));
-            if !m.get("entries").is_some_and(Value::is_object) {
-                m.insert("entries".into(), json!({}));
-            }
-            Value::Object(m)
-        }
-        _ => empty(),
-    }
+    read_tracker(path).unwrap_or_else(|| json!({"version": 2, "entries": {}}))
 }
 
 fn int_or(v: Option<&Value>, fallback: i64) -> i64 {
@@ -161,31 +190,11 @@ fn int_or(v: Option<&Value>, fallback: i64) -> i64 {
     }
 }
 
-fn str_of(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
-    }
-}
-
-/// Python's `str(value)` of a chapter number (None for a missing one).
-fn chapter_num_text(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "None".into(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    }
-}
-
-fn basename(file: &str) -> String {
-    file.rsplit(['/', '\\']).next().unwrap_or("").to_string()
-}
 
 /// `tracker_occurrence_sort_key`.
 pub fn occurrence_sort_key(o: &Value) -> (i64, i64, i64, String, String) {
     const BIG: i64 = 1_000_000_000;
-    let file = str_of(o.get("chapter_file"));
+    let file = text(o.get("chapter_file"));
     let file_num = file
         .split(|c: char| !c.is_ascii_digit())
         .find(|s| !s.is_empty())
@@ -196,7 +205,7 @@ pub fn occurrence_sort_key(o: &Value) -> (i64, i64, i64, String, String) {
         int_or(o.get("chapter_num"), BIG),
         file_num,
         file,
-        str_of(o.get("gender")),
+        text(o.get("gender")),
     )
 }
 
@@ -253,12 +262,136 @@ pub fn write_tracker(path: &Path, tracker: &mut Value) -> std::io::Result<()> {
         );
     }
     normalize_tracker_order(tracker);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    files::write(path, tracker)
+}
+
+/// `update_tracker_file`: load, `change`, write when that changed anything. A file that cannot be
+/// parsed is an error.
+pub fn edit_tracker(path: &Path, change: impl FnOnce(&mut Value) -> Value) -> Result<FileEdit, String> {
+    let _guard = guard(path, &TRACKER_LOCK);
+    let mut tracker =
+        read_tracker(path).ok_or_else(|| format!("The gender tracker cannot be read: {}", path.display()))?;
+    let before = tracker.clone();
+    let result = change(&mut tracker);
+    normalize_tracker_order(&mut tracker);
+    let mut reference = before.clone();
+    normalize_tracker_order(&mut reference);
+    let changed = reference != tracker;
+    if changed {
+        write_tracker(path, &mut tracker).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(tracker).unwrap_or_default())?;
-    std::fs::rename(&tmp, path)
+    Ok(FileEdit { changed, result, before, tracker })
+}
+
+/// `undo_gender_edit`: the names an edit changed get their earlier state back.
+pub fn undo_edit(path: &Path, before: &Value, after: &Value) -> Result<Value, UndoProblem> {
+    let _guard = guard(path, &TRACKER_LOCK);
+    let current = read_tracker(path).ok_or(UndoProblem::Unreadable)?;
+    let mut restored = crate::relations_tracking::restore_parts(&current, before, after)?;
+    write_tracker(path, &mut restored).map_err(|_| UndoProblem::Unreadable)?;
+    Ok(restored)
+}
+
+/// The chapter of a gender set by hand.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GenderChapter {
+    pub index: Value,
+    pub num: Value,
+    pub file: String,
+}
+
+/// `set_tracker_gender`. Without a chapter: the gender for every chapter (the name's decision,
+/// "exclude" included; "auto" clears it). With one: that chapter's observations become one set by
+/// hand, which a later extraction of it keeps, and the name's decision goes back to auto; "auto"
+/// removes the chapter's observations. True when something changed.
+pub fn set_tracker_gender(
+    tracker: &mut Value,
+    raw_name: &str,
+    translated: &str,
+    value: &str,
+    chapter: Option<&GenderChapter>,
+) -> bool {
+    let raw = py_text::strip(raw_name);
+    let mut wanted = normalize_gender(value);
+    if is_unknown_gender(&wanted) {
+        wanted = "auto".into();
+    }
+    if raw.is_empty() || !valid_decision(&wanted) || (wanted == EXCLUDE_DECISION && chapter.is_some()) {
+        return false;
+    }
+    let source_path = text(tracker.get("source_path"));
+    if !tracker.get("entries").is_some_and(Value::is_object) {
+        tracker["entries"] = json!({});
+    }
+    let entries = tracker["entries"].as_object_mut().expect("object");
+    let key = tracker_key(raw);
+    if !entries.get(&key).is_some_and(Value::is_object) {
+        if wanted == "auto" {
+            return false;
+        }
+        entries.insert(key.clone(), new_entry(raw, translated));
+    }
+    let item = &mut entries[&key];
+    let before = item.clone();
+    if !translated.is_empty() && text(item.get("translated_name")).is_empty() {
+        item["translated_name"] = json!(translated);
+    }
+    let Some(at) = chapter else {
+        item["decision"] = json!(wanted);
+        return *item != before;
+    };
+    let (mut index, mut file) = (at.index.clone(), basename(&at.file));
+    let mut kept: Vec<Value> = Vec::new();
+    for o in item.get("occurrences").and_then(Value::as_array).into_iter().flatten() {
+        let own = basename(&text(o.get("chapter_file")));
+        if same_chapter_num(o.get("chapter_num"), Some(&at.num)) && (file.is_empty() || own.is_empty() || own == file) {
+            if index.is_null() {
+                index = o.get("chapter_index").cloned().unwrap_or(Value::Null);
+            }
+            if file.is_empty() {
+                file = own;
+            }
+            continue;
+        }
+        kept.push(o.clone());
+    }
+    if wanted != "auto" {
+        kept.push(json!({
+            "raw_name": item.get("raw_name").filter(|r| !text(Some(r)).is_empty()).cloned().unwrap_or(json!(raw)),
+            "gender": wanted,
+            "chapter_index": index,
+            "chapter_num": at.num,
+            "chapter_file": file,
+            "source_path": source_path,
+            "translated_name": item.get("translated_name").cloned().unwrap_or(json!("")),
+            "manual": true,
+        }));
+        if !item.get("genders").is_some_and(Value::is_object) {
+            item["genders"] = json!({});
+        }
+        let seen = json!({"first_seen_chapter": at.num, "first_seen_file": file});
+        item["genders"].as_object_mut().expect("object").entry(wanted).or_insert(seen);
+        if normalized_decision(Some(item)) != "auto" {
+            item["decision"] = json!("auto");
+        }
+    }
+    let seen: Vec<String> = kept.iter().map(|o| normalize_gender(&text(o.get("gender")))).collect();
+    if let Some(genders) = item.get_mut("genders").and_then(Value::as_object_mut) {
+        genders.retain(|g, _| seen.contains(&normalize_gender(g)));
+    }
+    item["occurrences"] = Value::Array(kept);
+    *item != before
+}
+
+fn new_entry(raw: &str, translated: &str) -> Value {
+    json!({
+        "raw_name": raw,
+        "translated_name": translated,
+        "decision": "auto",
+        "genders": {},
+        "occurrences": [],
+        "changes": [],
+    })
 }
 
 pub fn tracker_entry<'a>(tracker: &'a Value, raw_name: &str) -> Option<&'a Value> {
@@ -268,26 +401,26 @@ pub fn tracker_entry<'a>(tracker: &'a Value, raw_name: &str) -> Option<&'a Value
         .filter(|e| e.is_object())
 }
 
-fn same_chapter_num(a: Option<&Value>, b: Option<i64>) -> bool {
-    match (a.and_then(Value::as_f64), b) {
-        (Some(x), Some(y)) => x == y as f64,
-        (None, None) => true,
-        _ => chapter_num_text(a) == b.map(|n| n.to_string()).unwrap_or_else(|| "None".into()),
+fn same_chapter_num(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (num(a), num(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => py_str(a) == py_str(b),
     }
 }
 
 /// `chapter_has_manual_gender`: a gender set by hand for this chapter (extraction leaves it alone).
 pub fn chapter_has_manual_gender(item: Option<&Value>, chapter_num: Option<i64>, chapter_file: &str) -> bool {
     let file = basename(chapter_file);
+    let chapter_num = json!(chapter_num);
     item.and_then(|i| i.get("occurrences"))
         .and_then(Value::as_array)
         .is_some_and(|occ| {
             occ.iter().any(|o| {
                 o.get("manual").and_then(Value::as_bool).unwrap_or(false)
-                    && same_chapter_num(o.get("chapter_num"), chapter_num)
+                    && same_chapter_num(o.get("chapter_num"), Some(&chapter_num))
                     && (file.is_empty()
-                        || str_of(o.get("chapter_file")).is_empty()
-                        || basename(&str_of(o.get("chapter_file"))) == file)
+                        || text(o.get("chapter_file")).is_empty()
+                        || basename(&text(o.get("chapter_file"))) == file)
             })
         })
 }
@@ -309,9 +442,10 @@ pub struct Observed<'a> {
     pub entry_type: &'a str,
 }
 
-/// `_entry_type_has_gender`: the entry type's "has gender" column (enabled or not).
+/// `_entry_type_has_gender`: the entry type's "has gender" column (enabled or not). A row without a type
+/// is a character. This app also writes "Character", so another case is the same type.
 pub fn type_has_gender(types: &[EntryTypeConfig], entry_type: &str) -> bool {
-    let key = entry_type.trim();
+    let key = if entry_type.is_empty() { "character" } else { py_text::strip(entry_type) };
     types
         .iter()
         .find(|t| t.name == key)
@@ -358,19 +492,10 @@ pub fn record_observations(
         if chapter_has_manual_gender(tracker_entries.get(&key), chapter.num, &chapter.file) {
             continue;
         }
-        let item = tracker_entries.entry(key).or_insert_with(|| {
-            json!({
-                "raw_name": raw,
-                "translated_name": e.translated_name,
-                "decision": "auto",
-                "genders": {},
-                "occurrences": [],
-                "changes": [],
-            })
-        });
+        let item = tracker_entries.entry(key).or_insert_with(|| new_entry(raw, e.translated_name));
         let Some(obj) = item.as_object_mut() else { continue };
         obj.entry("decision").or_insert(json!("auto"));
-        if !e.translated_name.is_empty() && str_of(obj.get("translated_name")).is_empty() {
+        if !e.translated_name.is_empty() && text(obj.get("translated_name")).is_empty() {
             obj.insert("translated_name".into(), json!(e.translated_name));
         }
         if !obj.get("genders").is_some_and(Value::is_object) {
@@ -381,14 +506,14 @@ pub fn record_observations(
                 json!({"first_seen_chapter": num_json.clone(), "first_seen_file": chapter.file.clone()})
             });
         }
-        let sig = (gender.clone(), chapter_num_text(Some(&num_json)), chapter_file.clone());
+        let sig = (gender.clone(), py_str(Some(&num_json)), chapter_file.clone());
         let occ = obj.entry("occurrences").or_insert_with(|| json!([]));
         if !occ.is_array() {
             *occ = json!([]);
         }
         let occ = occ.as_array_mut().expect("occurrences");
         let exists = occ.iter().any(|o| {
-            (str_of(o.get("gender")), chapter_num_text(o.get("chapter_num")), str_of(o.get("chapter_file"))) == sig
+            (text(o.get("gender")), py_str(o.get("chapter_num")), text(o.get("chapter_file"))) == sig
         });
         if exists {
             continue;
@@ -421,7 +546,7 @@ pub fn update_tracker_file(
     }
     let types = crate::glossary_output::custom_entry_types(config);
     let path = tracker_path_for_glossary(glossary_path);
-    let _guard = TRACKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = guard(&path, &TRACKER_LOCK);
     let mut tracker = load_tracker(&path);
     let changed = record_observations(
         &mut tracker,
@@ -487,7 +612,7 @@ pub fn sync_tracker_file(
         return Ok(false);
     }
     let types = crate::glossary_output::custom_entry_types(config);
-    let _guard = TRACKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = guard(&path, &TRACKER_LOCK);
     let mut tracker = load_tracker(&path);
     let changed = sync_names(&mut tracker, glossary, &types);
     if changed {
@@ -503,7 +628,7 @@ pub fn set_decisions(config: &ConfigStore, glossary_path: &Path, decisions: &[(S
     if tracking_disabled(config) || decisions.is_empty() || !path.exists() {
         return Ok(false);
     }
-    let _guard = TRACKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = guard(&path, &TRACKER_LOCK);
     let mut tracker = load_tracker(&path);
     let mut changed = false;
     if let Some(entries) = tracker.get_mut("entries").and_then(Value::as_object_mut) {
@@ -558,11 +683,11 @@ pub fn normalized_occurrences(entry: Option<&Value>) -> Vec<(&Value, String)> {
         return out;
     };
     for o in occ.iter().filter(|o| o.is_object()) {
-        let g = normalize_gender(&str_of(o.get("gender")));
+        let g = normalize_gender(&text(o.get("gender")));
         if is_unknown_gender(&g) {
             continue;
         }
-        let sig = (g.clone(), chapter_num_text(o.get("chapter_num")), basename(&str_of(o.get("chapter_file"))));
+        let sig = (g.clone(), py_str(o.get("chapter_num")), basename(&text(o.get("chapter_file"))));
         if seen.insert(sig) {
             out.push((o, g));
         }
@@ -666,7 +791,7 @@ pub fn automatic_chapter_gender(
     }
     let file = basename(chapter_file);
     if !file.is_empty() {
-        if let Some((_, g)) = occ.iter().rev().find(|(o, _)| basename(&str_of(o.get("chapter_file"))) == file) {
+        if let Some((_, g)) = occ.iter().rev().find(|(o, _)| basename(&text(o.get("chapter_file"))) == file) {
             return Some(g.clone());
         }
     }
@@ -752,9 +877,10 @@ impl GenderContext {
         })
     }
 
-    /// The tracker for the book title and metadata.
-    pub fn for_book(config: &ConfigStore, glossary_path: &Path) -> Option<Self> {
-        Some(Self { use_storage: true, ..Self::for_chapter(config, glossary_path, None, "")? })
+    /// The tracker for a request ([`RequestChapter`]).
+    pub fn for_request(config: &ConfigStore, glossary_path: &Path, chapter: Option<&RequestChapter>) -> Option<Self> {
+        let (num, file, use_storage) = chapter.map_or((None, "", false), |c| (c.num, c.file.as_str(), c.whole_book));
+        Some(Self { use_storage, ..Self::for_chapter(config, glossary_path, num, file)? })
     }
 
     fn chapter_gender(&self, entry: Option<&Value>) -> Option<String> {
@@ -819,35 +945,6 @@ impl GenderContext {
         }
         effective_gender(Some(entry), stored, self.chapter_num, &self.chapter_file, self.threshold, &self.bias)
     }
-}
-
-/// `resolve_glossary_gender_variants` for a glossary of one row per name: the rows `(id, raw name,
-/// stored gender)` whose name has male and female observations get the tracker's resolved gender.
-/// Returns `(id, new gender)` for the rows whose gender changes.
-pub fn resolved_gender_updates(tracker: &Value, rows: &[(i64, String, String)]) -> Vec<(i64, String)> {
-    let mut out = Vec::new();
-    for (id, raw, stored) in rows {
-        // "Exclude Gender Column": the name's row keeps no gender
-        if gender_excluded(tracker_entry(tracker, raw)) {
-            if !stored.trim().is_empty() {
-                out.push((*id, String::new()));
-            }
-            continue;
-        }
-        let g = normalize_gender(stored);
-        if !is_binary(&g) {
-            continue;
-        }
-        let entry = tracker_entry(tracker, raw);
-        if !has_binary_conflict(entry) {
-            continue;
-        }
-        let winner = resolved_storage_gender(entry, &g);
-        if is_binary(&winner) && winner != g {
-            out.push((*id, display_gender(&winner)));
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -964,9 +1061,9 @@ pub fn format_tracker_location(occurrence: Option<&Value>) -> String {
     match o.get("chapter_num") {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if s.is_empty() => {}
-        Some(v) => parts.push(format!("chapter {}", str_of(Some(v)))),
+        Some(v) => parts.push(format!("chapter {}", text(Some(v)))),
     }
-    let file = str_of(o.get("chapter_file")).trim().to_string();
+    let file = text(o.get("chapter_file")).trim().to_string();
     if !file.is_empty() {
         parts.push(file);
     }
@@ -979,7 +1076,7 @@ pub fn format_tracker_location(occurrence: Option<&Value>) -> String {
 
 /// `current_gender_decision`: auto / male / female / exclude.
 pub fn current_gender_decision(entry: Option<&Value>) -> String {
-    let d = normalize_gender(&entry.and_then(|e| e.get("decision")).map(|v| str_of(Some(v))).unwrap_or_else(|| "auto".into()));
+    let d = normalize_gender(&entry.and_then(|e| e.get("decision")).map(|v| text(Some(v))).unwrap_or_else(|| "auto".into()));
     if valid_decision(&d) {
         d
     } else {
@@ -1020,7 +1117,7 @@ pub fn gender_resolution_summary(entry: Option<&Value>, stored: &str, threshold_
         .iter()
         .map(|c| {
             let side = |k: &str| {
-                let t = title(&normalize_gender(&str_of(c.get(k))));
+                let t = title(&normalize_gender(&text(c.get(k))));
                 if t.is_empty() {
                     "?".to_string()
                 } else {
@@ -1138,10 +1235,6 @@ mod tests {
         let mut t = tracker_with(&["male", "female", "female"]);
         let e = tracker_entry(&t, "린");
         assert_eq!(resolved_storage_gender(e, "male"), "female");
-        assert_eq!(
-            resolved_gender_updates(&t, &[(1, "린".into(), "Male".into()), (2, "x".into(), "Male".into())]),
-            vec![(1, "Female".to_string())]
-        );
         t["entries"]["린"]["decision"] = json!("male");
         let e = tracker_entry(&t, "린");
         assert_eq!(effective_gender(e, "female", Some(3.0), "", 0.1, "none"), "male");
@@ -1197,8 +1290,6 @@ mod tests {
         let both = vec!["male".to_string(), "female".to_string()];
         assert!(ctx.variant_allowed("린", "male", &both));
         assert!(!ctx.variant_allowed("린", "female", &both));
-        let rows = vec![(1, "린".to_string(), "Male".to_string()), (2, "수".to_string(), "".to_string())];
-        assert_eq!(resolved_gender_updates(&t, &rows), vec![(1, String::new())]);
     }
 
     #[test]

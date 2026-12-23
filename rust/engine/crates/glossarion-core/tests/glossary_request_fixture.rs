@@ -11,6 +11,7 @@ use glossarion_core::glossary_compressor::{
 use glossarion_core::glossary_matching::{MatchConfig, NameIndex, Prepared, ScopedMatcher, TranslatedText};
 use glossarion_core::glossary_rules::{parse_strict_scope, CompressionSettings};
 use glossarion_core::glossary_translit::is_transliterated;
+use glossarion_core::relations_view::RequestChapter;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -109,11 +110,13 @@ fn glossaries_are_compressed_as_in_pyside6() {
         let s = setup(case);
         let path = files(&s.folder, case);
         let chapter = &case["chapter"];
-        let genders = if flag(chapter, "use_storage_gender") {
-            GenderContext::for_book(&s.store.settings(), &path)
-        } else {
-            GenderContext::for_chapter(&s.store.settings(), &path, chapter["chapter_num"].as_f64(), text(chapter, "chapter_file"))
+        let chapter = RequestChapter {
+            num: chapter["chapter_num"].as_f64(),
+            file: text(chapter, "chapter_file").into(),
+            whole_book: flag(chapter, "use_storage_gender"),
+            ..Default::default()
         };
+        let genders = GenderContext::for_request(&s.store.settings(), &path, Some(&chapter));
         let exclude: HashSet<String> = strings(case, "exclude").into_iter().collect();
         let translated = case["translated_text"].as_str().map(TranslatedText::new);
         let out = compress(
