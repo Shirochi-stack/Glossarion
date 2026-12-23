@@ -1139,7 +1139,6 @@ _IN_MEMORY_POOL_KEYS = {
     'inpainter': '_in_memory_inpainter_keys',
     'tts': '_in_memory_tts_keys',
     'transcription': '_in_memory_transcription_keys',
-    'vision_ocr': '_in_memory_vision_ocr_keys',
 }
 
 
@@ -4885,7 +4884,7 @@ class UnifiedClient:
         """Validate/decrypt a key list and load it into one dedicated APIKeyPool.
 
         Shared by dedicated pools whose keys use the standard key shape
-        (Image gen/edit, Audio / TTS, Transcription, Vision OCR).
+        (Image gen/edit, Audio / TTS, Transcription).
         """
         keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with getattr(cls, lock_attr):
@@ -5005,8 +5004,7 @@ class UnifiedClient:
         )
 
     def _resolve_audio_key_pool(self, name, label, empty_message):
-        """Return (pool, key_data_list) when the ``name`` ('tts' / 'transcription' / 'vision_ocr') pool applies, else
-        (None, None)."""
+        """Return (pool, key_data_list) when the ``name`` ('tts' / 'transcription') pool applies, else (None, None)."""
         env = name.upper()
         if _key_pool_env(f'USE_{env}_KEYS', '0') != '1':
             return None, None
@@ -5105,58 +5103,6 @@ class UnifiedClient:
             'transcription', 'Transcription',
             {'api': transcription_core.NO_API_KEYS, 'local': transcription_core.NO_LOCAL}.get(
                 backend, "Transcription Keys is on but has no enabled keys."))
-
-    # Vision OCR dedicated key pool: the pictures of a video's subtitles (context "subtitle_ocr"; "vision_ocr" is the
-    # text in a book's pictures, which the Vision Keys pool reads).
-    _vision_ocr_key_pool: Optional[APIKeyPool] = None
-    _vision_ocr_pool_lock = threading.Lock()
-    _in_memory_vision_ocr_keys = None
-    _in_memory_vision_ocr_keys_lock = RLock()
-
-    @classmethod
-    def set_in_memory_vision_ocr_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
-        """Configure Vision OCR key mode without storing the full key list in environment variables. Entries whose
-        model can't read pictures are left out."""
-        import subtitle_ocr
-        keys_list = subtitle_ocr.vision_entries(_scope_keys(keys_list))  # multi-instance: only this instance's keys
-        with cls._in_memory_vision_ocr_keys_lock:
-            cls._in_memory_vision_ocr_keys = keys_list
-            with cls._vision_ocr_pool_lock:
-                cls._vision_ocr_key_pool = None
-            if not keys_list:
-                return False
-            try:
-                return bool(cls.setup_vision_ocr_key_pool(
-                    keys_list, force_rotation=force_rotation, rotation_frequency=rotation_frequency))
-            except Exception as e:
-                cls._last_vision_ocr_pool_setup_status = f"error: {e}"
-                print(f"🔑 Vision OCR key pool setup failed: {e}")
-                return False
-
-    @classmethod
-    def clear_in_memory_vision_ocr_keys(cls):
-        """Clear in-memory Vision OCR key configuration."""
-        with cls._in_memory_vision_ocr_keys_lock:
-            cls._in_memory_vision_ocr_keys = None
-        with cls._vision_ocr_pool_lock:
-            cls._vision_ocr_key_pool = None
-
-    @classmethod
-    def setup_vision_ocr_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
-        """Setup the shared Vision OCR API key pool."""
-        return cls._setup_named_dedicated_key_pool(
-            keys_list,
-            pool_attr='_vision_ocr_key_pool',
-            lock_attr='_vision_ocr_pool_lock',
-            label='Vision OCR key pool',
-            status_attr='_last_vision_ocr_pool_setup_status',
-            logged_attr='_vision_ocr_pool_logged',
-        )
-
-    def _resolve_vision_ocr_key_pool(self):
-        """Return (pool, key_data_list) when the Vision OCR pool applies, else (None, None)."""
-        import subtitle_ocr
-        return self._resolve_audio_key_pool('vision_ocr', 'Vision OCR', subtitle_ocr.ERR_NO_KEYS)
 
     # In-memory truncation-retry key configuration.
     _in_memory_truncation_retry_keys = None
@@ -8673,6 +8619,13 @@ class UnifiedClient:
         # and comes back.
         failover = context in ('transcription', 'subtitle_ocr')
         failed, rested = set(), set()
+        if context == 'subtitle_ocr':   # entries whose model can't read pictures, or that Settings didn't choose
+            import subtitle_ocr
+            failed.update(subtitle_ocr.unusable_entries(pool.keys, self._subtitle_ocr_model))
+            if len(failed) == len(pool.keys):
+                raise UnifiedClientError(
+                    subtitle_ocr.no_entry_message(self._subtitle_ocr_model) if key_prefix == 'VisionKey'
+                    else subtitle_ocr.vision_refusal(pool.keys[0].model), error_type="no_keys")
         no_text, unfinished = None, False   # subtitle pictures: an entry saw no text; one did not finish with the picture
         if failover:
             max_attempts *= 2
@@ -9456,26 +9409,15 @@ class UnifiedClient:
                         raise
                     print(f"[ROLLING SUMMARY KEYS] Failed to apply rolling summary key override: {e}")
 
-            # VISION OCR KEY OVERRIDE: the pictures of a video's subtitles.
-            if context_norm == 'subtitle_ocr':
-                ocr_pool, ocr_keys = self._resolve_vision_ocr_key_pool()
-                if ocr_pool is not None:
-                    return self._send_with_isolated_dedicated_key(
-                        ocr_pool,
-                        ocr_keys,
-                        'Vision OCR',
-                        'VisionOCRKey',
-                        messages,
-                        temperature,
-                        max_tokens,
-                        max_completion_tokens,
-                        context,
-                        image_data=image_data,
-                        request_id=request_id,
-                    )
+            # Subtitle pictures while Vision Keys is off: the rotating main keys, each checked and tried like an entry of
+            # that pool
+            if context_norm == 'subtitle_ocr' and not self._vision_keys_on() and self._main_key_pool():
+                return self._send_with_isolated_dedicated_key(
+                    self._main_key_pool(), None, 'Main keys', 'MainKey', messages, temperature, max_tokens,
+                    max_completion_tokens, context, image_data=image_data, request_id=request_id)
 
             # VISION KEY OVERRIDE: shared pool for vision OCR/image scans.
-            _vision_key_contexts = {'truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'image_translation'}
+            _vision_key_contexts = {'truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'subtitle_ocr', 'image_translation'}
             _is_qa_scan_context = context_norm in _vision_key_contexts or (not context and 'truncation' in threading.current_thread().name.lower())
             if not _qa_scan_overridden and _is_qa_scan_context:
                 try:
@@ -11262,8 +11204,8 @@ class UnifiedClient:
             # individual key's API call delay.
             pool, key_list = getattr(self, f"_resolve_{context}_key_pool")()
             if pool is None and getattr(self, "_multi_key_mode", False):
-                if context == "transcription" and getattr(self._api_key_pool, "keys", None):
-                    pool = self._api_key_pool  # the main keys, with the Transcription pool's failover
+                if context == "transcription" and self._main_key_pool():
+                    pool = self._main_key_pool()  # the main keys, with the Transcription pool's failover
                 else:
                     self._ensure_thread_client()
                     _api_watchdog_update_model(getattr(self, "model", None), request_id)
@@ -11329,16 +11271,29 @@ class UnifiedClient:
         return self._run_audio_request("transcription", "Transcription", item, transcribe)
 
     @route_key_context
-    def read_subtitle_picture(self, picture: bytes, system_prompt: str, user_prompt: str) -> str:
-        """The text in one subtitle picture (PNG bytes), read by the Vision OCR pool's next entry, or by the main model
-        while the pool is off. The two prompts are sent as they are."""
+    def read_subtitle_picture(self, picture: bytes, system_prompt: str, user_prompt: str, key_model: str = "") -> str:
+        """The text in one subtitle picture (PNG bytes), read by the next entry of Vision Keys that can (``key_model``:
+        only the entries of that model), or by the main keys while the pool is off. The two prompts are sent as they
+        are."""
         import subtitle_ocr
-        if _key_pool_env('USE_VISION_OCR_KEYS', '0') != '1':
+        self._subtitle_ocr_model = key_model
+        if not self._vision_keys_on() and not self._main_key_pool():
             refusal = subtitle_ocr.vision_refusal(self.model)
             if refusal:
                 raise UnifiedClientError(refusal, error_type="validation")
         return self._picture_text(self.send_image(
             subtitle_ocr.messages(system_prompt, user_prompt), picture, context='subtitle_ocr'))
+
+    #: The model of the Vision Keys entries that read subtitle pictures; "" for every entry.
+    _subtitle_ocr_model = ""
+
+    @staticmethod
+    def _vision_keys_on() -> bool:
+        return '1' in (_key_pool_env('USE_VISION_KEYS', '0'), _key_pool_env('USE_QA_SCAN_KEYS', '0'))
+
+    def _main_key_pool(self):
+        """The main keys as a pool while they rotate (Multi-Key mode), else None."""
+        return self._api_key_pool if self._multi_key_mode and getattr(self._api_key_pool, "keys", None) else None
 
     @staticmethod
     def _picture_text(result) -> str:

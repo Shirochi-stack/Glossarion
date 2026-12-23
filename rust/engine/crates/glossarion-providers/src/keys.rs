@@ -58,7 +58,7 @@ impl KeyContext {
             Self::TruncationRetry => "truncation_retry",
             Self::Inpainter => "inpainter",
             Self::Transcription => "transcription",
-            Self::SubtitleOcr => "vision_ocr",
+            Self::SubtitleOcr => "qa_scan",
             Self::Fallback => "fallback",
         }
     }

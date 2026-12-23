@@ -1,5 +1,4 @@
 use crate::config::{mask_secret, ConfigStore};
-use crate::vision_models::{vision_refusal, VISION_POOL};
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -946,7 +945,7 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "qa_scan",
         "QA Scan Pool",
-        "Dedicated keys for AI-assisted QA scans, truncation detection, and quick-fix checks.",
+        "Dedicated keys for AI-assisted QA scans, truncation detection, quick-fix checks, and picture subtitles of videos (Vision Keys under Settings > Subtitles).",
         "qa_scan_keys",
         "use_qa_scan_keys",
     ),
@@ -999,23 +998,7 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "transcription_keys",
         "use_transcription_keys",
     ),
-    (
-        "vision_ocr",
-        "Vision OCR Pool",
-        "Read picture subtitles (PGS, VobSub, DVB) of a video with a vision model, when Read with under Settings > Subtitles says so. Vision models only, for example gemini-2.5-flash, gpt-4o or ollamapull/qwen2.5vl (free, on this computer, no key).",
-        "vision_ocr_keys",
-        "use_vision_ocr_keys",
-    ),
 ];
-
-/// The Vision OCR pool takes no entry whose model can't read pictures.
-fn model_allowed(pool_id: &str, entry: &Map<String, Value>) -> Result<()> {
-    let model = entry.get("model").and_then(Value::as_str).unwrap_or("");
-    match vision_refusal(model) {
-        refusal if pool_id == VISION_POOL && !refusal.is_empty() => anyhow::bail!(refusal),
-        _ => Ok(()),
-    }
-}
 
 fn read_pool_array(all: &Map<String, Value>, cfg_key: &str) -> Vec<Value> {
     if let Some(arr) = all.get(cfg_key).and_then(|v| v.as_array()) {
@@ -1217,7 +1200,6 @@ pub fn add_pool_key(
     payload: &Map<String, Value>,
 ) -> Result<KeyPoolsView> {
     let (cfg_key, _) = find_pool_def(pool_id)?;
-    model_allowed(pool_id, payload)?;
     let all = cfg.get_all()?;
     let mut arr = read_pool_array(&all, cfg_key);
     let provider = payload
@@ -1483,7 +1465,6 @@ pub fn update_pool_key(
     payload: &Map<String, Value>,
 ) -> Result<KeyPoolsView> {
     let (cfg_key, _) = find_pool_def(pool_id)?;
-    model_allowed(pool_id, payload)?;
     let all = cfg.get_all()?;
     let mut arr = read_pool_array(&all, cfg_key);
     let item = arr
@@ -1620,11 +1601,7 @@ pub fn import_key_pools(cfg: &ConfigStore, payload: &Value) -> Result<KeyPoolsVi
                         .and_then(|v| v.as_array()),
                 };
                 if let Some(entries) = listed {
-                    let keys: Vec<Value> = entries
-                        .iter()
-                        .filter(|e| e.as_object().is_some_and(|entry| model_allowed(pid, entry).is_ok()))
-                        .cloned()
-                        .collect();
+                    let keys: Vec<Value> = entries.iter().filter(|e| e.is_object()).cloned().collect();
                     updates.insert(cfg_key.into(), Value::Array(keys));
                 }
             }
@@ -1669,22 +1646,6 @@ mod tests {
         assert_eq!(pool_after.entries[1].name, "Disabled Key");
         assert!(!pool_after.entries[1].enabled);
         assert_eq!(pool_after.entries[1].uid, disabled_uid);
-    }
-
-    #[test]
-    fn the_vision_pool_takes_vision_models_only() {
-        let cfg = fresh_cfg();
-        let entry = |model: &str| json!({"name": "a", "model": model}).as_object().unwrap().clone();
-        let refused = add_pool_key(&cfg, "vision_ocr", &entry("deepseek-chat")).unwrap_err().to_string();
-        assert!(refused.starts_with("deepseek-chat can't read pictures."), "{refused}");
-        add_pool_key(&cfg, "vision_ocr", &entry("ollamapull/qwen2.5vl")).unwrap();
-        assert!(update_pool_key(&cfg, "vision_ocr", 0, &entry("ollamapull/qwen3:8b")).is_err());
-        update_pool_key(&cfg, "vision_ocr", 0, json!({"enabled": false}).as_object().unwrap()).unwrap();
-        let file = json!({"pools": {"vision_ocr": {"keys": [{"model": "gpt-4o"}, {"model": "whisper-1"}]}}});
-        let view = import_key_pools(&cfg, &file).unwrap();
-        let pool = view.pools.iter().find(|p| p.id == "vision_ocr").unwrap();
-        assert_eq!(pool.entries.iter().map(|e| e.model.as_str()).collect::<Vec<_>>(), ["gpt-4o"]);
-        add_pool_key(&cfg, "multi", &entry("deepseek-chat")).unwrap();
     }
 
     fn fresh_cfg() -> ConfigStore {

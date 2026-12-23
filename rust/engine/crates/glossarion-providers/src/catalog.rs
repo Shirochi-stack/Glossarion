@@ -507,7 +507,7 @@ pub fn api_provider_manifests() -> Vec<ProviderManifest> {
             .adapter(AdapterKind::OllamaPull)
             .no_key()
             .no_poll()
-            // suggestions of `model_options` (LOCAL_CHAT_MODEL_TAGS, then LOCAL_VISION_MODEL_TAGS: Vision OCR Keys)
+            // suggestions of `model_options` (LOCAL_CHAT_MODEL_TAGS, then LOCAL_VISION_MODEL_TAGS: Vision Keys)
             .models(&[
                 "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b",
                 "qwen3:8b", "qwen3:14b", "qwen2.5:0.5b", "qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "qwen2.5:14b",

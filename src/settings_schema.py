@@ -934,8 +934,8 @@ TOOLTIP_OVERRIDES = {
     # ... › Picture subtitles (OCR) (subtitle_ocr texts, pinned by tests/test_subtitle_ocr.py)
     "video_ocr_model": (
         "The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one "
-        "for the language of the subtitles. Vision OCR Keys sends each picture to a vision model: the entries of that "
-        "key pool, or the main model while the pool is off and has no entry."),
+        "for the language of the subtitles. Vision Keys sends each picture to a vision model: the entries of that key "
+        "pool, or the main model while the pool is off."),
     "video_ocr_language": (
         "For the automatic model. Auto-detect uses the language the track says, or finds it in the pictures."),
     "video_ocr_use_detector": (
@@ -949,7 +949,7 @@ TOOLTIP_OVERRIDES = {
         "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."),
     "video_ocr_system_prompt": "What is sent with each picture, exactly as it is written here.",
     "video_ocr_user_prompt": "What is sent with each picture, exactly as it is written here.",
-    "video_ocr_workers": "How many pictures are sent at the same time with Vision OCR Keys.",
+    "video_ocr_workers": "How many pictures are sent at the same time with Vision Keys.",
     # Glossary Refinement › Description tracker: its entry-type dropdown and Custom types (taxonomy.json words)
     "glossary_description_tracker_mode": (
         "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
@@ -1106,6 +1106,8 @@ LABEL_OVERRIDES = {
     "show_cmd": "Show CMD",  # desktop: an ON/OFF toggle button whose text is set at runtime (2026-11-07)
     "model": "Model",
     "api_key": "API key",
+    "use_qa_scan_keys": "Use Vision Keys",  # the pool's name in the key manager
+    "qa_scan_keys": "Vision Keys",
     "active_profile": "Prompt profile",
     "auto_glossary_mode": "Glossary mode",
     "glossary_name_check_mode": "Glossary name check mode",
@@ -1156,15 +1158,14 @@ LABEL_OVERRIDES = {
     "video_subtitle_override_styles": "Override styles",
     "video_subtitle_font_file": "Subtitle font file",
     # Other Settings › Subtitles › Picture subtitles (OCR) (texts of subtitle_ocr, pinned by tests/test_subtitle_ocr.py)
-    "use_vision_ocr_keys": "Use Vision OCR Keys", "vision_ocr_keys": "Vision OCR Keys",
     "video_ocr_model": "Read with",
     "video_ocr_language": "Subtitle language",
     "video_ocr_use_detector": "Find the text lines first",
     "video_ocr_flatten_to_white": "Dark text on white",
     "video_ocr_skip_pinyin_lines": "Leave out pinyin lines",
     "video_ocr_skip_romanization_lines": "Leave out romanization lines",
-    "video_ocr_system_prompt": "System prompt (Vision OCR Keys)",
-    "video_ocr_user_prompt": "User prompt (Vision OCR Keys)",
+    "video_ocr_system_prompt": "System prompt (Vision Keys)",
+    "video_ocr_user_prompt": "User prompt (Vision Keys)",
     "video_ocr_workers": "Pictures at once",
     "video_ocr_api_delay": "Delay between requests (s)",
 }

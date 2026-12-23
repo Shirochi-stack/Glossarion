@@ -8,8 +8,8 @@ signals and call these:
 
 * **Pool specs.** ``dedicated_pool_specs()`` / ``dedicated_pool_spec()`` (``_dedicated_pool_specs``
   / ``_dedicated_pool_spec``), ``export_pool_order()`` / ``pool_title()`` / ``pool_toggle_key()``
-  (``_export_pool_order`` / ``_pool_title`` / ``_pool_toggle_key``) and ``POOL_SPECS``: all thirteen
-  pools (Translation = ``main``, Fallback, Glossary and the ten dedicated pools) with title,
+  (``_export_pool_order`` / ``_pool_title`` / ``_pool_toggle_key``) and ``POOL_SPECS``: all twelve
+  pools (Translation = ``main``, Fallback, Glossary and the nine dedicated pools) with title,
   label, config key, toggle key and description. The section descriptions of the Translation,
   Fallback and Glossary groups are read from here by the desktop dialog too.
 * **Entries.** ``new_key_entry()`` (the dict the Fallback / Glossary / dedicated "Add key"
@@ -63,7 +63,7 @@ __all__ = [
     "read_pool_keys",
     # entries
     "NEW_KEY_ENTRY_FIELDS", "DEFAULT_GOOGLE_REGION", "DEFAULT_AZURE_API_VERSION",
-    "missing_model_error", "model_error", "new_key_entry", "new_main_key_entry", "added_key_extra_info",
+    "missing_model_error", "new_key_entry", "new_main_key_entry", "added_key_extra_info",
     "TTS_PROVIDER_LABELS", "tts_provider_labels", "tts_provider_from_label",
     "validate_entry", "find_duplicate_key",
     # individual endpoint (U9: IndividualEndpointDialog._validate / its shortcut buttons)
@@ -212,7 +212,7 @@ def dedicated_pool_specs():
             'use_envs': ['USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'],
             'keys_envs': ['VISION_API_KEYS', 'QA_SCAN_API_KEYS'],
             'description': (
-                "Configure dedicated keys for vision OCR and image scan calls.\n"
+                "Configure dedicated keys for vision OCR, image scan calls and picture subtitles.\n"
                 "Normal rate-limit retries rotate within this pool; prohibited-content handling may still use configured fallback paths."
             ),
         },
@@ -315,20 +315,6 @@ def dedicated_pool_specs():
                 "With an API key: groq/whisper-large-v3-turbo, whisper-1 (OpenAI), voxtral-mini-latest (Mistral), a Gemini model (approximate timing), or a server of your own as the key's individual endpoint."
             ),
         },
-        'vision_ocr': {
-            'title': 'Vision OCR Keys',
-            'label': 'Vision OCR',
-            'config_key': 'vision_ocr_keys',
-            'toggle_key': 'use_vision_ocr_keys',
-            'set_method': 'set_in_memory_vision_ocr_keys',
-            'clear_method': 'clear_in_memory_vision_ocr_keys',
-            'use_envs': ['USE_VISION_OCR_KEYS'],
-            'keys_envs': ['VISION_OCR_API_KEYS'],
-            'description': (
-                "Read picture subtitles (PGS, VobSub, DVB) of a video with a vision model, when Read with under Settings > Subtitles says so.\n"
-                "Vision models only, for example gemini-2.5-flash, gpt-4o or ollamapull/qwen2.5vl (free, on this computer, no key)."
-            ),
-        },
     }
 
 
@@ -401,7 +387,7 @@ def _core_pool_specs():
     }
 
 
-#: All thirteen pools by id (``main``, ``fallback``, ``glossary``, then the dedicated pools in the
+#: All twelve pools by id (``main``, ``fallback``, ``glossary``, then the dedicated pools in the
 #: desktop section order). Read-only: ``dedicated_pool_specs()`` returns fresh copies.
 POOL_SPECS = {**_core_pool_specs(), **dedicated_pool_specs()}
 POOL_IDS = tuple(POOL_SPECS)
@@ -409,7 +395,7 @@ CORE_POOL_IDS = ('main', 'fallback', 'glossary')
 
 
 def pool_spec(pool_name):
-    """A copy of one pool's spec (all thirteen pools); ValueError for an unknown pool."""
+    """A copy of one pool's spec (all twelve pools); ValueError for an unknown pool."""
     try:
         return copy.deepcopy(POOL_SPECS[pool_name])
     except KeyError:
@@ -531,16 +517,6 @@ def tts_provider_from_label(label):
         if text == shown or text.lower() == value:
             return value
     return ''
-
-
-def model_error(pool, model):
-    """The "Error" message when *model* can't be saved in *pool*, or None: a pool needs a model, and Vision OCR Keys
-    one that can read pictures."""
-    error = missing_model_error(model)
-    if error is None and pool == 'vision_ocr':
-        import subtitle_ocr
-        error = subtitle_ocr.vision_refusal(model) or None
-    return error
 
 
 def new_key_entry(api_key, model, *, google_credentials=None, azure_endpoint=None,
@@ -672,7 +648,7 @@ def validate_entry(entry, pool='main'):
     data = dict(entry or {})
     data['api_key'] = str(data.get('api_key') or '').strip()
     data['model'] = str(data.get('model') or '').strip()
-    error = model_error(pool, data['model'])
+    error = missing_model_error(data['model'])
     if error:
         return None, error
     error = individual_endpoint_error(data.get('use_individual_endpoint'), data.get('azure_endpoint'),
@@ -818,9 +794,8 @@ def plan_pool_aware_import(pools_obj, known):
         else:
             continue
         clean, skipped = sanitize_imported_keys(raw_keys)
-        usable = [key for key in clean if pool_name != 'vision_ocr' or not model_error(pool_name, key.get('model'))]
-        total_skipped += skipped + len(clean) - len(usable)
-        plan.append((pool_name, usable, enabled))
+        total_skipped += skipped
+        plan.append((pool_name, clean, enabled))
 
     return plan, total_skipped, unknown_pools
 
@@ -917,7 +892,7 @@ def _mobile_pool_order(pools=None):
 
 
 def export_pools(config, pools=None):
-    """Export a plain config's pools (all thirteen by default, Glossary included) as a document.
+    """Export a plain config's pools (all twelve by default, Glossary included) as a document.
 
     Deep-copies the keys so the payload never aliases the config.
     """
@@ -940,7 +915,7 @@ def import_pools(payload, config=None, *, apply=False, dry_run=False, known=None
     ``skipped``, ``unknown`` (pool names this side does not restore) and ``error`` (None or the
     dialog's message); ``applied`` (number of keys) when applied. A pool-aware file REPLACES
     the listed pools; a legacy list is appended to the Translation pool, each key normalised
-    through ``APIKeyEntry`` as the desktop pool does. *known* defaults to all thirteen pools
+    through ``APIKeyEntry`` as the desktop pool does. *known* defaults to all twelve pools
     (the desktop import knows ``export_pool_order()``, the same pools).
     """
     if isinstance(payload, (bytes, bytearray)):
@@ -1515,7 +1490,6 @@ RUNTIME_POOL_ATTRS = {
     "inpainter": "_inpainter_key_pool",
     "tts": "_tts_key_pool",
     "transcription": "_transcription_key_pool",
-    "vision_ocr": "_vision_ocr_key_pool",
 }
 
 #: The per-key runtime fields ``live_key_stats`` reports (``APIKeyEntry`` attributes).

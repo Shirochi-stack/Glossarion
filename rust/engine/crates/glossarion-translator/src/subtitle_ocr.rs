@@ -6,8 +6,9 @@
 //! * **On this computer (default).** The PP-OCR and Qota-OCR models of the owner's ocrrr project (the `subtitle_ocr`
 //!   models of `manga.rs`), run by the RapidOCR code of the manga pages (`manga_ocr_local.rs`), or a recognizer of the
 //!   user's own from Hugging Face. Each is downloaded on first use.
-//! * **Vision OCR Keys.** The pool `vision_ocr_keys` / `use_vision_ocr_keys` with vision models only
-//!   (`vision_models.rs`). The two prompts are the user's editable ones and nothing is added to them.
+//! * **Vision Keys.** The pool `qa_scan_keys` / `use_qa_scan_keys` ("QA Scan Pool"); the main model while it is off.
+//!   Its entries whose model can't read pictures (`vision_models.rs`) are skipped. The two prompts are the user's
+//!   editable ones and nothing is added to them.
 
 use crate::dispatch::{self, ContextRotators, DispatchContext};
 use crate::events::EventBus;
@@ -33,8 +34,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-pub const KEYS: &str = "vision_ocr_keys";
-pub const TOGGLE: &str = "use_vision_ocr_keys";
+pub const KEYS: &str = "qa_scan_keys";
+pub const TOGGLE: &str = "use_qa_scan_keys";
 const POOL: &str = "pool";
 const CUSTOM_PREFIX: &str = "hf:";
 const DETECTOR: &str = "subocr_detector";
@@ -62,7 +63,7 @@ pub const DEFAULT_USER_PROMPT: &str =
      unrelated text.";
 
 const AUTO_LABEL: &str = "Automatic (by language, on this computer)";
-const POOL_LABEL: &str = "Vision OCR Keys (every entry)";
+const POOL_LABEL: &str = "Vision Keys (every entry)";
 
 /// `video_ocr_language`.
 pub const LANGUAGES: &[(&str, &str)] = &[
@@ -100,12 +101,19 @@ const AUTO_MODELS: &[(&str, &str)] = &[
 
 const ERR_RUNTIME: &str =
     "Reading picture subtitles on this computer needs \"Manga translation\" under Packages in Settings. Install it, or \
-     choose Vision OCR Keys under Settings > Subtitles.";
+     choose Vision Keys under Settings > Subtitles.";
 const ERR_CUSTOM_ID: &str = "A model from Hugging Face is written owner/name or owner/name/folder.";
 pub const ERR_NO_KEYS: &str =
-    "Vision OCR Keys has no enabled entry. Add a vision model (for example ollamapull/qwen2.5vl).";
-const MAIN_MODEL_READS: &str = "👁️ Vision OCR Keys is off and has no entry: the main model reads the pictures ({model})";
-const MAIN_KEYS_READ: &str = "👁️ Vision OCR Keys is off and has no entry: the main API keys read the pictures";
+    "Vision Keys is on but has no enabled entry that can read pictures. Add a vision model (for example \
+     ollamapull/qwen2.5vl), or turn Vision Keys off to read them with the main model.";
+const ERR_NO_KEY_FOR: &str = "Vision Keys has no enabled entry with the model {model}.";
+const ERR_KEYS_OFF: &str =
+    "Vision Keys is off. Turn it on to read picture subtitles with {model}, or choose something else under \
+     Settings > Subtitles.";
+const SKIPPED: &str = "⏭️ Vision Keys: {model} is skipped for picture subtitles, it can't read pictures";
+const KEYS_READ: &str = "👁️ Vision Keys: {count} entries read the pictures";
+const MAIN_MODEL_READS: &str = "👁️ Vision Keys is off: the main model reads the pictures ({model})";
+const MAIN_KEYS_READ: &str = "👁️ Vision Keys is off: the main API keys read the pictures";
 
 fn rx(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
@@ -117,7 +125,7 @@ fn auto_model(language: &str) -> &'static str {
 
 // ---- the settings ----------------------------------------------------------------------------------------
 
-/// `model`: `auto` | a built-in model | `hf:owner/name[/folder]` | `pool` (every entry of Vision OCR Keys) |
+/// `model`: `auto` | a built-in model | `hf:owner/name[/folder]` | `pool` (every entry of Vision Keys) |
 /// `pool:<model>` (the entries with that model).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct OcrSettings {
@@ -190,7 +198,7 @@ fn local_models() -> impl Iterator<Item = &'static ModelSpec> {
     manga::MANGA_MODEL_CATALOG.iter().filter(|spec| spec.role == ROLE && spec.id != DETECTOR)
 }
 
-/// `[video_ocr_model value, label]` for Settings: automatic, the local models, the Vision OCR Keys and each of its
+/// `[video_ocr_model value, label]` for Settings: automatic, the local models, Vision Keys and each of its vision
 /// models, and the user's own choice when it is none of them.
 pub fn model_choices(cfg: &ConfigStore) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = vec![("auto".into(), AUTO_LABEL.into())];
@@ -201,14 +209,14 @@ pub fn model_choices(cfg: &ConfigStore) -> Vec<(String, String)> {
         let name = entry["model"].as_str().unwrap_or("").trim();
         let value = format!("{POOL}:{name}");
         if !name.is_empty() && vision_refusal(name).is_empty() && rows.iter().all(|(v, _)| *v != value) {
-            rows.push((value, format!("Vision OCR Keys: {name}")));
+            rows.push((value, format!("Vision Keys: {name}")));
         }
     }
     let chosen = OcrSettings::load(cfg);
     if rows.iter().all(|(value, _)| *value != chosen.model) {
         let label = match (chosen.model.strip_prefix(CUSTOM_PREFIX), chosen.key_model()) {
             (Some(id), _) => format!("Hugging Face: {id}"),
-            (_, Some(name)) => format!("Vision OCR Keys: {name} (no entry)"),
+            (_, Some(name)) => format!("Vision Keys: {name} (no entry)"),
             _ => chosen.model.clone(),
         };
         rows.push((chosen.model, label));
@@ -582,7 +590,7 @@ fn track_language(language: &str) -> Result<&'static str> {
         code => {
             let name = video_media::LANGUAGES.iter().find(|row| row.0 == code).map_or(language, |row| row.2);
             bail!(
-                "No model on this computer reads {name} well. Under Settings > Subtitles choose Vision OCR Keys, or a \
+                "No model on this computer reads {name} well. Under Settings > Subtitles choose Vision Keys, or a \
                  subtitle language to try anyway."
             )
         }
@@ -887,9 +895,22 @@ pub fn open_local(
 
 const CONTEXT: KeyContext = KeyContext::SubtitleOcr;
 
-/// Reads pictures with the vision models of Vision OCR Keys, narrowed to the chosen model. The settings chose these keys,
-/// so the pool's own switch only matters without an enabled entry: on is an error, off leaves the pictures to the main
-/// multi-key pool when it is on, else to the main key and model.
+/// The models of the enabled entries that can't read pictures.
+fn unread_models(keys: &[Value]) -> Vec<&str> {
+    let mut models = Vec::new();
+    for key in keys {
+        let model = key["model"].as_str().unwrap_or("").trim();
+        let off = key["disabled_contexts"].as_array().is_some_and(|list| list.contains(&json!(CONTEXT.as_str())));
+        if key["enabled"].as_bool().unwrap_or(true) && !off && !vision_refusal(model).is_empty() && !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    models
+}
+
+/// Reads pictures with the vision models of Vision Keys, narrowed to the chosen model. As for every image OCR, the pool's
+/// switch decides: on without an entry that can read is an error, off leaves the pictures to the main multi-key pool when
+/// it is on, else to the main key and model. A model chosen by name needs the pool on.
 pub struct VisionReader {
     config: ConfigStore,
     providers: Arc<Mutex<ProviderRegistry>>,
@@ -912,13 +933,15 @@ impl VisionReader {
         job_id: &str,
         book_id: &str,
     ) -> Result<Self> {
-        let keys = cfg.get(KEYS).ok().flatten().unwrap_or_default();
-        let keys = vision_entries(keys.as_array().map(Vec::as_slice).unwrap_or_default(), settings.key_model().unwrap_or(""));
-        let enabled = keys.iter().any(|key| key["enabled"].as_bool().unwrap_or(true));
-        let use_pool = enabled || cfg.get_bool_any(&[TOGGLE], false) || settings.key_model().is_some();
+        let use_pool = cfg.get_bool_any(&[TOGGLE], false);
+        if let (false, Some(model)) = (use_pool, settings.key_model()) {
+            bail!(ERR_KEYS_OFF.replace("{model}", model));
+        }
+        let all = cfg.get(KEYS).ok().flatten().unwrap_or_default();
+        let all = all.as_array().map(Vec::as_slice).unwrap_or_default();
+        let keys = vision_entries(all, settings.key_model().unwrap_or(""));
         let mut values = Map::new();
         for (key, value) in [
-            (TOGGLE, json!(use_pool)),
             (KEYS, json!(keys)),
             ("delay", json!(settings.api_delay)),
             ("delay_max", json!(settings.api_delay)),
@@ -928,9 +951,13 @@ impl VisionReader {
         let config = cfg.with_values(values);
         let model = config.get_str("model").unwrap_or_default();
         let rotators = dispatch::build_context_rotators(&config, providers, CONTEXT, &model);
-        if use_pool && rotators.primary_pool_name != "vision_ocr" {
+        let skipped: Vec<&str> = if use_pool && settings.key_model().is_none() { unread_models(all) } else { vec![] };
+        for model in skipped {
+            bus.log_stage(job_id, book_id, "subtitle_ocr", "info", "subtitle_ocr", SKIPPED.replace("{model}", model), None);
+        }
+        if use_pool && rotators.primary_pool_name != "qa_scan" {
             match settings.key_model() {
-                Some(model) => bail!("Vision OCR Keys has no enabled entry with the model {model}."),
+                Some(model) => bail!(ERR_NO_KEY_FOR.replace("{model}", model)),
                 None => bail!(ERR_NO_KEYS),
             }
         }
@@ -949,7 +976,7 @@ impl VisionReader {
             book_id: book_id.into(),
         };
         match reader.rotators.primary_pool_name.as_str() {
-            "vision_ocr" => {}
+            "qa_scan" => reader.log("info", KEYS_READ.replace("{count}", &reader.rotators.primary.len().to_string())),
             "main" => reader.log("info", MAIN_MODEL_READS.replace("{model}", &reader.model)),
             _ => reader.log("info", MAIN_KEYS_READ.into()),
         }
@@ -980,7 +1007,7 @@ impl VisionReader {
             let entry = match keys.pick_for(Some(CONTEXT), &failed) {
                 PoolPick::Ready(entry) => entry,
                 PoolPick::AllCoolingDown { wait_secs, .. } => {
-                    self.log("warn", format!("⏳ Vision OCR Keys: every key is resting, waiting {wait_secs}s"));
+                    self.log("warn", format!("⏳ Vision Keys: every key is resting, waiting {wait_secs}s"));
                     tokio::select! {
                         _ = cancel.cancelled() => bail!("Cancelled"),
                         _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => continue,
@@ -1013,7 +1040,7 @@ impl VisionReader {
                 failed.insert(entry.id);
             }
             if others {
-                self.log("warn", format!("⚠️ Vision OCR Keys: {} failed: {error}", entry.name));
+                self.log("warn", format!("⚠️ Vision Keys: {} failed: {error}", entry.name));
             }
             last = Some(error);
         }
@@ -1097,7 +1124,12 @@ mod tests {
     fn the_tables_match_python() {
         let c = cases();
         assert_eq!((json!(DEFAULT_SYSTEM_PROMPT), json!(DEFAULT_USER_PROMPT)), (c["prompts"]["system"].clone(), c["prompts"]["user"].clone()));
-        assert_eq!((MAIN_MODEL_READS, MAIN_KEYS_READ), (s(&c["texts"]["MAIN_MODEL_READS"]), s(&c["texts"]["MAIN_KEYS_READ"])));
+        for (name, text) in [
+            ("MAIN_MODEL_READS", MAIN_MODEL_READS), ("MAIN_KEYS_READ", MAIN_KEYS_READ), ("KEYS_READ", KEYS_READ), ("SKIPPED", SKIPPED),
+            ("ERR_NO_KEYS", ERR_NO_KEYS), ("ERR_NO_KEY_FOR", ERR_NO_KEY_FOR), ("ERR_KEYS_OFF", ERR_KEYS_OFF),
+        ] {
+            assert_eq!(text, s(&c["texts"][name]), "{name}");
+        }
         assert_eq!(json!(LANGUAGES), c["languages"]);
         assert_eq!(json!(AUTO_MODELS.iter().copied().collect::<HashMap<_, _>>()), c["auto_models"]);
         let file = |f: &manga::ModelFile, row: &Value| {
@@ -1233,16 +1265,17 @@ mod tests {
             {"provider": "ollamapull", "model": "qwen2.5vl"}, {"provider": "openai", "model": "gpt-4o", "api_key": "k"},
             {"provider": "deepseek", "model": "deepseek-chat", "api_key": "k"}, {"provider": "openai", "model": "gpt-5", "enabled": false},
         ]);
-        let pool = |model: &str| json!({"video_ocr_model": model, "use_vision_ocr_keys": true, "vision_ocr_keys": keys});
+        let pool = |model: &str| json!({"video_ocr_model": model, "use_qa_scan_keys": true, "qa_scan_keys": keys});
         assert_eq!(open(pool("pool")).unwrap(), 2);
         assert_eq!(open(pool("pool:gpt-4o")).unwrap(), 1);
-        // the settings chose these keys: the pool's own switch doesn't matter while it has an enabled entry
-        let off = json!({"video_ocr_model": "pool", "use_vision_ocr_keys": false, "vision_ocr_keys": keys, "model": "deepseek-chat"});
-        assert_eq!(open(off).unwrap(), 2);
-        assert_eq!(open(pool("pool:gpt-5")).err().unwrap().to_string(), "Vision OCR Keys has no enabled entry with the model gpt-5.");
-        let empty = json!({"video_ocr_model": "pool", "use_vision_ocr_keys": true, "vision_ocr_keys": []});
+        // off is off, as for every image OCR: the main model reads, when it can
+        let off = |ocr: &str| open(json!({"video_ocr_model": ocr, "use_qa_scan_keys": false, "qa_scan_keys": keys, "model": "gemini-2.5-flash", "use_multi_api_keys": false}));
+        assert_eq!(off("pool").unwrap(), 1);
+        assert_eq!(off("pool:gpt-4o").err().unwrap().to_string(), ERR_KEYS_OFF.replace("{model}", "gpt-4o"));
+        assert_eq!(open(pool("pool:gpt-5")).err().unwrap().to_string(), "Vision Keys has no enabled entry with the model gpt-5.");
+        let empty = json!({"video_ocr_model": "pool", "use_qa_scan_keys": true, "qa_scan_keys": []});
         assert_eq!(open(empty).err().unwrap().to_string(), ERR_NO_KEYS);
-        let main = |model: &str| json!({"video_ocr_model": "pool", "use_vision_ocr_keys": false, "model": model, "use_multi_api_keys": false});
+        let main = |model: &str| json!({"video_ocr_model": "pool", "use_qa_scan_keys": false, "model": model, "use_multi_api_keys": false});
         assert_eq!(open(main("gemini-2.5-flash")).unwrap(), 1);
         assert!(open(main("deepseek-chat")).err().unwrap().to_string().contains("can't read pictures"));
     }

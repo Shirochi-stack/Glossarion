@@ -413,13 +413,11 @@ export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string 
       payload.api_key = "";
     }
 
-    try {
-      setData(isEdit ? await api.updatePoolKey(pool.id, editingIndex, payload) : await api.addPoolKey(pool.id, payload));
-      resetForm();
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to update key pool."); // Vision OCR Keys take vision models only
-      setTimeout(() => setNotice(""), 8000);
-    }
+    const next = isEdit
+      ? await api.updatePoolKey(pool.id, editingIndex, payload)
+      : await api.addPoolKey(pool.id, payload);
+    setData(next);
+    resetForm();
   };
 
   const runTest = async (poolId: string, index?: number) => {

@@ -7365,32 +7365,6 @@ def _transcription_pool(indent, config):
     ]
 
 
-# 2026-12-22 Vision OCR key pool (vision_ocr_keys / use_vision_ocr_keys, USE_VISION_OCR_KEYS / VISION_OCR_API_KEYS)
-_VISION_OCR_VAR_ROW = _after("        self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)",
-                             "        self.use_vision_ocr_keys_var = self.config.get('use_vision_ocr_keys', False)")
-
-
-def _vision_ocr_pool(indent, config):
-    """The pool after Transcription, in the same two functions."""
-    pad = " " * indent
-    return [
-        _after(pad + f"os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps({config}.get('transcription_keys', []))",
-               pad + f"os.environ['USE_VISION_OCR_KEYS'] = '1' if {config}.get('use_vision_ocr_keys', False) else '0'",
-               pad + f"os.environ['VISION_OCR_API_KEYS'] = json.dumps({config}.get('vision_ocr_keys', []))"),
-        (pad + "    UnifiedClient.clear_in_memory_transcription_keys()\n" + pad[4:] + "except Exception:\n",
-         pad + "    UnifiedClient.clear_in_memory_transcription_keys()\n"
-         + pad + f"if {config}.get('use_vision_ocr_keys', False) and {config}.get('vision_ocr_keys', []):\n"
-         + pad + "    UnifiedClient.set_in_memory_vision_ocr_keys(\n"
-         + pad + f"        {config}.get('vision_ocr_keys', []),\n"
-         + pad + f"        force_rotation={config}.get('force_key_rotation', True),\n"
-         + pad + f"        rotation_frequency={config}.get('rotation_frequency', 1),\n"
-         + pad + "    )\n"
-         + pad + "else:\n"
-         + pad + "    UnifiedClient.clear_in_memory_vision_ocr_keys()\n"
-         + pad[4:] + "except Exception:\n"),
-    ]
-
-
 # 2026-12-21 Glossary name check is NER only: 'Use Named Entity Recognition model (NER)'
 # (glossary_name_check_use_ner / GLOSSARY_NAME_CHECK_USE_NER) is removed, Glossary Name Check Mode
 # defaults to Review first, and load_config migrates a saved Auto-fix once
@@ -9730,17 +9704,12 @@ APPROVED = (
     },
     {
         "date": "2026-12-22",
-        "what": "New Vision OCR key pool (vision_ocr_keys / use_vision_ocr_keys, off; vision models only): exported and set "
-                "up like the other dedicated pools. New group 'Picture subtitles (OCR)' at the end of Other Settings > "
-                "Subtitles: video_ocr_model (auto), video_ocr_language (auto), video_ocr_use_detector (on), "
+        "what": "New group 'Picture subtitles (OCR)' at the end of Other Settings > Subtitles, read on this computer or "
+                "with the Vision Keys pool, whose description names them: video_ocr_model (auto), video_ocr_language (auto), video_ocr_use_detector (on), "
                 "video_ocr_flatten_to_white (on), video_ocr_skip_pinyin_lines (on), video_ocr_skip_romanization_lines (on), "
                 "video_ocr_system_prompt and video_ocr_user_prompt (the owner's ocrrr texts), video_ocr_workers (4) and "
                 "video_ocr_api_delay (0). Written only by this group (self.config), read by subtitle_ocr.load",
-        "source": {
-            "src/owner_state.py": [_VISION_OCR_VAR_ROW],
-            "src/translator_gui.py": [_VISION_OCR_VAR_ROW, *_vision_ocr_pool(12, "self.config")],
-            "src/key_pools.py": _vision_ocr_pool(8, "config"),
-        },
+        "source": {},
         "values": {},
     },
     {

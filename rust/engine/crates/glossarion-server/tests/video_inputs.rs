@@ -406,7 +406,7 @@ async fn videos_are_translated_into_every_language() {
     let mux = std::fs::read_to_string(folder2.join("ep02.translated.mkv")).unwrap();
     assert!(mux.contains("ep02.ko.srt") && !mux.contains("ep02.fr.srt"), "{mux}");
 
-    // picture subtitles: read with the vision models of Vision OCR Keys; the next run reads only what failed
+    // picture subtitles: read with the vision models of Vision Keys (it takes any model); the next run reads only what failed
     let models = c.get("/api/video/ocr/models").await;
     assert_eq!(models["models"][0][0], "auto", "{models}");
     assert_eq!(c.post("/api/video/ocr/custom", json!({"id": "owner/name"})).await["model"], "hf:owner/name");
@@ -425,7 +425,7 @@ async fn videos_are_translated_into_every_language() {
     set(json!({
         "video_subtitle_ask_again": true, "video_output_languages": ["Korean"], "video_ocr_model": "pool", "video_ocr_workers": 1,
         "video_ocr_system_prompt": "Read.", "video_ocr_user_prompt": "The text:", "max_retries": 1,
-        "use_vision_ocr_keys": false, "vision_ocr_keys": [key("llava"), key("llava-13b")],
+        "use_qa_scan_keys": true, "qa_scan_keys": [key("llava"), key("deepseek-chat"), key("llava-13b")],
     }))
     .await
     .unwrap();

@@ -47,7 +47,7 @@ POOL_CONTEXTS = {
     'glossary': ('glossary', 'glossary_refinement'),
     'glossary_refinement': ('refinement', 'glossary_refinement'),
     'metadata': ('book_title', 'metadata', 'batch_toc_translation', 'batch_header_translation'),
-    'qa_scan': ('truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'image_translation'),
+    'qa_scan': ('truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'subtitle_ocr', 'image_translation'),
     'ai_truncation_detection': ('qa_truncation',),
     'rolling_summary': ('summary',),
     # A truncation retry retains the context of the original request.
@@ -56,7 +56,6 @@ POOL_CONTEXTS = {
                   'image_edit', 'custom_image_edit', 'manga_image_edit'),
     'tts': ('tts',),
     'transcription': ('transcription',),
-    'vision_ocr': ('subtitle_ocr',),
 }
 
 _REQUEST_CONTEXT = ContextVar('api_key_request_context', default=None)

@@ -495,7 +495,6 @@ def reset_preserved_keys(current_config):
         'inpainter_keys',
         'tts_keys',
         'transcription_keys',
-        'vision_ocr_keys',
     ):
         if _pool_key in current_config:
             keys_to_preserve[_pool_key] = current_config[_pool_key]
@@ -548,7 +547,6 @@ def reset_preserved_keys(current_config):
         'use_inpainter_keys',
         'use_tts_keys',
         'use_transcription_keys',
-        'use_vision_ocr_keys',
     ):
         if _toggle_key in current_config:
             keys_to_preserve[_toggle_key] = current_config[_toggle_key]

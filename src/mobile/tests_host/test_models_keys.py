@@ -540,20 +540,20 @@ def _keys(tmp_path, data=None, module=None, runner=None):
 
 SLUG_TO_POOL_IDS = ("main", "fallback", "glossary", "glossary_refinement", "qa_scan", "metadata",
                     "ai_truncation_detection", "rolling_summary", "truncation_retry", "inpainter", "tts",
-                    "transcription", "vision_ocr")
+                    "transcription")
 
 
-def test_pool_specs_cover_all_thirteen_router_pools():
+def test_pool_specs_cover_all_twelve_router_pools():
     from glossarion_mobile.ui.screens.keys import POOL_TO_SLUG, SLUG_TO_POOL, KeyBackend
 
-    assert set(SLUG_TO_POOL) == set(KEY_POOLS) and len(SLUG_TO_POOL) == 13
+    assert set(SLUG_TO_POOL) == set(KEY_POOLS) and len(SLUG_TO_POOL) == 12
     specs = KeyBackend(_fake_key_service()).pool_specs()
     assert [s.slug for s in specs] == list(KEY_POOLS)
     main = specs[0]
     assert main.id == "main" and main.description == "Main rotation" and main.config_key == "multi_api_keys"
-    assert "translation" in main.contexts and specs[-1].contexts == ("subtitle_ocr",)
+    assert "translation" in main.contexts and specs[-1].contexts == ("transcription",)
     missing = KeyBackend(module=None, module_name="key_pool_service_not_here")
-    assert not missing.available and len(missing.pool_specs()) == 13 and missing.error
+    assert not missing.available and len(missing.pool_specs()) == 12 and missing.error
     for slug in KEY_POOLS:
         match = parse_route(f"/settings/keys/{slug}")
         assert match is not None and SLUG_TO_POOL[match.params["pool"]] in POOL_TO_SLUG
@@ -600,36 +600,9 @@ def test_contexts_are_tri_state_and_keys_copy_or_move_between_pools(tmp_path):
     assert after[0]["disabled_contexts"] == ["glossary", "translation"] and after[1]["disabled_contexts"] == ["translation"]
     keys.set_disabled_contexts("main", [0], {"glossary": True})
     assert keys.keys("main")[0]["disabled_contexts"] == ["translation"]
-    assert keys.copy_to("main", [0], "glossary") == (1, []) and keys.count("main") == 2 and keys.count("glossary") == 1
-    assert keys.copy_to("main", [1], "tts", move=True) == (1, []) and keys.count("main") == 1 and keys.count("tts") == 1
-    assert keys.copy_to("main", [0], "translation") == (0, [])
-    store._saver.close()
-
-
-@needs_flet
-def test_a_text_model_is_not_copied_or_moved_to_vision_ocr(tmp_path):
-    from glossarion_mobile.ui.screens.keys import KeysScreen
-
-    store, keys = _keys(tmp_path, {"multi_api_keys": [
-        {"api_key": "a", "model": "deepseek-chat"}, {"api_key": "b", "model": "gpt-4o"}]},
-        importlib.import_module("key_pool_service"))
-
-    async def scenario():
-        page, notes = _fake_session("android")[1].page, []
-        screen = KeysScreen(parse_route("/settings/keys/main"), controller=keys, ctx=_settings_ctx(store, page), page=page,
-                            notify=lambda message, *_: notes.append(message))
-        page.views[0].controls.append(screen.get_body())
-        for move, verb in ((False, "copied"), (True, "moved")):
-            screen.toggle_select(0)
-            screen.toggle_select(1)
-            assert screen.copy_selected("vision_ocr", move=move) == 1
-            assert notes.pop().startswith(f"1 of 2 key(s) not {verb}: deepseek-chat can't read pictures.") and notes == []
-            screen.selected.clear()
-
-    asyncio.run(scenario())
-    assert [k["model"] for k in keys.keys("vision_ocr")] == ["gpt-4o", "gpt-4o"]
-    assert [k["model"] for k in keys.keys("main")] == ["deepseek-chat"]
-    assert keys.copy_to("main", [0], "vision_ocr", move=True)[0] == 0 and keys.count("main") == 1
+    assert keys.copy_to("main", [0], "glossary") == 1 and keys.count("main") == 2 and keys.count("glossary") == 1
+    assert keys.copy_to("main", [1], "tts", move=True) == 1 and keys.count("main") == 1 and keys.count("tts") == 1
+    assert keys.copy_to("main", [0], "translation") == 0
     store._saver.close()
 
 
@@ -857,7 +830,7 @@ def test_real_key_pool_service_binding(tmp_path):
                                    "multi_api_keys": [{"api_key": "a", "model": "m"}]}, module=key_pool_service)
     payload = keys.export_payload()
     assert payload["format"] == "glossarion-key-pools" and payload["version"] == 1
-    assert len(payload["pools"]) == 13 and payload["pools"]["glossary"]["enabled"] is True
+    assert len(payload["pools"]) == 12 and payload["pools"]["glossary"]["enabled"] is True
     plan = keys.import_plan({"format": "glossarion-key-pools", "version": 1,
                              "pools": {"glossary": {"enabled": False, "keys": [{"api_key": "n", "model": "x"}, {"bad": 1}]},
                                        "mystery": []}})
@@ -1420,7 +1393,7 @@ def test_keys_screen_pools_cards_bulk_actions_and_import_export(tmp_path):
         screen.actions()
         screen.did_show()
         page.update()
-        assert len(screen.pool_chips) == 13
+        assert len(screen.pool_chips) == 12
         # the Transcription pool: the local entry is added once and the pool turned on
         screen.select_pool("transcription")
         assert len(screen.cards) == 1 and store.get("use_transcription_keys") is True

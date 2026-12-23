@@ -1,4 +1,4 @@
-"""subtitle_ocr: the cases shared with Rust (fixtures/subtitle_ocr_cases.json), the pictures, the Vision OCR Keys pool,
+"""subtitle_ocr: the cases shared with Rust (fixtures/subtitle_ocr_cases.json), the pictures, the Vision Keys pool,
 and with GLOSSARION_OCR_E2E=1 the real models."""
 from __future__ import annotations
 
@@ -185,25 +185,32 @@ def test_a_model_from_hugging_face(tmp_path, monkeypatch):
         so._model_files("gone", lambda line: None, None)
 
 
-# ---- Vision OCR Keys ----------------------------------------------------------------------------------------------
+# ---- Vision Keys --------------------------------------------------------------------------------------------------
 
-def test_the_pool_takes_vision_models_only():
-    spec = kps.pool_spec("vision_ocr")
-    assert (spec["title"], spec["config_key"], spec["toggle_key"]) == ("Vision OCR Keys", so.KEYS, so.TOGGLE)
-    entry, error = kps.validate_entry({"api_key": "k", "model": "deepseek-chat"}, "vision_ocr")
-    assert entry is None and error == so.vision_refusal("deepseek-chat")
-    assert kps.validate_entry({"api_key": "k", "model": "deepseek-chat"}, "tts")[1] is None
-    assert kps.validate_entry({"api_key": "", "model": "ollamapull/qwen2.5vl"}, "vision_ocr")[1] is None
-    plan, skipped, _unknown = kps.plan_pool_aware_import({"vision_ocr": {"keys": [
-        {"api_key": "k", "model": "deepseek-chat"}, {"api_key": "k", "model": "gpt-4o"}], "enabled": True}}, kps.POOL_IDS)
-    assert [key["model"] for key in plan[0][1]] == ["gpt-4o"] and skipped == 1
+def test_picture_subtitles_use_the_pool_of_every_image_ocr():
+    """Vision Keys stays as it is: it takes any model, and picture subtitles leave out the ones that can't see."""
+    from key_contexts import POOL_CONTEXTS
+    spec = kps.pool_spec("qa_scan")
+    assert (spec["title"], spec["config_key"], spec["toggle_key"]) == ("Vision Keys", so.KEYS, so.TOGGLE)
+    assert spec["title"] in so.KEYS_BUTTON and {"subtitle_ocr", "vision_ocr"} <= set(POOL_CONTEXTS["qa_scan"])
+    assert [pool for pool in kps.POOL_IDS if "ocr" in pool] == []
+    for model in ("deepseek-chat", "ollamapull/qwen2.5vl"):
+        assert kps.validate_entry({"api_key": "", "model": model}, "qa_scan")[1] is None
+
+
+def configure(config, model=""):
+    """configure_key_pool with the variables a run exports (run_env); returns what it logged."""
+    os.environ["USE_VISION_KEYS"] = os.environ["USE_QA_SCAN_KEYS"] = "1" if config.get(so.TOGGLE) else "0"
+    lines = []
+    so.configure_key_pool(config, so.load(config), lines.append, model)
+    return lines
 
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     from unified_api_client import UnifiedClient
-    for name in ("USE_VISION_OCR_KEYS", "VISION_OCR_API_KEYS", "USE_CUSTOM_OPENAI_ENDPOINT", "OPENAI_CUSTOM_BASE_URL",
-                 "GRACEFUL_STOP", "TRANSLATION_CANCELLED"):
+    for name in ("USE_VISION_KEYS", "VISION_API_KEYS", "USE_QA_SCAN_KEYS", "QA_SCAN_API_KEYS", "GRACEFUL_STOP",
+                 "USE_CUSTOM_OPENAI_ENDPOINT", "OPENAI_CUSTOM_BASE_URL", "TRANSLATION_CANCELLED"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SEND_INTERVAL_SECONDS", "0")
     monkeypatch.setenv("GLOSSARION_HTTP_LOG", "0")
@@ -237,38 +244,45 @@ def client(monkeypatch, tmp_path):
 
     client = UnifiedClient(model="deepseek-chat", api_key="sk-main", output_dir=str(tmp_path))
     yield client, answers, seen, entries
-    UnifiedClient.clear_in_memory_vision_ocr_keys()
+    UnifiedClient.clear_in_memory_vision_keys()
     server.shutdown()
     server.server_close()
 
 
 def test_a_picture_goes_to_the_next_entry_after_a_failure(client):
+    from unified_api_client import UnifiedClient
     client, answers, seen, entries = client
     config = {so.TOGGLE: True, so.KEYS: entries("deepseek-r1", "cut-vl", "silent-vl", "good-vl"), "video_ocr_model": "pool"}
-    so.configure_key_pool(config, so.load(config))
+    assert configure(config) == [so.SKIPPED.format(model="deepseek-r1"), so.KEYS_READ.format(count=3)]
     answers.update({"cut-vl": ("half", "length"), "silent-vl": ("", "stop"), "good-vl": ("안녕", "stop")})
     assert client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == "안녕"
     assert [request["model"] for request in seen] == ["cut-vl", "silent-vl", "good-vl"]
     assert [message["role"] for message in seen[-1]["messages"]] == ["system", "user"]
-    # one model of the pool, chosen in the settings (the pool's own switch doesn't matter then)
-    config.update({"video_ocr_model": "pool:cut-vl", so.TOGGLE: False})
-    so.configure_key_pool(config, so.load(config))
+    # the pool still has every entry: the run's other calls use it too
+    assert [key.model for key in UnifiedClient._qa_scan_key_pool.keys] == ["deepseek-r1", "cut-vl", "silent-vl", "good-vl"]
+    # one model of the pool, chosen in the settings
+    config["video_ocr_model"] = "pool:cut-vl"
+    assert configure(config) == [so.KEYS_READ.format(count=1)]
     seen.clear()
     with pytest.raises(Exception, match="The picture was not read: the answer was cut off"):
-        client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
+        client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.", so.load(config).key_model)
     assert {request["model"] for request in seen} == {"cut-vl"}
+    # entries of a pool that has changed since, none of them for pictures
+    with pytest.raises(Exception, match="no enabled entry with the model other-vl"):
+        client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.", "other-vl")
 
 
 def test_a_picture_without_text(client, monkeypatch):
     """An empty answer is "no text here" when every entry that answered says so; one that was cut off or refused the
     picture is not outvoted."""
+    from unified_api_client import UnifiedClient
     client, answers, seen, entries = client
     answers.update({"a-vl": ("", "stop"), "b-vl": ("", "end_turn"), "cut-vl": ("", "length"),
                     "no-vl": ("", "content_filter"), "dead-vl": ("", None), "good-vl": ("안녕", "stop")})
     for models, wanted in ((("a-vl",), ""), (("a-vl", "b-vl"), ""), (("a-vl", "dead-vl"), ""), (("a-vl", "good-vl"), "안녕"),
                            (("a-vl", "cut-vl"), "cut off"), (("no-vl", "a-vl"), "refused")):
-        config = {so.KEYS: entries(*models), "video_ocr_model": "pool"}
-        so.configure_key_pool(config, so.load(config))
+        UnifiedClient.clear_in_memory_vision_keys()   # start at the first entry
+        configure({so.TOGGLE: True, so.KEYS: entries(*models), "video_ocr_model": "pool"})
         seen.clear()
         if wanted in ("", "안녕"):
             assert client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == wanted, models
@@ -276,13 +290,10 @@ def test_a_picture_without_text(client, monkeypatch):
         else:
             with pytest.raises(Exception, match=wanted):
                 client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
-    # the main model, while the pool is off and empty: asked once
-    from unified_api_client import UnifiedClient
+    # the main model, while the pool is off: asked once
     monkeypatch.setenv("USE_CUSTOM_OPENAI_ENDPOINT", "1")
     monkeypatch.setenv("OPENAI_CUSTOM_BASE_URL", entries("x")[0]["azure_endpoint"])
-    lines = []
-    so.configure_key_pool({"video_ocr_model": "pool"}, so.load({"video_ocr_model": "pool"}), lines.append, "a-vl")
-    assert lines == [so.MAIN_MODEL_READS.format(model="a-vl")]
+    assert configure({"video_ocr_model": "pool"}, "a-vl") == [so.MAIN_MODEL_READS.format(model="a-vl")]
     seen.clear()
     main = UnifiedClient(model="a-vl", api_key="sk-main", output_dir=client.output_dir)
     assert main.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == "" and len(seen) == 1
@@ -292,33 +303,44 @@ def test_a_picture_without_text(client, monkeypatch):
         main.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
 
 
-def test_the_chosen_keys_are_used_while_the_pool_is_off(client):
+def test_the_main_keys_read_while_the_pool_is_off(client, monkeypatch):
+    """Off means off, as for every image OCR: the entries of the pool are not used."""
+    from unified_api_client import UnifiedClient
     client, answers, seen, entries = client
-    answers["good-vl"] = ("안녕", "stop")
-    config, lines = {so.TOGGLE: False, so.KEYS: entries("good-vl"), "video_ocr_model": "pool"}, []
-    so.configure_key_pool(config, so.load(config), lines.append, "deepseek-chat")
-    assert client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == "안녕"
-    assert [request["model"] for request in seen] == ["good-vl"] and lines == ["👁️ Vision OCR Keys: 1 entries"]
-    # every entry turned off: like an empty pool
-    config[so.KEYS][0]["enabled"] = False
-    config.update(use_multi_api_keys=True, multi_api_keys=[{"api_key": "k", "model": "m"}])
-    so.configure_key_pool(config, so.load(config), lines.append, "deepseek-chat")
-    assert lines[1:] == [so.MAIN_KEYS_READ] and os.environ["USE_VISION_OCR_KEYS"] == "0"
+    answers.update({"pool-vl": ("pool", "stop"), "main-vl": ("안녕", "stop")})
+    config = {so.TOGGLE: False, so.KEYS: entries("pool-vl"), "video_ocr_model": "pool"}
+    assert configure(config, "deepseek-chat") == [so.MAIN_MODEL_READS.format(model="deepseek-chat")]
+    with pytest.raises(Exception, match="deepseek-chat can't read pictures"):
+        client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
+    assert seen == []
+    # rotating main keys: each entry's own model counts, not the model of the main window
+    config.update(use_multi_api_keys=True, multi_api_keys=entries("deepseek-r1", "main-vl"))
+    assert configure(config, "deepseek-chat") == [so.MAIN_KEYS_READ]
+    monkeypatch.setattr(UnifiedClient, "_api_key_pool", None)
+    UnifiedClient.set_in_memory_multi_keys(config["multi_api_keys"])
+    try:
+        main = UnifiedClient(model="deepseek-chat", api_key="sk-main", output_dir=client.output_dir)
+        main._multi_key_mode = True
+        assert main.read_subtitle_picture(b"\x89PNG picture", "System.", "User.") == "안녕"
+        assert [request["model"] for request in seen] == ["main-vl"]
+        main._api_key_pool.keys = main._api_key_pool.keys[:1]
+        with pytest.raises(Exception, match="deepseek-r1 can't read pictures"):
+            main.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
+    finally:
+        UnifiedClient.clear_in_memory_multi_keys()
 
 
 def test_what_the_pool_says_without_an_entry(client):
-    client, _answers, seen, entries = client
-    for config, message in (({so.TOGGLE: True, so.KEYS: entries("deepseek-chat")}, "no enabled entry. Add a vision model"),
-                            ({so.TOGGLE: True}, "no enabled entry"),
-                            ({so.KEYS: entries("a-vl"), "video_ocr_model": "pool:b-vl"}, "no enabled entry with the model b-vl")):
-        config = {"video_ocr_model": "pool", **config}
-        with pytest.raises(so.OcrError, match=message):
-            so.configure_key_pool(config, so.load(config))
-    # the pool is off: the main model reads, when it can
-    config = {"video_ocr_model": "pool"}
-    so.configure_key_pool(config, so.load(config))
-    with pytest.raises(Exception, match="deepseek-chat can't read pictures"):
-        client.read_subtitle_picture(b"\x89PNG picture", "System.", "User.")
+    _client, _answers, seen, entries = client
+    off = [{**entries("a-vl")[0], "enabled": False}, {**entries("b-vl")[0], "disabled_contexts": ["subtitle_ocr"]}]
+    for config, message in (({so.TOGGLE: True, so.KEYS: entries("deepseek-chat")}, so.ERR_NO_KEYS),
+                            ({so.TOGGLE: True}, so.ERR_NO_KEYS), ({so.TOGGLE: True, so.KEYS: off}, so.ERR_NO_KEYS),
+                            ({so.TOGGLE: True, so.KEYS: entries("a-vl"), "video_ocr_model": "pool:b-vl"},
+                             so.ERR_NO_KEY_FOR.format(model="b-vl")),
+                            ({so.KEYS: entries("a-vl"), "video_ocr_model": "pool:a-vl"}, so.ERR_KEYS_OFF.format(model="a-vl"))):
+        with pytest.raises(so.OcrError) as error:
+            configure({"video_ocr_model": "pool", **config})
+        assert str(error.value) == message
     assert seen == []
 
 

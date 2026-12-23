@@ -1035,7 +1035,7 @@ class VideoSubtitleMixin:
 
             def read(path):
                 return text_of(client.read_subtitle_picture(
-                    subtitle_ocr.picture_bytes(path, ocr.flatten), ocr.system_prompt, ocr.user_prompt))
+                    subtitle_ocr.picture_bytes(path, ocr.flatten), ocr.system_prompt, ocr.user_prompt, ocr.key_model))
 
             return read_pictures(folder, info, stream, lambda _files: (read, ocr.workers, spoken),
                                  self._video_cancelled, self.append_log)

@@ -94,7 +94,7 @@ def test_pool_specs_cover_every_pool():
 
     assert kps.POOL_IDS == ('main', 'fallback', 'glossary', 'glossary_refinement', 'qa_scan', 'metadata',
                             'ai_truncation_detection', 'rolling_summary', 'truncation_retry', 'inpainter', 'tts',
-                            'transcription', 'vision_ocr')
+                            'transcription')
     assert set(kps.POOL_IDS) == set(POOL_CONTEXTS)
     for pool, spec in kps.POOL_SPECS.items():
         for field in ('title', 'label', 'config_key', 'toggle_key', 'description', 'use_envs', 'keys_envs'):
@@ -415,10 +415,19 @@ def load_modules():
         else:
             os.environ["GLOSSARION_HEADLESS_KEY_MANAGER"] = saved
     assert legacy.HAS_GUI == live.HAS_GUI
-    # approved additions 2026-12-22: the Transcription and Vision OCR pools, last of the dedicated pools
+    # approved 2026-12-22: the Transcription pool, last of the dedicated pools; the Vision Keys description also names
+    # picture subtitles
     legacy_specs = legacy.MultiAPIKeyDialog._dedicated_pool_specs
-    legacy.MultiAPIKeyDialog._dedicated_pool_specs = lambda self: {
-        **legacy_specs(self), **{pool: kps.dedicated_pool_specs()[pool] for pool in ('transcription', 'vision_ocr')}}
+
+    def approved_specs(self):
+        specs = legacy_specs(self)
+        text = specs['qa_scan']['description']
+        specs['qa_scan']['description'] = text.replace("vision OCR and image scan calls.",
+                                                       "vision OCR, image scan calls and picture subtitles.")
+        assert specs['qa_scan']['description'] != text
+        return {**specs, 'transcription': kps.dedicated_pool_specs()['transcription']}
+
+    legacy.MultiAPIKeyDialog._dedicated_pool_specs = approved_specs
     return legacy, live
 
 

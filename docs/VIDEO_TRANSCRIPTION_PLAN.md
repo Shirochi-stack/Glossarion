@@ -137,12 +137,12 @@ A new dedicated pool built exactly like `tts`:
 
 PGS, VobSub and DVB tracks are pictures. When one is picked, the user chooses "Transcribe the audio instead" or "Read with OCR". OCR reads each subtitle picture (with its start and end time from the track) into a text cue. The result is a normal SRT that goes through translation like any extracted track.
 
-**Vision key pool.** A new dedicated pool built like `transcription`: id `vision_ocr`, title "Vision OCR Keys", config `vision_ocr_keys` / `use_vision_ocr_keys`, context `"vision_ocr"`, left out of the fallback pools. Only vision models are accepted: an entry whose model can't take images is refused when added, with the reason shown. It's added to the same hand-kept pool lists as the Transcription pool, in all three GUIs.
+**Vision Keys.** Picture OCR uses the pool the app already has for image OCR and image scans: "Vision Keys" (id `qa_scan`, config `qa_scan_keys` / `use_qa_scan_keys`; the Rust app calls it "QA Scan Pool"), with the request context `"subtitle_ocr"`. (Changed 2026-12-23: a separate pool was built first and removed before release, because it did the same job.) The pool still takes any model. Picture OCR skips entries whose model can't read images and says which and why. As for every image OCR: pool off = the main model or the main keys read, pool on without a usable entry = a clear error. `ollamapull/` vision models work without an API key.
 
 **Models, from the owner's ocrrr project** (`ocrrr-models/registry.rs`, `ocrrr-cloud/catalog.rs`):
 - **Local ONNX (default; offline, phones too):** PP-OCRv5 Korean, Chinese + Japanese + English (full and mobile), English, Latin, Cyrillic, Arabic, Greek, Thai, Devanagari, Tamil, Telugu; PP-OCRv4 Japanese; Qota-OCR (Korean + Chinese/Japanese/English); the PP-OCRv5 detector. Each is downloaded on first use. Custom Hugging Face ONNX CTC recognizers (`owner/name[/folder]`) work as in ocrrr. Glossarion's `ocr_models.py` and RapidOCR already run PP-OCR ONNX, so this reuses that code, not a copy of it.
 - **`ollamapull/` vision defaults** (ocrrr's `ollama/` list): `llama3.2-vision`, `llava`, `minicpm-v`, `qwen2-vl`, `internvl2`, `granite3.2-vision`. Before the build, check which tags still exist in Ollama's library (for example `qwen2.5vl` may have replaced `qwen2-vl`), and list only those that do.
-- **API vision models:** any vision model on the user's providers, in the Vision OCR pool.
+- **API vision models:** any vision model on the user's providers, in the Vision Keys pool.
 
 **Settings copied from ocrrr** (Settings → Subtitles → OCR, saved in config.json):
 
@@ -247,7 +247,7 @@ Phones run the same Python core in-process, so they get the full feature: probin
 2. **Transcription pool + engine:** pool in all lists and UIs, `UnifiedClient.transcribe_audio`, `koboldpull` kind `stt`, Rust `transcription.rs`, local entry auto-add, GPU dialog, "Transcription" prompt profile (owner approves wording).
 3. **Video job:** routing, dialogs A/B, transcript → per-language subtitle runs, output modes, progress records and Progress manager view.
 4. **Settings → Subtitles + styling** in all three GUIs, parity approvals, schema regeneration.
-5. **Subtitle OCR:** Vision OCR pool, ocrrr models and settings, picture-track OCR in all three GUIs.
+5. **Subtitle OCR:** the existing Vision Keys pool, ocrrr models and settings, picture-track OCR in all three GUIs.
 6. **Phones:** PyAV and whisper.cpp mobile wheel recipes, the PyAV back end of `video_media.py`, on-device Whisper entry, emulator proof; then release notes and help page.
 
 ## Tests
@@ -256,7 +256,7 @@ Phones run the same Python core in-process, so they get the full feature: probin
 - Integration with a tiny video made in the test (`ffmpeg -f lavfi` tone + a generated subtitle), no media files committed: detection, extraction, mux, Stop during each stage (process gone, no half file).
 - Real local run: KoboldCpp + whisper tiny on a few seconds of generated speech, then translation with `qwen3.5:0.8b` (think false) into two languages, checking timestamps are byte-identical to the transcript.
 - Rust e2e like `e2e_workflows.rs:1537` with a mock LLM and a mock `/audio/transcriptions` server.
-- Flet host tests (pool count 12, settings page), Build Mobile on the branch, emulator smoke for the phone path.
+- Flet host tests (pool count 12 with Transcription, settings page), Build Mobile on the branch, emulator smoke for the phone path.
 - The python-app CI test list and `tests/parity`.
 
 ## Owner decisions (2026-12-22)

@@ -14823,7 +14823,7 @@ def _create_subtitle_ocr_group(self, section_box):
     model_combo.setToolTip(_wrapped_tooltip_html(subtitle_ocr.MODEL_TIP))
     style_combo(model_combo)
     grid.addWidget(model_combo, 0, 1, 1, 3)
-    self.video_ocr_keys_btn = _create_preview_pool_button(self, 'vision_ocr', subtitle_ocr.KEYS_BUTTON, parent=section_box)
+    self.video_ocr_keys_btn = _create_preview_pool_button(self, 'qa_scan', subtitle_ocr.KEYS_BUTTON, parent=section_box)
     grid.addWidget(self.video_ocr_keys_btn, 0, 4, Qt.AlignLeft)
     self.video_ocr_custom_edit = custom_edit = QLineEdit()
     custom_edit.setPlaceholderText(subtitle_ocr.CUSTOM_HINT)
@@ -14960,7 +14960,7 @@ def _create_subtitle_ocr_group(self, section_box):
             return
         _refresh()
 
-    def _show_models():   # the entries of Vision OCR Keys may have changed since
+    def _show_models():   # the entries of Vision Keys may have changed since
         if model_combo.currentData() != custom:
             _refresh()
         QComboBox.showPopup(model_combo)

@@ -9,11 +9,10 @@ environment variables and installs the in-memory pools on
 
 Added after the move: ``export_key_pool_env`` also exports the Image gen/edit
 (``USE_INPAINTER_KEYS`` / ``INPAINTER_API_KEYS``), Audio/TTS (``USE_TTS_KEYS`` /
-``TTS_API_KEYS``), Transcription (``USE_TRANSCRIPTION_KEYS`` /
-``TRANSCRIPTION_API_KEYS``) and Vision OCR (``USE_VISION_OCR_KEYS`` /
-``VISION_OCR_API_KEYS``) pools, like the other dedicated pools. Without them a run reads an
+``TTS_API_KEYS``) and Transcription (``USE_TRANSCRIPTION_KEYS`` /
+``TRANSCRIPTION_API_KEYS``) pools, like the other dedicated pools. Without them a run reads an
 old or missing toggle from the environment and sends image / speech requests with the
-main key although the pool is on (the last eight statements of its try).
+main key although the pool is on (the last six statements of its try).
 
 GUI-free; must stay importable on Python 3.10 without Qt.
 """
@@ -63,8 +62,6 @@ def export_key_pool_env(config):
         os.environ['TTS_API_KEYS'] = json.dumps(config.get('tts_keys', []))
         os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if config.get('use_transcription_keys', False) else '0'
         os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps(config.get('transcription_keys', []))
-        os.environ['USE_VISION_OCR_KEYS'] = '1' if config.get('use_vision_ocr_keys', False) else '0'
-        os.environ['VISION_OCR_API_KEYS'] = json.dumps(config.get('vision_ocr_keys', []))
     except Exception:
         pass
 
@@ -163,15 +160,5 @@ def apply_key_pools_to_runtime(config, *, export_env=True):
             )
         else:
             UnifiedClient.clear_in_memory_transcription_keys()
-
-        # Configure Vision OCR key pool (picture subtitles to text).
-        if config.get('use_vision_ocr_keys', False) and config.get('vision_ocr_keys', []):
-            UnifiedClient.set_in_memory_vision_ocr_keys(
-                config.get('vision_ocr_keys', []),
-                force_rotation=config.get('force_key_rotation', True),
-                rotation_frequency=config.get('rotation_frequency', 1),
-            )
-        else:
-            UnifiedClient.clear_in_memory_vision_ocr_keys()
     except Exception:
         pass

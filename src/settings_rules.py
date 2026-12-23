@@ -139,12 +139,11 @@ ENABLED_KEY_POOL_TOGGLES = {
     'inpainter_keys': 'use_inpainter_keys',
     'tts_keys': 'use_tts_keys',
     'transcription_keys': 'use_transcription_keys',
-    'vision_ocr_keys': 'use_vision_ocr_keys',
 }
 
 #: The six pools the login-route scans read (TranslatorGUI._has_authgpt_in_key_pools,
 #: _has_authgem_in_key_pools, _has_authgem_vertex_in_key_pools, _has_authcd_in_key_pools,
-#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS/transcription/Vision OCR.
+#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS/transcription.
 LOGIN_KEY_POOL_TOGGLES = {
     'multi_api_keys': 'use_multi_api_keys',
     'fallback_keys': 'use_fallback_keys',
@@ -2489,7 +2488,7 @@ def _extraction_method_rule(method):
 
 def _subtitle_ocr_rule(part):
     # Subtitles > Picture subtitles (OCR): the language is for the automatic model, the detector for the models on this
-    # computer, the prompts, "Pictures at once" and the delay for Vision OCR Keys
+    # computer, the prompts, "Pictures at once" and the delay for Vision Keys
     def predicate(config):
         import subtitle_ocr
 

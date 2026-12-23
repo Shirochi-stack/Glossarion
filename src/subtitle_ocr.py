@@ -7,8 +7,9 @@ file and ``video_subtitle_job`` runs the reading.
 * **On this computer (default).** The PP-OCR and Qota-OCR models of the owner's ocrrr project
   (``manga_models.KIND_SUBTITLE_OCR``), read by the RapidOCR code the manga pages use (:mod:`ppocr_engine`), or a
   recognizer of the user's own from Hugging Face. Each is downloaded on first use.
-* **Vision OCR Keys.** The dedicated pool ``vision_ocr_keys`` / ``use_vision_ocr_keys`` with vision models only
-  (:func:`vision_refusal`). The two prompts are the user's editable ones and nothing is added to them.
+* **Vision Keys.** The pool every image OCR uses (``qa_scan_keys`` / ``use_qa_scan_keys``); the main model while it is
+  off. Its entries whose model can't read pictures (:func:`vision_refusal`) are skipped. The two prompts are the user's
+  editable ones and nothing is added to them.
 """
 from __future__ import annotations
 
@@ -26,8 +27,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 import video_media
 
-KEYS = "vision_ocr_keys"
-TOGGLE = "use_vision_ocr_keys"
+KEYS = "qa_scan_keys"
+TOGGLE = "use_qa_scan_keys"
 CONTEXT = "subtitle_ocr"
 POOL = "pool"
 CUSTOM_PREFIX = "hf:"
@@ -62,8 +63,8 @@ GROUP_TITLE = "Picture subtitles (OCR)"
 GROUP_ABOUT = "Subtitle tracks that are pictures (PGS, VobSub, DVB) are read into text before they are translated."
 MODEL_LABEL = "Read with:"
 MODEL_TIP = ("The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one "
-             "for the language of the subtitles. Vision OCR Keys sends each picture to a vision model: the entries of "
-             "that key pool, or the main model while the pool is off and has no entry.")
+             "for the language of the subtitles. Vision Keys sends each picture to a vision model: the entries of that key "
+             "pool, or the main model while the pool is off.")
 LANGUAGE_LABEL = "Subtitle language:"
 LANGUAGE_TIP = "For the automatic model. Auto-detect uses the language the track says, or finds it in the pictures."
 DETECTOR_LABEL = "Find the text lines first"
@@ -74,19 +75,19 @@ ROMANIZATION_LABEL = "Leave out romanization lines"
 READINGS_TIP = "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."
 FLATTEN_LABEL = "Dark text on white"
 FLATTEN_TIP = "Subtitles are mostly white letters on nothing; OCR reads dark letters on white better."
-SYSTEM_PROMPT_LABEL = "System prompt (Vision OCR Keys):"
-USER_PROMPT_LABEL = "User prompt (Vision OCR Keys):"
+SYSTEM_PROMPT_LABEL = "System prompt (Vision Keys):"
+USER_PROMPT_LABEL = "User prompt (Vision Keys):"
 PROMPTS_TIP = "What is sent with each picture, exactly as it is written here."
 WORKERS_LABEL = "Pictures at once:"
-WORKERS_TIP = "How many pictures are sent at the same time with Vision OCR Keys."
+WORKERS_TIP = "How many pictures are sent at the same time with Vision Keys."
 DELAY_LABEL = "Delay between requests (s):"
 CUSTOM_LABEL = "Model from Hugging Face…"
 CUSTOM_HINT = "owner/name or owner/name/folder (a PP-OCR text recognizer as ONNX)"
-KEYS_BUTTON = "🔑 Vision OCR Keys"
+KEYS_BUTTON = "🔑 Vision Keys"
 RESET_BUTTON = "Reset to default"
 
 AUTO_LABEL = "Automatic (by language, on this computer)"
-POOL_LABEL = "Vision OCR Keys (every entry)"
+POOL_LABEL = "Vision Keys (every entry)"
 
 #: ``video_ocr_language``
 LANGUAGES = (("auto", "Auto-detect"), ("korean", "Korean"), ("japanese", "Japanese"),
@@ -115,19 +116,24 @@ _TO_TRACK = {"korean": "ko", "japanese": "ja", "chinese-simplified": "zh", "chin
              "arabic": "ar", "greek": "el", "thai": "th", "tamil": "ta", "telugu": "te"}
 
 ERR_RUNTIME = ("Reading picture subtitles on this computer needs \"Manga translation\" under Packages in Settings. "
-               "Install it, or choose Vision OCR Keys under Settings > Subtitles.")
-ERR_LANGUAGE = ("No model on this computer reads {language} well. Under Settings > Subtitles choose Vision OCR Keys, or a "
+               "Install it, or choose Vision Keys under Settings > Subtitles.")
+ERR_LANGUAGE = ("No model on this computer reads {language} well. Under Settings > Subtitles choose Vision Keys, or a "
                 "subtitle language to try anyway.")
 ERR_MODEL = "{model} is not a subtitle OCR model. Choose one under Settings > Subtitles."
 ERR_CUSTOM_ID = "A model from Hugging Face is written owner/name or owner/name/folder."
 ERR_CUSTOM_FILES = ("{repo} has no PP-OCR text recognizer: an .onnx file with a dict .txt, an inference.yml or a "
                     "preprocessor_config.json beside it.")
-ERR_NOT_VISION = ("{model} can't read pictures. Vision OCR Keys takes vision models only, for example gemini-2.5-flash, "
-                  "gpt-4o or ollamapull/qwen2.5vl.")
-ERR_NO_KEYS = "Vision OCR Keys has no enabled entry. Add a vision model (for example ollamapull/qwen2.5vl)."
-ERR_NO_KEY_FOR = "Vision OCR Keys has no enabled entry with the model {model}."
-MAIN_MODEL_READS = "👁️ Vision OCR Keys is off and has no entry: the main model reads the pictures ({model})"
-MAIN_KEYS_READ = "👁️ Vision OCR Keys is off and has no entry: the main API keys read the pictures"
+ERR_NOT_VISION = ("{model} can't read pictures. Picture subtitles need a vision model, for example gemini-2.5-flash, gpt-4o "
+                  "or ollamapull/qwen2.5vl.")
+ERR_NO_KEYS = ("Vision Keys is on but has no enabled entry that can read pictures. Add a vision model (for example "
+               "ollamapull/qwen2.5vl), or turn Vision Keys off to read them with the main model.")
+ERR_NO_KEY_FOR = "Vision Keys has no enabled entry with the model {model}."
+ERR_KEYS_OFF = ("Vision Keys is off. Turn it on to read picture subtitles with {model}, or choose something else under "
+                "Settings > Subtitles.")
+SKIPPED = "⏭️ Vision Keys: {model} is skipped for picture subtitles, it can't read pictures"
+KEYS_READ = "👁️ Vision Keys: {count} entries read the pictures"
+MAIN_MODEL_READS = "👁️ Vision Keys is off: the main model reads the pictures ({model})"
+MAIN_KEYS_READ = "👁️ Vision Keys is off: the main API keys read the pictures"
 
 
 class OcrError(ValueError):
@@ -143,7 +149,7 @@ class Unfinished(OcrError):
 @dataclass(frozen=True)
 class OcrSettings:
     """``model``: ``auto`` | a value of :func:`local_models` | ``hf:owner/name[/folder]`` | ``pool`` (every entry of
-    Vision OCR Keys) | ``pool:<model>`` (the entries with that model)."""
+    Vision Keys) | ``pool:<model>`` (the entries with that model)."""
 
     model: str = "auto"
     language: str = "auto"
@@ -213,17 +219,17 @@ def _here(text: str) -> str:
 
 
 def model_choices(config: dict) -> List[Tuple[str, str]]:
-    """``(video_ocr_model value, label)`` for Settings: automatic, the local models, the Vision OCR Keys and each of its
+    """``(video_ocr_model value, label)`` for Settings: automatic, the local models, Vision Keys and each of its vision
     models, and the user's own choice when it is none of them."""
     rows = [("auto", _here(AUTO_LABEL))] + local_models() + [(POOL, POOL_LABEL)]
-    for entry in config.get('vision_ocr_keys', []) or ():
+    for entry in config.get('qa_scan_keys', []) or ():
         name = str((entry or {}).get("model") or "").strip() if isinstance(entry, dict) else ""
         if name and not vision_refusal(name) and all(value != f"{POOL}:{name}" for value, _label in rows):
-            rows.append((f"{POOL}:{name}", f"Vision OCR Keys: {name}"))
+            rows.append((f"{POOL}:{name}", f"Vision Keys: {name}"))
     chosen = load(config).model
     if all(value != chosen for value, _label in rows):
         rows.append((chosen, f"Hugging Face: {chosen[len(CUSTOM_PREFIX):]}" if chosen.startswith(CUSTOM_PREFIX) else
-                     f"Vision OCR Keys: {chosen[len(POOL) + 1:]} (no entry)" if chosen.startswith(POOL + ":") else chosen))
+                     f"Vision Keys: {chosen[len(POOL) + 1:]} (no entry)" if chosen.startswith(POOL + ":") else chosen))
     return rows
 
 
@@ -233,7 +239,7 @@ def custom_choice(text: str) -> str:
     return CUSTOM_PREFIX + repo + (f"/{folder}" if folder else "")
 
 
-# ---- vision models only ---------------------------------------------------------------------------------------------
+# ---- models that can read pictures --------------------------------------------------------------------------------
 
 _VISION = re.compile(r"vision|(?<![a-z])vl|vl(?![a-z])|\dv(?![a-z])|llava|ocr|pixtral|omni|multimodal|janus|moondream")
 #: Model families that take text only. A model that isn't known here is allowed: its service answers for itself.
@@ -247,7 +253,7 @@ _TEXT_ONLY = re.compile(
 
 
 def vision_refusal(model: Any) -> str:
-    """Why this model can't be in Vision OCR Keys; "" when it can (or isn't known)."""
+    """Why this model can't read picture subtitles; "" when it can (or isn't known)."""
     name = str(model or "").strip()
     if not name:
         return ""
@@ -258,35 +264,47 @@ def vision_refusal(model: Any) -> str:
 
 
 def vision_entries(keys: Any, model: str = "") -> List[dict]:
-    """The entries a run uses: vision models, and with ``model`` only the entries of that one."""
-    return [key for key in keys or () if isinstance(key, dict) and not vision_refusal(key.get("model"))
-            and (not model or str(key.get("model") or "").strip() == model)]
+    """The entries that read pictures: vision models, and with ``model`` only the entries of that one."""
+    keys = [key for key in keys or () if isinstance(key, dict)]
+    left_out = unusable_entries(keys, model)
+    return [key for number, key in enumerate(keys) if number not in left_out]
 
 
-def configure_key_pool(config: dict, settings: OcrSettings, log: Optional[Callable[[str], None]] = None,
-                       model: str = "") -> None:
-    """Set up Vision OCR Keys for a run (the environment and the in-memory pool), narrowed to the chosen model. The
-    settings chose these keys, so the pool's own switch only matters without an enabled entry: on is an OcrError, off
-    leaves the pictures to the main ``model``."""
+def unusable_entries(keys: Sequence[Any], model: str = "") -> set:
+    """The places of the entries (of the settings, or of a pool) that :func:`vision_entries` leaves out."""
+    names = [str((key.get("model") if isinstance(key, dict) else getattr(key, "model", "")) or "").strip() for key in keys]
+    return {number for number, name in enumerate(names) if vision_refusal(name) or (model and name != model)}
+
+
+def no_entry_message(model: str = "") -> str:
+    return ERR_NO_KEY_FOR.format(model=model) if model else ERR_NO_KEYS
+
+
+def configure_key_pool(config: dict, settings: OcrSettings, log: Callable[[str], Any] = print, model: str = "") -> None:
+    """Get Vision Keys ready for a run and say who reads the pictures. As for every image OCR: on without an entry that
+    can read is an OcrError, off leaves the pictures to the main ``model`` (or the main keys). An entry chosen by name
+    needs the pool on. The run's environment has the same keys (``run_env``)."""
+    from key_contexts import key_enabled_for_context
     from unified_api_client import UnifiedClient
-    keys = vision_entries(config.get('vision_ocr_keys', []), settings.key_model)
-    enabled = [key for key in keys if key.get("enabled", True)]
-    use = bool(enabled) or bool(config.get('use_vision_ocr_keys', False)) or bool(settings.key_model)
-    if use and not enabled:
-        raise OcrError(ERR_NO_KEY_FOR.format(model=settings.key_model) if settings.key_model else ERR_NO_KEYS)
-    os.environ["USE_VISION_OCR_KEYS"] = "1" if use else "0"
-    os.environ["VISION_OCR_API_KEYS"] = json.dumps(keys if use else [])
-    if use:
-        UnifiedClient.set_in_memory_vision_ocr_keys(
-            keys, force_rotation=config.get("force_key_rotation", True),
-            rotation_frequency=config.get("rotation_frequency", 1))
-        if log:
-            log(f"👁️ Vision OCR Keys: {len(enabled)} entries")
-    else:
-        UnifiedClient.clear_in_memory_vision_ocr_keys()
-        if log:
-            log(MAIN_KEYS_READ if config.get('use_multi_api_keys') and config.get('multi_api_keys')
-                else MAIN_MODEL_READS.format(model=model))
+    keys = [key for key in config.get(KEYS) or () if isinstance(key, dict)]
+    if not config.get(TOGGLE):
+        if settings.key_model:
+            raise OcrError(ERR_KEYS_OFF.format(model=settings.key_model))
+        UnifiedClient.clear_in_memory_vision_keys()
+        log(MAIN_KEYS_READ if config.get('use_multi_api_keys') and config.get('multi_api_keys')
+            else MAIN_MODEL_READS.format(model=model))
+        return
+    enabled = [key for key in keys if key_enabled_for_context(key, CONTEXT, include_schedule=False)]
+    if not settings.key_model:
+        for name in dict.fromkeys(str(key.get("model") or "").strip() for key in enabled):
+            if vision_refusal(name):
+                log(SKIPPED.format(model=name))
+    readers = vision_entries(enabled, settings.key_model)
+    if not readers:
+        raise OcrError(no_entry_message(settings.key_model))
+    UnifiedClient.set_in_memory_vision_keys(
+        keys, force_rotation=config.get("force_key_rotation", True), rotation_frequency=config.get("rotation_frequency", 1))
+    log(KEYS_READ.format(count=len(readers)))
 
 
 def finished(reason: Any) -> bool:

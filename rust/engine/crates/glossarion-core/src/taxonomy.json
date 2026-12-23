@@ -20287,7 +20287,7 @@
             {
               "key": "video_ocr_model",
               "label": "Read with",
-              "tooltip": "The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one for the language of the subtitles. Vision OCR Keys sends each picture to a vision model: the entries of that key pool, or the main model while the pool is off and has no entry.",
+              "tooltip": "The models on this list run on this computer, offline, and are downloaded on first use. Automatic picks one for the language of the subtitles. Vision Keys sends each picture to a vision model: the entries of that key pool, or the main model while the pool is off.",
               "type": "str",
               "widget": "str",
               "managed_by": "",
@@ -20475,7 +20475,7 @@
             },
             {
               "key": "video_ocr_system_prompt",
-              "label": "System prompt (Vision OCR Keys)",
+              "label": "System prompt (Vision Keys)",
               "tooltip": "What is sent with each picture, exactly as it is written here.",
               "type": "str",
               "widget": "str",
@@ -20497,7 +20497,7 @@
             },
             {
               "key": "video_ocr_user_prompt",
-              "label": "User prompt (Vision OCR Keys)",
+              "label": "User prompt (Vision Keys)",
               "tooltip": "What is sent with each picture, exactly as it is written here.",
               "type": "str",
               "widget": "str",
@@ -20520,7 +20520,7 @@
             {
               "key": "video_ocr_workers",
               "label": "Pictures at once",
-              "tooltip": "How many pictures are sent at the same time with Vision OCR Keys.",
+              "tooltip": "How many pictures are sent at the same time with Vision Keys.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -21764,28 +21764,6 @@
               "visible_rule": null
             },
             {
-              "key": "use_vision_ocr_keys",
-              "label": "Use Vision OCR Keys",
-              "tooltip": "",
-              "type": "bool",
-              "widget": "bool",
-              "managed_by": "",
-              "default": false,
-              "choices": null,
-              "min": null,
-              "max": null,
-              "category": "network",
-              "subtab": "Keys & Endpoints",
-              "section": "keys.pools",
-              "group": "Key Pool Toggles & Rotation",
-              "sort_rank": 70,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
-            },
-            {
               "key": "video_transcribe_backend",
               "label": "Transcribe with",
               "tooltip": "Which entries of Transcription Keys transcribe: the free koboldpull/ ones on this computer, or the API ones.\nAsk me: asked when a video is transcribed.",
@@ -22012,28 +21990,6 @@
             {
               "key": "transcription_keys",
               "label": "Transcription Keys",
-              "tooltip": "",
-              "type": "list",
-              "widget": "managed:keys",
-              "managed_by": "keys",
-              "default": [],
-              "choices": null,
-              "min": null,
-              "max": null,
-              "category": "network",
-              "subtab": "Keys & Endpoints",
-              "section": "keys.pools",
-              "group": "",
-              "sort_rank": 100,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
-            },
-            {
-              "key": "vision_ocr_keys",
-              "label": "Vision OCR Keys",
               "tooltip": "",
               "type": "list",
               "widget": "managed:keys",
@@ -24067,5 +24023,5 @@
       "visible_rule": null
     }
   ],
-  "total": 926
+  "total": 924
 }

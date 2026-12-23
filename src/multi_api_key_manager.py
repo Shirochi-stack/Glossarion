@@ -4026,15 +4026,6 @@ class MultiAPIKeyDialog(QDialog):
             self.translator_gui.config['use_transcription_keys'] = use_transcription
             self.translator_gui.use_transcription_keys_var = use_transcription
 
-            # Save Vision OCR keys toggle
-            use_vision_ocr = (
-                self.use_vision_ocr_keys_checkbox.isChecked()
-                if hasattr(self, 'use_vision_ocr_keys_checkbox')
-                else bool(self.translator_gui.config.get('use_vision_ocr_keys', False))
-            )
-            self.translator_gui.config['use_vision_ocr_keys'] = use_vision_ocr
-            self.translator_gui.use_vision_ocr_keys_var = use_vision_ocr
-
             # Save config
             self.translator_gui.save_config(show_message=False)
 
@@ -4284,7 +4275,6 @@ class MultiAPIKeyDialog(QDialog):
             ('inpainter', self._create_inpainter_section),
             ('tts', self._create_tts_section),
             ('transcription', self._create_transcription_section),
-            ('vision_ocr', self._create_vision_ocr_section),
         )
 
     def _prepare_deferred_key_pool_sections(self, parent_layout):
@@ -12208,7 +12198,7 @@ class MultiAPIKeyDialog(QDialog):
         model_combo = self._dedicated_widget(pool_name, 'model_combo')
         api_key = key_entry.text().strip()
         model = model_combo.currentText().strip()
-        model_error = key_pool_service.model_error(pool_name, model)
+        model_error = key_pool_service.missing_model_error(model)
         if model_error:
             QMessageBox.critical(self, "Error", model_error)
             return
@@ -12599,10 +12589,6 @@ class MultiAPIKeyDialog(QDialog):
         )
         if not ok or not new_model:
             return
-        model_error = key_pool_service.model_error(pool_name, new_model)
-        if model_error:
-            QMessageBox.critical(self, "Error", model_error)
-            return
 
         for idx in indices:
             if 0 <= idx < len(keys):
@@ -12831,9 +12817,6 @@ class MultiAPIKeyDialog(QDialog):
 
     def _create_transcription_section(self, parent_layout):
         self._create_dedicated_key_pool_section(parent_layout, 'transcription')
-
-    def _create_vision_ocr_section(self, parent_layout):
-        self._create_dedicated_key_pool_section(parent_layout, 'vision_ocr')
 
     def _save_and_close(self):
         """Save configuration"""

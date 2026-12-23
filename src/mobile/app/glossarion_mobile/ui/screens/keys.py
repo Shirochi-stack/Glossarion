@@ -1,6 +1,6 @@
 """Multi-Key Manager (``/settings/keys``, ``/settings/keys/<pool>``; UI_SPEC §4.12).
 
-All thirteen pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
+All twelve pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
 fallback, glossary and the nine dedicated pools): rotation card (force rotation, every N
 requests), pool chips with the pool switch / description / count, key cards in rotation order
 (``ReorderableListView`` + drag handles), tap → ``KeyEditor``, long-press → selection with bulk
@@ -74,7 +74,6 @@ SLUG_TO_POOL = {
     "inpainter": "inpainter",
     "tts": "tts",
     "transcription": "transcription",
-    "vision_ocr": "vision_ocr",
 }
 POOL_TO_SLUG = {pool: slug for slug, pool in SLUG_TO_POOL.items()}
 IMPORT_EXTENSIONS = ("json",)
@@ -104,7 +103,6 @@ _CONFIG_KEYS = (
     ("inpainter", "Image Gen / Edit Keys", "Image gen/edit", "inpainter_keys", "use_inpainter_keys"),
     ("tts", "Audio / TTS Keys", "Audio/TTS", "tts_keys", "use_tts_keys"),
     ("transcription", "Transcription Keys", "Transcription", "transcription_keys", "use_transcription_keys"),
-    ("vision_ocr", "Vision OCR Keys", "Vision OCR", "vision_ocr_keys", "use_vision_ocr_keys"),
 )
 
 
@@ -871,30 +869,21 @@ class KeysController:
                 self.set_keys(pool, keys)
             return changed
 
-    def copy_to(self, pool: str, indices: Iterable[int], target: str, *, move: bool = False) -> tuple:
-        """``(copied, [errors])``: an entry the target pool refuses (a text model in Vision OCR Keys) stays where it
-        is."""
+    def copy_to(self, pool: str, indices: Iterable[int], target: str, *, move: bool = False) -> int:
         if self.spec(pool).id == self.spec(target).id:
-            return 0, []
-        errors: list = []
+            return 0
         with self._lock:
             keys = self.keys(pool)
-            picked = []
-            for i in sorted({i for i in indices if 0 <= i < len(keys)}):
-                clean, error = self.backend.validate(keys[i], self.spec(target).id)
-                if clean is None:
-                    errors.append(error or "invalid")
-                else:
-                    picked.append(i)
+            picked = sorted({i for i in indices if 0 <= i < len(keys)})
             if not picked:
-                return 0, errors
+                return 0
             dest = self.keys(target)
             dest.extend(copy.deepcopy(keys[i]) for i in picked)
             values = {self.spec(target).config_key: dest}
             if move:
                 values[self.spec(pool).config_key] = [k for i, k in enumerate(keys) if i not in set(picked)]
             self.store.set_many(values)
-            return len(picked), errors
+            return len(picked)
 
     # ---- tests -----------------------------------------------------------------------------------------
 
@@ -1793,13 +1782,11 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         return None
 
     def copy_selected(self, target: str, *, move: bool) -> int:
-        count, errors = self.controller.copy_to(self.pool, sorted(self.selected), target, move=move)
+        count = self.controller.copy_to(self.pool, sorted(self.selected), target, move=move)
         if move:
             self.selected.clear()
         self.render()
         _push(self.list_view)
-        if errors:
-            self.say(f"{len(errors)} of {count + len(errors)} key(s) not {'moved' if move else 'copied'}: {errors[0]}")
         return count
 
     def _schedule_now(self) -> Any:

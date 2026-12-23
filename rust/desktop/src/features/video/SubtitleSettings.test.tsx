@@ -28,10 +28,10 @@ const taxonomy: Taxonomy = {
     meta({ key: "video_ocr_language", label: "Subtitle language", default: "auto", choices: [["auto", "Auto-detect"]] }),
     meta({ key: "video_ocr_use_detector", label: "Find the text lines first", type: "bool", default: true }),
     meta({ key: "video_ocr_skip_pinyin_lines", label: "Leave out pinyin lines", type: "bool", default: true }),
-    meta({ key: "video_ocr_user_prompt", label: "User prompt (Vision OCR Keys)", type: "str", default: "OCR this." }),
+    meta({ key: "video_ocr_user_prompt", label: "User prompt (Vision Keys)", type: "str", default: "OCR this." }),
     meta({ key: "video_ocr_workers", label: "Pictures at once", type: "int", default: 4 }),
   ] }] }, { id: "network", title: "Network & Keys", icon: "key", subtabs: [{ title: "Keys & Endpoints", settings: [
-    meta({ key: "vision_ocr_keys", label: "Vision OCR Keys", type: "list", default: [], managed_by: "keys", category: "network", subtab: "Keys & Endpoints" }),
+    meta({ key: "qa_scan_keys", label: "QA Scan Keys", type: "list", default: [], managed_by: "keys", category: "network", subtab: "Keys & Endpoints" }),
   ] }] }],
 };
 
@@ -44,17 +44,16 @@ async function mount(config: Record<string, unknown> = {}) {
     backups: async () => ({ backups: [] }),
     patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
     subtitleStyles: vi.fn(async () => ({ styles: [["Default", LINE.replace("Impact", "Arial")], ["Sign", LINE]] })),
-    videoOcrModels: vi.fn(async () => ({ models: [["auto", "Automatic"], ["qota", "Qota (17 MB)"], ["pool", "Vision OCR Keys (every entry)"]] })),
+    videoOcrModels: vi.fn(async () => ({ models: [["auto", "Automatic"], ["qota", "Qota (17 MB)"], ["pool", "Vision Keys (every entry)"]] })),
     videoOcrCustom: vi.fn(async (id: string) => {
       if (!id.includes("/")) throw new Error("A model from Hugging Face is written owner/name or owner/name/folder.");
       return { model: `hf:${id}` };
     }),
-    keyPools: vi.fn(async () => ({ pools: ["multi", "vision_ocr"].map((id) => ({
-      id, title: id === "multi" ? "Multi-Key Pool" : "Vision OCR Pool", description: "", config_key: id === "multi" ? "multi_api_keys" : "vision_ocr_keys",
+    keyPools: vi.fn(async () => ({ pools: ["multi", "qa_scan"].map((id) => ({
+      id, title: id === "multi" ? "Multi-Key Pool" : "QA Scan Pool", description: "", config_key: id === "multi" ? "multi_api_keys" : "qa_scan_keys",
       toggle_key: "", enabled: false, entries: [],
     })) })),
     providers: vi.fn(async () => ({ providers: [] })),
-    addPoolKey: vi.fn(async () => { throw new Error("qwen3 can't read pictures."); }),
     subtitleFont: vi.fn(async () => { throw new Error("x.ttf is not a font file that can be read."); }),
   };
   useWorkspace.setState({ workspace: "settings", lastWorkspace: "translate", activeBookPath: "", api: api as unknown as Api });
@@ -136,12 +135,12 @@ describe("Settings > Subtitles", () => {
     await waitFor(() => expect(config().video_ocr_model).toBe("hf:me/ocr"));
     expect(row("video_ocr_model").getByText("Hugging Face: me/ocr")).toBeTruthy();
     expect(shown()).toEqual(["use_detector", "skip_pinyin_lines"]);
-    await pick("Vision OCR Keys (every entry)");
+    await pick("Vision Keys (every entry)");
     expect(shown()).toEqual(["skip_pinyin_lines", "user_prompt", "workers"]);
     // the prompt is the user's own; its built-in text comes back with the button
     const reset = () => row("video_ocr_user_prompt").getByRole("button", { name: "Reset to default" }) as HTMLButtonElement;
     expect(reset().disabled).toBe(true);
-    const box = row("video_ocr_user_prompt").getByLabelText("User prompt (Vision OCR Keys)");
+    const box = row("video_ocr_user_prompt").getByLabelText("User prompt (Vision Keys)");
     fireEvent.change(box, { target: { value: "Read it." } });
     fireEvent.blur(box);
     expect(config().video_ocr_user_prompt).toBe("Read it.");
@@ -149,15 +148,11 @@ describe("Settings > Subtitles", () => {
     expect(config().video_ocr_user_prompt).toBe("OCR this.");
   });
 
-  it("opens the Vision OCR pool, which says why it takes no other model", async () => {
+  it("opens the pool every image OCR uses", async () => {
     await mount();
-    fireEvent.click(screen.getByRole("button", { name: "🔑 Vision OCR Keys" }));
+    fireEvent.click(screen.getByRole("button", { name: "🔑 Vision Keys" }));
     fireEvent.click(await screen.findByRole("button", { name: "Add Key" }));
-    expect(screen.getByText("Add Key to Vision OCR Pool")).toBeTruthy();
-    fireEvent.change(screen.getByPlaceholderText("Model ID"), { target: { value: "ollamapull/qwen3" } });
-    fireEvent.change(document.querySelector('input[type="password"]')!, { target: { value: "k" } });
-    fireEvent.submit(document.querySelector("form")!);
-    expect(await screen.findByText("qwen3 can't read pictures.")).toBeTruthy();
+    expect(screen.getByText("Add Key to QA Scan Pool")).toBeTruthy();
   });
 
   it("greys what the output format drops", async () => {

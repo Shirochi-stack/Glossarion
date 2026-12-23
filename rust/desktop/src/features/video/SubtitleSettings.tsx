@@ -203,7 +203,7 @@ export function SubtitlesIntro() {
         subtitles. The questions of a run change these too.
       </p>
       <button type="button" className={SMALL_BUTTON} onClick={() => goTo("video_transcribe_backend")}>🔑 Transcription Keys</button>
-      <button type="button" className={SMALL_BUTTON} onClick={() => goTo("vision_ocr_keys")}>🔑 Vision OCR Keys</button>
+      <button type="button" className={SMALL_BUTTON} onClick={() => goTo("qa_scan_keys")}>🔑 Vision Keys</button>
     </div>
   );
 }

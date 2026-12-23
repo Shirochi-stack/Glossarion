@@ -324,12 +324,12 @@ def test_the_ocr_settings(tmp_path):
         _conn, session = helpers._fake_session("android")
         schema = SchemaAccess()
         store = helpers._memory_store(tmp_path, schema=schema)
-        store.set("vision_ocr_keys", [{"api_key": "k", "model": "gpt-4o"}, {"api_key": "k", "model": "deepseek-chat"}])
+        store.set("qa_scan_keys", [{"api_key": "k", "model": "gpt-4o"}, {"api_key": "k", "model": "deepseek-chat"}])
         ctx = helpers._ctx(store, schema, session.page)
         screen = SectionPage(helpers._match("/settings/s/other.subtitles"), ctx)
         session.page.views[0].controls.append(screen.get_body())
         session.page.update()
-        assert "vision_ocr_keys" in SECTION_POOL_KEYS["other.subtitles"]
+        assert "qa_scan_keys" in SECTION_POOL_KEYS["other.subtitles"]
         config = store.snapshot
         names = [key for key in screen.keys if key.startswith("video_ocr_")]
         assert len(names) == 10
@@ -350,7 +350,7 @@ def test_the_ocr_settings(tmp_path):
         values = [value for value, _label in model.options()]
         assert model.choose(values.index("qota")) and store.get("video_ocr_model") == "qota"
         assert used() == both | {"use_detector"}
-        assert model.choose(values.index("pool:gpt-4o")) and model.summary() == "Vision OCR Keys: gpt-4o"
+        assert model.choose(values.index("pool:gpt-4o")) and model.summary() == "Vision Keys: gpt-4o"
         assert used() == both | {"system_prompt", "user_prompt", "workers", "api_delay"}
         # a model of the user's own
         assert not model.choose(len(values) - 1) and model.custom_field.visible

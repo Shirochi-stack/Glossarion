@@ -110,7 +110,6 @@ POOLS = {
     "tts": ("tts_keys", "use_tts_keys", ("USE_TTS_KEYS",), ("TTS_API_KEYS",)),
     "transcription": ("transcription_keys", "use_transcription_keys", ("USE_TRANSCRIPTION_KEYS",),
                       ("TRANSCRIPTION_API_KEYS",)),
-    "vision_ocr": ("vision_ocr_keys", "use_vision_ocr_keys", ("USE_VISION_OCR_KEYS",), ("VISION_OCR_API_KEYS",)),
 }
 
 #: The main GUI key (instance 1's): config.json's key and "Use Main GUI Key as Fallback #1".

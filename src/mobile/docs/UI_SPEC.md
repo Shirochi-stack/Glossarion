@@ -1866,7 +1866,7 @@ Entry points: Tools, ＋ › Manga, and the "Translate as manga" quick chip when
 
 - **Rotation card:** force rotation, frequency.
 - **Pool chips** (scrolling `Chip` row on phone, left list on tablet). There are 13 pools:
-  - Translation (main) · Fallback (prohibited content; use main key fallback, shuffle) · Glossary · Glossary refinement · QA/Vision · Metadata · AI truncation detection · Rolling summary · Truncation retry · Inpainter · TTS · Transcription (a free local Whisper entry is added when the pool has none; computers also choose what it runs on) · Vision OCR (reads picture subtitles; vision models only).
+  - Translation (main) · Fallback (prohibited content; use main key fallback, shuffle) · Glossary · Glossary refinement · QA/Vision (also reads picture subtitles) · Metadata · AI truncation detection · Rolling summary · Truncation retry · Inpainter · TTS · Transcription (a free local Whisper entry is added when the pool has none; computers also choose what it runs on).
   - Each pool shows an enable switch, a description and a count.
   - The route `/settings/keys/<pool>` opens a pool directly.
 - **Pool ⋯** (`PopupMenuButton`):

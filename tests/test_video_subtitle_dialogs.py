@@ -211,7 +211,7 @@ def test_the_ocr_settings(monkeypatch):
     import subtitle_ocr as so
     import subtitle_style_dialog as sd
 
-    owner = window(vision_ocr_keys=[{"api_key": "k", "model": "gpt-4o"}, {"api_key": "k", "model": "deepseek-chat"}])
+    owner = window(qa_scan_keys=[{"api_key": "k", "model": "gpt-4o"}, {"api_key": "k", "model": "deepseek-chat"}])
     for name in ("_create_styled_checkbox", "_disable_spinbox_mousewheel"):
         setattr(owner, name, types.MethodType(getattr(other_settings, name), owner))
     pools = []
@@ -223,7 +223,7 @@ def test_the_ocr_settings(monkeypatch):
         pools.append((pool, text)), sd.StyleDialog._button(text, lambda: None))[1])
     owner.section = other_settings._create_subtitles_section(owner, owner)
     config, models = owner.config, owner.video_ocr_model_combo
-    assert ("vision_ocr", so.KEYS_BUTTON) in pools
+    assert ("qa_scan", so.KEYS_BUTTON) in pools
 
     def rows():
         return [(models.itemData(row), models.itemText(row)) for row in range(models.count())]

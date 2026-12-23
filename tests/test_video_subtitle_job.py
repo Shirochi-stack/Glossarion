@@ -632,11 +632,12 @@ def _drive(work):
     (work / "outputs/ep04/ep04.de.srt").mkdir()
     run("a file that cannot be written", names=None)
     results[-1]["records"] = vj.load_record(str(work / "outputs/ep04"))
-    # picture subtitles, read by the second entry of Vision OCR Keys (the first one's answers are cut off)
+    # picture subtitles, read by the third entry of Vision Keys (the first one's answers are cut off, the second
+    # one's model can't read pictures)
     files[:] = [video(work, "ep05.mkv", WITH_PICTURES)]
     owner.config.update(video_output_languages=["English"], auto_glossary_mode="off", enable_auto_glossary=False,
                         video_ocr_model="pool", video_ocr_workers=2, video_ocr_system_prompt="Read the picture.",
-                        video_ocr_user_prompt="Only the text.", use_vision_ocr_keys=False, vision_ocr_keys=[
+                        video_ocr_user_prompt="Only the text.", use_qa_scan_keys=True, qa_scan_keys=[
                             {"api_key": "sk-v", "model": model, "use_individual_endpoint": True,
                              "azure_endpoint": server.url, "enabled": True} for model in ("first-vl", "deepseek-chat", "second-vl")])
     owner.auto_glossary_mode_var = "off"

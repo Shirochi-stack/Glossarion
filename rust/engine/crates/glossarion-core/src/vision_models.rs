@@ -1,18 +1,15 @@
-//! Which models can't read pictures: the Vision OCR pool refuses them. Port of `subtitle_ocr.vision_refusal`;
+//! Which models can't read pictures: picture subtitles skip them. Port of `subtitle_ocr.vision_refusal`;
 //! `tests/fixtures/subtitle_ocr_cases.json` checks both.
 
 use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
 
-/// The pool that takes vision models only.
-pub const VISION_POOL: &str = "vision_ocr";
-
 fn rx(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
 }
 
-/// Why this model can't be in Vision OCR Keys; "" when it can. A model that isn't known here is allowed: its service
+/// Why this model can't read picture subtitles; "" when it can. A model that isn't known here is allowed: its service
 /// answers for itself.
 pub fn vision_refusal(model: &str) -> String {
     static VISION: OnceLock<Regex> = OnceLock::new();
@@ -36,12 +33,12 @@ pub fn vision_refusal(model: &str) -> String {
         return String::new();
     }
     format!(
-        "{name} can't read pictures. Vision OCR Keys takes vision models only, for example gemini-2.5-flash, gpt-4o or \
+        "{name} can't read pictures. Picture subtitles need a vision model, for example gemini-2.5-flash, gpt-4o or \
          ollamapull/qwen2.5vl."
     )
 }
 
-/// The entries of a pool a run uses: vision models, and with `model` only the entries of that one.
+/// The entries of a pool that read pictures: vision models, and with `model` only the entries of that one.
 pub fn vision_entries(keys: &[Value], model: &str) -> Vec<Value> {
     let name = |key: &Value| key["model"].as_str().unwrap_or("").trim().to_string();
     keys.iter()
