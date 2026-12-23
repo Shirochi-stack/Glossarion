@@ -436,8 +436,7 @@
   {
    "name": "glossary file from elsewhere",
    "config": {
-    "manual_glossary_path": "mine/Book_glossary.csv",
-    "add_additional_glossary": false
+    "manual_glossary_path": "mine/Book_glossary.csv"
    },
    "places": {
     "more.csv": "mine/more.csv",
@@ -447,23 +446,23 @@
    "requests": [
     [
      "headers",
-     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman"
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest"
     ],
     [
      "refine 0100-0129",
-     null
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
     ],
     [
      "refine 0130-0159",
-     null
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 등불 = Lantern"
     ],
     [
      "refine 0200-0205",
-     null
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
     ],
     [
      "refine 0300-0305",
-     null
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
     ],
     [
      "title",
@@ -471,19 +470,19 @@
     ],
     [
      "translate 0100-0129",
-     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin"
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
     ],
     [
      "translate 0130-0159",
-     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin"
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Male]\n\n=== LOCATIONS ===\n* 검은 성 = Black Castle: A ruin\n\n=== TERMS ===\n* 등불 = Lantern"
     ],
     [
      "translate 0200-0205",
-     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Male]: A swordswoman"
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 하준 = Hajun [Male]\n* 서린 = Seorin [Male]: A swordswoman\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
     ],
     [
      "translate 0300-0305",
-     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]"
+     "Glossary Columns: raw_name, translated_name, gender, description\n\n=== CHARACTERS ===\n* 민호 = Minho [Male]: A blacksmith\n* 수아 = Sua [Female]: His sister\n* 하준 = Hajun [Female]\n* 서린 = Seorin [Female]: A swordswoman\n* 세드릭 = Cedric [Male]\n\n=== TITLES ===\n* 백작 = Count [Male]\n\n=== TERMS ===\n* 은빛 숲 = Silver Forest\n* 등불 = Lantern"
     ]
    ]
   }

@@ -746,9 +746,13 @@ pub fn parse_extraction_response_for(raw: &str, fields: &[String]) -> ParsedGlos
             let mut tr = rhs.trim().to_string();
             let mut gender = String::new();
             let mut note = String::new();
-            if let Some((before_colon, after_colon)) = tr.split_once(':') {
-                let b = before_colon.trim().to_string();
-                let a = after_colon.trim().to_string();
+            // a raw name with a colon may have a translation with one: its note comes after ": "
+            let colon = tr.match_indices(':').map(|(at, _)| at).find(|&at| {
+                !lhs.contains(':') || tr[at + 1..].chars().next().map_or(true, char::is_whitespace)
+            });
+            if let Some(at) = colon {
+                let b = tr[..at].trim().to_string();
+                let a = tr[at + 1..].trim().to_string();
                 tr = b;
                 note = a;
             }

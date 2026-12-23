@@ -7778,6 +7778,33 @@ _ASYNC_SIGN_IN = [
 ]
 
 
+# 2026-12-24 Async Batch reads a glossary of any format. The real diff.
+_ASYNC_GLOSSARY_FORMATS = [
+    ("class AsyncAPIStatus(Enum):\n",
+     "def _read_glossary_text(path):\n"
+     "    with open(path, 'r', encoding='utf-8') as f:\n"
+     "        text = f.read()\n"
+     "    try:\n"
+     "        return json.dumps(json.loads(text), ensure_ascii=False, indent=2)\n"
+     "    except ValueError:\n"
+     "        return text\n\n\n"
+     "class AsyncAPIStatus(Enum):\n"),
+    ("                        with open(glossary_path, 'r', encoding='utf-8') as f:\n"
+     "                            glossary_data = json.load(f)\n",
+     "                        glossary_text = _read_glossary_text(glossary_path)\n"),
+    ("            env_vars.get('APPEND_GLOSSARY') == '1' and \n"
+     "            env_vars.get('DISABLE_GLOSSARY_TRANSLATION') != '1'):\n",
+     "            env_vars.get('APPEND_GLOSSARY') == '1'):\n"),
+    ("                with open(glossary_path, 'r', encoding='utf-8') as f:\n"
+     "                    glossary_data = json.load(f)\n",
+     "                glossary_text = _read_glossary_text(glossary_path)\n"),
+    ("                glossary_text = json.dumps(glossary_data, ensure_ascii=False, indent=2)\n", ""),
+    ("            except json.JSONDecodeError:\n"
+     "                print(f\"Invalid JSON in glossary file\")\n", ""),
+    ("            elif env_vars.get('DISABLE_GLOSSARY_TRANSLATION') == '1':\n"
+     "                logger.info(\"Glossary translation is disabled\")\n", ""),
+]
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9848,6 +9875,13 @@ APPROVED = (
                 "still arrive and says so instead of 'Translation complete', and an account whose browser sign-in "
                 "expired is asked for before the chunks are queued; the async window's Stop ends its AuthGPT sign-in",
         "source": {"src/translator_gui.py": _GTOOL_STOP_RPGMAKER, "src/async_api_processor.py": _ASYNC_SIGN_IN},
+        "values": {},
+    },
+    {
+        "date": "2026-12-24",
+        "what": "Async Batch sends a glossary of any format (it only read JSON), also with automatic glossary "
+                "generation off, and its cost estimate counts the glossary",
+        "source": {"src/async_api_processor.py": _ASYNC_GLOSSARY_FORMATS},
         "values": {},
     },
 )

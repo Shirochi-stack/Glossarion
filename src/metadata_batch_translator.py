@@ -47,6 +47,7 @@ _GLOSSARY_CONFIG_OPTIONS = {
     'append_glossary_prompt': 'APPEND_GLOSSARY_PROMPT',
     'compress_glossary_prompt': 'COMPRESS_GLOSSARY_PROMPT',
     'add_additional_glossary': 'ADD_ADDITIONAL_GLOSSARY',
+    'additional_glossary_path': 'ADDITIONAL_GLOSSARY_PATH',
     'enable_unified_glossary': 'ENABLE_UNIFIED_GLOSSARY',
     'generate_unified_glossary': 'GENERATE_UNIFIED_GLOSSARY',
     'unified_glossary_source_language': 'UNIFIED_GLOSSARY_SOURCE_LANGUAGE',

@@ -13,9 +13,11 @@ use crate::glossary_matching::{
 };
 use crate::glossary_rules::{legacy_text_contains_term, CompressionSettings, EntryTypes, MatchEngine, StrictScope};
 use crate::py_text;
+use regex::Regex;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 const SEP: char = '\u{1F}';
 /// `UNIFIED_GLOSSARY_MIN_TERM_LENGTH`.
@@ -354,20 +356,38 @@ fn gender_bracket(line: &str) -> Option<(usize, usize)> {
     })
 }
 
-/// The first `:` outside brackets and parentheses.
-fn top_level_colon(line: &str) -> Option<usize> {
+/// Every `:` outside brackets and parentheses.
+fn top_level_colons(line: &str) -> Vec<usize> {
     let (mut paren, mut bracket) = (0usize, 0usize);
+    let mut colons = Vec::new();
     for (i, c) in line.char_indices() {
         match c {
             '(' if bracket == 0 => paren += 1,
             ')' if bracket == 0 && paren > 0 => paren -= 1,
             '[' if paren == 0 => bracket += 1,
             ']' if paren == 0 && bracket > 0 => bracket -= 1,
-            ':' if paren == 0 && bracket == 0 => return Some(i),
+            ':' if paren == 0 && bracket == 0 => colons.push(i),
             _ => {}
         }
     }
-    None
+    colons
+}
+
+/// `description_colon`: the `:` that starts the description of `raw = translated [gender]: description`
+/// (or of the older `translated (raw): description`). A colon before ` = ` belongs to the raw name
+/// (`랭크:D = Rank:D`); the translated name of such an entry may have one too, so its description starts
+/// at a colon followed by a space.
+fn description_colon(text: &str) -> Option<usize> {
+    static LEGACY_HEAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\S\s+\(.*\)\s*(?:\[[^\]]*\])?\s*$").expect("valid pattern"));
+    let colons = top_level_colons(text);
+    let first = *colons.first()?;
+    match text.find(" = ") {
+        Some(equals) if equals > first && !LEGACY_HEAD.is_match(&text[..first]) => colons
+            .into_iter()
+            .find(|&at| at > equals && text[at + 1..].chars().next().map_or(true, py_text::is_space)),
+        _ => Some(first),
+    }
 }
 
 /// `_replace_token_gender`: replace, insert or remove a `* ` line's bracketed gender.
@@ -387,7 +407,7 @@ fn replace_token_gender(line: &str, emitted: &Emitted) -> String {
         return format!("{} [{tag}]{}", &line[..start], &line[end..]);
     }
     let rstrip = |s: &str| s.trim_end_matches(py_text::is_space).to_string();
-    match top_level_colon(line) {
+    match description_colon(line) {
         Some(at) => format!("{} [{tag}]{}", rstrip(&line[..at]), &line[at..]),
         None => format!("{} [{tag}]", rstrip(line)),
     }
@@ -422,10 +442,10 @@ fn strip_custom_tails(text: &str) -> &str {
     }
 }
 
-/// A `* ` line's part before the first `:` outside brackets, and its description.
+/// A `* ` line's names, and its description (see `description_colon`).
 pub(crate) fn split_token_entry(line: &str) -> (&str, &str) {
     let body = py_text::strip(py_text::strip(line).get(2..).unwrap_or(""));
-    match top_level_colon(body) {
+    match description_colon(body) {
         Some(at) => (body[..at].trim_end_matches(py_text::is_space), py_text::strip(&body[at + 1..])),
         None => (body, ""),
     }

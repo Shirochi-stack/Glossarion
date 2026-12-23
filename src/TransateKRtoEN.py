@@ -4,6 +4,7 @@ from safe_image import open_image
 # -*- coding: utf-8 -*-
 import json
 import logging
+import filecmp
 import shutil
 import threading
 import queue
@@ -286,6 +287,7 @@ import re
 import time
 import request_schedule
 from glossary_matching import is_entry_type_token
+from glossary_usage import split_head_desc
 from history_manager import HistoryManager
 SUBTITLE_FILE_HISTORY_PREFIX = "translation_history_subtitle_file_"
 from chapter_splitter import ChapterSplitter
@@ -13955,20 +13957,52 @@ def _multipass_exclude_applied_glossary_entries():
     )
 
 
+_GLOSSARY_EXTENSION_FORMATS = (".csv", ".md", ".txt", ".json")
+
+
+def glossary_extension_path(glossary_dir, settings=None):
+    """The glossary extension a request sends: the file chosen for Add Additional Glossary, or the
+    copy in ``glossary_dir`` when that file is gone or is not text (a PDF)."""
+    source = str(_request_glossary_setting(settings, "ADDITIONAL_GLOSSARY_PATH", "") or "").strip()
+    if os.path.splitext(source)[1].lower() in _GLOSSARY_EXTENSION_FORMATS and os.path.isfile(source):
+        return source
+    for ext in _GLOSSARY_EXTENSION_FORMATS:
+        copy_path = os.path.join(glossary_dir, f"glossary_extension{ext}")
+        if os.path.isfile(copy_path):
+            return copy_path
+    return None
+
+
+def _copy_glossary_extension(output_dir):
+    """Put a copy of the chosen glossary extension into the output folder. A copy that is already
+    there is left alone; requests read the chosen file itself (glossary_extension_path)."""
+    if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') != '1':
+        return
+    source = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
+    if not source or not os.path.exists(source):
+        return
+    target = os.path.join(output_dir, f"glossary_extension{os.path.splitext(source)[1]}")
+    try:
+        if not os.path.exists(target):
+            shutil.copy(source, target)
+            print(f"📑 Copied glossary extension: {os.path.basename(source)}")
+        elif filecmp.cmp(source, target, shallow=False):
+            print("📑 Using existing glossary extension in output folder")
+        else:
+            print(f"📑 Using glossary extension: {source} (the copy in the output folder is different)")
+    except Exception as e:
+        print(f"⚠️ Failed to copy glossary extension: {e}")
+
+
 def secondary_glossary_paths(actual_glossary_path, settings=None):
     """The glossaries sent after the book glossary, in priority order: the glossary
-    extension next to it (Add Additional Glossary) and the cross-novel unified
+    extension (Add Additional Glossary, glossary_extension_path) and the cross-novel unified
     glossary (Enable Unified Glossary); None when switched off or missing. A raw
     name is taken from the first of book glossary > extension > unified that has
     it. Shared by the request builder and the glossary name check."""
     extension_path = unified_path = None
     if str(_request_glossary_setting(settings, "ADD_ADDITIONAL_GLOSSARY", "0")) == "1":
-        glossary_dir = os.path.dirname(actual_glossary_path)
-        for ext in ['.csv', '.md', '.txt', '.json']:
-            candidate = os.path.join(glossary_dir, f"glossary_extension{ext}")
-            if os.path.exists(candidate):
-                extension_path = candidate
-                break
+        extension_path = glossary_extension_path(os.path.dirname(actual_glossary_path), settings)
     if str(_request_glossary_setting(settings, "ENABLE_UNIFIED_GLOSSARY", "0")) == "1":
         try:
             import unified_glossary
@@ -14997,22 +15031,7 @@ def _prepare_emergency_glossary_compliance(
         current_type = "term"
 
         def _token_entry_head(entry_text):
-            paren_depth = 0
-            bracket_depth = 0
-            split_idx = -1
-            for idx, ch in enumerate(entry_text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    split_idx = idx
-                    break
-            head = entry_text[:split_idx] if split_idx != -1 else entry_text
+            head = split_head_desc(entry_text)[0]
 
             def _strip_custom_tails(text):
                 while True:
@@ -24120,7 +24139,7 @@ def build_system_prompt(
                 glossary_log_parts.append("ℹ️ Glossary skipped for this chapter (no matching entries after compression)")
 
             def _append_secondary_glossary(system_text, path, label, max_uncompressed_chars=None,
-                                           exclude_raw_names=None):
+                                           exclude_raw_names=None, companion_path=None):
                 """Read, optionally compress, and append a companion glossary.
 
                 Shared by the glossary extension and the unified glossary so
@@ -24136,6 +24155,8 @@ def build_system_prompt(
                 append a huge glossary that did not get compressed.
                 ``exclude_raw_names`` leaves out entries another glossary in
                 this request already carries, compressed or not.
+                ``companion_path`` names the file whose neighbours (gender tracker,
+                match allowlist) apply, when that is not ``path`` itself.
                 """
                 nonlocal glossary_token_encoder
                 # The request is being aborted; do not start seconds of work.
@@ -24156,7 +24177,7 @@ def build_system_prompt(
                                 secondary_text,
                                 compression_source_text,
                                 glossary_format='auto',
-                                glossary_path=path,
+                                glossary_path=companion_path or path,
                                 chapter_ref=chapter_ref,
                                 settings=settings,
                                 exclude_raw_names=exclude_raw_names,
@@ -24178,7 +24199,7 @@ def build_system_prompt(
                                 from glossary_compressor import compress_glossary
                                 secondary_text = compress_glossary(
                                     secondary_text, " ", glossary_format='auto',
-                                    glossary_path=path, chapter_ref=chapter_ref, settings=settings,
+                                    glossary_path=companion_path or path, chapter_ref=chapter_ref, settings=settings,
                                     exclude_raw_names=exclude_raw_names, keep_all=True,
                                 )
                             except Exception as e:
@@ -24227,11 +24248,15 @@ def build_system_prompt(
                 actual_glossary_path, settings
             )
             if additional_glossary_path:
+                # wherever the extension is, the book glossary's gender tracker applies to it
+                extension_companion = os.path.join(
+                    os.path.dirname(actual_glossary_path), "glossary_extension.csv"
+                )
                 glossary_pieces.append(_append_secondary_glossary(
                     "", additional_glossary_path, "Glossary Extension",
-                    exclude_raw_names=sent_raw_names,
+                    exclude_raw_names=sent_raw_names, companion_path=extension_companion,
                 ))
-                glossary_piece_paths.append(additional_glossary_path)
+                glossary_piece_paths.append(extension_companion)
                 try:
                     sent_raw_names = sent_raw_names | unified_glossary.glossary_raw_names(
                         additional_glossary_path
@@ -27547,21 +27572,7 @@ def main(log_callback=None, stop_callback=None):
                 print("📑 Using existing glossary:", config.MANUAL_GLOSSARY)
             
             # Copy glossary extension if configured
-            if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                if additional_glossary_path and os.path.exists(additional_glossary_path):
-                    # Preserve original extension
-                    ext = os.path.splitext(additional_glossary_path)[1]
-                    additional_target = os.path.join(out, f"glossary_extension{ext}")
-                    # Only copy if target doesn't already exist
-                    if not os.path.exists(additional_target):
-                        try:
-                            shutil.copy(additional_glossary_path, additional_target)
-                            print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                        except Exception as e:
-                            print(f"⚠️ Failed to copy glossary extension: {e}")
-                    else:
-                        print(f"📑 Using existing glossary extension in output folder")
+            _copy_glossary_extension(out)
         # If existing glossaries in output are empty, delete them so they don't block auto-gen
         if os.path.exists(existing_glossary_csv) and not _has_glossary_data(existing_glossary_csv):
             try:
@@ -27665,21 +27676,7 @@ def main(log_callback=None, stop_callback=None):
             # ----------------------------------------------
 
             # Copy glossary extension if configured
-            if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                if additional_glossary_path and os.path.exists(additional_glossary_path):
-                    # Preserve original extension
-                    ext = os.path.splitext(additional_glossary_path)[1]
-                    additional_target = os.path.join(out, f"glossary_extension{ext}")
-                    # Only copy if target doesn't already exist
-                    if not os.path.exists(additional_target):
-                        try:
-                            shutil.copy(additional_glossary_path, additional_target)
-                            print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                        except Exception as e:
-                            print(f"⚠️ Failed to copy glossary extension: {e}")
-                    else:
-                        print(f"📑 Using existing glossary extension in output folder")
+            _copy_glossary_extension(out)
         elif os.getenv("ENABLE_AUTO_GLOSSARY", "0") == "1":
             model = os.getenv("MODEL", "gpt-4")
             if is_traditional_translation_api(model):
@@ -28197,21 +28194,7 @@ def main(log_callback=None, stop_callback=None):
                         return
                     
                     # Copy glossary extension if configured (after auto-glossary generation)
-                    if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                        additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                        if additional_glossary_path and os.path.exists(additional_glossary_path):
-                            # Preserve original extension
-                            ext = os.path.splitext(additional_glossary_path)[1]
-                            additional_target = os.path.join(out, f"glossary_extension{ext}")
-                            # Only copy if target doesn't already exist
-                            if not os.path.exists(additional_target):
-                                try:
-                                    shutil.copy(additional_glossary_path, additional_target)
-                                    print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                                except Exception as e:
-                                    print(f"⚠️ Failed to copy glossary extension: {e}")
-                            else:
-                                print(f"📑 Using existing glossary extension in output folder")
+                    _copy_glossary_extension(out)
                     
                     # Handle deferred glossary appending
                     if os.getenv('DEFER_GLOSSARY_APPEND') == '1':
@@ -28378,22 +28361,7 @@ def main(log_callback=None, stop_callback=None):
                     is_token_efficient = "=== " in raw_glossary_text and "* " in raw_glossary_text
                     if is_token_efficient:
                         def _token_entry_head(entry_text):
-                            paren_depth = 0
-                            bracket_depth = 0
-                            split_idx = -1
-                            for idx, ch in enumerate(entry_text):
-                                if ch == '(' and bracket_depth == 0:
-                                    paren_depth += 1
-                                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                                    paren_depth -= 1
-                                elif ch == '[' and paren_depth == 0:
-                                    bracket_depth += 1
-                                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                                    bracket_depth -= 1
-                                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                                    split_idx = idx
-                                    break
-                            head = entry_text[:split_idx] if split_idx != -1 else entry_text
+                            head = split_head_desc(entry_text)[0]
 
                             def _strip_custom_tails(text):
                                 while True:
@@ -28488,13 +28456,7 @@ def main(log_callback=None, stop_callback=None):
                 
                 # Check for glossary extension (after all glossary types)
                 if add_additional_enabled:
-                    # Check for extension with any supported format
-                    additional_glossary = None
-                    for ext in ['.csv', '.md', '.txt', '.json']:
-                        candidate = os.path.join(out, f"glossary_extension{ext}")
-                        if os.path.exists(candidate):
-                            additional_glossary = candidate
-                            break
+                    additional_glossary = glossary_extension_path(os.path.dirname(glossary_file))
                     
                     if additional_glossary:
                         try:
