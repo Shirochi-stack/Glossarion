@@ -341,8 +341,7 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
     },
     // Qota-OCR (`qota-ocr`): PP-OCRv6_small_rec with Korean added, read like a PP-OCR recognizer on
     // the lines the PP-OCRv6 manga detector finds. The CTC classes are `character_list` of its
-    // preprocessor_config.json (blank first, space last). The files are those of `subocr_qota`
-    // (picture subtitles), so they download once.
+    // preprocessor_config.json (blank first, space last).
     ModelSpec {
         id: "qota_ocr",
         name: "Qota-OCR reader (PP-OCRv6 small + Korean)",
@@ -351,13 +350,13 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         description: "Korean + CJK text recognition (30,244 characters) on the lines the PP-OCRv6 manga detector finds.",
         files: &[
             ModelFile {
-                filename: "subtitle_ocr/qota/rec.onnx",
+                filename: "qota_ocr_model.onnx",
                 url: "https://huggingface.co/atonlee/Qota-OCR/resolve/b3e644a61b307b55d82839016576cbee03670d58/onnx/model.onnx",
                 size: 26_743_431,
                 sha256: "27ccd15d20a753652273a49e36b75530477687738dd503edce5f4e2b819a4d36",
             },
             ModelFile {
-                filename: "subtitle_ocr/qota/characters.json",
+                filename: "qota_ocr_preprocessor_config.json",
                 url: "https://huggingface.co/atonlee/Qota-OCR/resolve/b3e644a61b307b55d82839016576cbee03670d58/preprocessor_config.json",
                 size: 333_099,
                 sha256: "fffcd60e1d556f2529efeb026797bbea269951c0f633812852c2aa33aa42e460",

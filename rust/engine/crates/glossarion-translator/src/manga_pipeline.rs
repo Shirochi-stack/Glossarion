@@ -1916,6 +1916,7 @@ mod tests {
             models: &models,
             settings: &settings,
             ram_gate: None,
+            chapter: None,
         };
         let squash = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let mut out = Vec::new();
