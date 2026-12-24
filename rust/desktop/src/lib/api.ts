@@ -317,6 +317,8 @@ export interface AuthStatus {
   has_refresh_token?: boolean;
   token_path?: string;
   error?: string;
+  /** Google sign-in: another program is using its browser, so ask before a sign-out. */
+  logout_warning?: string | null;
   /** Grok device login: a code is waiting for approval. */
   pending?: boolean;
   login_error?: string | null;
@@ -1597,10 +1599,12 @@ export class Api {
     );
   authStatus = (id: string) =>
     this.request<AuthStatus>(`/api/auth/${encodeURIComponent(id)}`);
-  authLogin = (id: string, openBrowser = false) =>
+  /** Aborting `signal` closes a sign-in window that is still open. */
+  authLogin = (id: string, openBrowser = false, signal?: AbortSignal) =>
     this.request<AuthStart>(`/api/auth/${encodeURIComponent(id)}/login`, {
       method: "POST",
       body: JSON.stringify({ open_browser: openBrowser }),
+      signal,
     });
   authComplete = (id: string, code: string) =>
     this.request<AuthStart>(`/api/auth/${encodeURIComponent(id)}/complete`, {

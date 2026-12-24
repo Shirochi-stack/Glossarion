@@ -581,13 +581,18 @@ export function KeyValueField({ value, onChange, disabled }: {
   );
 }
 
+/** The width of the answer buttons that sit in the middle of a question. */
+export const ANSWER_BUTTON = "min-w-[140px]";
+
 /** In-app modal replacing broken `window.confirm()` on Linux WebKitGTK. */
-export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel, choices, onChoice, children }: {
+export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel, choices, onChoice, centered = false, children }: {
   open: boolean; title: string; message: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean;
   onConfirm: () => void; onCancel: () => void;
   /** Several answers instead of one Confirm button, one under the other; the first is the suggested one. */
   choices?: Array<{ id: string; label: string }>;
   onChoice?: (id: string) => void;
+  /** The buttons in the middle and equally wide ({@link ANSWER_BUTTON}). */
+  centered?: boolean;
   /** More controls between the message and the buttons. */
   children?: ReactNode;
 }) {
@@ -621,11 +626,11 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
         </div>
       ) : null}
       {children}
-      <div className="mt-5 flex justify-end gap-2">
+      <div className={`mt-5 flex ${centered ? "justify-center gap-3.5" : "justify-end gap-2"}`}>
         <button
           type="button"
           onClick={onCancel}
-          className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
+          className={`rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover ${centered ? ANSWER_BUTTON : ""}`}
         >
           {cancelLabel}
         </button>
@@ -635,7 +640,7 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
             onClick={onConfirm}
             className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 ${
               danger ? "bg-danger" : "bg-accent"
-            }`}
+            } ${centered ? ANSWER_BUTTON : ""}`}
           >
             {confirmLabel}
           </button>

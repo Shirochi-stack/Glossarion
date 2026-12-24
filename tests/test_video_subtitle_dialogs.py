@@ -333,6 +333,8 @@ def test_the_progress_manager_shows_a_video(tmp_path, monkeypatch):
                         {"start": 60, "end": 90, "status": "failed", "error": "HTTP 500"}]),
         r["languages"][0].update(status="done", file="ep01.en.srt")))
     made = opened()
+    assert made is before   # the button never builds a video's window again: it gets the new languages
+    pl.pump(10, until=lambda: len(made._tab_data) == 2, timeout=20)
     combo = made._pm_file_combo
     assert [combo.itemText(i) for i in range(combo.count())] == ["🎬 ep01.mkv", "ep01.mkv · English", "ep01.mkv · Korean"]
     assert opened() is made   # the same pages: the window is kept

@@ -638,8 +638,7 @@ def test_kobold_confirm_asks_on_the_qt_thread_and_waits(qapp, monkeypatch):
 
     window = QWidget()
     asked = []
-    monkeypatch.setattr(QMessageBox, "question",
-                        staticmethod(lambda *a, **k: asked.append(threading.current_thread()) or QMessageBox.Yes))
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: asked.append(threading.current_thread()) or QMessageBox.Yes)
     hsd.install_kobold_confirm(window)
     try:
         answers = []

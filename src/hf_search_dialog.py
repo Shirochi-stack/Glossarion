@@ -90,6 +90,7 @@ def ask_transcription_gpu(window: Any, gpu: str, size: int) -> str:
 
     import transcription_core
     from ollama_settings_dialog import _styled_checkbox
+    from qt_widget_helpers import ANSWER_BUTTON_GAP, ANSWER_BUTTON_WIDTH, center_messagebox_buttons
 
     box = QMessageBox(QMessageBox.Question, transcription_core.GPU_TITLE, transcription_core.GPU_TEXT.format(gpu=gpu),
                       QMessageBox.NoButton, window)
@@ -99,6 +100,7 @@ def ask_transcription_gpu(window: Any, gpu: str, size: int) -> str:
     box.setEscapeButton(close)
     remember = _styled_checkbox(transcription_core.GPU_REMEMBER)
     box.setCheckBox(remember)
+    center_messagebox_buttons(box, min_button_width=ANSWER_BUTTON_WIDTH, spacing=ANSWER_BUTTON_GAP)
     box.exec()
     answer = buttons.get(box.clickedButton(), "")
     config = getattr(window, "config", None)
@@ -117,6 +119,7 @@ def install_kobold_confirm(window: Any) -> None:
     from PySide6.QtWidgets import QMessageBox
 
     import koboldpull
+    from qt_widget_helpers import ANSWER_BUTTON_GAP, ANSWER_BUTTON_WIDTH, center_messagebox_buttons
 
     class _Ask(QObject):
         """``box(*args)`` on the Qt thread; its answer, ``default`` when it fails."""
@@ -142,8 +145,12 @@ def install_kobold_confirm(window: Any) -> None:
             return reply["answer"]
 
     def download(title: str, text: str) -> bool:
-        return QMessageBox.question(window, title, text, QMessageBox.Yes | QMessageBox.No,
-                                    QMessageBox.No) == QMessageBox.Yes
+        box = QMessageBox(QMessageBox.Question, title, text, QMessageBox.Yes | QMessageBox.No, window)
+        box.setDefaultButton(QMessageBox.No)
+        center_messagebox_buttons(box, min_button_width=ANSWER_BUTTON_WIDTH, spacing=ANSWER_BUTTON_GAP)
+        answer = box.exec()
+        box.deleteLater()
+        return answer == QMessageBox.Yes
 
     window._kobold_confirm = _Ask(download, False)
     koboldpull.set_confirm(window._kobold_confirm)

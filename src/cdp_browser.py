@@ -209,6 +209,40 @@ class CdpPage:
         return result.get("result", {}).get("value")
 
 
+def profile_in_use(profile):
+    """Whether a running browser holds ``profile`` (Chrome's own lock: a ``lockfile`` that Windows deletes with its
+    browser, a ``SingletonLock`` link naming the process elsewhere)."""
+    if os.name == "nt":
+        return (Path(profile) / "lockfile").exists()
+    try:
+        os.kill(int(os.readlink(Path(profile) / "SingletonLock").rsplit("-", 1)[1]), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def profile_user(profile):
+    """The program whose browser holds ``profile``, as ``python.exe (draw.py)``; "" when it can't be told."""
+    try:
+        import psutil
+        wanted = os.path.normcase(str(profile))
+        for process in psutil.process_iter(["cmdline"]):
+            args = process.info["cmdline"] or []
+            if any(a.startswith("--type=") for a in args) or not any(
+                    a.startswith("--user-data-dir=") and os.path.normcase(a.split("=", 1)[1]) == wanted for a in args):
+                continue
+            owner = process.parent()
+            if owner is None:
+                return ""
+            script = next((os.path.basename(a) for a in owner.cmdline()[1:] if a.endswith(".py")), "")
+            return owner.name() + (f" ({script})" if script else "")
+    except Exception:
+        pass
+    return ""
+
+
 @contextmanager
 def serialized(gate, check, cancel_check=None):
     """Hold ``gate`` while staying cancellable; ``check(cancel_check)`` raises on cancel."""
@@ -224,7 +258,7 @@ def serialized(gate, check, cancel_check=None):
 @contextmanager
 def launch(*, binary, profile, start_url, ready, page_factory, check, error, closed_message,
            connect_message, visible=False, extra_args=(), cancel_check=None, spare_profiles=(),
-           handoff_wait=0):
+           handoff_wait=0, on_wait=None):
     """Start ``binary`` on ``profile`` and yield its first tab once ``ready(page)`` is true.
 
     ``start_url`` is the address the first tab opens; the tab whose URL starts with it is used.
@@ -232,7 +266,8 @@ def launch(*, binary, profile, start_url, ready, page_factory, check, error, clo
     (another Glossarion window or process): ``spare_profiles`` are tried in turn then, for routes
     whose profile holds no login. A route whose profile holds its login waits up to ``handoff_wait``
     seconds instead, starting again until the other browser has closed (it closes when its own
-    requests end). When the profile stays held, the error carries ``profile_in_use = True``.
+    requests end); ``on_wait()`` is called once when that wait starts. When the profile stays held, the error
+    carries ``profile_in_use = True``.
     """
     # The mobile backend collector needs the process-spawn gate in this function.
     if not mobile_runtime.subprocesses_available():
@@ -248,8 +283,12 @@ def launch(*, binary, profile, start_url, ready, page_factory, check, error, clo
             if proc is None or proc.poll() is not None:
                 if not profiles and proc is not None and time.monotonic() < handoff_until:
                     # the profile's browser belongs to another process: try again once it has closed
+                    if on_wait is not None:
+                        on_wait()
+                        on_wait = None
                     wait_end = time.monotonic() + 2
-                    while time.monotonic() < wait_end:
+                    while time.monotonic() < wait_end or (time.monotonic() < handoff_until
+                                                          and profile_in_use(profile)):
                         check(cancel_check)
                         time.sleep(.2)
                     profiles = [profile, *spare_profiles]

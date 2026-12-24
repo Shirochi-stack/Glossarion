@@ -74,5 +74,16 @@
      "models": ["groq/whisper-large-v3-turbo", "koboldpull/whisper-large-v3-turbo"], "local": 1, "api": 1},
     {"keys": [{"api_key": "", "model": "KoboldPull/whisper-tiny", "enabled": false}, {"api_key": "k", "model": "whisper-1"}], "changed": false,
      "models": ["KoboldPull/whisper-tiny", "whisper-1"], "local": 1, "api": 1}
+  ],
+  "pieces": [
+    {"seconds": 20, "quiet": [5], "pieces": [[0, 20]]},
+    {"seconds": 100, "quiet": [10, 45], "pieces": [[0, 45.2], [45.2, 100]]},
+    {"seconds": 130, "quiet": [40, 50.5, 85], "pieces": [[0, 50.7], [50.7, 85.2], [85.2, 130]]},
+    {"seconds": 70, "quiet": [], "pieces": [[0, 59.8], [59.8, 70]]}
+  ],
+  "live": [
+    {"texts": ["[00:01.000 --> 00:02.000] one\n[00:03", ".000 --> 00:04.000] two\nmore", " of two\n[00:05.000 --> 00:06.000] three", ""],
+     "shown": [[], [[1000, 2000, "one"]], [], [[3000, 4000, "two more of two"], [5000, 6000, "three"]]]},
+    {"texts": ["no", " times\n", "here"], "shown": [[], [], []]}
   ]
 }

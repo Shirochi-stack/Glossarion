@@ -60,16 +60,9 @@ class KoboldConfirm:
         page = self.page()
         if page is None:
             return False
-        answer: asyncio.Future = asyncio.get_running_loop().create_future()
-        dialog = ConfirmDialog(title=title, body=text, confirm_label="Yes", cancel_label="No",
-                               on_confirm=lambda: answer.done() or answer.set_result(True),
-                               on_cancel=lambda: answer.done() or answer.set_result(False))
-        # set before show (Flet wraps the handler present when the dialog opens)
-        dialog.dialog.on_dismiss = lambda e: answer.done() or answer.set_result(False)
+        dialog = self.last_dialog = ConfirmDialog(title=title, body=text, confirm_label="Yes", cancel_label="No")
         dialog.dialog.key = "koboldpull-confirm"
-        self.last_dialog = dialog
-        dialog.show(page)
-        return bool(await answer)
+        return await dialog.ask(page)
 
 
 class GpuQuestion(KoboldConfirm):
@@ -85,7 +78,7 @@ class GpuQuestion(KoboldConfirm):
     async def ask(self, gpu: str, size: int) -> str:
         import flet as ft
         import transcription_core
-        from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body, dialog_column
+        from glossarion_mobile.ui.components.dialogs import center_answers, close_dialog, dialog_body, dialog_column
 
         page = self.page()
         if page is None:
@@ -107,6 +100,7 @@ class GpuQuestion(KoboldConfirm):
             content=dialog_body(dialog_column([ft.Text(transcription_core.GPU_TEXT.format(gpu=gpu)),
                                                *buttons, remember])),
             actions=[ft.TextButton(content="Cancel", on_click=lambda e=None: choose(""))])
+        center_answers(dialog, page)
         # set before show (Flet wraps the handler present when the dialog opens)
         dialog.on_dismiss = lambda e: answer.done() or answer.set_result("")
         self.last_dialog = dialog

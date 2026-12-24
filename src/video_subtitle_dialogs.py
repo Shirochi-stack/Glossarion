@@ -14,7 +14,8 @@ import subtitle_settings as ss
 import video_subtitle_job as job
 from hf_search_dialog import DIALOG_STYLE
 from ollama_settings_dialog import _styled_checkbox
-from qt_widget_helpers import CONTEXT_MENU_STYLE, CheckmarkDelegate, dialog_button, saved_beep, style_combo
+from qt_widget_helpers import (CONTEXT_MENU_STYLE, CheckmarkDelegate, centered_buttons, dialog_button, saved_beep,
+                               style_combo)
 from subtitle_style_dialog import StyleRow
 
 _RADIO_STYLE = """
@@ -113,16 +114,17 @@ class _Question(QDialog):
         """The "Don't ask again" box and the buttons."""
         self.box.addSpacing(8)
         self.dont_ask = _styled_checkbox(ss.DONT_ASK)
-        row = QHBoxLayout()
-        row.addWidget(self.dont_ask)
-        row.addStretch()
-        self.ok, cancel = dialog_button("Continue", "save"), dialog_button("Cancel", "close")
+        self.box.addWidget(self.dont_ask)
+        self.answer_buttons("Continue")
+
+    def answer_buttons(self, accept: str) -> None:
+        """``accept`` and Cancel, centered under the dialog's content."""
+        self.box.addSpacing(8)
+        self.ok, cancel = dialog_button(accept, "save"), dialog_button("Cancel", "close")
         self.ok.setDefault(True)
         self.ok.clicked.connect(self.accept)
         cancel.clicked.connect(self.reject)
-        row.addWidget(self.ok)
-        row.addWidget(cancel)
-        self.box.addLayout(row)
+        self.box.addLayout(centered_buttons(self.ok, cancel))
 
 
 class LanguageList(QTreeWidget):
@@ -165,15 +167,7 @@ class LanguagesDialog(_Question):
         self.box.addWidget(self.languages, 1)
         self.box.addWidget(self.hint(ss.LANGUAGES_TIP))
         self.add_warning()
-        row = QHBoxLayout()
-        row.addStretch()
-        self.ok, cancel = dialog_button("💾 Save", "save"), dialog_button("Cancel", "close")
-        self.ok.setDefault(True)
-        self.ok.clicked.connect(self.accept)
-        cancel.clicked.connect(self.reject)
-        row.addWidget(self.ok)
-        row.addWidget(cancel)
-        self.box.addLayout(row)
+        self.answer_buttons("💾 Save")
 
     def accept(self) -> None:
         if not self.refused("" if self.languages.ticked() else ss.NO_LANGUAGE):
@@ -288,9 +282,10 @@ class VideoPage(QWidget):
     """A video's stages (its subtitles, the audio parts or pictures, the languages, the output) with what can be done again.
     ``owner`` is the main window (the Progress Manager's mixin)."""
 
-    def __init__(self, owner: Any, folder: str, dialog: Any):
+    def __init__(self, owner: Any, folder: str, dialog: Any, add_languages: Optional[Callable[[str, list], Any]] = None):
+        """``add_languages(video name, views)`` is told the languages that have a page of their own (``language_views``)."""
         super().__init__()
-        self.owner, self.folder, self.dialog = owner, folder, dialog
+        self.owner, self.folder, self.dialog, self.add_languages = owner, folder, dialog, add_languages
         self.shown: Any = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -335,7 +330,11 @@ class VideoPage(QWidget):
         return button
 
     def refresh(self) -> None:
-        rows = job.stage_rows(self.folder, job.load_record(self.folder))
+        record = job.load_record(self.folder)
+        rows = job.stage_rows(self.folder, record)
+        if self.add_languages is not None and record:
+            QTimer.singleShot(0, self, lambda views=job.language_views(self.folder, record): self.add_languages(
+                os.path.basename(str(record.get("video") or self.folder)), views))
         if rows == self.shown:
             self._update_buttons()
             return

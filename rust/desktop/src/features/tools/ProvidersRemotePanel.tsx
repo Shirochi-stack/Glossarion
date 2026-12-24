@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Globe, LogIn, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
-import { SelectDropdown } from "../../components/controls";
+import { ConfirmModal, SelectDropdown } from "../../components/controls";
 import type { AuthStart, AuthStatus, ProviderManifest } from "../../lib/api";
 import { getRemoteConfig, remoteModeAvailable, setRemoteConfig } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
@@ -35,6 +35,10 @@ export function ProvidersRemotePanel() {
   };
   const [authStatuses, setAuthStatuses] = useState<Record<string, AuthStatus>>({});
   const [authBusy, setAuthBusy] = useState<string | null>(null);
+  // a Google sign-out while another program uses the sign-in browser: ask first
+  const [busyLogout, setBusyLogout] = useState<{ provider: ProviderManifest; warning: string } | null>(null);
+  // the Google sign-in that is open: its button cancels it
+  const [googleLogin, setGoogleLogin] = useState<{ id: string; abort: AbortController } | null>(null);
   const [authStart, setAuthStart] = useState<AuthStart | null>(null);
   const [authCode, setAuthCode] = useState("");
 
@@ -78,7 +82,7 @@ export function ProvidersRemotePanel() {
   const loginLabel = (p: ProviderManifest) => {
     if (p.adapter === "opera") return "Mint";
     if (p.adapter === "authgem" || p.adapter === "search_gemini") {
-      return authBusy === p.id ? "Signing in…" : "Google Login";
+      return googleLogin?.id === p.id ? "Cancel sign-in" : "Google Login";
     }
     if (p.adapter === "authds") return authBusy === p.id ? "Waiting for sign-in…" : "DeepSeek Login";
     if (p.adapter === "authgrok") return "Grok Login";
@@ -125,11 +129,20 @@ export function ProvidersRemotePanel() {
 
   const handleAuthLogin = async (p: ProviderManifest) => {
     if (!api) return;
+    if (googleLogin?.id === p.id) return googleLogin.abort.abort();
+    const abort = new AbortController();
     setAuthBusy(p.id);
     setError(null);
     setNotice(null);
+    if (p.adapter === "authgem" || p.adapter === "search_gemini") {
+      setGoogleLogin({ id: p.id, abort });
+      setNotice(
+        "Sign in on the Google window. If another program is using Glossarion's Google sign-in browser, the window opens when it has finished.",
+      );
+    }
     try {
-      const res = await api.authLogin(p.id, false);
+      const res = await api.authLogin(p.id, false, abort.signal);
+      setNotice(null);
       if (res.status) {
         setAuthStatuses((prev) => ({ ...prev, [p.id]: res.status! }));
       }
@@ -148,9 +161,11 @@ export function ProvidersRemotePanel() {
         }
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setNotice(abort.signal.aborted ? "Google sign-in cancelled." : null);
+      if (!abort.signal.aborted) setError(e instanceof Error ? e.message : String(e));
     } finally {
       setAuthBusy(null);
+      setGoogleLogin(null);
     }
   };
 
@@ -195,12 +210,16 @@ export function ProvidersRemotePanel() {
     }
   };
 
-  const handleAuthLogout = async (p: ProviderManifest) => {
+  const handleAuthLogout = async (p: ProviderManifest, confirmed = false) => {
     if (!api) return;
     setAuthBusy(p.id);
     setError(null);
     try {
       setNotice(null);
+      if (!confirmed && (p.adapter === "authgem" || p.adapter === "search_gemini")) {
+        const warning = (await api.authStatus(p.id)).logout_warning;
+        if (warning) return setBusyLogout({ provider: p, warning });
+      }
       const res = await api.authLogout(p.id);
       if (res.status) {
         setAuthStatuses((prev) => ({ ...prev, [p.id]: res.status! }));
@@ -491,7 +510,7 @@ export function ProvidersRemotePanel() {
                           <button
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent-soft disabled:opacity-40"
                             title={unavailableReason(p)}
-                            disabled={authBusy === p.id || !!unavailableReason(p)}
+                            disabled={(authBusy === p.id && googleLogin?.id !== p.id) || !!unavailableReason(p)}
                             onClick={() => void handleAuthLogin(p)}
                           >
                             <LogIn size={11} />
@@ -648,6 +667,18 @@ export function ProvidersRemotePanel() {
           </div>
         </div>
       </section>}
+      <ConfirmModal
+        open={busyLogout !== null}
+        centered
+        title="Google Account"
+        message={`⚠️ ${busyLogout?.warning ?? ""}\n\nDo you want to log out?`}
+        confirmLabel="Log out"
+        onConfirm={() => {
+          setBusyLogout(null);
+          if (busyLogout) void handleAuthLogout(busyLogout.provider, true);
+        }}
+        onCancel={() => setBusyLogout(null)}
+      />
     </div>
   );
 }

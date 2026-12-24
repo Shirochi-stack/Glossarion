@@ -420,6 +420,35 @@ fn stamp(ms: i64) -> String {
     format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
 }
 
+/// A line of the live log; `start`: where its audio part starts, in seconds.
+pub fn spoken_line(cue: &Cue, start: f64) -> String {
+    let seconds = (cue.start + (start * 1000.0 + 0.5) as i64) / 1000;
+    format!("🎙️ [{}:{:02}:{:02}] {}", seconds / 3600, seconds / 60 % 60, seconds % 60, cue.text)
+}
+
+/// Finds the finished lines of a [`parse_lines`] answer while it is being written.
+#[derive(Default)]
+struct LiveLines {
+    text: String,
+    shown: usize,
+}
+
+impl LiveLines {
+    /// The cues that `text` finished; `last`: nothing follows, so the last cue is finished too.
+    fn feed(&mut self, text: &str, last: bool) -> Vec<Cue> {
+        self.text.push_str(text);
+        if !last && !text.contains('\n') {
+            return vec![];
+        }
+        let whole = if last { &self.text[..] } else { self.text.rsplit_once('\n').map_or("", |(before, _)| before) };
+        let cues = parse_lines(whole, "").unwrap_or_default();
+        let until = if last { cues.len() } else { cues.len().saturating_sub(1) }; // the next line may go on with the last cue
+        let ready = cues.get(self.shown..until).unwrap_or_default().to_vec();
+        self.shown += ready.len();
+        ready
+    }
+}
+
 pub fn to_srt(cues: &[Cue]) -> String {
     let blocks: Vec<String> = cues
         .iter()
@@ -436,6 +465,8 @@ pub fn to_srt(cues: &[Cue]) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct AudioRequest<'a> {
     pub path: &'a Path,
+    /// Where the file starts in the whole recording, in seconds (for the times of the live log).
+    pub start: f64,
     pub language: &'a str,
     pub prompt: &'a str,
     pub glossary_terms: &'a [String],
@@ -468,7 +499,12 @@ pub struct Transcriber {
     gemini_url: String,
     delay: (f64, f64),
     retries: u32,
+    /// Streaming is on: the lines are shown in the log as they come.
+    live: bool,
 }
+
+/// Logs finished lines.
+type Show<'a> = &'a (dyn Fn(&[Cue]) + Send + Sync);
 
 impl Transcriber {
     /// `backend`: `local` or `api`; None: the saved choice, else local. Adds the local entry when the pool has
@@ -507,6 +543,7 @@ impl Transcriber {
             gemini_url: GEMINI_URL.into(),
             delay: dispatch::global_delay_range(cfg),
             retries: cfg.get_u64_any(&["max_retries"], 7).clamp(1, 10) as u32,
+            live: cfg.get_bool_any(&["enable_streaming"], true) && crate::request_settings::stream_logs_allowed(cfg, "koboldpull"),
             entries,
             sides,
         })
@@ -620,7 +657,7 @@ impl Transcriber {
     ) -> Result<Vec<Cue>, Failed> {
         let route = pick_route(&entry.model, &entry.custom_endpoint, &self.groq_url)?;
         let audio = tokio::fs::read(request.path).await.map_err(|e| anyhow!("{}: {e}", request.path.display()))?;
-        let file = request.path.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav").to_string();
+        let file = file_name(request.path);
         let own_delay = entry.api_call_delay_ms as f64 / 1000.0;
         let delay = match route.kind {
             RouteKind::Koboldpull => (0.0, 0.0), // nothing to spare on this computer
@@ -631,27 +668,25 @@ impl Transcriber {
         tokio::time::sleep(wait).await;
         log(format!("🎙️ Transcription: {} ({file}, {:.1} MB)", entry.model, audio.len() as f64 / 1e6));
 
+        let show = |cues: &[Cue]| cues.iter().for_each(|c| log(spoken_line(c, request.start)));
+        let live: Option<Show> = if self.live { Some(&show) } else { None };
         if route.kind == RouteKind::Gemini {
             let prompt = render_prompt(request.prompt, request.language, request.glossary_terms);
-            return self.gemini(entry, &route, &audio, &prompt, rotator, tried, log).await;
+            return self.gemini(entry, &route, &audio, &prompt, rotator, tried, log, live).await;
         }
         let fields = request_fields(&route, request.language, &whisper_hint(request.prompt, request.glossary_terms));
-        let form = |url: &str| {
-            let mut form = reqwest::multipart::Form::new();
-            for (name, value) in &fields {
-                form = form.text(*name, value.clone());
-            }
-            let part = reqwest::multipart::Part::bytes(audio.clone()).file_name(file.clone()).mime_str("audio/wav");
-            self.http.post(url).multipart(form.part("file", part.expect("a valid type")))
-        };
         if route.kind != RouteKind::Koboldpull {
             let timeout = Duration::from_secs(600);
             let build = || {
-                let post = form(&route.url).timeout(timeout);
+                let post = self.form(&route.url, request.path, &audio, &fields).timeout(timeout);
                 if entry.api_key.is_empty() { post } else { post.bearer_auth(&entry.api_key) }
             };
-            let data = self.post(build, tried, rotator, log).await?;
-            return Ok(parse_response(&data, &route.model)?);
+            let data = self.post(build, tried, rotator, log, None).await?;
+            let cues = parse_response(&data, &route.model)?;
+            if let Some(show) = live {
+                show(&cues); // these services answer a part at once
+            }
+            return Ok(cues);
         }
         // KoboldCpp takes one transcription at a time and refuses a long queue
         static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -665,13 +700,60 @@ impl Transcriber {
             }
         }));
         let base = local_models::kobold_transcription_url(&self.http, &self.data_dir, &route.model, &self.device, &progress).await?;
-        let data = self.post(|| form(&format!("{base}/v1{PATH}")), tried, rotator, log).await?;
-        Ok(parse_response(&data, &route.model).map_err(|e| {
-            anyhow!("{e} KoboldCpp gives times from version 1.127 with a Whisper .bin model (--transcribemodel).")
-        })?)
+        self.whisper(&format!("{base}/v1{PATH}"), &route, request, audio, fields, tried, rotator, log, live).await
     }
 
-    /// Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing).
+    /// Whisper in KoboldCpp at `url`.
+    #[allow(clippy::too_many_arguments)]
+    async fn whisper(
+        &self,
+        url: &str,
+        route: &Route,
+        request: AudioRequest<'_>,
+        audio: Vec<u8>,
+        mut fields: Vec<(&'static str, String)>,
+        tried: &HashSet<i64>,
+        rotator: &KeyRotator,
+        log: &Arc<dyn Fn(String) + Send + Sync>,
+        live: Option<Show<'_>>,
+    ) -> Result<Vec<Cue>, Failed> {
+        // it only answers a whole file, so with live lines it gets the part in short pieces
+        let pieces = match live {
+            Some(_) => {
+                let path = request.path.to_path_buf();
+                tokio::task::spawn_blocking(move || crate::video_media::wav_pieces(&path)).await.map_err(anyhow::Error::from)??
+            }
+            None => vec![(0.0, f64::INFINITY, audio)],
+        };
+        let mut found = Vec::new();
+        for (start, end, sound) in &pieces {
+            let data = self.post(|| self.form(url, request.path, sound, &fields), tried, rotator, log, None).await?;
+            let cues = parse_response(&data, &route.model).map_err(|e| {
+                anyhow!("{e} KoboldCpp gives times from version 1.127 with a Whisper .bin model (--transcribemodel).")
+            })?;
+            let spoken = crate::video_media::language_code(field(&data, "language"));
+            if !cues.is_empty() && !spoken.is_empty() && !fields.iter().any(|(name, _)| *name == "language") {
+                fields.push(("language", spoken.to_string())); // one language for the whole part
+            }
+            found.push((*start, Some(*end).filter(|e| e.is_finite()), cues));
+            if let Some(show) = live {
+                show(&merge_parts(&found[found.len() - 1..]));
+            }
+        }
+        Ok(if found.len() == 1 { found.remove(0).2 } else { merge_parts(&found) })
+    }
+
+    fn form(&self, url: &str, path: &Path, audio: &[u8], fields: &[(&'static str, String)]) -> reqwest::RequestBuilder {
+        let mut form = reqwest::multipart::Form::new();
+        for (name, value) in fields {
+            form = form.text(*name, value.clone());
+        }
+        let part = reqwest::multipart::Part::bytes(audio.to_vec()).file_name(file_name(path).to_string()).mime_str("audio/wav");
+        self.http.post(url).multipart(form.part("file", part.expect("a valid type")))
+    }
+
+    /// Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing); `live` gets them
+    /// while it writes.
     #[allow(clippy::too_many_arguments)]
     async fn gemini(
         &self,
@@ -682,6 +764,7 @@ impl Transcriber {
         rotator: &KeyRotator,
         tried: &HashSet<i64>,
         log: &Arc<dyn Fn(String) + Send + Sync>,
+        live: Option<Show<'_>>,
     ) -> Result<Vec<Cue>, Failed> {
         if entry.api_key.is_empty() {
             return Err(anyhow!("Gemini transcription needs a Gemini API key").into());
@@ -690,10 +773,11 @@ impl Transcriber {
         if !prompt.is_empty() {
             parts.push(json!({"text": prompt}));
         }
-        let url = format!("{}/models/{}:generateContent", self.gemini_url, route.model);
+        let method = if live.is_some() { "streamGenerateContent?alt=sse" } else { "generateContent" };
+        let url = format!("{}/models/{}:{method}", self.gemini_url, route.model);
         let body = json!({"contents": [{"parts": parts}]});
         let build = || self.http.post(&url).header("x-goog-api-key", &entry.api_key).timeout(Duration::from_secs(600)).json(&body);
-        let data = self.post(build, tried, rotator, log).await?;
+        let data = self.post(build, tried, rotator, log, live).await?;
         let candidate = data.pointer("/candidates/0").cloned().unwrap_or(Value::Null);
         let blocked = data.pointer("/promptFeedback/blockReason").and_then(Value::as_str).unwrap_or("");
         let reason = Some(field(&candidate, "finishReason")).filter(|r| !r.is_empty()).unwrap_or(blocked);
@@ -701,30 +785,29 @@ impl Transcriber {
             // a cut-off or refused answer would leave part of the audio without subtitles
             return Err(anyhow!("{} did not finish the transcription ({reason})", route.model).into());
         }
-        let text: String = candidate
-            .pointer("/content/parts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
-            .map(|p| field(p, "text"))
-            .collect();
-        Ok(parse_lines(&text, &route.model)?)
+        Ok(parse_lines(&gemini_text(&candidate), &route.model)?)
     }
 
     /// Send one request and return its JSON; retried after a 429, a server error or a lost connection. After a 429
-    /// the pool moves on at once when a key outside `tried` is free.
+    /// the pool moves on at once when a key outside `tried` is free. `live`: the answer is a Gemini stream.
     async fn post(
         &self,
         build: impl Fn() -> reqwest::RequestBuilder,
         tried: &HashSet<i64>,
         rotator: &KeyRotator,
         log: &Arc<dyn Fn(String) + Send + Sync>,
+        live: Option<Show<'_>>,
     ) -> Result<Value, Failed> {
         let mut attempt = 0;
         loop {
             let (status, problem, asked) = match build().send().await {
                 Err(e) => (None, e.to_string(), None),
+                Ok(response) if live.is_some() && response.status() == 200 => {
+                    match read_gemini_lines(response, live.expect("checked")).await {
+                        Ok(data) => return Ok(data),
+                        Err(e) => (None, e.to_string(), None),
+                    }
+                }
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let headers = response.headers().clone();
@@ -756,6 +839,54 @@ impl Transcriber {
             tokio::time::sleep(wait).await;
         }
     }
+}
+
+fn gemini_text(candidate: &Value) -> String {
+    let parts = candidate.pointer("/content/parts").and_then(Value::as_array).into_iter().flatten();
+    parts.filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true)).map(|p| field(p, "text")).collect()
+}
+
+/// Read a streamed Gemini answer, give `show` each finished line, and return the whole answer as if it had come at
+/// once. An answer that ends early is a lost connection.
+async fn read_gemini_lines(mut response: reqwest::Response, show: Show<'_>) -> Result<Value> {
+    let (mut lines, mut left) = (LiveLines::default(), Vec::<u8>::new());
+    let (mut reason, mut feedback) = (Value::Null, Value::Null);
+    loop {
+        let chunk = response.chunk().await?;
+        match &chunk {
+            Some(bytes) => left.extend_from_slice(bytes),
+            None => left.push(b'\n'), // the last line may have no end
+        }
+        while let Some(end) = left.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = left.drain(..=end).collect();
+            let Some(data) = line.strip_prefix(b"data:") else { continue };
+            let data: Value = serde_json::from_slice(data)?;
+            if data.get("error").is_some_and(|e| !e.is_null()) {
+                bail!("{}", error_message(&data, "the server sent an error"));
+            }
+            if let Some(told) = data.get("promptFeedback").filter(|f| !f.is_null()) {
+                feedback = told.clone();
+            }
+            if let Some(candidate) = data.pointer("/candidates/0") {
+                if let Some(told) = candidate.get("finishReason").filter(|r| !r.is_null()) {
+                    reason = told.clone();
+                }
+                show(&lines.feed(&gemini_text(candidate), false));
+            }
+        }
+        if chunk.is_none() {
+            break;
+        }
+    }
+    if reason.is_null() && feedback.is_null() {
+        bail!("the answer ended early");
+    }
+    show(&lines.feed("", true));
+    Ok(json!({"promptFeedback": feedback, "candidates": [{"finishReason": reason, "content": {"parts": [{"text": lines.text}]}}]}))
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav")
 }
 
 /// The main key and model as a pool of one.
@@ -932,7 +1063,7 @@ mod tests {
                     }
                 }
                 kept.lock().unwrap().push(String::from_utf8_lossy(&data).into_owned());
-                let body = body.to_string();
+                let body = body.as_str().map_or_else(|| body.to_string(), String::from);
                 let answer = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
                     body.len()
@@ -951,7 +1082,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("part1.wav");
         std::fs::write(&path, b"RIFFdata").unwrap();
-        let request = AudioRequest { path: &path, language: "Japanese", prompt: "Speech in {source_lang}. {glossary_terms}", glossary_terms: terms };
+        let request = AudioRequest { path: &path, start: 0.0, language: "Japanese", prompt: "Speech in {source_lang}. {glossary_terms}", glossary_terms: terms };
         t.transcribe(request, &CancellationToken::new(), &quiet()).await
     }
 
@@ -1056,7 +1187,7 @@ mod tests {
                 {"text": "thinking", "thought": true}, {"text": "[00:01.000 --> 00:02.500] こんにちは"}]}}]})
         };
         let (url, seen) = server(vec![(200, reply("STOP")), (200, reply("MAX_TOKENS"))]).await;
-        let cfg = config(json!({"delay": 0, TOGGLE: true, KEYS: [{"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "g-key"}]}));
+        let cfg = config(json!({"delay": 0, "enable_streaming": false, TOGGLE: true, KEYS: [{"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "g-key"}]}));
         let mut t = Transcriber::new(&cfg, Path::new("."), Some("api")).unwrap();
         t.gemini_url = url;
         assert_eq!(t.max_part_bytes(), GEMINI_BYTES);
@@ -1066,6 +1197,117 @@ mod tests {
         assert!(seen[0].starts_with("POST /models/gemini-2.5-flash:generateContent"));
         assert!(seen[0].contains("x-goog-api-key: g-key") && seen[0].contains("Speech in Japanese. Aoi"));
         assert!(seen[0].contains(&STANDARD.encode(b"RIFFdata")));
+    }
+
+    /// A WAV that is loud except for 0.4 seconds from each second in `quiet`.
+    fn tone(seconds: u64, quiet: &[f64]) -> Vec<u8> {
+        let mut samples: Vec<i16> = [8000, -8000].repeat(8000 * seconds as usize);
+        for at in quiet {
+            let first = (at * 16000.0) as usize;
+            samples[first..first + 6400].fill(0);
+        }
+        let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        glossarion_extras::tts::wav_from_pcm(&pcm, 16000)
+    }
+
+    fn kept() -> (Arc<dyn Fn(String) + Send + Sync>, Arc<Mutex<Vec<String>>>) {
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        let into = lines.clone();
+        (Arc::new(move |line| into.lock().unwrap().push(line)), lines)
+    }
+
+    fn spoken(lines: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        std::mem::take(&mut *lines.lock().unwrap()).into_iter().filter_map(|l| l.strip_prefix("🎙️ [").map(|l| format!("[{l}"))).collect()
+    }
+
+    #[test]
+    fn pieces_and_live_lines_match_python() {
+        let dir = tempfile::tempdir().unwrap();
+        for case in list(&cases()["pieces"]) {
+            let quiet: Vec<f64> = list(&case["quiet"]).iter().map(|q| q.as_f64().unwrap()).collect();
+            let path = dir.path().join("a.wav");
+            std::fs::write(&path, tone(case["seconds"].as_u64().unwrap(), &quiet)).unwrap();
+            let pieces = crate::video_media::wav_pieces(&path).unwrap();
+            let want: Vec<(f64, f64)> = list(&case["pieces"]).iter().map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
+            assert_eq!(pieces.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(), want, "{case}");
+            for (start, end, wav) in pieces {
+                assert_eq!(wav.len(), 44 + ((end - start) * 32000.0).round() as usize);
+            }
+        }
+        for case in list(&cases()["live"]) {
+            let (mut lines, texts) = (LiveLines::default(), list(&case["texts"]));
+            for (number, (text, shown)) in texts.iter().zip(list(&case["shown"])).enumerate() {
+                assert_eq!(lines.feed(s(text), number + 1 == texts.len()), cues(shown), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn koboldcpp_gets_short_pieces_and_every_line_is_shown() {
+        let answers = vec![
+            (200, json!({"language": "ja", "segments": [{"start": 1, "end": 2, "text": "one"}]})),
+            (200, json!({"segments": [{"start": 3, "end": 999, "text": "two"}]})),
+            (200, json!({"segments": [{"start": 1, "end": 2, "text": "all"}]})),
+        ];
+        let (url, seen) = server(answers).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part_002.wav");
+        std::fs::write(&path, tone(100, &[45.0])).unwrap();
+        let request = AudioRequest { path: &path, start: 3600.0, language: "", prompt: "", glossary_terms: &[] };
+        let entries = json!({"delay": 0, "batch_translation": true, "enable_batch_translation": true, "allow_batch_stream_logs": true,
+            TOGGLE: true, KEYS: [{"provider": "koboldpull", "model": "whisper-tiny"}]});
+        let cfg = config(entries);
+        let t = Transcriber::new(&cfg, dir.path(), None).unwrap();
+        let (log, lines) = kept();
+        let file = std::fs::read(&path).unwrap();
+        let cue = |start, end, text: &str| Cue { start, end, text: text.into() };
+        let show = |found: &[Cue]| found.iter().for_each(|c| log(spoken_line(c, request.start)));
+        let (route, url, tried) = (pick_route("koboldpull/whisper-tiny", "", "").unwrap(), format!("{url}/v1{PATH}"), HashSet::new());
+        async fn send(sent: impl std::future::Future<Output = Result<Vec<Cue>, Failed>>) -> Vec<Cue> {
+            sent.await.map_err(|f| f.error).unwrap()
+        }
+        let live: Option<Show> = if t.live { Some(&show) } else { None };
+        let found = send(t.whisper(&url, &route, request, file.clone(), vec![], &tried, &t.local, &quiet(), live)).await;
+        assert_eq!(found, [cue(1000, 2000, "one"), cue(48200, 100000, "two")]);
+        assert_eq!(spoken(&lines), ["[1:00:01] one", "[1:00:48] two"]);
+        // turned off for a batch run: the whole part at once, nothing shown
+        cfg.patch(json!({"allow_batch_stream_logs": false}).as_object().unwrap()).unwrap();
+        let t = Transcriber::new(&cfg, dir.path(), None).unwrap();
+        let live: Option<Show> = if t.live { Some(&show) } else { None };
+        let found = send(t.whisper(&url, &route, request, file, vec![], &tried, &t.local, &quiet(), live)).await;
+        assert_eq!(found, [cue(1000, 2000, "all")]);
+        assert!(spoken(&lines).is_empty());
+        let seen = seen.lock().unwrap();
+        assert!(!seen[0].contains("name=\"language\"") && seen[1].contains("name=\"language\"\r\n\r\nja\r\n")); // one language for the part
+        assert!(seen[2].len() > seen[0].len());
+    }
+
+    #[tokio::test]
+    async fn gemini_lines_are_shown_while_it_writes() {
+        let chunk = |text: &str, reason: Option<&str>| {
+            format!("data: {}\r\n\r\n", json!({"candidates": [{"finishReason": reason, "content": {"parts": [{"text": text}]}}]}))
+        };
+        let first = chunk("[00:00.000 --> 00:02.500] Hel", None);
+        let middle = chunk("lo.\n[00:03.000 --> 00:04.000] Two", None);
+        let whole = format!("{first}{middle}{}", chunk(" words\n", Some("STOP")));
+        let cut = format!("{first}{middle}{}", chunk("", Some("MAX_TOKENS")));
+        let (url, seen) = server(vec![(200, json!(first)), (200, json!(whole)), (200, json!(cut))]).await;
+        let cfg = config(json!({"delay": 0, "allow_batch_stream_logs": true, TOGGLE: true, KEYS: [{"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "g-key"}]}));
+        let mut t = Transcriber::new(&cfg, Path::new("."), Some("api")).unwrap();
+        t.gemini_url = url;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part1.wav");
+        std::fs::write(&path, b"RIFFdata").unwrap();
+        let request = AudioRequest { path: &path, start: 60.0, language: "", prompt: "", glossary_terms: &[] };
+        let (log, lines) = kept();
+        let cue = |start, end, text: &str| Cue { start, end, text: text.into() };
+        // the first answer breaks off: sent again
+        let found = t.transcribe(request, &CancellationToken::new(), &log).await.unwrap();
+        assert_eq!(found, [cue(0, 2500, "Hello."), cue(3000, 4000, "Two words")]);
+        assert_eq!(spoken(&lines), ["[0:01:00] Hello.", "[0:01:03] Two words"]);
+        let error = t.transcribe(request, &CancellationToken::new(), &log).await.unwrap_err().to_string();
+        assert!(error.contains("did not finish the transcription (MAX_TOKENS)"), "{error}");
+        assert!(seen.lock().unwrap()[0].starts_with("POST /models/gemini-2.5-flash:streamGenerateContent?alt=sse"));
     }
 
     /// The real KoboldCpp with Whisper tiny through the app's own path. Set `GLOSSARION_WHISPER_WAV` (a WAV with
@@ -1078,7 +1320,7 @@ mod tests {
         let cfg = config(json!({STT_DEVICE_KEY: "cpu", TOGGLE: true, KEYS: [{"provider": "koboldpull", "model": "whisper-tiny"}]}));
         let t = Transcriber::new(&cfg, Path::new(&data), None).unwrap();
         let log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|line| println!("{line}"));
-        let request = AudioRequest { path: Path::new(&wav), language: "en", prompt: "", glossary_terms: &[] };
+        let request = AudioRequest { path: Path::new(&wav), start: 0.0, language: "en", prompt: "", glossary_terms: &[] };
         let cues = t.transcribe(request, &CancellationToken::new(), &log).await;
         local_models::stop_transcription_server();
         let cues = cues.unwrap();

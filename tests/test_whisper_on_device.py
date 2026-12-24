@@ -43,13 +43,15 @@ class FakeWhisper(types.SimpleNamespace):
 
     def whisper_full_default_params(self, strategy):
         options = types.SimpleNamespace()
-        for name in ("progress", "encoder_begin", "abort"):
+        for name in ("progress", "encoder_begin", "abort", "new_segment"):
             setattr(options, f"set_{name}_callback", lambda call, name=name: self.callbacks.__setitem__(name, call))
         return options
 
     def whisper_full(self, context, options, samples, count):
         self.runs.append((options, samples, count))
         self.callbacks["progress"](50)
+        if "new_segment" in self.callbacks:
+            self.callbacks["new_segment"](context, len(self.segments))
         return -6 if self.callbacks["abort"]() or not self.callbacks["encoder_begin"]() else self.code
 
     def whisper_full_n_segments(self, context): return len(self.segments)
@@ -116,6 +118,8 @@ def test_answers_like_koboldcpp(engine, speech, tmp_path):
     assert samples.dtype == np.float32 and samples[0] == 0.5
     wod.transcribe(str(model), speech)
     assert engine.runs[1][0].language == "auto" and engine.loaded == [("ggml-small.bin", False)]   # kept for the next part
+    heard = []
+    assert wod.transcribe(str(model), speech, heard=heard.append)["segments"] == heard == data["segments"]
     wod.unload()
     wod.unload()
     assert len(engine.freed) == 1

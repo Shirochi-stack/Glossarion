@@ -1036,9 +1036,10 @@ class AccountsScreen(Screen):
                                      theme_style=ft.TextThemeStyle.BODY_SMALL,
                                      color=ft.Colors.PRIMARY if signed else ft.Colors.ON_SURFACE_VARIANT,
                                      key="account-google-status")
-        buttons = [ft.FilledTonalButton(content="Sign in again" if signed else "Sign in", icon=ft.Icons.LOGIN,
-                                        on_click=lambda e: self._spawn(self.google_sign_in()),
-                                        key="account-google-signin")]
+        self.google_button = ft.FilledTonalButton(
+            content="Cancel sign-in" if getattr(service, "signing_in", False) else "Sign in again" if signed else "Sign in",
+            icon=ft.Icons.LOGIN, on_click=lambda e: self._spawn(self.google_sign_in()), key="account-google-signin")
+        buttons = [self.google_button]
         if signed:
             buttons.append(ft.TextButton(content="Sign out", on_click=lambda e: self._spawn(self.google_sign_out()),
                                          key="account-google-signout"))
@@ -1068,17 +1069,35 @@ class AccountsScreen(Screen):
         except Exception:
             pass
 
+    def _set_google_button(self, text: str) -> None:
+        button = getattr(self, "google_button", None)
+        if button is None:
+            return
+        button.content = text
+        try:
+            button.update()
+        except Exception:
+            pass
+
     async def google_sign_in(self) -> bool:
         from glossarion_mobile.services import google_signin
 
         service = google_signin.current()
         if service is None:
             return False
+        if getattr(service, "signing_in", False):   # chosen again while the sign-in is open: cancel it
+            service.cancel()
+            return False
+        if getattr(service, "desktop", False):
+            service.notify = self._say
+            self._set_google_button("Cancel sign-in")
         try:
             signed = await service.sign_in()
         except Exception as exc:
             self._say(f"Gemini sign-in: {exc}")
             return False
+        finally:
+            self._set_google_button("Sign in again" if service.has_session() else "Sign in")
         self._set_google_status(service.has_session())
         if not signed:
             self._say("Gemini sign-in cancelled")
@@ -1091,6 +1110,8 @@ class AccountsScreen(Screen):
         if service is None:
             return
         try:
+            if getattr(service, "desktop", False) and not await service.confirm_sign_out(self._page()):
+                return
             await service.sign_out()
         except Exception as exc:
             self._say(f"Gemini sign-out: {exc}")

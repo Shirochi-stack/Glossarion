@@ -179,8 +179,9 @@ def test_parts_are_kept_and_only_the_missing_ones_sent(media, tmp_path):
     settings = ss.VideoSettings(source_language="ko", languages=["English", "Korean"])
     info, sent, broken = vm.probe(path), [], [2]
 
-    def send(wav):
+    def send(wav, start):
         number = int(re.search(r"part_(\d+)", wav).group(1))
+        assert start == vj.load_record(folder)["parts"][number - 1]["start"]
         sent.append(number)
         if number in broken:
             raise vm.MediaError("HTTP 500")
@@ -224,14 +225,14 @@ def test_no_speech_and_stopping(media, tmp_path):
     info = vm.probe(path)
     vj.begin(folder, path, ss.TRANSCRIBE, ss.VideoSettings())
     with pytest.raises(vm.MediaError, match="No speech was found in ep01.mkv"):
-        vj.transcribe_video(folder, info, "auto", lambda wav: [], 100, log=lambda line: None)
+        vj.transcribe_video(folder, info, "auto", lambda wav, start: [], 100, log=lambda line: None)
     vj.change_record(folder, lambda record: record.update(parts=[]))
     stop = threading.Event()
 
     class Stopped(Exception):
         error_type = "cancelled"
 
-    def send(wav):
+    def send(wav, start):
         stop.set()
         raise Stopped("stopped")
 

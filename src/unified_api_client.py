@@ -11392,20 +11392,21 @@ class UnifiedClient:
 
     @route_key_context
     def transcribe_audio(self, path: str, language: Optional[str] = None, prompt: Optional[str] = None,
-                         glossary_terms=()):
+                         glossary_terms=(), start=0.0):
         """The speech in the audio file ``path`` as timed cues (``transcription_core.Cue``, counted from the file's
         start; ``transcription_core.merge_parts`` joins the parts of a longer recording).
 
         ``language``: the spoken language as a code or name, empty to detect it. ``prompt``: the text of the
         "Transcription" prompt profile (None: the built-in one); ``glossary_terms`` fills its placeholder. A service
-        without times raises instead of returning untimed text.
+        without times raises instead of returning untimed text. With streaming on, the lines are shown in the log as they
+        come; ``start``: where the file starts in the whole recording, in seconds, for the times shown there.
         """
         import transcription_core
         template = transcription_core.DEFAULT_PROMPT if prompt is None else prompt
 
         def transcribe(client, request_id, pool_key_active):
             return client._dispatch_transcription(path, language or "", template, glossary_terms, request_id,
-                                                  pool_key_active)
+                                                  pool_key_active, start)
 
         item = os.path.basename(path)
         try:
@@ -11463,7 +11464,7 @@ class UnifiedClient:
         import subtitle_ocr
         return subtitle_ocr.finished(finish_reason) and not getattr(response, 'error_details', None)
 
-    def _dispatch_transcription(self, path, language, template, glossary_terms, request_id, pool_key_active):
+    def _dispatch_transcription(self, path, language, template, glossary_terms, request_id, pool_key_active, start=0.0):
         """Transcribe one file with this client's current key."""
         import transcription_core
         endpoint = ""
@@ -11489,38 +11490,61 @@ class UnifiedClient:
             audio = source.read()
         print(f"🎙️ [{threading.current_thread().name}] Transcription route={route.kind} model={self.model} "
               f"audio={len(audio) / 1e6:.1f} MB")
+        live = None   # shows finished lines in the log
+        if self._stream_logging_enabled(self._streaming_enabled()):
+            def live(cues):
+                for cue in cues:
+                    print(transcription_core.spoken_line(cue, start))
         try:
             if route.kind == "gemini":
                 instructions = transcription_core.render_prompt(template, language, glossary_terms)
-                return self._transcribe_gemini(route, api_key, audio, instructions)
+                return self._transcribe_gemini(route, api_key, audio, instructions, live)
             fields = transcription_core.request_fields(
                 route, language, transcription_core.whisper_hint(template, glossary_terms))
             if route.kind == "koboldpull":
-                return self._transcribe_koboldpull(route, path, audio, fields)
+                return self._transcribe_koboldpull(route, path, audio, fields, live)
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             data = self._transcription_post(route.url, headers, data=fields,
                                             files={"file": (os.path.basename(path), audio, "audio/wav")})
-            return transcription_core.parse_response(data, route.model)
+            cues = transcription_core.parse_response(data, route.model)
+            if live:   # these services answer a part at once
+                live(cues)
+            return cues
         except transcription_core.TranscriptionError as exc:
             raise UnifiedClientError(str(exc), error_type="api_error") from exc
 
-    def _transcribe_koboldpull(self, route, path, audio, fields):
+    def _transcribe_koboldpull(self, route, path, audio, fields, live=None):
         """Whisper in the managed KoboldCpp (koboldpull/): installed on first use, after asking. On a phone without the
-        address of a KoboldCpp it runs inside the app."""
+        address of a KoboldCpp it runs inside the app. KoboldCpp only answers a whole file, so with ``live`` it gets the
+        part in short pieces."""
         import koboldpull
         import transcription_core
+        import video_media
+
+        def heard(segment):
+            live(transcription_core.parse_response({"segments": [segment]}))
+
         try:
             with koboldpull.transcription_turn(self._should_abort_retry):
                 if koboldpull.on_device():
                     told = dict(fields)
                     return transcription_core.parse_response(koboldpull.transcribe_here(
                         route.model, path, language=told.get("language", ""), hint=told.get("prompt", ""),
-                        should_stop=self._should_abort_retry), route.model)
+                        should_stop=self._should_abort_retry, heard=heard if live else None), route.model)
                 url = koboldpull.ensure_ready(route.model, "stt", should_stop=self._should_abort_retry)
+                found = []
                 try:
-                    data = self._transcription_post(
-                        f"{url}/v1/audio/transcriptions", {}, timeout=(10, self._koboldpull_read_timeout()),
-                        data=fields, files={"file": (os.path.basename(path), audio, "audio/wav")})
+                    for start, end, sound in video_media.wav_pieces(path) if live else [(0.0, None, audio)]:
+                        data = self._transcription_post(
+                            f"{url}/v1/audio/transcriptions", {}, timeout=(10, self._koboldpull_read_timeout()),
+                            data=fields, files={"file": (os.path.basename(path), sound, "audio/wav")})
+                        cues = transcription_core.parse_response(data, route.model)
+                        found.append((start, end, cues))
+                        if live:
+                            live(transcription_core.merge_parts(found[-1:]))
+                        spoken = video_media.language_code(data.get("language")) if cues else ""
+                        if spoken and "language" not in dict(fields):   # one language for the whole part
+                            fields = fields + [("language", spoken)]
                 except UnifiedClientError as exc:
                     if exc.error_type == "cancelled" and not koboldpull.remote_url():
                         koboldpull.stop_server()   # it would go on with a part nobody waits for
@@ -11531,41 +11555,73 @@ class UnifiedClient:
             raise UnifiedClientError(str(exc), error_type="cancelled") from exc
         except koboldpull.KoboldPullError as exc:
             raise UnifiedClientError(str(exc), error_type="api_error") from exc
-        try:
-            return transcription_core.parse_response(data, route.model)
         except transcription_core.TranscriptionError as exc:
             raise transcription_core.TranscriptionError(
                 f"{exc} KoboldCpp gives times from version 1.127 with a Whisper .bin model (--transcribemodel).") from exc
+        return found[0][2] if len(found) == 1 else transcription_core.merge_parts(found)
 
-    def _transcribe_gemini(self, route, api_key, audio, instructions):
-        """Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing)."""
+    def _transcribe_gemini(self, route, api_key, audio, instructions, live=None):
+        """Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing); ``live`` gets
+        them while it writes."""
         import transcription_core
         if not api_key:
             raise UnifiedClientError("Gemini transcription needs a Gemini API key", error_type="validation")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{route.model}:generateContent"
+        method = "streamGenerateContent?alt=sse" if live else "generateContent"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{route.model}:{method}"
         parts = [{"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(audio).decode("ascii")}}]
         if instructions:
             parts.append({"text": instructions})
-        data = self._transcription_post(url, {"x-goog-api-key": api_key}, json={"contents": [{"parts": parts}]})
+        data = self._transcription_post(url, {"x-goog-api-key": api_key}, json={"contents": [{"parts": parts}]},
+                                        read=live and (lambda response: self._read_gemini_lines(response, live)))
         candidates = data.get("candidates") or []
         candidate = candidates[0] if candidates else {}
         reason = str(candidate.get("finishReason") or (data.get("promptFeedback") or {}).get("blockReason") or "")
         if reason not in ("", "STOP"):   # a cut-off or refused answer would leave part of the audio without subtitles
             raise UnifiedClientError(f"{route.model} did not finish the transcription ({reason})", error_type="api_error")
-        text = "".join(str(part.get("text") or "") for part in (candidate.get("content") or {}).get("parts") or ()
-                       if not part.get("thought"))
-        return transcription_core.parse_lines(text, route.model)
+        return transcription_core.parse_lines(self._gemini_answer_text(candidate), route.model)
 
-    def _transcription_post(self, url, headers, timeout=None, **body):
+    @staticmethod
+    def _gemini_answer_text(candidate) -> str:
+        return "".join(str(part.get("text") or "") for part in (candidate.get("content") or {}).get("parts") or ()
+                       if not part.get("thought"))
+
+    def _read_gemini_lines(self, response, live):
+        """Read a streamed Gemini answer, give ``live`` each finished line, and leave the whole answer in ``response`` as if
+        it had come at once. An answer that ends early is a lost connection."""
+        import transcription_core
+        if response.status_code != 200:
+            return
+        lines, whole = transcription_core.LiveLines(), {}
+        for raw in response.iter_lines():
+            if self._is_force_stop_requested():
+                return
+            if not raw.startswith(b"data:"):
+                continue
+            data = json.loads(raw[5:])
+            if data.get("error"):
+                raise ConnectionError(str((data["error"] or {}).get("message") or data["error"]))
+            if data.get("promptFeedback"):
+                whole["promptFeedback"] = data["promptFeedback"]
+            for candidate in (data.get("candidates") or [])[:1]:
+                whole["reason"] = candidate.get("finishReason") or whole.get("reason")
+                live(lines.feed(self._gemini_answer_text(candidate)))
+        if not whole.get("reason") and not whole.get("promptFeedback"):
+            raise ConnectionError("the answer ended early")
+        live(lines.feed("", last=True))
+        candidate = {"finishReason": whole.pop("reason", None), "content": {"parts": [{"text": lines.text}]}}
+        response._content = json.dumps({**whole, "candidates": [candidate]}).encode()
+
+    def _transcription_post(self, url, headers, timeout=None, read=None, **body):
         """POST one transcription request and return its JSON; retried after a 429, a server error or a lost
-        connection. ``body``: ``requests`` arguments (``json`` or ``data`` with ``files``)."""
+        connection. ``body``: ``requests`` arguments (``json`` or ``data`` with ``files``); ``read(response)`` reads a
+        streamed answer."""
         timeout = timeout or self._get_tts_timeout()
         max_retries = max(1, self._get_max_retries())
         for attempt in range(max_retries):
             last = attempt >= max_retries - 1
             response = None
             try:
-                response = self._audio_post(url, headers, timeout, "Transcription", **body)
+                response = self._audio_post(url, headers, timeout, "Transcription", read=read, **body)
                 if response.status_code in (200, 201):
                     data = response.json()
                     if isinstance(data, dict):
@@ -11988,9 +12044,9 @@ class UnifiedClient:
         """POST JSON for TTS with immediate client-side force-stop."""
         return self._audio_post(url, headers, timeout, "TTS", json=payload)
 
-    def _audio_post(self, url, headers, timeout, name, **body):
+    def _audio_post(self, url, headers, timeout, name, read=None, **body):
         """POST a speech / transcription request (``body``: json, or data and files) with immediate client-side
-        force-stop.
+        force-stop. ``read(response)`` reads a streamed answer in the helper thread.
 
         requests.post() can block inside socket I/O even after another thread
         closes a shared Session. For audio we run the blocking call in a daemon
@@ -12025,7 +12081,10 @@ class UnifiedClient:
 
         def _send():
             try:
-                result["response"] = session.post(url, headers=headers, timeout=timeout, **body)
+                response = session.post(url, headers=headers, timeout=timeout, **body, **({"stream": True} if read else {}))
+                if read:
+                    read(response)
+                result["response"] = response
             except Exception as exc:
                 result["exception"] = exc
             finally:
@@ -12040,7 +12099,8 @@ class UnifiedClient:
                 except Exception:
                     pass
 
-        sender = threading.Thread(target=_send, name=f"{threading.current_thread().name}-{name}HTTP", daemon=True)
+        sender = threading.Thread(target=contextvars.copy_context().run, args=(_send,),
+                                  name=f"{threading.current_thread().name}-{name}HTTP", daemon=True)
         sender.start()
 
         wait_started = time.time()

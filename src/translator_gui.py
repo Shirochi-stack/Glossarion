@@ -13614,12 +13614,20 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         """Google Login for search/gemini and authgem/: sign in to Google in Glossarion's own
         Chrome/Edge profile (search/gemini: optional, AI Mode's larger models; authgem/: required,
         the Gemini app runs with its cookies), or log out of it."""
-        from gemini_free import has_session
+        from gemini_free import has_session, logout_warning
+        waiting = getattr(self, '_search_gemini_login_cancel', None)
+        if waiting is not None:  # the sign-in is still open: the button cancels it
+            waiting.set()
+            self.search_gemini_login_btn.setEnabled(False)
+            self.search_gemini_login_btn.setText("⏳ Cancelling…")
+            return
         if has_session():
             self._update_search_gemini_login_status()
-            reply = QMessageBox.question(
+            warning = logout_warning()
+            reply = (QMessageBox.warning if warning else QMessageBox.question)(
                 self._auth_prompt_parent(), "Google Account (search/gemini, authgem/)",
-                "Currently signed in to Google for AI Mode and the Gemini app.\n\nDo you want to log out?",
+                (warning or "Currently signed in to Google for AI Mode and the Gemini app.")
+                + "\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply != QMessageBox.Yes:
@@ -13635,26 +13643,29 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     self._reset_authgem_web_session()
                     self._search_gemini_login_result = "🔓 Gemini Free: Logged out of Google"
                 except Exception as exc:
-                    self._search_gemini_login_result = f"🔓 Gemini Free: Logged out locally ({exc})"
+                    self._search_gemini_login_result = f"🔓 Gemini Free: Logged out of Google. {exc}"
                 QMetaObject.invokeMethod(self, "_search_gemini_login_finished", Qt.QueuedConnection)
 
             threading.Thread(target=logout_worker, daemon=True).start()
             return
 
-        self.search_gemini_login_btn.setEnabled(False)
-        self.search_gemini_login_btn.setText("⏳ Signing in…")
+        cancel = self._search_gemini_login_cancel = threading.Event()
+        self.search_gemini_login_btn.setText("⏳ Cancel sign-in")
+        self.search_gemini_login_btn.setToolTip("Waiting for you to sign in on the Google window. Click to cancel.")
         self._search_gemini_login_result = None
 
         def worker():
             try:
                 from gemini_free import login, reset_cancel
                 reset_cancel()
-                login(log_fn=lambda message: None)
+                login(log_fn=lambda message: None, cancel_check=cancel.is_set,
+                      on_wait=lambda message: self.append_log(f"⏳ {message}"))
                 self._reset_authgem_web_session()
                 self._search_gemini_login_result = ("✅ Gemini Free: Google session saved. search/gemini runs signed in "
                                                     "and authgem/ uses this account's Gemini app.")
             except Exception as exc:
-                self._search_gemini_login_result = f"❌ Gemini Free: {exc}"
+                self._search_gemini_login_result = ("🔐 Gemini Free: Google sign-in cancelled." if cancel.is_set()
+                                                    else f"❌ Gemini Free: {exc}")
             QMetaObject.invokeMethod(self, "_search_gemini_login_finished", Qt.QueuedConnection)
 
         self.append_log("🔐 Gemini Free: Opening Google's sign-in page in a Chrome/Edge window. Sign in there; "
@@ -13663,9 +13674,13 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     @Slot()
     def _search_gemini_login_finished(self):
+        signing_in, self._search_gemini_login_cancel = getattr(self, '_search_gemini_login_cancel', None), None
         self.search_gemini_login_btn.setEnabled(True)
         self._update_search_gemini_login_status()
         self.append_log(self._search_gemini_login_result or "Gemini Free: Google login finished.")
+        from gemini_free import has_session
+        if signing_in is not None and not has_session():
+            return  # no sign-in, no new models
         # the account decides which models there are: read the model menu again
         try:
             provider = 'authgem' if str(self.model_var).lower().startswith('authgem') else 'search-gemini'

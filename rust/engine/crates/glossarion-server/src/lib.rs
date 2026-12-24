@@ -48,7 +48,7 @@ use glossarion_providers::auth::{
 use glossarion_providers::manifest::AuthKind;
 use glossarion_providers::{
     authchatgpt_has_login, authds_has_session, authds_login, authds_logout, authgem_has_session,
-    authgem_login, authgem_logout, authgrok_begin_login, authgrok_has_login, authgrok_login_state,
+    authgem_login, authgem_logout, authgem_logout_warning, authgrok_begin_login, authgrok_has_login, authgrok_login_state,
     authgrok_logout, authgrok_refresh, authnan_begin_login, authnan_complete, authnan_has_login,
     authnan_logout, build_adapter, AdapterKind, ProviderManifest, ProviderRegistry,
 };
@@ -1234,7 +1234,14 @@ async fn get_auth_status(
     }
     let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     match manifest {
-        Some(manifest) => Json(auth_status_value(&manifest)).into_response(),
+        Some(manifest) => {
+            let mut status = auth_status_value(&manifest);
+            if status["kind"] == "gemini_web" && status["logged_in"] == true {
+                let warning = tokio::task::spawn_blocking(move || authgem_logout_warning(&manifest)).await;
+                status["logout_warning"] = json!(warning.ok().flatten());
+            }
+            Json(status).into_response()
+        }
         None => err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'")),
     }
 }

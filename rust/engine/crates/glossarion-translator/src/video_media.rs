@@ -650,6 +650,52 @@ pub fn cut_wav(path: &Path, part: &AudioPart, out: &Path) -> Result<()> {
     whole_file(out, |partial| Ok(std::fs::write(partial, glossarion_extras::tts::wav_from_pcm(&pcm, rate))?))
 }
 
+/// A long part goes to Whisper on this computer in pieces of this many seconds while its lines are shown live.
+const PIECE_SECONDS: (usize, usize) = (30, 60);
+/// Loudness is compared in frames of 1/50 second, this many (0.4 seconds) together.
+const FRAMES: usize = 50;
+const QUIET_FRAMES: usize = 20;
+
+/// `(first, last)` sample of each piece: cut at the quietest 0.4 seconds between its 30th and 60th second.
+pub fn quiet_pieces(samples: &[i16], rate: usize) -> Vec<(usize, usize)> {
+    let frame = rate / FRAMES;
+    let (mut start, mut pieces) = (0, Vec::new());
+    while samples.len() - start > PIECE_SECONDS.1 * rate {
+        let first = start + PIECE_SECONDS.0 * rate;
+        let levels: Vec<i64> = samples[first..start + PIECE_SECONDS.1 * rate]
+            .chunks_exact(frame)
+            .map(|f| f.iter().step_by(8).map(|s| i64::from(*s).abs()).sum())
+            .collect();
+        let (mut lowest, mut quiet) = (i64::MAX, 0);
+        for (number, window) in levels.windows(QUIET_FRAMES).enumerate() {
+            let level = window.iter().sum();
+            if level <= lowest {
+                (lowest, quiet) = (level, number);
+            }
+        }
+        let cut = first + (quiet + QUIET_FRAMES / 2) * frame;
+        pieces.push((start, cut));
+        start = cut;
+    }
+    pieces.push((start, samples.len()));
+    pieces
+}
+
+/// The extracted WAV as `(start, end, WAV file)` pieces ([`quiet_pieces`]); a short one is one piece.
+pub fn wav_pieces(path: &Path) -> Result<Vec<(f64, f64, Vec<u8>)>> {
+    let mut file = std::fs::File::open(path)?;
+    let (offset, length, rate) = wav_data(&mut file).with_context(|| name_of(path))?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut pcm = vec![0u8; (length / 2 * 2) as usize];
+    file.read_exact(&mut pcm)?;
+    let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let at = |sample: usize| sample as f64 / rate as f64;
+    Ok(quiet_pieces(&samples, rate as usize)
+        .into_iter()
+        .map(|(a, b)| (at(a), at(b), glossarion_extras::tts::wav_from_pcm(&pcm[a * 2..b * 2], rate)))
+        .collect())
+}
+
 // ---------------------------------------------------------------------------------------------
 // The copy with subtitles
 // ---------------------------------------------------------------------------------------------

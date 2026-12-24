@@ -64,6 +64,7 @@ export function DownloadConfirm() {
   return (
     <ConfirmModal
       open={question !== null}
+      centered
       title={question?.title ?? ""}
       message={question?.text ?? ""}
       confirmLabel="Download"

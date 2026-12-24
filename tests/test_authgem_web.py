@@ -342,6 +342,51 @@ def test_google_login_still_saves_when_the_gemini_app_stays_signed_out(monkeypat
     assert any("did not open signed in" in line for line in logs) and logs[-1].endswith("session saved.")
 
 
+def test_login_waits_for_another_program_and_logout_does_not(monkeypatch, tmp_path):
+    import cdp_browser
+    import gemini_free
+
+    marks, launches, told = [], [], []
+    monkeypatch.setattr(gemini_free, "profile_dir", lambda: tmp_path)
+    monkeypatch.setattr(gemini_free, "_mark_session", marks.append)
+    monkeypatch.setattr(gemini_free, "_browser_binary", lambda: "chrome")
+    monkeypatch.setattr(cdp_browser, "profile_in_use", lambda profile: True)
+    monkeypatch.setattr(cdp_browser, "profile_user", lambda profile: "python.exe (draw.py)")
+
+    class HandedOver:   # Chrome gives its page to the browser that holds the profile and ends
+        def __init__(self, *args, **kwargs):
+            launches.append(args)
+
+        def poll(self):
+            return 0
+
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: 0
+
+    monkeypatch.setattr(cdp_browser.subprocess, "Popen", HandedOver)
+    with pytest.raises(gemini_free.AIModeError) as error:
+        gemini_free.login(print, cancel_check=lambda: bool(told), on_wait=told.append)
+    assert error.value.kind == gemini_free.KIND_CANCELLED
+    assert len(told) == len(launches) == 1 and "python.exe (draw.py) is using" in told[0]
+    warning = gemini_free.logout_warning()
+    assert warning.startswith("python.exe (draw.py) is using") and "close that program first" in warning
+    monkeypatch.setattr(cdp_browser, "profile_user", lambda profile: "")
+    assert gemini_free.logout_warning().startswith("Another program is using")
+    with pytest.raises(gemini_free.AIModeError, match="removed at your next sign-in"):
+        gemini_free.logout()
+    assert marks == [False] and len(launches) == 1
+    monkeypatch.setattr(cdp_browser, "profile_in_use", lambda profile: False)
+    assert gemini_free.logout_warning() == ""
+    monkeypatch.setattr(cdp_browser, "profile_in_use", lambda profile: True)
+    # a request that waits for that program ends when the user logs out
+    signed_in = [True, True, False]
+    monkeypatch.setattr(gemini_free, "has_session", lambda: signed_in.pop(0) if len(signed_in) > 1 else signed_in[0])
+    with pytest.raises(gemini_free.AIModeError) as error:
+        with gemini_free.signed_in_tab("https://gemini.google.com/app"):
+            pass
+    assert error.value.kind == gemini_free.KIND_SIGN_IN
+
+
 def _closed_browser(monkeypatch, in_use):
     import contextlib
     import gemini_free

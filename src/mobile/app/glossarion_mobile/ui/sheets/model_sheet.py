@@ -1673,6 +1673,11 @@ class ModelSheet:
         service = google_signin.current()
         if service is None:
             return False
+        if getattr(service, "signing_in", False):   # chosen again while the sign-in is open: cancel it
+            service.cancel()
+            return False
+        if getattr(service, "desktop", False):
+            service.notify = self._say
         try:
             signed = await service.sign_in()
         except Exception as exc:
@@ -1689,6 +1694,8 @@ class ModelSheet:
         if service is None:
             return
         try:
+            if getattr(service, "desktop", False) and not await service.confirm_sign_out(self._page):
+                return
             await service.sign_out()
         except Exception as exc:
             self._say(f"Gemini sign-out: {exc}")

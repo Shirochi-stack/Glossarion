@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import koboldpull as kp  # noqa: E402
 import transcription_core as tc  # noqa: E402
+import video_media as vm  # noqa: E402
 
 CASES = json.loads((ROOT / "tests/fixtures/transcription_cases.json").read_text("utf-8"))
 
@@ -327,6 +329,7 @@ def test_only_the_chosen_side_of_the_pool_is_used(client, server, audio):
 def test_gemini_gets_the_whole_prompt_and_writes_timed_lines(client, audio, monkeypatch):
     from unified_api_client import UnifiedClient, UnifiedClientError
 
+    monkeypatch.setenv("ENABLE_STREAMING", "0")
     sent = []
     answer = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
         {"text": "thinking", "thought": True}, {"text": "[00:00.000 --> 00:02.500] Hello."}]}}]}
@@ -375,6 +378,100 @@ def test_koboldcpp_and_use_an_api_key_instead(client, server, audio, monkeypatch
     monkeypatch.setattr(kp, "ensure_ready", refuse)
     assert rows(client.transcribe_audio(audio)) == rows(client.transcribe_audio(audio)) == [[0, 1000, "API"]]
     assert len(asked) == 1
+
+
+# ---- lines in the log while a part is transcribed --------------------------------------------------------------
+
+def tone(path, seconds, quiet=()):
+    """A WAV that is loud except for 0.4 seconds from each second in ``quiet``."""
+    import array
+
+    samples = array.array("h", [8000, -8000] * (8000 * seconds))
+    for at in quiet:
+        first = round(at * 16000)
+        samples[first:first + 6400] = array.array("h", [0] * 6400)
+    with wave.open(str(path), "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(16000)
+        target.writeframes(samples.tobytes())
+    return str(path)
+
+
+def spoken(caplog):
+    found = [match.group(1) for record in caplog.records if (match := re.match(r"🎙️ (\[\d+:.*)", record.getMessage()))]
+    caplog.clear()
+    return found
+
+
+@pytest.mark.parametrize("case", CASES["pieces"], ids=lambda case: str(case["seconds"]))
+def test_pieces(case, tmp_path):
+    pieces = vm.wav_pieces(tone(tmp_path / "a.wav", case["seconds"], case["quiet"]))
+    assert [[start, end] for start, end, _wav in pieces] == case["pieces"]
+    for number, (start, end, sound) in enumerate(pieces):
+        (tmp_path / f"{number}.wav").write_bytes(sound)
+        assert vm.wav_seconds(str(tmp_path / f"{number}.wav")) == pytest.approx(end - start)
+
+
+@pytest.mark.parametrize("case", CASES["live"], ids=lambda case: str(case["shown"])[:30])
+def test_live_lines(case):
+    lines = tc.LiveLines()
+    shown = [rows(lines.feed(text, last=number == len(case["texts"]) - 1)) for number, text in enumerate(case["texts"])]
+    assert shown == case["shown"]
+
+
+def test_koboldcpp_gets_short_pieces_and_every_line_is_shown(client, server, tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("KOBOLDPULL_BASE_URL", server.url)
+    monkeypatch.setenv("ENABLE_STREAMING", "1")
+    monkeypatch.setenv("ALLOW_BATCH_STREAM_LOGS", "1")
+    tc.configure_key_pool({tc.KEYS: [], tc.TOGGLE: True}, "local")
+    path = tone(tmp_path / "part_002.wav", 100, [45])
+    server.answers = [(200, {"language": "ja", "segments": [{"start": 1, "end": 2, "text": "one"}]}),
+                      (200, {"segments": [{"start": 3, "end": 999, "text": "two"}]})]
+    found = client.transcribe_audio(path, start=3600)
+    assert rows(found) == [[1000, 2000, "one"], [48200, 100000, "two"]]
+    assert spoken(caplog) == ["[1:00:01] one", "[1:00:48] two"]
+    first, second = [body for _path, _headers, body in server.requests]
+    assert b'name="language"' not in first and b'name="language"\r\n\r\nja\r\n' in second   # one language for the part
+    # turned off for a batch run: the whole part at once, nothing shown
+    monkeypatch.setenv("ALLOW_BATCH_STREAM_LOGS", "0")
+    server.requests.clear()
+    client.transcribe_audio(path)
+    assert len(server.requests) == 1 and not spoken(caplog)
+
+
+def test_gemini_lines_are_shown_while_it_writes(client, audio, monkeypatch, caplog):
+    import requests
+    from unified_api_client import UnifiedClientError
+
+    def chunk(text, **more):
+        return b"data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": text}]}, **more}]}).encode()
+
+    whole = [chunk("[00:00.000 --> 00:02.500] Hel"), b"", chunk("lo.\n[00:03.000 --> 00:04.000] Two"),
+             chunk(" words\n", finishReason="STOP")]
+    answers, sent = [whole[:1], whole, whole[:-1] + [chunk("", finishReason="MAX_TOKENS")]], []
+
+    class Response:
+        status_code, headers, text = 200, {}, ""
+
+        def __init__(self, lines):
+            self.iter_lines = lambda: iter(lines)
+
+        def json(self):
+            return json.loads(self._content)
+
+    monkeypatch.setattr(requests.Session, "post",
+                        lambda self, url, **more: sent.append((url, more["stream"])) or Response(answers.pop(0)))
+    monkeypatch.setenv("ENABLE_STREAMING", "1")
+    monkeypatch.setenv("ALLOW_BATCH_STREAM_LOGS", "1")
+    tc.configure_key_pool({tc.KEYS: [{"api_key": "AIza-1", "model": "gemini-2.5-flash", "enabled": True}],
+                           tc.TOGGLE: True}, "api")
+    # the first answer breaks off: sent again
+    assert rows(client.transcribe_audio(audio, start=60)) == [[0, 2500, "Hello."], [3000, 4000, "Two words"]]
+    assert spoken(caplog) == ["[0:01:00] Hello.", "[0:01:03] Two words"]
+    assert len(sent) == 2 and sent[0][0].endswith(":streamGenerateContent?alt=sse") and sent[0][1]
+    with pytest.raises(UnifiedClientError, match="did not finish the transcription .MAX_TOKENS"):
+        client.transcribe_audio(audio)
 
 
 # ---- KoboldCpp ----------------------------------------------------------------------------------------------------
