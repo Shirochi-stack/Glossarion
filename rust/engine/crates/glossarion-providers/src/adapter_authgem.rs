@@ -17,16 +17,21 @@
 //!   app's placeholder links are handled as the app shows them.
 //! - When the app answers with another model than the one asked for, the log says so on the first
 //!   frame and the response reports the model that answered as `authgem/<name>`.
+//! - Pictures: prompt images are uploaded the way the app uploads them. A request that asks for a picture
+//!   (the image output mode, an image model name) returns the one the app drew as a data URL; the app
+//!   decides from the prompt whether it draws, and picks its image model, size and shape.
 //! - Errors carry the Python route's kinds ([`WebErrorKind`]): only `api_error` is retried.
 
 use crate::adapter::{
-    CompletionRequest, CompletionResponse, ModelEntry, ModelProvider, StreamCallback, StreamDelta,
+    CompletionRequest, CompletionResponse, ImageAttachment, ModelEntry, ModelProvider, StreamCallback,
+    StreamDelta,
 };
 use crate::auth::browser::{
     create_page_target, find_chromium, free_port, wait_for_cdp, BrowserProcess, CdpClient,
 };
 use crate::auth::token_store::{self, TokenFile};
 use crate::manifest::ProviderManifest;
+use crate::media_output;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -42,6 +47,11 @@ pub const GEMINI_WEB_APP_URL: &str = "https://gemini.google.com/app?hl=en";
 const GEMINI_WEB_STREAM_PATH: &str =
     "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
 const GEMINI_WEB_BATCH_PATH: &str = "/_/BardChatUi/data/batchexecute";
+const GEMINI_WEB_UPLOAD_URL: &str = "https://content-push.googleapis.com/upload";
+/// How long a drawn picture may take to load, tries, and characters read from the page at a time.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(60);
+const PICTURE_TRIES: usize = 3;
+const PICTURE_CHUNK: usize = 1_000_000;
 const GEMINI_WEB_MODEL_HEADER: &str = "x-goog-ext-525001261-jspb";
 /// batchexecute RPC ids the Gemini app uses: its model picker, and "delete this chat".
 const RPC_LIST_MODELS: &str = "otAQ7b";
@@ -532,6 +542,7 @@ pub fn build_prompt(req: &CompletionRequest) -> Result<String> {
         parts.push((role, content));
     }
     match parts.len() {
+        0 if !req.images.is_empty() => Ok(String::new()),
         0 => Err(web_error(
             WebErrorKind::Config,
             "AuthGem cannot send an empty prompt.",
@@ -574,6 +585,55 @@ fn collect_web_error_codes(value: &Value, out: &mut Vec<i64>) {
             }
         }
     }
+}
+
+/// A picture the Gemini app drew: the answer text holds this placeholder, slot 12 of the candidate the
+/// placeholder with the picture's own address.
+fn drawn_placeholder_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^https?://googleusercontent\.com/image_generation_content/[\w\-]+$").unwrap())
+}
+
+fn picture_url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^https://[\w\-]+\.googleusercontent\.com/\S+$").unwrap())
+}
+
+/// The picture's address in full size: `=s0` in place of the size it asks for (`=s1024-rj`).
+fn full_size_url(address: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let size = RE.get_or_init(|| Regex::new(r"=[swh]\d+[\w\-]*$").unwrap());
+    format!("{}=s0", size.replace(address, ""))
+}
+
+/// `(placeholder, address)` of each picture the app drew in an answer frame. The entry sits somewhere in the
+/// candidate's slot 12 (its place moves when the answer also has a card):
+/// `[[_, _, _, [_, _, name, address, ...]], [placeholder, ...], ...]`. Web pictures and the prompt's own
+/// pictures have no image_generation_content placeholder and are left out.
+fn drawn_pictures(inner: &Value) -> Vec<(String, String)> {
+    fn walk(value: &Value, out: &mut Vec<(String, String)>) {
+        let items: Vec<&Value> = match value {
+            Value::Object(map) => map.values().collect(),
+            Value::Array(items) => items.iter().collect(),
+            _ => return,
+        };
+        let link = value.pointer("/1/0").and_then(Value::as_str).map(str::trim);
+        let address = value.pointer("/0/3/3").and_then(Value::as_str);
+        if let (true, Some(link), Some(address)) = (value.is_array(), link, address) {
+            if drawn_placeholder_re().is_match(link) && picture_url_re().is_match(address) {
+                out.retain(|(known, _)| known != link);
+                out.push((link.to_string(), address.to_string()));
+            }
+        }
+        for item in items {
+            walk(item, out);
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(slot) = inner.pointer("/4/0/12") {
+        walk(slot, &mut out);
+    }
+    out
 }
 
 /// The thought summary of an answer frame (slot 37 of the candidate: `[[step, ...], ...]`), or "".
@@ -753,6 +813,8 @@ pub struct WebAnswer {
     /// The app marked the answer as failed (slot 31): its canned error reply ("I seem to be
     /// encountering an error...", in the prompt's language) or an answer it stopped part way.
     pub failed: bool,
+    /// Pictures the app drew: placeholder link and address ([`drawn_pictures`]).
+    pictures: Vec<(String, String)>,
     /// The model label asked for ("" = any, for Auto): another one answering is logged on its first frame.
     expect: String,
     swap_logged: bool,
@@ -775,6 +837,7 @@ impl WebAnswer {
             served_id: String::new(),
             codes: Vec::new(),
             failed: false,
+            pictures: Vec::new(),
             expect,
             swap_logged: false,
             pending: String::new(),
@@ -909,6 +972,13 @@ impl WebAnswer {
                     }
                 }
 
+                for (link, address) in drawn_pictures(&inner) {
+                    match self.pictures.iter_mut().find(|(known, _)| *known == link) {
+                        Some(known) => known.1 = address,
+                        None => self.pictures.push((link, address)),
+                    }
+                }
+
                 let Some(mut text) = inner
                     .pointer("/4/0/1/0")
                     .and_then(Value::as_str)
@@ -1006,7 +1076,15 @@ const JS_START_TMPL: &str = r#"(() => {
   const ctl = new AbortController();
   job.ctl = ctl;
   const spec = __SPEC__;
-  fetch(spec.url, {method: "POST", credentials: "include", headers: spec.headers, body: spec.body, signal: ctl.signal})
+  let body = spec.body;
+  if (spec.file) {
+    const bin = atob(spec.file.b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    body = new FormData();
+    body.append("file", new Blob([bytes], {type: spec.file.mime}), spec.file.name);
+  }
+  fetch(spec.url, {method: "POST", credentials: "include", headers: spec.headers, body, signal: ctl.signal})
     .then(async (r) => {
       job.status = r.status;
       const reader = r.body.getReader();
@@ -1035,6 +1113,25 @@ const JS_ABORT_TMPL: &str = r#"(() => {
   if (job && job.ctl) job.ctl.abort();
   return true;
 })()"#;
+
+// A picture is read from its own address (the Gemini page may not read another host's): the page opens it,
+// fetches it again there with its cookies, and the engine takes it as base64 in pieces.
+const JS_PICTURE_START: &str = r#"(() => { window.__agwPicture = {data: "", error: "", done: false};
+  const P = window.__agwPicture;
+  fetch(location.href, {credentials: "include"})
+    .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.blob(); })
+    .then((b) => { const f = new FileReader();
+      f.onload = () => { P.data = String(f.result); P.done = true; };
+      f.onerror = () => { P.error = "unreadable"; P.done = true; };
+      f.readAsDataURL(b); })
+    .catch((e) => { P.error = String((e && e.message) || e); P.done = true; });
+  return true; })()"#;
+
+const JS_PICTURE_STATE: &str = r#"(() => { const P = window.__agwPicture;
+  return JSON.stringify({host: location.hostname, ready: document.readyState, started: !!P,
+                         done: !!(P && P.done), error: P ? P.error : "", size: P ? P.data.length : 0}); })()"#;
+
+const JS_PICTURE_TAKE_TMPL: &str = r#"(() => window.__agwPicture.data.slice(__FROM__, __TO__))()"#;
 
 /// Whether another browser holds the profile (Chrome's lock: `SingletonLock` on Linux/macOS,
 /// `lockfile` on Windows).
@@ -1147,6 +1244,7 @@ struct GeminiWebPage {
     at: String,
     bl: String,
     sid: String,
+    push: String,
     reqid: u64,
 }
 
@@ -1214,6 +1312,7 @@ impl GeminiWebPage {
             at: field(&info, "at").to_string(),
             bl: field(&info, "bl").to_string(),
             sid: field(&info, "sid").to_string(),
+            push: field(&info, "push").to_string(),
             client,
             reqid: seed,
         })
@@ -1241,13 +1340,139 @@ impl GeminiWebPage {
         body: &str,
         headers: Value,
         timeout: Duration,
+        on_chunk: impl FnMut(&str),
+    ) -> Result<String> {
+        self.post_spec(json!({ "url": url, "body": body, "headers": headers }), timeout, on_chunk).await
+    }
+
+    /// Uploads one prompt image from the page; the file part of the app's request (Python `_upload_web_image`).
+    async fn upload_image(&mut self, image: &ImageAttachment, index: usize) -> Result<Value> {
+        let mime = image.mime.trim().to_ascii_lowercase();
+        let ext = match mime.as_str() {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => {
+                return Err(web_error(
+                    WebErrorKind::Config,
+                    "AuthGem can only send PNG, JPEG, WebP or GIF images.",
+                ))
+            }
+        };
+        let name = format!("image{index}.{ext}");
+        let push = if self.push.is_empty() { "feeds/mcudyrk2a4khkz" } else { self.push.as_str() };
+        let spec = json!({
+            "url": GEMINI_WEB_UPLOAD_URL,
+            "headers": { "Push-ID": push, "X-Tenant-Id": "bard-storage" },
+            "file": { "b64": image.data_b64, "mime": mime, "name": name },
+        });
+        let id = self.post_spec(spec, Duration::from_secs(120), |_| {}).await?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(api_error("Gemini app image upload returned no file id"));
+        }
+        Ok(json!([[id, 1], name]))
+    }
+
+    /// A drawn picture in full size as a data URL. The page leaves the Gemini app for it
+    /// ([`Self::return_to_app`] brings it back).
+    async fn read_picture(&mut self, address: &str) -> Result<String> {
+        self.client
+            .call("Page.navigate", json!({ "url": full_size_url(address) }))
+            .await?;
+        let deadline = Instant::now() + PICTURE_TIMEOUT;
+        let size = loop {
+            // an error: the navigation replaced the page's script context
+            let state = match self.client.evaluate(JS_PICTURE_STATE, 5_000).await {
+                Ok(v) => v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            };
+            let is = |key: &str| state.get(key).and_then(Value::as_bool) == Some(true);
+            if is("done") {
+                let error = field(&state, "error");
+                if !error.is_empty() {
+                    return Err(api_error(format!("the picture could not be read ({error})")));
+                }
+                break state.get("size").and_then(Value::as_u64).unwrap_or(0) as usize;
+            }
+            let host = field(&state, "host");
+            let on_picture = host == "googleusercontent.com" || host.ends_with(".googleusercontent.com");
+            if !is("started") && field(&state, "ready") == "complete" && on_picture {
+                self.client.evaluate(JS_PICTURE_START, 15_000).await?;
+            }
+            if Instant::now() > deadline {
+                return Err(api_error(format!(
+                    "the picture did not load within {}s",
+                    PICTURE_TIMEOUT.as_secs()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(GEMINI_WEB_POLL_MS)).await;
+        };
+        let mut data = String::with_capacity(size);
+        for start in (0..size).step_by(PICTURE_CHUNK) {
+            let take = JS_PICTURE_TAKE_TMPL
+                .replace("__FROM__", &start.to_string())
+                .replace("__TO__", &(start + PICTURE_CHUNK).to_string());
+            match self.client.evaluate(&take, 15_000).await? {
+                Value::String(piece) => data.push_str(&piece),
+                _ => return Err(api_error("the page lost the picture")),
+            }
+        }
+        if !data.starts_with("data:image/") || !data.contains(";base64,") {
+            return Err(api_error("the page sent no picture"));
+        }
+        Ok(data)
+    }
+
+    /// The drawn picture, tried [`PICTURE_TRIES`] times, so a slow download does not draw it again.
+    async fn fetch_picture(&mut self, address: &str, on_delta: &Option<StreamCallback>) -> Result<String> {
+        let mut attempt = 1;
+        loop {
+            match self.read_picture(address).await {
+                Ok(data) => return Ok(data),
+                Err(e) if attempt >= PICTURE_TRIES => {
+                    return Err(api_error(format!("The Gemini app drew a picture, but {e}.")))
+                }
+                Err(e) => emit_status(
+                    on_delta,
+                    format!("⚠️ AuthGem: {e}; trying the download again ({attempt}/{PICTURE_TRIES})"),
+                ),
+            }
+            attempt += 1;
+        }
+    }
+
+    /// Opens the Gemini app in the page again after a picture; false when it did not load.
+    async fn return_to_app(&mut self) -> bool {
+        if self
+            .client
+            .call("Page.navigate", json!({ "url": GEMINI_WEB_APP_URL }))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + GEMINI_WEB_LOAD_TIMEOUT;
+        while Instant::now() < deadline {
+            let info = page_tokens(&mut self.client, 5_000).await.unwrap_or(Value::Null);
+            if field(&info, "host") == GEMINI_WEB_HOST && !field(&info, "at").is_empty() {
+                self.at = field(&info, "at").to_string();
+                self.bl = field(&info, "bl").to_string();
+                self.sid = field(&info, "sid").to_string();
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(GEMINI_WEB_POLL_MS)).await;
+        }
+        false
+    }
+
+    async fn post_spec(
+        &mut self,
+        spec: Value,
+        timeout: Duration,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<String> {
-        let spec = json!({
-            "url": url,
-            "body": body,
-            "headers": headers,
-        });
         let start_js = JS_START_TMPL.replace("__SPEC__", &spec.to_string());
         let job_id_val = self.client.evaluate(&start_js, 15_000).await?;
         let job_id = match job_id_val {
@@ -1532,6 +1757,15 @@ pub struct AuthGemAdapter {
     pub manifest: ProviderManifest,
 }
 
+/// The app's model for the request. An image model name the app does not list is Auto for a picture: the app
+/// picks its image model itself.
+fn resolve_request_model(models: &[WebModel], requested: &str, picture: bool) -> Result<WebModel> {
+    match resolve_web_model(models, requested) {
+        Err(_) if picture && media_output::is_image_gen_model(requested) => resolve_web_model(models, DEFAULT_WEB_MODEL),
+        other => other,
+    }
+}
+
 impl AuthGemAdapter {
     /// One authgem/ request on gemini.google.com (Python `send_chat_completion_web`).
     async fn complete_inner(
@@ -1552,13 +1786,26 @@ impl AuthGemAdapter {
             format!("🔐 AuthGem: Sending request via the Gemini app (model={actual_model})"),
         );
         let prompt = build_prompt(&req)?;
+        let picture = media_output::wants_image_reply(&req, &actual_model);
         let timeout = Duration::from_secs(req.read_timeout_secs.unwrap_or(300));
         let started = Instant::now();
 
         let _guard = authgem_browser_lock().lock().await;
         let mut page = GeminiWebPage::open(&self.manifest).await?;
         let models = page.load_models().await?;
-        let model = resolve_web_model(&models, &actual_model)?;
+        let model = resolve_request_model(&models, &actual_model, picture)?;
+        if picture {
+            emit_status(
+                &on_delta,
+                "🎨 AuthGem: picture requested; the Gemini app picks its image model, size and shape".into(),
+            );
+            if model.name == DEFAULT_WEB_MODEL && web_model_name(&actual_model) != DEFAULT_WEB_MODEL {
+                emit_status(
+                    &on_delta,
+                    format!("🎨 AuthGem: '{actual_model}' is not in the Gemini app's model list; sent as Auto"),
+                );
+            }
+        }
         let thinking = web_thinking_level(&req);
         let note = crate::adapter::sent_thinking(&self.manifest, &req).note;
         let level = format!("{}{}{note}", thinking[..1].to_ascii_uppercase(), &thinking[1..]);
@@ -1577,8 +1824,13 @@ impl AuthGemAdapter {
             );
         }
 
+        let mut files = Vec::with_capacity(req.images.len());
+        for (i, image) in req.images.iter().enumerate() {
+            files.push(page.upload_image(image, i + 1).await?);
+        }
+        let files = if files.is_empty() { Value::Null } else { Value::Array(files) };
         let mut inner: Vec<Value> = vec![
-            json!([prompt, 0, Value::Null, Value::Null, Value::Null, Value::Null, 0]),
+            json!([prompt, 0, Value::Null, files, Value::Null, Value::Null, 0]),
             json!(["en"]),
             json!(["", "", "", Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, ""]),
         ];
@@ -1625,9 +1877,21 @@ impl AuthGemAdapter {
         answer.close();
         // the chat goes from the account's history, also when the request failed part way
         let chat_id = answer.chat_id.clone();
-        page.delete_chat(&chat_id).await;
+        let mut drawn = None;
+        let mut on_app = true;
+        if picture && post_res.is_ok() && !answer.failed {
+            // one request, one picture
+            if let Some((_, address)) = answer.pictures.first().cloned() {
+                on_app = false;
+                drawn = Some(page.fetch_picture(&address, &on_delta).await);
+            }
+        }
+        if on_app || page.return_to_app().await {
+            page.delete_chat(&chat_id).await;
+        }
         post_res?;
         drop(page);
+        let drawn = drawn.transpose()?;
 
         let elapsed = started.elapsed().as_secs_f64();
         // The Gemini app may answer with another model than the one asked for: report the one that
@@ -1639,13 +1903,32 @@ impl AuthGemAdapter {
             answer.served.clone()
         };
         let mut resp = answer.finalize(&model.label)?;
-        emit_status(
-            &on_delta,
-            format!(
-                "📡 AuthGem: {served_label} answered in {elapsed:.1}s ({} chars)",
-                resp.text.chars().count()
-            ),
-        );
+        if let Some(data) = drawn {
+            let (head, body) = data.split_once(";base64,").unwrap_or(("", ""));
+            emit_status(
+                &on_delta,
+                format!(
+                    "🖼️ AuthGem: picture received ({}, {} KB) in {elapsed:.1}s",
+                    head.trim_start_matches("data:"),
+                    body.len() / 4 * 3 / 1024
+                ),
+            );
+            resp.text = data;
+        } else {
+            if picture {
+                emit_status(
+                    &on_delta,
+                    "⚠️ AuthGem: this request asked for a picture, but the Gemini app answered in text".into(),
+                );
+            }
+            emit_status(
+                &on_delta,
+                format!(
+                    "📡 AuthGem: {served_label} answered in {elapsed:.1}s ({} chars)",
+                    resp.text.chars().count()
+                ),
+            );
+        }
         if !served.is_empty() && served != format!("authgem/{}", model.name) {
             resp.model = served;
         }
@@ -2088,6 +2371,72 @@ mod tests {
             clean_answer_text("A[cite_start] B [cite: 1, 2][cite_end]"),
             "A B "
         );
+    }
+
+    /// Answer frame of a drawn picture as the Gemini app sent it on 2026-12-24 (made-up address);
+    /// `carded`: the later frames, where the entry sits under a map key.
+    fn picture_frame(address: &str, carded: bool) -> String {
+        let link = "http://googleusercontent.com/image_generation_content/0_1177";
+        let entry = json!([[null, null, null, [null, 1, "watermarked_img_1.png", address]], [link, 0]]);
+        let mut slot = vec![Value::Null; 8];
+        if carded {
+            slot[0] = json!({ "8": [[entry]] });
+        } else {
+            slot[7] = json!([[entry]]);
+        }
+        let mut cand = vec![Value::Null; 13];
+        cand[0] = json!("rc_1");
+        cand[1] = json!([format!("\n\n{link}")]);
+        cand[12] = Value::Array(slot);
+        answer_frame(&json!([null, ["c_1", "r_1"], null, null, [cand]]))
+    }
+
+    #[test]
+    fn a_drawn_picture_is_read_from_the_answer() {
+        let mut answer = WebAnswer::new(String::new(), None, None);
+        let first = "https://lh3.googleusercontent.com/gg-dl/AAA";
+        let last = "https://lh3.googleusercontent.com/gg-dl/BBB=s1024-rj";
+        answer.feed(&recorded_response(&[picture_frame(first, false), picture_frame(last, true)]));
+        answer.close();
+        assert_eq!(answer.pictures.len(), 1);
+        assert_eq!(answer.pictures[0].1, last);
+        assert_eq!(full_size_url(last), "https://lh3.googleusercontent.com/gg-dl/BBB=s0");
+        assert_eq!(full_size_url(first), "https://lh3.googleusercontent.com/gg-dl/AAA=s0");
+        assert_eq!(answer.finalize("Auto").unwrap().text, ""); // the placeholder is no text
+        // a picture somewhere else than Google's picture host is not opened
+        let mut other = WebAnswer::new(String::new(), None, None);
+        other.feed(&recorded_response(&[picture_frame("https://example.com/a.png", false)]));
+        other.close();
+        assert!(other.pictures.is_empty());
+    }
+
+    #[test]
+    fn picture_requests_follow_the_output_mode_and_the_model_name() {
+        let ask = |model: &str, settings: &[(&str, &str)]| {
+            let req = CompletionRequest {
+                provider_settings: settings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ..Default::default()
+            };
+            media_output::wants_image_reply(&req, model)
+        };
+        assert!(!ask("auto", &[]));
+        assert!(ask("auto", &[("image_output_mode", "1")]));
+        assert!(ask("gemini-nano-banana-3", &[]));
+        assert!(!ask("auto", &[("image_output_mode", "1"), ("force_vision", "1")]));
+        assert!(!ask("gemini-nano-banana-3", &[("force_vision", "1")]));
+        let models = known_web_models();
+        assert_eq!(resolve_request_model(&models, "gemini-nano-banana-3", true).unwrap().name, "auto");
+        assert!(resolve_request_model(&models, "gemini-nano-banana-3", false).is_err());
+        assert!(resolve_request_model(&models, "gemini-9-xenon", true).is_err());
+        assert_eq!(resolve_request_model(&models, "gemini-4-neon", true).unwrap().name, "gemini-4-neon");
+    }
+
+    #[test]
+    fn a_prompt_may_be_only_a_picture() {
+        let image = ImageAttachment { mime: "image/png".into(), data_b64: "AAAA".into() };
+        let req = CompletionRequest { images: vec![image], ..Default::default() };
+        assert_eq!(build_prompt(&req).unwrap(), "");
+        assert!(build_prompt(&CompletionRequest::default()).is_err());
     }
 
     #[test]

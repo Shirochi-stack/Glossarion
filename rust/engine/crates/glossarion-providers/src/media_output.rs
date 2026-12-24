@@ -7,7 +7,10 @@
 //! `ENABLE_VIDEO_OUTPUT_MODE`), `nanogpt_video_duration` (`60s`), `nanogpt_video_resolution`
 //! (`720p`) and `media_output_dir` (PySide6's `OUTPUT_DIRECTORY`).
 
-use crate::adapter::{CompletionRequest, CompletionResponse, StreamCallback, StreamDelta};
+use crate::adapter::{
+    build_adapter, ChatMessage, CompletionRequest, CompletionResponse, ImageAttachment, StreamCallback, StreamDelta,
+};
+use crate::manifest::ProviderManifest;
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use reqwest::Client;
@@ -98,6 +101,50 @@ pub fn requested_media(req: &CompletionRequest, model: &str) -> Option<MediaKind
         Some(MediaKind::Image)
     } else {
         None
+    }
+}
+
+/// Whether a sign-in chat route that can return a picture (authgem/, authgpt/) is asked for one: the image
+/// output mode or an image model name, never in a vision scan or a text step (PySide6
+/// `_route_wants_image_output`).
+pub fn wants_image_reply(req: &CompletionRequest, model: &str) -> bool {
+    !flag(req, "force_vision") && requested_media(req, model) == Some(MediaKind::Image)
+}
+
+/// One picture from a sign-in chat route (authgem/, authgpt/), an edit when `images` are attached: its bytes.
+/// `thinking`: the request's effort and budget. `aspect`: the ratio wanted ("" = any), for the routes that take one.
+pub async fn chat_route_picture(
+    manifest: &ProviderManifest,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    images: Vec<ImageAttachment>,
+    aspect: &str,
+    thinking: (Option<String>, Option<u32>),
+) -> Result<Vec<u8>> {
+    let req = CompletionRequest {
+        model: model.to_string(),
+        system_prompt: system.to_string(),
+        messages: vec![ChatMessage { role: "user".into(), content: prompt.to_string() }],
+        images,
+        reasoning_effort: thinking.0,
+        thinking_budget: thinking.1,
+        read_timeout_secs: Some(600),
+        provider_settings: [("image_output_mode", "1"), ("image_output_aspect_ratio", aspect)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let reply = build_adapter(manifest.clone()).complete(req).await?;
+    match reply.text.strip_prefix("data:image/").and_then(|rest| rest.split_once(";base64,")) {
+        Some((_, data)) => base64::engine::general_purpose::STANDARD
+            .decode(data.trim())
+            .map_err(|e| anyhow!("the picture could not be decoded: {e}")),
+        None => bail!(
+            "{model} answered in text instead of a picture: {}",
+            reply.text.chars().take(200).collect::<String>()
+        ),
     }
 }
 
@@ -656,7 +703,6 @@ pub fn generated_media_path(text: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::{ChatMessage, ImageAttachment};
 
     fn req(settings: &[(&str, &str)]) -> CompletionRequest {
         CompletionRequest {

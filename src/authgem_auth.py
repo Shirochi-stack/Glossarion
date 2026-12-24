@@ -1451,6 +1451,17 @@ _PLACEHOLDER_LINK = r"https?://googleusercontent\.com/[\w\-/]+"
 _PLACEHOLDER_LINE_RE = re.compile(rf"\n*^[ \t]*{_PLACEHOLDER_LINK}[ \t]*$", re.MULTILINE)
 _PLACEHOLDER_LINK_RE = re.compile(_PLACEHOLDER_LINK)
 _CARD_CONTENT_RE = re.compile(r"\s*https?://googleusercontent\.com/card_content/\d+\s*")
+#: A picture the Gemini app drew: the answer text holds this placeholder, the candidate's slot 12 the
+#: placeholder with the picture's own address (``_web_drawn_pictures``).
+_DRAWN_PLACEHOLDER_RE = re.compile(r"https?://googleusercontent\.com/image_generation_content/[\w\-]+")
+_PICTURE_HOST = "googleusercontent.com"
+_PICTURE_URL_RE = re.compile(r"https://[\w\-]+\.googleusercontent\.com/\S+")
+#: The size the picture address asks for (``=s1024-rj``); ``=s0`` is the full size.
+_PICTURE_SIZE_RE = re.compile(r"=[swh]\d+[\w\-]*$")
+#: Seconds a drawn picture may take to load, tries, and characters read from the page at a time.
+_PICTURE_TIMEOUT = 60.0
+_PICTURE_TRIES = 3
+_PICTURE_CHUNK = 1_000_000
 
 
 def _strip_placeholder_links(text: str) -> str:
@@ -1635,13 +1646,34 @@ _JS_TOKENS = r"""(() => { const w = window.WIZ_global_data || {};
                          host: location.hostname, ready: document.readyState}); })()"""
 
 
+# A picture is read from its own address (the Gemini page may not read another host's): the page opens it,
+# fetches it again there with its cookies, and Python takes it as base64 in pieces.
+_JS_PICTURE_START = r"""(() => { window.__agwPicture = {data: "", error: "", done: false};
+  const P = window.__agwPicture;
+  fetch(location.href, {credentials: "include"})
+    .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.blob(); })
+    .then((b) => { const f = new FileReader();
+      f.onload = () => { P.data = String(f.result); P.done = true; };
+      f.onerror = () => { P.error = "unreadable"; P.done = true; };
+      f.readAsDataURL(b); })
+    .catch((e) => { P.error = String((e && e.message) || e); P.done = true; });
+  return true; })()"""
+
+_JS_PICTURE_STATE = r"""(() => { const P = window.__agwPicture;
+  return JSON.stringify({host: location.hostname, ready: document.readyState, started: !!P,
+                         done: !!(P && P.done), error: P ? P.error : "", size: P ? P.data.length : 0}); })()"""
+
+_JS_PICTURE_TAKE = r"""(() => JSON.stringify({d: window.__agwPicture.data.slice(__FROM__, __TO__)}))()"""
+
+
 class _WebPage:
     """A signed-in gemini.google.com page: ``run_js(expression)`` returns the expression's value,
-    ``wait(ms)`` lets it run (cancellable)."""
+    ``wait(ms)`` lets it run (cancellable), ``open_url(url)`` opens another address in it."""
 
-    def __init__(self, run_js, wait) -> None:
+    def __init__(self, run_js, wait, open_url=None) -> None:
         self._run_js = run_js
         self.wait = wait
+        self.open_url = open_url
         self.at = self.bl = self.sid = self.push_id = ""
         self._reqid = secrets.randbelow(90000) + 10000
 
@@ -1737,7 +1769,7 @@ def _open_web_page(cancel_check=None):
         try:
             page.load(GEMINI_WEB_APP_URL)
             browser_driver.wait_until_loaded(page, _GEMINI_WEB_LOAD_TIMEOUT)
-            web = _WebPage(page.run_js, page.wait)
+            web = _WebPage(page.run_js, page.wait, page.load)
             web.load_tokens()
             yield web
         finally:
@@ -1754,7 +1786,7 @@ def _open_web_page(cancel_check=None):
 
     try:
         with gemini_free.signed_in_tab(GEMINI_WEB_APP_URL, cancel_check=cancel_check) as tab:
-            web = _WebPage(tab.evaluate, wait)
+            web = _WebPage(tab.evaluate, wait, lambda url: tab.call("Page.navigate", {"url": url}))
             try:
                 web.load_tokens()
             except GeminiWebError as exc:
@@ -1900,6 +1932,104 @@ def _upload_web_image(page: _WebPage, image: Dict[str, Any], timeout: float) -> 
     if not file_id:
         raise RuntimeError("Gemini app image upload returned no file id")
     return [[file_id, 1], image["name"]]
+
+
+def _web_drawn_pictures(inner: Any) -> Dict[str, str]:
+    """placeholder link -> picture address for each picture the Gemini app drew in an answer frame.
+
+    The entry sits somewhere in the candidate's slot 12 (its place moves when the answer also has a card):
+    ``[[_, _, _, [_, _, name, address, ...]], [placeholder, ...], ...]``. Web pictures and the prompt's own
+    pictures have no image_generation_content placeholder and are left out."""
+    found: Dict[str, str] = {}
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            value = list(value.values())
+        if not isinstance(value, list):
+            return
+        try:
+            link, address = value[1][0], value[0][3][3]
+        except (IndexError, TypeError, KeyError):
+            link = address = None
+        if (isinstance(link, str) and isinstance(address, str) and _DRAWN_PLACEHOLDER_RE.fullmatch(link.strip())
+                and _PICTURE_URL_RE.fullmatch(address)):
+            found[link.strip()] = address
+        for item in value:
+            walk(item)
+
+    try:
+        walk(inner[4][0][12])
+    except (IndexError, TypeError, KeyError):
+        pass
+    return found
+
+
+def _read_web_picture(page: _WebPage, address: str) -> Dict[str, Any]:
+    """``{"mime", "data"}`` of a drawn picture in full size. The page leaves the Gemini app for it
+    (``_return_to_app`` brings it back)."""
+    page.open_url(_PICTURE_SIZE_RE.sub("", address) + "=s0")
+    deadline = time.monotonic() + _PICTURE_TIMEOUT
+    size = 0
+    while True:
+        if is_cancelled():
+            raise RuntimeError("AuthGem: stream cancelled by user")
+        try:
+            state = page.js(_JS_PICTURE_STATE)
+        except RuntimeError as exc:
+            if is_cancelled():
+                raise
+            logger.debug("AuthGem: picture page not ready: %s", exc)
+            state = None  # the navigation replaced the page's script context
+        state = state if isinstance(state, dict) else {}
+        host = str(state.get("host") or "")
+        if state.get("done"):
+            if state.get("error"):
+                raise RuntimeError(f"the picture could not be read ({state['error']})")
+            size = int(state.get("size") or 0)
+            break
+        if (not state.get("started") and state.get("ready") == "complete"
+                and (host == _PICTURE_HOST or host.endswith("." + _PICTURE_HOST))):
+            page.js(_JS_PICTURE_START)
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"the picture did not load within {_PICTURE_TIMEOUT:.0f}s")
+        page.wait(int(_GEMINI_WEB_POLL * 1000))
+    parts = []
+    for start in range(0, size, _PICTURE_CHUNK):
+        script = _JS_PICTURE_TAKE.replace("__FROM__", str(start)).replace("__TO__", str(start + _PICTURE_CHUNK))
+        piece = page.js(script)
+        if not isinstance(piece, dict):
+            raise RuntimeError("the page lost the picture")
+        parts.append(str(piece.get("d") or ""))
+    head, _, body = "".join(parts).partition(",")
+    mime = re.match(r"data:(image/[\w.+\-]+)", head)
+    if not mime or not body:
+        raise RuntimeError("the page sent no picture")
+    return {"mime": mime.group(1), "data": base64.b64decode(body)}
+
+
+def _fetch_web_picture(page: _WebPage, address: str, _log) -> Dict[str, Any]:
+    """The drawn picture, tried ``_PICTURE_TRIES`` times, so a slow download does not draw it again."""
+    for attempt in range(1, _PICTURE_TRIES + 1):
+        try:
+            return _read_web_picture(page, address)
+        except Exception as exc:
+            if is_cancelled():
+                raise RuntimeError("AuthGem: stream cancelled by user") from exc
+            if attempt == _PICTURE_TRIES:
+                raise RuntimeError(f"The Gemini app drew a picture, but {exc}.") from exc
+            _log(f"⚠️ AuthGem: {exc}; trying the download again ({attempt}/{_PICTURE_TRIES})")
+    raise RuntimeError("The Gemini app drew a picture, but it could not be downloaded.")
+
+
+def _return_to_app(page: _WebPage) -> bool:
+    """Opens the Gemini app in the page again after a picture; False when it did not load."""
+    try:
+        page.open_url(GEMINI_WEB_APP_URL)
+        page.load_tokens()
+        return True
+    except Exception as exc:
+        logger.debug("AuthGem: the Gemini app did not load again: %s", exc)
+        return False
 
 
 class _WebStreamLog:
@@ -2050,6 +2180,8 @@ class _WebAnswer:
         #: The app marked the answer as failed (slot 31 of the answer frame): its canned error reply ("I seem
         #: to be encountering an error...", in the prompt's language) or an answer it stopped part way.
         self.failed = False
+        #: Pictures the app drew: placeholder link -> address (``_web_drawn_pictures``).
+        self.pictures: Dict[str, str] = {}
 
     def feed(self, chunk: str) -> None:
         *lines, self._pending = (self._pending + chunk).split("\n")
@@ -2115,6 +2247,7 @@ class _WebAnswer:
                     self._status(inner[2])
                 if self.stream_log is not None:
                     self.stream_log.summary(_web_thoughts(inner))
+                self.pictures.update(_web_drawn_pictures(inner))
                 try:
                     text = inner[4][0][1][0]
                 except (IndexError, TypeError):
@@ -2188,8 +2321,13 @@ def send_chat_completion_web(
     log_fn=None,
     connect_timeout: Optional[float] = None,
     on_served_model=None,
+    image_output: bool = False,
 ) -> Dict:
     """One authgem/ request on gemini.google.com; ``{content, finish_reason, usage, model, served_model}``.
+
+    ``image_output``: the caller wants a picture. The Gemini app decides from the prompt whether it draws and
+    picks its own image model (Nano Banana), size and shape; the pictures it drew come back as ``images``
+    (``[{"mime", "data"}]``, as on the other AuthGem routes). An answer without a picture stays text.
 
     The chat messages become one prompt (``authds_auth.build_prompt``: a ``[role]`` header per
     message when there are several); prompt images are uploaded the way the Gemini app uploads
@@ -2212,6 +2350,13 @@ def send_chat_completion_web(
     served_model = {"model": ""}
     with _open_web_page(cancel_check=is_cancelled) as page:
         models = _web_models(page)
+        if image_output:
+            _log("🎨 AuthGem: picture requested; the Gemini app picks its image model, size and shape")
+        wanted = web_model_name(model)
+        if (image_output and wanted not in models and wanted not in GEMINI_WEB_KNOWN_MODELS
+                and ("image" in wanted or "nano-banana" in wanted)):
+            _log(f"🎨 AuthGem: '{model}' is not in the Gemini app's model list; sent as Auto")
+            model = DEFAULT_WEB_MODEL
         name, model_id, label = _resolve_web_model(models, model)
         thinking = web_thinking_level()
         level_text = f"{thinking.capitalize()}{_thinking_level_note(thinking)}"
@@ -2228,7 +2373,16 @@ def send_chat_completion_web(
 
         answer = _web_generate(page, prompt, images, model_id, timeout, _log, thinking,
                                expect="" if name == DEFAULT_WEB_MODEL else label, on_served=_served)
-        _delete_web_chat(page, answer.chat_id)
+        pictures: List[Dict[str, Any]] = []
+        on_app = True
+        try:
+            if image_output and answer.pictures and not answer.failed:
+                on_app = False
+                # one request, one picture (the callers keep the first, as on the other routes)
+                pictures = [_fetch_web_picture(page, next(iter(answer.pictures.values())), _log)]
+        finally:
+            if on_app or (not is_cancelled() and _return_to_app(page)):
+                _delete_web_chat(page, answer.chat_id)
     elapsed = time.time() - started
     if not answer.text:
         if set(answer.codes) & _GEMINI_WEB_LIMIT_CODES:
@@ -2250,9 +2404,17 @@ def send_chat_completion_web(
     if restarted:
         _log(f"✂️ AuthGem: {served or label} started its answer over part way; kept only the last, "
              f"complete answer")
+    result = {"content": content, "finish_reason": "stop", "usage": None, "model": served or label,
+              "served_model": served_model["model"]}
+    if pictures:
+        result["images"] = pictures
+        _log(f"🖼️ AuthGem: picture received ({pictures[0]['mime']}, {len(pictures[0]['data']) // 1024} KB) "
+             f"in {elapsed:.1f}s")
+        return result
+    if image_output:
+        _log("⚠️ AuthGem: this request asked for a picture, but the Gemini app answered in text")
     _log(f"📡 AuthGem: {served or label} answered in {elapsed:.1f}s ({len(content)} chars)")
-    return {"content": content, "finish_reason": "stop", "usage": None, "model": served or label,
-            "served_model": served_model["model"]}
+    return result
 
 
 def _close_web_streams() -> None:
