@@ -1,7 +1,9 @@
 """authgem/ on the Gemini app (gemini.google.com), sent from inside a signed-in page.
 
 Response frames below are trimmed copies of what gemini.google.com sent on 2026-11-23."""
+import base64
 import json
+import re
 from contextlib import contextmanager
 
 import pytest
@@ -698,12 +700,151 @@ def test_errors_a_retry_cannot_fix_stop_at_once(monkeypatch, tmp_path, kind):
     assert caught.value.error_type == kind and len(calls) == 1
 
 
-def test_image_output_is_refused_on_the_text_route(monkeypatch, tmp_path):
-    client = make_client(monkeypatch, tmp_path, "authgem/gemini-4-hydrogen")
-    monkeypatch.setattr(client, "_authgem_image_output", lambda model: {"size": "1K", "aspect_ratio": "auto"})
-    with pytest.raises(api.UnifiedClientError) as caught:
-        client._send_authgem([{"role": "user", "content": "x"}], None, None, None)
-    assert caught.value.error_type == "config_error"
+def _image_client(monkeypatch, tmp_path, model="authgem/auto", context=""):
+    client = make_client(monkeypatch, tmp_path, model)
+    monkeypatch.setattr(api, "current_key_context", lambda: context)
+    monkeypatch.setattr(client, "_save_web_chat_image", lambda image, name: "C:/out/picture.png")
+    sent = {}
+
+    def send(**kw):
+        sent.update(kw)
+        reply = {"content": "", "finish_reason": "stop", "usage": None}
+        if kw["image_output"]:
+            reply["images"] = [{"mime": "image/png", "data": b"\x89PNG"}]
+        else:
+            reply["content"] = "text"
+        return reply
+
+    monkeypatch.setattr(api, "_authgem_send_web", send)
+    return client, sent
+
+
+def test_an_image_request_returns_the_picture(monkeypatch, tmp_path):
+    client, sent = _image_client(monkeypatch, tmp_path)
+    monkeypatch.setenv("ENABLE_IMAGE_OUTPUT_MODE", "1")
+    response = client._send_authgem([{"role": "user", "content": "draw"}], None, None, None)
+    assert sent["image_output"] is True and response.content == "[GENERATED_IMAGE:C:/out/picture.png]"
+
+
+def test_text_requests_and_text_steps_of_an_image_run_stay_text(monkeypatch, tmp_path):
+    client, sent = _image_client(monkeypatch, tmp_path)
+    assert client._send_authgem([{"role": "user", "content": "x"}], None, None, None).content == "text"
+    assert sent["image_output"] is False
+    client, sent = _image_client(monkeypatch, tmp_path, context="glossary")
+    monkeypatch.setenv("ENABLE_IMAGE_OUTPUT_MODE", "1")
+    assert client._send_authgem([{"role": "user", "content": "x"}], None, None, None).content == "text"
+    assert sent["image_output"] is False
+
+
+# ---------------------------------------------------------------- pictures the app draws
+
+DRAWN = "http://googleusercontent.com/image_generation_content/0_1177"
+
+
+def picture_frame(address, carded=False, text=None):
+    """An answer with a drawn picture (sent 2026-12-24, made-up address); ``carded``: a later frame's place."""
+    entry = [[None, None, None, [None, 1, "watermarked_img_1.png", address]], [DRAWN, 0]]
+    slot = [{"8": [[entry]]}] if carded else [None] * 7 + [[[entry]]]
+    candidate = ["rc_1", [text if text is not None else "\n\n" + DRAWN]] + [None] * 10 + [slot]
+    inner = [None, ["c_1", "r_1"], None, None, [candidate]]
+    return json.dumps([["wrb.fr", None, json.dumps(inner, separators=COMPACT)]], separators=COMPACT)
+
+
+class PicturePage:
+    """The page while a picture's address is open: ``data`` is what it reads, ``fails`` failed reads first."""
+    at = push_id = "x"
+
+    def __init__(self, data=b"\x89PNG-picture", fails=0):
+        self.url = "data:image/png;base64," + base64.b64encode(data).decode()
+        self.opened, self.fails, self.started, self.back = [], fails, False, 0
+
+    def open_url(self, url):
+        self.opened.append(url)
+        self.started = False
+
+    def load_tokens(self):
+        self.back += 1
+
+    def wait(self, ms):
+        pass
+
+    def js(self, script):
+        if script == auth._JS_PICTURE_START:
+            self.started = True
+            return True
+        if script == auth._JS_PICTURE_STATE:
+            error = ""
+            if self.started and self.fails:
+                self.fails -= 1
+                error = "HTTP 503"
+            return {"host": "lh3.googleusercontent.com", "ready": "complete", "started": self.started,
+                    "done": self.started, "error": error, "size": len(self.url)}
+        start, stop = re.search(r"slice\((\d+), (\d+)\)", script).groups()
+        return {"d": self.url[int(start):int(stop)]}
+
+
+@pytest.fixture
+def picture_app(monkeypatch, fake_app):
+    page = PicturePage()
+
+    @contextmanager
+    def open_page(cancel_check=None):
+        yield page
+
+    monkeypatch.setattr(auth, "_open_web_page", open_page)
+    monkeypatch.setattr(auth, "_PICTURE_CHUNK", 7)  # read in pieces
+    fake_app["page"] = page
+    return fake_app
+
+
+ASK = [{"role": "user", "content": "draw"}]
+
+
+@pytest.mark.parametrize("carded", [False, True])
+def test_a_drawn_picture_comes_back_in_full_size_and_the_chat_is_deleted(picture_app, carded):
+    picture_app["frames"] = [picture_frame("https://lh3.googleusercontent.com/gg-dl/AAA=s1024-rj", carded)]
+    reply = auth.send_chat_completion_web(ASK, model="auto", image_output=True)
+    assert reply["images"] == [{"mime": "image/png", "data": b"\x89PNG-picture"}] and reply["content"] == ""
+    assert picture_app["page"].opened == ["https://lh3.googleusercontent.com/gg-dl/AAA=s0", auth.GEMINI_WEB_APP_URL]
+    assert picture_app["deleted"] == ["c_1"]
+
+
+def test_a_failed_download_is_tried_again_without_drawing_again(picture_app):
+    picture_app["page"].fails = 2
+    picture_app["frames"] = [picture_frame("https://lh3.googleusercontent.com/gg-dl/AAA")]
+    assert auth.send_chat_completion_web(ASK, model="auto", image_output=True)["images"]
+    assert len(picture_app["sent"]) == 1
+    picture_app["page"].fails = 3
+    with pytest.raises(RuntimeError, match="drew a picture, but the picture could not be read"):
+        auth.send_chat_completion_web(ASK, model="auto", image_output=True)
+    assert picture_app["deleted"] == ["c_1", "c_1"]
+
+
+def test_a_text_request_keeps_its_text_and_opens_no_picture(picture_app):
+    picture_app["frames"] = [picture_frame("https://lh3.googleusercontent.com/gg-dl/AAA", text="Hello\n\n" + DRAWN)]
+    reply = auth.send_chat_completion_web(ASK, model="auto")
+    assert reply["content"] == "Hello" and "images" not in reply and picture_app["page"].opened == []
+
+
+def test_an_image_request_answered_in_text_says_so(picture_app):
+    picture_app["frames"] = [answer_frame("I cannot draw that.")]
+    lines = []
+    reply = auth.send_chat_completion_web(ASK, model="auto", image_output=True, log_fn=lines.append)
+    assert reply["content"] == "I cannot draw that." and "images" not in reply
+    assert any("answered in text" in line for line in lines)
+
+
+def test_only_googles_picture_host_is_opened():
+    frame = json.loads(json.loads(picture_frame("https://example.com/a.png"))[0][2])
+    assert auth._web_drawn_pictures(frame) == {}
+
+
+def test_an_image_model_the_app_does_not_list_is_sent_as_auto(picture_app):
+    picture_app["frames"] = [picture_frame("https://lh3.googleusercontent.com/gg-dl/AAA")]
+    assert auth.send_chat_completion_web(ASK, model="gemini-nano-banana-3", image_output=True)["images"]
+    assert picture_app["sent"][0]["model_id"] == auth.GEMINI_WEB_KNOWN_MODELS["auto"][0]
+    with pytest.raises(auth.GeminiWebError):
+        auth.send_chat_completion_web(ASK, model="gemini-nano-banana-3")
 
 
 # ---------------------------------------------------------------- login controls

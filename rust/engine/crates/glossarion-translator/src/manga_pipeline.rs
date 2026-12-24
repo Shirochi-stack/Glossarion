@@ -1292,7 +1292,10 @@ async fn clean_remote(env: &PageEnv<'_>, img: &mut RgbImage, mask: &GrayImage, r
             continue;
         }
         let edited = match &route {
-            Some(r) => crate::manga_cloud::image_edit(r, s, &crop_img, &crop_mask).await?,
+            Some(r) => tokio::select! {
+                _ = env.cancel.cancelled() => return Err(anyhow!("stopped")),
+                edited = crate::manga_cloud::image_edit(r, s, &crop_img, &crop_mask) => edited?,
+            },
             None => crate::manga_cloud::replicate_inpaint(env.config, s, &crop_img, &crop_mask).await?,
         };
         if route.is_some() {

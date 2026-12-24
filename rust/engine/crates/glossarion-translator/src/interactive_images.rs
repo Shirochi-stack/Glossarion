@@ -30,7 +30,8 @@ use glossarion_core::glossary::{GlossaryStore, GlossaryTerm};
 use glossarion_core::glossary_output::EntryTypeConfig;
 use glossarion_core::progress::ProgressStore;
 use glossarion_providers::{
-    AdapterKind, ChatMessage, CompletionRequest, ImageAttachment, KeyContext, ProviderRegistry,
+    media_output::chat_route_picture, AdapterKind, ChatMessage, CompletionRequest, ImageAttachment, KeyContext, ProviderManifest,
+    ProviderRegistry,
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -6142,7 +6143,7 @@ pub fn needs_build(entry: Option<&Value>, current_html: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Where a picture request goes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ImageRoute {
     /// Gemini `models/{model}:generateContent` with image output.
     Gemini { base: String, api_key: String, model: String },
@@ -6150,6 +6151,9 @@ pub enum ImageRoute {
     OpenAiChat { base: String, api_key: String, model: String },
     /// Official OpenAI image models (`/images/generations`, `/images/edits`).
     OpenAiImages { base: String, api_key: String, model: String },
+    /// The Gemini app of the signed-in Google account (`authgem/`: it picks the size and shape
+    /// itself) or the image tool of the ChatGPT account (`authgpt/`).
+    ChatRoute { manifest: Box<ProviderManifest>, model: String, thinking: (Option<String>, Option<u32>) },
 }
 
 fn is_official_openai_base(base: &str) -> bool {
@@ -6219,6 +6223,10 @@ fn resolve_image_route(cfg: &ConfigStore, providers: &Arc<Mutex<ProviderRegistry
     let model = manifest.wire_model(&wire_model);
     Ok(match manifest.adapter {
         AdapterKind::Gemini => ImageRoute::Gemini { base, api_key, model },
+        AdapterKind::AuthGem | AdapterKind::AuthGpt => {
+            let thinking = crate::dispatch::chat_route_thinking(cfg, &manifest.adapter);
+            ImageRoute::ChatRoute { manifest: Box::new(manifest.clone()), model, thinking }
+        }
         AdapterKind::OpenaiCompatible | AdapterKind::Xai | AdapterKind::Antigravity => {
             let lm = model.to_lowercase();
             if is_official_openai_base(&base) && (lm.contains("gpt-image") || lm.starts_with("dall-e")) {
@@ -6288,6 +6296,16 @@ async fn request_image(
 ) -> Result<(Vec<u8>, &'static str)> {
     let resolution = if RESOLUTIONS.contains(&resolution) { resolution } else { "1K" };
     let v = match route {
+        ImageRoute::ChatRoute { manifest, model, thinking } => {
+            let images = job
+                .images
+                .iter()
+                .map(|(mime, data)| ImageAttachment { mime: mime.clone(), data_b64: b64(data) })
+                .collect();
+            let bytes = chat_route_picture(manifest, model, system, &job.prompt, images, &job.aspect, thinking.clone()).await?;
+            let ext = sniff_ext(&bytes)?;
+            return Ok((bytes, ext));
+        }
         ImageRoute::Gemini { base, api_key, model } => {
             let mut parts = vec![json!({ "text": job.prompt })];
             for (mime, data) in &job.images {

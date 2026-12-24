@@ -6,6 +6,7 @@ use crate::auth::{
     ensure_access_token, parse_sse, read_sse_body_streaming_with_timeout, renew_refused_token, sign_in,
 };
 use crate::manifest::ProviderManifest;
+use crate::media_output::wants_image_reply;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
@@ -68,6 +69,79 @@ fn build_input(req: &CompletionRequest) -> Vec<Value> {
     input
 }
 
+/// The image tool's `size`: OPENAI_IMAGE_SIZE, else the shape nearest the image output aspect ratio, else `auto`.
+fn image_tool_size(req: &CompletionRequest) -> String {
+    let size = req.setting("openai_image_size", "OPENAI_IMAGE_SIZE", "").to_ascii_lowercase();
+    if !size.is_empty() {
+        return size;
+    }
+    let ratio = req.setting("image_output_aspect_ratio", "IMAGE_OUTPUT_ASPECT_RATIO", "auto").to_ascii_lowercase();
+    let sides: Vec<f64> = ratio.split([':', 'x', '/']).filter_map(|n| n.trim().parse().ok()).collect();
+    match sides[..] {
+        [w, h] if w == h => "1024x1024",
+        [w, h] if w > h => "1536x1024",
+        [_, _] => "1024x1536",
+        _ => "auto",
+    }
+    .into()
+}
+
+/// Asks for a picture (`_build_responses_body`'s `image_output`): the Responses image_generation tool, required.
+/// With pictures attached its `action` is `edit`: the image model draws from them instead of from a text
+/// description of them. No "reasoning": the Codex backend passes the effort on to the image model, which
+/// fails every value.
+fn ask_for_picture(body: &mut Value, req: &CompletionRequest) {
+    let quality = req.setting("openai_image_quality", "OPENAI_IMAGE_QUALITY", "auto").to_ascii_lowercase();
+    let mut tool = json!({
+        "type": "image_generation",
+        "size": image_tool_size(req),
+        "quality": quality,
+        "output_format": "png",
+    });
+    if !req.images.is_empty() {
+        tool["action"] = json!("edit");
+    }
+    body["tools"] = json!([tool]);
+    body["tool_choice"] = json!({ "type": "image_generation" });
+    if let Some(map) = body.as_object_mut() {
+        map.remove("reasoning");
+    }
+}
+
+/// The picture of a reply: its first image_generation_call output item, as a data URL and a line about it.
+fn picture_reply(raw: &str) -> Option<(String, String)> {
+    fn picture(item: &Value) -> Option<(String, String)> {
+        let text = |key: &str| item.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+        if text("type") != Some("image_generation_call") {
+            return None;
+        }
+        let data = text("result")?;
+        let mime = match text("output_format").unwrap_or("png").to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => "image/jpeg",
+            "webp" => "image/webp",
+            _ => "image/png",
+        };
+        let about = format!(
+            "{}, {}, quality={}, {mime}, {} KB",
+            text("action").unwrap_or("generate"),
+            text("size").unwrap_or("?"),
+            text("quality").unwrap_or("?"),
+            data.len() / 4 * 3 / 1024
+        );
+        Some((format!("data:{mime};base64,{data}"), about))
+    }
+    let find = |value: &Value| {
+        value.get("item").and_then(picture).or_else(|| {
+            let response = value.get("response").unwrap_or(value);
+            response.get("output").and_then(Value::as_array)?.iter().find_map(picture)
+        })
+    };
+    if let Ok(value) = serde_json::from_str::<Value>(raw.trim_start()) {
+        return find(&value);
+    }
+    parse_sse(raw).iter().filter_map(|event| serde_json::from_str::<Value>(&event.data).ok()).find_map(|v| find(&v))
+}
+
 fn build_body(req: &CompletionRequest) -> Value {
     let mut body = json!({
         "model": req.model,
@@ -85,6 +159,9 @@ fn build_body(req: &CompletionRequest) -> Value {
         if !effort.is_empty() && !matches!(effort.to_ascii_lowercase().as_str(), "off" | "none") {
             body["reasoning"] = json!({ "effort": effort });
         }
+    }
+    if wants_image_reply(req, &req.model) {
+        ask_for_picture(&mut body, req);
     }
     body
 }
@@ -111,6 +188,18 @@ impl AuthGptAdapter {
         let mut force_refresh = false;
         let mut limit_retried = false;
         let mut body = build_body(&req);
+        let picture = body.get("tools").is_some();
+        if let (true, Some(cb)) = (picture, on_delta.as_ref()) {
+            let tool = &body["tools"][0];
+            let word = |key: &str| tool[key].as_str().unwrap_or("auto").to_string();
+            cb(StreamDelta::Status(format!(
+                "🎨 AuthGPT: Image output requested; sending the image_generation tool (size={}, quality={}, format={}{}; the Codex backend may choose size and quality itself)",
+                word("size"),
+                word("quality"),
+                word("output_format"),
+                if tool["action"] == "edit" { "; action=edit: it draws from the attached pictures" } else { "" }
+            )));
+        }
 
         for _ in 0..3 {
             let req_t0 = std::time::Instant::now();
@@ -146,7 +235,29 @@ impl AuthGptAdapter {
                     req.read_timeout_secs,
                 )
                 .await?;
-                let mut parsed = parse_response(&raw, &req.model)?;
+                let drawn = if picture { picture_reply(&raw) } else { None };
+                let mut parsed = match drawn {
+                    Some((data, about)) => {
+                        if let Some(cb) = on_delta.as_ref() {
+                            cb(StreamDelta::Status(format!("🖼️ AuthGPT: Image returned ({about})")));
+                        }
+                        let mut reply = parse_response(&raw, &req.model).unwrap_or_else(|_| CompletionResponse {
+                            model: req.model.clone(),
+                            finish_reason: Some("stop".into()),
+                            ..Default::default()
+                        });
+                        reply.text = data;
+                        reply
+                    }
+                    None => {
+                        if let (true, Some(cb)) = (picture, on_delta.as_ref()) {
+                            cb(StreamDelta::Status(
+                                "⚠️ AuthGPT: Image output was requested but the reply has no image".into(),
+                            ));
+                        }
+                        parse_response(&raw, &req.model)?
+                    }
+                };
                 parsed.ttft_ms = ttft_ms;
                 parsed.was_streamed = was_streamed;
                 return Ok(parsed);
@@ -492,6 +603,57 @@ mod tests {
         }"#;
         let parsed = parse_response(raw, "gpt-test").unwrap();
         assert_eq!(parsed.text, "Hello");
+    }
+
+    fn picture_request(settings: &[(&str, &str)], with_image: bool) -> CompletionRequest {
+        let mut req = CompletionRequest {
+            model: "gpt-6.1-sol".into(),
+            messages: vec![crate::adapter::ChatMessage { role: "user".into(), content: "draw".into() }],
+            reasoning_effort: Some("low".into()),
+            provider_settings: settings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        if with_image {
+            req.images.push(crate::adapter::ImageAttachment { mime: "image/png".into(), data_b64: "AAAA".into() });
+        }
+        req
+    }
+
+    #[test]
+    fn a_picture_request_carries_the_image_tool() {
+        let on = ("image_output_mode", "1");
+        let body = build_body(&picture_request(&[on], false));
+        assert_eq!(
+            body["tools"],
+            json!([{ "type": "image_generation", "size": "auto", "quality": "auto", "output_format": "png" }])
+        );
+        assert_eq!(body["tool_choice"], json!({ "type": "image_generation" }));
+        assert!(body.get("reasoning").is_none());
+        // attached pictures: an edit
+        let body = build_body(&picture_request(&[on, ("image_output_aspect_ratio", "2:3")], true));
+        assert_eq!(body["tools"][0]["action"], "edit");
+        assert_eq!(body["tools"][0]["size"], "1024x1536");
+        assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+        // text requests, vision scans and text steps stay as they were
+        for settings in [&[][..], &[on, ("force_vision", "1")][..]] {
+            let body = build_body(&picture_request(settings, true));
+            assert!(body.get("tools").is_none() && body["reasoning"]["effort"] == "low");
+        }
+    }
+
+    #[test]
+    fn a_returned_picture_is_read_from_the_stream() {
+        let raw = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_1\",\"type\":\"image_generation_call\",",
+            "\"output_format\":\"webp\",\"action\":\"edit\",\"size\":\"1024x1024\",\"result\":\"AAAA\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+        );
+        let (data, about) = picture_reply(raw).unwrap();
+        assert_eq!(data, "data:image/webp;base64,AAAA");
+        assert!(about.starts_with("edit, 1024x1024"));
+        let whole = r#"{"output":[{"type":"image_generation_call","result":"BBBB"}]}"#;
+        assert_eq!(picture_reply(whole).unwrap().0, "data:image/png;base64,BBBB");
+        assert!(picture_reply(r#"{"output":[{"type":"image_generation_call","status":"failed"}]}"#).is_none());
     }
 
     #[test]

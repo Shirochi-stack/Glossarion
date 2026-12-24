@@ -14,7 +14,9 @@ use crate::manga_settings::MangaSettings;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use glossarion_core::config::ConfigStore;
-use glossarion_providers::{AdapterKind, KeyContext, ProviderRegistry};
+use glossarion_providers::{
+    media_output::chat_route_picture, AdapterKind, ImageAttachment, KeyContext, ProviderManifest, ProviderRegistry,
+};
 use image::{GrayImage, ImageEncoder, RgbImage, RgbaImage};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -399,13 +401,16 @@ pub fn parse_azure_document(v: &Value) -> Result<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// Where an image edit request goes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum EditRoute {
     /// OpenAI-compatible `{base}/images/edits` (multipart), with a `{base}/chat/completions`
     /// image-output request when the server only speaks JSON.
     OpenAi { base: String, api_key: String, model: String },
     /// Gemini `models/{model}:generateContent` with image output (Nano Banana).
     Gemini { base: String, api_key: String, model: String },
+    /// The Gemini app of the signed-in Google account (`authgem/`) or the image tool of the
+    /// ChatGPT account (`authgpt/`).
+    ChatRoute { manifest: Box<ProviderManifest>, model: String, thinking: (Option<String>, Option<u32>) },
 }
 
 /// The base URL of an explicit endpoint (a trailing `/images/edits` or `/chat/completions` is cut).
@@ -501,6 +506,11 @@ pub fn resolve_edit_route(
     let wire = manifest.wire_model(&wire_model);
     Ok(match &manifest.adapter {
         AdapterKind::Gemini => EditRoute::Gemini { base, api_key, model: wire },
+        AdapterKind::AuthGem | AdapterKind::AuthGpt => EditRoute::ChatRoute {
+            manifest: Box::new(manifest.clone()),
+            model: wire,
+            thinking: crate::dispatch::chat_route_thinking(cfg, &manifest.adapter),
+        },
         AdapterKind::OpenaiCompatible | AdapterKind::Xai | AdapterKind::Azure => {
             EditRoute::OpenAi { base, api_key, model: wire }
         }
@@ -615,6 +625,11 @@ pub async fn image_edit(route: &EditRoute, s: &MangaSettings, img: &RgbImage, ma
     let prompt = edit_prompt(s, &s.target_language);
     let png = png_bytes(img)?;
     let out = match route {
+        EditRoute::ChatRoute { manifest, model, thinking } => {
+            let image = ImageAttachment { mime: "image/png".into(), data_b64: b64(&png) };
+            let bytes = chat_route_picture(manifest, model, "", &prompt, vec![image], "", thinking.clone()).await?;
+            found_to_image(&http, FoundImage::Bytes(bytes)).await?
+        }
         EditRoute::Gemini { base, api_key, model } => {
             let body = json!({
                 "contents": [{ "role": "user", "parts": [

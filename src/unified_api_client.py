@@ -31086,6 +31086,10 @@ class UnifiedClient:
         authgem/gemini-4-neon, authgem/gemini-4-carbon. The app has one signed-in Google
         account, so numbered prefixes (authgem2/...) use the same sign-in. Temperature and
         output-token limits do not apply: the Gemini app has no such settings.
+
+        An image request (image output mode, the image key pool, an image model name) returns the
+        picture the Gemini app drew. The app picks its size and shape, so the output resolution and
+        aspect ratio settings do not apply either.
         """
         if not AUTHGEM_AVAILABLE or _authgem_send_web is None:
             raise UnifiedClientError(
@@ -31097,12 +31101,9 @@ class UnifiedClient:
         match = re.match(r'^authgem\d{0,4}/(.*)$', str(request_model or ''), re.IGNORECASE | re.DOTALL)
         actual_model = (match.group(1) if match else '').strip() or 'auto'
         label = "AuthGem"
-        if self._authgem_image_output(actual_model) is not None:
-            raise UnifiedClientError(
-                f"{label}: authgem/ answers in text; the Gemini app's image generation is not available "
-                "on this route. Use authgem-vertex/ or authgem-key/ with an image model for image output.",
-                error_type="config_error",
-            )
+        # the text steps of an image-output run (glossary, summary, metadata...) read text
+        wants_image = (current_key_context() not in self._AUTHGPT_TEXT_ONLY_CONTEXTS
+                       and self._route_wants_image_output(actual_model))
 
         _http_tuning_on = os.getenv("ENABLE_HTTP_TUNING", "0") == "1"
         _connect_timeout = float(os.getenv("CONNECT_TIMEOUT", "30")) if _http_tuning_on else None
@@ -31133,6 +31134,7 @@ class UnifiedClient:
                 log_fn=print,
                 connect_timeout=_connect_timeout,
                 on_served_model=_record_served,
+                image_output=wants_image,
             )
 
         response = self._authgem_retry_loop(_do_send, label, actual_model, messages, temperature, max_tokens,

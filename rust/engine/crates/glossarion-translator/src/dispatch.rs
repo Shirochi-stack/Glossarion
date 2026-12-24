@@ -330,6 +330,25 @@ pub fn provider_settings_from_config(
     out
 }
 
+/// Request contexts whose reply is read as text even inside an image-output run.
+fn text_only_context(context: KeyContext) -> bool {
+    matches!(
+        context,
+        KeyContext::GlossaryExtraction
+            | KeyContext::GlossaryRefinement
+            | KeyContext::MultipassRefinement
+            | KeyContext::RollingSummary
+            | KeyContext::Metadata
+            | KeyContext::AiTruncation
+            | KeyContext::TruncationRetry
+    )
+}
+
+/// The thinking settings of a picture request on a sign-in chat route.
+pub(crate) fn chat_route_thinking(cfg: &ConfigStore, adapter: &AdapterKind) -> (Option<String>, Option<u32>) {
+    resolve_thinking_params(cfg, if *adapter == AdapterKind::AuthGpt { "authgpt" } else { "authgem" })
+}
+
 /// PySide6's media interception: in the Image / Video output mode (or with an image / video
 /// model), an answer that is a media URL or a data URL is saved into the output folder and
 /// becomes `[GENERATED_IMAGE:path]` / `[GENERATED_VIDEO:path]`.
@@ -1571,6 +1590,11 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         // Values the caller set for this request (the media output folder, a vision scan) win.
         for (k, v) in &ctx.base_req.provider_settings {
             req.provider_settings.insert(k.clone(), v.clone());
+        }
+        // The text steps of an image-output run (glossary, summary, metadata...) read text: the sign-in
+        // routes get no picture request for them (PySide6 `_AUTHGPT_TEXT_ONLY_CONTEXTS`).
+        if matches!(manifest.adapter, AdapterKind::AuthGem | AdapterKind::AuthGpt) && text_only_context(ctx.rotators.context) {
+            req.provider_settings.insert("force_vision".into(), "1".into());
         }
         // Forced Truncation: how long the same text may repeat before the stream is stopped.
         req.provider_settings.insert(
