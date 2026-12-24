@@ -14796,7 +14796,7 @@ def _create_subtitles_section(self, parent_frame):
 def _create_subtitle_ocr_group(self, section_box):
     """Subtitles > Picture subtitles (OCR): what reads PGS, VobSub and DVB tracks (subtitle_ocr). Returns the function
     that shows the settings again."""
-    from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QLabel, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox
+    from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QLabel, QComboBox, QLineEdit, QDoubleSpinBox
     import subtitle_ocr
     from qt_widget_helpers import open_qa_prompt_editor, style_combo
     from subtitle_style_dialog import StyleDialog
@@ -14846,7 +14846,9 @@ def _create_subtitle_ocr_group(self, section_box):
     self.video_ocr_workers_label = QLabel(subtitle_ocr.WORKERS_LABEL)
     grid.addWidget(self.video_ocr_workers_label, 2, 2)
     requests = QHBoxLayout()
-    self.video_ocr_workers_spin = workers_spin = QSpinBox()
+    # like the delay beside it: this dialog's stylesheet restyles a plain QSpinBox and its arrows
+    self.video_ocr_workers_spin = workers_spin = QDoubleSpinBox()
+    workers_spin.setDecimals(0)
     workers_spin.setRange(1, 64)
     workers_spin.setToolTip(_wrapped_tooltip_html(subtitle_ocr.WORKERS_TIP))
     requests.addWidget(workers_spin)
@@ -14857,6 +14859,7 @@ def _create_subtitle_ocr_group(self, section_box):
     delay_spin.setRange(0.0, 600.0)
     delay_spin.setSingleStep(0.5)
     delay_spin.setDecimals(1)
+    delay_spin.setToolTip(_wrapped_tooltip_html(subtitle_ocr.DELAY_TIP))
     requests.addWidget(delay_spin)
     for spin in (workers_spin, delay_spin):
         self._disable_spinbox_mousewheel(spin)
@@ -14879,29 +14882,25 @@ def _create_subtitle_ocr_group(self, section_box):
     self.video_ocr_checkboxes = checkboxes
     section_v.addLayout(boxes)
 
-    # --- the two prompts of a vision model
-    def _edit_prompt(key, label, default):
-        def _save(text, _role):
-            self.config[key] = text
+    # --- the two prompts of a vision model, in one window
+    def _edit_prompts():
+        settings = subtitle_ocr.load(self.config)
+
+        def _save(system, user):
+            self.config['video_ocr_system_prompt'] = system
+            self.config['video_ocr_user_prompt'] = user
 
         self._video_ocr_prompt_dialog = open_qa_prompt_editor(
-            section_box.window(), subtitle_ocr.GROUP_TITLE, label, self.config.get(key, default), default, _save)
+            section_box.window(), subtitle_ocr.PROMPTS_LABEL, subtitle_ocr.SYSTEM_PROMPT_LABEL, settings.system_prompt,
+            subtitle_ocr.DEFAULT_SYSTEM_PROMPT, _save, about=subtitle_ocr.PROMPTS_TIP,
+            second=(subtitle_ocr.USER_PROMPT_LABEL, settings.user_prompt, subtitle_ocr.DEFAULT_USER_PROMPT))
 
     prompts = QHBoxLayout()
-    self.video_ocr_system_prompt_btn = StyleDialog._button(
-        "📝 System Prompt", lambda: _edit_prompt('video_ocr_system_prompt', subtitle_ocr.SYSTEM_PROMPT_LABEL,
-                                                subtitle_ocr.DEFAULT_SYSTEM_PROMPT))
-    self.video_ocr_user_prompt_btn = StyleDialog._button(
-        "📝 User Prompt", lambda: _edit_prompt('video_ocr_user_prompt', subtitle_ocr.USER_PROMPT_LABEL,
-                                              subtitle_ocr.DEFAULT_USER_PROMPT))
-    for button in (self.video_ocr_system_prompt_btn, self.video_ocr_user_prompt_btn):
-        button.setToolTip(_wrapped_tooltip_html(subtitle_ocr.PROMPTS_TIP))
-        prompts.addWidget(button)
+    self.video_ocr_prompts_btn = StyleDialog._button(subtitle_ocr.PROMPTS_BUTTON, _edit_prompts)
+    self.video_ocr_prompts_btn.setToolTip(_wrapped_tooltip_html(subtitle_ocr.PROMPTS_TIP))
+    prompts.addWidget(self.video_ocr_prompts_btn)
     prompts.addStretch()
     section_v.addLayout(prompts)
-
-    vision_only = (self.video_ocr_workers_label, workers_spin, self.video_ocr_delay_label, delay_spin,
-                   self.video_ocr_system_prompt_btn, self.video_ocr_user_prompt_btn)
 
     def _refresh():
         settings = subtitle_ocr.load(self.config)
@@ -14932,8 +14931,6 @@ def _create_subtitle_ocr_group(self, section_box):
             widget.blockSignals(False)
         custom_edit.hide()
         custom_error.hide()
-        for widget in vision_only:   # greyed out, not hidden: the window keeps its shape
-            widget.setEnabled(settings.uses_keys)
         language_combo.setEnabled(settings.model == "auto")
         checkboxes['video_ocr_use_detector'].setEnabled(not settings.uses_keys)
 

@@ -1224,7 +1224,14 @@ fn make_output(
         log("info", format!("✅ {} subtitle file(s) in {}", done.len(), folder.display()));
         return Ok(folder.to_path_buf());
     }
-    let tools = FfmpegTools::find(data_dir)?;
+    let tools = match FfmpegTools::find(data_dir) {
+        Ok(tools) => tools,
+        // "Make the output again" may be the first step that needs them
+        Err(missing) => {
+            let runtime = tokio::runtime::Handle::try_current().map_err(|_| missing)?;
+            runtime.block_on(FfmpegTools::find_or_install(data_dir, cancel, &|line| log("info", line)))?
+        }
+    };
     let probed;
     let info = match info {
         Some(info) => info,
@@ -1470,10 +1477,12 @@ impl JobEngine {
         }
         let (stop, _guard) = stop_token(cancel, soft_stop);
         self.update_job_phase(job_id, "Reading videos");
-        let tools = match FfmpegTools::find(&self.data_dir) {
+        let log = logger(&self.bus, job_id, &videos[0].id);
+        let tools = match FfmpegTools::find_or_install(&self.data_dir, &stop, &|line| log("info", line)).await {
             Ok(tools) => tools,
+            Err(_) if stop.is_cancelled() => return Ok(None),
             Err(e) => {
-                logger(&self.bus, job_id, &videos[0].id)("error", format!("❌ {e}"));
+                log("error", format!("❌ {e}"));
                 return Ok(Some((HashMap::new(), vec![e.to_string(); videos.len()]))); // the books go on
             }
         };

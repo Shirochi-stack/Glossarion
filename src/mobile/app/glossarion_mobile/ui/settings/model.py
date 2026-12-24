@@ -363,12 +363,13 @@ def _folded_keys() -> dict:
             "interactive_images_gif_skip_range_max": "interactive_images_gif_skip_range",
             # the subtitle style editor edits the four keys together
             **{key: "video_subtitle_style" for key in (
-                "video_subtitle_style_mode", "video_subtitle_override_styles", "video_subtitle_font_file")}}
+                "video_subtitle_style_mode", "video_subtitle_override_styles", "video_subtitle_font_file")},
+            "video_ocr_user_prompt": "video_ocr_system_prompt"}   # one editor with both prompts
 
 
 #: Config keys a virtual control represents on mobile and that get no tile of their own (key -> virtual
 #: key): the Streaming switch stands for the four desktop streaming toggles and Enable thoughts; the API
-#: call delay tiles stand for their range max keys, the subtitle Style tile for all its editor's keys. They stay
+#: call delay tiles stand for their range max keys, the subtitle Style and OCR prompts tiles for all their editors' keys. They stay
 #: in their section's keys (counts, ``section_for_key``); ``SchemaAccess.specs_for`` leaves them out.
 FOLDED_KEYS: dict = _folded_keys()
 
@@ -385,7 +386,7 @@ def virtual_writes(key: str) -> tuple:
         from glossarion_mobile.state.setting_writes import STREAMING_WRITES
 
         return tuple(STREAMING_WRITES)
-    if key == "video_subtitle_style":
+    if key in ("video_subtitle_style", "video_ocr_system_prompt"):
         return (key, *(name for name, tile in FOLDED_KEYS.items() if tile == key))
     return (key,)
 
@@ -787,7 +788,7 @@ SECTION_LEAD_KEYS = {
         ("Picture subtitles (OCR)", (
             "video_ocr_model", "video_ocr_language", "video_ocr_use_detector", "video_ocr_flatten_to_white",
             "video_ocr_skip_pinyin_lines", "video_ocr_skip_romanization_lines", "video_ocr_system_prompt",
-            "video_ocr_user_prompt", "video_ocr_workers", "video_ocr_api_delay"))),
+            "video_ocr_workers", "video_ocr_api_delay"))),
 }
 
 

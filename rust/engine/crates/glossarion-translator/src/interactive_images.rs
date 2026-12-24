@@ -9407,7 +9407,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         .filter(|c| media_plan.get(&c.key) == Some(&crate::interactive_gifs::ChapterMedia::Gif))
         .count();
     let video_model = if makes_gifs { resolve_video_model(&s, &cfg_map) } else { String::new() };
-    let ffmpeg = crate::ffmpeg_deps::ffmpeg_path(env.data_dir);
+    let mut ffmpeg = crate::ffmpeg_deps::ffmpeg_path(env.data_dir);
     if wants_images && gif_count > 0 {
         // (Mixed with a blank GIF range has no GIF chapter: it needs no video model)
         if video_model.is_empty() {
@@ -9429,11 +9429,18 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
             return Ok(result);
         }
         if ffmpeg.is_none() {
-            // every clip would be paid for and then fail to become a GIF
-            let message = format!("GIF mode needs ffmpeg to turn the clips into GIFs. {}", crate::ffmpeg_deps::NOT_INSTALLED);
-            log("error", format!("❌ Interactive Images: {message}"));
-            result.errors.push(message);
-            return Ok(result);
+            // without it every clip would be paid for and then fail to become a GIF
+            if let Err(e) = crate::ffmpeg_deps::install_and_wait(env.data_dir, env.cancel, &|line| log("info", line)).await {
+                if env.cancel.is_cancelled() {
+                    result.stopped = true;
+                    return Ok(result);
+                }
+                let message = format!("GIF mode needs ffmpeg to turn the clips into GIFs. {e}");
+                log("error", format!("❌ Interactive Images: {message}"));
+                result.errors.push(message);
+                return Ok(result);
+            }
+            ffmpeg = crate::ffmpeg_deps::ffmpeg_path(env.data_dir);
         }
     }
     if !ranged.is_empty() {

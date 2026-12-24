@@ -253,7 +253,8 @@ async fn videos_are_translated_into_every_language() {
     let folder = Path::new(one["output_folder"].as_str().unwrap()).to_path_buf();
     let folder2 = Path::new(two["output_folder"].as_str().unwrap()).to_path_buf();
 
-    // without ffmpeg the video fails and the book of the same run is translated
+    // ffmpeg can't be downloaded: the video fails and the book of the same run is translated
+    std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
     let talk = find("talk")["id"].clone();
     let job = c.job(json!({"kind": "translate", "inputs": [id2, talk]})).await;
     let done = c.wait(&job, "").await;
@@ -262,6 +263,7 @@ async fn videos_are_translated_into_every_language() {
     let progress = c.get(&format!("/api/progress?book={}", talk.as_str().unwrap())).await;
     assert_eq!(progress["chapters"][0]["status"], "completed", "{progress}");
     assert_eq!(std::mem::take(&mut *mock.chat.lock().unwrap()), ["glossary Spanish", "Spanish false"]);
+    std::env::remove_var("HTTPS_PROXY");
     std::env::set_var("PATH", programs);
     build_tools(tmp.path());
 

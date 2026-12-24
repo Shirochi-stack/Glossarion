@@ -627,6 +627,7 @@ def write_output(folder: str, cancel: Any = None, log: Callable[[str], Any] = pr
             change_record(folder, lambda r: r["output"].update(status="files written", file="", error=""))
             log(f"✅ {len(done)} subtitle file(s) in {folder}")
             return folder
+        video_media.install_tools(log, cancel)
         info = info or video_media.probe(record["video"], cancel)
         style = subtitle_style.active_style(output.get("style_mode"), output.get("style"))
         tracks = []
@@ -911,6 +912,7 @@ class VideoSubtitleMixin:
                 if other != path:
                     raise video_media.MediaError(ERR_SAME_FOLDER.format(name=os.path.basename(path),
                                                                         other=os.path.basename(other)))
+                video_media.install_tools(self.append_log, self._video_cancelled)
                 self.append_log(f"🎬 Reading {os.path.basename(path)}...")
                 info = video_media.probe(path, self._video_cancelled)
                 sidecars = video_media.find_sidecars(path)

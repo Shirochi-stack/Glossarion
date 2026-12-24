@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import wave
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
@@ -45,6 +46,9 @@ VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".m2
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".mka", ".wma")
 
 NOT_INSTALLED = "ffmpeg is not installed. Install \"Video subtitles (ffmpeg)\" under Packages in Settings."
+INSTALLING = "📦 Installing {title} ({size}). It is only needed once..."
+INSTALLED = "✅ {title} is installed"
+INSTALL_FAILED = "{title} could not be installed: {error}"
 NOT_IN_THIS_APP = "This version of the app cannot open video and audio files."
 ERR_NO_AUDIO = "{name} has no audio track."
 ERR_NOT_TEXT = "Track {track} of {name} has no text to extract ({codec})."
@@ -1382,6 +1386,38 @@ def backend() -> MediaBackend:
         if candidate.available():
             return candidate
     raise MediaToolsMissing(NOT_IN_THIS_APP if runtime_packages.on_phone() else NOT_INSTALLED)
+
+
+def install_tools(log: Callable[[str], Any] = print, cancel: Any = None) -> None:
+    """Installs the ``ffmpeg`` package when a run needs it and it is not here (never on phones: FFmpeg is in the
+    app). Another package download that is going on is waited for."""
+    if runtime_packages.on_phone() or any(candidate.available() for candidate in BACKENDS):
+        return
+    import ffmpeg_deps
+    package = runtime_packages.get_package(ffmpeg_deps.PACKAGE_ID)
+    size = sum(asset.size for asset in ffmpeg_deps.current_assets())
+    log(INSTALLING.format(title=package.title, size=runtime_packages.format_size(size)))
+    shown = 0
+
+    def report(progress) -> None:
+        nonlocal shown
+        if progress.phase == "download" and progress.percent >= shown + 25:
+            shown = progress.percent // 25 * 25
+            log(f"📦 {progress.text}")
+
+    while not any(candidate.available() for candidate in BACKENDS):
+        if cancelled(cancel):
+            raise MediaCancelled(ERR_STOPPED)
+        try:
+            runtime_packages.install([package.id], report, cancel)
+            break
+        except runtime_packages.PackageCancelled as exc:
+            raise MediaCancelled(ERR_STOPPED) from exc
+        except (runtime_packages.PackageError, OSError) as exc:
+            if str(exc) != runtime_packages.ERR_BUSY:
+                raise MediaToolsMissing(INSTALL_FAILED.format(title=package.title, error=exc)) from exc
+            time.sleep(0.5)
+    log(INSTALLED.format(title=package.title))
 
 
 @contextmanager

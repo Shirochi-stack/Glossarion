@@ -2488,12 +2488,12 @@ def _extraction_method_rule(method):
 
 def _subtitle_ocr_rule(part):
     # Subtitles > Picture subtitles (OCR): the language is for the automatic model, the detector for the models on this
-    # computer, the prompts, "Pictures at once" and the delay for Vision Keys
+    # computer. What only Vision Keys uses (the prompts, "Pictures at once", the delay) can always be set.
     def predicate(config):
         import subtitle_ocr
 
         settings = subtitle_ocr.load(config)
-        return {'auto': settings.model == 'auto', 'local': not settings.uses_keys, 'keys': settings.uses_keys}[part]
+        return {'auto': settings.model == 'auto', 'local': not settings.uses_keys}[part]
     return predicate
 
 
@@ -2518,8 +2518,7 @@ for _rule_id, _predicate in (
         ('extraction:standard', _extraction_method_rule('standard')),
         ('extraction:enhanced', _extraction_method_rule('enhanced')),
         ('subtitle_ocr:auto', _subtitle_ocr_rule('auto')),
-        ('subtitle_ocr:local', _subtitle_ocr_rule('local')),
-        ('subtitle_ocr:keys', _subtitle_ocr_rule('keys'))):
+        ('subtitle_ocr:local', _subtitle_ocr_rule('local'))):
     register_visibility_rule(_rule_id, _predicate)
 del _rule_id, _predicate
 

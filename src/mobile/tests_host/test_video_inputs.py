@@ -332,18 +332,19 @@ def test_the_ocr_settings(tmp_path):
         assert "qa_scan_keys" in SECTION_POOL_KEYS["other.subtitles"]
         config = store.snapshot
         names = [key for key in screen.keys if key.startswith("video_ocr_")]
-        assert len(names) == 10
+        assert len(names) == 9 and "video_ocr_user_prompt" not in names   # both prompts have one tile
         # every one of them has a tile, whatever part of the page is shown
         shown = {key: tiles.make_tile(schema.spec(key), ctx) for key in names}
         assert [type(shown[f"video_ocr_{name}"]) for name in ("model", "language", "use_detector", "system_prompt")] == [
-            tiles.SubtitleOcrModelTile, tiles.DropdownTile, tiles.SwitchTile, tiles.PromptTile]
+            tiles.SubtitleOcrModelTile, tiles.DropdownTile, tiles.SwitchTile, tiles.SubtitleOcrPromptsTile]
 
         def used():
             for tile in shown.values():
                 tile.refresh(push=False)
             return {key[10:] for key, tile in shown.items() if not tile.hidden_reason}
 
-        both = {"model", "flatten_to_white", "skip_pinyin_lines", "skip_romanization_lines"}
+        both = {"model", "flatten_to_white", "skip_pinyin_lines", "skip_romanization_lines", "system_prompt", "workers",
+                "api_delay"}
         model = shown["video_ocr_model"]
         assert model.options() == so.model_choices(config()) + [("custom", so.CUSTOM_LABEL)]
         assert model.summary() == so.AUTO_LABEL and used() == both | {"language", "use_detector"}
@@ -351,7 +352,7 @@ def test_the_ocr_settings(tmp_path):
         assert model.choose(values.index("qota")) and store.get("video_ocr_model") == "qota"
         assert used() == both | {"use_detector"}
         assert model.choose(values.index("pool:gpt-4o")) and model.summary() == "Vision Keys: gpt-4o"
-        assert used() == both | {"system_prompt", "user_prompt", "workers", "api_delay"}
+        assert used() == both
         # a model of the user's own
         assert not model.choose(len(values) - 1) and model.custom_field.visible
         assert store.get("video_ocr_model") == "pool:gpt-4o"
@@ -364,10 +365,20 @@ def test_the_ocr_settings(tmp_path):
         model.custom_field.value = " "
         assert not model.use_custom() and store.get("video_ocr_model") == "hf:me/ocr/ja" and not model.custom_field.visible
         # the prompts: the built-in text until the user saves another
-        prompt = shown["video_ocr_user_prompt"]
-        editor = prompt.activate()
-        assert prompt.value() == prompt.default() == so.DEFAULT_USER_PROMPT
+        prompts = shown["video_ocr_system_prompt"]
+        editor = prompts.activate()
+        assert editor.collect() == (so.DEFAULT_SYSTEM_PROMPT, so.DEFAULT_USER_PROMPT) and not editor.dirty
+        assert prompts.summary() == "Built-in" and not prompts.stored
+        editor.second.value = "Read it."
+        assert editor.dirty and editor.save()
+        assert store.get("video_ocr_system_prompt") == so.DEFAULT_SYSTEM_PROMPT
+        assert store.get("video_ocr_user_prompt") == "Read it." and prompts.summary() == "Changed"
+        editor = prompts.activate()
+        assert editor.collect()[1] == "Read it."
+        editor._on_reset()
+        assert editor.collect() == (so.DEFAULT_SYSTEM_PROMPT, so.DEFAULT_USER_PROMPT)
         editor.close()
+        assert prompts.reset() and not store.has(("video_ocr_user_prompt",)) and prompts.summary() == "Built-in"
         store._saver.close()
 
     asyncio.run(scenario())

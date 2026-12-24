@@ -146,18 +146,82 @@ function OcrModel({ meta, value, locked, onChange }: ControlProps) {
   );
 }
 
+const SYSTEM_PROMPT = "video_ocr_system_prompt";
+const USER_PROMPT = "video_ocr_user_prompt";
+
+/** The system and the user prompt of a vision model, in one window. */
+function OcrPrompts({ meta, locked }: ControlProps) {
+  const config = useSettings((s) => s.config);
+  const flat = useSettings((s) => s.flat);
+  const setValue = useSettings((s) => s.setValue);
+  const [texts, setTexts] = useState<Record<string, string> | null>(null);
+  useEscape(meta.label, () => setTexts(null), texts !== null);
+  const builtIn = (key: string) => String(flat.find((m) => m.key === key)?.default ?? "");
+  const save = () => {
+    Object.entries(texts!).forEach(([key, text]) => setValue(key, text));
+    setTexts(null);
+  };
+  const field = (key: string, label: string, rows: number) => (
+    <label className="flex flex-col gap-1.5 text-[12.5px] font-medium text-fg">
+      {label}
+      <textarea
+        rows={rows}
+        value={texts![key]}
+        onChange={(e) => setTexts({ ...texts!, [key]: e.target.value })}
+        className="w-full resize-y rounded-[6px] border border-hairline bg-field px-2.5 py-2 font-mono text-[12px] leading-relaxed text-fg outline-none focus:border-accent"
+      />
+    </label>
+  );
+  return (
+    <div className="flex justify-end">
+      <button
+        type="button"
+        className={SMALL_BUTTON}
+        disabled={locked}
+        onClick={() => setTexts(Object.fromEntries([SYSTEM_PROMPT, USER_PROMPT].map((key) => [key, String(config[key] ?? builtIn(key))])))}
+      >
+        📝 Prompts
+      </button>
+      {texts && createPortal(
+        <Modal onClose={() => setTexts(null)} label={meta.label} maxWidth={760} className={PANEL}>
+          <h3 className="px-5 pt-5 text-[15px] font-semibold tracking-[-0.015em] text-fg">{meta.label}</h3>
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-3">
+            <p className="text-[12.5px] leading-relaxed text-muted">{meta.tooltip}</p>
+            {field(SYSTEM_PROMPT, "System prompt", 12)}
+            {field(USER_PROMPT, "User prompt", 5)}
+          </div>
+          <div className="flex items-center justify-end gap-2 border-t border-hairline px-5 py-3.5">
+            <button
+              type="button"
+              className={`${SMALL_BUTTON} mr-auto`}
+              onClick={() => setTexts({ [SYSTEM_PROMPT]: builtIn(SYSTEM_PROMPT), [USER_PROMPT]: builtIn(USER_PROMPT) })}
+            >
+              Reset to default
+            </button>
+            <button type="button" className={SMALL_BUTTON} onClick={() => setTexts(null)}>Cancel</button>
+            <button type="button" onClick={save} className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95">
+              Save
+            </button>
+          </div>
+        </Modal>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
 /** Whether a setting is used with the model that reads the pictures (`settings_rules._subtitle_ocr_rule`). */
 export function ocrRowShown(key: string, config: Record<string, unknown>): boolean {
   const model = String(config.video_ocr_model ?? "").trim() || "auto";
   const keys = model === "pool" || model.startsWith("pool:");
   if (key === "video_ocr_language") return model === "auto";
-  if (key === "video_ocr_use_detector") return !keys;
-  return keys || !["video_ocr_system_prompt", "video_ocr_user_prompt", "video_ocr_workers", "video_ocr_api_delay"].includes(key);
+  return key !== "video_ocr_use_detector" || !keys;
 }
 
 /** Settings drawn with a control of their own. */
 export const SUBTITLE_CONTROLS: Record<string, ComponentType<ControlProps>> = {
   video_ocr_model: OcrModel,
+  [SYSTEM_PROMPT]: OcrPrompts,
   video_output_languages: OutputLanguages,
   video_subtitle_style: SubtitleStyleControl,
 };
@@ -173,24 +237,8 @@ function ContainerWarning() {
   );
 }
 
-/** Puts a prompt's built-in text back. */
-function promptReset(key: string) {
-  return function PromptReset() {
-    const text = useSettings((s) => s.flat.find((m) => m.key === key)?.default);
-    const changed = useSettings((s) => s.config[key] !== undefined && s.config[key] !== text);
-    const setValue = useSettings((s) => s.setValue);
-    return (
-      <button type="button" className={`${SMALL_BUTTON} mt-1.5`} disabled={!changed} onClick={() => setValue(key, text)}>
-        Reset to default
-      </button>
-    );
-  };
-}
-
 export const SUBTITLE_NOTES: Record<string, ComponentType> = {
   video_output_container: ContainerWarning,
-  video_ocr_system_prompt: promptReset("video_ocr_system_prompt"),
-  video_ocr_user_prompt: promptReset("video_ocr_user_prompt"),
 };
 
 /** The top of the page. */

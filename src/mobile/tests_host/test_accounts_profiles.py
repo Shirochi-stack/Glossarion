@@ -1511,7 +1511,7 @@ def test_all_prompts_index_from_the_schema():
         assert key in keys, key
     assert len(keys) == len(entries) >= 30
     vision = filter_entries(entries, "vision ocr")
-    assert vision and all("vision" in (e.key + e.label + e.section_title).lower() for e in vision)
+    assert vision and all("vision" in (e.key + e.label + e.section_title + e.help).lower() for e in vision)
     assert filter_entries(entries, "") == entries
 
 

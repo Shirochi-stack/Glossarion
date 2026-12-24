@@ -69,6 +69,7 @@ from glossarion_mobile.ui.settings.editors import (
     PathEditor,
     SECRET_STORAGE_NOTE,
     PromptEditor,
+    PromptPairEditor,
 )
 from glossarion_mobile.ui.settings.model import (
     ANTI_DUPLICATE_OFF,
@@ -1180,6 +1181,39 @@ class SubtitleStyleTile(SettingTile):
         return True
 
 
+class SubtitleOcrPromptsTile(SubtitleStyleTile):
+    """Subtitles › OCR prompts: one editor with the system and the user prompt of a vision model."""
+
+    kind = "prompt"
+
+    def values(self) -> dict:
+        import subtitle_ocr
+
+        settings = subtitle_ocr.load(self.config)
+        return {"video_ocr_system_prompt": settings.system_prompt, "video_ocr_user_prompt": settings.user_prompt}
+
+    def summary(self) -> str:
+        return "Changed" if self.values() != self.defaults() else "Built-in"
+
+    @staticmethod
+    def defaults() -> dict:
+        import subtitle_ocr
+
+        return {"video_ocr_system_prompt": subtitle_ocr.DEFAULT_SYSTEM_PROMPT,
+                "video_ocr_user_prompt": subtitle_ocr.DEFAULT_USER_PROMPT}
+
+    def activate(self) -> PromptPairEditor:
+        import subtitle_ocr
+
+        (system, user), (system_default, user_default) = self.values().values(), self.defaults().values()
+        self.editor = PromptPairEditor(
+            self.ctx, title=self.label, about=subtitle_ocr.PROMPTS_TIP, label=subtitle_ocr.SYSTEM_PROMPT_LABEL.rstrip(":"),
+            value=system, default=system_default,
+            second=(subtitle_ocr.USER_PROMPT_LABEL.rstrip(":"), user, user_default),
+            on_save=lambda texts: self.save_values(dict(zip(self.defaults(), texts)))).show()
+        return self.editor
+
+
 class ContextModeTile(DropdownTile):
     """U9: the desktop Context Mode combo (Off · Contextual History · Rolling Summary (Replace) · Rolling
     Summary (Append)): not a config key - it shows ``settings_rules.context_mode`` of the stored flags and
@@ -1876,7 +1910,7 @@ TILE_CLASSES: dict[str, type] = {
 #: Subtitles: the settings with a tile of their own
 VIDEO_TILES = {"video_subtitle_source_language": VideoLanguageTile, "video_output_container": VideoContainerTile,
                "video_output_languages": VideoLanguagesTile, "video_subtitle_style": SubtitleStyleTile,
-               "video_ocr_model": SubtitleOcrModelTile}
+               "video_ocr_model": SubtitleOcrModelTile, "video_ocr_system_prompt": SubtitleOcrPromptsTile}
 
 
 def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
