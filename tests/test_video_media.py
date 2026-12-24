@@ -377,6 +377,33 @@ def test_the_package_installs_and_removes_like_the_others(package):
     assert rp.status("ffmpeg").state == "missing" and not os.path.exists(folder)
 
 
+def test_a_run_installs_the_package_by_itself(package, monkeypatch, tmp_path):
+    monkeypatch.setattr(vm.shutil, "which", lambda name: None)
+    lines = []
+    with pytest.raises(vm.MediaCancelled):
+        vm.install_tools(lines.append, lambda: True)
+    assert not vm.FfmpegBackend().available()
+    # another package download is waited for
+    rp._BUSY.acquire()
+    threading.Timer(0.3, rp._BUSY.release).start()
+    lines.clear()
+    vm.install_tools(lines.append)
+    assert vm.FfmpegBackend().available() and "Video subtitles (ffmpeg)" in lines[0] and "installed" in lines[-1]
+    lines.clear()
+    vm.install_tools(lines.append)   # it is there now
+    assert lines == []
+    rp.remove(["ffmpeg"])
+    monkeypatch.setattr(ffmpeg_deps, "RELEASE_BASE", "http://127.0.0.1:9")
+    if os.path.isdir(os.path.join(rp.packages_dir(), rp.DOWNLOADS_DIRNAME)):
+        shutil.rmtree(os.path.join(rp.packages_dir(), rp.DOWNLOADS_DIRNAME))
+    with pytest.raises(vm.MediaToolsMissing, match="could not be installed"):
+        vm.install_tools(lines.append)
+    flet_run(monkeypatch, "android")   # nothing is downloaded on a phone
+    lines.clear()
+    vm.install_tools(lines.append)
+    assert lines == []
+
+
 def test_a_changed_program_is_not_installed(package, monkeypatch):
     wrong = ffmpeg_deps.Asset(**{**package[1].__dict__, "binary_sha256": "0" * 64})
     monkeypatch.setattr(ffmpeg_deps, "ASSETS", (package[0], wrong))

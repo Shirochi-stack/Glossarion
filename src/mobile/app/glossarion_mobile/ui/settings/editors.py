@@ -33,7 +33,7 @@ from glossarion_mobile.ui.theme import HIT_TARGET, mono_family, number_keyboard,
 log = logging.getLogger("glossarion.ui")
 
 __all__ = ["ChecklistEditor", "EntryTypePickerEditor", "EntryTypesEditor", "FullScreenEditor", "JsonEditor", "ListEditor",
-           "MultiplierEditor", "PathEditor", "PromptEditor", "SECRET_STORAGE_NOTE", "SecretEditor",
+           "MultiplierEditor", "PathEditor", "PromptEditor", "PromptPairEditor", "SECRET_STORAGE_NOTE", "SecretEditor",
            "count_label"]
 
 SaveHandler = Callable[[Any], Optional[str]]
@@ -254,6 +254,52 @@ class PromptEditor(FullScreenEditor):
 
     def collect(self) -> Any:
         return self.field.value or ""
+
+
+class PromptPairEditor(PromptEditor):
+    """A system prompt and its user prompt in one editor; ``on_save`` gets both. ``second``: ``(label, text, default)``
+    of the user prompt."""
+
+    def __init__(self, ctx: Any, *, label: str, second: tuple, about: str = "", **options: Any) -> None:
+        self.label, self.about = label, about
+        self.second_label, self.second_initial, self.second_default = second
+        super().__init__(ctx, **options)
+
+    def build_body(self) -> ft.Control:
+        def heading(text: str) -> ft.Text:
+            return ft.Text(text, theme_style=ft.TextThemeStyle.LABEL_LARGE)
+
+        self.second = ft.TextField(
+            color=ft.Colors.ON_SURFACE, value=self.second_initial, multiline=True, min_lines=4, max_lines=8,
+            text_style=ft.TextStyle(font_family=mono_family(self.ctx.page), size=13),
+            border_radius=tokens.RADII["field"], on_change=self._on_change)
+        first = super().build_body()
+        first.expand = self.field.expand = None
+        self.field.max_lines = self.field.min_lines   # so the user prompt is on the screen too; a longer text scrolls
+        body = ft.Column([heading(self.label), first, heading(self.second_label), self.second],
+                         spacing=tokens.SPACING["sm"], scroll=ft.ScrollMode.AUTO, expand=True,
+                         horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        if self.about:
+            body.controls.insert(0, ft.Text(self.about, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                            color=ft.Colors.ON_SURFACE_VARIANT))
+        self.counter.value = count_label(self.initial + self.second_initial)
+        return body
+
+    @property
+    def dirty(self) -> bool:
+        return self.collect() != (self.initial, self.second_initial)
+
+    def _on_change(self, e: Any = None) -> None:
+        self.counter.value = count_label("".join(self.collect()))
+        self.ctx.push(self.counter)
+
+    def _on_reset(self, e: Any = None) -> None:
+        self.second.value = self.second_default
+        self.ctx.push(self.second)
+        super()._on_reset(e)
+
+    def collect(self) -> tuple:
+        return self.field.value or "", self.second.value or ""
 
 
 class SecretEditor(FullScreenEditor):

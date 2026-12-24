@@ -106,8 +106,8 @@ def test_the_schema_has_the_texts_of_the_settings():
              "use_detector": (so.DETECTOR_LABEL, so.DETECTOR_TIP), "flatten_to_white": (so.FLATTEN_LABEL, so.FLATTEN_TIP),
              "skip_pinyin_lines": (so.PINYIN_LABEL, so.READINGS_TIP),
              "skip_romanization_lines": (so.ROMANIZATION_LABEL, so.READINGS_TIP),
-             "system_prompt": (so.SYSTEM_PROMPT_LABEL, so.PROMPTS_TIP), "user_prompt": (so.USER_PROMPT_LABEL, so.PROMPTS_TIP),
-             "workers": (so.WORKERS_LABEL, so.WORKERS_TIP), "api_delay": (so.DELAY_LABEL, "")}
+             "system_prompt": (so.PROMPTS_LABEL, so.PROMPTS_TIP), "user_prompt": ("OCR user prompt", so.PROMPTS_TIP),
+             "workers": (so.WORKERS_LABEL, so.WORKERS_TIP), "api_delay": (so.DELAY_LABEL, so.DELAY_TIP)}
     assert {key: (spec.label, spec.tooltip) for key, spec in specs.items()} == {
         key: (label.rstrip(":"), tip) for key, (label, tip) in texts.items()}
     assert specs["language"].choices == so.LANGUAGES

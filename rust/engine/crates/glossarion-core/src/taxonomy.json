@@ -20479,8 +20479,8 @@
             },
             {
               "key": "video_ocr_system_prompt",
-              "label": "System prompt (Vision Keys)",
-              "tooltip": "What is sent with each picture, exactly as it is written here.",
+              "label": "OCR prompts",
+              "tooltip": "The system prompt and the user prompt sent with each picture, exactly as they are written here. For Vision Keys: the models that run on this computer read without a prompt.",
               "type": "str",
               "widget": "str",
               "managed_by": "",
@@ -20497,15 +20497,15 @@
               "readonly": "",
               "secret": false,
               "lock_rule": null,
-              "visible_rule": "subtitle_ocr:keys"
+              "visible_rule": null
             },
             {
               "key": "video_ocr_user_prompt",
-              "label": "User prompt (Vision Keys)",
-              "tooltip": "What is sent with each picture, exactly as it is written here.",
+              "label": "OCR user prompt",
+              "tooltip": "The system prompt and the user prompt sent with each picture, exactly as they are written here. For Vision Keys: the models that run on this computer read without a prompt.",
               "type": "str",
               "widget": "str",
-              "managed_by": "",
+              "managed_by": "subtitle_ocr_prompts",
               "default": "OCR this image/chunk. Return only the main/base source text. Keep the original visible language/script. Ignore pinyin/romaji/furigana/Jyutping pronunciation guides attached to base characters. Do not translate or add any unrelated text.",
               "choices": null,
               "min": null,
@@ -20519,12 +20519,12 @@
               "readonly": "",
               "secret": false,
               "lock_rule": null,
-              "visible_rule": "subtitle_ocr:keys"
+              "visible_rule": null
             },
             {
               "key": "video_ocr_workers",
               "label": "Pictures at once",
-              "tooltip": "How many pictures are sent at the same time with Vision Keys.",
+              "tooltip": "How many pictures are sent at the same time. For Vision Keys.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -20541,12 +20541,12 @@
               "readonly": "",
               "secret": false,
               "lock_rule": null,
-              "visible_rule": "subtitle_ocr:keys"
+              "visible_rule": null
             },
             {
               "key": "video_ocr_api_delay",
               "label": "Delay between requests (s)",
-              "tooltip": "",
+              "tooltip": "The wait between two pictures. For Vision Keys.",
               "type": "float",
               "widget": "float",
               "managed_by": "",
@@ -20563,7 +20563,7 @@
               "readonly": "",
               "secret": false,
               "lock_rule": null,
-              "visible_rule": "subtitle_ocr:keys"
+              "visible_rule": null
             }
           ]
         }

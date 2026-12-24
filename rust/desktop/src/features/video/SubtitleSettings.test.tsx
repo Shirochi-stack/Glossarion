@@ -14,7 +14,7 @@ const meta = (o: Partial<SettingMeta> & { key: string; label: string }): Setting
 });
 
 const taxonomy: Taxonomy = {
-  total: 13,
+  total: 14,
   hidden: [],
   categories: [{ id: "output", title: "EPUB & PDF Output", icon: "file", subtabs: [{ title: "Subtitles", settings: [
     meta({ key: "video_output_mode", label: "Output", default: "mux", choices: [["mux", "Video"], ["files", "Files"]] }),
@@ -28,7 +28,8 @@ const taxonomy: Taxonomy = {
     meta({ key: "video_ocr_language", label: "Subtitle language", default: "auto", choices: [["auto", "Auto-detect"]] }),
     meta({ key: "video_ocr_use_detector", label: "Find the text lines first", type: "bool", default: true }),
     meta({ key: "video_ocr_skip_pinyin_lines", label: "Leave out pinyin lines", type: "bool", default: true }),
-    meta({ key: "video_ocr_user_prompt", label: "User prompt (Vision Keys)", type: "str", default: "OCR this." }),
+    meta({ key: "video_ocr_system_prompt", label: "OCR prompts", type: "str", default: "Only the text." }),
+    meta({ key: "video_ocr_user_prompt", label: "OCR user prompt", type: "str", default: "OCR this.", managed_by: "subtitle_ocr_prompts" }),
     meta({ key: "video_ocr_workers", label: "Pictures at once", type: "int", default: 4 }),
   ] }] }, { id: "network", title: "Network & Keys", icon: "key", subtabs: [{ title: "Keys & Endpoints", settings: [
     meta({ key: "qa_scan_keys", label: "QA Scan Keys", type: "list", default: [], managed_by: "keys", category: "network", subtab: "Keys & Endpoints" }),
@@ -117,9 +118,10 @@ describe("Settings > Subtitles", () => {
 
   it("picks what reads picture subtitles; its settings follow the choice", async () => {
     const { row, config } = await mount();
-    const shown = () => ["language", "use_detector", "skip_pinyin_lines", "user_prompt", "workers"]
+    const shown = () => ["language", "use_detector", "skip_pinyin_lines", "system_prompt", "user_prompt", "workers"]
       .filter((name) => document.querySelector(`[data-setting="video_ocr_${name}"]`));
-    expect(shown()).toEqual(["language", "use_detector", "skip_pinyin_lines"]);
+    // what Vision Keys uses can always be set
+    expect(shown()).toEqual(["language", "use_detector", "skip_pinyin_lines", "system_prompt", "workers"]);
     const pick = async (name: string) => {
       fireEvent.click(row("video_ocr_model").getByRole("button", { name: "Read with" }));
       fireEvent.click(await screen.findByRole("option", { name }));
@@ -134,17 +136,31 @@ describe("Settings > Subtitles", () => {
     fireEvent.blur(typed());
     await waitFor(() => expect(config().video_ocr_model).toBe("hf:me/ocr"));
     expect(row("video_ocr_model").getByText("Hugging Face: me/ocr")).toBeTruthy();
-    expect(shown()).toEqual(["use_detector", "skip_pinyin_lines"]);
+    expect(shown()).toEqual(["use_detector", "skip_pinyin_lines", "system_prompt", "workers"]);
     await pick("Vision Keys (every entry)");
-    expect(shown()).toEqual(["skip_pinyin_lines", "user_prompt", "workers"]);
-    // the prompt is the user's own; its built-in text comes back with the button
-    const reset = () => row("video_ocr_user_prompt").getByRole("button", { name: "Reset to default" }) as HTMLButtonElement;
-    expect(reset().disabled).toBe(true);
-    const box = row("video_ocr_user_prompt").getByLabelText("User prompt (Vision Keys)");
-    fireEvent.change(box, { target: { value: "Read it." } });
-    fireEvent.blur(box);
-    expect(config().video_ocr_user_prompt).toBe("Read it.");
-    fireEvent.click(reset());
+    expect(shown()).toEqual(["skip_pinyin_lines", "system_prompt", "workers"]);
+  });
+
+  it("edits both OCR prompts in one window", async () => {
+    const { row, config } = await mount();
+    const open = () => {
+      fireEvent.click(row("video_ocr_system_prompt").getByRole("button", { name: "📝 Prompts" }));
+      return within(screen.getByRole("dialog", { name: "OCR prompts" }));
+    };
+    let editor = open();
+    const text = (name: string) => editor.getByLabelText(name) as HTMLTextAreaElement;
+    expect([text("System prompt").value, text("User prompt").value]).toEqual(["Only the text.", "OCR this."]);
+    fireEvent.change(text("User prompt"), { target: { value: "Read it." } });
+    fireEvent.click(editor.getByRole("button", { name: "Cancel" }));
+    expect(config().video_ocr_user_prompt).toBeUndefined();
+    editor = open();
+    fireEvent.change(text("User prompt"), { target: { value: "Read it." } });
+    fireEvent.click(editor.getByRole("button", { name: "Save" }));
+    expect(config()).toMatchObject({ video_ocr_system_prompt: "Only the text.", video_ocr_user_prompt: "Read it." });
+    editor = open();
+    expect(text("User prompt").value).toBe("Read it.");
+    fireEvent.click(editor.getByRole("button", { name: "Reset to default" }));
+    fireEvent.click(editor.getByRole("button", { name: "Save" }));
     expect(config().video_ocr_user_prompt).toBe("OCR this.");
   });
 

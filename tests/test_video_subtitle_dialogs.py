@@ -217,8 +217,9 @@ def test_the_ocr_settings(monkeypatch):
     pools = []
     asked = []
     monkeypatch.setattr(qt_widget_helpers, "open_qa_prompt_editor",
-                        lambda _parent, _title, label, text, default, on_save: (asked.append((label, text == default)),
-                                                                                on_save(label, None)))
+                        lambda _parent, _title, label, text, default, on_save, *, second, about: (
+                            asked.append((label, text == default, second[0], second[1] == second[2], about)),
+                            on_save(label, second[0])))
     monkeypatch.setattr(other_settings, "_create_preview_pool_button", lambda gui, pool, text, tooltip=None, parent=None: (
         pools.append((pool, text)), sd.StyleDialog._button(text, lambda: None))[1])
     owner.section = other_settings._create_subtitles_section(owner, owner)
@@ -229,8 +230,11 @@ def test_the_ocr_settings(monkeypatch):
         return [(models.itemData(row), models.itemText(row)) for row in range(models.count())]
 
     assert rows() == so.model_choices(config) + [("custom", so.CUSTOM_LABEL)] and "video_ocr_model" not in config
-    prompts = (owner.video_ocr_system_prompt_btn, owner.video_ocr_user_prompt_btn)
-    assert owner.video_ocr_language_combo.isEnabled() and not any(button.isEnabled() for button in prompts)
+    # what Vision Keys uses can always be set, also while a model on this computer reads
+    assert owner.video_ocr_language_combo.isEnabled() and owner.video_ocr_prompts_btn.isEnabled()
+    assert owner.video_ocr_workers_spin.isEnabled() and owner.video_ocr_delay_spin.isEnabled()
+    # the dialog's stylesheet restyles a plain QSpinBox: both are the same kind
+    assert type(owner.video_ocr_workers_spin) is type(owner.video_ocr_delay_spin)
     owner.video_ocr_language_combo.setCurrentIndex(owner.video_ocr_language_combo.findData("japanese"))
     models.setCurrentIndex(models.findData("pool:gpt-4o"))
     assert (config["video_ocr_model"], config["video_ocr_language"]) == ("pool:gpt-4o", "japanese")
@@ -241,10 +245,9 @@ def test_the_ocr_settings(monkeypatch):
     for box in owner.video_ocr_checkboxes.values():
         assert box.isChecked()
         box.setChecked(False)
-    for button in prompts:
-        assert button.isEnabled()
-        button.click()
-    assert asked == [(so.SYSTEM_PROMPT_LABEL, True), (so.USER_PROMPT_LABEL, True)]
+    owner.video_ocr_prompts_btn.click()
+    assert asked == [(so.SYSTEM_PROMPT_LABEL, True, so.USER_PROMPT_LABEL, True, so.PROMPTS_TIP)]
+    assert config["video_ocr_workers"] == 9 and isinstance(config["video_ocr_workers"], int)
     assert so.load(config) == so.OcrSettings("pool:gpt-4o", "japanese", False, False, False, False, so.SYSTEM_PROMPT_LABEL,
                                              so.USER_PROMPT_LABEL, 9, 1.5)
     # a model of the user's own

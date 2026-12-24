@@ -947,9 +947,11 @@ TOOLTIP_OVERRIDES = {
         "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."),
     "video_ocr_skip_romanization_lines": (
         "Only in pictures that also have Chinese, Japanese or Korean text, so subtitles in other languages stay whole."),
-    "video_ocr_system_prompt": "What is sent with each picture, exactly as it is written here.",
-    "video_ocr_user_prompt": "What is sent with each picture, exactly as it is written here.",
-    "video_ocr_workers": "How many pictures are sent at the same time with Vision Keys.",
+    **dict.fromkeys(("video_ocr_system_prompt", "video_ocr_user_prompt"), (
+        "The system prompt and the user prompt sent with each picture, exactly as they are written here. For Vision Keys: "
+        "the models that run on this computer read without a prompt.")),
+    "video_ocr_workers": "How many pictures are sent at the same time. For Vision Keys.",
+    "video_ocr_api_delay": "The wait between two pictures. For Vision Keys.",
     # Glossary Refinement › Description tracker: its entry-type dropdown and Custom types (taxonomy.json words)
     "glossary_description_tracker_mode": (
         "Which entry types the Description tracker keeps earlier descriptions of: Characters (the types with "
@@ -1077,7 +1079,6 @@ VISIBLE_IF = {
     # Other Settings › Subtitles › Picture subtitles (OCR): what the chosen model uses
     "video_ocr_language": "subtitle_ocr:auto",
     "video_ocr_use_detector": "subtitle_ocr:local",
-    **{f"video_ocr_{name}": "subtitle_ocr:keys" for name in ("system_prompt", "user_prompt", "workers", "api_delay")},
     # Glossary Manager: the extraction prompt (modes with extraction), the append format
     # (Append Glossary on) and the Minimal tab's Targeted Extraction Settings (Minimal mode)
     "unified_auto_glosary_prompt3": "glossary:extraction_prompt",
@@ -1164,8 +1165,8 @@ LABEL_OVERRIDES = {
     "video_ocr_flatten_to_white": "Dark text on white",
     "video_ocr_skip_pinyin_lines": "Leave out pinyin lines",
     "video_ocr_skip_romanization_lines": "Leave out romanization lines",
-    "video_ocr_system_prompt": "System prompt (Vision Keys)",
-    "video_ocr_user_prompt": "User prompt (Vision Keys)",
+    "video_ocr_system_prompt": "OCR prompts",
+    "video_ocr_user_prompt": "OCR user prompt",
     "video_ocr_workers": "Pictures at once",
     "video_ocr_api_delay": "Delay between requests (s)",
 }

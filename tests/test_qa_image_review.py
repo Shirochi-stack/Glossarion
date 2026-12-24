@@ -578,6 +578,21 @@ def test_the_prompt_editor_saves_the_text_with_or_without_a_role_and_resets_to_t
         dialog.close()
         dialog.deleteLater()
 
+    saved.clear()   # a system prompt with its user prompt
+    dialog = helpers.open_qa_prompt_editor(None, 'T', 'System', 's', 'sd', lambda *texts: saved.append(texts),
+                                           second=('User', 'u', 'ud'), about='What they are for')
+    try:
+        system, user = dialog.findChildren(QTextEdit)
+        assert (system.toPlainText(), user.toPlainText()) == ('s', 'u')
+        user.setPlainText(' mine ')
+        [b for b in dialog.findChildren(helpers.QPushButton) if 'Save' in b.text()][0].click()
+        assert saved == [('s', 'mine')]
+        [b for b in dialog.findChildren(helpers.QPushButton) if 'Reset' in b.text()][0].click()
+        assert (system.toPlainText(), user.toPlainText()) == ('sd', 'ud')
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
 
 class _QaOwner:
     """The QA Scanner settings dialog's owner: the mixin over a recording config (every other attribute a mock)."""

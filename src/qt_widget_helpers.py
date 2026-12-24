@@ -1240,16 +1240,19 @@ class BackupBrowserDialog(QDialog):
             self._refresh_info()
 
 
-def open_qa_prompt_editor(parent, title, label, text, default, on_save, *, role=None, placeholders=None):
+def open_qa_prompt_editor(parent, title, label, text, default, on_save, *, role=None, placeholders=None, second=None,
+                          about=''):
     """The QA Scanner's prompt editor (AI Truncation Detection and AI image review): a dialog with the prompt
     text, Reset to Default and a Save that hands the text (and the prompt role, when ``role`` is given:
     'system' or 'user') to ``on_save(text, role)``. ``placeholders``: ``{name: what it is filled with}``, shown
-    as links with a hover tooltip (``qt_widget_helpers.link_described_placeholders``)."""
+    as links with a hover tooltip (``qt_widget_helpers.link_described_placeholders``). ``second``: ``(label, text,
+    default)`` of another prompt under the first, a system prompt with its user prompt; Reset puts both back and Save
+    calls ``on_save(text, second text)``. ``about``: a line above them."""
     from PySide6.QtWidgets import QButtonGroup, QRadioButton, QTextEdit
 
     prompt_dlg = QDialog(parent)
     prompt_dlg.setWindowTitle(title)
-    prompt_dlg.resize(620, 400)
+    prompt_dlg.resize(*((620, 400) if second is None else (760, 620)))
     prompt_dlg.setStyleSheet("background-color: #1e1e1e; color: white;")
     playout = QVBoxLayout(prompt_dlg)
     playout.setContentsMargins(12, 12, 12, 12)
@@ -1313,28 +1316,37 @@ def open_qa_prompt_editor(parent, title, label, text, default, on_save, *, role=
         role_h.addStretch()
         playout.addWidget(role_row)
 
-    plabel = QLabel(label)
-    plabel.setFont(QFont('Arial', 9))
-    plabel.setStyleSheet("color: #9ca3af;")
-    plabel.setWordWrap(True)
-    playout.addWidget(plabel)
+    def _note(note):
+        line = QLabel(note)
+        line.setFont(QFont('Arial', 9))
+        line.setStyleSheet("color: #9ca3af;")
+        line.setWordWrap(True)
+        playout.addWidget(line)
 
-    p_edit = QTextEdit()
-    p_edit.setAcceptRichText(False)
-    p_edit.setPlainText(text)
-    p_edit.setFont(QFont('Consolas', 10))
-    p_edit.setStyleSheet("""
-        QTextEdit {
-            background-color: #2d2d2d;
-            color: #e0e0e0;
-            border: 1px solid #4a5568;
-            border-radius: 3px;
-            padding: 6px;
-        }
-    """)
+    def _field(field_label, field_text, stretch):
+        _note(field_label)
+        edit = QTextEdit()
+        edit.setAcceptRichText(False)
+        edit.setPlainText(field_text)
+        edit.setFont(QFont('Consolas', 10))
+        edit.setStyleSheet("""
+            QTextEdit {
+                background-color: #2d2d2d;
+                color: #e0e0e0;
+                border: 1px solid #4a5568;
+                border-radius: 3px;
+                padding: 6px;
+            }
+        """)
+        playout.addWidget(edit, stretch)
+        return edit
+
+    if about:
+        _note(about)
+    p_edit = _field(label, text, 2)
     if placeholders:
         link_described_placeholders(p_edit, placeholders)
-    playout.addWidget(p_edit)
+    second_edit = _field(second[0], second[1], 1) if second is not None else None
 
     btn_row = QHBoxLayout()
     reset_btn = QPushButton("🔄 Reset to Default")
@@ -1347,11 +1359,14 @@ def open_qa_prompt_editor(parent, title, label, text, default, on_save, *, role=
     def _reset_all_defaults():
         reply = QMessageBox.question(
             prompt_dlg, "Confirm Reset",
-            "Are you sure you want to reset the prompt to its default?\nThis action cannot be undone.",
+            ("Are you sure you want to reset the prompt to its default?" if second is None else
+             "Are you sure you want to reset both prompts to their defaults?") + "\nThis action cannot be undone.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if reply == QMessageBox.Yes:
             p_edit.setPlainText(default)
+            if second_edit is not None:
+                second_edit.setPlainText(second[2])
             if system_radio is not None:
                 system_radio.setChecked(True)
     reset_btn.clicked.connect(_reset_all_defaults)
@@ -1367,7 +1382,7 @@ def open_qa_prompt_editor(parent, title, label, text, default, on_save, *, role=
 
     def _save_prompt():
         new_role = None if role is None else ('user' if user_radio.isChecked() else 'system')
-        on_save(p_edit.toPlainText().strip(), new_role)
+        on_save(p_edit.toPlainText().strip(), new_role if second_edit is None else second_edit.toPlainText().strip())
         flash_saved(save_btn, then=prompt_dlg.accept)
     save_btn.clicked.connect(_save_prompt)
     btn_row.addWidget(save_btn)

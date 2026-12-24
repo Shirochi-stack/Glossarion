@@ -41,6 +41,8 @@ const RELEASE_BASE: &str = "https://github.com/eugeneware/ffmpeg-static/releases
 const MARKER_FILE: &str = "installed.json";
 /// The install run, shared by the Optional downloads row and the package.
 pub const KIND: &str = "ffmpeg";
+/// The package's name.
+const TITLE: &str = "Video subtitles (ffmpeg)";
 
 /// Shown wherever a step needs ffmpeg before the user downloaded it.
 pub const NOT_INSTALLED: &str =
@@ -293,6 +295,39 @@ pub fn start_install(data_dir: &Path) -> Result<bool> {
 
 pub fn cancel_install(data_dir: &Path) {
     crate::manga_deps::cancel_install_of(data_dir, KIND);
+}
+
+/// Install what is missing now and wait for it: a run needs ffmpeg and it is not here. Joins a download that is
+/// already going on. `cancel` stops the download (it resumes later), unless something else started it.
+pub async fn install_and_wait(data_dir: &Path, cancel: &CancellationToken, log: &impl Fn(String)) -> Result<()> {
+    let failed = |e: String| anyhow!("{TITLE} could not be installed: {e}");
+    let size: u64 = missing_assets(data_dir).iter().map(|a| a.size).sum();
+    log(format!("📦 Installing {TITLE} ({}). It is only needed once...", crate::packages::format_size(size)));
+    let own = start_install(data_dir).map_err(|e| failed(e.to_string()))?;
+    let installer = installer_for(data_dir, KIND);
+    let mut shown = 0;
+    loop {
+        if cancel.is_cancelled() {
+            if own {
+                cancel_install(data_dir);
+            }
+            bail!("Cancelled");
+        }
+        let now = installer.progress();
+        if !now.running {
+            if missing_assets(data_dir).is_empty() {
+                log(format!("✅ {TITLE} is installed"));
+                return Ok(());
+            }
+            return Err(failed(now.error.unwrap_or_else(|| "the download was cancelled".into())));
+        }
+        let percent = (now.done_bytes * 100).checked_div(now.total_bytes).unwrap_or(0);
+        if percent >= shown + 25 {
+            shown = percent / 25 * 25;
+            log(format!("📦 {TITLE}: {percent}%"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 async fn install(data: PathBuf, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
@@ -740,6 +775,11 @@ mod tests {
         let bin = install_asset(tmp.path(), asset, &asset.url(), &cancel, &mut |_| {}, &|_| {}).await.unwrap();
         assert_eq!(ffmpeg_path(tmp.path()), Some(bin.clone()));
         assert!(!status(tmp.path()).installed, "ffprobe is still missing");
+        // a run installs the rest by itself
+        let lines = std::sync::Mutex::new(Vec::new());
+        install_and_wait(tmp.path(), &cancel, &|line| lines.lock().unwrap().push(line)).await.unwrap();
+        assert!(status(tmp.path()).installed, "{lines:?}");
+        assert!(lines.lock().unwrap().last().unwrap().contains("is installed"));
 
         let clip = tmp.path().join("clip.mp4");
         let args: Vec<String> = [

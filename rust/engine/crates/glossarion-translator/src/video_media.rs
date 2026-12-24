@@ -968,6 +968,15 @@ impl FfmpegTools {
         Ok(FfmpegTools { ffmpeg: tool("ffmpeg")?, ffprobe: tool("ffprobe")? })
     }
 
+    /// [`Self::find`], installing them when they are not here.
+    pub async fn find_or_install(data_dir: &Path, cancel: &CancellationToken, log: &impl Fn(String)) -> Result<FfmpegTools> {
+        if let Ok(tools) = Self::find(data_dir) {
+            return Ok(tools);
+        }
+        ffmpeg_deps::install_and_wait(data_dir, cancel, log).await?;
+        Self::find(data_dir)
+    }
+
     fn run(&self, args: Vec<String>, about: &Path, loglevel: &str, cancel: Cancel) -> Result<String> {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             bail!("Cancelled");
