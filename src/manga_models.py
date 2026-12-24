@@ -236,9 +236,9 @@ class ModelSpec:
 _RTDETR_REPO = "ogkalu/comic-text-and-bubble-detector"
 _RTDETR_REVISION = "16e8a622f91fabc6b5b65c96d32d1183f8843546"
 _PPOCR_MANGA_REPO = "Kellenok/PP-OCRv6_manga"
-_PPOCR_MANGA_REVISION = "b3b65cbd29cd0240a6b471e49373eb5a80abacee"
-# The repository was rewritten and the revision above is gone; the detector is pinned to a
-# revision that exists (det/manga_det.onnx there).
+# The repository was rewritten and old revisions are gone. The reader and its characters are the
+# same v0.2 files at a revision that exists; the detector has its own (det/manga_det.onnx there).
+_PPOCR_MANGA_REVISION = "de0e793da4e213f4b13c738204fe2a832f16d57c"
 _PPOCR_MANGA_DET_REVISION = "d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a"
 _PPOCR_KOREAN_REPO = "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx"
 _PPOCR_KOREAN_REVISION = "5c6f574b8e2230adf4287b33e736d71b9fabd28e"

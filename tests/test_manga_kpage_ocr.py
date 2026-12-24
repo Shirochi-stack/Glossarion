@@ -69,6 +69,15 @@ def test_manga_detector_is_pinned_to_a_revision_that_exists():
     assert det.sha256 == "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172"
 
 
+def test_manga_reader_is_pinned_to_a_revision_that_exists():
+    rec, chars = manga_models.get_spec("ppocr_manga_rec"), manga_models.get_spec("ppocr_manga_dict")
+    revision = "de0e793da4e213f4b13c738204fe2a832f16d57c"
+    assert (rec.revision, rec.filename, rec.size) == (revision, "rec/manga_rec_v0.2.onnx", 21167540)
+    assert rec.sha256 == "de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888"
+    assert (chars.revision, chars.filename, chars.size) == (revision, "ppocrv6_dict.txt", 74947)
+    assert chars.sha256 == "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"
+
+
 @pytest.mark.parametrize("system,machine,expected", [
     ("Windows", "AMD64", "llama_cpp_windows_x64"),
     ("Darwin", "arm64", "llama_cpp_darwin_arm64"),
