@@ -41,6 +41,8 @@ class DesktopGoogleSignIn:
     def __init__(self, run_io: Optional[Callable[..., Any]] = None) -> None:
         self.run_io = run_io
         self._cancel: Optional[Callable[[], None]] = None
+        #: told (on the UI loop) that the sign-in window has to wait for another program
+        self.notify: Optional[Callable[[str], Any]] = None
 
     async def _thread(self, fn: Callable[..., Any], *args: Any) -> Any:
         if self.run_io is not None:
@@ -68,11 +70,18 @@ class DesktopGoogleSignIn:
         closed. Raises RuntimeError with the reason when the browser could not open (no Chrome / Edge)."""
         import gemini_free
 
+        loop, notify = asyncio.get_running_loop(), self.notify
+
+        def waits(message: str) -> None:
+            log.info("%s", message)
+            if notify is not None:
+                loop.call_soon_threadsafe(notify, message)
+
         cancel_check, cancel = _cancel_flag()
         self._cancel = cancel
         try:
             await self._thread(lambda: gemini_free.login(log_fn=lambda line: log.info("%s", line),
-                                                         cancel_check=cancel_check))
+                                                         cancel_check=cancel_check, on_wait=waits))
         except gemini_free.AIModeError as exc:
             if exc.kind == gemini_free.KIND_CANCELLED:
                 return False
@@ -82,11 +91,29 @@ class DesktopGoogleSignIn:
         self._reset_session()
         return True
 
+    @property
+    def signing_in(self) -> bool:
+        return self._cancel is not None
+
     def cancel(self) -> None:
         """End a sign-in window that is still waiting."""
         stop = self._cancel
         if stop is not None:
             stop()
+
+    async def confirm_sign_out(self, page: Any) -> bool:
+        """Whether to go on with a sign-out: asks first when another program uses the sign-in browser."""
+        import gemini_free
+
+        warning = await self._thread(gemini_free.logout_warning)
+        if not warning or page is None:
+            return True
+        from glossarion_mobile.ui.components.dialogs import ConfirmDialog
+
+        dialog = self.last_dialog = ConfirmDialog(title="Google Account", body=f"⚠️ {warning}\n\nDo you want to log out?",
+                                                  confirm_label="Log out", cancel_label="Cancel")
+        dialog.dialog.key = "google-logout-warning"
+        return await dialog.ask(page)
 
     async def sign_out(self) -> None:
         """Forget the saved Google session (``gemini_free.logout``: the marker and the profile's cookies)."""

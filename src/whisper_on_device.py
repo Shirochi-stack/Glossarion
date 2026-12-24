@@ -149,9 +149,10 @@ def _samples(path: str) -> Any:
 
 def transcribe(model: str, path: str, *, language: str = "", hint: str = "",
                should_stop: Optional[Callable[[], bool]] = None,
-               progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+               progress: Optional[Callable[[str], None]] = None,
+               heard: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
     """The speech in the WAV ``path`` with the Whisper file ``model``. ``language``: a code, "" to detect it; ``hint``:
-    Whisper's prompt (names and terms)."""
+    Whisper's prompt (names and terms); ``heard(segment)`` is told each segment as soon as Whisper has it."""
     stopped = [False]
 
     def go_on(*_args: Any) -> bool:
@@ -179,7 +180,19 @@ def transcribe(model: str, path: str, *, language: str = "", hint: str = "",
                 said[0] = time.monotonic()
                 progress(f"{percent}%")
 
+        def segment(number: int) -> Dict[str, Any]:
+            return {"start": engine.whisper_full_get_segment_t0(context, number) / 100,
+                    "end": engine.whisper_full_get_segment_t1(context, number) / 100,
+                    "text": _text(engine.whisper_full_get_segment_text(context, number))}
+
+        def tell(_context: Any, new: int) -> None:
+            total = engine.whisper_full_n_segments(context)
+            for number in range(total - new, total):
+                heard(segment(number))
+
         options.set_progress_callback(report)
+        if heard:
+            options.set_new_segment_callback(tell)
         options.set_encoder_begin_callback(go_on)
         options.set_abort_callback(lambda: not go_on())
         code = engine.whisper_full(context, options, samples, len(samples))
@@ -187,10 +200,7 @@ def transcribe(model: str, path: str, *, language: str = "", hint: str = "",
             raise WhisperStopped("Transcription stopped.")
         if code:
             raise WhisperError(f"Whisper failed on {os.path.basename(path)} (code {code}).")
-        segments = [{"start": engine.whisper_full_get_segment_t0(context, number) / 100,
-                     "end": engine.whisper_full_get_segment_t1(context, number) / 100,
-                     "text": _text(engine.whisper_full_get_segment_text(context, number))}
-                    for number in range(engine.whisper_full_n_segments(context))]
+        segments = [segment(number) for number in range(engine.whisper_full_n_segments(context))]
         return {"language": engine.whisper_lang_str(engine.whisper_full_lang_id(context)), "segments": segments}
 
 

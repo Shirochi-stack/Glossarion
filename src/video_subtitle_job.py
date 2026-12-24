@@ -321,10 +321,10 @@ def _plan(record: dict, wav: str, max_seconds: float, cancel: Any) -> List[dict]
     return parts
 
 
-def transcribe_video(folder: str, info: Any, language: str, send: Callable[[str], Sequence[Any]], max_bytes: int,
+def transcribe_video(folder: str, info: Any, language: str, send: Callable[[str, float], Sequence[Any]], max_bytes: int,
                      workers: int = 1, cancel: Any = None, log: Callable[[str], Any] = print) -> str:
-    """Transcribe the audio in parts and write the source subtitle and the transcript. ``send(wav) -> cues`` sends one
-    part (``UnifiedClient.transcribe_audio``); ``workers`` parts at once. Every part's answer is saved, so a later run
+    """Transcribe the audio in parts and write the source subtitle and the transcript. ``send(wav, start) -> cues``
+    sends one part (``UnifiedClient.transcribe_audio``) that starts at ``start`` seconds; ``workers`` parts at once. Every part's answer is saved, so a later run
     sends only the parts that are missing."""
     name = os.path.basename(info.path)
     stem = os.path.splitext(name)[0]
@@ -368,7 +368,7 @@ def transcribe_video(folder: str, info: Any, language: str, send: Callable[[str]
     return _keep_source(folder, path, "transcribed", spoken)
 
 
-def _send_parts(folder: str, wav: str, parts: List[dict], send: Callable[[str], Sequence[Any]], workers: int,
+def _send_parts(folder: str, wav: str, parts: List[dict], send: Callable[[str, float], Sequence[Any]], workers: int,
                 cancel: Any, log: Callable[[str], Any]) -> None:
     stop = threading.Event()   # an answer that every other part would get too (no key, wrong model, declined download)
     waiting = [n for n, part in enumerate(parts) if part["status"] != "done"]
@@ -386,7 +386,7 @@ def _send_parts(folder: str, wav: str, parts: List[dict], send: Callable[[str], 
             video_media.cut_wav(wav, video_media.AudioPart(number, part["start"], part["end"]), path)
         try:
             note(number, status="in progress", error="")
-            cues = [[cue.start, cue.end, cue.text] for cue in send(path)]
+            cues = [[cue.start, cue.end, cue.text] for cue in send(path, part["start"])]
             note(number, status="done", cues=cues)
             log(f"🎙️ Part {number + 1}/{len(parts)} transcribed ({len(cues)} lines)")
         except Exception as exc:
@@ -1002,7 +1002,7 @@ class VideoSubtitleMixin:
             batch = bool(self.batch_translation_var)
             return transcribe_video(
                 folder, info, settings.source_language,
-                lambda wav: client.transcribe_audio(wav, settings.source_language, prompt, terms),
+                lambda wav, start: client.transcribe_audio(wav, settings.source_language, prompt, terms, start),
                 transcription_core.max_part_bytes(entries), int(self.batch_size_var) if batch else 1,
                 self._video_cancelled, self.append_log)
         finally:

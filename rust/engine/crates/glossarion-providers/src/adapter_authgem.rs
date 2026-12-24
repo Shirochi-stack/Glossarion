@@ -68,6 +68,8 @@ const GEMINI_APP_SETTLE: Duration = Duration::from_secs(20);
 /// How long a request waits for the Google Login profile held by another process
 /// (Chrome allows one browser per profile).
 const GOOGLE_PROFILE_HANDOFF_WAIT: Duration = Duration::from_secs(120);
+/// The same for the sign-in window, which can be cancelled.
+const GOOGLE_LOGIN_HANDOFF_WAIT: Duration = Duration::from_secs(300);
 /// The sign-in window's time limit.
 const GOOGLE_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -93,7 +95,7 @@ pub const SESSION_ENDED: &str =
     "The saved Google session ended. Sign in again under Settings → Providers → AuthGem (Gemini Web).";
 pub const BROWSER_IN_USE: &str =
     "authgem/ could not open its Google Login browser: another Glossarion window or process kept using \
-     it for 2 minutes. Chrome lets one browser use the profile at a time; let the other Glossarion finish \
+     it for minutes. Chrome lets one browser use the profile at a time; let the other Glossarion finish \
      (or close its Google Login window) and try again.";
 const NEEDS_BROWSER: &str =
     "AuthGem needs Chrome/Chromium/Edge installed. Install one or set GLOSSARION_BROWSER / CHROME_PATH.";
@@ -1167,8 +1169,8 @@ fn browser_args(port: u16, profile: &Path, visible: bool) -> Vec<String> {
     args
 }
 
-/// The browser of the Google Login profile and a page target of it. A request waits up to 2 minutes
-/// for a profile another process holds (`BROWSER_IN_USE` after that); the visible login says so at once.
+/// The browser of the Google Login profile and a page target of it. Both a request and the visible login wait
+/// for a profile another process holds (`BROWSER_IN_USE` after that); a request stops waiting at a sign-out.
 async fn launch_browser(
     manifest: &ProviderManifest,
     visible: bool,
@@ -1178,7 +1180,7 @@ async fn launch_browser(
     std::fs::create_dir_all(&profile)?;
     let handoff_deadline = Instant::now()
         + if visible {
-            Duration::ZERO
+            GOOGLE_LOGIN_HANDOFF_WAIT
         } else {
             GOOGLE_PROFILE_HANDOFF_WAIT
         };
@@ -1199,7 +1201,13 @@ async fn launch_browser(
                 if Instant::now() >= handoff_deadline {
                     return Err(web_error(WebErrorKind::Browser, BROWSER_IN_USE));
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                // start again once the other browser has closed
+                while profile_in_use(&profile) && Instant::now() < handoff_deadline {
+                    if !visible && !authgem_has_session(manifest) {
+                        return Err(web_error(WebErrorKind::Auth, SESSION_ENDED));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
             }
         }
     }
@@ -1731,15 +1739,112 @@ pub async fn authgem_login(manifest: &ProviderManifest) -> Result<String> {
     Ok((if warn { LOGIN_APP_NOT_SIGNED_IN } else { LOGIN_SAVED }).to_string())
 }
 
-/// Forget the saved Google session: the marker, and the profile with its cookies.
+/// What to tell the user before a sign-out while another program uses the sign-in browser (Python
+/// `gemini_free.logout_warning`); blocks while it looks up the program.
+pub fn authgem_logout_warning(manifest: &ProviderManifest) -> Option<String> {
+    let profile = authgem_profile_dir(manifest);
+    if authgem_browser_lock().try_lock().is_err() || !profile_in_use(&profile) {
+        return None;
+    }
+    let program = profile_user(&running_processes(), &profile.to_string_lossy());
+    // Chrome's lock can outlive a crash there
+    if program.is_none() && !cfg!(windows) {
+        return None;
+    }
+    Some(logout_warning(&program.unwrap_or_default()))
+}
+
+fn logout_warning(program: &str) -> String {
+    let program = if program.is_empty() { "Another program" } else { program };
+    format!(
+        "{program} is using Glossarion's Google sign-in browser right now.\n\nIf you log out now, Glossarion stops using the \
+         account at once, but the Google cookies stay in that browser until your next sign-in. To remove them now, close \
+         that program first."
+    )
+}
+
+struct Process {
+    id: u64,
+    parent: u64,
+    name: String,
+    command: String,
+}
+
+fn running_processes() -> Vec<Process> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process | \
+                      Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress";
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output();
+        let rows: Vec<Value> = output.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+        let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
+        rows.iter()
+            .map(|row| Process {
+                id: row["ProcessId"].as_u64().unwrap_or(0),
+                parent: row["ParentProcessId"].as_u64().unwrap_or(0),
+                name: text(row, "Name"),
+                command: text(row, "CommandLine"),
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("ps").args(["-axww", "-o", "pid=,ppid=,args="]).output();
+        let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                let (id, rest) = line.trim().split_once(char::is_whitespace)?;
+                let (parent, command) = rest.trim().split_once(char::is_whitespace)?;
+                let program = command.split_whitespace().next()?;
+                Some(Process {
+                    id: id.parse().ok()?,
+                    parent: parent.parse().ok()?,
+                    name: program.rsplit('/').next()?.to_string(),
+                    command: command.to_string(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The program whose browser holds `profile`, as `python.exe (draw.py)`; empty when only its browser is found.
+fn profile_user(processes: &[Process], profile: &str) -> Option<String> {
+    let fold = |text: &str| if cfg!(windows) { text.to_lowercase().replace('/', "\\") } else { text.to_string() };
+    let wanted = fold(&format!("--user-data-dir={profile}"));
+    let browser = processes.iter().find(|p| {
+        let command = fold(&p.command);
+        !command.contains("--type=")
+            && command.split_once(&wanted).is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with(['"', ' ']))
+    })?;
+    let Some(owner) = processes.iter().find(|p| p.id == browser.parent) else {
+        return Some(String::new());
+    };
+    let script = Regex::new(r#"([^\\/"\s]+\.py)(?:["\s]|$)"#).expect("a valid pattern");
+    Some(match script.captures(&owner.command) {
+        Some(found) => format!("{} ({})", owner.name, &found[1]),
+        None => owner.name.clone(),
+    })
+}
+
+/// Forget the saved Google session: the marker, and the profile with its cookies. Never waits long: without the
+/// marker no request uses the cookies. A running request's browser is waited for in the background; a profile that
+/// another program uses is left alone (the next sign-in clears its cookies).
 pub async fn authgem_logout(manifest: &ProviderManifest) -> Result<()> {
     mark_authgem_session(manifest, false, None);
     reset_web_session_cache();
-    let profile = authgem_profile_dir(manifest);
-    if profile.exists() {
+    let manifest = manifest.clone();
+    let clear = tokio::spawn(async move {
+        let profile = authgem_profile_dir(&manifest);
         let _guard = authgem_browser_lock().lock().await;
-        let _ = std::fs::remove_dir_all(&profile);
-    }
+        if !authgem_has_session(&manifest) && !profile_in_use(&profile) {
+            let _ = std::fs::remove_dir_all(&profile);
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(3), clear).await;
     Ok(())
 }
 
@@ -1988,6 +2093,27 @@ mod tests {
     use super::*;
     use crate::adapter::ChatMessage;
     use std::sync::Arc;
+
+    #[test]
+    fn a_sign_out_names_the_program_that_uses_the_browser() {
+        let process = |id, parent, name: &str, command: &str| Process { id, parent, name: name.into(), command: command.into() };
+        let browser = r#""C:/chrome.exe" --port=1 "--user-data-dir=C:/Users/me/google" about:blank"#;
+        let mut all = vec![
+            process(1, 0, "chrome.exe", r#"chrome.exe --user-data-dir=C:/Users/me/google2 x"#),
+            process(2, 9, "chrome.exe", r#"chrome.exe --type=renderer --user-data-dir=C:/Users/me/google x"#),
+            process(3, 4, "chrome.exe", browser),
+        ];
+        let user = |all: &[Process]| profile_user(all, "C:/Users/me/google");
+        assert_eq!(user(&all[..2]), None);
+        assert_eq!(user(&all).as_deref(), Some("")); // its program has ended
+        all.push(process(4, 0, "python.exe", r#"python.exe "C:/tools/draw.py" --now"#));
+        assert_eq!(user(&all).as_deref(), Some("python.exe (draw.py)"));
+        all[3].command = "python.exe".into();
+        assert_eq!(user(&all).as_deref(), Some("python.exe"));
+        assert!(logout_warning("python.exe").starts_with("python.exe is using"));
+        assert!(logout_warning("").starts_with("Another program is using"));
+        assert!(running_processes().iter().any(|p| p.id == u64::from(std::process::id()) && !p.name.is_empty()));
+    }
 
     /// A StreamGenerate frame line carrying `inner` (a JSON array) as the answer payload.
     fn answer_frame(inner: &Value) -> String {

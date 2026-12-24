@@ -356,11 +356,14 @@ def center_messagebox_buttons(
     *,
     min_button_width=None,
     min_button_height=None,
+    spacing=None,
 ):
     """Center message-box buttons and optionally enlarge their click targets."""
     button_box = msg_box.findChild(QDialogButtonBox)
     if button_box:
         button_box.setCenterButtons(True)
+        if spacing is not None:
+            button_box.layout().setSpacing(spacing)
         for button in button_box.buttons():
             if min_button_width is not None:
                 button.setMinimumWidth(min_button_width)
@@ -633,6 +636,24 @@ def dialog_button(text, kind):
     button.ensurePolished()
     button.setMinimumWidth(button.sizeHint().width())
     return button
+
+
+#: The answer buttons of a question: all this wide, with this much space between two.
+ANSWER_BUTTON_WIDTH = 150
+ANSWER_BUTTON_GAP = 14
+
+
+def centered_buttons(*buttons):
+    """A row with a question's answer buttons in the middle, equally wide."""
+    row = QHBoxLayout()
+    row.setSpacing(ANSWER_BUTTON_GAP)
+    width = max([ANSWER_BUTTON_WIDTH] + [button.sizeHint().width() for button in buttons])
+    row.addStretch()
+    for button in buttons:
+        button.setMinimumWidth(width)
+        row.addWidget(button)
+    row.addStretch()
+    return row
 
 
 # ── AI prompt placeholders shown like links ──────────────────────────────────────────────────────

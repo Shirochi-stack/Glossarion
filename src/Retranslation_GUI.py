@@ -16247,9 +16247,6 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             
             # Create a unique key for the current selection
             selection_key = tuple(sorted(selected_files))
-            video_languages = {path: video_subtitle_job.language_views(folder, record) for path, folder, record in videos}
-            if videos:  # a run that added a language, or the first transcript, gets a new window with its pages
-                selection_key += tuple(view for path, *_rest in videos for view in video_languages[path])
             
             # Check if we already have a cached dialog for this exact selection
             if (hasattr(self, '_multi_file_retranslation_dialog') and 
@@ -16386,11 +16383,12 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 notebook.addTab(tab_frame, file_base, key=os.path.abspath(file_path))
                 build_tasks.append(('epub_text', file_path, file_base, tab_frame, loading_label, None))
 
-            for file_path, folder, _record in videos:
-                from video_subtitle_dialogs import VideoPage
-                file_base = os.path.basename(file_path)
-                notebook.addTab(VideoPage(self, folder, dialog), f"🎬 {file_base}", key=os.path.abspath(file_path))
-                for language, source, work_folder in video_languages[file_path]:
+            def _add_language_pages(file_base, views):
+                """A page for each language of a video that has none yet: its page calls this when it opens and
+                again while a run writes the transcript or adds a language."""
+                for language, source, work_folder in views:
+                    if work_folder in dialog._pm_files:
+                        continue
                     tab_frame = QWidget()
                     QVBoxLayout(tab_frame).setContentsMargins(0, 0, 0, 0)
                     loading_label = QLabel(f"Loading {language}...")
@@ -16400,6 +16398,16 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     notebook.addTab(tab_frame, f"{file_base} · {language}", key=work_folder)
                     build_tasks.append(('epub_text', source, f"{file_base} · {language}", tab_frame, loading_label,
                                         work_folder))
+                    if not dialog._multi_file_tabs_building:   # the window is ready: build the new page now
+                        dialog._multi_file_tabs_building = True
+                        QTimer.singleShot(0, _build_next_tab)
+
+            dialog._multi_file_tabs_building = True
+            for file_path, folder, _record in videos:
+                from video_subtitle_dialogs import VideoPage
+                file_base = os.path.basename(file_path)
+                notebook.addTab(VideoPage(self, folder, dialog, _add_language_pages), f"🎬 {file_base}",
+                                key=os.path.abspath(file_path))
 
             for folder_path in folders:
                 build_tasks.append(('folder', folder_path, os.path.basename(folder_path) or folder_path, None, None, None))

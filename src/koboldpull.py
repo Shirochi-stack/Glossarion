@@ -492,9 +492,10 @@ def delete_stt_model(model: str) -> bool:
 
 def transcribe_here(model: str, wav: str, *, language: str = "", hint: str = "",
                     progress: Optional[Callable[[str], None]] = None,
-                    should_stop: Optional[Callable[[], bool]] = None) -> dict[str, Any]:
+                    should_stop: Optional[Callable[[], bool]] = None,
+                    heard: Optional[Callable[[dict[str, Any]], None]] = None) -> dict[str, Any]:
     """KoboldCpp's transcription answer from Whisper inside the app (:func:`on_device`); the model is downloaded on
-    first use, after asking."""
+    first use, after asking. ``heard(segment)``: each segment as soon as Whisper has it."""
     import whisper_on_device
     report = progress or (lambda message: print(f"🎙️ Whisper: {message}"))
     name = model[len(PREFIX):] if is_koboldpull(model) else model
@@ -509,7 +510,7 @@ def transcribe_here(model: str, wav: str, *, language: str = "", hint: str = "",
                 _download(item, report, should_stop, who="Whisper")
     try:
         return whisper_on_device.transcribe(need["model"], wav, language=language, hint=hint, should_stop=should_stop,
-                                            progress=lambda done: report(f"{name} {done}"))
+                                            progress=lambda done: report(f"{name} {done}"), heard=heard)
     except whisper_on_device.WhisperStopped as exc:
         raise KoboldPullCancelled(str(exc)) from exc
     except whisper_on_device.WhisperError as exc:

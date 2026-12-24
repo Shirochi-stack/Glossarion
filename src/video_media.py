@@ -13,14 +13,16 @@ runtime package, else ffmpeg and ffprobe on PATH), every run a process killed on
 alike. Phones cannot start programs: :class:`AvBackend` does the same with FFmpeg's libraries inside the app (PyAV).
 
 What needs no media library is plain functions: :func:`parse_probe`, :func:`find_sidecars`, :func:`pick_subtitle`,
-:func:`picture_times`, :func:`pick_audio`, :func:`plan_parts`, :func:`cut_wav`, :func:`mux_plan`,
-:func:`mux_command`.
+:func:`picture_times`, :func:`pick_audio`, :func:`plan_parts`, :func:`quiet_pieces`, :func:`cut_wav`,
+:func:`mux_plan`, :func:`mux_command`.
 
 ``cancel`` everywhere is a ``threading.Event`` or a callable that returns True to stop (:class:`MediaCancelled`).
 """
 from __future__ import annotations
 
+import array
 import hashlib
+import io
 import json
 import math
 import os
@@ -532,6 +534,53 @@ def cut_wav(path: str, part: AudioPart, out: str) -> str:
         target.setframerate(rate)
         target.writeframes(frames)
     return out
+
+
+#: A long part goes to Whisper on this computer in pieces of this many seconds while its lines are shown live.
+PIECE_SECONDS = (30, 60)
+_FRAMES = 50        # loudness is compared in frames of 1/50 second,
+_QUIET_FRAMES = 20  # 0.4 seconds together
+
+
+def quiet_pieces(samples: Sequence[int], rate: int) -> List[Tuple[int, int]]:
+    """``(first, last)`` sample of each piece: cut at the quietest 0.4 seconds between its 30th and 60th second."""
+    frame, start, pieces = rate // _FRAMES, 0, []
+    shortest, longest = (seconds * rate for seconds in PIECE_SECONDS)
+    while len(samples) - start > longest:
+        first = start + shortest
+        levels = [sum(map(abs, samples[at:at + frame:8]))
+                  for at in range(first, start + longest - frame + 1, frame)]
+        level = lowest = sum(levels[:_QUIET_FRAMES])
+        quiet = 0
+        for number in range(_QUIET_FRAMES, len(levels)):
+            level += levels[number] - levels[number - _QUIET_FRAMES]
+            if level <= lowest:
+                lowest, quiet = level, number - _QUIET_FRAMES + 1
+        cut = first + (quiet + _QUIET_FRAMES // 2) * frame
+        pieces.append((start, cut))
+        start = cut
+    return pieces + [(start, len(samples))]
+
+
+def wav_pieces(path: str) -> List[Tuple[float, float, bytes]]:
+    """The extracted WAV as ``(start, end, WAV file)`` pieces (:func:`quiet_pieces`); a short one is one piece."""
+    with wave.open(path, "rb") as source:
+        rate, params = source.getframerate(), source.getparams()
+        samples = array.array("h", source.readframes(source.getnframes()))
+    if sys.byteorder == "big":
+        samples.byteswap()
+    pieces = []
+    for first, last in quiet_pieces(samples, rate):
+        part, held = samples[first:last], io.BytesIO()
+        if sys.byteorder == "big":
+            part.byteswap()
+        with wave.open(held, "wb") as target:
+            target.setnchannels(params.nchannels)
+            target.setsampwidth(params.sampwidth)
+            target.setframerate(rate)
+            target.writeframes(part.tobytes())
+        pieces.append((first / rate, last / rate, held.getvalue()))
+    return pieces
 
 
 # ---- the copy with subtitles --------------------------------------------------------------------------------------

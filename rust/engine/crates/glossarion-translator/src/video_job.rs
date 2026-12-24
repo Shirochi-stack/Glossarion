@@ -1804,7 +1804,7 @@ impl JobEngine {
             }
             note(number, json!({"status": "in progress", "error": ""}))?;
             let request =
-                AudioRequest { path: &path, language: &settings.source_language, prompt, glossary_terms: terms };
+                AudioRequest { path: &path, start: seconds(&parts[number], "start"), language: &settings.source_language, prompt, glossary_terms: terms };
             let answer = transcriber.transcribe(request, stop, lines).await;
             if path != wav {
                 let _ = std::fs::remove_file(&path);

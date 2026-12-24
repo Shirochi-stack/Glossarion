@@ -59,7 +59,7 @@ class VideoQuestions(KoboldConfirm):
 
     async def _show(self, title: str, body: list, problem_of: Callable[[], str]) -> bool:
         import flet as ft
-        from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body, dialog_column
+        from glossarion_mobile.ui.components.dialogs import center_answers, close_dialog, dialog_body, dialog_column
 
         page = self.page()
         if page is None:
@@ -86,8 +86,9 @@ class VideoQuestions(KoboldConfirm):
         dialog = ft.AlertDialog(
             modal=True, scrollable=True, key="video-question", title=ft.Text(title),
             content=dialog_body(dialog_column([*body, warning], spacing=4)),
-            actions=[ft.TextButton(content="Cancel", on_click=lambda e=None: finish(None)),
+            actions=[ft.OutlinedButton(content="Cancel", on_click=lambda e=None: finish(None)),
                      ft.FilledButton(content="Continue", key="video-question-continue", on_click=proceed)])
+        center_answers(dialog, page)
         # set before show (Flet wraps the handler present when the dialog opens)
         dialog.on_dismiss = lambda e: closed.done() or closed.set_result(False)
         self.last_dialog = dialog

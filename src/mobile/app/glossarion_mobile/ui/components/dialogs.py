@@ -30,6 +30,7 @@ __all__ = [
     "FRAME_PROBE_METHOD",
     "VIEWS_WAIT",
     "ConfirmDialog",
+    "center_answers",
     "change_views",
     "close_dialog",
     "dialog_body",
@@ -105,6 +106,13 @@ def dialog_column(controls: Sequence[ft.Control], spacing: float = 8) -> ft.Colu
     return ft.Column(list(controls), tight=True, spacing=spacing)
 
 
+def center_answers(dialog: ft.AlertDialog, page: Any) -> None:
+    """A question's answer buttons in the middle and equally wide (two still fit side by side on a phone)."""
+    dialog.actions_alignment = ft.MainAxisAlignment.CENTER
+    for button in dialog.actions:
+        button.width = 150 if (getattr(page, "width", None) or 0) >= 480 else 108
+
+
 class ConfirmDialog:
     def __init__(
         self,
@@ -157,6 +165,17 @@ class ConfirmDialog:
             self.state = "idle"
             self._set_running(False)
         page.show_dialog(self.dialog)
+
+    async def ask(self, page: Any) -> bool:
+        """Show it as a question and wait for the answer; closing it any other way is a No."""
+        answer: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.on_confirm = lambda: answer.done() or answer.set_result(True)
+        self.on_cancel = lambda: answer.done() or answer.set_result(False)
+        # set before show (Flet wraps the handler present when the dialog opens)
+        self.dialog.on_dismiss = lambda e: answer.done() or answer.set_result(False)
+        center_answers(self.dialog, page)
+        self.show(page)
+        return bool(await answer)
 
     def _close(self) -> None:
         close_dialog(self._page, self.dialog)

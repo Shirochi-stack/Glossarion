@@ -339,6 +339,26 @@ def parse_lines(text: Any, model: str = "") -> List[Cue]:
     return cues
 
 
+class LiveLines:
+    """Finds the finished lines of a :func:`parse_lines` answer while it is being written."""
+
+    def __init__(self) -> None:
+        self.text, self.shown = "", 0
+
+    def feed(self, text: str, last: bool = False) -> List[Cue]:
+        """The cues that ``text`` finished; ``last``: nothing follows, so the last cue is finished too."""
+        self.text += text
+        if not last and "\n" not in text:
+            return []
+        try:
+            cues = parse_lines(self.text if last else self.text.rpartition("\n")[0])
+        except TranscriptionError:
+            return []
+        ready = cues[self.shown:len(cues) if last else -1]   # the next line may go on with the last cue
+        self.shown += len(ready)
+        return ready
+
+
 def _drop_loops(cues: Sequence[Cue]) -> List[Cue]:
     """Whisper repeats one line over music and silence: a run of more than three equal lines keeps its first."""
     kept: List[Cue] = []
@@ -432,6 +452,12 @@ def split_cues(cues: Iterable[Cue]) -> List[Cue]:
         middle = cue.start + (cue.end - cue.start) * width(left) // (width(left) + width(right))
         result += split_cues([Cue(cue.start, middle, left), Cue(middle, cue.end, right)])
     return result
+
+
+def spoken_line(cue: Cue, start: float = 0) -> str:
+    """A line of the live log; ``start``: where its audio part starts, in seconds."""
+    seconds = (cue.start + _ms(start)) // 1000
+    return f"🎙️ [{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}] {cue.text}"
 
 
 def _stamp(ms: int) -> str:

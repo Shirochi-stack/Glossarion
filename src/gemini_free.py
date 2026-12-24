@@ -2149,6 +2149,31 @@ def _browser_binary() -> str:
 #: Seconds a headless request waits for the Google Login profile held by another Glossarion process
 #: (Chrome allows one browser per profile; the other closes when its requests end).
 GOOGLE_PROFILE_HANDOFF_WAIT = 120
+#: The same for the sign-in window, which says so and can be cancelled.
+GOOGLE_LOGIN_HANDOFF_WAIT = 300
+LOGIN_WAITS = ("Gemini Free: {program} is using Glossarion's Google sign-in browser. The sign-in window opens when it "
+               "has finished.")
+LOGOUT_BUSY = "Another program is using the sign-in browser now; its Google cookies are removed at your next sign-in."
+#: Told once when the sign-in window has to wait (set by ``login`` under ``_login_gate``).
+_on_login_wait: List[Optional[Callable[[str], None]]] = [None]
+
+
+def _login_waits() -> None:
+    if _on_login_wait[0] is not None:
+        _on_login_wait[0](LOGIN_WAITS.format(program=cdp_browser.profile_user(profile_dir()) or "Another program"))
+
+
+def _while_signed_in(cancel_check=None) -> tuple:
+    """``(cancel_check, opened)`` for a request on the saved session: until ``opened()`` was called (it has its tab),
+    logging out ends its wait for a browser that another program holds."""
+    waiting = [has_session()]
+
+    def check() -> bool:
+        if waiting[0] and not has_session():
+            raise AIModeError(GOOGLE_SESSION_ENDED, KIND_SIGN_IN)
+        return bool(cancel_check and cancel_check())
+
+    return check, lambda: waiting.__setitem__(0, False)
 
 
 @contextmanager
@@ -2166,9 +2191,9 @@ def _launch_google_browser(*, visible: bool = False, cancel_check=None):
             connect_message="Gemini Free could not connect to its browser.", visible=visible,
             # Remote debugging sets navigator.webdriver; Google treats such a browser as automated.
             extra_args=("--disable-blink-features=AutomationControlled", f"--window-size={width},{height}"),
-            # requests wait for another Glossarion process's browser on this profile to close; a login
-            # window says at once that the profile is busy
-            handoff_wait=0 if visible else GOOGLE_PROFILE_HANDOFF_WAIT,
+            # both wait for another process's browser on this profile to close; the login window says so
+            handoff_wait=GOOGLE_LOGIN_HANDOFF_WAIT if visible else GOOGLE_PROFILE_HANDOFF_WAIT,
+            on_wait=_login_waits if visible else None,
             cancel_check=cancel_check) as page:
         yield page
 
@@ -2202,11 +2227,14 @@ def _google_signed_in(page) -> bool:
     return any(str(cookie.get("name") or "") in _GOOGLE_SESSION_COOKIES and cookie.get("value") for cookie in cookies)
 
 
-def login(log_fn: Callable[[str], None] = print, cancel_check=None, timeout: int = 300) -> None:
+def login(log_fn: Callable[[str], None] = print, cancel_check=None, timeout: int = 300,
+          on_wait: Optional[Callable[[str], None]] = None) -> None:
     """Open the profile's browser window on Google's sign-in page and wait until the user
-    signed in there (``timeout`` seconds). The session stays in the profile."""
+    signed in there (``timeout`` seconds). The session stays in the profile. ``on_wait`` (default: ``log_fn``) is told
+    when the window first has to wait for another program."""
     target = f"{GOOGLE_SIGN_IN_URL}?{urlencode({'hl': 'en', 'continue': _build_search_base_url()})}"
-    with _login_gate:
+    with cdp_browser.serialized(_login_gate, _login_check, cancel_check):
+        _on_login_wait[0] = on_wait or log_fn
         with _LEASES.open_interactive(cancel_check) as page:
             # A session Google ended keeps its cookies: without this the SID check below would pass at
             # once and "save" the dead session. The profile holds nothing but this Google sign-in.
@@ -2296,10 +2324,26 @@ def _finish_gemini_app_sign_in(page, log_fn, cancel_check, deadline: float) -> N
            "session ended, select Google Login again and open gemini.google.com in that window.")
 
 
+LOGOUT_WARNING = (
+    "{program} is using Glossarion's Google sign-in browser right now.\n\nIf you log out now, Glossarion stops using the "
+    "account at once, but the Google cookies stay in that browser until your next sign-in. To remove them now, close "
+    "that program first.")
+
+
+def logout_warning() -> str:
+    """What to tell the user before a logout while another program uses the sign-in browser; "" when none does."""
+    if _LEASES.session is not None or not cdp_browser.profile_in_use(profile_dir()):
+        return ""
+    return LOGOUT_WARNING.format(program=cdp_browser.profile_user(profile_dir()) or "Another program")
+
+
 def logout(cancel_check=None) -> None:
-    """Forget the saved Google session: the marker, and the profile's cookies."""
+    """Forget the saved Google session: the marker, and the profile's cookies. Never waits for another program that
+    uses the profile (``LOGOUT_BUSY``): without the marker no request uses the cookies, and ``login`` clears them."""
     _mark_session(False)
-    with _login_gate:
+    with cdp_browser.serialized(_login_gate, _login_check, cancel_check):
+        if _LEASES.session is None and cdp_browser.profile_in_use(profile_dir()):
+            raise AIModeError(LOGOUT_BUSY, "browser_error")
         with _LEASES.open(cancel_check=cancel_check, prepare=lambda page: None) as page:
             page.call("Network.clearBrowserCookies")
 
@@ -2321,8 +2365,10 @@ def signed_in_tab(url: str, cancel_check=None):
     from it, so the session cookies never leave the browser that owns them)."""
     if not has_session():
         raise AIModeError(GOOGLE_SIGN_IN_NEEDED, KIND_SIGN_IN)
+    cancel_check, opened = _while_signed_in(cancel_check)
 
     def prepare(page) -> None:
+        opened()
         _prepare_google_tab(page)
         if not _google_signed_in(page):
             _mark_session(False)
@@ -2340,8 +2386,10 @@ def _load_ai_mode_answer_chrome(
 ) -> Dict[str, Any]:
     """``load_ai_mode_answer`` in a headless tab of the signed-in Chrome/Edge profile."""
     base_url = _build_search_base_url()
+    cancel_check, opened = _while_signed_in(_is_cancelled)
 
     def prepare(page) -> None:
+        opened()
         _prepare_google_tab(page)
         if not _google_signed_in(page):
             _mark_session(False)
@@ -2352,7 +2400,7 @@ def _load_ai_mode_answer_chrome(
             )
 
     _LEASES.url = base_url
-    with _LEASES.open(cancel_check=_is_cancelled, prepare=prepare) as page:
+    with _LEASES.open(cancel_check=cancel_check, prepare=prepare) as page:
         def run_js(script: str, js_timeout_ms: int = 15000) -> Any:
             try:
                 return page.evaluate(script)

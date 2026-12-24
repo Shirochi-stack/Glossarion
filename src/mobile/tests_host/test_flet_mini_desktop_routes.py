@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -179,18 +180,18 @@ def test_gemini_sign_in_service_is_the_desktop_login_not_a_gate(monkeypatch):
     assert isinstance(service, desktop_login.DesktopGoogleSignIn)
 
     calls = []
-    monkeypatch.setattr(gemini_free, "login", lambda log_fn=print, cancel_check=None, timeout=300: calls.append("login"))
+    monkeypatch.setattr(gemini_free, "login", lambda log_fn=print, cancel_check=None, timeout=300, on_wait=None: calls.append("login"))
     monkeypatch.setattr(gemini_free, "has_session", lambda: bool(calls))
     assert service.has_session() is False
     assert asyncio.run(service.sign_in()) is True and calls == ["login"] and service.has_session()
 
-    def cancelled(log_fn=print, cancel_check=None, timeout=300):
+    def cancelled(log_fn=print, cancel_check=None, timeout=300, on_wait=None):
         raise gemini_free.AIModeError("Google sign-in cancelled.", gemini_free.KIND_CANCELLED)
 
     monkeypatch.setattr(gemini_free, "login", cancelled)
     assert asyncio.run(service.sign_in()) is False
 
-    def no_browser(log_fn=print, cancel_check=None, timeout=300):
+    def no_browser(log_fn=print, cancel_check=None, timeout=300, on_wait=None):
         raise gemini_free.AIModeError("needs Google Chrome or Microsoft Edge", "config_error")
 
     monkeypatch.setattr(gemini_free, "login", no_browser)
@@ -201,6 +202,62 @@ def test_gemini_sign_in_service_is_the_desktop_login_not_a_gate(monkeypatch):
     monkeypatch.setattr(gemini_free, "logout", lambda cancel_check=None: marked.append("logout"))
     asyncio.run(service.sign_out())
     assert marked == ["logout"]
+
+
+def test_sign_out_warns_while_another_program_uses_the_browser(monkeypatch):
+    import gemini_free
+
+    class Page:
+        width = 390
+
+        def show_dialog(self, dialog):
+            pass
+
+    service = desktop_login.DesktopGoogleSignIn()
+    warning = ["python.exe (draw.py) is using it"]
+    monkeypatch.setattr(gemini_free, "logout_warning", lambda: warning[0])
+
+    async def answer(button):
+        asked = asyncio.ensure_future(service.confirm_sign_out(Page()))
+        while getattr(service, "last_dialog", None) is None:
+            await asyncio.sleep(0.01)
+        dialog, service.last_dialog = service.last_dialog, None
+        assert "draw.py" in dialog.body and [b.width for b in dialog.dialog.actions] == [108, 108]
+        await asyncio.sleep(0)
+        result = button(dialog)()
+        if asyncio.iscoroutine(result):
+            await result
+        return await asked
+
+    assert asyncio.run(answer(lambda d: d._on_cancel)) is False
+    assert asyncio.run(answer(lambda d: d._on_confirm)) is True
+    warning[0] = ""
+    assert asyncio.run(service.confirm_sign_out(Page())) is True
+
+
+def test_a_second_press_cancels_the_open_sign_in(monkeypatch):
+    import gemini_free
+
+    service, told = desktop_login.DesktopGoogleSignIn(), []
+
+    def login(log_fn=print, cancel_check=None, timeout=300, on_wait=None):
+        on_wait("draw.py is using it")
+        while not cancel_check():
+            time.sleep(0.01)
+        raise gemini_free.AIModeError("cancelled", gemini_free.KIND_CANCELLED)
+
+    monkeypatch.setattr(gemini_free, "login", login)
+    service.notify = told.append
+
+    async def run():
+        waiting = asyncio.ensure_future(service.sign_in())
+        while not told:
+            await asyncio.sleep(0.01)
+        assert service.signing_in
+        service.cancel()
+        return await waiting
+
+    assert asyncio.run(run()) is False and not service.signing_in and told == ["draw.py is using it"]
 
 
 def test_google_signin_install_keeps_the_desktop_service():
@@ -306,7 +363,7 @@ def test_welcome_buttons_start_the_desktop_routes(monkeypatch):
 
     platform_caps.configure("windows")
     ran = []
-    monkeypatch.setattr(gemini_free, "login", lambda log_fn=print, cancel_check=None, timeout=300: ran.append("gemini"))
+    monkeypatch.setattr(gemini_free, "login", lambda log_fn=print, cancel_check=None, timeout=300, on_wait=None: ran.append("gemini"))
     monkeypatch.setattr(gemini_free, "has_session", lambda: False)
     monkeypatch.setattr(authds_auth, "login", lambda log_fn=print, cancel_check=None: ran.append("deepseek"))
     monkeypatch.setattr(authds_auth, "has_session", lambda: False)

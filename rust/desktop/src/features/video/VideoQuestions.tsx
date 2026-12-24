@@ -2,7 +2,7 @@
 // translate of a video that has subtitles, and how to transcribe, what to make and into which languages. The run
 // waits for the answer; closing a question stops it.
 import { useEffect, useState } from "react";
-import { SelectDropdown } from "../../components/controls";
+import { ANSWER_BUTTON, SelectDropdown } from "../../components/controls";
 import { Modal, useEscape } from "../../components/Modal";
 import type { VideoOptionsQuestion, VideoSourceQuestion } from "../../lib/api";
 import { styleSettings } from "../../lib/subtitleStyle";
@@ -60,8 +60,8 @@ function Dialog({ title, text, dontAsk, onOk, onClose, error, children }: {
         {text && <p className="mt-1.5 text-[13px] leading-relaxed text-muted">{text}</p>}
       </div>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-3 text-[13px] text-fg">{children}</div>
-      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-hairline px-5 py-3.5">
-        <label className="mr-auto flex cursor-pointer items-center gap-2 text-[12.5px] text-fg">
+      <div className="space-y-3 border-t border-hairline px-5 py-3.5">
+        <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-fg">
           <input
             type="checkbox"
             checked={remember}
@@ -70,22 +70,24 @@ function Dialog({ title, text, dontAsk, onOk, onClose, error, children }: {
           />
           {dontAsk}
         </label>
-        {error && <span className="text-[12.5px] text-danger">{error}</span>}
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          disabled={Boolean(error)}
-          onClick={() => onOk(remember)}
-          className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
-        >
-          Continue
-        </button>
+        {error && <div className="text-center text-[12.5px] text-danger">{error}</div>}
+        <div className="flex justify-center gap-3.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className={`${ANSWER_BUTTON} rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover`}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(error)}
+            onClick={() => onOk(remember)}
+            className={`${ANSWER_BUTTON} rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40`}
+          >
+            Continue
+          </button>
+        </div>
       </div>
     </Modal>
   );
