@@ -819,11 +819,16 @@ def test_a_moved_entry_has_no_tracked_gender_and_a_shown_one_can_be_emptied(iso)
             row = _row(editor, luna.key)
             assert _find(row, f"ge-gender-{luna.key}") is None
             assert not {"Male / Female", "⚠ Male / Female", "Female", "Male"} & set(_texts(row))
-            assert editor.open_entry(luna).inputs["gender"].value == ""
+            sheet = editor.open_entry(luna)
+            assert sheet.inputs["gender"].value == ""
+            sheet.close()  # one entry sheet at a time
+            assert await _settle(lambda: not sheet.dialog.open)
 
             sheet = editor.open_entry(kai)  # the tracker's Male, which the list shows
             assert sheet.inputs["gender"].value == "Male" and sheet.changed() == {}
+            assert await _settle(lambda: sheet.dialog.open)
             env.session.apply_patch(sheet.inputs["gender"]._i, {"value": ""})
+            assert sheet.changed() == {"gender": ""}
             sheet.save()
             assert await _settle(lambda: editor.doc._pending_gender_decisions == {"카이": "exclude"})
             assert service.gender_status(editor.doc, editor.doc.entry(kai.ref))["label"] == ""
