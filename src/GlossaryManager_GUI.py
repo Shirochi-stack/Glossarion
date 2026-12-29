@@ -8625,7 +8625,8 @@ Do not stop after the glossary."""
 
         def _gender_status(entry):
             return glossary_document.entry_gender_status(
-                entry, getattr(self, 'current_gender_tracker_data', None), _gender_settings
+                entry, getattr(self, 'current_gender_tracker_data', None), _gender_settings,
+                self.config.get('custom_entry_types'),
             )
 
         def _apply_tracker_highlight(item):
@@ -11020,9 +11021,23 @@ Do not stop after the glossary."""
                 _decorate_gender_item(tree_item, entry, self.glossary_column_fields)
                 mark_row_updated(tree_item, True)
 
+        def _refresh_type_row(edited_item):
+            """After a Type cell edit: a row moved to a type without a gender shows its own gender, if any,
+            not the tracker's, and one moved back shows the tracker's again."""
+            entry = _editor_entry_for_item(edited_item)
+            if (_gender_status(entry) is None) == (edited_item.data(0, gender_status_role) is None):
+                return
+            if 'gender' in self.glossary_column_fields:
+                gender_column = self.glossary_column_fields.index('gender') + 1
+                edited_item.setText(gender_column, str(entry.get('gender') or ''))
+                edited_item.setToolTip(gender_column, '')
+            _decorate_gender_item(edited_item, entry, self.glossary_column_fields)
+            mark_row_updated(edited_item, True)
+
         self._open_gender_resolution_for_item = _open_gender_resolution
         self._can_resolve_gender_item = _can_resolve_gender
         self._refresh_editor_gender_rows = _refresh_gender_rows
+        self._refresh_editor_type_row = _refresh_type_row
 
         def show_tree_context_menu(pos):
             menu = QMenu(self.glossary_tree)
@@ -12000,6 +12015,9 @@ Do not stop after the glossary."""
            refresh_gender_rows = getattr(self, '_refresh_editor_gender_rows', None)
            if col_key == 'gender' and callable(refresh_gender_rows):
                refresh_gender_rows(item)
+           refresh_type_row = getattr(self, '_refresh_editor_type_row', None)
+           if col_key == 'type' and callable(refresh_type_row):
+               refresh_type_row(item)
            # Local highlight update to mark changed translated fields
            if col_key in ['translated_name', 'translated']:
                try:

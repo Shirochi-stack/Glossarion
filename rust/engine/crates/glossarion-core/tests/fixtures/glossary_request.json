@@ -1296,6 +1296,174 @@
    }
   },
   {
+   "name": "gender-not-for-another-category",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin: a mage\n=== ABILITY ===\n* 월광 = Moonlight: glows\n",
+   "source": "하린이 월광을 썼다.",
+   "tracker": {
+    "월광": {
+     "raw_name": "월광",
+     "translated_name": "Moonlight",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      }
+     ]
+    },
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "female",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "chapter_num": 2,
+    "chapter_file": "c2.xhtml"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a mage\n=== ABILITY ===\n* 월광 = Moonlight: glows",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-not-for-a-category-named-like-one",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin: a mage\n=== CHARACTER ABILITIES ===\n* 월광 = Moonlight: glows\n",
+   "source": "하린이 월광을 썼다.",
+   "tracker": {
+    "월광": {
+     "raw_name": "월광",
+     "translated_name": "Moonlight",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      }
+     ]
+    },
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "female",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "chapter_num": 2,
+    "chapter_file": "c2.xhtml"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== CHARACTERS ===\n* 하린 = Harin [Female]: a mage\n=== CHARACTER ABILITIES ===\n* 월광 = Moonlight: glows",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-of-another-category-is-its-own",
+   "glossary": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== ABILITY ===\n* 월광 = Moonlight [Female]: glows\n",
+   "source": "하린이 월광을 썼다.",
+   "tracker": {
+    "월광": {
+     "raw_name": "월광",
+     "translated_name": "Moonlight",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      }
+     ]
+    },
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "female",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "chapter_num": 2,
+    "chapter_file": "c2.xhtml"
+   },
+   "expected": {
+    "text": "Glossary Columns: translated_name, raw_name, gender, description\n\n=== ABILITY ===\n* 월광 = Moonlight [Female]: glows",
+    "excluded_applied": 0
+   }
+  },
+  {
+   "name": "gender-csv-not-for-another-category",
+   "glossary": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,,a mage\nability,월광,Moonlight,Female,glows\nterms,월광,Moonlight,,glows\n",
+   "source": "하린이 월광을 썼다.",
+   "tracker": {
+    "월광": {
+     "raw_name": "월광",
+     "translated_name": "Moonlight",
+     "occurrences": [
+      {
+       "gender": "male",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      },
+      {
+       "gender": "male",
+       "chapter_num": 2,
+       "chapter_file": "c2.xhtml"
+      }
+     ]
+    },
+    "하린": {
+     "raw_name": "하린",
+     "translated_name": "Harin",
+     "occurrences": [
+      {
+       "gender": "female",
+       "chapter_num": 1,
+       "chapter_file": "c1.xhtml"
+      }
+     ]
+    }
+   },
+   "chapter": {
+    "chapter_num": 2,
+    "chapter_file": "c2.xhtml"
+   },
+   "expected": {
+    "text": "type,raw_name,translated_name,gender,description\ncharacter,하린,Harin,Female,a mage\nability,월광,Moonlight,Female,glows\nterms,월광,Moonlight,,glows",
+    "excluded_applied": 0
+   }
+  },
+  {
    "name": "token-colon-excluded",
    "glossary": "Glossary Columns: raw_name, translated_name, gender, description\n\n=== TERMS ===\n* 랭크:D = Rank D: The lowest rank\n* 랭크:S = Rank:S\n",
    "source": "랭크:D 와 랭크:S",

@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use glossarion_core::gender_tracking as gt;
+use glossarion_core::glossary_rules::EntryTypes;
 use glossarion_core::glossary::GlossaryTerm;
 use glossarion_core::relations_tracking::{self as rt, EditChapter, FileEdit, GlossaryName, Pair, SideEdit, UndoProblem};
 use glossarion_core::relations_view::{self as view, GraphRequest};
@@ -446,8 +447,12 @@ async fn gender_statuses_route(State(st): State<AppState>, headers: HeaderMap, J
             return Ok(json!({"found": false, "statuses": {}}));
         };
         let (threshold, bias) = (gt::noise_threshold(config), gt::tracking_bias(config));
+        let types = EntryTypes::from_config(config);
         let mut statuses = Map::new();
         for term in book.terms() {
+            if !types.tracks_gender(&term.category) {
+                continue;
+            }
             let Some(entry) = gt::tracker_entry(&tracker, &term.source) else { continue };
             let status = gt::editor_gender_status(Some(entry), &term.gender, threshold, &bias);
             statuses.insert(
@@ -509,11 +514,11 @@ fn gender_decision(book: &Book, body: &Value) -> Result<Value, String> {
     }
     gt::set_decisions(&st.config, &book.glossary, &[(raw_name.clone(), decision)]).map_err(|e| e.to_string())?;
     let entry = entry_now();
-    let types = glossarion_core::glossary_output::custom_entry_types(&st.config);
+    let types = EntryTypes::from_config(&st.config);
     let key = gt::tracker_key(&raw_name);
     let mut updated = 0;
     for term in book.terms() {
-        if gt::tracker_key(&term.source) != key || !gt::type_has_gender(&types, &term.category) {
+        if gt::tracker_key(&term.source) != key || !types.tracks_gender(&term.category) {
             continue;
         }
         let gender = gt::display_gender(&gt::resolved_storage_gender(entry.as_ref(), &term.gender));
@@ -534,28 +539,42 @@ fn set_term_gender(st: &AppState, id: i64, gender: &str) -> bool {
 }
 
 /// `apply_gender_edit`: a Male / Female typed for a tracked name is that name's decision, and its other
-/// gendered rows take it. Confirming the gender the tracker already gives leaves it automatic.
+/// gendered rows take it. An emptied gender is the decision "Exclude Gender Column", or the tracker would
+/// show and send its own again. Rows of a type without a gender are not the tracker's. Confirming the
+/// gender the tracker already gives leaves it automatic.
 /// `before` is the row before the edit. Call it before the glossary is saved.
 pub(crate) fn gender_edited(st: &AppState, book_id: &str, output_folder: &Path, before: &GlossaryTerm) {
     let glossary = tracked_glossary(output_folder);
     let rows = st.glossary.list(book_id).unwrap_or_default();
     let Some(row) = rows.iter().find(|t| t.id == before.id) else { return };
-    let wanted = gt::normalize_gender(&row.gender);
+    let types = EntryTypes::from_config(&st.config);
+    if !types.tracks_gender(&row.category) {
+        return;
+    }
+    let emptied = row.gender.trim().is_empty();
+    let wanted = if emptied { gt::EXCLUDE_DECISION.to_string() } else { gt::normalize_gender(&row.gender) };
     let Some(tracker) = gt::load_for_glossary(&st.config, &glossary) else { return };
     let entry = gt::tracker_entry(&tracker, &row.source);
     let binary = |gender: &str| gt::BINARY_GENDERS.contains(&gt::normalize_gender(gender).as_str());
     let as_tracked = gt::current_gender_decision(entry) == "auto"
         && gt::normalize_gender(&before.gender) == wanted
         && gt::resolved_storage_gender(entry, &before.gender) == wanted;
-    if entry.is_none() || !binary(&wanted) || as_tracked {
+    let settable = if emptied {
+        !gt::gender_excluded(entry) && !gt::resolved_storage_gender(entry, "").is_empty()
+    } else {
+        binary(&wanted)
+    };
+    if entry.is_none() || !settable || as_tracked {
         return;
     }
     if gt::set_decisions(&st.config, &glossary, &[(row.source.clone(), wanted.clone())]).is_err() {
         return;
     }
-    let (key, shown) = (gt::tracker_key(&row.source), gt::display_gender(&wanted));
+    let shown = if emptied { String::new() } else { gt::display_gender(&wanted) };
+    let key = gt::tracker_key(&row.source);
     for other in &rows {
-        let same = other.id == row.id || (gt::tracker_key(&other.source) == key && binary(&other.gender));
+        let same = other.id == row.id
+            || (gt::tracker_key(&other.source) == key && types.tracks_gender(&other.category) && binary(&other.gender));
         if same && other.gender != shown {
             set_term_gender(st, other.id, &shown);
         }
@@ -668,6 +687,25 @@ mod tests {
         assert_eq!(app.genders(&id).await, rows);
         let panel = app.post("/api/relations/history", json!({"folder": id, "raw_name": "하린"})).await;
         assert_eq!(panel["gender_text"], "Female (all chapters)");
+
+        // emptying a gender stays, for every row that has a gender; the decision can be changed back
+        let empty = json!({"book_id": id, "id": harin, "fields": {"gender": ""}});
+        app.client.patch(format!("{}/api/glossary/entry", app.base)).bearer_auth("tok").json(&empty).send().await.unwrap();
+        assert_eq!(app.genders(&id).await[1], ("Harin".to_string(), String::new()));
+        let statuses = app.post("/api/relations/gender/statuses", ask.clone()).await;
+        assert_eq!(statuses["statuses"][harin.to_string()]["label"], "", "{statuses}");
+        assert_eq!(statuses["statuses"][harin.to_string()]["can_resolve"], true, "{statuses}");
+        app.post("/api/relations/gender/decision", json!({"folder": id, "raw_name": "하린", "decision": "auto"})).await;
+        let statuses = app.post("/api/relations/gender/statuses", ask.clone()).await;
+        assert_eq!(statuses["statuses"][harin.to_string()]["label"], "Male / Female", "{statuses}");
+
+        // a name moved to a category without a gender is no longer the tracker's
+        let moved = json!({"book_id": id, "id": harin, "fields": {"category": "ability", "gender": ""}});
+        app.client.patch(format!("{}/api/glossary/entry", app.base)).bearer_auth("tok").json(&moved).send().await.unwrap();
+        let statuses = app.post("/api/relations/gender/statuses", ask.clone()).await;
+        assert_eq!(statuses["statuses"], json!({}), "{statuses}");
+        let summary = app.post("/api/relations/gender", json!({"folder": id, "raw_name": "하린"})).await;
+        assert_eq!(summary["current_decision"], "auto", "{summary}");
 
         // Reset of the glossary takes the trackers with it
         app.post("/api/glossary/reset", json!({"book_id": id})).await;

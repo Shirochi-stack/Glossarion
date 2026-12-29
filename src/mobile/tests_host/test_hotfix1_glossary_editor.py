@@ -794,3 +794,40 @@ def test_nothing_waits_on_the_locks_a_running_job_holds(iso):
         env.screen.dispose()
 
     asyncio.run(scenario())
+
+
+# ==========================================================================
+# The tracked gender follows the entry's category, and can be emptied
+# ==========================================================================
+
+
+@needs_gd
+def test_a_moved_entry_has_no_tracked_gender_and_a_shown_one_can_be_emptied(iso):
+    path = conflict_book(iso.output / "Book")
+    G.write_token_glossary(Path(path), [
+        {**ENTRIES[0], "type": "terms", "gender": ""},  # the glossary file was corrected: 루나 is no character
+        {**ENTRIES[1], "gender": ""},
+    ])
+
+    async def scenario():
+        env = await _open(iso, path)
+        editor, service = env.editor, env.service
+        try:
+            by_raw = {spec.entry["raw_name"]: spec for spec in editor.specs}
+            luna, kai = by_raw["루나"], by_raw["카이"]
+            assert service.gender_status(editor.doc, luna.entry) is None
+            row = _row(editor, luna.key)
+            assert _find(row, f"ge-gender-{luna.key}") is None
+            assert not {"Male / Female", "⚠ Male / Female", "Female", "Male"} & set(_texts(row))
+            assert editor.open_entry(luna).inputs["gender"].value == ""
+
+            sheet = editor.open_entry(kai)  # the tracker's Male, which the list shows
+            assert sheet.inputs["gender"].value == "Male" and sheet.changed() == {}
+            env.session.apply_patch(sheet.inputs["gender"]._i, {"value": ""})
+            sheet.save()
+            assert await _settle(lambda: editor.doc._pending_gender_decisions == {"카이": "exclude"})
+            assert service.gender_status(editor.doc, editor.doc.entry(kai.ref))["label"] == ""
+        finally:
+            env.screen.dispose()
+
+    asyncio.run(scenario())

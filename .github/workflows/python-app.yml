@@ -161,6 +161,7 @@ jobs:
           tests/test_image_glossary_header_only.py \
           tests/test_glossary_document.py \
           tests/test_gender_exclude_decision.py \
+          tests/test_glossary_gender_category.py \
           tests/test_glossary_history.py \
           tests/test_glossary_dedup_history.py \
           tests/test_glossary_dedup_history_extraction.py \

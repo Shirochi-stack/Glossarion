@@ -18,7 +18,7 @@ import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
 import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
 import { PlaceholderTextModal } from "./PlaceholderTextModal";
-import { GenderDecisionPanel } from "./GenderDecisionPanel";
+import { GenderDecisionPanel, shownGender } from "./GenderDecisionPanel";
 import { CHECK_EXISTING_LABEL, useGlossaryNamesDialog } from "../glossary-names/GlossaryNameCheck";
 import { gridTemplate, resized } from "./columnWidths";
 
@@ -329,23 +329,26 @@ export function GlossaryWorkspace() {
   const customColumns = useMemo(() => customColumnNames(data?.custom_fields), [data?.custom_fields]);
   const selectedExtraKey = JSON.stringify(selected?.extra ?? {});
   const genderStatus = selected ? genderStatuses[String(selected.ref)] : undefined;
+  const savedGender = shownGender(selected?.gender, genderStatus);
 
   useEffect(() => {
     if (!selected) return;
     setDraftTranslation(selected.translation ?? "");
     setDraftCategory(selected.category ?? "");
     setDraftNote(selected.note ?? "");
-    setDraftGender(selected.gender ?? "");
     setDraftExtra(extraDraft(customColumns, selected.extra));
     setSavedFlash(false);
-  }, [selected?.ref, selected?.translation, selected?.category, selected?.note, selected?.gender, selectedExtraKey, customColumns]);
+  }, [selected?.ref, selected?.translation, selected?.category, selected?.note, selectedExtraKey, customColumns]);
+
+  // on its own: the tracker's status arrives after the row, and must not take back other typed fields
+  useEffect(() => setDraftGender(savedGender), [selected?.ref, savedGender]);
 
   const draftDirty =
     !!selected &&
     (draftTranslation !== (selected.translation ?? "") ||
       draftCategory !== (selected.category ?? "") ||
       draftNote !== (selected.note ?? "") ||
-      draftGender !== (selected.gender ?? "") ||
+      draftGender !== savedGender ||
       extraDirty(draftExtra, selected.extra));
 
   const treeFontPx = glossaryTreeFontPx(config.glossary_editor_tree_font_size);
@@ -382,7 +385,7 @@ export function GlossaryWorkspace() {
         category: draftCategory,
         note: draftNote,
         // only when typed: a gender written here is kept by the tracker as the user's decision
-        ...(draftGender !== (selected.gender ?? "") ? { gender: draftGender.trim() } : {}),
+        ...(draftGender !== savedGender ? { gender: draftGender.trim() } : {}),
         ...(customColumns.length || Object.keys(selected.extra ?? {}).length
           ? { extra: extraToSave(draftExtra, selected.extra) }
           : {}),
@@ -1003,8 +1006,8 @@ export function GlossaryWorkspace() {
                     </span>
                   )}
                 </div>
-                {(genderStatus?.label || selected.gender) && (
-                  <div className="text-[11.5px] text-muted">Gender: {genderStatus?.label || selected.gender}</div>
+                {(genderStatus ? genderStatus.label : selected.gender) && (
+                  <div className="text-[11.5px] text-muted">Gender: {genderStatus ? genderStatus.label : selected.gender}</div>
                 )}
                 {genderStatus?.can_resolve && resolveFor !== selected.source && (
                   <button
@@ -1123,7 +1126,7 @@ export function GlossaryWorkspace() {
                       setDraftTranslation(selected.translation ?? "");
                       setDraftCategory(selected.category ?? "");
                       setDraftNote(selected.note ?? "");
-                      setDraftGender(selected.gender ?? "");
+                      setDraftGender(savedGender);
                       setDraftExtra(extraDraft(customColumns, selected.extra));
                     }}
                     className="rounded-[7px] border border-hairline px-2.5 py-1.5 text-[12px] text-muted hover:text-fg"

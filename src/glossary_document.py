@@ -51,10 +51,12 @@ import types as _types
 
 from gender_tracking import (
     BINARY_GENDERS,
+    EXCLUDE_DECISION,
     VALID_DECISIONS,
     collapse_tracked_gender_variants,
     display_gender,
     editor_gender_status,
+    gender_excluded,
     normalize_bias,
     normalize_entries_gender,
     normalize_gender,
@@ -1450,9 +1452,11 @@ def tracker_entry_for_entry(entry, tracker_data):
     )
 
 
-def entry_gender_status(entry, tracker_data, settings):
+def entry_gender_status(entry, tracker_data, settings, entry_types=None):
+    """The row's gender tracker status, or None: the name is not tracked, or the row's entry type
+    has no gender (a name moved from character to ability keeps its tracker entry, not its gender)."""
     tracker_entry = tracker_entry_for_entry(entry, tracker_data)
-    if not tracker_entry:
+    if not tracker_entry or not entry_type_has_gender(entry.get('type'), entry_types or None):
         return None
     threshold, bias = settings()
     return editor_gender_status(
@@ -1536,8 +1540,10 @@ def apply_gender_edit(doc, data_entry, previous_gender=None):
     to update all entries." The editor shows, saves and translates a tracked raw name with the
     gender tracker's result, so the edit is recorded as that name's tracker decision (written on
     Save, as Resolve Gender does: :func:`apply_gender_decision`) and copied to every other
-    gendered row of the same raw name. A row without a tracker entry, or another value, is left
-    as typed. Returns the indices of the rows whose gender it set.
+    gendered row of the same raw name. Emptying the cell is a decision too, "Exclude Gender
+    Column": the tracker would show and send its own gender again otherwise. A row without a
+    tracker entry, one whose entry type has no gender, or another value, is left as typed.
+    Returns the indices of the rows whose gender it set.
 
     ``previous_gender`` is the cell's value before the edit: confirming an unchanged gender of a
     name the tracker still resolves automatically records no decision, so automatic tracking
@@ -1545,8 +1551,15 @@ def apply_gender_edit(doc, data_entry, previous_gender=None):
     """
     tracker_data = getattr(doc, 'current_gender_tracker_data', None)
     tracker_entry = tracker_entry_for_entry(data_entry, tracker_data)
-    wanted = normalize_gender(data_entry.get('gender', '')) if isinstance(data_entry, dict) else ''
-    if not tracker_entry or wanted not in BINARY_GENDERS:
+    entry_types = (getattr(doc, 'config', None) or {}).get('custom_entry_types') or None
+    if not tracker_entry or not entry_type_has_gender(data_entry.get('type'), entry_types):
+        return []
+    wanted = normalize_gender(data_entry.get('gender', ''))
+    if not str(data_entry.get('gender', '') or '').strip():
+        if gender_excluded(tracker_entry) or not resolved_storage_gender(tracker_entry):
+            return []  # the tracker gives it no gender either
+        wanted = EXCLUDE_DECISION
+    elif wanted not in BINARY_GENDERS:
         return []
     if (previous_gender is not None
             and current_gender_decision(tracker_entry) == 'auto'
@@ -1562,6 +1575,7 @@ def apply_gender_edit(doc, data_entry, previous_gender=None):
         if entry is data_entry:
             updated.append(index)
         elif (tracker_entry_for_entry(entry, tracker_data) is tracker_entry
+                and entry_type_has_gender(entry.get('type'), entry_types)
                 and normalize_gender(entry.get('gender', '')) in BINARY_GENDERS):
             entry['gender'] = data_entry['gender']
             updated.append(index)
@@ -3988,7 +4002,8 @@ class GlossaryDocument:
 
     def gender_status(self, entry):
         """The row's tracker status (label, conflict, unresolved) or None."""
-        return entry_gender_status(entry, self.current_gender_tracker_data, self.gender_settings)
+        return entry_gender_status(entry, self.current_gender_tracker_data, self.gender_settings,
+                                   self.config.get('custom_entry_types'))
 
     def is_changed(self, ref, col_key, value):
         """Whether a translated cell differs from the last saved value (the orange highlight)."""
