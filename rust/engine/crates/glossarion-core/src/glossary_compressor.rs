@@ -341,6 +341,12 @@ fn emitted_gender(genders: Option<&GenderContext>, available: &AvailableGenders,
         .then(|| Emitted { gender: ctx.emitted_gender(raw, stored, available), excluded: ctx.excluded(raw) })
 }
 
+/// `_tracker_by_type`: the tracker for a row of this type, None for a type without a gender, whose
+/// rows are sent as they are.
+fn tracker_for<'a>(ctx: &Context<'a>, entry_type: &str) -> Option<&'a GenderContext> {
+    ctx.opts.genders.filter(|_| ctx.opts.settings.types.tracks_gender(entry_type))
+}
+
 fn is_binary(gender: &str) -> bool {
     BINARY_GENDERS.contains(&gender)
 }
@@ -555,7 +561,7 @@ fn compress_token_efficient(ctx: &Context, lines: &[&str], available: &Available
             if !ctx.entry_matches(&e.raw, &e.translated, is_name, &section_name) {
                 continue;
             }
-            let Some(emitted) = emitted_gender(ctx.opts.genders, available, &e.raw, &e.gender) else {
+            let Some(emitted) = emitted_gender(tracker_for(ctx, &section_name), available, &e.raw, &e.gender) else {
                 continue;
             };
             if let Some(section) = pending_section.take() {
@@ -575,6 +581,8 @@ struct CsvLayout {
     raw: usize,
     translated: usize,
     gender: usize,
+    /// The first cell is the entry's type (false: a header without a type column).
+    typed: bool,
 }
 
 impl CsvLayout {
@@ -593,6 +601,7 @@ impl CsvLayout {
             raw: index("raw_name", 1),
             translated: index("translated_name", 2),
             gender: index("gender", 3),
+            typed: columns.is_empty() || columns.iter().any(|c| c == "type"),
             header: has_header.then(|| first.to_string()),
         }
     }
@@ -600,6 +609,11 @@ impl CsvLayout {
     fn cells<'l>(&self, line: &'l str) -> Option<Vec<&'l str>> {
         let cells: Vec<&str> = line.split(self.sep).map(py_text::strip).collect();
         (cells.len() >= 3).then_some(cells)
+    }
+
+    /// The row's entry type, "" when the file has no type column.
+    fn kind<'l>(&self, cells: &[&'l str]) -> &'l str {
+        if self.typed { cells[0] } else { "" }
     }
 }
 
@@ -617,7 +631,7 @@ fn compress_legacy_csv(ctx: &Context, layout: &CsvLayout, rows: &[&str], availab
         if !ctx.entry_matches(raw, translated, is_name, &entry_type) {
             continue;
         }
-        let Some(emitted) = emitted_gender(ctx.opts.genders, available, raw, gender) else {
+        let Some(emitted) = emitted_gender(tracker_for(ctx, layout.kind(&cells)), available, raw, gender) else {
             continue;
         };
         if is_name
@@ -682,14 +696,16 @@ fn compress_csv(ctx: &mut Context, text: &str) -> Compressed {
     let mut available = AvailableGenders::default();
     let mut result = if lines.iter().any(|l| py_text::strip(l).starts_with("===")) {
         let mut section_gender = false;
+        let mut section_tracked = true;
         for line in &lines {
             let stripped = py_text::strip(line);
             if stripped.starts_with("===") {
                 section_gender = section_has_gender(stripped, &types);
+                section_tracked = ctx.opts.settings.types.tracks_gender(stripped.trim_matches(['=', ' ']));
             } else if stripped.starts_with("* ") {
                 let e = parse_token_entry(stripped);
                 ctx.note_name(&e.raw);
-                if section_gender || !e.gender.is_empty() {
+                if section_tracked && (section_gender || !e.gender.is_empty()) {
                     available.remember(&e.raw, &e.gender);
                 }
             }
@@ -702,7 +718,7 @@ fn compress_csv(ctx: &mut Context, text: &str) -> Compressed {
             let raw = cells.get(layout.raw).copied().unwrap_or("");
             let gender = cells.get(layout.gender).copied().unwrap_or("");
             ctx.note_name(raw);
-            if is_gender_row(cells[0], gender, &types) {
+            if ctx.opts.settings.types.tracks_gender(layout.kind(&cells)) && is_gender_row(cells[0], gender, &types) {
                 available.remember(raw, gender);
             }
         }

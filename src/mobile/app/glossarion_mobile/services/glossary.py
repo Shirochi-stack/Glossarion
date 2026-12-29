@@ -971,6 +971,13 @@ class GlossaryService:
             return None
         return status if isinstance(status, dict) else None
 
+    def shown_gender(self, doc: Any, entry: Mapping[str, Any]) -> str:
+        """The row's gender in the entry sheet: its own, else the one the tracker gives it (not a conflict's
+        "Male / Female", which Resolve Gender… settles)."""
+        gender = str(entry.get("gender") or "")
+        status = self.gender_status(doc, entry) or {}
+        return gender if gender.strip() or status.get("conflict") else str(status.get("label") or "")
+
     def can_resolve_gender(self, status: Any) -> bool:
         """The row offers "Resolve Gender…" (the desktop context menu): ``glossary_document.can_resolve_gender``
         (a tracked conflict, or an excluded gender column)."""
@@ -1036,8 +1043,12 @@ class GlossaryService:
         gd = self.gd()
         entry = doc.entry(ref) if is_list_doc(doc) else None
         display = self.display()
+
+        def shown(key: str) -> str:
+            return self.shown_gender(doc, entry) if key == "gender" else display(entry, key)
+
         changed = [(k, "" if v is None else str(v)) for k, v in values.items()
-                   if entry is None or display(entry, k) != ("" if v is None else str(v))]
+                   if entry is None or shown(k) != ("" if v is None else str(v))]
         if not changed:
             return ref
         doc.push_undo()

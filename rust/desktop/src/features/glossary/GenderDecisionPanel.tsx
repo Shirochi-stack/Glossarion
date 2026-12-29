@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Segmented } from "../../components/controls";
-import type { Api, GenderResolution } from "../../lib/api";
+import type { Api, GenderResolution, GenderStatus } from "../../lib/api";
 
 /** PySide6's "Decision" radios (`GlossaryManager_GUI` Resolve Tracked Gender). */
 export const GENDER_DECISIONS: Array<{ value: string; label: string }> = [
@@ -9,6 +9,15 @@ export const GENDER_DECISIONS: Array<{ value: string; label: string }> = [
   { value: "female", label: "Female" },
   { value: "exclude", label: "Exclude Gender Column" },
 ];
+
+/**
+ * The gender the inspector's field holds for a row: its own, else the one the tracker gives it, so that
+ * it can be emptied. A conflict's "Male / Female" is not a gender: "Resolve Gender…" settles it.
+ */
+export function shownGender(stored: string | undefined, status: GenderStatus | undefined): string {
+  if (stored?.trim()) return stored;
+  return status && !status.conflict ? status.label : "";
+}
 
 /** The overview line of the dialog: "Calculated Auto result: X · Editor display: Y". */
 export function overviewLines(r: GenderResolution): [string, string] {

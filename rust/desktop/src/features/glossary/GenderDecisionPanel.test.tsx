@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Api, GenderResolution } from "../../lib/api";
-import { GENDER_DECISIONS, GenderDecisionPanel, overviewLines } from "./GenderDecisionPanel";
+import { GENDER_DECISIONS, GenderDecisionPanel, overviewLines, shownGender } from "./GenderDecisionPanel";
 
 const summary: GenderResolution = {
   found: true,
@@ -23,6 +23,21 @@ const summary: GenderResolution = {
 };
 
 afterEach(cleanup);
+
+describe("shownGender", () => {
+  const status = (label: string, conflict = false) => ({ label, conflict, decision: "auto", can_resolve: conflict });
+
+  it("offers the tracker's gender when the row has none, so that it can be emptied", () => {
+    expect(shownGender("", status("Male"))).toBe("Male");
+    expect(shownGender("Female", status("Male"))).toBe("Female");
+    expect(shownGender("", status("Male / Female", true))).toBe("");
+  });
+
+  it("is only the row's own gender where the tracker has no say (another category)", () => {
+    expect(shownGender("", undefined)).toBe("");
+    expect(shownGender("Male", undefined)).toBe("Male");
+  });
+});
 
 describe("GenderDecisionPanel", () => {
   it("shows the PySide6 overview lines", () => {

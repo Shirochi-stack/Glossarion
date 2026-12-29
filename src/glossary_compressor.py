@@ -715,6 +715,27 @@ def _gender_variant_allowed(tracker, raw_name, gender, chapter_ref=None, availab
     return actual == wanted
 
 
+def _tracker_by_type(tracker):
+    """``entry type -> tracker``: None for a type without a gender, whose rows are sent as they are
+    (the tracker knows raw names only, and a name can move from character to ability)."""
+    if not tracker:
+        return lambda entry_type: None
+    from glossary_document import entry_type_has_gender
+    try:
+        types = _get_custom_entry_types() if _get_custom_entry_types else None
+    except Exception:
+        types = None
+    known = {}
+
+    def tracker_for(entry_type):
+        key = str(entry_type or "").strip().lower()
+        if key not in known:
+            known[key] = entry_type_has_gender(key, types or None)
+        return tracker if known[key] else None
+
+    return tracker_for
+
+
 def _emitted_gender(tracker, raw_name, stored_gender, chapter_ref=None, available_genders=None):
     """Return the plain gender that should be emitted for a surviving row."""
     entry = _tracker_entry_for_raw(tracker, raw_name)
@@ -1030,19 +1051,22 @@ def _compress_token_efficient_format(lines, source_text, glossary_path=None, cha
     current_section_name = ''
     current_section_has_gender = False
     _gender_types = _get_gender_types()
-    gender_tracker = _load_gender_tracker(glossary_path)
+    tracker_for = _tracker_by_type(_load_gender_tracker(glossary_path))
     available_genders = {}
     scan_section_has_gender = False
+    scan_section_name = ''
     for scan_line in lines:
         scan_stripped = scan_line.strip()
         if scan_stripped.startswith('==='):
             header_upper = scan_stripped.upper()
             scan_section_has_gender = any(t.upper() in header_upper for t in _gender_types)
+            scan_section_name = scan_stripped.strip('= ').strip().lower()
             continue
         if scan_stripped.startswith('* '):
             raw_name, _translated_name, gender = _token_entry_identity(scan_stripped)
             _note_glossary_name(source_text, raw_name)
-            if scan_section_has_gender or _has_explicit_gender_value(gender):
+            if tracker_for(scan_section_name) and (
+                    scan_section_has_gender or _has_explicit_gender_value(gender)):
                 _remember_available_gender(available_genders, raw_name, gender)
     
     for _yield_idx, line in enumerate(lines):
@@ -1071,6 +1095,7 @@ def _compress_token_efficient_format(lines, source_text, glossary_path=None, cha
         if stripped.startswith('* '):
             raw_name, translated_name, gender = _token_entry_identity(stripped)
             is_gender_entry = current_section_has_gender or _has_explicit_gender_value(gender)
+            gender_tracker = tracker_for(current_section_name)
             if _entry_matches_source(source_text, raw_name, translated_name,
                                      is_character=is_gender_entry,
                                      entry_type=current_section_name):
@@ -1108,7 +1133,7 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
     has_header = _is_glossary_header(lines[0]) or first_line.startswith('type,') or 'raw_name' in first_line
     
     filtered_lines = []
-    gender_tracker = _load_gender_tracker(glossary_path)
+    tracker_for = _tracker_by_type(_load_gender_tracker(glossary_path))
     
     # Keep header if present
     if has_header:
@@ -1118,6 +1143,7 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
     else:
         header_parts = []
         data_lines = lines
+    has_type_column = not header_parts or "type" in header_parts
     
     # Auto-detect separator from content
     sample = '\n'.join(lines[:5])
@@ -1137,7 +1163,8 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
                 raw_name = parts[raw_idx].strip() if len(parts) > raw_idx else ""
                 gender = parts[gender_idx].strip() if len(parts) > gender_idx else ""
                 _note_glossary_name(source_text, raw_name)
-                if is_gender_entry_type(entry_type, gender, _get_gender_types()):
+                if tracker_for(entry_type if has_type_column else "") \
+                        and is_gender_entry_type(entry_type, gender, _get_gender_types()):
                     _remember_available_gender(available_genders, raw_name, gender)
         except Exception:
             pass
@@ -1168,6 +1195,7 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
                 gender = parts[gender_idx].strip() if len(parts) > gender_idx else ""
                 
                 is_char = is_gender_entry_type(entry_type, gender, _get_gender_types())
+                gender_tracker = tracker_for(entry_type if has_type_column else "")
                 if _entry_matches_source(source_text, raw_name, translated_name,
                                          is_character=is_char, entry_type=entry_type) \
                         and _gender_variant_allowed(gender_tracker, raw_name, gender, chapter_ref, available_genders):
@@ -1215,7 +1243,10 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                 return _compress_json_glossary(
                     json_data[wrapper], source_text, glossary_path=glossary_path, chapter_ref=chapter_ref
                 )
-    gender_tracker = _load_gender_tracker(glossary_path)
+    tracker_for = _tracker_by_type(_load_gender_tracker(glossary_path))
+
+    def _tracker_of(val):
+        return tracker_for(val.get('type') if isinstance(val, dict) else '')
     
     def _is_char_entry(val):
         """Check if a JSON entry value represents a gender-enabled type."""
@@ -1248,7 +1279,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                     (value.get('raw_name') or value.get('original_name') or value.get('original') or key)
                     if isinstance(value, dict) else key,
                 )
-                if isinstance(value, dict) and _is_char_entry(value):
+                if isinstance(value, dict) and _is_char_entry(value) and _tracker_of(value):
                     raw_name = value.get('raw_name') or value.get('original_name') or value.get('original') or key
                     _remember_available_gender(available_genders, raw_name, value.get("gender", ""))
         elif isinstance(container, list):
@@ -1258,7 +1289,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                         source_text,
                         entry.get('raw_name') or entry.get('original_name') or entry.get('original') or '',
                     )
-                if isinstance(entry, dict) and _is_char_entry(entry):
+                if isinstance(entry, dict) and _is_char_entry(entry) and _tracker_of(entry):
                     raw_name = entry.get('raw_name') or entry.get('original_name') or entry.get('original') or ''
                     _remember_available_gender(available_genders, raw_name, entry.get("gender", ""))
         return available_genders
@@ -1268,6 +1299,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
     def _resolved_json_value(value, raw_name, gender):
         if not isinstance(value, dict):
             return value
+        gender_tracker = _tracker_of(value)
         emitted = _emitted_gender(
             gender_tracker,
             raw_name,
@@ -1299,7 +1331,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                 if _entry_matches_source(source_text, raw_name, translated_name,
                                          is_character=is_char,
                                          entry_type=(value.get('type') if isinstance(value, dict) else '') or '') \
-                        and _gender_variant_allowed(gender_tracker, raw_name, gender, chapter_ref, available_genders):
+                        and _gender_variant_allowed(_tracker_of(value), raw_name, gender, chapter_ref, available_genders):
                     filtered_entries[key] = _resolved_json_value(value, raw_name, gender)
             
             result = json_data.copy()
@@ -1321,7 +1353,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                     if _entry_matches_source(source_text, raw_name, translated_name,
                                          is_character=is_char,
                                          entry_type=(value.get('type') if isinstance(value, dict) else '') or '') \
-                        and _gender_variant_allowed(gender_tracker, raw_name, gender, chapter_ref, available_genders):
+                        and _gender_variant_allowed(_tracker_of(value), raw_name, gender, chapter_ref, available_genders):
                         filtered_dict[key] = _resolved_json_value(value, raw_name, gender)
             return filtered_dict
     
@@ -1339,7 +1371,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                 if _entry_matches_source(source_text, raw_term, translated_name,
                                          is_character=is_char,
                                          entry_type=entry.get('type') or '') \
-                        and _gender_variant_allowed(gender_tracker, raw_term, gender, chapter_ref, available_genders):
+                        and _gender_variant_allowed(_tracker_of(entry), raw_term, gender, chapter_ref, available_genders):
                     filtered_list.append(_resolved_json_value(entry, raw_term, gender))
         return filtered_list
     

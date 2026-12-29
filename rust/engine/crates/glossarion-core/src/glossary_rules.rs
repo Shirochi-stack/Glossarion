@@ -88,6 +88,21 @@ impl EntryTypes {
         }
     }
 
+    /// `entry_type_has_gender`: whether the gender tracker speaks for rows of this type. It knows raw
+    /// names only, and a name moved from character to ability keeps its record there. A row without a
+    /// type is a character; singular and plural spellings are one type.
+    pub fn tracks_gender(&self, entry_type: &str) -> bool {
+        let t = match entry_type.trim().to_lowercase() {
+            t if t.is_empty() => "character".to_string(),
+            t => t,
+        };
+        let other = t.strip_suffix('s').map_or_else(|| format!("{t}s"), String::from);
+        match self.lookup(&t).or_else(|| self.lookup(&other)) {
+            Some((_, gender)) => gender,
+            None => matches!(t.as_str(), "character" | "characters"),
+        }
+    }
+
     /// `_entry_type_has_active_gender`: an enabled type with gender.
     pub fn has_active_gender(&self, entry_type: &str) -> bool {
         matches!(self.lookup(entry_type), Some((true, true)))

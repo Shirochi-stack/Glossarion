@@ -182,7 +182,13 @@ MOVED_BLOCKS = {
         ("getattr(self, 'current_gender_tracker_data', None),", "tracker_data,"),
     ]),
     "entry_gender_status": (7839, 7849, 8, 0, [
-        ("def _gender_status(entry):", "def entry_gender_status(entry, tracker_data, settings):"),
+        # 2026-12-30 the tracker has no say on a type without a gender (LEGACY_GM_APPROVED)
+        ("def _gender_status(entry):\n",
+         "def entry_gender_status(entry, tracker_data, settings, entry_types=None):\n"
+         "    \"\"\"The row's gender tracker status, or None: the name is not tracked, or the row's entry type\n"
+         "    has no gender (a name moved from character to ability keeps its tracker entry, not its gender).\"\"\"\n"),
+        ("if not tracker_entry:\n",
+         "if not tracker_entry or not entry_type_has_gender(entry.get('type'), entry_types or None):\n"),
         ("tracker_entry = _gender_tracker_entry(entry)", "tracker_entry = tracker_entry_for_entry(entry, tracker_data)"),
         ("threshold, bias = _gender_settings()", "threshold, bias = settings()"),
     ]),
@@ -719,7 +725,7 @@ REWIRE_SPANS = (
     # (2026-12-14: the refinement line gets the "Edit placeholder text…" menu, like the other prompt lines)
     (7485, 7484, 3), (7495, 7494, 1), (7503, 7502, 1),
     (7601, 7632, 9),
-    (7818, 7849, 12), (7867, 7879, 7),
+    (7818, 7849, 13), (7867, 7879, 7),
     (7889, 7919, 8),
     (7944, 7952, 6), (8024, 8030, 4), (8312, 8317, 3), (8420, 8428, 4), (8462, 8480, 1),
     (8530, 8530, 1),  # the undo / redo / restore write says whether the file was written (Restore Backup)
@@ -757,7 +763,8 @@ REWIRE_SPANS = (
     (11301, 11306, 1),
     # Owner 2026-12-13 ("changed the gender from Male to Female, but it got forcibly auto updated back"):
     # after a Gender cell edit every row of the tracked name shows the recorded decision
-    (11322, 11321, 14), (11324, 11323, 1),
+    # (2026-12-30: a row whose type has no gender now shows its own, not the tracker's)
+    (11322, 11321, 27), (11324, 11323, 2),
     (11371, 11415, 13), (11417, 11442, 3), (11444, 11483, 7), (11485, 11527, 10), (11537, 11588, 0), (11691, 11769, 1),
     (11811, 11823, 17), (11833, 11875, 8), (11882, 11885, 3), (11927, 11928, 2), (12072, 12129, 3),
     (12139, 12139, 1),  # ... and the glossary editor's selected EPUBs read it
@@ -766,7 +773,7 @@ REWIRE_SPANS = (
     (12330, 12329, 19),  # the file row's "Open Folder" button (shows the glossary in the file manager)
     (12357, 12356, 1),  # the "Restore Backup" button, above "About Format"
     (12467, 12528, 8), (12677, 12679, 1), (12685, 12713, 5),
-    (12714, 12713, 4),  # Owner 2026-12-13: the Gender edit refreshes every row of the tracked name
+    (12714, 12713, 7),  # Owner 2026-12-13: the Gender edit refreshes every row of the tracked name
     (12803, 12808, 2),
     (12822, 12984, 5),
 )
@@ -931,6 +938,38 @@ LEGACY_GM_APPROVED = [
     ("re", r"(?s)( +)def _split_head_desc\(text\):\n.*?return text, \"\"\n",
      r"\1def _split_head_desc(text):\n\1    from glossary_usage import split_head_desc\n"
      r"\1    return split_head_desc(text)\n"),
+    # 2026-12-30 (user report: an entry moved from character to ability kept its gender) the gender tracker
+    # has no say on a type without a gender (tests/test_glossary_gender_category.py)
+    ("            tracker_entry = _gender_tracker_entry(entry)\n"
+     "            if not tracker_entry:\n",
+     "            tracker_entry = _gender_tracker_entry(entry)\n"
+     "            from glossary_document import entry_type_has_gender\n"
+     "            if not tracker_entry or not entry_type_has_gender(\n"
+     "                    entry.get('type'), self.config.get('custom_entry_types') or None):\n"),
+    ("        self._open_gender_resolution_for_item = _open_gender_resolution\n",
+     '        def _refresh_type_row(edited_item):\n'
+     '            """After a Type cell edit: a row moved to a type without a gender shows its own gender, if any,\n'
+     '            not the tracker\'s, and one moved back shows the tracker\'s again."""\n'
+     '            entry = _editor_entry_for_item(edited_item)\n'
+     '            if (_gender_status(entry) is None) == (edited_item.data(0, gender_status_role) is None):\n'
+     '                return\n'
+     "            if 'gender' in self.glossary_column_fields:\n"
+     "                gender_column = self.glossary_column_fields.index('gender') + 1\n"
+     "                edited_item.setText(gender_column, str(entry.get('gender') or ''))\n"
+     "                edited_item.setToolTip(gender_column, '')\n"
+     '            _decorate_gender_item(edited_item, entry, self.glossary_column_fields)\n'
+     '            mark_row_updated(edited_item, True)\n'
+     '\n'
+     "        self._open_gender_resolution_for_item = _open_gender_resolution\n"
+     "        self._refresh_editor_type_row = _refresh_type_row\n"),
+    ("                   elif col_key == 'translated':\n"
+     "                       entries[key] = new_value\n"
+     "           # Local highlight update",
+     "                   elif col_key == 'translated':\n"
+     "                       entries[key] = new_value\n"
+     "           if col_key == 'type':\n"
+     "               self._refresh_editor_type_row(item)\n"
+     "           # Local highlight update"),
 ]
 
 

@@ -1135,7 +1135,9 @@ class EditorPane:
         status = status if isinstance(status, dict) else {}
         conflict = (EXCLUDED_GENDER_LABEL if status.get("excluded")
                     else f"Tracked gender conflict: {status.get('label')}" if status.get("conflict") else None)
-        sheet = EntrySheet(self.ctx, fields=self.fields, values=spec.entry, types=self._types(),
+        # the gender the list shows for the row, so that it can be emptied here (desktop: the cell's text)
+        values = {**spec.entry, "gender": self.service.shown_gender(doc, spec.entry)}
+        sheet = EntrySheet(self.ctx, fields=self.fields, values=values, types=self._types(),
                            conflict=conflict, text_size=self.text_size,
                            on_save=lambda values, s=spec: self.save_entry(s, values),
                            on_delete=lambda s=spec: self.ctx.spawn(self.delete_rows([s], confirm=True)),
