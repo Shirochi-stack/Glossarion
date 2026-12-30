@@ -2469,11 +2469,11 @@ class BookPictures:
         return deleted
 
     def undo(self, name):
-        """**◀ Previous version**."""
+        """**◀ Previous**."""
         return self._step(name, core.undo_art)
 
     def redo(self, name):
-        """**Next version ▶**."""
+        """**Next ▶**."""
         return self._step(name, core.redo_art)
 
     def use_version(self, name, index):
@@ -3003,7 +3003,7 @@ class CharacterCard(QFrame):
         self._set_details_busy(busy)
 
     def update_art_history(self, refs):
-        """**◀ Previous version** / "v2 / 5" / **Next version ▶** / **View versions**: shown when the character has
+        """**◀ Previous** / "v2 / 5" / **Next ▶** / **View versions**: shown when the character has
         pictures or other versions, ◀ / ▶ enabled when there is a version that way; the tooltips name it."""
         index, count = core.art_version_position(refs, self.name)
         text = core.art_version_text(refs, self.name)
@@ -3875,10 +3875,7 @@ class ReferencesEditor(QWidget):
         enabled = bool(self.output_dir)
         path, self._glossary_signature = self._glossary_state() if enabled else (None, None)
         self._entries = core.load_glossary_entries(self.output_dir, path, config=self.config_source()) if path else []
-        self.glossary_label.setText(
-            "Characters from the glossary translation uses for this book: " + path if path else
-            "No glossary in use for this book (translation uses none), so no characters are listed from one."
-            if enabled else "")
+        self.glossary_label.setText(core.book_glossary_line(path, self.owner) if enabled else "")
         settings = self._settings()
         self._entry_types = settings.entry_types or None   # what the cards' type (Character / Object) reads
         # profiles saved before the "type" field get theirs
@@ -4234,13 +4231,13 @@ class ReferencesEditor(QWidget):
         return self._start([name], False, (core.REGENERATE_SHEET_STEP,), sheets={name: {rel: parent_rel}})
 
     def undo_art(self, name):
-        """**◀ Previous version**: the character's art before its current version (nothing is dropped)."""
+        """**◀ Previous**: the character's art before its current version (nothing is dropped)."""
         if self._running:
             return None
         return self.pictures.undo(name)
 
     def redo_art(self, name):
-        """**Next version ▶**."""
+        """**Next ▶**."""
         if self._running:
             return None
         return self.pictures.redo(name)
@@ -4305,7 +4302,7 @@ class ReferencesEditor(QWidget):
         key = core.lookup_name(self.refs.get('characters', {}), name) or name
         added = []
 
-        def replace(refs):   # the drawn pictures go to the art history (◀ Previous version brings them back)
+        def replace(refs):   # the drawn pictures go to the art history (◀ Previous brings them back)
             added.extend(core.replace_art(self.output_dir, refs, key, paths, on_error=lambda path, exc: (
                 QMessageBox.warning(self, "Reference images", f"Could not copy {path}:\n{exc}"))))
         self.pictures.change(name, core.ART_STEP_REPLACE, replace)
@@ -4317,7 +4314,7 @@ class ReferencesEditor(QWidget):
         return True
 
     def remove_image(self, name, rel, ask=True):
-        """**Delete sheet…** of one picture (one question; ◀ Previous version brings it back)."""
+        """**Delete sheet…** of one picture (one question; ◀ Previous brings it back)."""
         if self._running:
             return 0
         return self.pictures.delete([(name, rel)], ask=ask)
@@ -5220,7 +5217,7 @@ class ImageViewerDialog(QDialog):
         self.move_left_btn = _button(f"◀ {core.MOVE_LEFT_LABEL}", 'default', "Move it left on the card (Alt+←)")
         self.move_right_btn = _button(f"{core.MOVE_RIGHT_LABEL} ▶", 'default', "Move it right on the card (Alt+→)")
         self.delete_sheet_btn = _button(f"🗑 {core.DELETE_SHEET_LABEL}", 'danger',
-                                        "Delete it (Delete key; ◀ Previous version on the card brings it back)")
+                                        "Delete it (Delete key; ◀ Previous on the card brings it back)")
         # a picture of one of a character's art versions (View versions)
         self.version_btn = _button(core.USE_VERSION_LABEL, 'accent', "Make this version the character's art")
         close_btn = _button("Close")
@@ -5591,7 +5588,7 @@ class ImageViewerDialog(QDialog):
         return started
 
     def step_picture_version(self, delta):
-        """◀ Previous version / Next version ▶ of a regenerated chapter picture (the gallery's)."""
+        """◀ Previous / Next ▶ of a regenerated chapter picture (the gallery's)."""
         step = getattr(self.gallery, 'step_picture_version', None)
         if not self.image.is_chapter_picture or not callable(step):
             return None
@@ -6209,7 +6206,7 @@ class InteractiveImagesGalleryDialog(QDialog):
         return start_regenerate_image(self.owner, self.output_dir, image, client_factory=self.client_factory)
 
     def step_picture_version(self, image, delta):
-        """◀ Previous version / Next version ▶ of a chapter picture: that version goes into the chapter; the cards
+        """◀ Previous / Next ▶ of a chapter picture: that version goes into the chapter; the cards
         and open viewers show it. Returns ``(index, count)`` or None."""
         if image is None or not image.is_chapter_picture:
             return None

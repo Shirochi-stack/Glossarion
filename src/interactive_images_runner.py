@@ -2346,7 +2346,8 @@ def _convert_image(data, ext):
     return buffer.getvalue()
 
 
-def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, client_factory=None, recompile=None):
+def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, client_factory=None, recompile=None,
+              _shared=None):
     """Send one of the book's pictures back to the image model with ``prompt`` (an image-edit request) and replace
     the file with the picture that comes back.
 
@@ -2357,7 +2358,8 @@ def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, c
     uses (:func:`resolve_image_model`); the ratio asked for is the one closest to the picture's own size. The new
     picture is written atomically under the same name (re-encoded when the model returns another format).
     ``recompile(output_dir)`` runs after a fix when the book had a compiled EPUB/PDF and
-    ``interactive_images_recompile_after`` is on. Returns a :class:`FixResult`; never raises for a failed request."""
+    ``interactive_images_recompile_after`` is on. ``_shared``: ``(clients, dispatcher)`` of :func:`redraw_images`.
+    Returns a :class:`FixResult`; never raises for a failed request."""
     log = log or print
     stop_event = stop_event or threading.Event()
     client_factory = client_factory or _default_client_factory
@@ -2408,16 +2410,20 @@ def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, c
     except Exception as exc:
         return fail(f"a picture cannot be read ({exc})")
 
-    configure_image_key_pool(config, log)
+    if _shared is None:
+        configure_image_key_pool(config, log)
     log(f"🛠 Interactive Images: fixing {name} with {choice.model} ({choice.source}), ratio {result.ratio or 'any'}"
         + (f", {len(picked)} reference image(s)" if picked else ''))
     try:
         _check_stop(stop_event)
-        client = client_factory('image', choice.model, config, output_dir)
-        _set_image_aspect(client, result.ratio)
-        reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
-        _check_stop(stop_event)
-        data, ext = _image_bytes_from_response(client, reply)
+        with (_shared[1].request('image') if _shared else contextlib.nullcontext()), \
+                (_shared[0].checkout('image') if _shared else contextlib.nullcontext()) as client:
+            if client is None:
+                client = client_factory('image', choice.model, config, output_dir)
+            _set_image_aspect(client, result.ratio)
+            reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
+            _check_stop(stop_event)
+            data, ext = _image_bytes_from_response(client, reply)
         _check_stop(stop_event)
         current = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
         current = 'jpg' if current == 'jpeg' else current
@@ -2470,7 +2476,7 @@ def _picture_entry(output_dir, name):
 
 
 def regenerate_image(config, output_dir, image, *, stop_event=None, log=None, client_factory=None, batch=None,
-                     glossary_path=None, recompile=None):
+                     glossary_path=None, recompile=None, _shared=None):
     """Gallery › **Regenerate image**: draw one chapter picture again from its own record -- the scene prompt, the
     characters, the reference images it was drawn with (those still on disk), its aspect ratio -- through the
     chapter build's own request (:func:`_picture_content`, :func:`_draw_picture`; the profile's image prompt and
@@ -2535,10 +2541,13 @@ def regenerate_image(config, output_dir, image, *, stop_event=None, log=None, cl
     except Exception as exc:
         return fail(f"a reference image cannot be read ({exc})")
 
-    configure_image_key_pool(config, log)
-    batch, env_batch = split_batch(batch, settings.image_workers)
-    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
-    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    if _shared is not None:   # one of several: redraw_images set up the key pool, the clients and the batch env
+        (clients, dispatcher), env_batch = _shared, None
+    else:
+        configure_image_key_pool(config, log)
+        batch, env_batch = split_batch(batch, settings.image_workers)
+        clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+        dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     log(f"🔄 Interactive Images: regenerating {name} with {choice.model} ({choice.source}), ratio {ratio or 'any'}"
         + (f", {len(picked)} reference image(s)" if picked else ''))
     try:
@@ -2568,6 +2577,112 @@ def regenerate_image(config, output_dir, image, *, stop_event=None, log=None, cl
         except Exception as exc:
             log(f"⚠️ Interactive Images: recompile failed: {exc}")
     return result
+
+
+@dataclass
+class RedrawResult:
+    """:func:`redraw_images`' result: one :class:`FixResult` / :class:`RegenerateResult` per picture, in order."""
+    results: List[FixResult] = field(default_factory=list)
+    fix: bool = False         # the pictures were fixed (else regenerated)
+    stopped: bool = False
+    recompiled: bool = False
+    error: str = ''           # why nothing could start ('' = the job ran; see each picture's own error)
+
+    @property
+    def done(self):
+        return sum(1 for one in self.results if one.ok)
+
+    @property
+    def failed(self):
+        return [one for one in self.results if one.error]
+
+    @property
+    def ok(self):
+        return not self.error and not self.stopped and not self.failed
+
+    def summary(self):
+        """One line for the gallery's note."""
+        verb = 'fixed' if self.fix else 'regenerated'
+        parts = [f"{self.done} of {len(self.results)} pictures {verb}"]
+        if self.failed:
+            parts.append(f"{len(self.failed)} failed ({self.failed[0].file}: {self.failed[0].error})")
+        left = len(self.results) - self.done - len(self.failed)
+        if left:
+            parts.append(f"{left} stopped (unchanged)")
+        return self.error or ', '.join(parts)
+
+
+#: pictures redrawn at once when neither Batch Translation nor Parallel image requests asks for more
+REDRAW_WORKERS = 4
+
+
+def redraw_images(config, output_dir, images, prompt=None, *, stop_event=None, log=None, client_factory=None,
+                  batch=None, glossary_path=None, recompile=None, on_result=None):
+    """Gallery › **Fix selected** / **Regenerate selected**: several chapter pictures in one job, in parallel.
+    ``prompt``: the fix text for every picture (:func:`fix_image`); None = :func:`regenerate_image` on each.
+
+    At once: the Parallel image requests setting, else the batch size, else (Batch Translation off, Auto)
+    :data:`REDRAW_WORKERS`; the requests share one dispatcher, so the threading delay spaces them.
+    ``on_result(result)`` (on a worker thread) after each picture, as soon as it is written. A failed picture does not
+    end the others. The book is compiled again once, at the end. Returns a :class:`RedrawResult`."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    out = RedrawResult(fix=prompt is not None)
+    names = list(dict.fromkeys(os.path.basename(str(getattr(image, 'file', image) or '').replace('\\', '/'))
+                               for image in images))
+    if not names:
+        out.error = "no picture is selected"
+        return out
+    settings = core.settings_from_config(config)
+    choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
+    if not choice.model:
+        out.error = "no image-capable model found: set an Interactive Images image model or an Image Gen / Edit pool model"
+        log(f"❌ Interactive Images: {out.error}")
+        return out
+    workers = settings.image_workers or (batch.workers if batch is not None and batch.parallel else REDRAW_WORKERS)
+    workers = max(1, min(workers, len(names)))
+    configure_image_key_pool(config, log)
+    batch, env_batch = split_batch(batch, workers)
+    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+    shared = clients, _Dispatcher(batch, stop_event, workers, env_batch)
+    log(f"{'🛠' if out.fix else '🔄'} Interactive Images: {'fixing' if out.fix else 'regenerating'} {len(names)} "
+        f"picture(s), {workers} at a time")
+    kwargs = dict(stop_event=stop_event, log=log, client_factory=client_factory, _shared=shared)
+
+    def one(name):
+        kind = FixResult if out.fix else RegenerateResult
+        if stop_event.is_set():
+            result = kind(file=name, stopped=True)
+        else:
+            try:
+                result = (fix_image(config, output_dir, name, prompt, **kwargs) if out.fix else
+                          regenerate_image(config, output_dir, name, glossary_path=glossary_path, **kwargs))
+            except Exception as exc:   # one picture never ends the others
+                log(f"❌ Interactive Images: {name}: {exc}")
+                result = kind(file=name, error=str(exc))
+        if on_result is not None:
+            try:
+                on_result(result)
+            except Exception:
+                pass
+        return result
+
+    with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+        with ThreadPoolExecutor(workers, thread_name_prefix='interactive-images-redraw') as pool:
+            out.results = list(pool.map(one, names))
+    out.stopped = any(result.stopped for result in out.results)
+    log(f"{'⏹' if out.stopped else '✅' if out.ok else '⚠️'} Interactive Images: {out.summary()}")
+    if out.done and recompile is not None and settings.recompile_after and _book_compiled(output_dir):
+        try:
+            log("📦 Interactive Images: recompiling the book")
+            recompile(output_dir)
+            out.recompiled = True
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: recompile failed: {exc}")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2696,8 +2811,8 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
     return presets.scope_css(presets.extract_css_block(reply))
 
 
-__all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
+__all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'RedrawResult', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
            'build_character_references', 'fix_image', 'global_stop_requested',
            'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
-           'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'run_after_translation',
+           'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'redraw_images', 'run_after_translation',
            'run_interactive_images']

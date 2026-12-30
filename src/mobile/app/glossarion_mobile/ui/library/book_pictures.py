@@ -8,8 +8,8 @@ hands over its own ``refs`` and save (its cards then show the change); the Book 
 
 * the menu: 🔍 Open · 🔄 Regenerate sheet · Regenerate sheet from… (a choice of the character's other drawn sheets,
   never one that would make a loop, never for the first sheet) · ✏ Rename sheet… / Rename image… · ◀ Move left ·
-  Move right ▶ · 🗑 Delete sheet… (one question; ◀ Previous version brings it back);
-* the art versions per character: ◀ Previous version / Next version ▶ (``core.undo_art`` / ``core.redo_art``) and
+  Move right ▶ · 🗑 Delete sheet… (one question; ◀ Previous brings it back);
+* the art versions per character: ◀ Previous / Next ▶ (``core.undo_art`` / ``core.redo_art``) and
   ✔ Use this version (``core.switch_art_version``).
 """
 
@@ -219,11 +219,11 @@ class BookPictures:
         return deleted
 
     async def undo(self, name: str) -> Optional[str]:
-        """**◀ Previous version**: the label of the change it steps over, or None."""
+        """**◀ Previous**: the label of the change it steps over, or None."""
         return await self._step(name, _core().undo_art)
 
     async def redo(self, name: str) -> Optional[str]:
-        """**Next version ▶**."""
+        """**Next ▶**."""
         return await self._step(name, _core().redo_art)
 
     async def use_version(self, name: str, index: int) -> Optional[bool]:

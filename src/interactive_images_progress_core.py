@@ -1598,7 +1598,7 @@ def switch_picture_version(output_dir, file, index):
 
 
 def step_picture_version(output_dir, file, delta):
-    """◀ Previous version / Next version ▶ of chapter picture ``file`` (:func:`switch_picture_version`)."""
+    """◀ Previous / Next ▶ of chapter picture ``file`` (:func:`switch_picture_version`)."""
     data = read_progress_file(core.progress_path(output_dir))
     record = _picture_record(data, file)
     if record is None:

@@ -21,6 +21,8 @@ import math
 import os
 import re
 import shutil
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -2045,7 +2047,7 @@ SHEET_PARENTS_KEY = 'sheet_parents'
 #: ``{character: {'undo': [step], 'redo': [step]}}``; a step is ``{'label', 'time' (ISO), 'state'}``, ``state`` the
 #: character's art before the change (:func:`art_state`). Read as the character's art **versions**
 #: (:func:`art_versions`): the ``undo`` states (oldest first), the art on the card (the current version), then the
-#: ``redo`` states (nearest first) -- ◀ Previous version / Next version ▶ walk them, a new change is added at the end
+#: ``redo`` states (nearest first) -- ◀ Previous / Next ▶ walk them, a new change is added at the end
 ART_HISTORY_KEY = 'art_history'
 #: no limit: every version is kept, and the files of every version (owner 2026-12-21: "ensure the logic preserves
 #: the versions")
@@ -2470,8 +2472,8 @@ def redo_art(output_dir, refs, name, now=None):
 
 
 #: the card's version buttons (every GUI)
-PREVIOUS_VERSION_LABEL = "◀ Previous version"
-NEXT_VERSION_LABEL = "Next version ▶"
+PREVIOUS_VERSION_LABEL = "◀ Previous"
+NEXT_VERSION_LABEL = "Next ▶"
 VIEW_VERSIONS_LABEL = "🖼 View versions"
 VIEW_VERSIONS_TIP = "Open the Gallery on this character's art versions; pick one there with Use this version"
 USE_VERSION_LABEL = "✔ Use this version"
@@ -2530,7 +2532,7 @@ def art_version_text(refs, name):
 
 
 def art_version_tooltip(refs, name, delta, today=None):
-    """◀ Previous version (``delta`` -1) / Next version ▶ (+1): which version it shows ("Show v1 (Generate art, 4
+    """◀ Previous (``delta`` -1) / Next ▶ (+1): which version it shows ("Show v1 (Generate art, 4
     sheets from 21:15)"), or why there is none."""
     index, count = art_version_position(refs, name)
     target = index + int(delta)
@@ -2563,12 +2565,12 @@ def switch_art_version(output_dir, refs, name, index, now=None):
 
 
 def previous_art_version(output_dir, refs, name, now=None):
-    """**◀ Previous version**. Returns True when it changed."""
+    """**◀ Previous**. Returns True when it changed."""
     return switch_art_version(output_dir, refs, name, art_version_position(refs, name)[0] - 1, now)
 
 
 def next_art_version(output_dir, refs, name, now=None):
-    """**Next version ▶**. Returns True when it changed."""
+    """**Next ▶**. Returns True when it changed."""
     return switch_art_version(output_dir, refs, name, art_version_position(refs, name)[0] + 1, now)
 
 
@@ -2695,9 +2697,9 @@ def picture_delete_confirmation(pictures):
     if len(pictures) == 1:
         name, label = pictures[0]
         return (f"Delete {name}'s picture \"{label}\"?\n"
-                f"◀ Previous version on {name}'s card brings it back.")
+                f"◀ Previous on {name}'s card brings it back.")
     return (f"Delete {len(pictures)} character pictures?\n"
-            "◀ Previous version on each character's card brings them back.")
+            "◀ Previous on each character's card brings them back.")
 
 
 #: why a picture cannot change now (a job draws, or a run works on the book)
@@ -2710,7 +2712,7 @@ REGENERATE_SHEET_TIP = "Draw this sheet again from the sheet it is drawn from; i
 REGENERATE_FROM_TIP = "Draw this sheet from another of its sheets (kept as the one it is drawn from)"
 RENAME_PICTURE_TIP = ("Your name for it, used in tooltips, the viewer, the gallery and the reference lines sent with "
                       "the chapter pictures (empty = the generated label)")
-DELETE_PICTURE_TIP = "Delete it (◀ Previous version brings it back)"
+DELETE_PICTURE_TIP = "Delete it (◀ Previous brings it back)"
 
 
 def picture_state(refs, name, rel, busy=''):
@@ -2884,6 +2886,9 @@ def reference_list_text(picked, line_template, style_label=''):
 STYLE_REFERENCE_KEY = 'interactive_images_style_reference'
 #: the "Your own image" file (desktop: the picked file; Flet: its copy in the app's data folder)
 STYLE_REFERENCE_PATH_KEY = 'interactive_images_style_reference_path'
+#: the crops of the Art style reference pictures: :func:`style_reference_crop_key` -> {'box': [l, t, r, b], 'bytes': n}
+STYLE_REFERENCE_CROPS_KEY = 'interactive_images_style_reference_crops'
+MAX_STYLE_REFERENCE_CROPS = 100
 STYLE_REFERENCE_NONE = 'none'
 STYLE_REFERENCE_CUSTOM = 'custom'
 #: each book's own picture (its cover unless one was picked: :func:`book_style_image`)
@@ -2954,20 +2959,110 @@ def style_reference_choice_path(value, own_path='', output_dir=None, refs=None):
     return builtin_style_reference_path(value)
 
 
+def style_reference_crop_key(path):
+    """The name a crop of ``path`` is stored under: a built-in picture's file name (its folder changes with every
+    start of the packaged app), else the absolute path with forward slashes."""
+    full = os.path.abspath(str(path))
+    builtin = os.path.join(os.path.dirname(os.path.abspath(__file__)), STYLE_REFERENCE_FOLDER)
+    if os.path.normcase(os.path.dirname(full)) == os.path.normcase(builtin):
+        return 'builtin:' + os.path.basename(full)
+    return full.replace('\\', '/')
+
+
+def coerce_crop_box(box):
+    """``(left, top, right, bottom)`` as fractions of the picture (0..1), or None when it is no crop (the whole
+    picture, or not a usable box)."""
+    try:
+        left, top, right, bottom = (min(1.0, max(0.0, float(value))) for value in box)
+    except (TypeError, ValueError):
+        return None
+    if not (right - left > 0.005 and bottom - top > 0.005):   # also false for NaN
+        return None
+    if left <= 0.001 and top <= 0.001 and right >= 0.999 and bottom >= 0.999:
+        return None
+    return round(left, 5), round(top, 5), round(right, 5), round(bottom, 5)
+
+
+def style_reference_crop(crops, path):
+    """The crop box stored for picture ``path`` in ``crops`` (the :data:`STYLE_REFERENCE_CROPS_KEY` setting), or
+    None. A crop belongs to the very file it was made on: a replaced file (another size on disk) has none."""
+    entry = crops.get(style_reference_crop_key(path)) if isinstance(crops, dict) and path else None
+    if not isinstance(entry, dict):
+        return None
+    try:
+        if int(entry.get('bytes', -1)) != os.path.getsize(path):
+            return None
+    except (OSError, TypeError, ValueError):
+        return None
+    return coerce_crop_box(entry.get('box'))
+
+
+def with_style_reference_crop(crops, path, box):
+    """A copy of ``crops`` with ``box`` stored for ``path`` (None or the whole picture: its crop is removed)."""
+    crops = dict(crops) if isinstance(crops, dict) else {}
+    key, box = style_reference_crop_key(path), coerce_crop_box(box) if box is not None else None
+    crops.pop(key, None)
+    if box is not None:
+        crops[key] = {'box': list(box), 'bytes': os.path.getsize(path)}
+        for old in list(crops)[:-MAX_STYLE_REFERENCE_CROPS]:
+            del crops[old]
+    return crops
+
+
+def crop_picture(path, box):
+    """The picture ``path`` cut to ``box`` (fractions), upright, as a PIL image."""
+    from PIL import Image, ImageOps
+    with Image.open(path) as image:
+        image = ImageOps.exif_transpose(image)
+        width, height = image.size
+        left, top = min(width - 1, round(box[0] * width)), min(height - 1, round(box[1] * height))
+        right, bottom = max(left + 1, round(box[2] * width)), max(top + 1, round(box[3] * height))
+        return image.crop((left, top, right, bottom))
+
+
+def cropped_style_reference(path, box):
+    """The file to send for picture ``path`` cropped to ``box``: a PNG in the temporary folder (the picture itself is
+    never changed). ``path`` itself when there is no crop or it cannot be made."""
+    box = coerce_crop_box(box) if box else None
+    if box is None:
+        return path
+    try:
+        stat = os.stat(path)
+        name = hashlib.sha256(repr((os.path.abspath(path), stat.st_size, stat.st_mtime_ns, box)).encode()).hexdigest()
+        folder = os.path.join(tempfile.gettempdir(), 'glossarion_style_crops')
+        target = os.path.join(folder, name[:32] + '.png')
+        if not os.path.isfile(target):
+            os.makedirs(folder, exist_ok=True)
+            temp = f"{target}.{os.getpid()}.{threading.get_ident()}.part"
+            image = crop_picture(path, box)
+            (image if image.mode in ('RGB', 'RGBA', 'L') else image.convert('RGBA')).save(temp, 'PNG')
+            os.replace(temp, target)
+        return target
+    except Exception as exc:
+        print(f"⚠️ Interactive Images: the art style crop could not be made, the whole picture is used: {exc}")
+        return path
+
+
 def style_reference_file(source, output_dir=None, refs=None):
     """The Art style reference picture to attach (``source``: an owner config or :class:`InteractiveImagesSettings`),
     or None: None chosen, or the file is missing / not an image (a moved own image is skipped, never an error).
-    Book's own image needs the book's ``output_dir`` (and its ``refs``, read from disk when not given)."""
+    Book's own image needs the book's ``output_dir`` (and its ``refs``, read from disk when not given). A cropped
+    picture (:func:`style_reference_crop`) gives its cropped copy."""
     if isinstance(source, dict) or source is None:
+        crops = _cfg(source, STYLE_REFERENCE_CROPS_KEY)
         value = _cfg(source, STYLE_REFERENCE_KEY)
         own = _cfg(source, STYLE_REFERENCE_PATH_KEY)
     else:
+        crops = getattr(source, 'style_reference_crops', None)
         value = getattr(source, 'style_reference', STYLE_REFERENCE_DEFAULT)
         own = getattr(source, 'style_reference_path', '')
     path = style_reference_choice_path(value, own, output_dir, refs)
     # absolute: callers join it onto the Interactive_Images folder, and a relative book folder (the desktop app opens
     # books relative to its working folder) would point the join at a file that does not exist
-    return os.path.abspath(path) if path and os.path.isfile(path) and is_reference_image(path) else None
+    if not (path and os.path.isfile(path) and is_reference_image(path)):
+        return None
+    path = os.path.abspath(path)
+    return cropped_style_reference(path, style_reference_crop(crops, path))
 
 
 def store_style_reference_image(source, folder, *, data=None, ext=None):
@@ -3065,6 +3160,7 @@ DEFAULTS = {
     # built-in picture, or 'custom' = the file under ..._path); a book's own art-style images take its place
     'interactive_images_style_reference': 'halgakos_human',
     'interactive_images_style_reference_path': '',
+    'interactive_images_style_reference_crops': {},   # the ✂ Crop… of each picture
     'interactive_css_enabled': False,
     'interactive_css_preset': 'Classic Book',
 }
@@ -3129,6 +3225,7 @@ def settings_values(config):
         'interactive_images_video_model': s.video_model,
         STYLE_REFERENCE_KEY: s.style_reference,
         STYLE_REFERENCE_PATH_KEY: s.style_reference_path,
+        STYLE_REFERENCE_CROPS_KEY: dict(s.style_reference_crops),
     }
 
 
@@ -3231,6 +3328,8 @@ def coerce_setting(key, value):
         return coerce_aspect_choices(value)
     if key == STYLE_REFERENCE_KEY:
         return coerce_style_reference(value)
+    if key == STYLE_REFERENCE_CROPS_KEY:
+        return dict(value) if isinstance(value, dict) else {}
     return str(value or '').strip()
 
 
@@ -3512,6 +3611,7 @@ class InteractiveImagesSettings:
     video_resolution: str = '480p'   # clip resolution (the Video output mode's key)
     style_reference: str = STYLE_REFERENCE_DEFAULT   # the Art style reference choice (STYLE_REFERENCE_OPTIONS)
     style_reference_path: str = ''   # the "Your own image" file
+    style_reference_crops: Dict[str, dict] = field(default_factory=dict)   # the crops (style_reference_crop)
 
 
 def _cfg(config, key):
@@ -4009,6 +4109,8 @@ def settings_from_config(config):
         video_resolution=video_value(config, VIDEO_RESOLUTION_KEY),
         style_reference=coerce_style_reference(_cfg(config, STYLE_REFERENCE_KEY)),
         style_reference_path=str(_cfg(config, STYLE_REFERENCE_PATH_KEY) or '').strip(),
+        style_reference_crops=dict(_cfg(config, STYLE_REFERENCE_CROPS_KEY) or {})
+        if isinstance(_cfg(config, STYLE_REFERENCE_CROPS_KEY), dict) else {},
     )
 
 
@@ -6371,11 +6473,13 @@ def profile_texts_for_run(config):
 def find_book_glossary(output_dir, owner=None):
     """The book's glossary file. With ``owner`` (the main window or a HeadlessOwner): exactly the glossary
     translation uses for this book now (``RunEnvMixin._resolve_book_glossary``: the one the Load Glossary
-    button / auto-load put in effect, else the Glossary Mode's auto-glossary output); None when it uses none.
+    button / auto-load put in effect, else the Glossary Mode's auto-glossary output). In the No glossary mode
+    translation uses none, but the pictures still need the characters: the glossary the book has
+    (:func:`set_aside_glossary`). None when the book has none.
     Without an owner: the translator's own lookup with no settings (else the output folder)."""
     if owner is not None and callable(getattr(owner, '_resolve_book_glossary', None)):
         try:
-            return owner._resolve_book_glossary(output_dir)
+            return owner._resolve_book_glossary(output_dir) or set_aside_glossary(output_dir, owner)
         except Exception:
             return None
     try:
@@ -6392,6 +6496,46 @@ def find_book_glossary(output_dir, owner=None):
     return None
 
 
+def glossary_mode_off(owner):
+    """Whether ``owner``'s Glossary Mode is No glossary (translation then uses no glossary)."""
+    try:
+        return owner._current_auto_glossary_mode() == 'no_glossary'
+    except Exception:
+        return False
+
+
+def _set_aside_settings(owner, source_path, settings):
+    """``settings`` of ``_book_glossary_inputs`` without the No glossary mode: the book's own files, and the
+    glossary mapped to this book (not the one loaded for every book, which may be another book's)."""
+    mapping = getattr(owner, 'manual_glossary_map', None)
+    mapped = ''
+    if isinstance(mapping, dict) and source_path:
+        source = str(source_path)
+        mapped = (mapping.get(source) or mapping.get(os.path.normpath(os.path.abspath(source)))
+                  or mapping.get(os.path.normpath(source)) or '')
+    return dict(settings, AUTO_GLOSSARY_MODE='', MANUAL_GLOSSARY=mapped)
+
+
+def set_aside_glossary(output_dir, owner):
+    """The glossary the book has while the Glossary Mode is No glossary: the mode only keeps it out of the
+    translation requests, it does not mean that the book has no characters. None in the other modes."""
+    if not glossary_mode_off(owner) or not callable(getattr(owner, '_book_glossary_inputs', None)):
+        return None
+    from TransateKRtoEN import find_glossary_file
+    source_path, settings = owner._book_glossary_inputs(output_dir)
+    return find_glossary_file(output_dir, source_path=source_path or None,
+                              settings=_set_aside_settings(owner, source_path, settings))
+
+
+def book_glossary_line(path, owner=None):
+    """The Characters page's line about the glossary its characters come from."""
+    if not path:
+        return "This book has no glossary, so no characters are listed from one."
+    if glossary_mode_off(owner):
+        return f"Characters from this book's glossary (translation does not use it: Glossary Mode is No glossary): {path}"
+    return f"Characters from the glossary translation uses for this book: {path}"
+
+
 def book_glossary_lookup(output_dir, owner=None):
     """A zero-argument callable that returns :func:`find_book_glossary`'s answer. The owner's settings are read now
     (GUI thread); the folder scan runs when it is called, so a worker thread can do it (a click no longer waits for
@@ -6400,6 +6544,8 @@ def book_glossary_lookup(output_dir, owner=None):
     if callable(inputs) and callable(getattr(owner, '_resolve_book_glossary', None)):
         try:
             source_path, settings = inputs(output_dir)
+            if glossary_mode_off(owner):
+                settings = _set_aside_settings(owner, source_path, settings)
         except Exception:
             return lambda: None
 

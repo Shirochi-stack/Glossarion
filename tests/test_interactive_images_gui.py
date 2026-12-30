@@ -567,7 +567,7 @@ def test_references_list_the_translation_glossary_automatically_with_no_load_but
     assert names() == ['Mira', 'Tomas  (not in glossary)']
     glossary.unlink()
     editor._poll_glossary()
-    assert 'No glossary in use' in editor.glossary_label.text()
+    assert 'has no glossary' in editor.glossary_label.text()
     editor.deleteLater()
 
 

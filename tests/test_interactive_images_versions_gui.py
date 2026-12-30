@@ -1,4 +1,4 @@
-"""Interactive Images (desktop): a card's art versions (◀ Previous version, "v2 / 5", Next version ▶, 🖼 View versions),
+"""Interactive Images (desktop): a card's art versions (◀ Previous, "v2 / 5", Next ▶, 🖼 View versions),
 Regenerate art ▾ with the number of versions (a native spin box, the ▾ toggles), the Gallery on a character's
 versions with ✔ Use this version (button, right-click menu and the picture viewer), and the Progress Manager's Open
 images in the in-app picture viewer (owner 2026-12-21)."""

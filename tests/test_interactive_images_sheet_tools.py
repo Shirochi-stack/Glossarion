@@ -221,7 +221,7 @@ def test_the_tooltips_name_the_change_and_what_it_restores():
     refs[core.ART_HISTORY_KEY]['Mira']['undo'][0]['state'] = dict(state, pictures=[], generated=[])
     assert core.art_undo_tooltip(refs, 'Mira', today) == "Undo Regenerate art: back to no pictures, as at 21:15"
     assert core.picture_delete_confirmation([('Mira', 'school uniform')]) == (
-        'Delete Mira\'s picture "school uniform"?\n◀ Previous version on Mira\'s card brings it back.')
+        'Delete Mira\'s picture "school uniform"?\n◀ Previous on Mira\'s card brings it back.')
     assert core.picture_delete_confirmation([('Mira', 'a'), ('Tomas', 'b')]).startswith('Delete 2 character pictures?')
 
 

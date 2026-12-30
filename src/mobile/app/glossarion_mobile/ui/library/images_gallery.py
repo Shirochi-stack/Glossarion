@@ -10,7 +10,7 @@ text-checked delete the desktop gallery uses).
 
 The Chapter filter's **Reference sheets** item lists the characters' pictures (``gallery_reference_sheets``; "All
 chapters" stays the chapter pictures), tiles "<character> (<label>)" with the card's ⋯ menu; the Character filter
-applies to them, Delete selected takes them off their cards (◀ Previous version brings them back) and Go to chapter is off
+applies to them, Delete selected takes them off their cards (◀ Previous brings them back) and Go to chapter is off
 for them ("A reference sheet has no chapter").
 """
 
@@ -500,7 +500,7 @@ class ImagesGallery:
         await self.load()
 
     async def step_picture_version(self, image: Any, delta: int) -> Any:
-        """◀ Previous version / Next version ▶ of a regenerated chapter picture: that version goes into the chapter.
+        """◀ Previous / Next ▶ of a regenerated chapter picture: that version goes into the chapter.
         Returns ``(index, count)`` or None."""
         if not _is_chapter_picture(image) or self.pictures.busy():
             return None
@@ -741,7 +741,7 @@ class ImageViewer:
         self.delete_sheet_button = ft.TextButton(content=f"🗑 {core.DELETE_SHEET_LABEL}",
                                                  key=f"{key}-viewer-delete-sheet",
                                                  style=ft.ButtonStyle(color=ft.Colors.ERROR),
-                                                 tooltip="Delete it (Delete key; ◀ Previous version on the card brings it back)",
+                                                 tooltip="Delete it (Delete key; ◀ Previous on the card brings it back)",
                                                  on_click=lambda e: ctx.spawn(self.sheet_action("delete")))
         self.regenerate_image_button = ft.TextButton(content=core.REGENERATE_IMAGE_LABEL,
                                                      tooltip=core.REGENERATE_IMAGE_TIP,
@@ -1087,7 +1087,7 @@ class ImageViewer:
         return self._fix_image(self.image)
 
     async def step_picture_version(self, delta: int) -> Any:
-        """◀ Previous version / Next version ▶ of a regenerated chapter picture (the gallery's)."""
+        """◀ Previous / Next ▶ of a regenerated chapter picture (the gallery's)."""
         if self._step_version is None or not _is_chapter_picture(self.image):
             return None
         moved = await self._step_version(self.image, delta)

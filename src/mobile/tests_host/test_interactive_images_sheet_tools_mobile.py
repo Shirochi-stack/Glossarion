@@ -4,7 +4,7 @@ the sheet_outfit_bare text):
 
 * a card's pictures are a horizontal ReorderableListView in card order with a ⋯ menu per picture (the shared
   ``book_pictures.picture_menu_items``); dragging saves the order (one art undo step) that Sheets sent per character
-  uses; ◀ Previous version / Next version ▶ say which version they show;
+  uses; ◀ Previous / Next ▶ say which version they show;
 * Rename (an empty name brings the label back), Delete sheet… (the file goes to the art history; undo brings it
   back), Regenerate sheet (from…) submit the card's job with ``sheets``; the job kind passes it to the runner;
 * the viewer (the gallery's ``ImageViewer``): fitted on open, zoom buttons and keys, ← / → through the character's
@@ -124,7 +124,7 @@ def test_the_card_strip_reorders_with_undo_and_its_menu_follows_the_sheet(tmp_pa
             order = _pictures(screen)
             assert [t.key for t in strip.controls] == [f"ix-ref-thumb-Mira-{os.path.basename(r)}" for r in order]
             # one version yet: ◀ / ▶ are off and say so, "v1 / 1" and View versions are shown
-            assert card.undo_art_button.content == "◀ Previous version" and card.redo_art_button.content == "Next version ▶"
+            assert card.undo_art_button.content == "◀ Previous" and card.redo_art_button.content == "Next ▶"
             assert card.undo_art_button.disabled and card.undo_art_button.tooltip == "This is the first version"
             assert card.redo_art_button.disabled and card.redo_art_button.tooltip == "This is the last version"
             assert card.version_text.value == "v1 / 1" and card.versions_button.visible
@@ -393,7 +393,7 @@ def test_the_gallery_lists_reference_sheets_under_their_own_chapter_item(tmp_pat
         _answers(ctx, True)
         assert await gallery.delete_selected() == 1
         asked = ctx.extras.get("asked") or []
-        assert "◀ Previous version on Mira's card brings it back." in asked[-1][-1]
+        assert "◀ Previous on Mira's card brings it back." in asked[-1][-1]
         refs = core.load_references(str(folder))
         assert len(core.character_pictures(refs, "Mira")) == 2 and core.can_undo_art(refs, "Mira")
         assert gallery.count_text.value == "2 of 5 images"

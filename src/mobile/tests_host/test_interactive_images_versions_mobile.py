@@ -1,6 +1,6 @@
 """Tools > Interactive Images on mobile (owner 2026-12-21): Replace art ▾ with From the book's images… / From generated
 images… (the shared picture picker), the Art style reference thumbnail in the app's own viewer, the art versions on a
-card (◀ Previous version, "v2 / 5", Next version ▶, View versions), Regenerate art ▾ with a number of versions (the
+card (◀ Previous, "v2 / 5", Next ▶, View versions), Regenerate art ▾ with a number of versions (the
 job's ``versions``, passed to the runner) and ✔ Use this version in the versions gallery and its viewer.
 
 Run from src/mobile:

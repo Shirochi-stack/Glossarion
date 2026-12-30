@@ -28,7 +28,7 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   sheet from…, Rename, Move left / right, Delete sheet…; ``ui.library.book_pictures``), the glossary line, the
   Priority slider (0-5), the editable profile (saved as yours a moment after
   the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Add additional art (the planned sheets
-  not drawn yet, shown once there is drawn art), ◀ Previous version / Next version ▶ (every art change one step), Replace art
+  not drawn yet, shown once there is drawn art), ◀ Previous / Next ▶ (every art change one step), Replace art
   (your image instead of the drawn one, then "Rewrite the profile?"), Add own image, ⋯ › Remove character…; below,
   the art-style images.
   Picked images are copied into
@@ -648,7 +648,7 @@ class _CharacterCard:
         self.more_art_button = ft.FilledTonalButton(
             content=core.ADDITIONAL_ART_LABEL, key=f"ix-ref-more-art-{n}", visible=False,
             on_click=lambda e: ctx.spawn(screen.card_generate(n, core.ADDITIONAL_ART_STEP)))
-        # the art versions: ◀ Previous version / "v2 / 5" / Next version ▶ / View versions (none is ever dropped)
+        # the art versions: ◀ Previous / "v2 / 5" / Next ▶ / View versions (none is ever dropped)
         self.undo_art_button = ft.TextButton(content=core.PREVIOUS_VERSION_LABEL, key=f"ix-ref-undo-art-{n}",
                                              disabled=True, on_click=lambda e: ctx.spawn(screen.undo_art(n)))
         self.version_text = ft.Text("", theme_style=small, color=muted, visible=False, key=f"ix-ref-version-{n}")
@@ -762,7 +762,7 @@ class _CharacterCard:
         button.tooltip = reason if reason is not None else core.additional_art_tooltip(has_profile, count)
 
     def _refresh_undo(self, busy: bool) -> None:
-        """**◀ Previous version** / "v2 / 5" / **Next version ▶** / **View versions** (desktop ``CharacterCard``):
+        """**◀ Previous** / "v2 / 5" / **Next ▶** / **View versions** (desktop ``CharacterCard``):
         shown when the character has pictures or other versions, ◀ / ▶ on when there is a version that way and no job
         runs; the tooltips name the version they show."""
         core = _core()
@@ -2377,9 +2377,9 @@ class InteractiveImagesScreen(Screen):
         self.refs_note.value = "" if folder else "Choose a translated book first."
         self.refs_note.visible = not folder
         if folder:
-            self.glossary_note.value = (
-                f"Characters from the glossary translation uses: {self.glossary_file}" if self.glossary_file
-                else "No glossary in use for this book (translation uses none).")
+            core = _core()
+            self.glossary_note.value = core.book_glossary_line(
+                self.glossary_file, core.glossary_resolver(self.ctx.config_snapshot()))
         self.glossary_note.visible = bool(folder)
         busy = self.watch.active() is not None
         reason = self.build_reason()
@@ -2624,18 +2624,18 @@ class InteractiveImagesScreen(Screen):
 
     async def regenerate_sheet(self, name: str, rel: str, parent_rel: Optional[str] = None) -> Optional[str]:
         """**Regenerate sheet** (from…): the card's job path (working…, Stop) for one drawn sheet; it keeps its name
-        and place, and the old picture goes to the art history (◀ Previous version)."""
+        and place, and the old picture goes to the art history (◀ Previous)."""
         if not self._need_book() or self.watch.active() is not None:
             return None
         return await self.generate_references([name], (_core().REGENERATE_SHEET_STEP,), False,
                                               {name: {rel: parent_rel}})
 
     async def undo_art(self, name: str) -> Optional[str]:
-        """**◀ Previous version**: the character's last art change undone (its step label, or None)."""
+        """**◀ Previous**: the character's last art change undone (its step label, or None)."""
         return await self.pictures.undo(name)
 
     async def redo_art(self, name: str) -> Optional[str]:
-        """**Next version ▶**."""
+        """**Next ▶**."""
         return await self.pictures.redo(name)
 
     def profile_changed(self, name: str, text: str) -> None:
@@ -2744,7 +2744,7 @@ class InteractiveImagesScreen(Screen):
         await self._save_refs()
 
     async def remove_image(self, rel: str, name: Optional[str] = None) -> int:
-        """**Delete sheet…** of one card picture (one question; ◀ Previous version brings it back)."""
+        """**Delete sheet…** of one card picture (one question; ◀ Previous brings it back)."""
         if self.watch.active() is not None:
             return 0
         name = name or _core()._picture_owner(self.refs, rel)
@@ -3009,7 +3009,7 @@ class InteractiveImagesScreen(Screen):
         # not put the older copy back before the save below, or the added images would be dropped
         self.refs_saves += 1
         # Add own image / Replace art: one art undo step of the character (the drawn pictures Replace art takes off
-        # go to the art history; ◀ Previous version brings them back)
+        # go to the art history; ◀ Previous brings them back)
         before = core.art_state(self.refs, name) if name else None
         for path in paths:
             ok = await self.ctx.io(core.is_reference_image, path)
