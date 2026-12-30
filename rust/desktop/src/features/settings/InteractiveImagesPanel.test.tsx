@@ -7,7 +7,7 @@ import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { InteractiveImagesPanel, MAX_REGENERATE_VERSIONS, NEXT_VERSION_LABEL, PREVIOUS_VERSION_LABEL, REPLACE_ART_LABEL, USE_VERSION_LABEL,
   REGENERATE_IMAGE_LABEL, REGENERATE_IMAGE_TIP, REGENERATE_IMAGE_WORKING, STYLE_GENERATED_CHOOSE, STYLE_GENERATED_NONE, STYLE_GENERATED_PICKER_TITLE,
-  VIEW_VERSIONS_LABEL, replaceArtPickerTitle, versionsToDraw, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, PROFILE_TYPE_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, selectionText, shareRefs, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
+  VIEW_VERSIONS_LABEL, replaceArtPickerTitle, versionsToDraw, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, PROFILE_TYPE_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, shareRefs, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
   pick: {
@@ -153,7 +153,7 @@ describe("InteractiveImagesPanel", () => {
     // the search narrows the list; Select all ticks only what is shown
     fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "ka" } });
     expect(box("Mira")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Select all" }));
     expect(box("Kael")?.checked).toBe(true);
     fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "zzz" } });
     expect(screen.getByText("No matches")).toBeTruthy();
@@ -463,7 +463,7 @@ describe("InteractiveImagesPanel", () => {
     fireEvent.click(screen.getByRole("option", { name: "Male (1)" }));
     expect(labels()).toEqual(["Tomas (Male)"]);
     // Select all changes the shown rows only; Save keeps the hidden ticks
-    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Select all" }));
     fireEvent.click(screen.getByRole("button", { name: "Gender" }));
     fireEvent.click(screen.getByRole("option", { name: "All genders (3)" }));
     // the search reads the name, never the gender after it
@@ -783,7 +783,7 @@ describe("Add additional art", () => {
     await waitFor(() => expect(button("Mira")!.disabled).toBe(true));
     const stop = screen.getByTestId("stop-Mira") as HTMLButtonElement;
     fireEvent.click(stop);
-    expect(api.stopJob).toHaveBeenCalledWith("j1");
+    expect(api.stopJob).toHaveBeenCalledWith("j1", true);
     await waitFor(() => expect((screen.getByTestId("stop-Mira") as HTMLButtonElement).disabled).toBe(true));
     const loads = api.interactiveReferences.mock.calls.length;
     api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("stopped")] });
@@ -1242,11 +1242,11 @@ describe("The gallery's ticked pictures and its refresh", () => {
     const { api, state } = setup([item(1), item(2), item(3), item(4, { file: "ch4.gif" })]);
     await open();
     expect((screen.getByRole("button", { name: "🔄 Regenerate selected" }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Select all" }));
     expect(screen.getByTestId("gallery-left-out").textContent).toContain("1 of the 4 ticked is left out");
     fireEvent.click(screen.getByRole("button", { name: "🔄 Regenerate selected (3)" }));
     expect(api.interactiveRedrawImages).not.toHaveBeenCalled();
-    fireEvent.click(within(screen.getByRole("dialog", { name: "Regenerate images" })).getByRole("button", { name: "Regenerate" }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Regenerate images" })).getByRole("button", { name: "Yes" }));
     await waitFor(() => expect(api.interactiveRedrawImages).toHaveBeenCalledWith("/books/a.epub", ["ch1.png", "ch2.png", "ch3.png"]));
     await waitFor(() => expect(screen.getByTestId("gallery-job").textContent).toContain("1 of 3 done"), { timeout: 3000 });
     // each tile shows its new picture as soon as its own file changes, the others still work
@@ -1273,7 +1273,7 @@ describe("The gallery's ticked pictures and its refresh", () => {
   it("fixes the ticked pictures with the one text of the Fix window and deletes them after asking", async () => {
     const { api } = setup([item(1), item(2)]);
     await open();
-    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Select all" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete selected" }));
     const dialog = screen.getByRole("dialog", { name: "Delete Images" });
     expect(dialog.textContent).toContain("Delete 2 image(s)?");
@@ -1592,8 +1592,6 @@ describe("Selecting several cards", () => {
     expect(editedProfileNames(multiRefs.characters, ["Mira", "Kael"])).toEqual(["Kael"]);
     expect(batchButtonText("Generate art", 1)).toBe("Generate art");
     expect(batchButtonText("Generate art", 3)).toBe("Generate art (3)");
-    expect(selectionText(3)).toBe("3 selected: Generate profile or Generate art on any of them works on all 3, in parallel (batch mode). Ctrl click ticks a card, Shift click a range.");
-    expect(selectionText(1)).toBe("1 selected: Generate profile or Generate art on any of them works on all 1. Ctrl click ticks a card, Shift click a range.");
   });
 
   function setup() {
@@ -1601,6 +1599,7 @@ describe("Selecting several cards", () => {
       ...makeApi(),
       interactiveReferences: vi.fn(async () => multiRefs),
       interactiveGenerate: vi.fn(async () => job("running")),
+      interactiveGenerateMissing: vi.fn(async () => job("running")),
       stopJob: vi.fn(async () => job("stopping")),
       jobs: vi.fn(async (): Promise<JobsSnapshot> => ({ current: job("running"), queue: [], history: [] })),
     };
@@ -1621,21 +1620,75 @@ describe("Selecting several cards", () => {
     expect(screen.getByTestId("generate-profile-Kael").textContent).toBe("Regenerate profile (3)");
     expect(screen.getByTestId("generate-art-Tomas").textContent).toBe("Regenerate art (3)");
     fireEvent.click(screen.getByTestId("generate-art-Kael"));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Regenerate art" })).getByRole("button", { name: "Yes" }));
     await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira", "Kael", "Tomas"], "art"));
     expect(screen.getByTestId("card-status-Tomas").textContent).toBe("working…");
   });
 
-  it("asks once before replacing profiles that are your own text, and Clear selection empties it", async () => {
+  it("the bar ticks all or none and asks once for one job over the ticked characters; the ticks stay", async () => {
+    const api = setup();
+    const bar = await screen.findByTestId("selection-bar");
+    const button = (name: string) => within(bar).getByRole("button", { name }) as HTMLButtonElement;
+    expect(screen.getByTestId("selection-text").textContent).toBe("0 selected");
+    expect(button("Regenerate profiles (0)").disabled && button("Regenerate art (0)").disabled && button("Regenerate both (0)").disabled).toBe(true);
+    // Select all reaches the folded cards; the Narrator box is another one
+    fireEvent.click(button("Select all"));
+    expect(screen.getByTestId("selection-text").textContent).toBe("3 selected");
+    expect((screen.getByLabelText("Narrator of Mira") as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(button("Regenerate both (3)"));
+    const dialog = screen.getByRole("dialog", { name: "Regenerate profiles and art" });
+    expect(dialog.textContent).toContain("the 3 selected characters");
+    expect(dialog.textContent).toContain("1 of these profiles is your own text and will be replaced: Kael");
+    // No has the focus, and Escape is No
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "No" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.interactiveGenerate).not.toHaveBeenCalled();
+    fireEvent.click(button("Regenerate both (3)"));
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira", "Kael", "Tomas"], "both"));
+    expect(api.interactiveGenerate).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(button("Regenerate art (3)").disabled).toBe(true));
+    // each finished character reads the cards again; the ticks survive it
+    const loads = api.interactiveReferences.mock.calls.length;
+    api.jobs.mockResolvedValue({ current: { ...job("running"), progress: { completed: 1, total: 3 } }, queue: [], history: [] });
+    await waitFor(() => expect(api.interactiveReferences.mock.calls.length).toBe(loads + 1), { timeout: 3000 });
+    expect(screen.getByTestId("cards-job").textContent).toBe("Working on 3 selected characters… 1 of 3 done");
+    expect(screen.getByTestId("selection-text").textContent).toBe("3 selected");
+    fireEvent.click(screen.getByTestId("references-stop"));
+    expect(api.stopJob).toHaveBeenCalledWith("j9", true);
+    // stopped: the character whose new art is there says done, the others stopped
+    api.interactiveReferences.mockResolvedValue({ ...multiRefs, characters: multiRefs.characters.map((c) => (c.name === "Mira" ? { ...c, version_count: 2 } : c)) });
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("stopped")] });
+    await waitFor(() => expect(screen.getByTestId("card-status-Kael").textContent).toBe("stopped"), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByTestId("card-status-Mira").textContent).toBe("done"));
+  });
+
+  it("Generate all missing asks its question for what is chosen, and is Stop while it runs", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByRole("button", { name: "Choose what to generate" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Profiles only (review first)" }));
+    expect(screen.getByRole("dialog", { name: "Generate references" }).textContent).toContain("text requests to your text model");
+    fireEvent.click(screen.getByRole("button", { name: "No" }));
+    fireEvent.click(screen.getByTestId("generate-references"));
+    expect(screen.getByRole("dialog", { name: "Generate references" }).textContent).toContain("Your own art and written profiles are kept.");
+    expect(api.interactiveGenerateMissing).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(api.interactiveGenerateMissing).toHaveBeenCalledWith("/books/a.epub", "both"));
+    expect((await screen.findByTestId("references-stop")).textContent).toBe("⏹ Stop generating");
+  });
+
+  it("asks once before replacing profiles that are your own text, and Select none empties it", async () => {
     const api = setup();
     fireEvent.click(await screen.findByTestId("select-Mira"));
     fireEvent.click(screen.getByTestId("select-Kael"));
     fireEvent.click(screen.getByTestId("generate-profile-Mira"));
     const dialog = await screen.findByRole("dialog", { name: "Regenerate profiles" });
     expect(api.interactiveGenerate).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Replace" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Yes" }));
     await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira", "Kael"], "profile"));
-    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
-    expect(screen.queryByTestId("selection-bar")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Select none" }));
+    expect(screen.getByTestId("selection-text").textContent).toBe("0 selected");
     expect(screen.getByTestId("generate-art-Mira").textContent).toBe("Generate art");
   });
 
@@ -1643,6 +1696,53 @@ describe("Selecting several cards", () => {
     const api = setup();
     fireEvent.click(await screen.findByTestId("generate-art-Mira"));
     await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira"], "art"));
-    expect(screen.queryByTestId("selection-bar")).toBeNull();
+    expect(screen.getByTestId("selection-text").textContent).toBe("0 selected");
+  });
+});
+
+describe("Expand Art style reference", () => {
+  const job = (state: JobInfo["state"], more: Partial<JobInfo> = {}): JobInfo => ({ id: "x1", kind: "interactive_images_expand_style", inputs: ["/books/a.epub"], state,
+    phase: "", error: null, outputs: [], progress: {}, created: 0, started: 0, finished: null, question: null, ...more });
+  function setup(currentJob: JobInfo | null = null) {
+    const api = {
+      ...makeApi(),
+      interactiveStylePicture: vi.fn(async (_f: string, choice: string): Promise<InteractiveStylePicture> => ({ available: true, name: `${choice}.png`, stamp: "1", width: 90, height: 50 })),
+      interactiveStylePictureUrl: vi.fn((_f: string, choice: string) => `http://x/style/${choice}`),
+      interactiveExpandStyle: vi.fn(async () => job("running")),
+      stopJob: vi.fn(async () => job("stopping")),
+      jobs: vi.fn(async (): Promise<JobsSnapshot> => ({ current: job("running"), queue: [], history: [] })),
+    };
+    useSettings.setState({ api: api as unknown as Api, config: { interactive_images_style_reference: "halgakos_human" }, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob, books: [] });
+    render(<InteractiveImagesPanel />);
+    return api;
+  }
+
+  it("asks, runs as a job, and the new picture is selected, listed and shown", async () => {
+    const api = setup();
+    const button = (await screen.findByTestId("style-expand")) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    expect(screen.getByRole("dialog", { name: "Expand Art style reference" }).textContent).toContain("This sends 1 image request to your image model.");
+    expect(api.interactiveExpandStyle).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(api.interactiveExpandStyle).toHaveBeenCalledWith("/books/a.epub"));
+    expect((await screen.findByTestId("style-expand-note")).textContent).toContain("Drawing the expanded art style reference");
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("done", { outputs: ["/out/art_style_expanded_1.png"] })] });
+    await waitFor(() => expect(useSettings.getState().config).toMatchObject({
+      interactive_images_style_reference: "expanded", interactive_images_style_reference_expanded_path: "/out/art_style_expanded_1.png",
+    }), { timeout: 3000 });
+    expect(screen.getByLabelText("Art style reference").textContent).toContain("Expanded reference");
+    await waitFor(() => expect(document.querySelector('img[src="http://x/style/expanded"]')).toBeTruthy());
+  });
+
+  it("takes over a running one, Stop ends it, and a failure says why and changes nothing", async () => {
+    const api = setup(job("running"));
+    fireEvent.click(await screen.findByTestId("style-expand-stop"));
+    expect(api.stopJob).toHaveBeenCalledWith("x1", true);
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("failed", { error: "no image-capable model found" })] });
+    act(() => useWorkspace.setState({ currentJob: null }));
+    await waitFor(() => expect(screen.getByTestId("style-expand-note").textContent).toBe("no image-capable model found"), { timeout: 3000 });
+    expect(useSettings.getState().config.interactive_images_style_reference).toBe("halgakos_human");
   });
 });

@@ -237,6 +237,17 @@ function saved<T extends string>(key: string, fallback: T): T {
   }
 }
 
+/** The job of ✨ Expand Art style reference. */
+export const EXPAND_STYLE_JOB = "interactive_images_expand_style";
+
+/** The engine stored the picture Expand Art style reference drew as the art style: the shown settings follow. */
+export function adoptExpandedStyle(path: string | undefined) {
+  if (!path) return;
+  useSettings.setState((s) => ({
+    config: { ...s.config, interactive_images_style_reference_expanded_path: path, interactive_images_style_reference: "expanded" },
+  }));
+}
+
 export const useWorkspace = create<WorkspaceStore>((set, get) => ({
   api: null,
   workspace: saved<WorkspaceId>("gl-workspace", "translate"),
@@ -569,6 +580,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
             const job = data.job as JobInfo;
             const isActive = ["queued", "running", "waiting", "stopping"].includes(job.state);
             if (!isActive) etaTracker.reset("");
+            if (job.kind === EXPAND_STYLE_JOB && job.state === "done") adoptExpandedStyle(job.outputs?.[0]);
             set((s) => ({
               currentJob: isActive ? job : null,
               etaText: isActive ? s.etaText : "",

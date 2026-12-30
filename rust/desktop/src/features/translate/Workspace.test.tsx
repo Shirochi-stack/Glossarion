@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "../../components/AppShell";
 import type { Api, BookCard } from "../../lib/api";
@@ -397,6 +397,33 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Enable Batch Translation" }));
     expect(useSettings.getState().config.batch_translation).toBe(false);
     expect(screen.getByText("Batch: Off")).toBeTruthy();
+  });
+
+  it("Run > Interactive Images asks with the number of pending chapters, and not when there is none", async () => {
+    const { api, submitJob } = makeFakeApi();
+    const pending = vi.fn(async () => ({ chapters: 0 }));
+    Object.assign(api, { interactivePending: pending });
+    await useSettings.getState().init(api);
+    await useWorkspace.getState().initWorkspace(api);
+    useWorkspace.setState({ workspace: "translate", currentJob: null });
+    render(<AppShell />);
+    const start = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "More run options" }));
+      fireEvent.click(screen.getByRole("button", { name: /^Interactive Images/ }));
+    };
+    await start();
+    await waitFor(() => expect(submitJob).toHaveBeenCalledTimes(1));
+    act(() => useWorkspace.setState({ currentJob: null }));
+    pending.mockResolvedValue({ chapters: 12 });
+    await start();
+    const dialog = await screen.findByRole("dialog", { name: "Build pending" });
+    expect(dialog.textContent).toContain("Make the pictures of 12 pending chapters?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "No" }));
+    expect(submitJob).toHaveBeenCalledTimes(1);
+    await start();
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Build pending" })).getByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(submitJob).toHaveBeenCalledTimes(2));
+    expect(submitJob).toHaveBeenLastCalledWith("interactive_images", expect.anything(), expect.anything());
   });
 
   it("hydrates unbounded persisted logs, loads earlier pages, and never wipes logs on runJob or selectBook", async () => {

@@ -1896,12 +1896,24 @@ export class Api {
    * Generate profile / Generate art / Add additional art of one card or all the selected cards at once (one job, one
    * request per entry, in parallel with batch mode, each result saved as it arrives).
    */
-  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional", versions = 1) =>
+  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "both" | "additional", versions = 1) =>
     this.request<JobInfo>("/api/interactive-images/generate", {
       method: "POST",
       // Regenerate art ▾: `versions` above 1 draws that many new versions, each kept as its own version
       body: JSON.stringify(versions > 1 ? { folder, names, step, versions } : { folder, names, step }),
     });
+  /** Generate references: what the characters the settings select still lack, as one job. */
+  interactiveGenerateMissing = (folder: string, step: "profile" | "art" | "both") =>
+    this.request<JobInfo>("/api/interactive-images/generate", {
+      method: "POST",
+      body: JSON.stringify({ folder, step, missing: true }),
+    });
+  /** ✨ Expand Art style reference: starts the job; its output is the new picture, already stored as the art style. */
+  interactiveExpandStyle = (folder: string) =>
+    this.request<JobInfo>("/api/interactive-images/expand-style", { method: "POST", body: JSON.stringify({ folder }) });
+  /** How many chapters an Interactive Images run of the book would make pictures for. */
+  interactivePending = (folder: string) =>
+    this.request<{ chapters: number }>("/api/interactive-images/pending", { method: "POST", body: JSON.stringify({ folder }) });
   /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
   interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>
     this.request<JobInfo>("/api/interactive-images/regenerate-sheet", {

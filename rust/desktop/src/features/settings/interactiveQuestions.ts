@@ -1,0 +1,52 @@
+/** The questions before Interactive Images' paid work (the texts of interactive_images_core.py, the same in every GUI). */
+export const EXPAND_STYLE_LABEL = "✨ Expand Art style reference";
+export const EXPAND_STYLE_TIP =
+  "Draw one picture with over 8 new characters in the art style of the selected picture and use it as the art style reference";
+export const EXPAND_STYLE_TITLE = "Expand Art style reference";
+export const EXPAND_STYLE_QUESTION =
+  "Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
+  + "This sends 1 image request to your image model. The new picture becomes the art style reference; the current one is kept and can be picked again.";
+export const EXPAND_STYLE_WORKING = "✨ Drawing the expanded art style reference…";
+
+export const GENERATE_REFERENCES_TITLE = "Generate references";
+export type ReferenceChoice = "profile" | "art" | "both";
+/** The ▾ of Generate all missing. */
+export const REFERENCE_CHOICES: Array<{ id: ReferenceChoice; label: string; tip: string }> = [
+  { id: "profile", label: "Profiles only (review first)",
+    tip: "Write the missing profiles, then stop: read and edit them in the Characters tab before any picture is drawn" },
+  { id: "art", label: "Art from profiles",
+    tip: "Draw the missing reference pictures from the profiles (a profile is written first only for a character that has none)" },
+  { id: "both", label: "Profiles + art", tip: "Write the missing profiles and draw the missing reference pictures" },
+];
+
+export function generateReferencesQuestion(choice: ReferenceChoice): string {
+  if (choice === "profile") {
+    return "Write the missing character profiles of this book?\n\nThis sends text requests to your text model. Written profiles are kept.";
+  }
+  if (choice === "art") {
+    return "Draw the missing reference pictures of this book?\n\nThis sends image requests to your image model. Your own art is kept.";
+  }
+  return "Write the missing character profiles and draw the missing reference pictures of this book?\n\n"
+    + "This sends text and image requests to your models. Your own art and written profiles are kept.";
+}
+
+export const BUILD_PENDING_TITLE = "Build pending";
+export function buildPendingQuestion(chapters: number): string {
+  return `Make the pictures of ${chapters} pending chapter${chapters === 1 ? "" : "s"}?\n\nThis sends text and image requests to your models.`;
+}
+
+/** Title and question of the ticked characters' job; `edited`: those whose profile is your own text. */
+export function regenerateSelectedCharactersQuestion(step: string, count: number, edited: string[] = []): { title: string; message: string } {
+  const [profile, art] = [step !== "art", step !== "profile"];
+  const who = count === 1 ? "the selected character" : `the ${count} selected characters`;
+  const lines = [
+    profile && art ? `Write new profiles and draw new art for ${who}?` : profile ? `Write new profiles for ${who}?` : `Draw new art for ${who}?`,
+    `This sends ${[profile && "text", art && "image"].filter(Boolean).join(" and ")} requests to your ${profile && art ? "models" : profile ? "text model" : "image model"}.`,
+  ];
+  if (profile && edited.length) {
+    lines.push(`${edited.length} of these profiles ${edited.length === 1 ? "is" : "are"} your own text and will be replaced: `
+      + `${edited.slice(0, 5).join(", ")}${edited.length > 5 ? "…" : ""}`);
+  }
+  if (art) lines.push("The art they have now stays available as a version; your own pictures are kept.");
+  return { title: `Regenerate ${[profile && "profiles", art && "art"].filter(Boolean).join(" and ")}`, message: lines.join("\n\n") };
+}

@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ImagePlus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
-import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { ConfirmModal, type Question, QuestionModal, SelectDropdown, Toggle } from "../../components/controls";
 import type {
   Api, CropBox, InteractiveCharacter, InteractiveGalleryItem, InteractivePick, InteractivePickFrequency, InteractivePicture,
   InteractivePrompt, InteractiveReferences, InteractiveReplaceArt,
@@ -10,7 +10,7 @@ import type {
 } from "../../lib/api";
 import { isTauri, openFile, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
-import { useWorkspace } from "../../state/workspace";
+import { adoptExpandedStyle, EXPAND_STYLE_JOB, useWorkspace } from "../../state/workspace";
 import { PlaceholderTextModal } from "../glossary/PlaceholderTextModal";
 import { HALGAKOS_ICON, HalgakosLoading } from "../progress/UpdateEpubTab";
 import { CROP_LABEL, CROP_TIP, CropImageModal } from "./InteractiveCropImage";
@@ -19,6 +19,10 @@ import {
   FIX_SELECTED_LABEL, galleryDeleteConfirmation, type GalleryJob, InteractiveGalleryModal, pictureDeleteConfirmation,
   REGENERATE_SELECTED_LABEL, regenerateSelectedQuestion, TILE_THUMB,
 } from "./InteractiveGallery";
+import {
+  EXPAND_STYLE_LABEL, EXPAND_STYLE_QUESTION, EXPAND_STYLE_TIP, EXPAND_STYLE_TITLE, EXPAND_STYLE_WORKING, GENERATE_REFERENCES_TITLE,
+  generateReferencesQuestion, type ReferenceChoice, REFERENCE_CHOICES, regenerateSelectedCharactersQuestion,
+} from "./interactiveQuestions";
 import { PictureViewer, type PictureAction, type ViewerItem } from "./InteractivePictureViewer";
 
 const BTN =
@@ -272,6 +276,45 @@ export function RegenerateArtSplit({ name, label, title, disabled, onGenerate }:
                 Generate
               </button>
             </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * **✨ Generate all missing ▾**: the button writes the missing profiles and draws the missing art, ▾ only one of them;
+ * while this page's job runs it is ⏹ Stop generating.
+ */
+function GenerateReferencesSplit({ running, stopping, disabled, onGenerate, onStop }: {
+  running: boolean; stopping: boolean; disabled: boolean; onGenerate: (choice: ReferenceChoice) => void; onStop: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  if (running) {
+    return <button type="button" className={`${BTN} whitespace-nowrap`} disabled={stopping} data-testid="references-stop" onClick={onStop}>⏹ Stop generating</button>;
+  }
+  return (
+    <div className="relative flex">
+      <button type="button" className={`${BTN} rounded-r-none whitespace-nowrap`} disabled={disabled} data-testid="generate-references"
+        title={REFERENCE_CHOICES[2].tip} onClick={() => onGenerate("both")}>
+        ✨ Generate all missing
+      </button>
+      <button type="button" className={`${BTN} rounded-l-none border-l-0 px-2`} disabled={disabled} aria-haspopup="menu" aria-expanded={open}
+        aria-label="Choose what to generate" title="Choose what to generate: profiles only, art from profiles, or both" onClick={() => setOpen((o) => !o)}>
+        ▾
+      </button>
+      {open && (
+        <>
+          <MenuBackdrop onClose={() => setOpen(false)} />
+          <div role="menu" aria-label="Choose what to generate" className={`absolute top-full right-0 z-30 mt-1 w-64 ${MENU_BOX}`}>
+            {REFERENCE_CHOICES.map((c) => (
+              <button key={c.id} type="button" role="menuitem" title={c.tip}
+                className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+                onClick={() => { setOpen(false); onGenerate(c.id); }}>
+                {c.label}
+              </button>
+            ))}
           </div>
         </>
       )}
@@ -831,7 +874,7 @@ export function profileStateText(c: InteractiveCharacter, draft?: string): strin
 }
 
 /** What a card's Generate buttons do (the engine's CardStep). */
-export type GenerateStep = "profile" | "art" | "additional";
+export type GenerateStep = "profile" | "art" | "both" | "additional";
 
 const foldName = (name: string) => name.replace(/\s+/g, " ").trim().toLowerCase();
 
@@ -871,17 +914,9 @@ export function batchButtonText(base: string, count: number): string {
   return count <= 1 ? base : `${base} (${count})`;
 }
 
-/** The selection bar's text (PySide6 ReferencesEditor._sync_selection, verbatim). */
-export function selectionText(count: number): string {
-  return `${count} selected: Generate profile or Generate art on any of them works on all ${count}`
-    + `${count > 1 ? ", in parallel (batch mode)" : ""}. Ctrl click ticks a card, Shift click a range.`;
-}
-
-/** The question before a Generate profile replaces profiles that are your own text (PySide6 generate / generate_selected). */
-export function regenerateProfileQuestion(names: string[], edited: string[]): string {
-  if (names.length === 1) return `${names[0]}'s profile is your own text. Replace it with a new one?`;
-  return `${edited.length} of the ${names.length} selected profile(s) are your own text (${edited.slice(0, 5).join(", ")}`
-    + `${edited.length > 5 ? "…" : ""}). Replace them with new ones?`;
+/** The question before a card's Generate profile replaces your own text (PySide6 generate). */
+export function regenerateProfileQuestion(name: string): string {
+  return `${name}'s profile is your own text. Replace it with a new one?`;
 }
 
 /** A card's Generate buttons' tooltips (PySide6 CharacterCard._art_tip / _show_button_labels). */
@@ -906,6 +941,8 @@ export const ADDITIONAL_ART_LABEL = "Add additional art";
 export const CARD_WORKING_TEXT = "working…";
 /** How often a card's job is checked while it runs. */
 export const JOB_POLL_MS = 1000;
+/** The Art style reference choice Expand Art style reference makes. */
+const STYLE_EXPANDED = "expanded";
 /** The most Reference sheets per character (PySide6 / Rust MAX_REFERENCE_SHEETS). */
 const MAX_REFERENCE_SHEETS = 12;
 
@@ -941,10 +978,16 @@ export interface CardJob {
   pictures?: Record<string, string>;
   /** The pictures' job is a Fix (else a Regenerate). */
   fix?: boolean;
+  /** ✨ Expand Art style reference (no card works). */
+  expand?: boolean;
 }
 
-/** The job kinds that redraw chosen chapter pictures (an opened page takes a running one over: its progress, Stop and end). */
+/** The job kinds that redraw chosen chapter pictures. */
 const PICTURE_JOB_KINDS = ["interactive_images_fix_image", "interactive_images_regenerate_image", "interactive_images_fix_images", "interactive_images_regenerate_images"];
+
+/** What a job step changes on a card (its art; for profiles alone, the profile): differs from before = this card got it. */
+const cardMark = (c: InteractiveCharacter, step?: GenerateStep) =>
+  (step === "profile" ? `${c.profile_updated}|${c.profile}` : `${c.version_count ?? 1}|${c.version_text ?? ""}`);
 
 /** The last references of each book: a page opened again shows them at once while they are read anew. */
 const refsSeen = new WeakMap<Api, Map<string, InteractiveReferences>>();
@@ -964,6 +1007,12 @@ export function shareRefs(old: InteractiveReferences | null, next: InteractiveRe
 
 /** How many cards are built at a time, so a book with hundreds of them never blocks the window. */
 const CARD_SLICE = 10;
+/** The selection bar's jobs over every ticked character (PySide6's bar). */
+const BATCH_BUTTONS: Array<{ step: GenerateStep; label: string; tip: string }> = [
+  { step: "profile", label: "Regenerate profiles", tip: "Write the profile of every selected character again" },
+  { step: "art", label: "Regenerate art", tip: "Draw the reference art of every selected character again (the art they have stays available as a version)" },
+  { step: "both", label: "Regenerate both", tip: "Write the profiles, then draw the art from them" },
+];
 
 /** The folded card's one 48x64 picture; the webview loads and decodes it off the page's thread. */
 function CardPicture({ src, count }: { src: string; count: number }) {
@@ -1066,7 +1115,7 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
       <div className="flex cursor-pointer items-start gap-2" onClick={toggle} data-testid={`card-row-${c.name}`}
         onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}>
         <input type="checkbox" className="mt-1 accent-[var(--accent)]" aria-label={`Select ${c.name}`} checked={selected}
-          title="Tick several entries to run Generate profile or Generate art on all of them at once (Ctrl click a card ticks it, Shift click a range)"
+          title="Select this character for Regenerate profiles / Regenerate art above the cards (Ctrl click a card ticks it, Shift click a range)"
           data-testid={`select-${c.name}`} onChange={() => undefined}
           onClick={(e) => onSelect(c.name, e.shiftKey ? "range" : "toggle")} />
         <button type="button" className="mt-0.5 w-4 shrink-0 text-[12px] text-muted hover:text-fg" aria-expanded={open}
@@ -1419,7 +1468,6 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   // (one picture, or the gallery's ticked ones)
   const [fixing, setFixing] = useState<InteractiveGalleryItem[] | null>(null);
   const [deletingImages, setDeletingImages] = useState<InteractiveGalleryItem[] | null>(null);
-  const [regenerating, setRegenerating] = useState<InteractiveGalleryItem[] | null>(null);
   const [galleryOpen, setGalleryOpen] = useState(false);
   // View versions: the gallery on one character's art versions ('' = the whole gallery)
   const [versionsOf, setVersionsOf] = useState("");
@@ -1432,8 +1480,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const anchor = useRef("");
-  // Generate profile on profiles that are your own text asks first
-  const [confirmGen, setConfirmGen] = useState<{ names: string[]; edited: string[] } | null>(null);
+  // the one question before paid work (Yes / No)
+  const [question, setQuestion] = useState<Question | null>(null);
+  // Expand Art style reference: why it was not done ('' = nothing to say)
+  const [styleNote, setStyleNote] = useState("");
 
   useEffect(() => {
     if (bookRef) readRefs();
@@ -1516,16 +1566,24 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const endedJobs = useRef(new Set<string>());
   const [statuses, setStatuses] = useState<Record<string, string>>({});
   const setStatus = useCallback((name: string, text: string) => setStatuses((m) => ({ ...m, [name]: text })), []);
+  // the worked cards as they were when the job started: a finished one says done, whatever becomes of the others
+  const before = useRef<{ step?: GenerateStep; marks: Map<string, string> }>({ marks: new Map() });
+  const cardStatus = (c: InteractiveCharacter) => {
+    const text = statuses[c.name] ?? "";
+    const { step, marks } = before.current;
+    return text && step && step !== "additional" && marks.has(c.name) && marks.get(c.name) !== cardMark(c, step) ? "done" : text;
+  };
   const otherJob = !!currentJob && currentJob.id !== cardJob?.id && ["queued", "running", "waiting", "stopping"].includes(currentJob.state);
   const busy = !!cardJob || otherJob;
   const cardsRef = useRef<HTMLDivElement>(null);
   useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
   // a card's job: Add additional art, Regenerate sheet (from…)
-  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean) => {
+  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean, expand?: boolean, step?: GenerateStep) => {
     // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
     // wherever the focus would go next (PySide6 ReferencesEditor.park_focus)
     cardsRef.current?.focus({ preventScroll: true });
     for (const n of names) setStatus(n, CARD_WORKING_TEXT);
+    before.current = { step, marks: new Map((refsRef.current?.characters ?? []).filter((c) => names.includes(c.name)).map((c) => [c.name, cardMark(c, step)])) };
     try {
       // the job reads Reference sheets per character from the stored settings
       const flush = useSettings.getState().flushNow;
@@ -1533,7 +1591,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       const job = await start();
       setJobProgress(null);
       setCardJob({
-        name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, fix,
+        name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, fix, expand,
         pictures: pictures && Object.fromEntries(pictures.map((p) => [p.file, p.stamp ?? ""])),
       });
       setError("");
@@ -1553,22 +1611,26 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   }, []);
   /** One job for all `names`: one request each, in parallel with batch mode, each result saved as it arrives. */
   const runGenerate = useCallback((names: string[], step: GenerateStep, versions = 1) => {
-    if (step === "profile") {
+    if (step === "profile" || step === "both") {
       setDrafts((d) => { const n = { ...d }; for (const x of names) delete n[x]; return n; });
     }
     // Regenerate art ▾ with several versions: each drawn at once and kept as its own version
     void startCardJob(names, () => (versions > 1
       ? api.interactiveGenerate(bookRef, names, step, versions)
-      : api.interactiveGenerate(bookRef, names, step)));
+      : api.interactiveGenerate(bookRef, names, step)), undefined, false, false, step);
   }, [api, bookRef, startCardJob]);
+  /** Several ticked characters: one question (the number, and how many profiles are your own text), then one job. */
+  const askRegenerate = useCallback((names: string[], step: GenerateStep, versions = 1) => {
+    const edited = step === "art" ? [] : editedProfileNames(refsRef.current?.characters ?? [], names);
+    setQuestion({ ...regenerateSelectedCharactersQuestion(step, names.length, edited), onYes: () => runGenerate(names, step, versions) });
+  }, [runGenerate]);
   const onGenerate = useCallback((name: string, step: GenerateStep, versions = 1) => {
     const names = generateNames(name);
-    if (step === "profile") {
-      const edited = editedProfileNames(refsRef.current?.characters ?? [], names);
-      if (edited.length) { setConfirmGen({ names, edited }); return; }
-    }
-    runGenerate(names, step, versions);
-  }, [generateNames, runGenerate]);
+    if (names.length > 1) askRegenerate(names, step, versions);
+    else if (step === "profile" && editedProfileNames(refsRef.current?.characters ?? [], names).length) {
+      setQuestion({ title: "Regenerate profile", message: regenerateProfileQuestion(name), onYes: () => runGenerate(names, step) });
+    } else runGenerate(names, step, versions);
+  }, [generateNames, runGenerate, askRegenerate]);
   const onSelect = useCallback((name: string, how: "toggle" | "range") => {
     const order = (refsRef.current?.characters ?? []).map((c) => c.name);
     setSelected((s) => {
@@ -1678,13 +1740,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     const j = cardJobRef.current;
     if (!j || j.stopping) return;
     setCardJob({ ...j, stopping: true });
-    // pictures: the requests under way are dropped, those pictures stay as they are (PySide6's Stop)
-    void (j.pictures ? api.stopJob(j.id, true) : api.stopJob(j.id)).catch(() => undefined);
+    // the requests under way are dropped, what is finished is kept (PySide6's Stop)
+    void api.stopJob(j.id, true).catch(() => undefined);
   }, [api]);
   useEffect(() => {
     if (!cardJob) return;
-    const { id, pictures, fix } = cardJob;
-    const worked = pictures ? [] : cardJob.names ?? [cardJob.name];
+    const { id } = cardJob;
     let live = true;
     const tick = async () => {
       let job;
@@ -1696,10 +1757,13 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       }
       if (!live || !job) return;
       if (!["done", "failed", "stopped"].includes(job.state)) {
-        if (pictures) takeProgress(job.progress);
+        takeProgress(job.progress);
         return;
       }
       live = false;
+      const mine = cardJobRef.current?.id === id ? cardJobRef.current : cardJob;
+      const { pictures, fix } = mine;
+      const worked = pictures ? [] : (mine.names ?? [mine.name]).filter(Boolean);
       endedJobs.current.add(id);
       setCardJob(null);
       for (const n of worked) setStatus(n, job.state === "done" ? "done" : job.state === "stopped" ? "stopped" : "failed (see the log)");
@@ -1709,21 +1773,27 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         const label = fix ? (several ? FIX_SELECTED_LABEL : FIX_LABEL) : several ? REGENERATE_SELECTED_LABEL : REGENERATE_IMAGE_LABEL;
         if (job.state === "failed") setError(`${label}: ${job.error || "failed (see the log)"}`);
       }
+      if (mine.expand) {
+        if (job.state === "done") adoptExpandedStyle(job.outputs?.[0]);
+        else setStyleNote(job.state === "stopped" ? "Stopped: the art style reference is unchanged." : job.error || "failed (see the log)");
+      } else if (!pictures && !worked.length && job.state === "failed") setError(job.error || "failed (see the log)");
       readRefs();
     };
     const timer = setInterval(() => void tick(), JOB_POLL_MS);
     return () => { live = false; clearInterval(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, bookRef, cardJob?.id]);
-  // a picture job that already runs (this page was left, or it was started elsewhere): its progress, Stop and end show here too
+  // a job of this page that already runs (this page was left, or it was started elsewhere): its progress, Stop and end show here too
   // (another book's job only keeps the buttons off)
   const books = useWorkspace((s) => s.books);
   useEffect(() => {
-    if (cardJob || !currentJob || endedJobs.current.has(currentJob.id) || !PICTURE_JOB_KINDS.includes(currentJob.kind)) return;
+    if (cardJob || !currentJob || endedJobs.current.has(currentJob.id) || !currentJob.kind.startsWith("interactive_images_")) return;
     const folder = currentJob.inputs[0];
     if (folder !== bookRef && !books.some((b) => b.output_folder === folder && [b.id, b.path, b.source_path].includes(bookRef))) return;
     setJobProgress(null);
-    setCardJob({ name: "", id: currentJob.id, stopping: currentJob.state === "stopping", pictures: {}, fix: currentJob.kind.includes("_fix_") });
+    setCardJob({ name: "", id: currentJob.id, stopping: currentJob.state === "stopping",
+      pictures: PICTURE_JOB_KINDS.includes(currentJob.kind) ? {} : undefined, fix: currentJob.kind.includes("_fix_"),
+      expand: currentJob.kind === EXPAND_STYLE_JOB });
   }, [cardJob, currentJob, books, bookRef]);
   // any other job (a run) may have written profiles and art: the cards are read again when it ends
   const runningId = useRef<string | undefined>(undefined);
@@ -1733,8 +1803,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     if (was && was !== currentJob?.id && was !== cardJobRef.current?.id && !endedJobs.current.has(was) && bookRef) readRefs();
   }, [currentJob?.id, bookRef, readRefs]);
   useEffect(() => {
-    if (cardJob?.pictures && currentJob?.id === cardJob.id) takeProgress(currentJob.progress);
+    if (cardJob && currentJob?.id === cardJob.id) takeProgress(currentJob.progress);
   }, [cardJob, currentJob, takeProgress]);
+  // each finished card shows its new profile and art at once
+  const cardsJob = cardJob && !cardJob.pictures && !cardJob.expand ? cardJob : null;
+  const cardsDone = cardsJob ? jobProgress?.completed ?? 0 : 0;
+  useEffect(() => { if (cardsDone) readRefs(); }, [cardsDone, readRefs]);
   const galleryJob = useMemo<GalleryJob | null>(() => {
     if (!cardJob?.pictures) return null;
     const now = jobProgress;
@@ -1747,6 +1821,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
 
   // the art style picture the choice stands for, and its crop
   const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs?.style_reference ?? "none";
+  const expandedPath = typeof config.interactive_images_style_reference_expanded_path === "string" ? config.interactive_images_style_reference_expanded_path : "";
   const stylePath = typeof config.interactive_images_style_reference_path === "string" ? config.interactive_images_style_reference_path : "";
   const [stylePicture, setStylePicture] = useState<{ choice: string; found: InteractiveStylePicture } | null>(null);
   const [cropping, setCropping] = useState(false);
@@ -1767,7 +1842,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       })();
     }, choice === "custom" ? 400 : 0);
     return () => { live = false; clearTimeout(timer); };
-  }, [api, bookRef, styleLoaded, choice, stylePath, refs?.style_book, refs?.style_generated]);
+  }, [api, bookRef, styleLoaded, choice, stylePath, expandedPath, refs?.style_book, refs?.style_generated]);
   const styleFound = stylePicture?.choice === choice && stylePicture.found.available ? stylePicture.found : null;
   /** The art style picture's URL: `plain` unless it is cropped (then only that part shows). */
   const styleSrc = (plain: string, thumb = 0) => (styleFound?.box
@@ -1781,6 +1856,21 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       return e instanceof Error ? e.message : String(e);
     }
   };
+  // Expanded reference: listed as soon as there is one
+  const styleOptions = [...(refs?.style_reference_options ?? [])];
+  if (expandedPath && !styleOptions.some((o) => o.value === STYLE_EXPANDED)) styleOptions.push({ value: STYLE_EXPANDED, label: "Expanded reference" });
+  const styleLabel = styleOptions.find((o) => o.value === choice)?.label ?? choice;
+  const askExpand = () => setQuestion({
+    title: EXPAND_STYLE_TITLE, message: EXPAND_STYLE_QUESTION,
+    onYes: () => {
+      setStyleNote("");
+      void startCardJob([], () => api.interactiveExpandStyle(bookRef), undefined, false, true).then(setStyleNote);
+    },
+  });
+  const askReferences = (step: ReferenceChoice) => setQuestion({
+    title: GENERATE_REFERENCES_TITLE, message: generateReferencesQuestion(step),
+    onYes: () => void startCardJob([], () => api.interactiveGenerateMissing(bookRef, step)),
+  });
   const sheets = referenceSheetsSetting(config.interactive_images_reference_sheets);
   // the ticked cards that are still in the list, in the cards' order
   const selectedNames = selectionInOrder((refs?.characters ?? []).map((c) => c.name), selected);
@@ -2042,17 +2132,18 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       <Section title="Art style" hint={refs.style_reference_hint}>
         <div className="flex flex-wrap items-center gap-3">
           <SelectDropdown label="Art style reference" value={choice} className="w-64"
-            options={refs.style_reference_options} onChange={(v) => setValue("interactive_images_style_reference", v)} />
-          {!["none", "book", "generated", "custom"].includes(choice) && (
-            <Thumb shaped src={styleSrc(api.builtinStylePictureUrl(choice), STRIP_THUMB)} label={refs.style_reference_label || choice}
-              tip={`${refs.style_reference_label || choice}\n${CLICK_TO_OPEN}`}
-              onClick={() => openStylePictures([{ id: choice, src: styleSrc(api.builtinStylePictureUrl(choice)), title: refs.style_reference_label || choice }], 0)} />
+            options={styleOptions} onChange={(v) => setValue("interactive_images_style_reference", v)} />
+          {!["none", "book", "generated", "custom", STYLE_EXPANDED].includes(choice) && (
+            <Thumb shaped src={styleSrc(api.builtinStylePictureUrl(choice), STRIP_THUMB)} label={styleLabel}
+              tip={`${styleLabel}\n${CLICK_TO_OPEN}`}
+              onClick={() => openStylePictures([{ id: choice, src: styleSrc(api.builtinStylePictureUrl(choice)), title: styleLabel }], 0)} />
           )}
-          {choice === "custom" && styleFound && (() => {
+          {(choice === "custom" || choice === STYLE_EXPANDED) && styleFound && (() => {
+            const label = choice === "custom" ? styleFound.name ?? "Your own image" : styleLabel;
             const url = (thumb = 0) => api.interactiveStylePictureUrl(bookRef, choice, true, `${styleFound.stamp ?? ""}|${styleFound.box?.join(",") ?? ""}`, thumb);
             return (
-              <Thumb shaped src={url(STRIP_THUMB)} label={styleFound.name ?? "Your own image"} tip={`${styleFound.name ?? ""}\n${CLICK_TO_OPEN}`}
-                onClick={() => openStylePictures([{ id: "custom", src: url(), title: styleFound.name ?? "Your own image" }], 0)} />
+              <Thumb shaped src={url(STRIP_THUMB)} label={label} tip={`${styleFound.name ?? label}\n${CLICK_TO_OPEN}`}
+                onClick={() => openStylePictures([{ id: choice, src: url(), title: label }], 0)} />
             );
           })()}
           {choice !== "none" && (
@@ -2109,6 +2200,19 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
                 ))}
               </div>
         )}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          {cardJob?.expand ? (
+            <button type="button" className={BTN} disabled={cardJob.stopping} data-testid="style-expand-stop" onClick={stopCardJob}>⏹ Stop</button>
+          ) : (
+            <button type="button" className={BTN} disabled={!styleFound || busy} data-testid="style-expand" onClick={askExpand}
+              title={busy ? "A job is running" : styleFound ? EXPAND_STYLE_TIP : "There is no picture to expand"}>
+              {EXPAND_STYLE_LABEL}
+            </button>
+          )}
+          {cardJob?.expand
+            ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{EXPAND_STYLE_WORKING}</span>
+            : styleNote && <span className={`text-[12px] ${styleNote.startsWith("Stopped") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">{styleNote}</span>}
+        </div>
         <div>
           <div className="mb-1 text-[12.5px] font-medium text-fg">Your art-style pictures</div>
           <div className="mb-2 flex flex-wrap gap-2">
@@ -2123,8 +2227,9 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     </div>
     <section className="surface-card mb-5 flex min-w-0 flex-col rounded-[12px] p-5 @4xl:sticky @4xl:top-0 @4xl:z-10 @4xl:h-[calc(100vh-170px)] @4xl:min-h-[420px]"
       data-testid="characters-cards-column">
-        <div className="flex items-center gap-2">
-          <div className="flex-1 text-[13.5px] font-medium tracking-[-0.01em] text-fg">Character references</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex-1 text-[13.5px] font-medium tracking-[-0.01em] whitespace-nowrap text-fg">Character references</div>
+          <GenerateReferencesSplit running={!!cardsJob} stopping={!!cardsJob?.stopping} disabled={busy} onGenerate={askReferences} onStop={stopCardJob} />
           <button type="button" className={BTN} title="The book's pictures and, under Reference sheets, the characters' pictures"
             onClick={() => setGalleryOpen(true)}>
             🖼 Gallery…
@@ -2142,14 +2247,27 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           </button>
         </div>
         {error && <p className="mt-2 text-[12.5px] text-danger">{error}</p>}
-        {selectedNames.length > 0 && (
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg" data-testid="selection-bar">
-            <span data-testid="selection-text">
-              {cardJob?.names && cardJob.names.length > 1 ? `Working on ${cardJob.names.length} selected entries…` : selectionText(selectedNames.length)}
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[12px] text-fg" data-testid="selection-bar">
+          <button type="button" className={CARD_BTN} disabled={!refs.characters.length}
+            onClick={() => setSelected(new Set(refs.characters.map((c) => c.name)))}>Select all</button>
+          <button type="button" className={CARD_BTN} disabled={!selectedNames.length} onClick={() => setSelected(new Set())}>Select none</button>
+          <span className="px-1 text-muted tabular-nums" data-testid="selection-text" title="Ctrl click ticks a card, Shift click a range">
+            {selectedNames.length} selected
+          </span>
+          {BATCH_BUTTONS.map(({ step, label, tip }) => (
+            <button key={step} type="button" className={ACCENT_BTN} disabled={busy || !selectedNames.length} title={tip}
+              data-testid={`selected-${step}`} onClick={() => askRegenerate(selectedNames, step)}>
+              {label} ({selectedNames.length})
+            </button>
+          ))}
+          {cardsJob && (
+            <span className="px-1 text-accent" data-testid="cards-job">
+              {(cardsJob.names?.length ?? 0) > 1 ? `Working on ${cardsJob.names?.length} selected characters…`
+                : cardsJob.name ? `Working on ${cardsJob.name}…` : "Generating…"}
+              {(jobProgress?.total ?? 0) > 1 && ` ${jobProgress?.completed ?? 0} of ${jobProgress?.total} done`}
             </span>
-            <button type="button" className={BTN} onClick={() => setSelected(new Set())}>Clear selection</button>
-          </div>
-        )}
+          )}
+        </div>
         {/* the cards' own scroll on wide windows; focusable only so a card button that turns off can park the focus */}
         <div ref={cardsRef} tabIndex={-1} className="mt-3 min-h-0 flex-1 space-y-1.5 outline-none [overflow-anchor:none] @4xl:overflow-y-auto @4xl:pr-1"
           data-testid="character-cards">
@@ -2159,7 +2277,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
               onPicture={onPicture} onReorder={onReorder} onArt={onArt} replaceArt={refs.replace_art}
               onReplaceArt={onReplaceArt}
               sheets={sheets} job={cardJob && (cardJob.names ?? [cardJob.name]).includes(c.name) ? cardJob : undefined} busy={busy}
-              status={statuses[c.name] ?? ""} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
+              status={cardStatus(c)} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
               selected={selectedSet.has(c.name)} selectedCount={selectedSet.has(c.name) ? selectedNames.length : 0} onSelect={onSelect}
               onGenerate={onGenerate} notVisibleLabel={refs.not_visible_label ?? NOT_VISIBLE_LABEL}
               notVisibleClear={refs.not_visible_clear_label ?? NOT_VISIBLE_CLEAR_LABEL}
@@ -2171,7 +2289,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             onClose={() => { setGalleryOpen(false); setVersionsOf(""); }}
             onUseVersion={(item) => { if (typeof item.version === "number") pickVersion(versionsOf, item.version); }}
             busy={busy} job={galleryJob} notice={error} onFix={setFixing}
-            onRegenerate={(items) => { if (items.length > 1) setRegenerating(items); else startRegenerate(items); }}
+            onRegenerate={(items) => { if (items.length > 1) setQuestion({ title: "Regenerate images", message: regenerateSelectedQuestion(items.length), onYes: () => startRegenerate(items) }); else startRegenerate(items); }}
             onOpen={(items: InteractiveGalleryItem[], index: number) => setViewer({
               mode: "gallery", items, id: items[index]?.id ?? "", index, versionsOf: versionsOf || undefined,
             })}
@@ -2218,10 +2336,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
               void edit({ folder: bookRef, action: "rename_picture", name, rel: p.rel, text });
             }} />
         )}
-        <ConfirmModal open={!!confirmGen} title={confirmGen && confirmGen.names.length > 1 ? "Regenerate profiles" : "Regenerate profile"}
-          confirmLabel="Replace" message={confirmGen ? regenerateProfileQuestion(confirmGen.names, confirmGen.edited) : ""}
-          onCancel={() => setConfirmGen(null)}
-          onConfirm={() => { const g = confirmGen; setConfirmGen(null); if (g) runGenerate(g.names, "profile"); }} />
+        <QuestionModal question={question} onClose={() => setQuestion(null)} />
         {fixing && (
           <FixImageModal api={api} file={fixing[0].file} count={fixing.length}
             caption={fixing.slice(0, 4).map((f) => f.caption).join(", ") + (fixing.length > 4 ? "…" : "")}
@@ -2232,10 +2347,6 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           <CropImageModal src={api.interactiveStylePictureUrl(bookRef, choice, false, styleFound.stamp ?? "")} name={styleFound.name ?? ""}
             width={styleFound.width} height={styleFound.height} box={styleFound.box ?? null} onSave={saveCrop} onClose={() => setCropping(false)} />
         )}
-        <ConfirmModal open={!!regenerating} title="Regenerate images" confirmLabel="Regenerate"
-          message={regenerateSelectedQuestion(regenerating?.length ?? 0)}
-          onCancel={() => setRegenerating(null)}
-          onConfirm={() => { const list = regenerating; setRegenerating(null); if (list) startRegenerate(list); }} />
         <ConfirmModal open={!!deletingImages} danger confirmLabel="Delete" title="Delete Images"
           message={galleryDeleteConfirmation(deletingImages?.length ?? 0)}
           onCancel={() => setDeletingImages(null)}

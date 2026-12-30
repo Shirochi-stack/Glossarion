@@ -48,6 +48,8 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/pick-frequency", post(pick_frequency_route))
         .route("/api/interactive-images/additional-art", post(additional_art_route))
         .route("/api/interactive-images/generate", post(generate_route))
+        .route("/api/interactive-images/expand-style", post(expand_style_route))
+        .route("/api/interactive-images/pending", post(pending_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
         .route("/api/interactive-images/gallery", post(gallery_route))
         .route("/api/interactive-images/regenerate-image", post(regenerate_image_route))
@@ -806,7 +808,7 @@ fn references_json(
         "style_generated_none": ii::STYLE_GENERATED_NONE,
         "style_reference": s.style_reference,
         "style_reference_label": ii::style_reference_label(&s.style_reference),
-        "style_reference_options": ii::STYLE_REFERENCE_OPTIONS.iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
+        "style_reference_options": ii::style_reference_options(&s).iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
         "style_reference_hint": ii::STYLE_REFERENCE_HINT,
         // Replace art ▾: Your own image… / From the book's images… / From generated images…; a choice with no
         // pictures is greyed out and the note says why
@@ -1235,7 +1237,8 @@ async fn additional_art_route(State(st): State<AppState>, headers: HeaderMap, Js
 /// **Generate profile / Generate art / Add additional art** of one card or of all the selected cards at once
 /// (`folder`, `names`, `step`: `profile` | `art` | `additional`): one job, one request per entry, in parallel (batch
 /// mode decides how many at a time), each result saved as it arrives. Answers with the job; its progress, the Stop
-/// (`/api/jobs/stop`) and the end are those of any job.
+/// (`/api/jobs/stop`) and the end are those of any job. `missing: true` instead of `names`: **Generate references**, what
+/// the characters the settings select still lack.
 async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -1247,16 +1250,50 @@ async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(bod
         .map(|a| a.iter().filter_map(Value::as_str).map(|n| ii::norm_space(n)).filter(|n| !n.is_empty()).collect())
         .unwrap_or_default();
     let Some(step) = body.get("step").and_then(Value::as_str).and_then(ii::CardStep::parse) else {
-        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The step is profile, art or additional");
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The step is profile, art, both or additional");
     };
-    if names.is_empty() {
+    let missing = body.get("missing").and_then(Value::as_bool).unwrap_or(false);
+    if names.is_empty() && !missing {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
     }
     // Regenerate art ▾: how many versions to draw (1 = Regenerate art as before)
     let versions = body.get("versions").and_then(Value::as_u64).unwrap_or(1).clamp(1, art::MAX_REGENERATE_VERSIONS as u64) as usize;
-    match st.jobs.submit_card_references_job(folder, names, step, versions) {
+    match st.jobs.submit_card_references_job(folder, (!missing).then_some(names), step, versions) {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// **✨ Expand Art style reference** (`folder`): starts the job that draws one new picture in the selected art style;
+/// done, that picture is the art style reference (stored) and its path is the job's output.
+async fn expand_style_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    match st.jobs.submit_expand_style_job(folder) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// How many chapters of the book (`folder`) an Interactive Images run would make pictures for (`{chapters}`: the
+/// number in its question).
+async fn pending_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let count = tokio::task::spawn_blocking(move || {
+        let book = st.db.get_book(&folder).ok().flatten()?;
+        let chapters = ii::book_chapters(&st.progress, &book).ok()?;
+        Some(ii::pending_chapter_count(&chapters, &st.config.get_all().unwrap_or_default(), Path::new(&book.output_folder)))
+    })
+    .await;
+    match count {
+        Ok(Some(chapters)) => Json(json!({"chapters": chapters})).into_response(),
+        Ok(None) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Book not found"),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Counting failed"),
     }
 }
 
@@ -1677,7 +1714,7 @@ mod tests {
         cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
         let v = placeholders_json(&cfg);
         let items = v["items"].as_array().unwrap();
-        assert_eq!(items.len(), 15);
+        assert_eq!(items.len(), 16);
         assert!(items.iter().all(|i| i["name"] != "bogus"));
         let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
         assert_eq!(item("narrator_line")["text"], "{name} is I.");
