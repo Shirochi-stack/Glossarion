@@ -371,10 +371,12 @@ def test_each_generate_choice_submits_the_right_job_params(tmp_path, monkeypatch
         try:
             await screen.load_references()
             for choice, steps in (("profile", ["profile"]), ("art", ["art"]), ("both", ["profile", "art"])):
-                async def answer(ctx, title, body, options, *, key="choice", _c=choice):
-                    assert [o[0] for o in options] == ["profile", "art", "both"]
-                    return _c
-                monkeypatch.setattr(ix, "ask", answer)
+                async def answer(ctx, title, body, extras=None, _c=choice):
+                    assert (title, body) == (core.GENERATE_REFERENCES_TITLE, core.GENERATE_REFERENCES_QUESTION)
+                    assert [r.value for r in extras[0].content.controls] == ["both", "profile", "art"]
+                    extras[0].value = _c
+                    return True
+                monkeypatch.setattr(ix, "ask_yes_no", answer)
                 job_id = await screen.choose_generate()
                 spec = jobs.specs[-1]
                 assert spec.kind == "interactive_images" and spec.inputs == (str(folder),)
@@ -387,7 +389,7 @@ def test_each_generate_choice_submits_the_right_job_params(tmp_path, monkeypatch
                 assert "2 profile(s)" in screen.refs_status.value
             # a cancelled choice submits nothing
             count = len(jobs.specs)
-            monkeypatch.setattr(ix, "ask", lambda *a, **k: _none())
+            monkeypatch.setattr(ix, "ask_yes_no", lambda *a, **k: _none())
             assert await screen.choose_generate() is None and len(jobs.specs) == count
             # card buttons: this character only, you asked so existing work is replaced
             job_id = await screen.card_generate("Mira", "profile")
@@ -661,10 +663,10 @@ def test_redraw_the_others_is_off_without_your_art_and_submits_the_characters_th
             assert not button.disabled and "1 selected character(s)" in button.tooltip
             seen = []
 
-            async def answer(ctx, title, body, options, *, key="choice"):
+            async def answer(ctx, title, body, extras=None):
                 seen.append(body)
-                return None
-            monkeypatch.setattr(ix, "ask", answer)
+                return False
+            monkeypatch.setattr(ix, "ask_yes_no", answer)
             await screen.choose_generate()
             assert "1 of 2 have your art \u2014 they are not drawn" in seen[-1]
             job_id = await screen.redraw_others()

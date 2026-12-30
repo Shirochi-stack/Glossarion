@@ -103,18 +103,18 @@ def test_ticked_cards_generate_together_as_one_job_with_every_name(tmp_path, mon
             order = list(screen.card_order)
             assert len(order) >= 2 and screen.selected == set(order)
             assert screen.selection_text.value == f"{len(order)} selected"
-            assert screen.clear_selection_button.visible
+            assert not screen.clear_selection_button.disabled
             card = screen.cards[order[0]]
             assert card.art_button.content.endswith(f"({len(order)})")
             assert card.profile_button.content.endswith(f"({len(order)})")
-            monkeypatch.setattr(ix, "ask", lambda *a, **k: _answer("replace"))
+            monkeypatch.setattr(ix, "ask_yes_no", lambda *a, **k: _answer(True))
             job_id = await screen.card_generate(order[1], "art")   # any ticked card's button works on all of them
             params = jobs.specs[-1].params["references"]
             assert params == {"names": order, "steps": ["art"], "regenerate": True}
             jobs.finish(job_id, result={"references": {}})
             # an unticked card still works on its own, with its own label
             screen.clear_selection()
-            assert not screen.selected and not screen.clear_selection_button.visible
+            assert not screen.selected and screen.clear_selection_button.disabled
             assert not screen.cards[order[0]].art_button.content.endswith(")")
             await screen.card_generate(order[0], "profile")
             assert jobs.specs[-1].params["references"]["names"] == [order[0]]
@@ -140,13 +140,14 @@ def test_a_batch_asks_once_before_replacing_your_own_profiles(tmp_path, monkeypa
 
             def ask(*a, **k):
                 asked.append(a)
-                return _answer("cancel")
+                return _answer(False)
 
-            monkeypatch.setattr(ix, "ask", ask)
+            monkeypatch.setattr(ix, "ask_yes_no", ask)
             count = len(jobs.specs)
             assert await screen.card_generate("Mira", "profile") is None
             assert len(asked) == 1 and len(jobs.specs) == count
-            monkeypatch.setattr(ix, "ask", lambda *a, **k: _answer("replace"))
+            assert "1 of these profiles is your own text (Mira)" in asked[0][2]
+            monkeypatch.setattr(ix, "ask_yes_no", lambda *a, **k: _answer(True))
             assert await screen.card_generate("Mira", "profile")
             assert jobs.specs[-1].params["references"]["names"] == screen.selected_in_order()
         finally:
@@ -155,7 +156,7 @@ def test_a_batch_asks_once_before_replacing_your_own_profiles(tmp_path, monkeypa
     asyncio.run(scenario())
 
 
-def test_a_card_the_filter_drops_leaves_the_selection(tmp_path):
+def test_a_card_the_filter_hides_stays_ticked_but_is_left_out(tmp_path):
     folder = _chars()._book_with_references(tmp_path)
 
     async def scenario():
@@ -167,8 +168,10 @@ def test_a_card_the_filter_drops_leaves_the_selection(tmp_path):
             screen.set_selected("Tomas", True)
             assert screen.selected == {"Greyhaven", "Tomas"}
             screen.filter_tiles["interactive_images_reference_mode"].apply("characters")
-            assert screen.selected == {"Tomas"}
+            assert screen.selected_in_order() == ["Tomas"] and screen.selection_text.value == "1 selected"
             assert screen.cards["Tomas"].select.value is True
+            screen.filter_tiles["interactive_images_reference_mode"].apply("all")
+            assert screen.selection_text.value == "2 selected" and screen.cards["Greyhaven"].select.value is True
         finally:
             screen.dispose()
 

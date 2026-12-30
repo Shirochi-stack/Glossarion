@@ -54,7 +54,7 @@ def test_the_card_shows_the_shared_choices_and_the_default_picture(tmp_path):
         screen, ctx, store = _screen(tmp_path)
         try:
             dropdown = screen.style_ref_dropdown
-            assert [(o.key, o.text) for o in dropdown.options] == list(core.STYLE_REFERENCE_OPTIONS)
+            assert [(o.key, o.text) for o in dropdown.options] == list(core.STYLE_REFERENCE_OPTIONS[:-1])
             assert dropdown.value == "halgakos_human" and not screen.style_ref_pick.visible
             # the card is on the Characters page, before the book's own art-style images
             card = next(c for c in screen.characters_bottom if getattr(c, "key", "") == "ix-style-card")

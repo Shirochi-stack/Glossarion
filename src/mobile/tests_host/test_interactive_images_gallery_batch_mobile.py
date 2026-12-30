@@ -647,3 +647,210 @@ def test_a_tiny_picture_fills_its_box_in_the_viewer(tmp_path, monkeypatch):
         gallery.close()
 
     asyncio.run(scenario())
+
+
+# ---- Expand Art style reference, the questions and the multi-select bar --------------------------------
+
+
+def _with_page(ctx):
+    """A page that shows the question boxes (``_screen`` takes it away)."""
+    ctx.page = types.SimpleNamespace(show_dialog=lambda dialog: None, pop_dialog=lambda: None, update=lambda *a: None,
+                                     width=375)
+
+
+def _drive_dialog(ctx, answer, seen):
+    """Answer the next question box by its own button, as a tap does."""
+    async def go():
+        await _until(lambda: ctx.extras.get("last_dialog") not in (None, *seen))
+        dialog = ctx.extras["last_dialog"]
+        seen.append(dialog)
+        if answer == "escape":
+            dialog.dialog.on_dismiss(None)
+        else:
+            assert dialog.dialog.actions == [dialog.cancel_button, dialog.confirm_button]
+            await dialog._on_confirm() if answer else dialog._on_cancel()
+    return asyncio.ensure_future(go())
+
+
+def test_expand_asks_runs_as_a_job_and_the_job_stores_the_new_picture(tmp_path, monkeypatch):
+    import flet as ft
+    from glossarion_mobile import job_kinds
+
+    folder = _chars()._book_with_references(tmp_path)
+    drawn = tmp_path / "art_style_expanded_1.png"
+    drawn.write_bytes(_png((9, 90, 200)))
+
+    async def scenario():
+        screen, ctx, store, jobs = _chars()._screen(tmp_path, folder)
+        _with_page(ctx)
+        seen = []
+        try:
+            assert screen.expand_button.disabled   # the book and the picture are not read yet
+            await screen.load_references()
+            await screen.load_style_thumb()
+            assert not screen.expand_button.disabled and screen.expand_button.content == core.EXPAND_STYLE_LABEL
+            for no in (False, "escape"):
+                tap = _drive_dialog(ctx, no, seen)
+                assert await screen.expand_style_reference() is None and not jobs.specs
+                await tap
+            box = seen[0]
+            assert (box.title, box.body) == (core.EXPAND_STYLE_TITLE, core.EXPAND_STYLE_QUESTION)
+            assert box.dialog.actions_alignment == ft.MainAxisAlignment.CENTER and box.cancel_button.autofocus
+            assert (box.cancel_button.content, box.confirm_button.content) == ("No", "Yes")
+            _drive_dialog(ctx, True, seen)
+            job_id = await screen.expand_style_reference()
+            spec = jobs.specs[-1]
+            assert spec.params == {"expand_style_reference": True} and spec.inputs == (str(folder),)
+            # while it runs: the button is Stop (no question), a note says so, the other buttons wait
+            assert screen.expand_button.content == "⏹ Stop" and screen.expand_note.visible and screen.expand_ring.visible
+            assert screen.generate_button.disabled and all(b.disabled for b in screen.batch_buttons.values())
+            assert await screen.expand_style_reference() is None and jobs.stops == [job_id] and len(seen) == 3
+
+            # a failure and a stop change nothing
+            before = dict(store)
+            jobs.finish(job_id, result={"expand_style_reference": {"path": "", "stopped": False, "error": "no model"}},
+                        error="no model")
+            assert "no model" in screen.expand_text.value and not screen.expand_ring.visible and store == before
+            assert "expanded" not in [o.key for o in screen.style_ref_dropdown.options]
+
+            # the job kind: the settings as shown, and the real config gets the picture (the screen may be closed)
+            results = [runner.FixResult(error="refused"), runner.FixResult(stopped=True),
+                       runner.FixResult(path=str(drawn))]
+            monkeypatch.setattr(runner, "expand_style_reference", lambda *a, **k: results.pop(0))
+            u7 = _base()._u7()
+
+            class Store(dict):
+                flushed = 0
+
+                def set_many(self, values):
+                    store.update(values)
+
+                def flush(self):
+                    self.flushed += 1
+
+            job_store = Store()
+
+            def run():
+                job = u7.FakeCtx(types.SimpleNamespace(config={}), params=spec.params, inputs=spec.inputs, config={},
+                                 host=types.SimpleNamespace(emit=lambda *a, **k: None))
+                job.service = types.SimpleNamespace(config_store=job_store)
+                return job, job_kinds.get_kind("interactive_images").run(job)
+
+            assert run()[1] == {"ok": False, "outputs": [], "error": "refused"} and store == before
+            assert run()[1] == {"ok": None, "outputs": []} and store == before
+            _drive_dialog(ctx, True, seen)
+            job_id = await screen.expand_style_reference()
+            job, result = run()
+            assert result["ok"] is True and job_store.flushed == 1
+            assert store[core.STYLE_REFERENCE_KEY] == "expanded"
+            jobs.finish(job_id, result=job.results)
+            await _until(lambda: screen.style_ref_thumb.tooltip == str(drawn))
+            assert screen.style_ref_dropdown.value == "expanded" and screen.style_ref_thumb.content.src
+            assert [o.key for o in screen.style_ref_dropdown.options] == [k for k, _l in core.STYLE_REFERENCE_OPTIONS]
+            assert screen.open_style_reference().image.path == str(drawn)
+            # the others are still there, and an art style without a picture cannot be expanded
+            await screen.set_style_reference("lilith")
+            assert not screen.expand_button.disabled and not screen.expand_note.visible
+            await screen.set_style_reference("none")
+            assert screen.expand_button.disabled
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_generate_references_asks_once_and_the_question_follows_the_choice(tmp_path):
+    folder = _chars()._book_with_references(tmp_path)
+
+    async def scenario():
+        screen, ctx, _store, jobs = _chars()._screen(tmp_path, folder)
+        _with_page(ctx)
+        try:
+            await screen.load_references()
+            task = asyncio.ensure_future(screen.choose_generate())
+            await _until(lambda: ctx.extras.get("last_dialog"))
+            box = ctx.extras["last_dialog"]
+            assert box.body_text.value == core.GENERATE_REFERENCES_QUESTION
+            screen.generate_choice.value = "art"
+            screen.generate_choice.on_change(None)
+            assert box.body_text.value.startswith("Draw the missing reference pictures")
+            await box._on_confirm()
+            assert await task and jobs.specs[-1].params["references"]["steps"] == ["art"]
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_select_all_takes_cards_not_built_yet_and_regenerates_them_in_one_job(tmp_path):
+    folder, other = _long_book(tmp_path), _long_book(tmp_path, "Other", 20)
+    names = [f"Person{n:03d}" for n in range(60)]
+    refs = core.load_references(str(folder))
+    for name in names[:7]:
+        core.set_profile(refs, name, "My own words.", "edited")
+    core.save_references(str(folder), refs)
+
+    async def scenario():
+        screen, ctx, _store, jobs = _chars()._screen(tmp_path, folder)
+        profiles, art, both = screen.batch_buttons.values()
+        try:
+            assert profiles.disabled and art.disabled and both.disabled
+            await _until(lambda: screen.cards)
+            screen.select_all()
+            assert len(screen.cards) < 60 and screen.selection_text.value == "60 selected"
+            assert (profiles.content, art.content) == ("Regenerate profiles (60)", "Regenerate art (60)")
+            await _until(lambda: not screen.cards_waiting and not screen.cards_dirty and not screen.refs_loading)
+            assert all(card.select.value for card in screen.cards.values())
+            assert not profiles.disabled and screen.select_all_button.disabled
+            ctx.extras["answers"] = [False]
+            assert await screen.regenerate_selected(("profile",)) is None and not jobs.specs
+            _kind, title, body = ctx.extras["asked"][-1]
+            assert title == "Regenerate profiles" and "60 selected characters" in body
+            assert "7 of these profiles are your own text (Person000, Person001" in body and "…" in body
+            ctx.extras["answers"] = [True]
+            asked = len(ctx.extras["asked"])
+            job_id = await screen.regenerate_selected(("profile", "art"))
+            assert len(ctx.extras["asked"]) == asked + 1
+            assert jobs.specs[-1].params["references"] == {"names": names, "steps": ["profile", "art"],
+                                                           "regenerate": True}
+            assert profiles.disabled and screen.selection_text.value == "60 selected"
+            jobs.finish(job_id, result={"references": {}})
+            assert not profiles.disabled
+            # another book starts without a selection
+            screen.set_target(types.SimpleNamespace(title="Other", folder=str(other), bid="", source=""))
+            assert screen.selection_text.value == "0 selected" and profiles.disabled
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_cards_show_each_finished_character_while_the_job_runs(tmp_path):
+    import dataclasses
+
+    from glossarion_mobile.services.jobs import JobState
+
+    folder = _chars()._book_with_references(tmp_path)
+
+    async def scenario():
+        views = []
+        screen, _ctx, _store, jobs = _chars()._screen(tmp_path, folder)
+        jobs.subscribe = lambda callback: views.append(callback) or (lambda: None)
+        try:
+            await screen.load_references()
+            screen.select_all()
+            screen.ctx.extras["answers"] = [True]
+            job_id = await screen.regenerate_selected(("profile",))
+            assert views and all(c.status.value == "working…" for c in screen.cards.values())
+            refs = core.load_references(str(folder))
+            core.set_profile(refs, "Mira", "A new profile.", "auto")
+            core.save_references(str(folder), refs)
+            jobs.snaps[job_id] = dataclasses.replace(jobs.snaps[job_id], state=JobState.RUNNING,
+                                                     result={"references_finished": ["Mira"]})
+            views[-1](None)
+            await _until(lambda: core.profile_text(screen.refs, "Mira") == "A new profile.")
+            assert screen.cards["Mira"].status.value == "" and screen.cards["Tomas"].status.value == "working…"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())

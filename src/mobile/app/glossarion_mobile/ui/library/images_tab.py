@@ -411,12 +411,14 @@ class ImagesTab:
         if reason is not None:
             self.ctx.say(reason)
             return None
-        from glossarion_mobile.ui.tools.interactive_images import confirm_existing_images
+        from glossarion_mobile.ui.tools.interactive_images import confirm_build_pending, confirm_existing_images
 
-        book = self.page.book or {}
-        if not await confirm_existing_images(self.ctx, [str(book.get("raw_source_path") or "")]):
+        book, service = self.page.book or {}, self.page.service
+        sources = [str(book.get("raw_source_path") or "")]
+        if not await (confirm_build_pending(self.ctx, sources, lambda: pm.pending_chapters(service, book))
+                      if keys is None else confirm_existing_images(self.ctx, sources)) \
+                or self.build_reason() is not None:
             return None
-        service = self.page.service
         try:
             job_id = await service.submit(pm.images_spec(service, self.page.book, keys))
         except Exception as exc:

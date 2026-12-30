@@ -89,6 +89,7 @@ def test_translate_then_build_interactive_images_from_the_images_tab(isolated):
             # 3. ▶ Build pending: the job, then the rows turn Built
             before = len(server.requests)
             await driver.tap(key="ix-build", timeout=10)
+            await driver.tap(text="Yes", timeout=30)
             job = await I7._until(lambda: next((s for s in [js.snapshot(), *js.view().history]
                                                 if s is not None and I7._kind(s) == "interactive_images"), None), 60)
             assert job is not None and tuple(I7._norm(p) for p in job.spec.inputs) == (I7._norm(workspace),)
