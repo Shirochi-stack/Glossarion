@@ -24276,6 +24276,7 @@ def build_system_prompt(
                 ))
                 glossary_piece_paths.append(unified_glossary_path)
 
+            from auto_redaction import register_glossary_text
             from glossary_compressor import drop_covered_names, merge_glossary_texts
             if compress_glossary_enabled and compression_source_text and len(glossary_pieces) > 1:
                 # A short name that is only there inside a longer name another of these
@@ -24297,7 +24298,7 @@ def build_system_prompt(
                     system += "\n\n"
                 # Nothing is written about the relations column: the user explains
                 # it in their own prompt if they want it explained.
-                system += f"{custom_prompt}\n{merged_glossary}"
+                system += f"{custom_prompt}\n{register_glossary_text(merged_glossary)}"
 
             # One line for everything glossary-related in this request, e.g.
             # 🗜️ Glossary: … chars, … tokens | Unified Glossary: … chars, … tokens

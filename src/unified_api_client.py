@@ -210,6 +210,7 @@ except ImportError:
 import threading
 import socket
 import weakref
+import auto_redaction
 from temperature_compatibility import (
     is_temperature_rejection, model_rejects_temperature,
     remember_temperature_rejection, strip_temperature, omit_claude_sampling_parameters,
@@ -12306,6 +12307,7 @@ class UnifiedClient:
         if context is None:
             context = 'image_translation' if is_image_request else 'translation'
         self.context = context or 'translation'
+        self._get_thread_local_client().redaction_context = self.context
 
         # Ensure request_id is always set so watchdog/payload metadata stays consistent,
         # even if _send_internal is called directly (not via _send_core).
@@ -21561,6 +21563,39 @@ class UnifiedClient:
                 raise error
 
     def _get_response(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
+        """Auto Redaction around every request: placeholders go out, the listed words come back."""
+        context = getattr(self._get_thread_local_client(), 'redaction_context', None) or getattr(self, 'context', None)
+        messages, redaction = auto_redaction.redact_messages(messages, context)
+        if redaction is None:
+            return self._get_response_unredacted(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
+        if redaction.count:
+            print(f"🖍️ Auto Redaction: {redaction.count} match(es) sent as placeholders")
+        try:
+            response = self._get_response_unredacted(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
+        except Exception as exc:
+            self._restore_redacted_error(exc, redaction)
+            raise
+        reply = getattr(response, 'content', None)
+        if isinstance(reply, str) and reply:
+            if redaction.count and str(context or '').lower() in ('translation', 'refinement'):
+                missing, total = redaction.missing_from(auto_redaction.last_user_text(messages), reply)
+                if missing:
+                    print(f"⚠️ Auto Redaction: {missing} of {total} redacted word(s) did not come back in the reply")
+            response.content = redaction.restore(reply)
+        if getattr(response, 'raw_content_object', None) is not None:
+            auto_redaction.restore_raw_reply(response.raw_content_object, redaction)
+        return response
+
+    def _restore_redacted_error(self, exc, redaction):
+        """A stream that broke off hands over the text it had: with the real words."""
+        details = getattr(exc, 'details', None)
+        for holder in (details, getattr(exc, '__dict__', None)):
+            if isinstance(holder, dict):
+                for key, value in list(holder.items()):
+                    if isinstance(value, str):
+                        holder[key] = redaction.restore(value)
+
+    def _get_response_unredacted(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
         """Retry one temperature-related HTTP 400, then keep it off for this model."""
         try:
             with self._sign_in_scope():

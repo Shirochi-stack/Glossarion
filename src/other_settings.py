@@ -6032,6 +6032,50 @@ def _create_response_handling_section(self, parent):
     refusal_patterns_btn.clicked.connect(_open_refusal_patterns)
     section_v.addWidget(refusal_patterns_btn)
 
+    # Auto Redaction: the user's own words go out as <Context_0001> and come back as themselves
+    import auto_redaction
+    auto_redaction_btn = QPushButton(auto_redaction.button_text(auto_redaction.load_enabled(self.config)))
+    self._auto_redaction_btn = auto_redaction_btn
+    auto_redaction_btn.setFixedWidth(310)
+    auto_redaction_btn.setStyleSheet("""
+        QPushButton {
+            background-color: #6b4226;
+            color: #ffffff;
+            font-size: 10pt;
+            padding: 6px 15px;
+            border: 1px solid #4a2d19;
+            border-radius: 3px;
+            font-weight: bold;
+        }
+        QPushButton:hover {
+            background-color: #855432;
+            border-color: #6b4226;
+        }
+        QPushButton:pressed {
+            background-color: #452a18;
+        }
+    """)
+    auto_redaction_btn.setToolTip(
+        "Open the list of words and phrases to hide from the AI.\n"
+        "Each one is sent as a placeholder and put back in the reply."
+    )
+    def _open_auto_redaction():
+        try:
+            from multi_api_key_manager import AutoRedactionDialog
+            if getattr(self, '_auto_redaction_dialog', None) is None:
+                self._auto_redaction_dialog = AutoRedactionDialog(None, self)
+                self._auto_redaction_dialog.setWindowModality(Qt.NonModal)
+            elif not self._auto_redaction_dialog.isVisible():
+                self._auto_redaction_dialog._reload_from_config()
+            self._auto_redaction_dialog.show()
+            self._auto_redaction_dialog.raise_()
+            self._auto_redaction_dialog.activateWindow()
+        except Exception as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(None, "Error", f"Failed to open Auto Redaction management: {e}")
+    auto_redaction_btn.clicked.connect(_open_auto_redaction)
+    section_v.addWidget(auto_redaction_btn)
+
     # Place the section at row 1, column 0 to match the original grid
     try:
         grid = parent.layout()

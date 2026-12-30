@@ -58,6 +58,7 @@ from queue import Queue, Empty
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import mobile_runtime
+from auto_redaction import register_glossary_text
 from settings_rules import delay_env  # the API call delay field's min and range max
 import manga_ocr_io
 # ImageStateManager's debug print (manga_integration's helper; manga_files_core holds it since U8)
@@ -4160,7 +4161,7 @@ def _append_loaded_manga_glossary_to_system_prompt(self, system_prompt: str, sou
             pass
         self._workflow_manga_glossary_prompt_logged = True
 
-    glossary_block = f"{str(append_prompt).rstrip()}\n{glossary_text}"
+    glossary_block = f"{str(append_prompt).rstrip()}\n{register_glossary_text(glossary_text)}"
     try:
         self._log(f"✅ Manga glossary appended ({len(glossary_text):,} characters)", "info")
     except Exception:

@@ -1,5 +1,6 @@
 use crate::events::EventBus;
 use anyhow::{anyhow, Result};
+use glossarion_core::auto_redaction::Redaction;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::profiles;
 use glossarion_providers::{
@@ -1182,6 +1183,29 @@ pub async fn send_after_setup(
     adapter.complete_stream(req.clone(), on_delta).await
 }
 
+/// Auto Redaction: `<Context_0001>` in place of every listed word of this request. None while it is off, for the
+/// glossary's own requests, and when nothing in the request is listed.
+fn redact_request(cfg: &ConfigStore, context: &str, req: &mut CompletionRequest) -> Option<Redaction> {
+    if context.contains("glossary") {
+        return None;
+    }
+    let words = glossarion_core::auto_redaction::active_words(cfg)?;
+    let mut redaction = Redaction::for_texts(
+        std::iter::once(req.system_prompt.as_str())
+            .chain(req.messages.iter().map(|m| m.content.as_str()))
+            .chain(req.assistant_prefill.as_deref()),
+    );
+    req.system_prompt = redaction.redact(&words, &req.system_prompt);
+    for message in &mut req.messages {
+        message.content = redaction.redact(&words, &message.content);
+    }
+    if let Some(prefill) = req.assistant_prefill.take() {
+        req.assistant_prefill = Some(redaction.redact(&words, &prefill));
+    }
+    // kept without a match too: a word of an earlier request can come back out of the history
+    Some(redaction)
+}
+
 /// A request took longer than "Timeout After".
 #[derive(Debug)]
 pub struct RequestTimedOut(Duration);
@@ -1839,6 +1863,17 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             apply_http_only(&mut req, route);
         }
 
+        // The last step before sending: everything above read the real text.
+        let redaction = if ctx.stage == "glossary" {
+            None
+        } else {
+            redact_request(ctx.config, ctx.rotators.context.as_str(), &mut req)
+        };
+        if let (Some(r), Some(eb)) = (redaction.as_ref().filter(|r| r.count > 0), ctx.bus) {
+            let msg = format!("🖍️ [{}] Auto Redaction: {} match(es) sent as placeholders", ctx.tag, r.count);
+            eb.log_stage(ctx.job_id, ctx.book_id, ctx.stage, "info", "auto_redaction", msg, None);
+        }
+
         let key_label = if is_fallback {
             format!("fallback:{}", chosen_entry.name)
         } else if is_trunc {
@@ -1998,7 +2033,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut sign_in_failure = signed_in.err();
-        let res = loop {
+        let mut res = loop {
             if let Some(e) = sign_in_failure.take() {
                 break Err(e);
             }
@@ -2025,6 +2060,22 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             }
         };
+        if let (Some(r), Ok(resp)) = (&redaction, &mut res) {
+            if matches!(ctx.stage, "translate" | "refine") && r.count > 0 && !resp.text.is_empty() {
+                let sent = req.messages.iter().rev().find(|m| m.role == "user").map_or("", |m| m.content.as_str());
+                let (missing, total) = r.missing_from(sent, &resp.text);
+                if let Some(eb) = ctx.bus.filter(|_| missing > 0) {
+                    let msg = format!(
+                        "⚠️ [{}] Auto Redaction: {missing} of {total} redacted word(s) did not come back in the reply",
+                        ctx.tag
+                    );
+                    eb.log_stage(ctx.job_id, ctx.book_id, ctx.stage, "warn", "auto_redaction", msg, None);
+                }
+            }
+            resp.text = r.restore(&resp.text);
+            resp.raw_text = r.restore(&resp.raw_text);
+            resp.thinking_text = r.restore(&resp.thinking_text);
+        }
         let request_timed_out = res.as_ref().is_err_and(|e| e.is::<RequestTimedOut>());
         if res.as_ref().is_err_and(|e| e.is::<SetupStopped>()) {
             if let Some(eb) = ctx.bus {
@@ -3209,6 +3260,96 @@ mod tests {
             log += &frame.data.to_string();
         }
         assert!(log.contains("K1: its account is not signed in; using the next key of the pool"), "{log}");
+    }
+
+    /// Auto Redaction: the server gets placeholders for the listed words, the glossary block as it is and nothing
+    /// extra; the reply comes back with the words. The glossary's own requests are not redacted.
+    #[tokio::test]
+    async fn auto_redaction_hides_the_listed_words_from_the_server_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+                let body: Value = loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    if let Ok(body) = serde_json::from_slice(&buf[end + 4..]) {
+                        break body;
+                    }
+                };
+                let said = body.pointer("/contents/0/parts/0/text").cloned().unwrap_or_default();
+                recorded.lock().unwrap().push(body);
+                let text = json!({"candidates": [{"content": {"role": "model", "parts": [{"text": said}]},
+                    "finishReason": "STOP"}]})
+                .to_string();
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                let _ = sock.write_all(format!("{head}\r\nContent-Length: {}\r\n\r\n{text}", text.len()).as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ProviderRegistry::load(dir.path()).unwrap();
+        let mut gemini = registry.get("gemini").unwrap().clone();
+        gemini.base_url = base;
+        registry.save_manifest(gemini).unwrap();
+        let providers = Arc::new(Mutex::new(registry));
+        let system = crate::tsettings::with_glossary("이서연을 번역", "* 이서연 = Seoyeon Lee", "Glossary:");
+        let source = "이서연이 왔다. Annual Ann";
+        let base_req = CompletionRequest {
+            system_prompt: system.clone(),
+            messages: vec![glossarion_providers::ChatMessage { role: "user".into(), content: source.into() }],
+            ..Default::default()
+        };
+        for (enabled, stage) in [(true, "translate"), (false, "translate"), (true, "glossary")] {
+            let cfg = checks_cfg(&[
+                ("model", json!("gemini-helium")),
+                ("use_multi_api_keys", json!(true)),
+                ("multi_api_keys", json!([{"name": "K1", "api_key": "fake", "provider": "gemini", "model": "gemini-helium"}])),
+                ("enable_streaming", json!(false)),
+                ("delay", json!(0)),
+                ("auto_redaction_words", json!(["이서연", "Ann"])),
+                ("auto_redaction_enabled", json!(enabled)),
+            ]);
+            let rotators = build_context_rotators(&cfg, &providers, KeyContext::Translation, "gemini-helium");
+            let answer = dispatch_completion(DispatchContext {
+                config: &cfg,
+                providers: &providers,
+                rotators: &rotators,
+                default_model_spec: "gemini-helium",
+                base_req: &base_req,
+                max_retries: 1,
+                cancel: &CancellationToken::new(),
+                soft_stop: None,
+                bus: None,
+                job_id: "job",
+                book_id: "book",
+                stage,
+                tag: "ch",
+                chapter_key: "ch",
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+            .await
+            .unwrap();
+            assert_eq!(answer.response.text, source);
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let user = |i: usize| seen[i].pointer("/contents/0/parts/0/text").and_then(|t| t.as_str()).unwrap().to_string();
+        let sys = |i: usize| seen[i].pointer("/systemInstruction/parts/0/text").and_then(|t| t.as_str()).unwrap().to_string();
+        assert!(user(0).starts_with("<Context_") && user(0).contains(">이 왔다. Annual <Context_"), "{}", user(0));
+        assert!(sys(0).starts_with("<Context_"), "{}", sys(0));
+        assert!(sys(0).ends_with(">을 번역\n\nGlossary:\n* 이서연 = Seoyeon Lee"), "{}", sys(0));
+        for i in [1, 2] {
+            assert_eq!((user(i).as_str(), sys(i).as_str()), (source, system.as_str()));
+        }
     }
 
     fn levels(got: &[(String, String, Value)]) -> Vec<(String, String, String)> {

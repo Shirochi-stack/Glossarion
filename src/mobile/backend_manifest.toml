@@ -53,7 +53,7 @@ modules = [
   # save order), prompt + assistant-prefill profiles, the key pools (specs, import/export
   # glossarion-key-pools v1, key tests, refusal defaults) and the OAuth begin/complete helpers
   # authgem/authcd/authgrok share. The profile screens load prompt_profiles via importlib.
-  "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "oauth_session",
+  "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "auto_redaction", "oauth_session",
   # A 404 on a custom prefix searches the real endpoint (unified_api_client imports it lazily).
   "custom_endpoint_discovery",
   # U5 shared core: the Library (library_core above: scans, resolvers, card data, Book Details,

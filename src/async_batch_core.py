@@ -44,6 +44,7 @@ from enum import Enum
 import requests
 import uuid
 from pathlib import Path
+import auto_redaction
 from html_output_utils import ensure_utf8_html_document
 from epub_package import find_epub_opf_member
 
@@ -1301,13 +1302,19 @@ class AsyncAPIProcessor:
         provider = job.provider
         
         if provider == 'openai':
-            return self._retrieve_openai_results(job)
+            results = self._retrieve_openai_results(job)
         elif provider == 'gemini':
-            return self._retrieve_gemini_results(job)
+            results = self._retrieve_gemini_results(job)
         elif provider == 'anthropic':
-            return self._retrieve_anthropic_results(job)
+            results = self._retrieve_anthropic_results(job)
         else:
             raise ValueError(f"Unknown provider: {provider}")
+        # Auto Redaction: the words of each chapter were stored with the job when it was sent
+        mapping = (job.metadata or {}).get('chapter_mapping') or {}
+        for result in results:
+            saved = (mapping.get(result.get('custom_id')) or {}).get('auto_redaction')
+            result['content'] = auto_redaction.restore_saved(result.get('content'), saved)
+        return results
  
     def _retrieve_gemini_results(self, job: AsyncJobInfo) -> List[Dict[str, Any]]:
         """Retrieve Gemini batch results"""
@@ -3338,7 +3345,7 @@ class AsyncBatchJobMixin:
                             } if base_atx_headings else {}
                             chunk_heading_offset += chunk_heading_count
                             part_custom_id = f"{ordered_num:04d}_{base_slug}_part{chunk_idx}"
-                            messages = self._prepare_chapter_messages(chunk_html, env_vars)
+                            messages, redaction = auto_redaction.redact_messages(self._prepare_chapter_messages(chunk_html, env_vars))
                             chapter_data = {
                                 'id': part_custom_id,
                                 'number': ordered_num + ci * 0.001,  # slight offset to preserve order
@@ -3368,13 +3375,15 @@ class AsyncBatchJobMixin:
                                 'chunk_index': chunk_idx,
                                 'chunk_total': total
                             }
+                            if redaction is not None:
+                                chapter_mapping[part_custom_id]['auto_redaction'] = redaction.saved()
                         continue  # handled splitting; skip default add
                     except Exception as split_err:
                         self._log(f"[ASYNC] Chunk splitting failed for chapter {ordered_num}: {split_err}", level="warning")
                         # fall through to add original as-is (will be marked needs_chunking)
 
                 # Prepare messages format
-                messages = self._prepare_chapter_messages(content, env_vars)
+                messages, redaction = auto_redaction.redact_messages(self._prepare_chapter_messages(content, env_vars))
                 # Use ordered number (spine-aware) for the custom id to keep IDs unique and aligned with spine order
                 base_slug = Path(original_filename).stem if original_filename else f"ch{ordered_num}"
                 custom_id = f"{ordered_num:04d}_{base_slug}"
@@ -3407,6 +3416,8 @@ class AsyncBatchJobMixin:
                     'opf_spine_position': spine_pos,
                     'detected_chapter_num': chapter_num
                 }
+                if redaction is not None:
+                    chapter_mapping[custom_id]['auto_redaction'] = redaction.saved()
                 
         except Exception as e:
             print(f"Failed to extract chapters: {e}")
@@ -3536,6 +3547,7 @@ class AsyncBatchJobMixin:
                 # Use the append prompt format if provided
                 append_prompt = env_vars.get('APPEND_GLOSSARY_PROMPT', '')
                 if glossary_text and glossary_text.strip():
+                    auto_redaction.register_glossary_text(glossary_text)
                     if append_prompt:
                         # Replace placeholder with actual glossary
                         if '{glossary}' in append_prompt:

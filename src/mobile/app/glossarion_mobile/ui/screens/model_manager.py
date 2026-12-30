@@ -1287,6 +1287,8 @@ class ModelsKeysFeature:
         if isinstance(extras, dict):
             # Settings › Response handling › "Manage refusal patterns…" (section_page STATIC_LINKS action)
             extras.setdefault("actions", {})["refusal_patterns"] = self.open_refusal_patterns
+            # Settings › Response handling › "Auto Redaction management"
+            extras["actions"]["auto_redaction"] = self.open_auto_redaction
             # Settings › Custom API Endpoints (home, search hits, open_setting) opens the Endpoints page
             # (quick-paste chips, dependency ReasonChips, Local AI, Test connection), not a plain SectionPage
             extras.setdefault("section_screens", {})["other.endpoints"] = self.endpoints_section_screen
@@ -1687,6 +1689,15 @@ class ModelsKeysFeature:
         screen = RefusalPatternsScreen(None, model=RefusalModel(self.store),
                                        page=self.page, files=getattr(self.app, "files", None),
                                        notify=getattr(self.app, "notify", None), run_io=self.run_io, spawn=self.spawn)
+        self._push_screen(screen)
+        return screen
+
+    def open_auto_redaction(self) -> Any:
+        from glossarion_mobile.ui.screens.auto_redaction import AutoRedactionModel, AutoRedactionScreen
+
+        screen = AutoRedactionScreen(None, model=AutoRedactionModel(self.store),
+                                     page=self.page, files=getattr(self.app, "files", None),
+                                     notify=getattr(self.app, "notify", None), run_io=self.run_io, spawn=self.spawn)
         self._push_screen(screen)
         return screen
 

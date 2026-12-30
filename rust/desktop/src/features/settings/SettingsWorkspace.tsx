@@ -15,6 +15,7 @@ import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
 import { ocrRowShown, SUBTITLE_CONTROLS, SUBTITLE_NOTES, SubtitlesIntro } from "../video/SubtitleSettings";
+import { AUTO_REDACTION_WORDS_KEY, AutoRedactionButton } from "./AutoRedaction";
 import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
 import { CheckExistingOutputRow, NER_TOGGLE_KEYS, NerToggleExtras, QA_NAME_CHECK_KEY } from "../glossary-names/GlossaryNameCheck";
 import { CUSTOM_FIELDS_KEY, CustomGlossaryFields, RELATIONS_TOGGLE, RelationsPromptQuestion, RelationsTrackerExtras } from "./RelationsSettings";
@@ -82,7 +83,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
   const locked = !!info?.locked;
   const Control = SUBTITLE_CONTROLS[meta.key] ?? SettingControl;
   const Note = SUBTITLE_NOTES[meta.key];
-  const wide = stacked || (Control === SettingControl && isWide(meta, value));
+  const wide = meta.key !== AUTO_REDACTION_WORDS_KEY && (stacked || (Control === SettingControl && isWide(meta, value)));
   const ner = NER_TOGGLE_KEYS.has(meta.key);
   const row = (
     <div
@@ -118,7 +119,9 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
         {ner && <NerToggleExtras on={Boolean(value)} />}
       </div>
       <div className={wide ? "w-full" : "justify-self-end"}>
-        {meta.key === CUSTOM_FIELDS_KEY ? (
+        {meta.key === AUTO_REDACTION_WORDS_KEY ? (
+          <AutoRedactionButton />
+        ) : meta.key === CUSTOM_FIELDS_KEY ? (
           <CustomGlossaryFields label={meta.label} value={value} disabled={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
         ) : (
           <Control meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />

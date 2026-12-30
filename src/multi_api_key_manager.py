@@ -11,6 +11,7 @@ import textwrap
 from request_parameters import normalize_request_parameters
 from key_contexts import (CONTEXT_LABELS, POOL_CONTEXTS, context_presets, key_enabled_for_context,
                           normalize_disabled_contexts)
+import auto_redaction
 import key_pool_service
 import request_schedule
 # a key's multi-instance number (instance_plan; 1 when missing or invalid), every pool
@@ -1235,12 +1236,26 @@ class APIKeyPool:
 
 
 class RefusalPatternsDialog(QDialog):
-    """Dialog for managing AI refusal patterns"""
+    """Dialog for managing AI refusal patterns (and, as AutoRedactionDialog, the words to redact)"""
+
+    WINDOW_TITLE = "Manage Refusal Patterns"
+    HEADING = "Refusal Pattern Management"
+    DESCRIPTION = (
+        "Patterns used to detect AI refusals in responses. "
+        "When detected, fallback keys will be attempted.\n"
+        "Patterns are checked on responses under a configurable length (case-insensitive).")
+    ITEM = "Pattern"       # column header and "Add Pattern", "Add New Pattern"
+    ITEMS = "patterns"     # "Load Patterns", "Saved 3 patterns"
+    LOAD_TOOLTIP = "Import patterns from a text file (one pattern per line)"
+    LOAD_TITLE = "Load Refusal Patterns"
+    SAVE_TEXT = "Save Refusal Patterns"
+    RESET_TEXT = "🔄 Reset to Defaults"
+    RESET_QUESTION = "Reset all patterns to defaults? This will replace your current patterns."
 
     def __init__(self, parent, translator_gui):
         super().__init__(parent)
         self.translator_gui = translator_gui
-        self.setWindowTitle("Manage Refusal Patterns")
+        self.setWindowTitle(self.WINDOW_TITLE)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
 
         # Set dialog size based on screen size (35% width, 40% height)
@@ -1492,7 +1507,7 @@ class RefusalPatternsDialog(QDialog):
         title_layout.addWidget(icon_label_left, 0, Qt.AlignVCenter)
 
         # Title text
-        title_label = QLabel("Refusal Pattern Management")
+        title_label = QLabel(self.HEADING)
         title_font = QFont()
         title_font.setPointSize(14)
         title_font.setBold(True)
@@ -1513,10 +1528,7 @@ class RefusalPatternsDialog(QDialog):
         main_layout.addWidget(title_container)
 
         # Description
-        desc_label = QLabel(
-            "Patterns used to detect AI refusals in responses. "
-            "When detected, fallback keys will be attempted.\n"
-            "Patterns are checked on responses under a configurable length (case-insensitive).")
+        desc_label = QLabel(self.DESCRIPTION)
         desc_label.setStyleSheet("color: gray; padding: 5px 0px 10px 0px;")
         desc_label.setWordWrap(True)
         main_layout.addWidget(desc_label)
@@ -1527,27 +1539,10 @@ class RefusalPatternsDialog(QDialog):
         controls_h = QHBoxLayout(controls_row)
         controls_h.setContentsMargins(0, 0, 0, 10)
 
-        self.disable_refusal_checks_cb = self._create_styled_checkbox("Disable refusal pattern checks")
-        try:
-            self.disable_refusal_checks_cb.setChecked(bool(self.disable_refusal_checks))
-        except Exception:
-            pass
-        controls_h.addWidget(self.disable_refusal_checks_cb)
-
-
-        controls_h.addSpacing(12)
-        controls_h.addWidget(QLabel("Length limit:"))
-        self.refusal_length_limit_entry = QLineEdit()
-        self.refusal_length_limit_entry.setFixedWidth(80)
-        try:
-            self.refusal_length_limit_entry.setText(str(self.refusal_length_limit))
-        except Exception:
-            self.refusal_length_limit_entry.setText("1000")
-        controls_h.addWidget(self.refusal_length_limit_entry)
-        controls_h.addWidget(QLabel("chars"))
+        self._add_controls(controls_h)
         controls_h.addStretch()
 
-        load_btn = QPushButton("📂 Load Patterns")
+        load_btn = QPushButton(f"📂 Load {self.ITEMS.title()}")
         load_btn.setStyleSheet("""
             QPushButton {
                 background-color: #3d5a80;
@@ -1565,7 +1560,7 @@ class RefusalPatternsDialog(QDialog):
                 background-color: #2c4160;
             }
         """)
-        load_btn.setToolTip("Import patterns from a text file (one pattern per line)")
+        load_btn.setToolTip(self.LOAD_TOOLTIP)
         load_btn.clicked.connect(self._load_patterns_from_file)
         self._load_btn = load_btn
         controls_h.addWidget(load_btn)
@@ -1574,7 +1569,7 @@ class RefusalPatternsDialog(QDialog):
 
         # Tree widget for patterns
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Pattern"])
+        self.tree.setHeaderLabels([self.ITEM])
         self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         self.tree.header().setStretchLastSection(True)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -1604,7 +1599,7 @@ class RefusalPatternsDialog(QDialog):
         button_layout = QHBoxLayout(button_frame)
         button_layout.setContentsMargins(0, 10, 0, 0)
 
-        add_btn = QPushButton("➕ Add Pattern")
+        add_btn = QPushButton(f"➕ Add {self.ITEM}")
         add_btn.setStyleSheet("""
             QPushButton {
                 background-color: #1a5c1b;
@@ -1669,7 +1664,7 @@ class RefusalPatternsDialog(QDialog):
 
         button_layout.addStretch()
 
-        reset_btn = QPushButton("🔄 Reset to Defaults")
+        reset_btn = QPushButton(self.RESET_TEXT)
         reset_btn.setStyleSheet("""
             QPushButton {
                 background-color: #6b5a1e;
@@ -1705,7 +1700,7 @@ class RefusalPatternsDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         save_cancel_layout.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Save Refusal Patterns")
+        save_btn = QPushButton(self.SAVE_TEXT)
         save_btn.setMinimumHeight(38)
         save_btn.setMinimumWidth(200)
         save_btn.setStyleSheet("""
@@ -1726,6 +1721,26 @@ class RefusalPatternsDialog(QDialog):
 
         main_layout.addWidget(save_cancel_frame)
 
+    def _add_controls(self, controls_h):
+        """The switch (and length limit) at the left of the controls row"""
+        self.disable_refusal_checks_cb = self._create_styled_checkbox("Disable refusal pattern checks")
+        try:
+            self.disable_refusal_checks_cb.setChecked(bool(self.disable_refusal_checks))
+        except Exception:
+            pass
+        controls_h.addWidget(self.disable_refusal_checks_cb)
+
+        controls_h.addSpacing(12)
+        controls_h.addWidget(QLabel("Length limit:"))
+        self.refusal_length_limit_entry = QLineEdit()
+        self.refusal_length_limit_entry.setFixedWidth(80)
+        try:
+            self.refusal_length_limit_entry.setText(str(self.refusal_length_limit))
+        except Exception:
+            self.refusal_length_limit_entry.setText("1000")
+        controls_h.addWidget(self.refusal_length_limit_entry)
+        controls_h.addWidget(QLabel("chars"))
+
     def _on_double_click(self, item, column):
         """Edit pattern on double-click"""
         if item:
@@ -1741,7 +1756,7 @@ class RefusalPatternsDialog(QDialog):
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { menu-scrollable: 1; } QMenu::icon { width: 0px; }")
 
-        add_action = menu.addAction("➕ Add New Pattern")
+        add_action = menu.addAction(f"➕ Add New {self.ITEM}")
         add_action.triggered.connect(self._add_pattern)
 
         item = self.tree.itemAt(position)
@@ -1797,9 +1812,16 @@ class RefusalPatternsDialog(QDialog):
         except Exception:
             pass
 
+    def _normalized(self, text):
+        """An edited entry as it is stored"""
+        return text.strip().lower()
+
+    def _is_listed(self, pattern, except_for=None):
+        return pattern in self.patterns
+
     def _on_item_edited(self, item, column):
         """Handle inline edit completion for add/edit"""
-        pattern = item.text(0).strip().lower()
+        pattern = self._normalized(item.text(0))
         is_new = item.data(0, Qt.UserRole) == "new"
         old_pattern = item.data(0, Qt.UserRole + 1)
 
@@ -1815,7 +1837,7 @@ class RefusalPatternsDialog(QDialog):
             return
 
         if is_new:
-            if pattern in self.patterns:
+            if self._is_listed(pattern):
                 index = self.tree.indexOfTopLevelItem(item)
                 if index >= 0:
                     self.tree.takeTopLevelItem(index)
@@ -1824,7 +1846,7 @@ class RefusalPatternsDialog(QDialog):
             item.setData(0, Qt.UserRole, None)
         else:
             if old_pattern and pattern != old_pattern:
-                if pattern in self.patterns:
+                if self._is_listed(pattern, except_for=old_pattern):
                     self.tree.blockSignals(True)
                     item.setText(0, old_pattern)
                     self.tree.blockSignals(False)
@@ -1854,14 +1876,14 @@ class RefusalPatternsDialog(QDialog):
         """Delete selected patterns"""
         selected = self.tree.selectedItems()
         if not selected:
-            QMessageBox.warning(self, "Warning", "Please select patterns to delete")
+            QMessageBox.warning(self, "Warning", f"Please select {self.ITEMS} to delete")
             return
 
         # Confirm deletion
         reply = QMessageBox.question(
             self,
             "Confirm Deletion",
-            f"Delete {len(selected)} pattern(s)?",
+            f"Delete {len(selected)} {self.ITEM.lower()}(s)?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
@@ -1877,7 +1899,7 @@ class RefusalPatternsDialog(QDialog):
         """Reset patterns to defaults"""
         msg = QMessageBox(self)
         msg.setWindowTitle("Confirm Reset")
-        msg.setText("Reset all patterns to defaults? This will replace your current patterns.")
+        msg.setText(self.RESET_QUESTION)
         msg.setIcon(QMessageBox.Question)
         msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         msg.setDefaultButton(QMessageBox.No)
@@ -1903,21 +1925,24 @@ class RefusalPatternsDialog(QDialog):
             self._refresh_tree()
 
 
+    def _merge_file(self, filename):
+        """Merge the lines of a text file into the list: (added, skipped)"""
+        with open(filename, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        return key_pool_service.merge_refusal_pattern_lines(self.patterns, lines)
+
     def _load_patterns_from_file(self):
         """Load patterns from a text file (one per line), merging with existing"""
         filename, _ = QFileDialog.getOpenFileName(
             self,
-            "Load Refusal Patterns",
+            self.LOAD_TITLE,
             "",
             "Text files (*.txt);;All files (*.*)"
         )
         if not filename:
             return
         try:
-            with open(filename, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-
-            added, skipped = key_pool_service.merge_refusal_pattern_lines(self.patterns, lines)
+            added, skipped = self._merge_file(filename)
 
             self._refresh_tree()
 
@@ -1937,7 +1962,7 @@ class RefusalPatternsDialog(QDialog):
                 """)
                 def _restore():
                     try:
-                        self._load_btn.setText("📂 Load Patterns")
+                        self._load_btn.setText(f"📂 Load {self.ITEMS.title()}")
                         self._load_btn.setStyleSheet(_orig_style)
                     except Exception:
                         pass
@@ -1952,43 +1977,51 @@ class RefusalPatternsDialog(QDialog):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load file: {e}")
 
+    def _store_settings(self):
+        """Put the list and its controls into the config"""
+        self.translator_gui.config['refusal_patterns'] = self.patterns
+        # Save refusal controls
+        try:
+            self.translator_gui.config['disable_refusal_checks'] = bool(self.disable_refusal_checks_cb.isChecked())
+            # Keep GUI vars in sync so save_config doesn't overwrite
+            if hasattr(self.translator_gui, 'disable_refusal_checks_var'):
+                self.translator_gui.disable_refusal_checks_var = self.translator_gui.config['disable_refusal_checks']
+        except Exception:
+            pass
+        try:
+            limit_val = key_pool_service.parse_refusal_length_limit(self.refusal_length_limit_entry.text())
+            self.translator_gui.config['refusal_pattern_length_limit'] = limit_val
+            if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
+                self.translator_gui.refusal_pattern_length_limit_var = limit_val
+        except Exception:
+            self.translator_gui.config['refusal_pattern_length_limit'] = 1000
+            if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
+                self.translator_gui.refusal_pattern_length_limit_var = 1000
+
+    def _update_buttons(self):
+        """Show the new state on the buttons that open this dialog"""
+        # Update any refusal pattern buttons to reflect new state
+        _disabled = bool(self.disable_refusal_checks_cb.isChecked())
+        _status = "Disabled" if _disabled else "Enabled"
+        _btn_text = f"🚫 Manage Refusal Patterns ({_status})"
+        for attr in ('_refusal_patterns_btn_other', '_refusal_patterns_btn_multi'):
+            try:
+                btn = getattr(self.translator_gui, attr, None)
+                if btn is not None:
+                    btn.setText(_btn_text)
+            except Exception:
+                pass
+
     def _save_and_close(self):
         """Save patterns and close dialog"""
         if hasattr(self.translator_gui, 'config'):
-            self.translator_gui.config['refusal_patterns'] = self.patterns
-            # Save refusal controls
-            try:
-                self.translator_gui.config['disable_refusal_checks'] = bool(self.disable_refusal_checks_cb.isChecked())
-                # Keep GUI vars in sync so save_config doesn't overwrite
-                if hasattr(self.translator_gui, 'disable_refusal_checks_var'):
-                    self.translator_gui.disable_refusal_checks_var = self.translator_gui.config['disable_refusal_checks']
-            except Exception:
-                pass
-            try:
-                limit_val = key_pool_service.parse_refusal_length_limit(self.refusal_length_limit_entry.text())
-                self.translator_gui.config['refusal_pattern_length_limit'] = limit_val
-                if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
-                    self.translator_gui.refusal_pattern_length_limit_var = limit_val
-            except Exception:
-                self.translator_gui.config['refusal_pattern_length_limit'] = 1000
-                if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
-                    self.translator_gui.refusal_pattern_length_limit_var = 1000
+            self._store_settings()
             self.translator_gui.save_config(show_message=False)
-            # Update any refusal pattern buttons to reflect new state
-            _disabled = bool(self.disable_refusal_checks_cb.isChecked())
-            _status = "Disabled" if _disabled else "Enabled"
-            _btn_text = f"🚫 Manage Refusal Patterns ({_status})"
-            for attr in ('_refusal_patterns_btn_other', '_refusal_patterns_btn_multi'):
-                try:
-                    btn = getattr(self.translator_gui, attr, None)
-                    if btn is not None:
-                        btn.setText(_btn_text)
-                except Exception:
-                    pass
+            self._update_buttons()
             # Animate save button to flash green
             _count = len(self.patterns)
             try:
-                self._save_btn.setText(f"💾 Saved {_count} patterns")
+                self._save_btn.setText(f"💾 Saved {_count} {self.ITEMS}")
                 self._save_btn.setStyleSheet("""
                     QPushButton {
                         background-color: #2e7d32;
@@ -1998,7 +2031,7 @@ class RefusalPatternsDialog(QDialog):
                 """)
                 def _restore_btn():
                     try:
-                        self._save_btn.setText("Save Refusal Patterns")
+                        self._save_btn.setText(self.SAVE_TEXT)
                         self._save_btn.setStyleSheet("""
                             QPushButton {
                                 background-color: #4a7ba7;
@@ -2019,6 +2052,68 @@ class RefusalPatternsDialog(QDialog):
                 winsound.MessageBeep(winsound.MB_OK)
             except Exception:
                 pass
+
+
+class AutoRedactionDialog(RefusalPatternsDialog):
+    """The words Auto Redaction hides from the AI (auto_redaction.py): RefusalPatternsDialog's design"""
+
+    WINDOW_TITLE = "Auto Redaction management"
+    HEADING = "Auto Redaction Management"
+    DESCRIPTION = (
+        "Words and phrases to hide from the AI. Each one is sent as a placeholder such as "
+        "<Context_0001>, and your own word is put back in the reply.\n"
+        "Only the words below are redacted (case-insensitive). The glossary is not redacted.")
+    ITEM = "Word"
+    ITEMS = "words"
+    LOAD_TOOLTIP = "Add words from a text file (one word or phrase per line)"
+    LOAD_TITLE = "Load Words"
+    SAVE_TEXT = "💾 Save"
+    RESET_TEXT = "🧹 Clear All"
+    RESET_QUESTION = "Remove every word from the list?"
+
+    def _load_patterns(self):
+        return auto_redaction.load_words(getattr(self.translator_gui, 'config', None))
+
+    def _get_default_patterns(self):
+        return []
+
+    def _reload_from_config(self):
+        """Reload the words and the switch from config and refresh the controls."""
+        self.patterns = self._load_patterns()
+        self._refresh_tree()
+        self.enable_cb.setChecked(auto_redaction.load_enabled(self.translator_gui.config))
+
+    def _create_dialog(self):
+        super()._create_dialog()
+        # a description that holds "<Context_0001>" must not be read as HTML
+        for label in self.findChildren(QLabel):
+            label.setTextFormat(Qt.PlainText)
+
+    def _add_controls(self, controls_h):
+        self.enable_cb = self._create_styled_checkbox("Enable Auto Redaction")
+        self.enable_cb.setChecked(auto_redaction.load_enabled(getattr(self.translator_gui, 'config', None)))
+        controls_h.addWidget(self.enable_cb)
+
+    def _normalized(self, text):
+        return auto_redaction.clean_word(text)
+
+    def _is_listed(self, pattern, except_for=None):
+        return pattern.casefold() in {word.casefold() for word in self.patterns if word != except_for}
+
+    def _merge_file(self, filename):
+        return auto_redaction.merge_word_lines(self.patterns, auto_redaction.read_word_file(filename))
+
+    def _store_settings(self):
+        self.translator_gui.config[auto_redaction.WORDS_KEY] = list(self.patterns)
+        self.translator_gui.config[auto_redaction.ENABLED_KEY] = bool(self.enable_cb.isChecked())
+
+    def _update_buttons(self):
+        btn = getattr(self.translator_gui, '_auto_redaction_btn', None)
+        if btn is not None:
+            try:
+                btn.setText(auto_redaction.button_text(self.enable_cb.isChecked()))
+            except RuntimeError:
+                pass  # Other Settings was closed and its button deleted
 
 
 def _halgakos_icon_path(base_dir=''):
