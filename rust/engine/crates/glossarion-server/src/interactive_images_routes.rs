@@ -1054,6 +1054,7 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
         let mut refs = ii::References::load(&out);
         let name = text("name");
         let mut added = Vec::new();
+        let mut card = String::new();
         let character = (!name.trim().is_empty()).then(|| name.trim().to_string());
         match text("action").as_str() {
             "set_profile" => {
@@ -1081,9 +1082,7 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
             }
             "add_character" => {
                 let who = character.ok_or("A character name is needed")?;
-                if !refs.add_character(&who) {
-                    return Err(format!("{who} is already listed"));
-                }
+                card = refs.add_typed_character(&entries, &who);
             }
             "remove_character" => {
                 let who = character.ok_or("A character name is needed")?;
@@ -1142,6 +1141,10 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
         if !added.is_empty() {
             // Replace art: the pictures its Create reference sheet question is about
             answer["added"] = json!(added);
+        }
+        if !card.is_empty() {
+            // + Add character…: the card to go to (the typed name may be another spelling of it)
+            answer["character"] = json!(card);
         }
         answer["glossary_note"] = json!(note);
         Ok(answer)
