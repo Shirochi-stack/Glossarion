@@ -788,6 +788,8 @@ TYPE_OVERRIDES = {
     "show_cmd": "bool",
     # the Interactive Images dialog's Auto aspect ratio checklist (a list of the ticked ratios)
     "interactive_images_aspect_choices": "list",
+    # the Interactive Images Expanded references gallery (rows of path, on, kind)
+    "interactive_images_style_reference_expanded": "list",
 }
 
 # U9: settings mobile shows but never edits in a plain tile: structured stores a dedicated surface

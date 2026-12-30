@@ -331,7 +331,8 @@ def test_the_saved_profiles_are_migrated_once_and_a_removed_line_stays_removed()
     config = owner.config
     assert config[core.PROMPT_MIGRATIONS_KEY] == [core.SHEETS_PRIORITY_MIGRATION, core.SHEET_ACCESSORIES_MIGRATION,
                                                    core.SHEET_ATTACHED_PICTURES_MIGRATION,
-                                                   core.STYLE_REFERENCE_ART_ONLY_MIGRATION]
+                                                   core.STYLE_REFERENCE_ART_ONLY_MIGRATION,
+                                                   core.EXPAND_STYLE_NO_CENTER_MIGRATION]
     assert config['interactive_images_planner_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT
     assert config['interactive_images_reference_variant_prompt'] == pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_VARIANT_PROMPT
     # the user takes the line out again: the next start leaves it out
