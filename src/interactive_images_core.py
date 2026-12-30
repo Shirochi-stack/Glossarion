@@ -2969,6 +2969,13 @@ GENERATE_REFERENCES_TITLE = "Generate references"
 GENERATE_REFERENCES_QUESTION = ("Write the missing character profiles and draw the missing reference pictures of this "
                                 "book?\n\nThis sends text and image requests to your models. Your own art and written "
                                 "profiles are kept.")
+#: the same question when only the profiles or only the art is made (the ▾ of Generate all missing)
+_GENERATE_REFERENCES_ONE_STEP = {
+    'profile': ("Write the missing character profiles of this book?\n\nThis sends text requests to your text model. "
+                "Written profiles are kept."),
+    'art': ("Draw the missing reference pictures of this book?\n\nThis sends image requests to your image model. Your "
+            "own art is kept."),
+}
 BUILD_PENDING_TITLE = "Build pending"
 
 
@@ -2976,6 +2983,31 @@ def build_pending_question(chapters):
     """The **Build pending** question for ``chapters`` chapters (a count)."""
     return (f"Make the pictures of {chapters} pending chapter{'' if chapters == 1 else 's'}?\n\n"
             "This sends text and image requests to your models.")
+
+
+def generate_references_question(choice='both'):
+    """The Generate references / Generate all missing question for ``choice`` ('profile' / 'art' / 'both')."""
+    return _GENERATE_REFERENCES_ONE_STEP.get(choice, GENERATE_REFERENCES_QUESTION)
+
+
+def regenerate_selected_question(steps, names, edited=()):
+    """``(title, question)`` for the ticked characters ``names``; ``steps``: 'profile' and / or 'art'; ``edited``:
+    those whose profile is your own text."""
+    count = len(names)
+    who = f"the {count} selected characters" if count != 1 else "the selected character"
+    profile, art = 'profile' in steps, 'art' in steps
+    title = "Regenerate " + ' and '.join(w for w, on in (('profiles', profile), ('art', art)) if on)
+    what = (f"Write new profiles and draw new art for {who}?" if profile and art else
+            f"Write new profiles for {who}?" if profile else f"Draw new art for {who}?")
+    lines = [what, "This sends " + ' and '.join(w for w, on in (('text', profile), ('image', art)) if on)
+             + " requests to your " + ("models." if profile and art else "text model." if profile else "image model.")]
+    if profile and edited:
+        listed = ', '.join(edited[:5]) + ('…' if len(edited) > 5 else '')
+        lines.append(f"{len(edited)} of these profiles {'is' if len(edited) == 1 else 'are'} your own text and will be "
+                     f"replaced: {listed}")
+    if art:
+        lines.append("The art they have now stays available as a version; your own pictures are kept.")
+    return title, '\n\n'.join(lines)
 
 
 def set_expanded_style_reference(config, path):

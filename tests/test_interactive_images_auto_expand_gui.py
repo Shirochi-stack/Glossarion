@@ -57,12 +57,15 @@ def test_the_toggle_and_the_entry_types_dropdown_are_on_for_characters_by_defaul
 def test_ctrl_and_shift_click_select_cards_and_the_generate_buttons_act_on_all_of_them(book, monkeypatch):
     from PySide6.QtCore import Qt
 
+    import interactive_images_gui as ixg
+
     _owner_, editor = _editor(book)
     try:
         names = _names(editor)
         assert len(names) >= 3
         cards = [editor._cards[name] for name in names]
         started = []
+        monkeypatch.setattr(ixg, '_ask', lambda *_a: True)
         monkeypatch.setattr(editor, '_start', lambda *args, **kwargs: started.append((args, kwargs)) or True)
         _click(cards[0], Qt.ControlModifier)
         assert editor.selected_names() == [names[0]] and cards[0].profile_btn.text().startswith('Generate profile')
@@ -70,7 +73,7 @@ def test_ctrl_and_shift_click_select_cards_and_the_generate_buttons_act_on_all_o
         _click(cards[2], Qt.ShiftModifier)                                  # the range from the anchor
         assert editor.selected_names() == names[:3]
         assert cards[1].profile_btn.text() == 'Generate profile (3)' and cards[1].art_btn.text() == 'Generate art (3)'
-        assert editor.selection_bar.isVisibleTo(editor) and '3 selected' in editor.selection_label.text()
+        assert editor.regenerate_art_btn.text() == 'Regenerate art (3)' and '3 selected' in editor.selection_label.text()
         assert cards[0].property('selected') is True
         _click(cards[1], Qt.ControlModifier)                                # untick one
         assert editor.selected_names() == [names[0], names[2]]
@@ -89,7 +92,7 @@ def test_ctrl_and_shift_click_select_cards_and_the_generate_buttons_act_on_all_o
         cards[1].art_btn.click()
         assert started == [(([names[1]], True, ('art',)), {})]
         editor.clear_selection()
-        assert editor.selected_names() == [] and not editor.selection_bar.isVisibleTo(editor)
+        assert editor.selected_names() == [] and not editor.regenerate_art_btn.isEnabled()
         assert cards[0].art_btn.text() == 'Generate art'
     finally:
         editor.deleteLater()

@@ -53,6 +53,13 @@ def delete_widgets_after_test(monkeypatch):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
+@pytest.fixture
+def say_yes(monkeypatch):
+    """Yes to every question."""
+    import interactive_images_gui as ixg
+    monkeypatch.setattr(ixg, '_ask', lambda *_a: True)
+
+
 def _owner(book, **extra):
     logs = []
     owner = SimpleNamespace(config=dict(CONFIG, **extra), logs=logs, saves=0)
@@ -125,7 +132,7 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
         'interactive_images_skip_unspecified_art': True, 'interactive_images_auto_expand': True,
         'interactive_images_auto_expand_mode': 'characters', 'interactive_images_auto_expand_custom_types': [],
         'interactive_images_style_reference': 'none', 'interactive_images_style_reference_path': '',
-        'interactive_images_style_reference_crops': {}}
+        'interactive_images_style_reference_expanded_path': '', 'interactive_images_style_reference_crops': {}}
     # minimum letters (the compliance slider): Tomas has 5 letters, Mira and Hana 4
     assert editor.min_slider.maximum() == 10 and editor.min_slider.objectName() == 'interactive_images_reference_min_chars'
     editor.min_slider.setValue(5)
@@ -271,6 +278,7 @@ def test_regenerating_your_own_profile_asks_first(book, monkeypatch):
     assert refs['profiles']['Hana']['text'] == PROFILE_REPLY and refs['profiles']['Hana']['source'] == 'auto'
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_generate_all_missing_can_be_stopped(book):
     owner, editor = _editor(book)
     gate, started = threading.Event(), threading.Event()
@@ -588,6 +596,7 @@ def test_generate_references_button_default_click_makes_profiles_and_art(book, m
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 @pytest.mark.parametrize('choice,steps', [('profile', ('profile',)), ('art', ('art',)), ('both', ('profile', 'art'))])
 def test_each_menu_choice_calls_build_character_references_with_its_steps(book, monkeypatch, choice, steps):
     import interactive_images_gui as ixg
@@ -605,6 +614,7 @@ def test_each_menu_choice_calls_build_character_references_with_its_steps(book, 
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_the_main_click_runs_profiles_and_art_with_no_menu(book, monkeypatch):
     """Owner 2026-12-06: "we don't need the dropdown, just make it default to profiles + art"."""
     import interactive_images_gui as ixg
@@ -644,6 +654,7 @@ def test_a_split_button_menu_toggles():
     split.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_profiles_only_opens_the_characters_page_and_art_does_not(book, monkeypatch):
     import interactive_images_gui as ixg
 
@@ -664,6 +675,7 @@ def test_profiles_only_opens_the_characters_page_and_art_does_not(book, monkeypa
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_generate_references_stops_with_stop_and_is_refused_during_a_run(book, monkeypatch):
     import interactive_images_gui as ixg
 
@@ -698,6 +710,7 @@ def test_generate_references_stops_with_stop_and_is_refused_during_a_run(book, m
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_generate_all_missing_offers_the_three_choices_and_waits_for_a_running_run(book, monkeypatch):
     import interactive_images_gui as ixg
 

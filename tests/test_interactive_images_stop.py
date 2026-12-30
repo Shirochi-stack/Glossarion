@@ -25,7 +25,7 @@ import interactive_images_progress_core as ipc  # noqa: E402
 import interactive_images_runner as runner  # noqa: E402
 from test_interactive_images_characters import CONFIG, PROFILE_REPLY, Fleet, _png, book  # noqa: E402,F401
 from test_interactive_images_characters_gui import (_app, _editor, _owner, _wait, _wait_run,  # noqa: E402,F401
-                                                    delete_widgets_after_test)
+                                                    delete_widgets_after_test, say_yes)
 
 
 @pytest.fixture(autouse=True)
@@ -135,6 +135,7 @@ def test_no_job_starts_while_the_window_runs_another_process(book, monkeypatch):
 
 # ---- the Progress Manager: the button that started the job is its Stop ---------------------------------------------
 
+@pytest.mark.usefixtures('say_yes')
 def test_build_pending_is_the_stop_while_it_builds(book, monkeypatch):
     import interactive_images_gui as ixg
 
@@ -184,6 +185,7 @@ def ixg_busy(owner):
     return ixg.busy(owner)
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_a_job_drives_the_window_run_buttons_and_stop_translation_stops_it(book, monkeypatch):
     import interactive_images_gui as ixg
 
