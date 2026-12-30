@@ -155,6 +155,26 @@ def progress_signature(path):
         return None
 
 
+def glossary_signature(path, config=None):
+    """Changes when the characters :func:`core.load_glossary_entries` reads from the glossary ``path`` do: the file,
+    and the relations / description trackers beside it with the settings that turn them on."""
+    if not path:
+        return None
+    out = [progress_signature(path)]
+    try:
+        import description_tracking as dt
+        import relations_tracking as rt
+        settings = dict(config) if hasattr(config, 'keys') else None
+        if rt.tracking_enabled(settings):
+            out.append(('relations', progress_signature(rt.tracker_path_for_glossary(str(path)))))
+        if dt.tracking_enabled(settings):
+            out.append(('descriptions', dt.max_previous(settings),
+                        progress_signature(dt.tracker_path_for_glossary(str(path)))))
+    except Exception:
+        pass
+    return tuple(out)
+
+
 def book_signature(output_dir):
     """Changes when the images progress file or the translation progress file changes (row staleness)."""
     return (progress_signature(core.progress_path(output_dir)),
@@ -312,6 +332,24 @@ def _files_signature(files):
     return tuple(out)
 
 
+def _json_list_items(text):
+    """The elements of a JSON list, one at a time: ``json.load`` of a whole book holds the interpreter (and so the
+    window) until its last chapter is read. Any other JSON gives nothing; a broken list raises ``ValueError``."""
+    decoder, space = json.JSONDecoder(), json.decoder.WHITESPACE
+    at = space.match(text, 0).end()
+    if text[at:at + 1] != '[':
+        return
+    at = space.match(text, at + 1).end()
+    while text[at:at + 1] != ']':
+        item, at = decoder.raw_decode(text, at)
+        yield item
+        at = space.match(text, at).end()
+        if text[at:at + 1] == ',':
+            at = space.match(text, at + 1).end()
+        elif text[at:at + 1] != ']':
+            raise ValueError("not a JSON list")
+
+
 def _source_texts(files, stop=None):
     """The HTML / text of ``files`` (:func:`frequency_sources`): each chapter body of a ``chapters_full.json``, each
     HTML document of an EPUB, else the file itself."""
@@ -324,8 +362,10 @@ def _source_texts(files, stop=None):
         try:
             if lower.endswith('.json'):
                 with open(path, 'r', encoding='utf-8') as handle:
-                    chapters = json.load(handle)
-                for chapter in chapters if isinstance(chapters, list) else ():
+                    text = handle.read()
+                for chapter in _json_list_items(text):
+                    if stop is not None and stop.is_set():
+                        return
                     if isinstance(chapter, dict) and chapter.get('body'):
                         yield str(chapter['body'])
             elif lower.endswith('.epub'):
@@ -340,6 +380,17 @@ def _source_texts(files, stop=None):
                     yield handle.read()
         except (OSError, ValueError, zipfile.BadZipFile):
             continue
+
+
+def _with_pauses(texts):
+    """``texts``, with a short rest every few milliseconds of work on them: the window's thread gets its turn at once
+    (on Windows it else waits about 15 ms each time it needs the interpreter, 16 times to paint one list)."""
+    worked = time.perf_counter()
+    for text in texts:
+        yield text
+        if time.perf_counter() - worked > 0.003:
+            time.sleep(0.0005)
+            worked = time.perf_counter()
 
 
 def remembered_pick_frequencies(output_dir, spellings_by_name):
@@ -363,7 +414,7 @@ def pick_frequencies(output_dir, spellings_by_name, stop=None):
     cached = _FREQUENCY_CACHE.get(key)
     if cached and cached[0] == signature and cached[1] == fingerprint:
         return dict(cached[2]), kind
-    counts = core.mention_counts(_source_texts(files, stop), spellings_by_name)
+    counts = core.mention_counts(_with_pauses(_source_texts(files, stop)), spellings_by_name)
     if stop is not None and stop.is_set():
         return None
     _FREQUENCY_CACHE[key] = (signature, fingerprint, dict(counts), kind)
@@ -1076,8 +1127,20 @@ def strip_chapter_file(chapter_path):
     return True
 
 
+def replace_file(temp, path):
+    """``os.replace``, retried briefly while something reads ``path`` (Windows: a gallery reading its thumbnail)."""
+    for attempt in range(10):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
 def write_text_atomic(path, text):
-    """Atomic text write (temp file + ``os.replace``; retried briefly on Windows sharing errors)."""
+    """Atomic text write (temp file + :func:`replace_file`)."""
     import tempfile
 
     folder = os.path.dirname(path) or '.'
@@ -1085,15 +1148,8 @@ def write_text_atomic(path, text):
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='') as handle:
             handle.write(text)
-        for attempt in range(10):
-            try:
-                os.replace(temp, path)
-                temp = None
-                break
-            except PermissionError:
-                if attempt == 9:
-                    raise
-                time.sleep(0.1 * (attempt + 1))
+        replace_file(temp, path)
+        temp = None
     finally:
         if temp and os.path.exists(temp):
             try:
@@ -1523,7 +1579,7 @@ def _copy_atomic(source, target):
 
     tmp = target + '.tmp'
     shutil.copyfile(source, tmp)
-    os.replace(tmp, target)
+    replace_file(tmp, target)
 
 
 def _picture_record(data, file):
@@ -1568,7 +1624,7 @@ def add_picture_version(output_dir, file, data, made=REGENERATED_PICTURE_LABEL, 
         target = os.path.join(store, rel)
         with open(target + '.tmp', 'wb') as handle:
             handle.write(data)
-        os.replace(target + '.tmp', target)
+        replace_file(target + '.tmp', target)
         _copy_atomic(target, current)
         versions.append({'file': f"{PICTURE_VERSIONS_FOLDER}/{rel}", 'made': made, 'made_time': when})
         record['versions'] = versions

@@ -274,6 +274,8 @@ jobs:
           tests/test_interactive_images_regenerate_image.py \
           tests/test_interactive_images_redraw_images.py \
           tests/test_interactive_images_style_crop.py \
+          tests/test_interactive_images_gallery_batch_gui.py \
+          tests/test_interactive_images_expand_select_gui.py \
           tests/test_interactive_images_auto_expand.py \
           tests/test_interactive_images_auto_expand_gui.py \
           tests/test_description_tracking.py \

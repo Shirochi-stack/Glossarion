@@ -28,8 +28,8 @@ def _choose(editor, value):
 def test_the_box_lists_the_choices_in_the_house_dropdown_and_shows_the_default_picture(book):
     _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'halgakos_human'})
     combo = editor.style_ref_combo
-    assert [combo.itemText(i) for i in range(combo.count())] == [label for _v, label in core.STYLE_REFERENCE_OPTIONS]
-    assert [combo.itemData(i) for i in range(combo.count())] == [value for value, _l in core.STYLE_REFERENCE_OPTIONS]
+    assert [combo.itemText(i) for i in range(combo.count())] == [label for _v, label in core.style_reference_options({})]
+    assert [combo.itemData(i) for i in range(combo.count())] == [value for value, _l in core.style_reference_options({})]
     assert "Halgakos.ico" in combo.styleSheet() and "width: 22px" in combo.styleSheet()
     assert combo.currentData() == 'halgakos_human'
     assert not editor.style_ref_thumb.pixmap().isNull() and editor.style_ref_pick.isHidden()
@@ -189,7 +189,7 @@ def test_generated_image_uses_the_galleries_pictures_through_the_replace_art_pic
     import interactive_images_gui as ixg
 
     first, second = _two_drawn_sheets(book)
-    labels = [label for _v, label in core.STYLE_REFERENCE_OPTIONS]
+    labels = [label for _v, label in core.style_reference_options({})]
     assert labels[-3:] == ["Book's own image", "Generated image", "Your own image"]
     _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'none'})
     _choose(editor, 'generated')

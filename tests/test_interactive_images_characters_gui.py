@@ -53,6 +53,13 @@ def delete_widgets_after_test(monkeypatch):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
+@pytest.fixture
+def say_yes(monkeypatch):
+    """Yes to every question."""
+    import interactive_images_gui as ixg
+    monkeypatch.setattr(ixg, '_ask', lambda *_a: True)
+
+
 def _owner(book, **extra):
     logs = []
     owner = SimpleNamespace(config=dict(CONFIG, **extra), logs=logs, saves=0)
@@ -106,10 +113,10 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
     assert mira.entry.text() == 'Mira: a young mage' and not mira.entry.isHidden()
     assert editor._cards['Tomas'].entry.text() == 'Tomas'
     assert mira.profile_btn.text() == 'Generate profile' and mira.art_btn.text() == 'Generate art'
-    # no Save button (the profile saves itself); Remove is in the ⋯ menu
-    assert not hasattr(mira, 'save_btn') and not hasattr(mira, 'remove_btn')
-    assert mira.more_btn.text() == '⋯' and mira.more_btn.menu().actions() == [mira.remove_action]
-    assert mira.remove_action.text() == 'Remove character…'
+    # no Save button (the profile saves itself); one direct Delete button, no menu
+    assert not hasattr(mira, 'save_btn') and not hasattr(mira, 'more_btn')
+    assert mira.delete_btn.text() == '🗑 Delete' and mira.delete_btn.menu() is None
+    assert mira.delete_btn.toolTip() == "Remove this character's reference images and profile"
     # the entry types row is the Emergency Glossary Compliance one, the dropdown in the house style
     combo = editor.types_row.findChild(QComboBox)
     assert [combo.itemText(i) for i in range(combo.count())] == ['Characters', 'All', 'Custom']
@@ -124,7 +131,8 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
         'interactive_images_reference_sheets': 4, 'interactive_images_reference_sheets_sent': 2,
         'interactive_images_skip_unspecified_art': True, 'interactive_images_auto_expand': True,
         'interactive_images_auto_expand_mode': 'characters', 'interactive_images_auto_expand_custom_types': [],
-        'interactive_images_style_reference': 'none', 'interactive_images_style_reference_path': ''}
+        'interactive_images_style_reference': 'none', 'interactive_images_style_reference_path': '',
+        'interactive_images_style_reference_expanded_path': '', 'interactive_images_style_reference_crops': {}}
     # minimum letters (the compliance slider): Tomas has 5 letters, Mira and Hana 4
     assert editor.min_slider.maximum() == 10 and editor.min_slider.objectName() == 'interactive_images_reference_min_chars'
     editor.min_slider.setValue(5)
@@ -270,6 +278,7 @@ def test_regenerating_your_own_profile_asks_first(book, monkeypatch):
     assert refs['profiles']['Hana']['text'] == PROFILE_REPLY and refs['profiles']['Hana']['source'] == 'auto'
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_generate_all_missing_can_be_stopped(book):
     owner, editor = _editor(book)
     gate, started = threading.Event(), threading.Event()
@@ -323,10 +332,10 @@ def test_add_own_image_and_remove(book, monkeypatch):
     core.set_profile(editor.refs, 'Mira', 'Tall.', 'auto')
     editor.save()
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: False)
-    editor._cards['Mira'].remove_action.trigger()                       # declined: everything stays
+    editor._cards['Mira'].delete_btn.click()                            # declined: everything stays
     assert core.load_references(str(book))['characters']['Mira']
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: True)
-    editor._cards['Mira'].remove_action.trigger()
+    editor._cards['Mira'].delete_btn.click()
     refs = core.load_references(str(book))
     assert 'Mira' not in refs['characters'] and 'Mira' not in refs['profiles']
     assert not list((book / core.INTERACTIVE_FOLDER / 'references').glob('mira_*'))     # the file is deleted too
@@ -587,6 +596,7 @@ def test_generate_references_button_default_click_makes_profiles_and_art(book, m
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 @pytest.mark.parametrize('choice,steps', [('profile', ('profile',)), ('art', ('art',)), ('both', ('profile', 'art'))])
 def test_each_menu_choice_calls_build_character_references_with_its_steps(book, monkeypatch, choice, steps):
     import interactive_images_gui as ixg
@@ -604,6 +614,7 @@ def test_each_menu_choice_calls_build_character_references_with_its_steps(book, 
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_the_main_click_runs_profiles_and_art_with_no_menu(book, monkeypatch):
     """Owner 2026-12-06: "we don't need the dropdown, just make it default to profiles + art"."""
     import interactive_images_gui as ixg
@@ -643,6 +654,7 @@ def test_a_split_button_menu_toggles():
     split.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_profiles_only_opens_the_characters_page_and_art_does_not(book, monkeypatch):
     import interactive_images_gui as ixg
 
@@ -663,6 +675,7 @@ def test_profiles_only_opens_the_characters_page_and_art_does_not(book, monkeypa
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_generate_references_stops_with_stop_and_is_refused_during_a_run(book, monkeypatch):
     import interactive_images_gui as ixg
 
@@ -697,6 +710,7 @@ def test_generate_references_stops_with_stop_and_is_refused_during_a_run(book, m
     panel.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_generate_all_missing_offers_the_three_choices_and_waits_for_a_running_run(book, monkeypatch):
     import interactive_images_gui as ixg
 

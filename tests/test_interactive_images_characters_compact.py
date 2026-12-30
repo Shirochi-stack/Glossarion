@@ -100,7 +100,7 @@ def test_a_card_is_a_folded_row_until_it_is_unfolded(book):
     assert mira.is_expanded() and mira._details is not None and mira.chevron.text() == '▾'
     _app().processEvents()
     assert mira.profile.isVisible() and mira.replace_btn.isVisible()
-    assert mira.add_btn.isVisible() and mira.more_btn.isVisible()
+    assert mira.add_btn.isVisible() and mira.delete_btn.isVisible()
     assert editor._expanded == {'Mira'}
     mira.set_expanded(False)
     assert not mira._details.isVisible() and editor._expanded == set()
@@ -116,9 +116,9 @@ def test_a_folded_cards_buttons_follow_a_job_and_the_details_built_later_too(boo
     mira.set_busy(True)
     assert not mira.profile_btn.isEnabled() and not mira.narrator_cb.isEnabled()
     mira.set_expanded(True)                          # built while busy: born disabled
-    assert not mira.more_btn.isEnabled() and not mira.replace_btn.isEnabled() and not mira.priority_slider.isEnabled()
+    assert not mira.delete_btn.isEnabled() and not mira.replace_btn.isEnabled() and not mira.priority_slider.isEnabled()
     mira.set_busy(False)
-    assert mira.more_btn.isEnabled() and mira.profile_btn.isEnabled() and mira.priority_slider.isEnabled()
+    assert mira.delete_btn.isEnabled() and mira.profile_btn.isEnabled() and mira.priority_slider.isEnabled()
 
 
 def test_the_unfolded_part_shows_the_profile_and_a_draft_typed_before_a_refresh(book):

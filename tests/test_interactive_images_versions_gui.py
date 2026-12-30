@@ -91,6 +91,7 @@ def test_view_versions_opens_the_gallery_on_them_and_use_this_version_makes_one_
     card.versions_btn.click()
     gallery = owner._interactive_gallery_dialog
     assert isinstance(gallery, ixg.InteractiveImagesGalleryDialog) and gallery.isVisible()
+    gallery.ensure_loaded()   # (it opens at once and reads the book on a thread)
     assert gallery.chapter_combo.currentData() == ipc.gallery_versions_key('Mira')
     assert gallery.chapter_combo.currentText() == "Mira: art versions"
     shown = gallery.visible_images()
@@ -116,6 +117,7 @@ def test_view_versions_opens_the_gallery_on_them_and_use_this_version_makes_one_
     viewer.close()
     # the gallery's own button on a highlighted version
     gallery.reload()
+    gallery.ensure_loaded()
     item = next(gallery.list.item(i) for i in range(gallery.list.count())
                 if gallery._image_for(gallery.list.item(i)).version == 2)
     gallery.list.setCurrentItem(item)
@@ -128,6 +130,7 @@ def test_view_versions_opens_the_gallery_on_them_and_use_this_version_makes_one_
     # the plain gallery (its toggle) has no versions item
     gallery.versions_of = ''
     gallery.reload()
+    gallery.ensure_loaded()
     assert gallery.chapter_combo.findData(ipc.gallery_versions_key('Mira')) == -1
     assert gallery.use_version_btn.isHidden()
 
@@ -143,8 +146,12 @@ def test_open_images_shows_the_chapter_in_the_in_app_viewer(book, monkeypatch):
     monkeypatch.setattr(ipc, 'gallery_images', lambda model: [ipc.GalleryImage(
         id='ch1|ch1_1.png', key='response_001_ch1.html', chapter_number=1, chapter_title='One', index=1,
         file='ch1_1.png', path=scene)])
-    viewer = ixg.open_gallery_viewer(owner, editor, str(book), 'response_001_ch1.html')
+    gallery = ixg.open_gallery_viewer(owner, editor, str(book), 'response_001_ch1.html')
+    gallery.ensure_loaded()
+    viewer = gallery._viewers[-1]
     assert isinstance(viewer, ixg.ImageViewerDialog) and viewer.image.file == 'ch1_1.png'
     assert owner._interactive_gallery_dialog.chapter_combo.currentData() == 'response_001_ch1.html'
     viewer.close()
-    assert ixg.open_gallery_viewer(owner, editor, str(book), 'nope.html') is not None   # all chapters: the first
+    assert ixg.open_gallery_viewer(owner, editor, str(book), 'nope.html') is gallery   # all chapters: the first
+    gallery.ensure_loaded()
+    assert gallery._viewers[-1] is not viewer and gallery._viewers[-1].image.file == 'ch1_1.png'
