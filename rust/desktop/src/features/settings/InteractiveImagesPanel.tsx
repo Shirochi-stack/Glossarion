@@ -1385,8 +1385,15 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     setRefs((old) => shareRefs(old, next));
     setFresh(true);
   }, [api, bookRef]);
+  // a list read while an edit is stored may be from before it: it is dropped and read again after the edit
+  const edits = useRef({ count: 0, running: 0, missed: false });
   const readRefs = useCallback(() => {
-    api.interactiveReferences(bookRef).then(takeRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    const at = edits.current.count;
+    api.interactiveReferences(bookRef).then((next) => {
+      if (edits.current.running) edits.current.missed = true;
+      else if (edits.current.count !== at) readRefs();
+      else takeRefs(next);
+    }).catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, [api, bookRef, takeRefs]);
   // the cards built so far (a slice at a time)
   const [built, setBuilt] = useState(CARD_SLICE);
@@ -1439,6 +1446,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   }, [built, cardCount]);
 
   const edit = useCallback(async (body: Parameters<Api["editInteractiveReferences"]>[0]) => {
+    edits.current.count += 1;
+    edits.current.running += 1;
     try {
       takeRefs(await api.editInteractiveReferences(body));
       setError("");
@@ -1446,8 +1455,14 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       return false;
+    } finally {
+      edits.current.running -= 1;
+      if (edits.current.missed && !edits.current.running) {
+        edits.current.missed = false;
+        readRefs();
+      }
     }
-  }, [api, takeRefs]);
+  }, [api, takeRefs, readRefs]);
   const addPicture = useCallback(async (name: string, typed: string) => {
     let path = typed.trim();
     if (!path && isTauri()) path = (await pickPaths({ title: "Add a reference picture", filters: IMAGE_FILTERS }))[0] ?? "";
@@ -1493,6 +1508,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const currentJob = useWorkspace((s) => s.currentJob);
   const [cardJob, setCardJob] = useState<CardJob | null>(null);
   const [jobProgress, setJobProgress] = useState<JobInfo["progress"] | null>(null);
+  // from the job's events and from the polling, whichever is further
+  const takeProgress = useCallback((now: JobInfo["progress"] | undefined) => {
+    if (now?.total) setJobProgress((p) => (p && p.total === now.total && (p.completed ?? 0) >= (now.completed ?? 0) ? p : now));
+  }, []);
   // the jobs seen to end (their last event may come later)
   const endedJobs = useRef(new Set<string>());
   const [statuses, setStatuses] = useState<Record<string, string>>({});
@@ -1659,7 +1678,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     const j = cardJobRef.current;
     if (!j || j.stopping) return;
     setCardJob({ ...j, stopping: true });
-    void api.stopJob(j.id).catch(() => undefined);
+    // pictures: the requests under way are dropped, those pictures stay as they are (PySide6's Stop)
+    void (j.pictures ? api.stopJob(j.id, true) : api.stopJob(j.id)).catch(() => undefined);
   }, [api]);
   useEffect(() => {
     if (!cardJob) return;
@@ -1676,8 +1696,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       }
       if (!live || !job) return;
       if (!["done", "failed", "stopped"].includes(job.state)) {
-        const now = job.progress;
-        if (pictures && now) setJobProgress((p) => (p?.completed === now.completed && p?.total === now.total ? p : now));
+        if (pictures) takeProgress(job.progress);
         return;
       }
       live = false;
@@ -1697,11 +1716,15 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, bookRef, cardJob?.id]);
   // a picture job that already runs (this page was left, or it was started elsewhere): its progress, Stop and end show here too
+  // (another book's job only keeps the buttons off)
+  const books = useWorkspace((s) => s.books);
   useEffect(() => {
     if (cardJob || !currentJob || endedJobs.current.has(currentJob.id) || !PICTURE_JOB_KINDS.includes(currentJob.kind)) return;
+    const folder = currentJob.inputs[0];
+    if (folder !== bookRef && !books.some((b) => b.output_folder === folder && [b.id, b.path, b.source_path].includes(bookRef))) return;
     setJobProgress(null);
     setCardJob({ name: "", id: currentJob.id, stopping: currentJob.state === "stopping", pictures: {}, fix: currentJob.kind.includes("_fix_") });
-  }, [cardJob, currentJob]);
+  }, [cardJob, currentJob, books, bookRef]);
   // any other job (a run) may have written profiles and art: the cards are read again when it ends
   const runningId = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -1709,15 +1732,18 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     runningId.current = currentJob?.id;
     if (was && was !== currentJob?.id && was !== cardJobRef.current?.id && !endedJobs.current.has(was) && bookRef) readRefs();
   }, [currentJob?.id, bookRef, readRefs]);
+  useEffect(() => {
+    if (cardJob?.pictures && currentJob?.id === cardJob.id) takeProgress(currentJob.progress);
+  }, [cardJob, currentJob, takeProgress]);
   const galleryJob = useMemo<GalleryJob | null>(() => {
     if (!cardJob?.pictures) return null;
-    const now = currentJob?.id === cardJob.id && currentJob.progress?.total ? currentJob.progress : jobProgress;
+    const now = jobProgress;
     const total = now?.total ?? Object.keys(cardJob.pictures).length;
     const text = total > 1
       ? `${cardJob.fix ? "Fixing" : "Regenerating"} the pictures: ${now?.completed ?? 0} of ${total} done`
       : cardJob.fix ? FIX_WORKING : REGENERATE_IMAGE_WORKING;
     return { text, stopping: cardJob.stopping, files: cardJob.pictures, onStop: stopCardJob };
-  }, [cardJob, currentJob, jobProgress, stopCardJob]);
+  }, [cardJob, jobProgress, stopCardJob]);
 
   // the art style picture the choice stands for, and its crop
   const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs?.style_reference ?? "none";
@@ -1929,6 +1955,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         const gif = it.file.toLowerCase().endsWith(".gif");
         // its job runs (`mine`); it is still being drawn until its file changes
         const mine = cardJob?.pictures?.[it.file] !== undefined;
+        // a job taken over: which pictures it draws is not known, so none is deleted under it
+        const kept = mine || (!!cardJob?.pictures && Object.keys(cardJob.pictures).length === 0);
         const drawing = mine && cardJob?.pictures?.[it.file] === (it.stamp ?? "");
         const chapterPath = it.chapter_path ?? "";
         versionActions = [{
@@ -1944,13 +1972,14 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           title: gif ? REGENERATE_IMAGE_GIF : busy ? "A job is running" : REGENERATE_IMAGE_TIP,
           onClick: () => startPictureJob(it),
         }, {
-          label: DELETE_IMAGE_LABEL, danger: true, disabled: mine, title: mine ? "A job is working on this picture" : DELETE_IMAGE_TIP,
+          label: DELETE_IMAGE_LABEL, danger: true, disabled: kept,
+          title: mine ? "A job is working on this picture" : kept ? "A job is running" : DELETE_IMAGE_TIP,
           onClick: () => setDeletingImages([it]),
         }];
         // the Delete key asks to delete it (PySide6)
         viewerKeys = (e) => {
           if (e.key !== "Delete" || e.altKey || e.ctrlKey || e.metaKey) return false;
-          if (!mine) setDeletingImages([it]);
+          if (!kept) setDeletingImages([it]);
           return true;
         };
         if (mine) versionActions.push({ label: "⏹ Stop", disabled: cardJob?.stopping, onClick: stopCardJob });

@@ -1843,7 +1843,7 @@ impl JobEngine {
             outputs: Vec::new(),
             question: None,
         };
-        let (cancel, _soft_stop, _) = self.register_run(info.clone())?;
+        let (cancel, soft_stop, _) = self.register_run(info.clone())?;
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
@@ -1875,7 +1875,7 @@ impl JobEngine {
                 CardWork::Picture { file } => crate::interactive_images::regenerate_picture(&env, &file, progress).await,
                 CardWork::Fix { file, prompt } => crate::interactive_images::fix_picture(&env, &file, &prompt, progress).await,
                 CardWork::Redraw { files, prompt } => {
-                    crate::interactive_images::redraw_pictures(&env, &files, prompt.as_deref(), progress).await
+                    crate::interactive_images::redraw_pictures(&env, &files, prompt.as_deref(), &soft_stop, progress).await
                 }
             };
             // several pictures: the book is compiled again once, at the end

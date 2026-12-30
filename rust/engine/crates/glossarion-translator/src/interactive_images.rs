@@ -6188,7 +6188,7 @@ pub fn picture_thumbnail(path: &Path, edge: u32) -> Option<PathBuf> {
     if let Some(done) = [named("jpg"), named("png")].into_iter().find(|p| p.is_file()) {
         return Some(done);
     }
-    let (width, height) = image::image_dimensions(path).ok()?;
+    let (width, height) = picture_dimensions(path)?; // by its content: a JPEG may be named .png
     if width.max(height) <= edge {
         return None;
     }
@@ -7126,11 +7126,13 @@ enum Redrawn {
 /// Gallery › **🛠 Fix selected** (`prompt`: the text used for every picture) / **🔄 Regenerate selected** (None): several
 /// chapter pictures in one job, in parallel (PySide6 `redraw_images`). At once: the Parallel image requests setting,
 /// else the batch size, else [`REDRAW_WORKERS`]. `on_progress(finished, total, failed)` after each picture, as soon as
-/// it is written; a failed picture does not end the others.
+/// it is written; a failed picture does not end the others. A graceful stop (`soft_stop`) starts no further picture; a
+/// force stop also drops the requests under way.
 pub async fn redraw_pictures(
     env: &RunEnv<'_>,
     images: &[String],
     prompt: Option<&str>,
+    soft_stop: &std::sync::atomic::AtomicBool,
     mut on_progress: impl FnMut(usize, usize, usize),
 ) -> Result<RunResult> {
     let mut seen = HashSet::new();
@@ -7178,7 +7180,7 @@ pub async fn redraw_pictures(
         .map(|name| {
             let (log, pacing, out_dir, s, text_model, model, route) = (&log, &pacing, &out_dir, &s, &text_model, &model, &route);
             async move {
-                if env.cancel.is_cancelled() {
+                if env.cancel.is_cancelled() || soft_stop.load(std::sync::atomic::Ordering::SeqCst) {
                     return (name, Redrawn::Stopped);
                 }
                 let ended = match prompt {
@@ -13411,7 +13413,8 @@ mod tests {
             data_dir: out,
         };
         let mut steps = Vec::new();
-        let r = redraw_pictures(&env, &names, None, |d, t, f| steps.push((d, t, f))).await.unwrap();
+        let soft = std::sync::atomic::AtomicBool::new(false);
+        let r = redraw_pictures(&env, &names, None, &soft, |d, t, f| steps.push((d, t, f))).await.unwrap();
         assert_eq!((r.images, r.failed, r.stopped), (4, 1, false));
         assert!(r.redraw_failed.starts_with("4 of 5 pictures regenerated, 1 failed (ch1_img5.png: the picture file is missing"), "{}", r.redraw_failed);
         assert_eq!((steps.first(), steps.last(), steps.len()), (Some(&(0, 5, 0)), Some(&(5, 5, 1)), 6));
@@ -13425,17 +13428,25 @@ mod tests {
         server.peak.store(0, std::sync::atomic::Ordering::SeqCst);
         server.seen.lock().unwrap().clear();
         let twice = [names[0].clone(), names[1].clone(), names[0].clone()];
-        let r = redraw_pictures(&env, &twice, Some("Fix the hands."), |_, _, _| {}).await.unwrap();
+        let r = redraw_pictures(&env, &twice, Some("Fix the hands."), &soft, |_, _, _| {}).await.unwrap();
         assert_eq!((r.images, r.redraw_failed.as_str(), r.recompile), (2, "", false));
         assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(server.seen.lock().unwrap().iter().all(|(text, images)| text == "Fix the hands." && images.len() == 1));
         // a compiled book is compiled again after the job; Stop leaves the pictures as they are
         std::fs::write(out.join("Book.epub"), "x").unwrap();
         reset();
-        assert!(redraw_pictures(&env, &names[..1], Some("Fix."), |_, _, _| {}).await.unwrap().recompile);
+        assert!(redraw_pictures(&env, &names[..1], Some("Fix."), &soft, |_, _, _| {}).await.unwrap().recompile);
         reset();
+        // (a graceful stop: the picture under way, one at a time here, is finished and no other is started)
+        let r = redraw_pictures(&env, &names[..3], Some("Fix."), &soft, |_, _, _| soft.store(true, std::sync::atomic::Ordering::SeqCst)).await.unwrap();
+        assert!(r.stopped && !r.recompile && r.images == 0, "stopped before the first one");
+        soft.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r = redraw_pictures(&env, &names[..3], Some("Fix."), &soft, |d, _, _| soft.store(d == 1, std::sync::atomic::Ordering::SeqCst)).await.unwrap();
+        assert!(r.stopped && r.images == 1);
+        reset();
+        soft.store(false, std::sync::atomic::Ordering::SeqCst);
         cancel.cancel();
-        let r = redraw_pictures(&env, &names[..2], Some("Fix."), |_, _, _| {}).await.unwrap();
+        let r = redraw_pictures(&env, &names[..2], Some("Fix."), &soft, |_, _, _| {}).await.unwrap();
         assert!(r.stopped && !r.recompile && r.images == 0);
         assert_eq!(&std::fs::read(folder.join(&names[0])).unwrap(), png.get_ref());
     }
@@ -13480,11 +13491,16 @@ mod tests {
         assert_eq!(image::image_dimensions(&small).unwrap(), (150, 200));
         assert_eq!(picture_thumbnail(&path, 200).unwrap(), small);
         assert!(picture_thumbnail(&path, 900).is_none(), "already small: the picture itself is sent");
+        // a JPEG named .png (some image models answer with one)
+        let named = tmp.path().join("jpeg.png");
+        image::DynamicImage::new_rgb8(400, 300).save_with_format(&named, image::ImageFormat::Jpeg).unwrap();
+        let third = picture_thumbnail(&named, 200).unwrap();
+        assert_eq!(image::image_dimensions(&third).unwrap(), (200, 150));
         // drawn again under the same name: another thumbnail
         image::DynamicImage::new_rgb8(800, 601).save(&path).unwrap();
         let again = picture_thumbnail(&path, 200).unwrap();
         assert_ne!(again, small);
-        for f in [small, again] {
+        for f in [small, again, third] {
             let _ = std::fs::remove_file(f);
         }
     }

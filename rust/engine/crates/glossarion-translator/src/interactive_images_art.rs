@@ -1255,6 +1255,14 @@ fn copy_atomic(from: &Path, to: &Path) -> anyhow::Result<()> {
     crate::interactive_images::write_bytes_atomic(to, &data)
 }
 
+/// Held from reading the progress file to writing it: a picture deleted while a job stores another one's new version
+/// must not put the old record back.
+static PROGRESS_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hold_progress_file() -> std::sync::MutexGuard<'static, ()> {
+    PROGRESS_FILE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Runs `edit` on the progress record of the chapter picture `name` (a file name in `Interactive_Images/`) and saves
 /// the progress file when it succeeds.
 fn edit_picture_record<T>(
@@ -1262,6 +1270,7 @@ fn edit_picture_record<T>(
     name: &str,
     edit: impl FnOnce(&mut Map<String, Value>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let _held = hold_progress_file();
     let mut data = read_progress(output_dir);
     let folded = fold(name);
     let record = data
@@ -1405,6 +1414,7 @@ pub fn delete_gallery_images(
         }
     }
     let folder = interactive_dir(output_dir);
+    let _held = hold_progress_file();
     let mut data = read_progress(output_dir);
     let mut removed: Vec<(String, Vec<String>)> = Vec::new();
     for (key, files) in &groups {
@@ -1831,6 +1841,42 @@ mod tests {
         assert_eq!(gallery_filter(&items, "tomas", GALLERY_SHEETS_KEY).len(), 0);
         assert_eq!(gallery_filter(&items, "tomas", "").len(), 1);
         assert_eq!(gallery_filter(&items, " mira ", GALLERY_SHEETS_KEY).len(), 3);
+    }
+
+    /// A picture deleted while a batch job stores another picture's new version: the version stays recorded.
+    #[test]
+    fn deleting_a_picture_keeps_the_version_a_job_stores_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = interactive_dir(out);
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["a.png", "b.png"] {
+            std::fs::write(folder.join(f), b"old").unwrap();
+        }
+        let record = |f: &str| json!({"status": "completed", "file": f});
+        crate::interactive_images::write_json_atomic(
+            &crate::interactive_images::progress_path(out),
+            &json!({"chapters": {"c1": {"chapter": 1, "images": [record("a.png"), record("b.png")]}}}),
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            let job = std::sync::Mutex::new(None);
+            // asked for once the deletion has read the progress file
+            let chapter = |key: &str| {
+                let stored = s.spawn(move || add_picture_version(out, "b.png", b"new").unwrap());
+                *job.lock().unwrap() = Some(stored);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                out.join(key)
+            };
+            let result = delete_gallery_images(out, &[("c1".into(), "a.png".into())], &chapter);
+            assert_eq!(result.deleted, 1);
+            let stored = job.lock().unwrap().take();
+            assert_eq!(stored.unwrap().join().unwrap(), 1);
+        });
+        let images = read_progress(out)["chapters"]["c1"]["images"].as_array().unwrap().clone();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["versions"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(folder.join("b.png")).unwrap(), b"new");
     }
 
     #[test]

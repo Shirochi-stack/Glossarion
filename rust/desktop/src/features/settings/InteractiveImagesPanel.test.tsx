@@ -1259,7 +1259,10 @@ describe("The gallery's ticked pictures and its refresh", () => {
     expect(screen.getByTestId("gallery-working-p1")).toBeTruthy();
     expect(screen.getByTestId("gallery-job").textContent).toContain("2 of 3 done");
     fireEvent.click(screen.getByRole("button", { name: "⏹ Stop" }));
-    expect(api.stopJob).toHaveBeenCalledWith("j9");
+    expect(api.stopJob).toHaveBeenCalledWith("j9", true);
+    // the last event is ahead of the polling: the count never goes back
+    act(() => useWorkspace.setState({ currentJob: null }));
+    expect(screen.getByTestId("gallery-job").textContent).toContain("2 of 3 done");
     const failed = running({ state: "failed", error: "2 of 3 pictures regenerated, 1 failed (ch3.png: refused)" });
     api.jobs.mockImplementation(async () => ({ current: null, queue: [], history: [failed] }));
     act(() => useWorkspace.setState({ currentJob: null }));
@@ -1297,11 +1300,36 @@ describe("The gallery's ticked pictures and its refresh", () => {
     expect(tile(2).src).toBe("http://x/ch2.png?1");
   });
 
-  it("takes over a picture job that already runs when the page opens", async () => {
+  it("takes over a picture job of this book that already runs when the page opens, not another book's", async () => {
     setup([item(1)]);
-    act(() => useWorkspace.setState({ currentJob: running() }));
+    const books = [{ id: "a", path: "/books/a.epub", output_folder: "/out/a" }] as unknown as ReturnType<typeof useWorkspace.getState>["books"];
+    act(() => useWorkspace.setState({ books, currentJob: running({ id: "other", inputs: ["/out/b"] }) }));
     await open();
+    expect(screen.queryByTestId("gallery-job")).toBeNull();
+    act(() => useWorkspace.setState({ currentJob: running({ inputs: ["/out/a"] }) }));
     expect(screen.getByTestId("gallery-job").textContent).toContain("Regenerating the pictures: 1 of 3 done");
+    // which pictures it draws is not known here: none can be deleted under it
+    fireEvent.click(tile(1));
+    const dialogs = screen.getAllByRole("dialog");
+    expect((within(dialogs[dialogs.length - 1]).getByRole("button", { name: "🗑 Delete" }) as HTMLButtonElement).disabled).toBe(true);
+    act(() => useWorkspace.setState({ books: [] }));
+  });
+
+  it("does not put back the list from before an edit when a slower reading answers after it", async () => {
+    const { api } = setup([item(1)]);
+    await screen.findByTestId("card-Mira");
+    let answer: (r: InteractiveReferences) => void = () => undefined;
+    api.interactiveReferences.mockImplementationOnce(() => new Promise((r) => { answer = r; }));
+    act(() => useWorkspace.setState({ currentJob: running({ id: "run", kind: "translate" }) }));
+    act(() => useWorkspace.setState({ currentJob: null }));   // the run ended: the cards are read again
+    const added = { ...refs, characters: [...refs.characters, { ...refs.characters[0], name: "Newcomer" }] };
+    api.editInteractiveReferences.mockImplementation(async () => added);
+    api.interactiveReferences.mockImplementation(async () => added);
+    fireEvent.change(screen.getByLabelText("New character"), { target: { value: "Newcomer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add character" }));
+    await screen.findByTestId("card-Newcomer");
+    await act(async () => answer(refs));
+    expect(screen.getByTestId("card-Newcomer")).toBeTruthy();
   });
 });
 
