@@ -2101,7 +2101,7 @@ impl JobEngine {
         };
         let context_mode = ts.context_mode.clone();
         let (reasoning_effort, thinking_budget) =
-            resolve_thinking_params(&self.config, &manifest.id);
+            resolve_thinking_params(&self.config, &manifest.id, &model_spec);
 
         let rotators = Arc::new(build_context_rotators(
             &self.config,
@@ -3877,7 +3877,7 @@ impl JobEngine {
             {
                 (None, None)
             } else {
-                resolve_thinking_params(&self.config, &meta_provider_id)
+                resolve_thinking_params(&self.config, &meta_provider_id, &model_spec)
             };
             self.bus.log_stage(
                 job_id,
@@ -4179,7 +4179,7 @@ impl JobEngine {
         let (reasoning_effort, thinking_budget) = if disable_thinking {
             (None, None)
         } else {
-            resolve_thinking_params(&self.config, &provider_id)
+            resolve_thinking_params(&self.config, &provider_id, &model_spec)
         };
         AiCheckerSetup { model_spec, rotators, temperature, max_tokens, reasoning_effort, thinking_budget }
     }
@@ -6314,7 +6314,7 @@ impl JobEngine {
             let reg = self.providers.lock().unwrap();
             reg.resolve_model(&model_spec).0.id.clone()
         };
-        let (reasoning_effort, thinking_budget) = resolve_thinking_params(&self.config, &provider_id);
+        let (reasoning_effort, thinking_budget) = resolve_thinking_params(&self.config, &provider_id, &model_spec);
         let base_req = CompletionRequest {
             model: model_spec.clone(),
             temperature: Some(settings.temperature as f32),

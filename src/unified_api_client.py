@@ -24237,7 +24237,7 @@ class UnifiedClient:
             if _alert and not getattr(self.__class__, _alert_key, False) and not self._is_stop_requested():
                 print(f"   ⚠️ {request_model} {_alert}")
                 setattr(self.__class__, _alert_key, True)
-        elif "gemini-2.5-pro" in model_lower and gemini_thinking_is_off():
+        elif "gemini-2.5-pro" in model_lower and gemini_thinking_is_off(model_lower):
             if not self._is_stop_requested() and not getattr(self, '_gemini25_thinking_alert_shown', False):
                 print("   ⚠️ Gemini 2.5 Pro does not support disabled thinking; using minimal budget of 128 instead of 0")
                 self._gemini25_thinking_alert_shown = True

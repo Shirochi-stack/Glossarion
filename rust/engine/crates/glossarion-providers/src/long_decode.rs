@@ -79,12 +79,22 @@ pub fn is_unnumbered_gemini(model: &str) -> bool {
         && !UNNUMBERED_OLD_WORDS.contains(&word.as_str())
 }
 
-/// `uses_gemini_thinking_level`: Gemini 3 and later, unnumbered ids and gemini-robotics-er send a
-/// thinking level, not a budget.
+/// `uses_gemini_thinking_level`: only Gemini 2 and 2.5 use a thinking budget. Gemini 3 and later,
+/// every id without a version number (`gemini-helium`, `gemini-flash-latest`) and gemini-robotics-er
+/// send a thinking level. Embedding models do not think.
 pub fn uses_thinking_level(model: &str) -> bool {
-    gemini_version(model).is_some_and(|(major, _)| major >= 3)
-        || is_unnumbered_gemini(model)
-        || gemini_model_id(model).starts_with("gemini-robotics-er-")
+    if let Some((major, _)) = gemini_version(model) {
+        return major >= 3;
+    }
+    let id = gemini_model_id(model);
+    if id.starts_with("gemini-robotics-er-") {
+        return true;
+    }
+    // gemini-live-2.5-flash has its number further on
+    let numbered = id.split('-').any(|part| part.starts_with("1.") || part.starts_with("2."));
+    id.strip_prefix("gemini-").is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_lowercase()) && !rest.starts_with("embedding") && !numbered
+    })
 }
 
 /// Older text models that think by a token budget (`_supports_thinking`: Gemini 2.5 and 2.0 Flash Thinking).
@@ -263,10 +273,22 @@ mod tests {
             assert!(ignores_sampling(model), "{model}");
             assert!(!uses_long_decode(model), "{model}");
         }
-        for model in ["gemini-pro", "gemini-pro-vision", "gemini-flash-latest", "gemini-exp-1206",
-                      "gemini-embedding-001", "gemini-2.5-pro", "gemma-4", "gpt-4o"] {
+        // the older unnumbered names keep their sampling parameters, but only Gemini 2 and 2.5 use a budget
+        for (model, level) in [
+            ("gemini-pro", true),
+            ("gemini-flash-latest", true),
+            ("gemini-flash-lite-latest", true),
+            ("google/gemini-pro-latest", true),
+            ("gemini-exp-1206", true),
+            ("gemini-embedding-001", false),
+            ("gemini-2.0-flash", false),
+            ("gemini-live-2.5-flash", false),
+            ("gemini-2.5-pro", false),
+            ("gemma-4", false),
+            ("gpt-4o", false),
+        ] {
             assert!(!is_unnumbered_gemini(model), "{model}");
-            assert!(!uses_thinking_level(model), "{model}");
+            assert_eq!(uses_thinking_level(model), level, "{model}");
             assert!(!ignores_sampling(model), "{model}");
         }
         assert!(uses_thinking_level("gemini-4-argon") && ignores_sampling("gemini-4-argon"));

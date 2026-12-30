@@ -1206,7 +1206,7 @@ where
         let reg = providers.lock().unwrap();
         reg.resolve_model(&model_spec).0.id.clone()
     };
-    let (reasoning_effort, thinking_budget) = resolve_thinking_params(config, &provider_id);
+    let (reasoning_effort, thinking_budget) = resolve_thinking_params(config, &provider_id, &model_spec);
     let s = crate::tsettings::Settings::new(config);
     let ts = crate::tsettings::TranslateSettings::load(config);
     let no_glossary = glossarion_core::glossary_rules::auto_glossary_mode(config)

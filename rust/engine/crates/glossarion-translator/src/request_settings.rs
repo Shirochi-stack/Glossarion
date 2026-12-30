@@ -344,7 +344,7 @@ pub fn lightweight_thinking(
             if cfg.get_bool_any(&["pass_thinking_all_openai"], false) {
                 gpt()
             } else {
-                resolve_thinking_params(cfg, provider_id)
+                resolve_thinking_params(cfg, provider_id, model)
             }
         }
     }

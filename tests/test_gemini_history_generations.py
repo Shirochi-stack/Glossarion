@@ -12,7 +12,7 @@ sys.path.insert(0, str(SRC))
 
 @pytest.mark.parametrize("model,expected", [
     ("gemini-3-flash", True), ("gemini-4-argon", True), ("gemini-helium", True), ("gemini-exp-1206", True),
-    ("vertex/gemini-4-neon", True), ("gemini-2.5-pro", False), ("gemini-pro", False), ("gpt-4o", False),
+    ("vertex/gemini-4-neon", True), ("gemini-2.5-pro", False), ("gemini-flash-latest", True), ("gpt-4o", False),
 ])
 def test_glossary_history_keeps_thought_signatures(monkeypatch, model, expected):
     import extract_glossary_from_epub as egfe

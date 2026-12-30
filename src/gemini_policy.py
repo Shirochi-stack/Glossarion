@@ -92,11 +92,18 @@ def is_unnumbered_gemini(model) -> bool:
 
 
 def uses_gemini_thinking_level(model) -> bool:
-    """Gemini 3 and all later numbered generations, Gemini ids named by a word (``gemini-helium``) and the
-    gemini-robotics-er models use levels, not budgets."""
+    """Whether a Gemini model takes a thinking level. Only Gemini 2 and 2.5 use a budget: Gemini 3 and all later
+    numbered generations and every id without a version number (``gemini-helium``, ``gemini-flash-latest``) use
+    levels, and so do the gemini-robotics-er models. Embedding models do not think."""
+    import re
     version = _gemini_version(model)
-    return (bool(version and version[0] >= 3) or is_unnumbered_gemini(model)
-            or _gemini_model_id(model).startswith("gemini-robotics-er-"))
+    if version:
+        return version[0] >= 3
+    name = _gemini_model_id(model)
+    if name.startswith("gemini-robotics-er-"):
+        return True
+    # gemini-live-2.5-flash has its number further on
+    return bool(re.match(r"gemini-(?!embedding)[a-z]", name)) and not re.search(r"-[12]\.\d", name)
 
 
 GEMINI_THINKING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh')
@@ -362,18 +369,21 @@ def gemini_thinking_level(model, level) -> str:
     return supported[-1]
 
 
-def gemini_thinking_is_off() -> bool:
-    """Whether the Gemini thinking settings turn thinking off: the toggle, or a thinking budget of 0."""
+def gemini_thinking_is_off(model) -> bool:
+    """Whether the Gemini thinking settings turn thinking off for *model*: the toggle, or a thinking budget of 0. A
+    model that uses levels (Gemini 3 and later) does not read the budget, so a 0 there changes nothing for it."""
     import os
-    return os.getenv("ENABLE_GEMINI_THINKING", "1") == "0" or os.getenv("THINKING_BUDGET", "-1").strip() == "0"
+    if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0":
+        return True
+    return not uses_gemini_thinking_level(model) and os.getenv("THINKING_BUDGET", "-1").strip() == "0"
 
 
 def configured_gemini_thinking_level() -> str:
     """The Gemini thinking level as set (GEMINI_THINKING_LEVEL), before a model's own levels are applied; ``off`` when
-    thinking is turned off (a caller that turns it off by asking for ``minimal`` set ``minimal``)."""
+    the toggle turns thinking off (a caller that turns it off by asking for ``minimal`` set ``minimal``)."""
     import os
     level = (os.getenv("GEMINI_THINKING_LEVEL", "") or "high").strip().lower()
-    return "off" if gemini_thinking_is_off() and level != "minimal" else level
+    return "off" if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0" and level != "minimal" else level
 
 
 def gemini_request_thinking(model) -> tuple:
@@ -385,7 +395,7 @@ def gemini_request_thinking(model) -> tuple:
     name = str(model or "").lower()
     level = configured_gemini_thinking_level()
     try:
-        budget = 0 if gemini_thinking_is_off() else int(os.getenv("THINKING_BUDGET", "-1"))
+        budget = 0 if gemini_thinking_is_off(name) else int(os.getenv("THINKING_BUDGET", "-1"))
     except ValueError:
         budget = -1
     if uses_gemini_thinking_level(name):

@@ -91,8 +91,6 @@ def test_thinking_off_is_the_same_on_vertex_and_the_gemini_api(
 
 
 @pytest.mark.parametrize("model, stored, how, level", [
-    ("gemini-4-neon", "xhigh", "budget", "low"),
-    ("gemini-3-flash-preview", "medium", "budget", "minimal"),
     # a task that asks for the least thinking (book title, QA scanner) stores minimal while thinking is off
     ("gemini-helium", "minimal", "toggle", "minimal"),
     ("gemini-4-neon", "minimal", "toggle", "low"),
@@ -105,6 +103,34 @@ def test_the_other_ways_to_turn_thinking_off(
     assert sent(gemini_server)[0] == (model, level, None)
 
 
+#: thinking on at level high with a budget of 0: (model, level, budget)
+BUDGET_ZERO = [
+    ("gemini-3.1-flash-lite", "high", None),
+    ("gemini-3-flash-preview", "high", None),
+    ("gemini-4-neon", "high", None),
+    ("gemini-5-krypton-flash", "high", None),
+    ("gemini-helium", "high", None),
+    ("gemini-flash-latest", "high", None),          # no version number: a level
+    ("gemini-2.5-flash", None, 0),
+    ("gemini-2.5-pro", None, 128),
+]
+
+
+@pytest.mark.parametrize("model, level, budget", BUDGET_ZERO)
+@pytest.mark.parametrize("route", ["", "vertex/"], ids=["native", "vertex"])
+def test_a_budget_of_0_only_turns_thinking_off_for_the_models_that_use_a_budget(
+        gemini_server, service_account, monkeypatch, tmp_path, route, model, level, budget):  # noqa: F811
+    """Bug (2026-12-30): thinking on at level high with budget 0 was sent to Gemini 3.1 Flash-Lite as minimal, and the
+    log said "(thinking level: minimal, raised from off)"."""
+    thinking_off(monkeypatch, how="budget")
+    send(route + model, service_account if route else FAKE_KEYS[0], tmp_path)
+    request, lines = sent(gemini_server)
+    assert request == (model, level, budget)
+    assert "raised from off" not in lines[-1]
+    if level:
+        assert lines[-1].endswith("(thinking level: high)"), lines
+
+
 @pytest.mark.parametrize("model, stored, level", [
     ("gemini-4-neon", "xhigh", "xhigh"), ("gemini-4-argon", "xhigh", "high"), ("gemini-3-pro-preview", "low", "low")])
 def test_thinking_on_still_sends_the_stored_level_on_vertex(
@@ -114,8 +140,8 @@ def test_thinking_on_still_sends_the_stored_level_on_vertex(
     assert sent(gemini_server)[0] == (model, level, None)
 
 
-@pytest.mark.parametrize("model, level, budget", OFF)
-@pytest.mark.parametrize("how", ["toggle", "budget"])
+@pytest.mark.parametrize("how, model, level, budget",
+                         [("toggle", *row) for row in OFF] + [("budget", *row) for row in BUDGET_ZERO])
 def test_thinking_off_on_authgem_vertex(
         gemini_server, service_account, monkeypatch, tmp_path, how, model, level, budget):  # noqa: F811
     """authgem-vertex/ (and authgem-key/) build one body; it goes to the mock's streaming endpoint."""
@@ -129,6 +155,7 @@ def test_thinking_off_on_authgem_vertex(
     answer = authgem_auth.send_chat_completion_vertex("token", MESSAGES, model=model, log_fn=log.append)
     assert answer["content"] == "Translated text."
     assert sent(gemini_server)[0] == (model, level, budget)
-    assert not (gemini_server.seen[-1]["thinking"] or {}).get("includeThoughts")
-    if level:
+    thoughts = (gemini_server.seen[-1]["thinking"] or {}).get("includeThoughts")
+    assert bool(thoughts) == (how == "budget" and level is not None)
+    if level and how == "toggle":
         assert any(line.endswith(f"(thinking level: {level.upper()}, raised from off)") for line in log), log

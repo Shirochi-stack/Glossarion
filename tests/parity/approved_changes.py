@@ -7838,6 +7838,15 @@ _REGISTER_GLOSSARY_BLOCK = (
      'glossary_block = f"{str(append_prompt).rstrip()}\\n{register_glossary_text(glossary_text)}"'),
 )
 
+#: A thinking budget (0 = off) is for Gemini 2.5 and earlier; the later models take the level only.
+_ASYNC_GEMINI_BUDGET = (
+    ("                if thinking_budget is not None:\n"
+     "                    thinking_cfg[\"budgetTokens\"]",
+     "                from gemini_policy import uses_gemini_thinking_level\n"
+     "                if thinking_budget is not None and not uses_gemini_thinking_level(model):\n"
+     "                    thinking_cfg[\"budgetTokens\"]"),
+)
+
 _ASYNC_AUTO_REDACTION = (
     ("import requests\nimport uuid\n", "import auto_redaction\nimport requests\nimport uuid\n"),
     *((f"            return self._retrieve_{name}_results(job)\n", f"            results = self._retrieve_{name}_results(job)\n")
@@ -9981,6 +9990,12 @@ APPROVED = (
             "src/async_api_processor.py": _ASYNC_AUTO_REDACTION,
             "src/ImageRenderer.py": _REGISTER_GLOSSARY_BLOCK,
         },
+        "values": {},
+    },
+    {
+        "date": "2026-12-30",
+        "what": "An async batch sends Gemini 3 and later the thinking level without the thinking budget",
+        "source": {"src/async_api_processor.py": _ASYNC_GEMINI_BUDGET},
         "values": {},
     },
 )
