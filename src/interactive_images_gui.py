@@ -28,8 +28,8 @@ from dataclasses import replace
 
 from PySide6.QtCore import (QEvent, QFileSystemWatcher, QPoint, QPointF, QItemSelectionModel, QObject, QRect, QRectF,
                             QSize, QSizeF, QStandardPaths, Qt, QTimer, Signal)
-from PySide6.QtGui import (QColor, QCursor, QFont, QIcon, QImageIOHandler, QImageReader, QPainter, QPainterPath, QPen,
-                           QPixmap)
+from PySide6.QtGui import (QColor, QCursor, QFont, QIcon, QImageIOHandler, QImageReader, QKeySequence, QPainter,
+                           QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
@@ -41,7 +41,7 @@ from qt_widget_helpers import FlowRow
 import interactive_images_core as core
 import interactive_images_media as iim
 import interactive_images_progress_core as ipc
-from qt_widget_helpers import (HalgakosLoadingWidget, flash_saved, install_wrapped_tooltips, link_placeholders,
+from qt_widget_helpers import (MENU_DISABLED_STYLE, HalgakosLoadingWidget, flash_saved, install_wrapped_tooltips, link_placeholders,
                                link_placeholders_in_label, paint_check_box)
 
 # Qt WebEngine for the style preview (animations, hover, <details>); Lite builds have none.
@@ -208,7 +208,8 @@ def _button_style(kind='default', compact=False):
     return (f"QPushButton {{ background-color: {background}; color: white; border: 1px solid {border}; "
             f"border-radius: 4px; padding: {'3px 7px' if compact else '4px 10px'}; font-weight: bold;"
             f"{' font-size: 8pt;' if compact else ''} }} "
-            f"QPushButton:hover {{ background-color: {hover}; }} QPushButton:disabled {{ color: #888888; }}")
+            f"QPushButton:hover {{ background-color: {hover}; }} "
+            f"QPushButton:disabled {{ color: #888888; background-color: {background}; }}")
 
 
 def _button(text, kind='default', tooltip='', compact=False):
@@ -375,8 +376,7 @@ def _placeholder_menu(editor, names, owner=None):
     placeholders to (gender, image subjects, reference lines ...)."""
     def show_menu(pos):
         menu = editor.createStandardContextMenu()
-        menu.setStyleSheet("QMenu { background-color: #2b2b2b; color: white; } "
-                           "QMenu::item:selected { background-color: #17a2b8; }")
+        menu.setStyleSheet(CARD_MENU_STYLE)
         if names:
             sub = menu.addMenu("Available placeholders")
             for name in names:
@@ -2181,6 +2181,8 @@ AUTO_EXPAND_TOOLTIP = ("Before a chapter picture is drawn, every character in it
                        "book that shows it is attached. Pictures drawn at the same time that need the same entry "
                        "wait for it and make it once.")
 REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
+#: The character search waits this long after the last key before it filters the cards (ms).
+SEARCH_DELAY_MS = 150
 #: A card's profile box is saved this long after the typing stops (ms).
 PROFILE_AUTOSAVE_MS = 800
 PROFILE_BOX_TOOLTIP = ("Saved as your own a moment after you stop typing (the model will not overwrite it unless you "
@@ -2189,7 +2191,7 @@ PRIORITY_TOOLTIP = ("Priority 0-5 (this book): the planner lists higher-priority
                     "show those above 0 in more pictures; Auto keeps them first when its limit cuts the mentioned "
                     "characters.")
 CARD_MENU_STYLE = ("QMenu { background-color: #2b2b2b; color: white; } "
-                   "QMenu::item:selected { background-color: #17a2b8; }")
+                   "QMenu::item:selected { background-color: #17a2b8; } " + MENU_DISABLED_STYLE)
 #: A folded card's picture (width, height): the first of its pictures. As wide as a 16:9 reference sheet; its frame
 #: (1 px) goes around it.
 COMPACT_THUMB = (114, 64)
@@ -2629,8 +2631,21 @@ class BookPictures:
         return label
 
     def regenerate(self, name, rel, parent_rel=None, anchor=None):
-        """**Regenerate sheet** / **Regenerate sheet from…**: the card's job path on the book's Characters page
-        (opened on the book when it is not open). Returns True when the job started."""
+        """**Regenerate sheet** / **Regenerate sheet from…**: the card's job path on the book's Characters page.
+        Returns True when the job started."""
+        editor = self._page(anchor)
+        return editor.regenerate_sheet(name, rel, parent_rel) if editor is not None else False
+
+    def create_sheets(self, name, rels, anchor=None):
+        """**Create reference sheet…** from ``name``'s own pictures ``rels``, asked over ``anchor``: the card's job path
+        on the book's Characters page. Returns True when the job started."""
+        if self.busy():
+            return False
+        editor = self._page(anchor)
+        return editor.create_picture_sheets(name, rels, anchor) if editor is not None else False
+
+    def _page(self, anchor=None):
+        """The book's Characters page (opened on the book when it is not open), or None."""
         editor = _book_editor(self.output_dir)
         if editor is None:
             window = open_settings_dialog(self.owner, anchor or self.parent, self.output_dir, focus='characters')
@@ -2638,14 +2653,14 @@ class BookPictures:
             if editor is not None:
                 editor.ensure_loaded(cards=False)
             if editor is None or not _same_dir(editor.output_dir, self.output_dir):
-                return False
-        return editor.regenerate_sheet(name, rel, parent_rel)
+                return None
+        return editor
 
 
 def build_picture_menu(parent, state, *, open_text="🔍 Open"):
     """The right-click menu of one character picture (its card strip; the viewer has the same actions as buttons):
-    ``(menu, {action: (what, argument)})``; ``what`` is 'open', 'regenerate', 'regenerate_from' (argument: the
-    parent picture), 'rename', 'left', 'right' or 'delete'."""
+    ``(menu, {action: (what, argument)})``; ``what`` is 'open', 'create_sheet' (your own pictures), 'regenerate',
+    'regenerate_from' (argument: the parent picture), 'rename', 'left', 'right' or 'delete'."""
     menu = QMenu(parent)
     menu.setStyleSheet(CARD_MENU_STYLE)
     menu.setToolTipsVisible(True)
@@ -2671,6 +2686,11 @@ def build_picture_menu(parent, state, *, open_text="🔍 Open"):
         sub.menuAction().setEnabled(bool(state['choices']) and not busy)
         sub.menuAction().setToolTip(busy or (FIRST_SHEET_NOTE if state['first'] else "" if state['choices']
                                              else NO_OTHER_SHEET_NOTE))
+    else:
+        create = menu.addAction(core.PICTURE_SHEET_LABEL)
+        create.setToolTip(core.picture_sheet_tooltip(state))
+        create.setEnabled(not busy)
+        actions[create] = ('create_sheet', None)
     rename = menu.addAction(f"✏ Rename {noun}…")
     rename.setToolTip(core.RENAME_PICTURE_TIP)
     rename.setEnabled(not busy)
@@ -2693,6 +2713,8 @@ def run_picture_action(pictures, name, rel, what, argument=None, *, opener=None,
     """Do the picture menu's (or viewer's) ``what`` on ``rel`` of ``name`` with ``pictures`` (:class:`BookPictures`)."""
     if what == 'open':
         return opener(name, rel) if opener is not None else None
+    if what == 'create_sheet':
+        return pictures.create_sheets(name, [rel], anchor)
     if what == 'regenerate':
         return pictures.regenerate(name, rel, None, anchor)
     if what == 'regenerate_from':
@@ -3348,7 +3370,9 @@ class CharacterCard(QFrame):
                 item.setToolTip((f"Reference sheet: {sheet}\n" if sheet and generated else
                                  f"Name: {sheet}\n" if sheet else "") + f"{rel}\n"
                                 + ("drawn by Glossarion" if generated else "your image")
-                                + "\nClick to open; drag to reorder; right-click to regenerate, rename, move or delete")
+                                + "\nClick to open; drag to reorder; right-click to "
+                                + ("regenerate" if generated else "create a reference sheet")
+                                + ", rename, move or delete")
                 strip.addItem(item)
         finally:
             strip.blockSignals(blocked)
@@ -3502,14 +3526,18 @@ class CropSelection(QWidget):
 
 class CropPictureDialog(QDialog):
     """✂ Crop… of the Art style reference: the picture with a :class:`CropSelection` on it (starting from the stored
-    crop), Reset (the whole picture), 💾 Save and Cancel. ``box()`` is the chosen part, None = the whole picture."""
+    crop), Reset (the whole picture), 💾 Save and Cancel. ``box()`` is the chosen part, None = the whole picture.
+    ``sheet_of`` (Create reference sheet): the title's text about the picture; its crop is for one request, so the
+    button is OK, not Save."""
 
-    def __init__(self, path, box=None, parent=None):
+    def __init__(self, path, box=None, parent=None, sheet_of=''):
         super().__init__(parent)
-        self.setWindowTitle("Crop the art style picture")
+        self._once = bool(sheet_of)
+        self.setWindowTitle(f"Crop the picture: {sheet_of}" if sheet_of else "Crop the art style picture")
         self.setStyleSheet(DIALOG_STYLE)
         layout = QVBoxLayout(self)
-        hint = QLabel("Only the part inside the frame is sent as the art style. Drag the frame or its handles, or draw "
+        hint = QLabel(core.PICTURE_SHEET_CROP_HINT if sheet_of else
+                      "Only the part inside the frame is sent as the art style. Drag the frame or its handles, or draw "
                       "a new one; the picture file is not changed.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
@@ -3522,8 +3550,9 @@ class CropPictureDialog(QDialog):
         self.reset_btn = _button("Reset", 'default', "The whole picture")
         self.size_label = QLabel("")
         self.size_label.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
-        self.save_btn = _button("💾 Save", 'primary', "Use this part of the picture as the art style")
-        self.cancel_btn = _button("Cancel")
+        self.save_btn = (_button("OK", 'primary', "Send the part inside the frame") if sheet_of else
+                         _button("💾 Save", 'primary', "Use this part of the picture as the art style"))
+        self.cancel_btn = _button("Cancel", tooltip="Send nothing" if sheet_of else '')
         row.addWidget(self.reset_btn)
         row.addWidget(self.size_label, 1)
         row.addWidget(self.save_btn)
@@ -3546,11 +3575,12 @@ class CropPictureDialog(QDialog):
         self.reset_btn.setEnabled(self.box() is not None)
 
     def _save(self):
-        try:
-            from qt_widget_helpers import flash_saved
-            flash_saved(self.save_btn)
-        except Exception:
-            pass
+        if not self._once:
+            try:
+                from qt_widget_helpers import flash_saved
+                flash_saved(self.save_btn)
+            except Exception:
+                pass
         self.accept()
 
 
@@ -3796,6 +3826,8 @@ class ReferencesEditor(QWidget):
         self._cards = {}
         self.card_button_widths = None   # the cards' Generate profile / Generate art buttons (the first card's)
         self._card_names = None
+        self._search = ''           # what the search field filters the cards by now
+        self._shown_names = []      # the cards the search shows (all of _card_names without one)
         self._selected_names = []   # the cards ticked for a batch action (Ctrl / Shift click), in the order ticked
         self._select_anchor = None  # the card a Shift click extends from
         self._expanded = set()   # the unfolded cards, by name (forgotten when the book changes)
@@ -4017,17 +4049,40 @@ class ReferencesEditor(QWidget):
         # wraps: a long "Done: …" line must not widen the cards column (and the window) past its size
         self.status.setWordWrap(True)
         actions.addWidget(self.status, 1)
-        self.name_edit = _line(placeholder="Character name")
-        self.name_edit.setMaximumWidth(220)
-        self.add_char_btn = _button("+ Character", 'success')
-        self.add_char_btn.clicked.connect(self._add_character)
-        actions.addWidget(self.name_edit)
-        actions.addWidget(self.add_char_btn)
         cards_column_layout.addLayout(actions)
+        # the character search (a line of its own: beside the buttons it did not fit a narrow window)
+        search_row = QHBoxLayout()
+        self.search_edit = _line(placeholder=core.CHARACTER_SEARCH_HINT)
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setToolTip("Show only the characters with these words in their name or original name (Ctrl+F; "
+                                    "Esc clears it)")
+        self.search_edit.setMinimumWidth(150)
+        self.search_edit.setMaximumWidth(420)
+        self.search_count = QLabel("")
+        self.search_count.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
+        self.search_count.hide()
+        self.add_char_btn = _button(core.ADD_CHARACTER_LABEL, 'success', core.ADD_CHARACTER_TIP)
+        self.add_char_btn.clicked.connect(self._add_character)
+        search_row.addWidget(self.search_edit, 1)
+        search_row.addWidget(self.search_count)
+        search_row.addWidget(self.add_char_btn)
+        search_row.addStretch(0)
+        cards_column_layout.addLayout(search_row)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DELAY_MS)
+        self._search_timer.timeout.connect(self._apply_search)
+        find = QShortcut(QKeySequence(Qt.CTRL | Qt.Key_F), self)   # the window's, while this page shows
+        find.activated.connect(self._focus_search)
+        self._search_esc = QShortcut(QKeySequence(Qt.Key_Escape), self.search_edit)
+        self._search_esc.setContext(Qt.WidgetShortcut)
+        self._search_esc.setEnabled(False)   # nothing typed: Esc closes the window as everywhere
+        self._search_esc.activated.connect(self.clear_search)
+        self.search_edit.textChanged.connect(self._search_typed)
         # the batch selection: a card's box (or Ctrl click) ticks it, Shift click ticks a range; these buttons, and
         # Generate profile / Generate art on a ticked card, work on every ticked card in one job
         self.selection_bar = FlowRow(horizontal_spacing=8, vertical_spacing=4)
-        self.select_all_btn = _button("Select all", 'default', "Select every character in the list", compact=True)
+        self.select_all_btn = _button("Select all", 'default', "Select every character the list shows", compact=True)
         self.select_all_btn.clicked.connect(self.select_all)
         self.select_none_btn = _button("Select none", 'default', "Untick every selected card", compact=True)
         self.select_none_btn.clicked.connect(self.clear_selection)
@@ -4063,6 +4118,9 @@ class ReferencesEditor(QWidget):
         self.empty_label = QLabel("")
         self.empty_label.setWordWrap(True)
         self.empty_label.setStyleSheet("color: #9aa0a6; background: transparent;")
+        self.clear_search_btn = _button(core.CLEAR_SEARCH_LABEL, 'default', "Show every character", compact=True)
+        self.clear_search_btn.clicked.connect(self.clear_search)
+        self.clear_search_btn.hide()
         self.scroll.setWidget(self.cards_host)
         cards_column_layout.addWidget(self.scroll, 1)
         self.loading_view = HalgakosLoadingWidget("Loading characters…")
@@ -4617,7 +4675,11 @@ class ReferencesEditor(QWidget):
             card.deleteLater()
         self._cards = {}
         self._card_names = None
-        self._selected_names, self._select_anchor = [], None   # another book: nothing is ticked
+        self._selected_names, self._select_anchor = [], None   # another book: nothing is ticked, no search
+        self.search_edit.clear()
+        self._search_timer.stop()
+        self._search = ''
+        self._sync_search()
         if background:
             self._read_book()
             return
@@ -4772,7 +4834,7 @@ class ReferencesEditor(QWidget):
     def card_clicked(self, name, extend):
         """Ctrl click (``extend`` False): tick or untick ``name``; Shift click: tick the cards from the last ticked
         one to ``name`` (the ones ticked before stay)."""
-        order = self._card_names or []
+        order = self._shown_names
         if name not in order:
             return
         selected = list(self._selected_names)
@@ -4790,9 +4852,9 @@ class ReferencesEditor(QWidget):
         self._sync_selection()
 
     def select_all(self):
-        """Every character of the list, also the ones whose card is not made yet."""
+        """Every character the list shows (the search's), also the ones whose card is not made yet."""
         have = set(self._selected_names)
-        self._selected_names += [name for name in self._card_names or () if name not in have]
+        self._selected_names += [name for name in self._shown_names if name not in have]
         self._sync_selection()
 
     def clear_selection(self):
@@ -4803,19 +4865,80 @@ class ReferencesEditor(QWidget):
         names = set(self.selected_names())
         for name, card in self._cards.items():
             card.set_selected(name in names, len(names))
-        self._sync_selection_buttons(len(names))
+        self._sync_selection_buttons(names)
 
-    def _sync_selection_buttons(self, count=None):
-        """The bar above the cards: how many are ticked, and its buttons (off with none ticked or while a job runs)."""
-        count = len(self.selected_names()) if count is None else count
+    def _sync_selection_buttons(self, ticked=None):
+        """The bar above the cards: how many are ticked (the ones the search hides count too), and its buttons (off with
+        none ticked or while a job runs)."""
+        ticked = set(self.selected_names()) if ticked is None else ticked
+        count, shown = len(ticked), set(self._shown_names)
         ready = bool(self.output_dir) and not self.loading()
         idle = ready and not self._running and not self._others_running()
-        self.selection_label.setText(f"{count} selected")
-        self.select_all_btn.setEnabled(ready and count < len(self._card_names or ()))
+        self.selection_label.setText(core.selection_count_text(count, len(ticked - shown)))
+        self.select_all_btn.setEnabled(ready and bool(shown - ticked))
         self.select_none_btn.setEnabled(bool(count))
         for button, text, _steps in self._selection_buttons:
             button.setText(f"{text} ({count})")
             button.setEnabled(idle and bool(count))
+
+    # ---- the character search -------------------------------------------------------------------------
+    def _focus_search(self):
+        self.search_edit.setFocus(Qt.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def _search_typed(self, text):
+        self._search_esc.setEnabled(bool(text))
+        if text:
+            self._search_timer.start()   # (re)started by every key: the cards are filtered once the typing pauses
+        else:
+            self._apply_search()
+
+    def clear_search(self):
+        self.search_edit.clear()
+        self._apply_search()
+
+    def _apply_search(self):
+        """Show the cards the search field names, from the top of the list. The other cards are only hidden: nothing is
+        made again and a profile being typed stays."""
+        self._search_timer.stop()
+        search = ' '.join(self.search_edit.text().split())
+        if search == self._search:
+            return
+        self._search = search
+        self.cards_layout.setEnabled(False)   # one layout at the end
+        self._sync_search()
+        shown = set(self._shown_names)   # the cards still to make: the ones the search shows first
+        self._cards_todo = deque(sorted(self._cards_todo, key=lambda name: name not in shown))
+        self._sync_empty_label()
+        self._fit_cards(shrink=True)
+        self._sync_selection_buttons()
+        self.scroll.verticalScrollBar().setValue(0)
+        if self._cards_todo and self.isVisible():
+            self._cards_timer.start(0)
+
+    def _sync_search(self):
+        """Which cards the search shows, and "12 of 235" beside it."""
+        names = self._card_names or []
+        self._shown_names = core.characters_matching(self._entries, names, self._search)
+        shown = set(self._shown_names)
+        for name, card in self._cards.items():
+            if card.isHidden() == (name in shown):
+                card.setVisible(name in shown)
+        self.search_count.setText(f"{len(shown)} of {len(names)}")
+        self.search_count.setVisible(bool(self._search))
+
+    def go_to_card(self, name):
+        """Scroll to the card of ``name`` (made now when it is still to come); a search that hides it is cleared."""
+        if name not in (self._card_names or ()):
+            return False
+        if name not in self._shown_names:
+            self.clear_search()
+        if name not in self._cards and name in self._cards_todo:
+            self._cards_todo.remove(name)
+            self._cards_todo.appendleft(name)
+            self._work_cards(0)
+        self._restore_view((name, self.cards_layout.contentsMargins().top()))
+        return True
 
     def card_expanded(self, name, expanded):
         """A card was folded or unfolded: remembered while the book stays (a card made again opens the same way)."""
@@ -4872,12 +4995,16 @@ class ReferencesEditor(QWidget):
                 if name in self._cards:
                     self.cards_layout.addWidget(self._cards[name])
             self.cards_layout.addWidget(self.empty_label)
+            self.cards_layout.addWidget(self.clear_search_btn, 0, Qt.AlignLeft)
             self.cards_layout.addStretch(1)
             self._card_names = names
+        self._sync_search()
         self._card_notes = dict(rows)
         in_view = self._cards_in_view() if self._background else ()
         self._cards_todo = deque(in_view)
-        self._cards_todo.extend(name for name in names if name not in in_view)
+        shown = set(self._shown_names)   # a search's cards before the ones it hides
+        self._cards_todo.extend(sorted((name for name in names if name not in in_view),
+                                       key=lambda name: name not in shown))
         if not self._background:
             self._work_cards(None, settings)
         elif self.isVisible():
@@ -4901,7 +5028,7 @@ class ReferencesEditor(QWidget):
         """The names of the cards the list shows now."""
         height = self.scroll.viewport().height()
         shown = []
-        for name in self._card_names or ():
+        for name in self._shown_names:
             card = self._cards.get(name)
             if card is not None:
                 top = card.mapTo(self.scroll.viewport(), QPoint(0, 0)).y()
@@ -4920,7 +5047,7 @@ class ReferencesEditor(QWidget):
         settings = settings or self._settings()
         # blocked as _set_busy blocks them: this page's job, or another one (a closed window's job still running)
         busy = bool(self._running) or self._others_running()
-        selected = set(self.selected_names())
+        selected, shown = set(self.selected_names()), set(self._shown_names)
         places = sorted(self._card_order[name] for name in self._cards if name in self._card_order)
         # one layout at the end, in the list's new height: laid out in the old one, every card was squeezed and
         # stretched again for each round
@@ -4942,22 +5069,28 @@ class ReferencesEditor(QWidget):
             card.refresh(self.refs, core.character_entry_text(self._entries, name, settings),
                          self._card_notes.get(name, ''), self._drafts.get(name), core.entry_gender(self._entries, name))
             card.set_busy(busy)
-            card.show()   # its height counts below
+            card.setVisible(name in shown)   # its height counts below
             if until is not None and time.perf_counter() >= until:
                 break
-        width = self.cards_host.width()
-        height = self.cards_layout.totalHeightForWidth(width)
-        missing = len(self._card_order) - len(self._cards)
-        # room for the cards still to come, as tall as the ones that are there: the list keeps its height (and the
-        # scroll bar its place) while they are made, and nothing in view is painted again
-        room = (height + missing * height // max(1, len(self._cards)) if missing > 0 else 0)
-        if not room or self.cards_host.minimumHeight() < height:
-            self.cards_host.setMinimumHeight(room)
-        self.cards_host.resize(width, max(self.cards_host.height(), height, room))
-        self.cards_layout.setEnabled(True)
-        self.cards_layout.activate()
+        self._fit_cards()
         if self._cards_todo:
             self._cards_timer.start(0)
+
+    def _fit_cards(self, shrink=False):
+        """Lay the cards out in the list's new height (``shrink``: it may get lower, a new search)."""
+        width = self.cards_host.width()
+        height = self.cards_layout.totalHeightForWidth(width)
+        made = sum(1 for name in self._shown_names if name in self._cards)
+        missing = len(self._shown_names) - made
+        # room for the cards still to come, as tall as the ones that are there: the list keeps its height (and the
+        # scroll bar its place) while they are made, and nothing in view is painted again
+        room = (height + missing * height // max(1, made) if missing > 0 else 0)
+        if not room or shrink or self.cards_host.minimumHeight() < height:
+            self.cards_host.setMinimumHeight(room)
+        now = self.scroll.viewport().height() if shrink else self.cards_host.height()
+        self.cards_host.resize(width, max(now, height, room))
+        self.cards_layout.setEnabled(True)
+        self.cards_layout.activate()
 
     def _continue_cards(self):
         if not self._cards_todo or not self.isVisible():   # out of view: showEvent goes on
@@ -4969,15 +5102,20 @@ class ReferencesEditor(QWidget):
 
     def _sync_empty_label(self):
         """The line under the cards: why there are none, or how many are still to come."""
-        names = self._card_names or ()
-        missing = len(names) - len(self._cards)
-        if missing > 0:
-            self.empty_label.setText(f"Loading characters… ({len(self._cards)} of {len(names)})")
+        names, shown = self._card_names or (), self._shown_names
+        made = sum(1 for name in shown if name in self._cards)
+        missing = len(shown) - made
+        unmatched = bool(names) and not shown
+        self.clear_search_btn.setVisible(unmatched)
+        if unmatched:
+            self.empty_label.setText(core.no_character_match_text(self._search))
+        elif missing > 0:
+            self.empty_label.setText(f"Loading characters… ({made} of {len(shown)})")
         elif not names:
             self.empty_label.setText(
                 "No characters to show: pick a book and, with a glossary in use, widen the entry types or lower the "
                 "minimum letters." if self.output_dir else "Pick a book (its output folder) to see its characters.")
-        self.empty_label.setVisible(missing > 0 or not names)
+        self.empty_label.setVisible(missing > 0 or not shown)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -5164,8 +5302,8 @@ class ReferencesEditor(QWidget):
             self._row_host, self.window(), "Pick characters", f"{what}.", None, select_buttons=True,
             search="Search names…", kinds={}, groups={}, group_texts=PICK_GENDER_TEXTS,
             sorts=core.PICK_SORT_TEXTS, sort_tooltip=core.PICK_SORT_TOOLTIP, loading="Loading characters…",
-            note="Characters added with + Character are always included. Unticking a character keeps the profile and "
-                 "pictures it already has.")
+            note=f"Characters added with {core.ADD_CHARACTER_LABEL} are always included. Unticking a character keeps "
+                 "the profile and pictures it already has.")
         dialog.resize(640, 640)
         dialog.pick_counts = None
 
@@ -5227,13 +5365,21 @@ class ReferencesEditor(QWidget):
         return [path for path in files if path not in bad]
 
     def _add_character(self):
-        name = ' '.join(self.name_edit.text().split())
-        if not name or not self._need_book():
+        """**+ Add character…**: ask for the name and show its new card; a name that has a card goes to that card."""
+        if not self._need_book() or self._running:
             return
-        core.add_reference_names(self.refs, [name])
-        self.name_edit.clear()
-        self.save()
-        self._render()
+        typed, ok = QInputDialog.getText(self, core.ADD_CHARACTER_TITLE, "Character name:")
+        name = ' '.join(typed.split())
+        if not ok or not name:
+            return
+        name = core.glossary_name_map(self._entries).get(name, name)   # an original name or alias: its character
+        there = core.lookup_name(self._card_names or (), name)
+        if there is None:
+            core.add_reference_names(self.refs, [name])
+            self.save()
+            self._render()
+            self.clear_search()
+        self.go_to_card(there or name)
 
     def add_images(self, name):
         if not self._need_book() or self._running:
@@ -5294,6 +5440,38 @@ class ReferencesEditor(QWidget):
             return False
         return self._start([name], False, (core.REGENERATE_SHEET_STEP,), sheets={name: {rel: parent_rel}})
 
+    def create_picture_sheets(self, name, rels, anchor=None):
+        """**Create reference sheet…** from ``name``'s own pictures ``rels`` (a picture's menu, the viewer, after Replace
+        art): one question, the crop of each picture (for this request only), then one image request per picture as this
+        page's job; each sheet takes its picture's place. ``anchor``: the window asked from."""
+        refused = self._refusal()
+        if refused:
+            self.status.setText(refused)
+            return False
+        parent = anchor or self
+        paths = [os.path.join(core.interactive_dir(self.output_dir), rel) for rel in rels]
+        if not paths or not _ask(parent, core.PICTURE_SHEET_TITLE, core.picture_sheet_question(name, len(paths))):
+            return False
+        pictures = []
+        for number, (rel, path) in enumerate(zip(rels, paths), 1):
+            dialog = CropPictureDialog(path, None, parent.window(), sheet_of=name + (
+                f" ({number} of {len(paths)})" if len(paths) > 1 else ''))
+            try:
+                if dialog.exec() != QDialog.Accepted:   # Cancel: nothing is sent at all
+                    return False
+                pictures.append((rel, dialog.box()))
+            finally:
+                dialog.deleteLater()
+        from interactive_images_runner import create_picture_sheets
+
+        bridge, factory = self._bridge, self.client_factory
+
+        def prepare(config, output_dir, stop, log, batch):
+            return lambda: create_picture_sheets(
+                config, output_dir, name, pictures, stop_event=stop, log=log, client_factory=factory, batch=batch,
+                on_progress=lambda who, status: bridge.progress.emit(who, status))
+        return self._launch(prepare, 'picture_sheets')
+
     def undo_art(self, name):
         """**◀ Previous**: the character's art before its current version (nothing is dropped)."""
         if self._running:
@@ -5349,7 +5527,8 @@ class ReferencesEditor(QWidget):
     def replace_art(self, name, choice='own'):
         """Replace the pictures Glossarion drew for ``name`` with images of your own (``choice`` 'own'), pictures
         from the book's source file ('book') or pictures Interactive Images already made ('generated': the
-        Gallery's); they are never redrawn automatically. Then ask whether the profile should be rewritten from them."""
+        Gallery's); they are never redrawn automatically. Then ask whether to make reference sheets of them
+        (:meth:`create_picture_sheets`; No keeps the pictures as the art)."""
         if not self._need_book() or self._running:
             return False
         if choice == core.REPLACE_ART_BOOK:
@@ -5372,9 +5551,7 @@ class ReferencesEditor(QWidget):
         self.pictures.change(name, core.ART_STEP_REPLACE, replace)
         if not added:
             return False
-        if _ask(self, "Rewrite profile", "Rewrite the profile from this image?"):
-            self._drafts.pop(name, None)
-            self._start([name], True, ('profile',))
+        self.create_picture_sheets(name, added)
         return True
 
     def remove_image(self, name, rel, ask=True):
@@ -5704,7 +5881,12 @@ class ReferencesEditor(QWidget):
         if self.output_dir:   # the viewers and the gallery show the new pictures
             pictures_changed(self.owner, self.output_dir, source=self)
         # the main window's buttons and the stop reset: run_bridge(owner).characters_ended, sent right after this
-        if isinstance(result, Exception):
+        if kind == 'picture_sheets':
+            self.status.setText(core.picture_sheet_note(0, error=str(result)) if isinstance(result, Exception) else
+                                core.picture_sheet_note(result.images, result.failed, result.stopped,
+                                                        result.no_image_model or (result.errors or [''])[0],
+                                                        result.as_version))
+        elif isinstance(result, Exception):
             self.status.setText(f"Failed: {result}")
         else:
             self.status.setText(
@@ -6518,6 +6700,7 @@ class ImageViewerDialog(QDialog):
         self.next_version_btn = _button(core.NEXT_VERSION_LABEL, 'default', compact=True)
         self.delete_btn = _button("🗑 Delete", 'danger', "Delete this image and its figure in the chapter", compact=True)
         # a character picture (reference sheet or your own image)
+        self.create_sheet_btn = _button(core.PICTURE_SHEET_LABEL, 'accent', core.PICTURE_SHEET_TIP, compact=True)
         self.regenerate_btn = _button(f"🔄 {core.REGENERATE_SHEET_LABEL}", 'accent', compact=True)
         self.regenerate_from_btn = _button(core.REGENERATE_SHEET_FROM_LABEL, 'accent', compact=True)
         self.regenerate_from_menu = QMenu(self.regenerate_from_btn)
@@ -6543,8 +6726,8 @@ class ImageViewerDialog(QDialog):
         buttons.addWidget(self.version_btn)
         self.version_btn.setFocusPolicy(Qt.NoFocus)
         self.version_btn.clicked.connect(self.use_version)
-        self.sheet_buttons = (self.regenerate_btn, self.regenerate_from_btn, self.rename_btn, self.move_left_btn,
-                              self.move_right_btn, self.delete_sheet_btn)
+        self.sheet_buttons = (self.create_sheet_btn, self.regenerate_btn, self.regenerate_from_btn, self.rename_btn,
+                              self.move_left_btn, self.move_right_btn, self.delete_sheet_btn)
         for button in self.chapter_buttons + self.sheet_buttons:
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -6572,6 +6755,7 @@ class ImageViewerDialog(QDialog):
         self.chapter_btn.clicked.connect(lambda: gallery.go_to_chapter(self.image))
         self.fix_btn.clicked.connect(lambda: gallery.fix_image(self.image))
         self.delete_btn.clicked.connect(self._delete)
+        self.create_sheet_btn.clicked.connect(lambda: self.sheet_action('create_sheet'))
         self.regenerate_btn.clicked.connect(lambda: self.sheet_action('regenerate'))
         self.regenerate_from_menu.triggered.connect(
             lambda action: self.sheet_action('regenerate_from', action.data()))
@@ -6880,6 +7064,9 @@ class ImageViewerDialog(QDialog):
         state = pictures.state(self.image.character, self.image.file)
         busy = state['busy']
         noun = "sheet" if state['drawn'] else "image"
+        self.create_sheet_btn.setVisible(not state['drawn'])
+        self.create_sheet_btn.setEnabled(not busy)
+        self.create_sheet_btn.setToolTip(core.picture_sheet_tooltip(state))
         self.regenerate_btn.setVisible(state['drawn'])
         self.regenerate_from_btn.setVisible(state['drawn'])
         self.regenerate_btn.setEnabled(not busy)

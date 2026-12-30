@@ -152,7 +152,7 @@ def test_the_picture_menu_offers_the_sheet_actions(book, monkeypatch):
     menu.deleteLater()
     menu, actions = ixg.build_picture_menu(None, pictures.state('Mira', own))
     texts = [action.text() for action in menu.actions() if not action.isSeparator()]
-    assert texts == ['🔍 Open', '✏ Rename image…', '◀ Move left', 'Move right ▶', '🗑 Delete image…']
+    assert texts == ['🔍 Open', '📋 Create reference sheet…', '✏ Rename image…', '◀ Move left', 'Move right ▶', '🗑 Delete image…']
     assert not next(a for a in menu.actions() if a.text() == '◀ Move left').isEnabled()
     menu.deleteLater()
     # rename (asked) and move edit the version; delete (one question) is a new one
@@ -359,3 +359,148 @@ def test_long_plain_tooltips_wrap_in_the_interactive_images_windows():
     assert viewer.picture.text() == "The picture cannot be read"
     viewer.deleteLater()
     dialog.deleteLater()
+
+
+# ---------------------------------------------------------------------------------------------
+# Create reference sheet from a picture; entries that cannot be used
+# ---------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def questions(monkeypatch):
+    """Every question's (title, text), answered ``answer``; every crop step's (title, picture), answered by the next
+    of ``crops`` (None = the whole picture, 'cancel')."""
+    import interactive_images_gui as ixg
+
+    class Asked(list):
+        answer = True
+        crops = ()
+    found = Asked()
+    found.cropped = []
+    monkeypatch.setattr(ixg, '_ask', lambda _p, title, text: found.append((title, text)) or found.answer)
+
+    def run(dialog):
+        found.cropped.append(dialog.windowTitle())
+        assert core.PICTURE_SHEET_CROP_HINT in [label.text() for label in dialog.findChildren(ixg.QLabel)]
+        assert dialog.save_btn.text() == 'OK'
+        crop = found.crops[len(found.cropped) - 1] if found.crops else None
+        if crop == 'cancel':
+            dialog.cancel_btn.click()
+        else:
+            if crop:
+                dialog.selection.set_box(crop)
+            dialog.save_btn.click()
+        return dialog.result()
+    monkeypatch.setattr(ixg.CropPictureDialog, 'exec', run)
+    return found
+
+
+def _painted(editor, **kwargs):
+    from test_interactive_images_fix import Painter, _picture
+    painter = Painter(reply=_picture((9, 9, 9)), **kwargs)
+    editor.client_factory = painter.factory
+    return painter
+
+
+def test_a_reference_sheet_takes_the_place_of_your_picture_after_the_question_and_the_crop(book, questions):
+    import interactive_images_gui as ixg
+
+    owner, editor, _plan, rels, _tomas = _editor(book)
+    painter, own = _painted(editor), rels[0]
+    questions.answer = False
+    assert not ixg.run_picture_action(editor.pictures, 'Mira', own, 'create_sheet')
+    assert questions == [(core.PICTURE_SHEET_TITLE, core.picture_sheet_question('Mira'))] and not questions.cropped
+    questions.answer, questions.crops = True, ['cancel']
+    assert not ixg.run_picture_action(editor.pictures, 'Mira', own, 'create_sheet')
+    assert editor._running is None and not painter.sent                        # Cancel: nothing is sent
+    questions.crops = [None, None, (0.0, 0.0, 0.5, 1.0)]
+    assert ixg.run_picture_action(editor.pictures, 'Mira', own, 'create_sheet')
+    assert editor.generate_split.main.text().startswith('⏹') and not editor._cards['Mira'].art_btn.isEnabled()
+    _wait(editor)
+    assert questions.cropped[-1] == 'Crop the picture: Mira' and len(painter.sent) == 1
+    order = _order(book)
+    assert order[1:] == rels[1:] and order[0] != own and core.picture_name(editor.refs, order[0]) == 'Reference sheet'
+    assert order[0] not in editor.refs['generated']
+    assert editor.status.text() == core.picture_sheet_note(1) and editor._cards['Mira'].status.text() == 'done'
+    assert ixg.run_picture_action(editor.pictures, 'Mira', order[0], 'create_sheet')   # cropped this time
+    _wait(editor)
+    assert len(painter.sent) == 2 and painter.sent[0]['messages'] != painter.sent[1]['messages']
+    assert core.STYLE_REFERENCE_CROPS_KEY not in owner.config or not owner.config[core.STYLE_REFERENCE_CROPS_KEY]
+    editor.undo_art('Mira')
+    editor.undo_art('Mira')
+    assert _order(book) == rels
+
+
+def test_a_failed_reference_sheet_leaves_the_picture_and_says_why(book, questions):
+    _owner_, editor, _plan, rels, _tomas = _editor(book)
+    _painted(editor, error=RuntimeError('no picture today'))
+    assert editor.create_picture_sheets('Mira', [rels[0]])
+    _wait(editor)
+    assert _order(book) == rels and 'The picture is unchanged.' in editor.status.text()
+    assert 'profile(s)' not in editor.status.text()
+
+
+def test_replace_art_offers_a_sheet_of_each_added_picture(book, questions, monkeypatch, tmp_path):
+    _owner_, editor, _plan, _rels, _tomas = _editor(book)
+    painter = _painted(editor)
+    paths = []
+    for number in range(2):
+        path = tmp_path / f'mine_{number}.png'
+        path.write_bytes(_png((number * 90, 0, 60)))
+        paths.append(str(path))
+    monkeypatch.setattr(editor, '_pick_images', lambda: paths)
+    assert editor.replace_art('Hana')
+    assert questions == [(core.PICTURE_SHEET_TITLE, core.picture_sheet_question('Hana', 2))]
+    assert questions.cropped == ['Crop the picture: Hana (1 of 2)', 'Crop the picture: Hana (2 of 2)']
+    _wait(editor)
+    assert len(painter.sent) == 2
+    pictures = core.character_pictures(editor.refs, 'Hana')
+    assert [drawn for _rel, drawn in pictures] == [False, False]
+    assert all(core.picture_name(editor.refs, rel) == 'Reference sheet' for rel, _d in pictures)
+
+
+def test_the_viewer_offers_it_for_your_own_pictures_and_follows_the_sheet(book, questions):
+    _owner_, editor, _plan, rels, _tomas = _editor(book)
+    _painted(editor)
+    viewer = editor.open_picture('Mira', rels[1])                              # a drawn sheet: Regenerate sheet
+    assert viewer.create_sheet_btn.isHidden() and not viewer.regenerate_btn.isHidden()
+    viewer.step(-1)
+    assert viewer.image.file == rels[0] and not viewer.create_sheet_btn.isHidden()
+    assert viewer.regenerate_btn.isHidden() and viewer.create_sheet_btn.toolTip() == core.PICTURE_SHEET_TIP
+    assert not viewer.move_left_btn.isEnabled() and viewer.move_right_btn.isEnabled()
+    viewer.create_sheet_btn.click()
+    assert not viewer.create_sheet_btn.isEnabled()                             # a job runs
+    _wait(editor)
+    assert viewer.image.file == _order(book)[0] != rels[0] and viewer.create_sheet_btn.isEnabled()
+    viewer.close()
+
+
+def test_a_menu_entry_that_cannot_be_used_is_grey_and_not_highlighted(book):
+    import interactive_images_gui as ixg
+    from qt_widget_helpers import CONTEXT_MENU_STYLE
+
+    _owner_, editor, _plan, rels, _tomas = _editor(book)
+    state = editor.pictures.state('Mira', rels[0])
+    menu, actions = ixg.build_picture_menu(None, dict(state, busy=core.PICTURE_BUSY_NOTE))
+    create = next(action for action, what in actions.items() if what[0] == 'create_sheet')
+    assert not create.isEnabled() and create.toolTip() == core.PICTURE_BUSY_NOTE and menu.toolTipsVisible()
+    menu.deleteLater()
+
+    def looks(style):
+        menu, actions = ixg.build_picture_menu(None, state)
+        menu.setStyleSheet(style)
+        menu.resize(menu.sizeHint())
+        out = []
+        for wanted in ('left', 'right'):                                       # cannot / can be used
+            action = next(action for action, what in actions.items() if what[0] == wanted)
+            at = menu.actionGeometry(action)
+            shots = []
+            for active in (None, action):
+                menu.setActiveAction(active) if active is not None else None
+                image = menu.grab(at).toImage()
+                shots.append(image.pixelColor(image.width() - 6, 3).name())
+            out.append(shots)
+        menu.deleteLater()
+        return out
+    for style in (ixg.CARD_MENU_STYLE, CONTEXT_MENU_STYLE):
+        (off, off_active), (on, on_active) = looks(style)
+        assert off == off_active and on != on_active == '#17a2b8', style

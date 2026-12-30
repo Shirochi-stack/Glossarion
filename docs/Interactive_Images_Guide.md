@@ -126,7 +126,7 @@ The log shows `the text model` as the image source. To have it run by itself aft
 
 Reference images are pictures you give the image model so a character keeps the same face, hair and outfit in every chapter.
 
-- References are kept **per book**. Pick the book, then add pictures under each character name. The characters of the glossary translation uses are **listed automatically** (the path is shown above the list, and the list follows the file when it changes). A name that has pictures stays listed, marked *not in glossary*, if it leaves the glossary. **+ Character** adds a name by hand.
+- References are kept **per book**. Pick the book, then add pictures under each character name. The characters of the glossary translation uses are **listed automatically** (the path is shown above the list, and the list follows the file when it changes). A name that has pictures stays listed, marked *not in glossary*, if it leaves the glossary. **+ Add character…** adds a name by hand. **Search characters** (Ctrl+F) shows only the cards with the words you type in their name or original name.
 - You can also add **art-style references** (no character). They set the overall look.
 - Pictures you add are copied into the book's `Interactive_Images/references/` folder.
 - For each picture, the characters **in that scene** get the slots first, then style references fill what is left, up to **Max reference images**.
