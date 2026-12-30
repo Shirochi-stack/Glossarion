@@ -471,7 +471,7 @@ def test_send_flattens_messages_picks_the_model_and_deletes_the_chat(fake_app):
     ({"GEMINI_THINKING_LEVEL": "low"}, "low"),
     ({"GEMINI_THINKING_LEVEL": "minimal"}, "low"),  # the app has no minimal
     ({"ENABLE_GEMINI_THINKING": "0", "GEMINI_THINKING_LEVEL": "high"}, "low"),  # no off: its lightest level
-    ({"THINKING_BUDGET": "0", "GEMINI_THINKING_LEVEL": "high"}, "low"),
+    ({"THINKING_BUDGET": "0", "GEMINI_THINKING_LEVEL": "high"}, "high"),  # a budget is for Gemini 2.5
     ({"GEMINI_THINKING_LEVEL": "nonsense"}, "high"),
 ])
 def test_the_gemini_thinking_settings_pick_the_app_thinking_level(monkeypatch, fake_app, env, expected):

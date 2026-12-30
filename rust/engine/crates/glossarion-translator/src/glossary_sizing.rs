@@ -282,10 +282,10 @@ mod tests {
     #[test]
     fn thought_signature_models_include_gemini_4_and_unnumbered_ids() {
         for model in ["gemini-3-flash", "antigravity-gemini-3-flash", "gemini-4-argon", "vertex/gemini-4-neon",
-                      "gemini-helium", "gemini-exp-1206"] {
+                      "gemini-helium", "gemini-exp-1206", "gemini-flash-latest"] {
             assert!(is_thought_signature_model(model), "{model}");
         }
-        for model in ["gemini-2.5-pro", "gemini-pro", "gpt-4o"] {
+        for model in ["gemini-2.5-pro", "gpt-4o"] {
             assert!(!is_thought_signature_model(model), "{model}");
         }
     }

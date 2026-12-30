@@ -754,7 +754,8 @@ class AsyncAPIProcessor:
                             thinking_budget = int(env_budget)
                         except Exception:
                             thinking_budget = None
-                if thinking_budget is not None:
+                from gemini_policy import uses_gemini_thinking_level
+                if thinking_budget is not None and not uses_gemini_thinking_level(model):
                     thinking_cfg["budgetTokens"] = int(thinking_budget)
                 if thinking_cfg:
                     request["generateContentRequest"]["generationConfig"]["thinking"] = thinking_cfg

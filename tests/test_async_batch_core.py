@@ -664,6 +664,13 @@ REQUEST_GOLDENS = {
         GEMINI_REQUEST("0001_c1", "INSTRUCTIONS: SYS\n\nUSER: <p>하나</p>", 0.3, 4096),
         GEMINI_REQUEST("0002_c2", "INSTRUCTIONS: SYS\n\nUSER:   <p>둘</p>  \n\nASSISTANT: ", 0.5, 8192)]},
 }
+_LEVEL_MODEL = "gemini-3.1-flash-lite"      # takes a level; a budget (0 = off) is for Gemini 2.5 and earlier
+REQUEST_GOLDENS[(_LEVEL_MODEL, (("THINKING_BUDGET", "0"), ("GEMINI_THINKING_LEVEL", "high")))] = {"requests": [
+    GEMINI_REQUEST("0001_c1", "INSTRUCTIONS: SYS\n\nUSER: <p>하나</p>", 0.3, 4096, {"thinking": {"level": "high"}}),
+    GEMINI_REQUEST("0002_c2", "INSTRUCTIONS: SYS\n\nUSER:   <p>둘</p>  \n\nASSISTANT: ", 0.5, 8192,
+                   {"thinking": {"level": "high"}})]}
+for _req in REQUEST_GOLDENS[(_LEVEL_MODEL, (("THINKING_BUDGET", "0"), ("GEMINI_THINKING_LEVEL", "high")))]["requests"]:
+    _req["generateContentRequest"]["model"] = "models/" + _LEVEL_MODEL
 for _req in REQUEST_GOLDENS[("gemini-2.5-flash", (("THINKING_BUDGET", "2048"), ("GEMINI_THINKING_LEVEL", "high"),
                                                   ("DISABLE_GEMINI_SAFETY", "true")))]["requests"]:
     _req["generateContentRequest"]["safetySettings"] = SAFETY

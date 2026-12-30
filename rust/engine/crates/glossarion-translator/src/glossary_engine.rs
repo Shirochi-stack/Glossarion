@@ -1046,7 +1046,7 @@ where
     {
         (None, None)
     } else {
-        resolve_thinking_params(config, &g_provider_id)
+        resolve_thinking_params(config, &g_provider_id, &g_model_id)
     };
     let rotators = build_context_rotators(
         config,
@@ -2932,7 +2932,7 @@ pub async fn run_glossary_refinement(
     {
         (None, None)
     } else {
-        resolve_thinking_params(config, &refine_provider_id)
+        resolve_thinking_params(config, &refine_provider_id, &model_spec)
     };
 
     let active_entries_str = active_type_names.join(", ");

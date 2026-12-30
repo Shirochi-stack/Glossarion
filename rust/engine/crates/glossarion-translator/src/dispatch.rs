@@ -347,7 +347,7 @@ fn text_only_context(context: KeyContext) -> bool {
 
 /// The thinking settings of a picture request on a sign-in chat route.
 pub(crate) fn chat_route_thinking(cfg: &ConfigStore, adapter: &AdapterKind) -> (Option<String>, Option<u32>) {
-    resolve_thinking_params(cfg, if *adapter == AdapterKind::AuthGpt { "authgpt" } else { "authgem" })
+    resolve_thinking_params(cfg, if *adapter == AdapterKind::AuthGpt { "authgpt" } else { "authgem" }, "")
 }
 
 /// PySide6's media interception: in the Image / Video output mode (or with an image / video
@@ -917,10 +917,12 @@ pub fn apply_http_only(req: &mut CompletionRequest, route: HttpOnlyRoute) {
 
 /// Resolve provider-appropriate `(reasoning_effort, thinking_budget)` from `ConfigStore`,
 /// honoring `taxonomy.json` UI defaults when a key has not yet been written to SQLite,
-/// while treating explicit `"off"` / `"none"` values as intentionally disabled.
+/// while treating explicit `"off"` / `"none"` values as intentionally disabled. `model` is the one
+/// the request goes to: only Gemini 2 and 2.5 read the Gemini thinking budget.
 pub fn resolve_thinking_params(
     cfg: &ConfigStore,
     provider_id: &str,
+    model: &str,
 ) -> (Option<String>, Option<u32>) {
     let cfg_effort_or = |k: &str, default_val: &str| -> Option<String> {
         let raw = cfg.get_str(k).unwrap_or_else(|| default_val.to_string());
@@ -973,9 +975,11 @@ pub fn resolve_thinking_params(
             }
         }
         "gemini" | "authgem" => {
-            // a thinking budget of 0 turns thinking off too
+            // a thinking budget of 0 turns thinking off too, for a model that uses a budget
+            // (the Gemini app's models all use levels)
+            let by_level = provider_id == "authgem" || glossarion_providers::long_decode::uses_thinking_level(model);
             let budget = cfg.get("thinking_budget").ok().flatten();
-            let budget_off = budget.is_some_and(|v| v.as_i64() == Some(0) || v.as_str().map(str::trim) == Some("0"));
+            let budget_off = !by_level && budget.is_some_and(|v| v.as_i64() == Some(0) || v.as_str().map(str::trim) == Some("0"));
             if cfg.get_bool_any(&["enable_gemini_thinking"], true) && !budget_off {
                 (
                     cfg_effort_or("thinking_level", "high"),
@@ -1086,7 +1090,7 @@ fn apply_thinking(
             if crate::request_settings::lightweight_context(cfg, stage, tag).is_some() {
                 crate::request_settings::lightweight_thinking(cfg, thinking_provider, &req.model)
             } else {
-                resolve_thinking_params(cfg, thinking_provider)
+                resolve_thinking_params(cfg, thinking_provider, &req.model)
             };
         req.reasoning_effort = resolved_eff;
         req.thinking_budget = resolved_bud;
@@ -3439,23 +3443,47 @@ mod tests {
     /// level, and the log said "thinking disabled".
     #[tokio::test]
     async fn thinking_off_is_sent_to_the_gemini_api() {
-        for off in [("enable_gemini_thinking", json!(false)), ("thinking_budget", json!(0))] {
-            let keys = THINKING_OFF.iter().map(|(model, ..)| json!({"model": model})).collect();
-            let (got, lines) = rotate_with(keys, &[off]).await;
-            for (i, (model, level, budget)) in THINKING_OFF.iter().enumerate() {
-                let (sent_model, _, thinking) = &got[i];
-                assert_eq!(sent_model, model);
-                assert_eq!(thinking["thinkingLevel"].as_str(), *level, "{model}");
-                assert_eq!(thinking["thinkingBudget"].as_i64(), *budget, "{model}");
-                let label = match (level, budget) {
-                    (Some(level), _) => format!("(reasoning={}, raised from off ·", level.to_lowercase()),
-                    (None, Some(0)) => "(thinking disabled ·".into(),
-                    (None, budget) => format!("(thinking budget={} ·", budget.unwrap()),
-                };
-                let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
-                assert!(line.contains(&label), "{line}");
-            }
+        let keys = THINKING_OFF.iter().map(|(model, ..)| json!({"model": model})).collect();
+        let (got, lines) = rotate_with(keys, &[("enable_gemini_thinking", json!(false))]).await;
+        for (i, (model, level, budget)) in THINKING_OFF.iter().enumerate() {
+            let (sent_model, _, thinking) = &got[i];
+            assert_eq!(sent_model, model);
+            assert_eq!(thinking["thinkingLevel"].as_str(), *level, "{model}");
+            assert_eq!(thinking["thinkingBudget"].as_i64(), *budget, "{model}");
+            let label = match (level, budget) {
+                (Some(level), _) => format!("(reasoning={}, raised from off ·", level.to_lowercase()),
+                (None, Some(0)) => "(thinking disabled ·".into(),
+                (None, budget) => format!("(thinking budget={} ·", budget.unwrap()),
+            };
+            let line = lines.iter().find(|l| l.contains(&format!("multi:K{}", i + 1))).unwrap();
+            assert!(line.contains(&label), "{line}");
         }
+    }
+
+    /// A thinking budget of 0 (thinking on, level high) was read as thinking off for Gemini 3 and
+    /// later too: Gemini 3.1 Flash-Lite got `minimal`. Only the models that use a budget read it.
+    #[tokio::test]
+    async fn a_budget_of_0_only_turns_thinking_off_for_the_models_that_use_a_budget() {
+        let expected = [
+            ("gemini-3.1-flash-lite", Some("HIGH"), None),
+            ("gemini-3-flash-preview", Some("HIGH"), None),
+            ("gemini-4-neon", Some("HIGH"), None),
+            ("gemini-helium", Some("HIGH"), None),
+            // no version number: a level
+            ("gemini-flash-latest", Some("HIGH"), None),
+            ("gemini-2.5-flash", None, Some(0)),
+            ("gemini-2.5-pro", None, Some(128)),
+        ];
+        let keys = expected.iter().map(|(model, ..)| json!({"model": model})).collect();
+        let settings = [("thinking_level", json!("high")), ("thinking_budget", json!(0))];
+        let (got, lines) = rotate_with(keys, &settings).await;
+        for (i, (model, level, budget)) in expected.iter().enumerate() {
+            let (sent_model, _, thinking) = &got[i];
+            assert_eq!(sent_model, model);
+            assert_eq!(thinking["thinkingLevel"].as_str(), *level, "{model}");
+            assert_eq!(thinking["thinkingBudget"].as_i64(), *budget, "{model}");
+        }
+        assert!(lines.iter().all(|l| !l.contains("raised from off")), "{lines:?}");
     }
 
     /// The same settings on vertex/ and authgem-vertex/ (nothing is sent: Vertex has no test address).
@@ -3656,23 +3684,23 @@ mod tests {
 
         // Fresh DB (no user edits yet) MUST match taxonomy.json defaults!
         assert_eq!(
-            resolve_thinking_params(&cfg, "gemini"),
+            resolve_thinking_params(&cfg, "gemini", ""),
             (Some("high".into()), None)
         );
         assert_eq!(
-            resolve_thinking_params(&cfg, "authnd"),
+            resolve_thinking_params(&cfg, "authnd", ""),
             (Some("medium".into()), None)
         );
         assert_eq!(
-            resolve_thinking_params(&cfg, "openai"),
+            resolve_thinking_params(&cfg, "openai", ""),
             (Some("medium".into()), None)
         );
         assert_eq!(
-            resolve_thinking_params(&cfg, "deepseek"),
+            resolve_thinking_params(&cfg, "deepseek", ""),
             (Some("high".into()), None)
         );
         // Anthropic thinking defaults to off
-        assert_eq!(resolve_thinking_params(&cfg, "anthropic"), (None, None));
+        assert_eq!(resolve_thinking_params(&cfg, "anthropic", ""), (None, None));
 
         // Explicit "none" / "off" MUST disable instead of falling back to default
         let mut updates = Map::new();
@@ -3681,11 +3709,11 @@ mod tests {
         updates.insert("enable_anthropic_thinking".into(), json!(true));
         cfg.patch(&updates).unwrap();
 
-        assert_eq!(resolve_thinking_params(&cfg, "authnd"), (None, None));
-        assert_eq!(resolve_thinking_params(&cfg, "gemini"), (None, None));
-        assert_eq!(resolve_thinking_params(&cfg, "authgem"), (None, None));
+        assert_eq!(resolve_thinking_params(&cfg, "authnd", ""), (None, None));
+        assert_eq!(resolve_thinking_params(&cfg, "gemini", ""), (None, None));
+        assert_eq!(resolve_thinking_params(&cfg, "authgem", ""), (None, None));
         assert_eq!(
-            resolve_thinking_params(&cfg, "anthropic"),
+            resolve_thinking_params(&cfg, "anthropic", ""),
             (Some("medium".into()), Some(10_000))
         );
     }
@@ -3713,7 +3741,7 @@ mod tests {
         let cfg = ConfigStore::new(db);
 
         assert_eq!(
-            resolve_thinking_params(&cfg, "authgem"),
+            resolve_thinking_params(&cfg, "authgem", ""),
             (Some("high".into()), None)
         );
         assert!(is_retryable_error(

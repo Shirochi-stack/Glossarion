@@ -17,9 +17,10 @@ import grpc_gemini_client as grpc_client
     ("gemini-2.5-pro", False), ("gemma-4", False), ("notgemini-4-pro", False),
     # named by a word instead of a number (owner 2026-12-19: handled like Gemini 3+)
     ("gemini-helium", True), ("models/gemini-helium-preview", True), ("vertex/gemini-helium@001", True),
-    # the older unnumbered names are not a new generation
-    ("gemini-pro", False), ("gemini-pro-vision", False), ("gemini-flash-latest", False),
-    ("gemini-exp-1206", False), ("gemini-embedding-001", False),
+    # only Gemini 2 and 2.5 use a budget: every other unnumbered name uses levels too (owner 2026-12-30)
+    ("gemini-pro", True), ("gemini-flash-latest", True), ("gemini-flash-lite-latest", True),
+    ("google/gemini-pro-latest", True), ("gemini-exp-1206", True), ("gemini-embedding-001", False),
+    ("gemini-2.0-flash", False), ("gemini-live-2.5-flash", False),
 ])
 def test_generation_detection(model, expected):
     assert uses_gemini_thinking_level(model) is expected

@@ -1355,7 +1355,7 @@ def _build_gemini_request_body(
         # tags the actual output text as thought=True parts, which causes
         # translated content to display under "🧠 Thinking..." instead of
         # as normal text output.
-        _is_minimal = thinking_level == "minimal" or gemini_thinking_is_off()
+        _is_minimal = thinking_level == "minimal" or gemini_thinking_is_off(model_lower)
         if stream_thinking and not _is_minimal:
             thinking_config["includeThoughts"] = True
 
@@ -2278,8 +2278,9 @@ def _delete_web_chat(page: _WebPage, chat_id: str) -> None:
 def web_thinking_level() -> str:
     """The Gemini app thinking level for the Gemini thinking settings (the other Gemini routes' settings):
     GEMINI_THINKING_LEVEL minimal / low -> low, medium -> medium, high -> high; thinking off
-    (ENABLE_GEMINI_THINKING 0, or THINKING_BUDGET 0) -> low, the app's lightest level."""
-    if os.getenv("ENABLE_GEMINI_THINKING", "1") != "1" or os.getenv("THINKING_BUDGET", "-1").strip() == "0":
+    (ENABLE_GEMINI_THINKING 0) -> low, the app's lightest level. The app's models use levels, so THINKING_BUDGET
+    (Gemini 2.5 and earlier) is not read."""
+    if os.getenv("ENABLE_GEMINI_THINKING", "1") != "1":
         return "low"
     level = os.getenv("GEMINI_THINKING_LEVEL", "high").strip().lower()
     if level == "minimal":
