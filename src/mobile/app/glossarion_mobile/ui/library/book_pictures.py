@@ -8,7 +8,7 @@ hands over its own ``refs`` and save (its cards then show the change); the Book 
 
 * the menu: 🔍 Open · 🔄 Regenerate sheet · Regenerate sheet from… (a choice of the character's other drawn sheets,
   never one that would make a loop, never for the first sheet) · ✏ Rename sheet… / Rename image… · ◀ Move left ·
-  Move right ▶ · 🗑 Delete sheet… (one question; ◀ Previous brings it back);
+  Move right ▶ · 💾 Save image… · 🗑 Delete sheet… (one question; ◀ Previous brings it back);
 * the art versions per character: ◀ Previous / Next ▶ (``core.undo_art`` / ``core.redo_art``) and
   ✔ Use this version (``core.switch_art_version``).
 """
@@ -23,13 +23,14 @@ from typing import Any, Awaitable, Callable, Optional, Sequence, Union
 import flet as ft
 
 from glossarion_mobile.ui.library import thumbs
+from glossarion_mobile.ui.library.media_export import SAVE_IMAGE_LABEL, save_image
 
 __all__ = ["BookPictures", "PICTURE_ACTIONS", "interactive_job_running", "picture_menu_items"]
 
 log = logging.getLogger("glossarion.library.pictures")
 
 #: the menu's actions (``BookPictures.run_action``'s ``what``)
-PICTURE_ACTIONS = ("open", "regenerate", "regenerate_from", "rename", "left", "right", "delete")
+PICTURE_ACTIONS = ("open", "regenerate", "regenerate_from", "rename", "left", "right", "save", "delete")
 KIND = "interactive_images"
 
 
@@ -287,6 +288,8 @@ class BookPictures:
             return await self.rename(name, rel, argument)
         if what in ("left", "right"):
             return await self.move(name, rel, -1 if what == "left" else 1)
+        if what == "save":
+            return await save_image(self.ctx, os.path.join(_core().interactive_dir(self.folder), rel))
         if what == "delete":
             return await self.delete([(name, rel)])
         return None
@@ -318,5 +321,6 @@ def picture_menu_items(state: dict, act: Callable[[str], Any], *, key: str, open
     items.append(item(f"◀ {core.MOVE_LEFT_LABEL}", "left", enabled=state["can_left"] and not busy))
     items.append(item(f"{core.MOVE_RIGHT_LABEL} ▶", "right", enabled=state["can_right"] and not busy))
     items.append(ft.PopupMenuItem())
+    items.append(item(SAVE_IMAGE_LABEL, "save"))
     items.append(item(f"🗑 Delete {noun}…", "delete", enabled=not busy, tip=busy or core.DELETE_PICTURE_TIP))
     return items

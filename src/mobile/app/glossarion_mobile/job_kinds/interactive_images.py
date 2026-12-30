@@ -22,7 +22,9 @@ back to the image model with the prompt as written and replaced (``interactive_i
 ``redraw_images`` (``{"files": [...], "prompt": str | None}``: the Gallery's Fix selected / Regenerate selected) several
 pictures are redrawn at the same time (``interactive_images_runner.redraw_images``; None = regenerate). With
 ``expand_style_reference`` (Characters › Expand Art style reference) one new picture is drawn in the selected art style
-and becomes the art style reference in the app's settings (``interactive_images_runner.expand_style_reference``).
+and joins the Expanded references in the app's settings (``interactive_images_runner.expand_style_reference``). With
+``create_reference_sheet`` (a picture's path: Characters › Create Reference sheet) a reference sheet of the character in
+it is drawn and joins them too (``interactive_images_runner.create_reference_sheet``).
 """
 
 from __future__ import annotations
@@ -96,6 +98,9 @@ def run(ctx: Any) -> dict:
                                   several.get("prompt"))
     if ctx.params.get("expand_style_reference"):
         return _run_expand_style(ctx, core, runner, owner, config, folder)
+    picture = ctx.params.get("create_reference_sheet")
+    if picture:
+        return _run_expand_style(ctx, core, runner, owner, config, folder, str(picture))
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
     if ctx.params.get("tts_only"):
@@ -223,21 +228,26 @@ def _run_redraw_images(ctx: Any, core: Any, runner: Any, owner: Any, config: Any
     return {"ok": True, "outputs": []}
 
 
-def _run_expand_style(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str) -> dict:
-    """The new picture is stored as the art style here, not by the screen, which may be closed by then."""
-    ctx.phase("Expanding the art style reference")
-    result = runner.expand_style_reference(config, folder, stop_event=_CtxStop(ctx), log=ctx.log,
-                                           batch=runner.batch_settings_from_owner(owner))
+def _run_expand_style(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str,
+                      picture: str = "") -> dict:
+    """Expand Art style reference, or Create Reference sheet of ``picture``. The new picture joins the Expanded
+    references here, not in the screen, which may be closed by then."""
+    ctx.phase("Creating the reference sheet" if picture else "Expanding the art style reference")
+    options = {"stop_event": _CtxStop(ctx), "log": ctx.log, "batch": runner.batch_settings_from_owner(owner)}
+    result = (runner.create_reference_sheet(config, folder, picture, **options) if picture
+              else runner.expand_style_reference(config, folder, **options))
     store = getattr(getattr(ctx, "service", None), "config_store", None)
     if result.ok and store is not None:
-        values: dict = {}
-        core.set_expanded_style_reference(values, result.path)
-        store.set_many(values)
+        # the gallery as it is saved now: the settings may have changed while the picture was drawn
+        values = {key: store.get(key) for key in (core.STYLE_REFERENCE_EXPANDED_KEY,
+                                                  core.STYLE_REFERENCE_EXPANDED_PATH_KEY, core.STYLE_REFERENCE_KEY)}
+        (core.add_reference_sheet if picture else core.set_expanded_style_reference)(values, result.path)
+        store.set_many({key: value for key, value in values.items() if value is not None})
         store.flush()
-    ctx.set_result(expand_style_reference={"path": result.path if result.ok else "", "stopped": result.stopped,
-                                           "error": result.error})
+    ctx.set_result(**{"create_reference_sheet" if picture else "expand_style_reference": {
+        "path": result.path if result.ok else "", "stopped": result.stopped, "error": result.error}})
     if result.ok:
-        ctx.phase("Art style reference expanded")
+        ctx.phase("Reference sheet created" if picture else "Art style reference expanded")
         return {"ok": True, "outputs": []}
     if result.stopped or ctx.stop_requested():
         return {"ok": None, "outputs": []}

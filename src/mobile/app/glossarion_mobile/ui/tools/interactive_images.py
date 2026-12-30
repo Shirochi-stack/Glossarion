@@ -30,7 +30,8 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Add additional art (the planned sheets
   not drawn yet, shown once there is drawn art), ◀ Previous / Next ▶ (every art change one step), Replace art
   (your image instead of the drawn one, then "Rewrite the profile?"), Add own image, 🗑 Delete; below,
-  the art-style images.
+  the Art style reference with 📋 Create Reference sheet, ✨ Expand Art style reference and 🖼 Expanded references…
+  (``ui.library.expanded_references``), and the book's art-style images.
   Picked images are copied into
   ``Interactive_Images/references/``.
 * **Styles**: the 23 built-in CSS presets and the user's own: Duplicate · ✨ New from prompt (an
@@ -60,7 +61,7 @@ from glossarion_mobile.ui.components.loader import HalgakosLoader
 from glossarion_mobile.ui.components.switch_row import switch_row
 from glossarion_mobile.ui.library import thumbs
 from glossarion_mobile.ui.library.images_gallery import small_style
-from glossarion_mobile.ui.responsive import is_wide
+from glossarion_mobile.ui.responsive import SizeClass, is_wide
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
@@ -126,7 +127,7 @@ TTS_KEY = "interactive_images_tts"
 TTS_KEYS_ROUTE = ("settings.keys.pool", {"pool": "tts"})
 #: Generate references…: the choice -> the runner's steps
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
-CHARACTER_THUMB = 192
+CHARACTER_THUMB = 256
 THUMB_PX = 72
 #: an open card's picture strip: the thumbnail and its ⋯ menu below it
 STRIP_HEIGHT = THUMB_PX + 34
@@ -135,7 +136,8 @@ CARD_STEP_S, FIRST_CARDS = 0.012, 6
 CARD_THUMB_BATCH = 24
 LOADING_CHARACTERS = "Loading characters…"
 DELETE_CHARACTER_TIP = "Remove this character's reference images and profile"
-FOLDED_PICTURE = (48, 64)   # a folded character card's picture box (width, height)
+#: a folded character card's picture box (width, height): a 16:9 reference sheet fills it
+FOLDED_PICTURE = (114, 64)
 #: a card's profile box is saved this long after the typing stops (desktop PROFILE_AUTOSAVE_MS = 800)
 PROFILE_AUTOSAVE_S = 0.8
 PROFILE_BOX_TOOLTIP = ("Saved as your own a moment after you stop typing (the model will not overwrite it unless you "
@@ -725,11 +727,11 @@ class _CharacterCard:
         self.entry_text, self.entry_more = screen._entry_controls(n, "")
         priority = ft.Row([self.priority_label, self.priority, self.priority_value], spacing=0, tight=True,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
-        top = ft.Row([ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
-                      self.kind, self.not_visible, self.not_visible_comment, self.ask_again_button, priority,
-                      self.narrator],
-                     wrap=True, spacing=tokens.SPACING["sm"], run_spacing=0,
-                     vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        self.facts = [ft.Text(n, weight=ft.FontWeight.W_600), self.gender, self.note, self.status, self.state,
+                      self.kind, self.not_visible, self.not_visible_comment, self.ask_again_button]
+        self.choices = [priority, self.narrator]
+        self.top, self.choices_row = (ft.Row([], wrap=True, spacing=tokens.SPACING["sm"], run_spacing=0,
+                                             vertical_alignment=ft.CrossAxisAlignment.CENTER) for _row in range(2))
         # the art versions stay together on one line; the whole row has the card's full width
         self.versions_row = ft.Row([self.undo_art_button, self.version_text, self.redo_art_button,
                                     self.versions_button], spacing=0, run_spacing=0, wrap=True, tight=True,
@@ -741,15 +743,23 @@ class _CharacterCard:
         self.row = ft.Container(
             content=ft.Row([
                 self.select, self.chevron, self.face,
-                ft.Column([top, ft.Row([self.entry_text, self.entry_more], wrap=True, spacing=tokens.SPACING["xs"],
+                ft.Column([self.top, ft.Row([self.entry_text, self.entry_more], wrap=True, spacing=tokens.SPACING["xs"],
                                        run_spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                           spacing=tokens.SPACING["xxs"], tight=True, expand=True),
             ], spacing=tokens.SPACING["sm"], vertical_alignment=ft.CrossAxisAlignment.START),
             on_click=lambda e: self.set_open(not self.open), key=f"ix-ref-row-{n}")
-        self.column = ft.Column([self.row, self.actions], spacing=tokens.SPACING["xs"], tight=True)
+        self.column = ft.Column([self.row, self.choices_row, self.actions], spacing=tokens.SPACING["xs"], tight=True)
         self.control = IsolatedContainer(
             content=self.column, padding=ft.Padding.symmetric(horizontal=10, vertical=6),
             bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{n}")
+        self.arrange(surface.size_class(getattr(ctx, "page", None)) is SizeClass.PHONE)
+
+    def arrange(self, phone: bool) -> None:
+        """Priority and Narrator stand after the name; on a phone, under the picture on a line of their own (beside
+        the 16:9 picture there is no room for them)."""
+        self.top.controls = [*self.facts] if phone else [*self.facts, *self.choices]
+        self.choices_row.controls = [*self.choices] if phone else []
+        self.choices_row.visible = phone
 
     # ---- the folded row -----------------------------------------------------------------------------
 
@@ -884,7 +894,7 @@ class _CharacterCard:
             width, height = FOLDED_PICTURE
             small = ft.TextThemeStyle.LABEL_SMALL
             if kind == "ok":
-                self.face.content = ft.Image(src=data, width=width, height=height, fit=ft.BoxFit.COVER,
+                self.face.content = ft.Image(src=data, width=width, height=height, fit=ft.BoxFit.CONTAIN,
                                              border_radius=tokens.RADII["chip"])
             else:
                 self.face.content = ft.Text({"none": "No art", "loading": "…", "missing": "missing"}[kind],
@@ -1177,8 +1187,8 @@ class InteractiveImagesScreen(Screen):
             if isinstance(params.get("references"), dict):
                 self.refs_job = snap.id
                 self.working = set(params["references"].get("names") or ())
-            elif params.get("expand_style_reference"):
-                self._show_expanding(snap.id)
+            elif params.get("expand_style_reference") or params.get("create_reference_sheet"):
+                self._show_expanding(snap.id, sheet=bool(params.get("create_reference_sheet")))
         out = self.match.get("out") if self.match is not None else None
         if out:
             self.ctx.spawn(self.preselect_book(out))
@@ -2196,23 +2206,36 @@ class InteractiveImagesScreen(Screen):
                                             alignment=ft.Alignment.CENTER, key="ix-style-ref-thumb",
                                             # a tap: the picture at full size in the app's own viewer
                                             on_click=lambda e: self.open_style_reference())
-        # ✨ Expand Art style reference: ⏹ Stop while its own job runs; the note under it says how it goes
+        # the pictures that take turns as Expanded reference: their gallery, and how many there are
+        self.expanded_button = ft.FilledTonalButton(content=core.EXPANDED_GALLERY_LABEL, key="ix-style-expanded",
+                                                    tooltip=core.EXPANDED_GALLERY_HINT,
+                                                    on_click=lambda e: self.open_expanded())
+        self.expanded_count = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                                      key="ix-style-expanded-count")
+        self.expanded_gallery: Any = None
+        # 📋 Create Reference sheet and ✨ Expand Art style reference: ⏹ Stop while their own job runs; the note under
+        # them says how it goes
         self.expand_job: Optional[str] = None
+        self.expand_sheet = False   # that job is Create Reference sheet
+        self.sheet_button = ft.FilledTonalButton(content=core.CREATE_SHEET_LABEL, key="ix-style-sheet",
+                                                 on_click=lambda e: self.ctx.spawn(self.create_reference_sheet()))
         self.expand_button = ft.FilledTonalButton(content=core.EXPAND_STYLE_LABEL, key="ix-style-expand",
                                                   on_click=lambda e: self.ctx.spawn(self.expand_style_reference()))
         self.expand_text = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, expand=True, key="ix-style-expand-note")
         self.expand_ring = ft.ProgressRing(width=16, height=16, stroke_width=2)
-        self.expand_note = ft.Row([self.expand_ring, self.expand_text], spacing=8, visible=False)
+        self.expand_link = ft.TextButton(content="Open the gallery", key="ix-style-expand-link", style=small_style(),
+                                         visible=False, on_click=lambda e: self.open_expanded())
+        self.expand_note = ft.Row([self.expand_ring, self.expand_text, self.expand_link], spacing=8, visible=False)
         #: the chosen picture as last read: ``{"value", "path", "box", "file", "data"}`` (``file``: the cropped copy)
         self.style_ref_read: dict = {}
         self.style_ref_lock = asyncio.Lock()
         self._render_style_reference()
         self.characters_bottom = [
             card("Art style", [
-                ft.Row([self.style_ref_dropdown, self.style_ref_pick, self.style_ref_crop], wrap=True, spacing=8,
-                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Row([self.style_ref_dropdown, self.style_ref_pick, self.expanded_button, self.expanded_count,
+                        self.style_ref_crop], wrap=True, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 self.style_ref_thumb,
-                ft.Row([self.expand_button], wrap=True),
+                ft.Row([self.sheet_button, self.expand_button], wrap=True, spacing=8),
                 self.expand_note,
                 hint_text(core.STYLE_REFERENCE_HINT, key="ix-style-ref-hint"),
                 ft.Text("This book's art-style images", theme_style=ft.TextThemeStyle.LABEL_MEDIUM),
@@ -2278,6 +2301,9 @@ class InteractiveImagesScreen(Screen):
 
     def apply_size_class(self, size_class: Any) -> None:
         """Two columns on wide windows, one list below (the cards and what is typed in them are kept)."""
+        for card in self.cards.values():
+            card.arrange(size_class is SizeClass.PHONE)
+            self.ctx.push(card.control)
         wide = is_wide(size_class)
         if getattr(self, "characters_layout", None) is None or wide == self.characters_wide:
             return
@@ -3269,14 +3295,14 @@ class InteractiveImagesScreen(Screen):
         return core.find_book_glossary(self.folder, core.glossary_resolver(self.ctx.config_snapshot())) \
             if self.folder else None
 
-    async def pick_image_paths(self) -> list:
+    async def pick_image_paths(self, title: str = "Select reference images", multiple: bool = True) -> list:
         files = self.ctx.files
         if files is None:
             self.ctx.say("Picking files is not available in this session")
             return []
         try:
             picked = await files.pick_files(target="inbox", allowed_extensions=IMAGE_EXTENSIONS,
-                                            dialog_title="Select reference images")
+                                            allow_multiple=multiple, dialog_title=title)
         except Exception as exc:
             self.ctx.say(f"Could not pick the file: {exc}")
             return []
@@ -3395,7 +3421,10 @@ class InteractiveImagesScreen(Screen):
 
     def _style_reference_path(self) -> Optional[str]:
         core = _core()
-        values = core.settings_values(self.ctx.config_snapshot())
+        config = self.ctx.config_snapshot()
+        values = core.settings_values(config)
+        if values[core.STYLE_REFERENCE_KEY] == core.STYLE_REFERENCE_EXPANDED:   # the first in rotation
+            return next(iter(core.expanded_rotation(config)), None) or values[core.STYLE_REFERENCE_EXPANDED_PATH_KEY]
         return core.style_reference_choice_path(values[core.STYLE_REFERENCE_KEY], values[core.STYLE_REFERENCE_PATH_KEY],
                                                 self.folder or None, self.refs,   # Book's own image: this book's cover
                                                 values[core.STYLE_REFERENCE_EXPANDED_PATH_KEY])
@@ -3425,6 +3454,8 @@ class InteractiveImagesScreen(Screen):
         self.style_ref_pick.content = "Choose picture…" if generated else "Choose image…"
         self.style_ref_pick.tooltip = ("Pick which of the pictures Interactive Images made for this book is the art "
                                        "style (the first one until you pick)" if generated else None)
+        self.expanded_button.visible = self.expanded_count.visible = bool(core.expanded_references(config))
+        self.expanded_count.value = core.expanded_references_count(config)
         self.style_ref_thumb.visible = value != core.STYLE_REFERENCE_NONE
         data = read.get("data")
         self.style_ref_crop.visible = value != core.STYLE_REFERENCE_NONE and bool(data)
@@ -3443,10 +3474,75 @@ class InteractiveImagesScreen(Screen):
                               color=ft.Colors.ERROR if missing else ft.Colors.ON_SURFACE_VARIANT)
         self.style_ref_thumb.content = content
         self.style_ref_thumb.tooltip = path or None
-        self.ctx.push(self.style_ref_dropdown, self.style_ref_pick, self.style_ref_crop, self.style_ref_thumb)
+        self.ctx.push(self.style_ref_dropdown, self.style_ref_pick, self.expanded_button, self.expanded_count,
+                      self.style_ref_crop, self.style_ref_thumb)
         self._render_expand()
 
-    # ---- Expand Art style reference ---------------------------------------------------------------------
+    # ---- the Expanded references gallery ------------------------------------------------------------------
+
+    def change_expanded(self, edit: Callable[[dict], Any]) -> Any:
+        """Run ``edit(config)`` (one of the core's gallery changes) and save the settings it changed."""
+        core = _core()
+        config = self.ctx.config_snapshot()
+        before = core.expanded_reference_values(config)
+        result = edit(config)
+        for key, value in core.expanded_reference_values(config).items():
+            if value != before[key]:
+                self.ctx.set_cfg(key, value)
+        self.ctx.spawn(self.load_style_thumb())
+        return result
+
+    def open_expanded(self) -> Any:
+        """**🖼 Expanded references…**: the gallery of the pictures that take turns."""
+        from glossarion_mobile.ui.library.expanded_references import ExpandedReferences
+
+        core = _core()
+
+        def crop(path: str, done: Callable[[], Any]) -> Any:
+            crops = core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_CROPS_KEY]
+            return self._open_crop(path, core.style_reference_crop(crops, path), done)
+
+        self.expanded_gallery = ExpandedReferences(self.ctx, change=self.change_expanded, pick=self.add_expanded,
+                                                   crop=crop)
+        return self.expanded_gallery.show(self.ctx.page)
+
+    async def add_expanded(self) -> None:
+        """**📁 Add pictures…**: your own files, copied into the app's data folder like Your own image."""
+        core = _core()
+        picked = await self.pick_image_paths("Add pictures to the expanded references")
+        if not picked:
+            return
+        folder = os.path.join(getattr(self.ctx, "data_dir", "") or os.getcwd(), core.STYLE_REFERENCE_FOLDER, "expanded")
+        try:
+            kept, refused = await self.ctx.io(self._keep_pictures, picked, folder)
+        except OSError as exc:
+            self.expanded_gallery.say(f"The pictures could not be copied: {exc}")
+            return
+        if refused:
+            self.expanded_gallery.say("Not a PNG, JPEG or WebP image: " + ", ".join(refused[:3]))
+        self.change_expanded(lambda config: core.add_expanded_references(config, kept))
+
+    @staticmethod
+    def _keep_pictures(paths: Sequence[str], folder: str) -> tuple:
+        """Blocking: ``(the copies in folder, the names that are no pictures)``; the same picture is copied once."""
+        import shutil
+
+        from glossarion_mobile.services.files import same_content, unique_destination
+
+        kept, refused = [], []
+        for path in paths:
+            if not _core().is_reference_image(path):
+                refused.append(os.path.basename(path))
+                continue
+            os.makedirs(folder, exist_ok=True)
+            target = os.path.join(folder, os.path.basename(path))
+            if not same_content(path, target):
+                target = unique_destination(folder, os.path.basename(path))
+                shutil.copyfile(path, target)
+            kept.append(target)
+        return kept, refused
+
+    # ---- Create Reference sheet / Expand Art style reference ----------------------------------------------
 
     def expand_reason(self) -> Optional[str]:
         """Why ✨ Expand Art style reference is off (None: it can start)."""
@@ -3459,58 +3555,95 @@ class InteractiveImagesScreen(Screen):
         return None if read.get("data") and read.get("value") == value else "Choose an art style picture first"
 
     def _render_expand(self) -> None:
-        button, running = self.expand_button, self.expand_job is not None
-        reason = None if running else self.expand_reason()
-        button.content = "⏹ Stop" if running else _core().EXPAND_STYLE_LABEL
-        button.disabled = reason is not None
-        button.tooltip = None if running else reason or _core().EXPAND_STYLE_TIP
-        self.ctx.push(button)
+        core = _core()
+        for button, sheet, why, label, tip in (
+                (self.sheet_button, True, self.build_reason, core.CREATE_SHEET_LABEL, core.CREATE_SHEET_TIP),
+                (self.expand_button, False, self.expand_reason, core.EXPAND_STYLE_LABEL, core.EXPAND_STYLE_TIP)):
+            running = self.expand_job is not None and self.expand_sheet == sheet
+            reason = None if running else why()
+            button.content = "⏹ Stop" if running else label
+            button.disabled = reason is not None
+            button.tooltip = None if running else reason or tip
+        self.ctx.push(self.sheet_button, self.expand_button)
 
-    def _show_expand_note(self, text: str, *, running: bool = False, error: bool = False) -> None:
+    def _show_expand_note(self, text: str, *, running: bool = False, error: bool = False,
+                          link: bool = False) -> None:
         self.expand_text.value, self.expand_note.visible = text, bool(text)
         self.expand_text.color = ft.Colors.ERROR if error else ft.Colors.ON_SURFACE_VARIANT
-        self.expand_ring.visible = running
+        self.expand_ring.visible, self.expand_link.visible = running, link
         self.ctx.push(self.expand_note)
 
-    def _show_expanding(self, job_id: str) -> None:
-        self.expand_job = job_id
-        self._show_expand_note("Drawing one picture with over 8 new characters…", running=True)
+    def _show_expanding(self, job_id: str, *, sheet: bool = False) -> None:
+        self.expand_job, self.expand_sheet = job_id, sheet
+        self._show_expand_note(_core().CREATE_SHEET_DRAWING if sheet else
+                               "Drawing one picture with over 8 new characters…", running=True)
+
+    async def create_reference_sheet(self) -> Optional[str]:
+        """**📋 Create Reference sheet** (its Stop while it runs): pick a picture, a question, then the job draws a
+        reference sheet of the character in it for the expanded references."""
+        if self.expand_job is not None:
+            if self.expand_sheet:
+                self.stop_references(self.expand_job)
+            return None
+        if self.build_reason() is not None:
+            return None
+        core = _core()
+        paths = (await self.pick_image_paths("Select a picture of the character", multiple=False))[:1]
+        if not paths:
+            return None
+        if not await self.ctx.io(core.is_reference_image, paths[0]):
+            self.ctx.say("Not a PNG, JPEG or WebP image: " + os.path.basename(paths[0]))
+            return None
+        if not await ask_yes_no(self.ctx, core.CREATE_SHEET_TITLE, core.create_reference_sheet_question(paths[0])) \
+                or self.build_reason() is not None:
+            return None
+        return await self._submit_style_job(core.CREATE_SHEET_TITLE, {"create_reference_sheet": paths[0]}, sheet=True)
 
     async def expand_style_reference(self) -> Optional[str]:
         """**✨ Expand Art style reference** (its Stop while it runs): asks, then the job draws one picture in the
-        shown art style and stores it as the art style reference."""
+        shown art style and adds it to the expanded references."""
         if self.expand_job is not None:
-            self.stop_references(self.expand_job)
+            if not self.expand_sheet:
+                self.stop_references(self.expand_job)
             return None
         core = _core()
         if self.expand_reason() is not None \
                 or not await ask_yes_no(self.ctx, core.EXPAND_STYLE_TITLE, core.EXPAND_STYLE_QUESTION) \
                 or self.expand_reason() is not None:
             return None
+        return await self._submit_style_job(core.EXPAND_STYLE_TITLE, {"expand_style_reference": True})
+
+    async def _submit_style_job(self, title: str, params: dict, *, sheet: bool = False) -> Optional[str]:
         from glossarion_mobile.services.jobs import JobSpec
 
         job_id = await self.ctx.submit(JobSpec(
-            kind=KIND, title=f"{core.EXPAND_STYLE_TITLE} · {self.target.title}", inputs=(self.folder,),
-            params={"expand_style_reference": True},
+            kind=KIND, title=f"{title} · {self.target.title}", inputs=(self.folder,), params=params,
             origin={"type": "tool", "label": "Tools · Interactive Images", "bid": self.target.bid}))
         if job_id:
-            self._show_expanding(job_id)
+            self._show_expanding(job_id, sheet=sheet)
             self.watch.watch(job_id)
             self._render_book()
         return job_id
 
     def _style_expanded(self, snap: Any) -> None:
         """The job ended: the new picture (the job stored it), or why there is none."""
-        self.expand_job = None
-        result = dict((getattr(snap, "result", None) or {}).get("expand_style_reference") or {})
+        core, sheet = _core(), self.expand_sheet
+        self.expand_job, self.expand_sheet = None, False
+        result = dict((getattr(snap, "result", None) or {}).get(
+            "create_reference_sheet" if sheet else "expand_style_reference") or {})
         error = str(result.get("error") or getattr(snap, "error", None) or "")
         if result.get("path"):
-            self._show_expand_note("The new picture is now the art style reference.")
+            self._show_expand_note(core.reference_sheet_added_note(self.ctx.config_snapshot(), result["path"]) if sheet
+                                   else "The new picture is in your expanded references, in rotation.", link=True)
         elif error and not result.get("stopped"):
-            self._show_expand_note(f"The art style reference was not expanded: {error}", error=True)
+            self._show_expand_note(("The reference sheet was not created: " if sheet else
+                                    "The art style reference was not expanded: ") + error, error=True)
         else:
-            self._show_expand_note("Stopped. The art style reference is unchanged.")
+            self._show_expand_note("Stopped. No reference sheet was created." if sheet else
+                                   "Stopped. The art style reference is unchanged.")
         self.ctx.spawn(self.load_style_thumb())
+        if self.expanded_gallery is not None and self.expanded_gallery.sheet is not None:
+            self.ctx.spawn(self.expanded_gallery.load())
 
     def _read_style_reference(self) -> dict:
         """Blocking: the chosen picture, its crop and its thumbnail as the image model gets it."""
@@ -3527,12 +3660,16 @@ class InteractiveImagesScreen(Screen):
     def crop_style_reference(self) -> Any:
         """**✂ Crop…**: choose the part of the picture that is sent as the art style (kept per picture in the settings;
         the file stays whole)."""
-        from glossarion_mobile.ui.library.crop_sheet import CropSheet
-
-        core = _core()
         path = self.style_ref_read.get("path")
         if not path or not self.style_ref_read.get("data"):
             return None
+        return self._open_crop(path, self.style_ref_read.get("box"))
+
+    def _open_crop(self, path: str, box: Any, done: Optional[Callable[[], Any]] = None) -> Any:
+        """The crop sheet of the art style picture ``path``; ``done()`` (async) runs after its Save."""
+        from glossarion_mobile.ui.library.crop_sheet import CropSheet
+
+        core = _core()
 
         async def save(box: Any) -> None:
             crops = core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_CROPS_KEY]
@@ -3543,8 +3680,10 @@ class InteractiveImagesScreen(Screen):
                 return
             self.set_value(core.STYLE_REFERENCE_CROPS_KEY, crops)
             await self.load_style_thumb()
+            if done is not None:
+                await done()
 
-        self.crop_sheet = CropSheet(self.ctx, path, self.style_ref_read.get("box"), on_save=save,
+        self.crop_sheet = CropSheet(self.ctx, path, box, on_save=save,
                                     title="Crop the art style picture", key="ix-style-crop")
         return self.crop_sheet.show(self.ctx.page)
 

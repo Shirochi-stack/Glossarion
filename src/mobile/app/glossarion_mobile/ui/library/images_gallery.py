@@ -32,6 +32,7 @@ from glossarion_mobile.ui.components.isolated import IsolatedContainer
 from glossarion_mobile.ui.components.loader import HalgakosLoader
 from glossarion_mobile.ui.library import thumbs
 from glossarion_mobile.ui.library.fix_image import FIX_GIF_TOOLTIP, FIX_LABEL, FIX_TOOLTIP, config_snapshot
+from glossarion_mobile.ui.library.media_export import SAVE_IMAGE_LABEL, save_image
 from glossarion_mobile.ui.theme import HIT_TARGET
 
 __all__ = ["ALL_CHAPTERS", "ALL_CHARACTERS", "ImageViewer", "ImagesGallery", "PicturePicker", "THUMB_SIZE"]
@@ -86,8 +87,9 @@ class _Tile:
     picture's top right corner (hidden while selecting, where the tick is)."""
 
     def __init__(self, path: str, caption: str, *, key: str, on_click: Any, on_long_press: Any = None,
-                 corner: Optional[ft.Control] = None, mark_key: Optional[str] = None) -> None:
-        self.path, self.caption = str(path), caption
+                 corner: Optional[ft.Control] = None, mark_key: Optional[str] = None,
+                 fit: ft.BoxFit = ft.BoxFit.COVER) -> None:
+        self.path, self.caption, self.fit = str(path), caption, fit
         self.stamp: Any = None     # the file state the shown picture was read from
         self.wanted: Any = None    # the file state now
         self.picture = ft.Container(content=ft.Icon(ft.Icons.IMAGE_OUTLINED, size=28,
@@ -117,7 +119,7 @@ class _Tile:
         self.stamp = stamp
         if data:
             self.picture.alignment = None
-            self.picture.content = ft.Image(src=data, fit=ft.BoxFit.COVER, gapless_playback=True)
+            self.picture.content = ft.Image(src=data, fit=self.fit, gapless_playback=True)
         else:
             self.picture.alignment = ft.Alignment.CENTER
             self.picture.content = ft.Icon(ft.Icons.BROKEN_IMAGE)
@@ -417,6 +419,8 @@ class ImagesGallery:
         """A tile menu's action on a character's picture; the tiles are read again after a change."""
         if what == "open":
             return self.open_viewer(image)
+        if what == "save":
+            return await save_image(self.ctx, image.path, self._say)
         result = await self.pictures.run_action(image.character, image.file, what, argument)
         await self.load()
         return result
@@ -911,7 +915,7 @@ class ImagesGallery:
 
 #: the viewer's key hint, the zoom label's tooltip (desktop ``VIEWER_HINT``; here a pinch zooms too)
 VIEWER_HINT = ("Pinch, the wheel or + / − zoom · drag to pan · double-tap or 0 fits · 1 = 100%\n← / → pictures · "
-               "↑ / ↓ characters · Esc closes")
+               "↑ / ↓ characters · Ctrl+S saves · Esc closes")
 #: what the viewer needs beside the picture: its rows above and below, its sides, and the narrowest it gets
 VIEWER_CHROME, VIEWER_SIDE, VIEWER_NARROW = 190, 16, 560
 VIEWER_PROMPT_HEIGHT = 96
@@ -976,7 +980,8 @@ class ImageViewer:
     chapter picture Go to chapter, 🛠 Fix this image… (``fix_image(image)``: the gallery's Fix sheet), 🔄 Regenerate
     image, the exports and Delete (``delete([image])``, async, the count deleted). A button
     whose callback is missing is hidden. ``after_change()`` (async) runs after a sheet action before the set is read
-    again (the gallery reads its tiles)."""
+    again (the gallery reads its tiles). **💾 Save image…** (Ctrl+S) is there for every picture: its file under a
+    name you choose."""
 
     def __init__(self, ctx: Any, image: Any, *, key: str = "ixg", go_to_chapter: Optional[Callable[[Any], Any]] = None,
                  delete: Optional[Callable[[Sequence[Any]], Any]] = None, export: bool = False,
@@ -1062,6 +1067,9 @@ class ImageViewer:
         self.prompt_button = ft.TextButton(content="Prompt ▸", style=style, key=f"{key}-viewer-prompt-toggle",
                                            tooltip="The text the picture was drawn from",
                                            on_click=lambda e: self.show_prompt(not self.prompt_open))
+        self.save_button = ft.TextButton(content=SAVE_IMAGE_LABEL, style=style, key=f"{key}-viewer-save",
+                                         tooltip="Save this picture's file (Ctrl+S)",
+                                         on_click=lambda e: ctx.spawn(self.save_image()))
         # a chapter picture
         self.chapter_button = ft.TextButton(content="📄 Go to chapter", style=style, key=f"{key}-viewer-chapter",
                                             on_click=lambda e: self.go_to_chapter())
@@ -1134,7 +1142,7 @@ class ImageViewer:
             ft.Row([self.version_row, self.info, self.prompt_button], spacing=8,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             self.prompt_box,
-            ft.Row([*self.chapter_buttons, *self.sheet_buttons, self.version_button],
+            ft.Row([*self.chapter_buttons, *self.sheet_buttons, self.version_button, self.save_button],
                    alignment=ft.MainAxisAlignment.CENTER, wrap=True, spacing=2, run_spacing=0),
         ], tight=True, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
         self.body = ft.Container(content=self.column, padding=ft.Padding.only(left=VIEWER_SIDE, right=VIEWER_SIDE,
@@ -1360,6 +1368,9 @@ class ImageViewer:
         """The viewer's keys (the page gives them here first while it is open); True when one was used."""
         name = str(getattr(e, "key", "") or "").strip().lower()
         ctrl, alt = bool(getattr(e, "ctrl", False) or getattr(e, "meta", False)), bool(getattr(e, "alt", False))
+        if ctrl and not alt and name in ("s", "key s"):
+            self.ctx.spawn(self.save_image())
+            return True
         if ctrl:
             return False   # Ctrl+= / Ctrl+- stay the app's text size
         sheet = _is_sheet(self.image)
@@ -1539,6 +1550,17 @@ class ImageViewer:
         if self._go_to_chapter is None or _is_sheet(self.image):
             return None
         return self._go_to_chapter(self.image)
+
+    async def save_image(self) -> bool:
+        """**💾 Save image…**; the line under the picture says how it went (a snackbar is behind the sheet)."""
+        image = self.image
+
+        def say(text: str) -> None:
+            if self.image is image:
+                self.info.value = self.info.tooltip = text
+                self._push(self.info)
+
+        return await save_image(self.ctx, image.path, say)
 
     async def export(self, path: str) -> Any:
         """Per-clip export: the file's export options (share / save), the app's own FileBridge."""
