@@ -1,3 +1,4 @@
+pub mod auto_redaction;
 pub mod book_formats;
 pub mod config;
 pub mod db;

@@ -46,6 +46,7 @@ Rules: Python 3.10 compatible; never import PySide6, translator_gui or dpi_setup
 
 import os
 # Multi-instance: an instance >= 2 keeps its payload folders under Payloads/Instance N
+from auto_redaction import register_glossary_text
 from instance_plan import instance_payloads_dir
 
 from mobile_runtime import data_dir
@@ -865,7 +866,7 @@ class ImageJobMixin:
                                     system_prompt += "\n\n"
                                 glossary_prompt = self.config.get('append_glossary_prompt', 
                                     "- Follow this reference glossary for consistent translation (Do not output any raw entries):\n")
-                                system_prompt += f"{glossary_prompt}\n{csv_text}"
+                                system_prompt += f"{glossary_prompt}\n{register_glossary_text(csv_text)}"
                                 self.append_log(f"✅ Appended CSV glossary to system prompt")
                             else:
                                 with open(manual_glossary_path, 'r', encoding='utf-8') as f:
@@ -899,7 +900,7 @@ class ImageJobMixin:
                                         system_prompt += "\n\n"
                                     glossary_prompt = self.config.get('append_glossary_prompt', 
                                         "- Follow this reference glossary for consistent translation (Do not output any raw entries):\n")
-                                    system_prompt += f"{glossary_prompt}\n{glossary_block}"
+                                    system_prompt += f"{glossary_prompt}\n{register_glossary_text(glossary_block)}"
                                     self.append_log(f"✅ Added {len(formatted_entries)} glossary entries to system prompt")
                                 else:
                                     self.append_log(f"⚠️ Glossary file has no valid entries")

@@ -119,6 +119,9 @@ EDITS = {
     ],
     # owner 2026-10-12: a graceful stop keeps the received translation (it only skips the title request)
     "_process_image_file": [
+        # 2026-12-30, Auto Redaction: a glossary block is marked, so it is sent as it is
+        ('{glossary_prompt}\\n{csv_text}"', '{glossary_prompt}\\n{register_glossary_text(csv_text)}"', 1),
+        ('{glossary_prompt}\\n{glossary_block}"', '{glossary_prompt}\\n{register_glossary_text(glossary_block)}"', 1),
         # multi-instance: an instance >= 2 writes its image payloads under Payloads/Instance N
         ('payloads_dir = os.path.join("Payloads", "image")',
          'payloads_dir = os.path.join(instance_payloads_dir("Payloads"), "image")', 1),

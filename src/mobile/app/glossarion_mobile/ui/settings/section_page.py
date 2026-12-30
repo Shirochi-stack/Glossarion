@@ -83,7 +83,9 @@ STATIC_LINKS: dict = {
     # Response handling › Safety checks: "Manage refusal patterns" (FEATURE_MAP other-settings #80,
     # multikey-misc #20; the same RefusalPatternsScreen as the Multi-Key Manager footer)
     "other.response": (("Configure AI Hunter…", "MANAGE_SEARCH", "settings.section", {"section": "qa.ai_hunter"}),
-                       ("Manage refusal patterns…", "BLOCK", "action:refusal_patterns")),
+                       ("Manage refusal patterns…", "BLOCK", "action:refusal_patterns"),
+                       # the desktop's brown button below it
+                       ("Auto Redaction management", "BORDER_COLOR", "action:auto_redaction")),
     # Image & vision: the global output mode lives with the run defaults (UI_SPEC §4.15); the image
     # compression master switch (shared with the Vision compression dialog) sits in EPUB output
     "other.image": (("Default output mode → Translation defaults", "TUNE", "settings.section",
@@ -122,6 +124,9 @@ SECTION_POOL_KEYS: dict = {
 
 #: STATIC_LINKS route prefix of a feature action (``SettingsContext.extras['actions'][name]``).
 ACTION_PREFIX = "action:"
+
+#: Actions with a coloured button, as on the desktop: action name -> background colour
+ACTION_COLORS: dict = {"auto_redaction": "#6b4226"}
 
 
 def pool_toggle_key(pool_key: str) -> str:
@@ -380,8 +385,12 @@ class SectionPage(Screen):
                     name = str(route)[len(ACTION_PREFIX):]
                     if not self.ctx_action(name):
                         continue
-                    controls.append(ft.TextButton(
+                    color = ACTION_COLORS.get(name)
+                    make = ft.TextButton if color is None else ft.FilledButton
+                    controls.append(make(
                         content=label, icon=getattr(ft.Icons, icon, None), key=f"link-action-{name}",
+                        style=None if color is None else ft.ButtonStyle(bgcolor=color, color="#ffffff",
+                                                                        icon_color="#ffffff"),
                         on_click=lambda e, n=name: self.run_action(n)))
                     continue
                 slug = "-".join(str(v) for v in (route, *(params or {}).values()))

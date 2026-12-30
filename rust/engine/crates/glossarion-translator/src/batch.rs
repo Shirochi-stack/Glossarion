@@ -638,6 +638,27 @@ pub struct PendingBatch {
     pub provider: String,
     pub model: String,
     pub submitted_at: i64,
+    /// Auto Redaction: the words of each chapter's request, to put back when the results are collected.
+    #[serde(default)]
+    pub auto_redaction: HashMap<String, glossarion_core::auto_redaction::Redaction>,
+}
+
+/// Auto Redaction of a batch about to be sent: `<Context_0001>` in place of every listed word.
+pub fn redact_items(
+    cfg: &glossarion_core::config::ConfigStore,
+    items: &mut [BatchItem],
+) -> HashMap<String, glossarion_core::auto_redaction::Redaction> {
+    use glossarion_core::auto_redaction::{active_words, Redaction};
+    let Some(words) = active_words(cfg) else { return HashMap::new() };
+    items
+        .iter_mut()
+        .map(|item| {
+            let mut redaction = Redaction::for_texts([item.system_prompt.as_str(), item.user_content.as_str()]);
+            item.system_prompt = redaction.redact(&words, &item.system_prompt);
+            item.user_content = redaction.redact(&words, &item.user_content);
+            (item.custom_id.clone(), redaction)
+        })
+        .collect()
 }
 
 pub fn load_pending_batch(output_folder: &std::path::Path) -> Option<PendingBatch> {
@@ -697,6 +718,10 @@ mod tests {
             provider: "openai".into(),
             model: "gpt-4o".into(),
             submitted_at: 1,
+            auto_redaction: HashMap::from([(
+                "ch_001".to_string(),
+                glossarion_core::auto_redaction::Redaction { words: [(1, "김철수".to_string())].into(), ..Default::default() },
+            )]),
         };
         save_pending_batch(tmp.path(), &p).unwrap();
         assert_eq!(load_pending_batch(tmp.path()), Some(p));

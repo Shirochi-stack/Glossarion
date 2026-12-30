@@ -803,6 +803,25 @@ def test_refusal_model_follows_the_desktop_dialog(tmp_path):
     store._saver.close()
 
 
+def test_auto_redaction_page_keeps_the_words_as_written(tmp_path):
+    from glossarion_mobile.ui.screens.auto_redaction import AutoRedactionModel, AutoRedactionScreen
+
+    store = _store(tmp_path, {})
+    model = AutoRedactionModel(store)
+    assert model.enabled() is False and model.patterns() == []
+    assert model.add("  John   Smith ") == "John Smith" and model.add("JOHN SMITH") is None
+    assert model.merge_lines(["서울\n", "#tag\n", "john smith\n"]) == (2, 1)
+    assert model.edit("서울", "부산") and not model.edit("부산", "#TAG")
+    model.set_enabled(True)
+    screen = AutoRedactionScreen(None, model=model)
+    screen.build_body()
+    assert screen.enable_switch.value is True and screen.count_text.value == "3 words"
+    screen.set_query("john")
+    assert screen.visible_patterns() == ["John Smith"]
+    assert _on_disk(store) == {"auto_redaction_words": ["John Smith", "부산", "#tag"], "auto_redaction_enabled": True}
+    store._saver.close()
+
+
 def test_refusal_defaults_single_source():
     import key_pool_service
 

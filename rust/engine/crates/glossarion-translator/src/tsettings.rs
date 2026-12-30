@@ -505,6 +505,7 @@ pub fn with_glossary(system: &str, block: &str, append_prompt: &str) -> String {
     if block.trim().is_empty() || append_prompt.is_empty() {
         return system.to_string();
     }
+    glossarion_core::auto_redaction::register_glossary_text(block);
     let gap = if system.is_empty() { "" } else { "\n\n" };
     format!("{system}{gap}{append_prompt}\n{block}")
 }

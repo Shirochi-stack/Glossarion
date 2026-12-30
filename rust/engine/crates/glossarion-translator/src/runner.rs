@@ -6649,6 +6649,10 @@ impl JobEngine {
                 let out_dir = Path::new(&book.output_folder).to_path_buf();
                 let resume = crate::batch::load_pending_batch(&out_dir)
                     .filter(|p| p.provider == manifest.id);
+                let redactions = match &resume {
+                    Some(pending) => pending.auto_redaction.clone(),
+                    None => crate::batch::redact_items(&engine.config, &mut items),
+                };
                 let outcome = crate::batch::run_async_batch(
                     &manifest,
                     &model_id,
@@ -6686,6 +6690,7 @@ impl JobEngine {
                                     provider: manifest.id.clone(),
                                     model: model_id.clone(),
                                     submitted_at: Utc::now().timestamp(),
+                                    auto_redaction: redactions,
                                 },
                             )?;
                         }
@@ -6714,6 +6719,8 @@ impl JobEngine {
                 let mut saved = 0usize;
                 for ch in &pending {
                     if let Some(tr) = results.get(&ch.key) {
+                        let restored = redactions.get(&ch.key).map(|r| r.restore(tr));
+                        let tr = restored.as_ref().unwrap_or(tr);
                         let raw =
                             read_chapter_source(Path::new(&book.source_path), &ch.source_href)
                                 .unwrap_or_default();

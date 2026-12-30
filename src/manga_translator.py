@@ -5,6 +5,7 @@ Handles OCR, translation, and advanced text rendering for manga panels
 Now with proper history management and full page context support
 """
 
+from auto_redaction import register_glossary_text
 from safe_image import open_image, open_page_image, cv2_imdecode, cv2_imread, cv2_refusal
 
 import os
@@ -7763,7 +7764,7 @@ class MangaTranslator:
         except Exception:
             append_prompt = default_append_prompt
 
-        glossary_block = f"{str(append_prompt).rstrip()}\n{glossary_text}"
+        glossary_block = f"{str(append_prompt).rstrip()}\n{register_glossary_text(glossary_text)}"
         if not getattr(self, '_manga_glossary_prompt_logged', False):
             entry_count = sum(1 for line in glossary_text.splitlines() if line.lstrip().startswith("* "))
             self._log(f"📚 Embedding generated manga glossary in translation prompt ({entry_count} entries)")

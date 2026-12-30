@@ -320,7 +320,7 @@ U3_SHARED_MODULES = (
 # GlossaryManager_GUI (mode locks), multi_api_key_manager / unified_api_client (key pools,
 # refusal defaults) and authgem/authcd/authgrok (the shared OAuth session) import these.
 U4_SHARED_MODULES = (
-    "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "oauth_session",
+    "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "auto_redaction", "oauth_session",
 )
 
 # U5: epub_library re-imports the Library cover / reader document / live stream moves,
