@@ -542,7 +542,7 @@ def character_names(entries, refs=None):
 
 
 def hand_added_names(refs, entries):
-    """The characters of ``refs['characters']`` (typed with "+ Character", or given images) that the glossary does
+    """The characters of ``refs['characters']`` (typed with "+ Add character…", or given images) that the glossary does
     not have under any spelling (translated name, raw name, alias), in the order ``refs`` lists them."""
     out, seen = [], set()
     for name in (refs or {}).get('characters') or ():
@@ -6213,6 +6213,41 @@ def selection_in_order(order, selected):
             seen.add(folded)
             out.append(name)
     return out
+
+
+#: the Characters page's search field and its **+ Add character…** button (every GUI)
+CHARACTER_SEARCH_HINT = "🔍 Search characters…"
+CLEAR_SEARCH_LABEL = "Clear search"
+ADD_CHARACTER_LABEL = "+ Add character…"
+ADD_CHARACTER_TIP = "Add a character that is not in the glossary"
+ADD_CHARACTER_TITLE = "Add character"
+
+
+def characters_matching(entries, names, query):
+    """The character search: the ``names`` (cards, in their order) that have every word of ``query``, in any order and
+    case, in the shown name or the original (raw) name of their glossary entry. An empty ``query`` keeps them all."""
+    words = str(query or '').casefold().split()
+    if not words:
+        return list(names or ())
+    raws = {}
+    for entry in entries or ():
+        raw = _norm_space(entry.get('raw_name'))
+        raws.setdefault((_norm_space(entry.get('translated_name')) or raw).casefold(), []).append(raw)
+    out = []
+    for name in names or ():
+        text = '\n'.join([name, *raws.get(_norm_space(name).casefold(), ())]).casefold()
+        if all(word in text for word in words):
+            out.append(name)
+    return out
+
+
+def no_character_match_text(query):
+    return f'No character matches "{query}"'
+
+
+def selection_count_text(count, hidden=0):
+    """"5 selected", with "(2 hidden)" for the ticked cards the search does not show."""
+    return f"{count} selected" + (f" ({hidden} hidden)" if hidden else '')
 
 
 def range_selection(order, anchor, target):

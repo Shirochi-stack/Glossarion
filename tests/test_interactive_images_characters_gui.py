@@ -342,7 +342,7 @@ def test_add_own_image_and_remove(book, monkeypatch):
     assert not list((book / core.INTERACTIVE_FOLDER / 'references').glob('mira_*'))     # the file is deleted too
 
 
-def test_replace_art_removes_the_drawn_pictures_adds_yours_and_offers_to_rewrite_the_profile(book, monkeypatch):
+def test_replace_art_removes_the_drawn_pictures_adds_yours_and_offers_a_reference_sheet(book, monkeypatch):
     import interactive_images_gui as ixg
 
     owner, editor = _editor(book)
@@ -373,15 +373,8 @@ def test_replace_art_removes_the_drawn_pictures_adds_yours_and_offers_to_rewrite
     mine, drawn = core.character_images(refs, 'Mira')
     assert len(mine) == 1 and drawn == [] and refs['generated'] == []
     assert not (book / core.INTERACTIVE_FOLDER / drawn_before[0]).exists()
-    assert asked == ["Rewrite the profile from this image?"]
-    assert editor._running is None and not fleet.sent                      # No: the profile stays
-    editor.refs = refs
-    # Yes: the profile step for this character alone, regenerating
-    calls = []
-    monkeypatch.setattr(editor, '_start', lambda names, regenerate, steps: calls.append((names, regenerate, steps)))
-    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: True)
-    editor.replace_art('Mira')
-    assert calls == [(['Mira'], True, ('profile',))]
+    assert asked == [core.picture_sheet_question('Mira', 1)]               # nothing about the profile
+    assert editor._running is None and not fleet.sent                      # No: your picture stays as the art
     # nothing picked: nothing changes
     monkeypatch.setattr(editor, '_pick_images', lambda: [])
     before = core.load_references(str(book))
@@ -474,7 +467,7 @@ def test_the_book_picker_lists_the_pictures_and_returns_the_selected_ones(book):
     assert not dialog.use_btn.isEnabled()
 
 
-def test_replace_art_then_yes_sends_the_picture_to_the_text_model(book, monkeypatch):
+def test_regenerate_profile_after_replace_art_sends_the_picture_to_the_text_model(book, monkeypatch):
     import interactive_images_gui as ixg
 
     owner, editor = _editor(book)
@@ -483,8 +476,9 @@ def test_replace_art_then_yes_sends_the_picture_to_the_text_model(book, monkeypa
     own = book / 'mine.png'
     own.write_bytes(_png((0, 0, 200)))
     monkeypatch.setattr(editor, '_pick_images', lambda: [str(own)])
-    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: True)
+    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: False)
     editor.replace_art('Hana')
+    editor._cards['Hana'].profile_btn.click()
     _wait(editor)
     (request,) = fleet.of('text', runner.PROFILE_CONTEXT)
     assert [p['type'] for p in request['messages'][-1]['content']] == ['text', 'image_url']
