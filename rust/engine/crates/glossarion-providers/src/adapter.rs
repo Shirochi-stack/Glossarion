@@ -8,7 +8,7 @@ use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -536,44 +536,94 @@ fn mark_temp_rejected(model: &str) {
     }
 }
 
-/// (provider, model) pairs that refused `service_tier: flex`, for this session.
-static FLEX_REFUSED_MODELS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+type FlexRefusals = HashMap<(String, String), Option<&'static str>>;
 
-fn flex_refused_cache() -> &'static Mutex<HashSet<(String, String)>> {
-    FLEX_REFUSED_MODELS.get_or_init(|| Mutex::new(HashSet::new()))
+/// Models that refused `service_tier: flex` this session: (provider, model) and the tier they get
+/// instead (`default`, or none once the server refused that too). Python `_flex_refused_models`.
+static FLEX_REFUSED_MODELS: OnceLock<Mutex<FlexRefusals>> = OnceLock::new();
+
+fn flex_refusals() -> std::sync::MutexGuard<'static, FlexRefusals> {
+    FLEX_REFUSED_MODELS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
-fn asks_for_flex(req: &CompletionRequest) -> bool {
-    req.extra_params
-        .as_ref()
-        .and_then(|m| m.get("service_tier"))
-        .and_then(Value::as_str)
-        == Some("flex")
+fn sent_tier(req: &CompletionRequest) -> Option<&str> {
+    req.extra_params.as_ref()?.get("service_tier")?.as_str()
 }
 
-/// Send a model that refused flex before at the normal tier (Python `_skip_refused_flex`).
+fn set_tier(req: &mut CompletionRequest, tier: Option<&str>) {
+    if let Some(extra) = req.extra_params.as_mut() {
+        match tier {
+            Some(t) => extra.insert("service_tier".into(), json!(t)),
+            None => extra.remove("service_tier"),
+        };
+    }
+}
+
+/// Send a model that refused flex before without it (Python `_skip_refused_flex`).
 fn skip_refused_flex(provider: &str, req: &mut CompletionRequest) {
-    let key = (provider.to_string(), req.model.to_ascii_lowercase());
-    if !asks_for_flex(req) || !flex_refused_cache().lock().map(|s| s.contains(&key)).unwrap_or(false) {
+    if sent_tier(req) != Some("flex") {
         return;
     }
-    if let Some(extra) = req.extra_params.as_mut() {
-        if matches!(provider, "openai" | "nanogpt" | "openrouter") {
-            // Leaving it out would use the project's own tier.
-            extra.insert("service_tier".into(), json!("default"));
-        } else {
-            extra.remove("service_tier");
-        }
+    let known = flex_refusals().get(&(provider.to_string(), req.model.to_ascii_lowercase())).copied();
+    if let Some(tier) = known {
+        set_tier(req, tier);
     }
 }
 
-/// The server refused flex for this model. "No flex capacity right now" (HTTP 429) is not a refusal.
+/// The server refused the tier. "No flex capacity right now" (HTTP 429) is not a refusal.
 fn is_flex_refusal(error: &str) -> bool {
-    static NAMES_FLEX: OnceLock<regex::Regex> = OnceLock::new();
-    error.starts_with("HTTP 400")
-        && NAMES_FLEX
-            .get_or_init(|| regex::Regex::new(r"(?i)service_?tier|\bflex\b").expect("valid regex"))
-            .is_match(error)
+    static EXACT: OnceLock<regex::Regex> = OnceLock::new();
+    static NAMES_TIER: OnceLock<regex::Regex> = OnceLock::new();
+    EXACT
+        .get_or_init(|| regex::Regex::new(r"(?i)does not support service_tier\s*=\s*flex").expect("valid regex"))
+        .is_match(error)
+        || error.starts_with("HTTP 400")
+            && NAMES_TIER
+                .get_or_init(|| regex::Regex::new(r"(?i)service_?tier|\bflex\b").expect("valid regex"))
+                .is_match(error)
+}
+
+/// Changes a refused tier for another try and returns the note for the log (empty when it was
+/// already given), or `None` when the error is not about flex. flex becomes the normal tier; if
+/// the error comes back, the tier is left out (Python `_repair_refused_flex`).
+fn repair_refused_flex(provider: &str, req: &mut CompletionRequest, error: &str) -> Option<String> {
+    let sent = sent_tier(req)?.to_string();
+    if !is_flex_refusal(error) {
+        return None;
+    }
+    let key = (provider.to_string(), req.model.to_ascii_lowercase());
+    let mut refusals = flex_refusals();
+    let known = refusals.get(&key).copied();
+    let mut note = String::new();
+    match (sent.as_str(), known) {
+        ("flex", Some(tier)) => set_tier(req, tier),
+        ("flex", None) => {
+            // Leaving the tier out would use the project's own one, so name the normal tier
+            // wherever `default` is a value the provider takes.
+            let tier = matches!(provider, "openai" | "nanogpt" | "openrouter").then_some("default");
+            refusals.insert(key, tier);
+            set_tier(req, tier);
+            note = format!(
+                "💲 [{provider}] {} does not support the flex tier. Sending it at the normal tier (normal price) for this session.",
+                req.model
+            );
+        }
+        ("default", Some(tier)) => {
+            if tier.is_some() {
+                refusals.insert(key, None);
+                note = format!(
+                    "💲 [{provider}] {} refused the tier again. Sending it with no service tier for this session.",
+                    req.model
+                );
+            }
+            set_tier(req, None);
+        }
+        _ => return None,
+    }
+    Some(note)
 }
 
 fn claude_uses_adaptive_thinking(model: &str) -> bool {
@@ -1429,25 +1479,21 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         let mut req = req;
         let provider = self.manifest.id.as_str();
         skip_refused_flex(provider, &mut req);
-        if !asks_for_flex(&req) {
-            return self.complete_request(req, on_delta).await;
-        }
-        match self.complete_request(req.clone(), on_delta.clone()).await {
-            Err(e) if is_flex_refusal(&e.to_string()) => {
-                let first = flex_refused_cache()
-                    .lock()
-                    .map(|mut s| s.insert((provider.to_string(), req.model.to_ascii_lowercase())))
-                    .unwrap_or(false);
-                if let Some(cb) = on_delta.as_ref().filter(|_| first) {
-                    cb(StreamDelta::Status(format!(
-                        "💲 [{provider}] {} does not support the flex tier. Sending it at the normal tier (normal price) for this session.",
-                        req.model
-                    )));
-                }
-                skip_refused_flex(provider, &mut req);
-                self.complete_request(req, on_delta).await
+        // Ends: each repair changes the tier, flex -> normal -> none.
+        loop {
+            if sent_tier(&req).is_none() {
+                return self.complete_request(req, on_delta).await;
             }
-            other => other,
+            let error = match self.complete_request(req.clone(), on_delta.clone()).await {
+                Ok(out) => return Ok(out),
+                Err(e) => e,
+            };
+            let Some(note) = repair_refused_flex(provider, &mut req, &error.to_string()) else {
+                return Err(error);
+            };
+            if let Some(cb) = on_delta.as_ref().filter(|_| !note.is_empty()) {
+                cb(StreamDelta::Status(note));
+            }
         }
     }
 
@@ -2653,7 +2699,7 @@ mod flex_refusal_tests {
 
     /// An OpenAI-style server whose model refuses flex, as api.openai.com does for GPT-6.3 Astra.
     /// Returns its address and the tiers it was sent.
-    async fn server(status: &'static str, message: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+    async fn server(status: &'static str, message: &'static str, refuses: &'static [&'static str]) -> (String, Arc<Mutex<Vec<Value>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let tiers = Arc::new(Mutex::new(Vec::new()));
@@ -2672,7 +2718,7 @@ mod flex_refusal_tests {
                     assert!(n > 0, "the request ended early");
                 };
                 let tier = body.get("service_tier").cloned().unwrap_or(Value::Null);
-                let (head, reply) = if tier == "flex" {
+                let (head, reply) = if refuses.iter().any(|t| tier == *t) {
                     (status, json!({ "error": { "message": message, "param": "service_tier" } }))
                 } else {
                     ("200 OK", json!({ "choices": [{ "message": { "content": "OK" }, "finish_reason": "stop" }] }))
@@ -2715,6 +2761,7 @@ mod flex_refusal_tests {
         let (base, tiers) = server(
             "400 Bad Request",
             "This model does not support service_tier=flex. Use background=true with background_options.completion_window instead.",
+            &["flex"],
         )
         .await;
         let notes = Arc::new(Mutex::new(Vec::new()));
@@ -2736,10 +2783,42 @@ mod flex_refusal_tests {
 
     #[tokio::test]
     async fn flex_without_capacity_is_not_a_refusal() {
-        let (base, tiers) = server("429 Too Many Requests", "Flex is unavailable.").await;
+        let (base, tiers) = server("429 Too Many Requests", "Flex is unavailable.", &["flex"]).await;
         assert!(openai().complete(request(&base, "gpt-busy-flex", false)).await.is_err());
         assert_eq!(*tiers.lock().unwrap(), vec![json!("flex")]);
         assert!(!is_flex_refusal("HTTP 400 Bad Request: Invalid image"));
         assert!(is_flex_refusal("HTTP 400 Bad Request: Flex is not available for this model."));
+    }
+    #[tokio::test]
+    async fn a_refusal_that_comes_back_sends_no_tier() {
+        let (base, tiers) =
+            server("400 Bad Request", "This model does not support service_tier=flex.", &["flex", "default"]).await;
+        for _ in 0..2 {
+            assert_eq!(openai().complete(request(&base, "gpt-strict", false)).await.unwrap().text, "OK");
+        }
+        assert_eq!(*tiers.lock().unwrap(), vec![json!("flex"), json!("default"), Value::Null, Value::Null]);
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_requests_all_recover_with_one_note() {
+        let (base, tiers) =
+            server("400 Bad Request", "This model does not support service_tier=flex.", &["flex"]).await;
+        let notes = Arc::new(Mutex::new(0));
+        let runs = (0..8).map(|_| {
+            let (count, req) = (notes.clone(), request(&base, "gpt-batch", true));
+            async move {
+                let cb: StreamCallback = Arc::new(move |d| {
+                    if matches!(d, StreamDelta::Status(ref s) if s.contains("does not support the flex tier")) {
+                        *count.lock().unwrap() += 1;
+                    }
+                });
+                openai().complete_stream(req, Some(cb)).await.unwrap().text
+            }
+        });
+        assert!(futures::future::join_all(runs).await.iter().all(|t| t == "OK"));
+        let sent = tiers.lock().unwrap();
+        assert_eq!(sent.iter().filter(|t| **t == json!("default")).count(), 8);
+        assert!(sent.iter().all(|t| !t.is_null()));
+        assert_eq!(*notes.lock().unwrap(), 1);
     }
 }
