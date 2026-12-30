@@ -8263,8 +8263,18 @@ class ImagesFilePanel(QWidget):
             return
         self.refresh()   # the count is what is pending now
         pending = sum(1 for row in self._rows if ipc.needs_build(row))
-        # nothing pending: no question, as before
-        self._build(None, core.build_pending_question(pending) if pending else '')
+        # nothing pending and no character to make: no question, as before
+        self._build(None, core.build_pending_question(pending, self._missing_characters()))
+
+    def _missing_characters(self):
+        """How many characters a run makes a missing profile or picture for (0 when the book cannot be read)."""
+        from interactive_images_runner import missing_reference_count
+        try:
+            return missing_reference_count(_config(self.owner), self.output_dir,
+                                           core.find_book_glossary(self.output_dir, self.owner) or '')
+        except Exception as exc:
+            _log(self.owner, f"⚠️ Interactive Images: the missing characters could not be counted: {exc}")
+            return 0
 
     def set_reference_default(self):
         """Generate references runs Profiles + art (owner 2026-12-06: a click "just generated the profiles, it did

@@ -31,8 +31,17 @@ export function generateReferencesQuestion(choice: ReferenceChoice): string {
 }
 
 export const BUILD_PENDING_TITLE = "Build pending";
-export function buildPendingQuestion(chapters: number): string {
-  return `Make the pictures of ${chapters} pending chapter${chapters === 1 ? "" : "s"}?\n\nThis sends text and image requests to your models.`;
+/** `characters`: whose missing profile or reference picture the run makes first; "" when there is nothing to make. */
+export function buildPendingQuestion(chapters: number, characters = 0): string {
+  const who = `${characters} character${characters === 1 ? "" : "s"}`;
+  let text: string;
+  if (chapters > 0) {
+    text = `Make the pictures of ${chapters} pending chapter${chapters === 1 ? "" : "s"}?`;
+    if (characters > 0) text += `\n\nThe missing profiles and reference pictures of ${who} are made first.`;
+  } else if (characters > 0) {
+    text = `No chapter is pending. Make the missing profiles and reference pictures of ${who}?`;
+  } else return "";
+  return `${text}\n\nThis sends text and image requests to your models.`;
 }
 
 /** Title and question of the ticked characters' job; `edited`: those whose profile is your own text; `versions`: new versions of the art of each. */

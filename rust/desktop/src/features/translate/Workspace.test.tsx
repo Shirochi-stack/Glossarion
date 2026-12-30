@@ -399,9 +399,9 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
     expect(screen.getByText("Batch: Off")).toBeTruthy();
   });
 
-  it("Run > Interactive Images asks with the number of pending chapters, and not when there is none", async () => {
+  it("Run > Interactive Images asks with the number of pending chapters and missing characters, and not when there is none", async () => {
     const { api, submitJob } = makeFakeApi();
-    const pending = vi.fn(async () => ({ chapters: 0 }));
+    const pending = vi.fn(async () => ({ chapters: 0, characters: 0 }));
     Object.assign(api, { interactivePending: pending });
     await useSettings.getState().init(api);
     await useWorkspace.getState().initWorkspace(api);
@@ -414,10 +414,16 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
     await start();
     await waitFor(() => expect(submitJob).toHaveBeenCalledTimes(1));
     act(() => useWorkspace.setState({ currentJob: null }));
-    pending.mockResolvedValue({ chapters: 12 });
+    pending.mockResolvedValue({ chapters: 0, characters: 86 });
+    await start();
+    const missing = await screen.findByRole("dialog", { name: "Build pending" });
+    expect(missing.textContent).toContain("No chapter is pending. Make the missing profiles and reference pictures of 86 characters?");
+    fireEvent.click(within(missing).getByRole("button", { name: "No" }));
+    pending.mockResolvedValue({ chapters: 12, characters: 1 });
     await start();
     const dialog = await screen.findByRole("dialog", { name: "Build pending" });
     expect(dialog.textContent).toContain("Make the pictures of 12 pending chapters?");
+    expect(dialog.textContent).toContain("The missing profiles and reference pictures of 1 character are made first.");
     fireEvent.click(within(dialog).getByRole("button", { name: "No" }));
     expect(submitJob).toHaveBeenCalledTimes(1);
     await start();

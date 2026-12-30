@@ -300,15 +300,18 @@ export function TranslateWorkspace() {
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [question, setQuestion] = useState<Question | null>(null);
-  /** Interactive Images of the open book: asks first when chapters are pending (PySide6's Build pending). */
+  /** Interactive Images of the open book: asks first when chapters or characters are missing (PySide6's Build pending). */
   const buildPending = async () => {
     const run = () => void runJob("interactive_images");
-    let chapters = 0;
+    let message = "";
     try {
       await useSettings.getState().flushNow();   // the count follows the settings as shown
-      if (api && activeBookPath) chapters = (await api.interactivePending(activeBookPath)).chapters;
+      if (api && activeBookPath) {
+        const { chapters, characters } = await api.interactivePending(activeBookPath);
+        message = buildPendingQuestion(chapters, characters);
+      }
     } catch { /* the run says what is wrong */ }
-    if (chapters > 0) setQuestion({ title: BUILD_PENDING_TITLE, message: buildPendingQuestion(chapters), onYes: run });
+    if (message) setQuestion({ title: BUILD_PENDING_TITLE, message, onYes: run });
     else run();
   };
   const [savingAs, setSavingAs] = useState(false);

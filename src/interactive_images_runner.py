@@ -756,6 +756,40 @@ def _sheet_targets(refs, name, sheet_jobs):
     return {rel: parent for rel, parent in wanted.items() if rel in drawn}
 
 
+def _reference_needs(refs, name, settings, steps, regenerate, implicit, sheet_jobs=None):
+    """What the character step makes for ``name``: ``(profile, art, no_appearance)``; ``implicit``: no names were
+    given (a run, Generate all missing); ``no_appearance``: its art is left out because the profile gives none."""
+    user_images, drawn = core.character_images(refs, name)
+    need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
+    # a character without art gets every reference sheet the profile plans (its outfits and accessories, up to
+    # Reference sheets per character); one with any art (yours, or sheets Glossarion drew) gets none unless you
+    # asked again: only Add additional art adds the sheets it has not got yet
+    need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+    if implicit and core.is_not_visible(refs, name):
+        need_profile = need_art = False   # "Not a visible thing": never asked again (a card's own button asks anyway)
+    if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
+        need_art = True
+    if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
+        need_art = True
+    no_appearance = bool(need_art and not need_profile and implicit and settings.skip_unspecified_art
+                         and core.appearance_unspecified(core.profile_text(refs, name)))
+    return need_profile, need_art and not no_appearance, no_appearance
+
+
+def missing_reference_count(config, output_dir, glossary_path=None):
+    """How many characters a run makes a missing profile or reference picture for before its chapters (0 when **Make
+    missing profiles and pictures when a run starts** is off): the number in **Build pending**'s question.
+    ``glossary_path`` as in :func:`run_interactive_images`."""
+    settings = core.settings_from_config(config)
+    if not settings.reference_auto or not (settings.per_chapter > 0 or settings.per_chapter_auto):
+        return 0
+    glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
+    entries = core.load_glossary_entries(output_dir, glossary, config=config) if glossary else []
+    refs = core.load_references(output_dir)
+    return sum(any(_reference_needs(refs, name, settings, ('profile', 'art'), False, True)[:2])
+               for name in core.selected_reference_characters(entries, settings, refs))
+
+
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
                       probe, stop_event, log, on_progress, result, batch, skip_rules, text_model, sheet_jobs=None,
                       refs=None, lock=None, expand=False, persist=True):
@@ -788,7 +822,6 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     # Generate all missing and a run (no names given) draw no picture of a character whose profile gives no
     # appearance; a card's own button names its character and draws it anyway
     implicit = names is None
-    skip_unspecified = implicit and settings.skip_unspecified_art
     if names is None:
         names = core.selected_reference_characters(entries, settings, refs)   # glossary ones, then hand-added
     else:
@@ -798,23 +831,9 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     plan = []
     for name in names:
         with lock:
-            user_images, drawn = core.character_images(refs, name)
-            need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
-            if implicit and core.is_not_visible(refs, name):
-                need_profile = False   # "Not a visible thing": never asked again (a card's own button asks anyway)
-            # a character without art gets every reference sheet the profile plans (its outfits and accessories, up
-            # to Reference sheets per character); one with any art (yours, or sheets Glossarion drew) gets none
-            # unless you asked again: only Add additional art adds the sheets it has not got yet
-            need_art = 'art' in steps and (regenerate or not (user_images or drawn))
-            if implicit and core.is_not_visible(refs, name):
-                need_art = False
-            if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
-                need_art = True
-            if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
-                need_art = True
-            if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
-                    core.profile_text(refs, name)):
-                need_art = False
+            need_profile, need_art, no_appearance = _reference_needs(refs, name, settings, steps, regenerate, implicit,
+                                                                     sheet_jobs)
+            if no_appearance:
                 log(f"👤 Interactive Images: no reference image of {name}: the profile gives no appearance")
         if need_profile or need_art:
             plan.append((name, need_profile, need_art))
@@ -921,7 +940,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     result.errors.append(f"{name}: profile: {exc}")
                 log(f"⚠️ Interactive Images: profile of {name} failed: {exc}")
                 _notify(on_progress, name, 'failed', None)
-        if need_art and skip_unspecified:
+        if need_art and implicit and settings.skip_unspecified_art:
             with lock:
                 unspecified = core.appearance_unspecified(core.profile_text(refs, name))
                 if unspecified:

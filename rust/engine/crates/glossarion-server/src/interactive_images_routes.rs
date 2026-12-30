@@ -1282,8 +1282,8 @@ async fn expand_style_route(State(st): State<AppState>, headers: HeaderMap, Json
     }
 }
 
-/// How many chapters of the book (`folder`) an Interactive Images run would make pictures for (`{chapters}`: the
-/// number in its question).
+/// What an Interactive Images run of the book (`folder`) would make (`{chapters, characters}`: the numbers in its
+/// question; `characters` get their missing profile or reference picture first).
 async fn pending_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -1292,11 +1292,14 @@ async fn pending_route(State(st): State<AppState>, headers: HeaderMap, Json(body
     let count = tokio::task::spawn_blocking(move || {
         let book = st.db.get_book(&folder).ok().flatten()?;
         let chapters = ii::book_chapters(&st.progress, &book).ok()?;
-        Some(ii::pending_chapter_count(&chapters, &st.config.get_all().unwrap_or_default(), Path::new(&book.output_folder)))
+        let cfg = st.config.get_all().unwrap_or_default();
+        let out = Path::new(&book.output_folder);
+        let (entries, _) = book_entries(&st, &folder, out, &cfg);
+        Some((ii::pending_chapter_count(&chapters, &cfg, out), ii::missing_reference_count(&entries, &cfg, out)))
     })
     .await;
     match count {
-        Ok(Some(chapters)) => Json(json!({"chapters": chapters})).into_response(),
+        Ok(Some((chapters, characters))) => Json(json!({"chapters": chapters, "characters": characters})).into_response(),
         Ok(None) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Book not found"),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Counting failed"),
     }

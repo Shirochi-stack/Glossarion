@@ -7693,6 +7693,50 @@ impl RefOptions {
     }
 }
 
+/// The character step's work: `(name, profile, art)` for each entry, and the names whose art is left out because the
+/// profile gives no appearance.
+fn reference_plan(
+    entries: &[GEntry],
+    s: &Settings,
+    refs: &References,
+    draws: bool,
+    o: &RefOptions,
+) -> (Vec<(String, bool, bool)>, Vec<String>) {
+    // a card's button names its entries and draws them whatever their profile says
+    let named = o.names.is_some();
+    let names: Vec<String> = match &o.names {
+        None => selected_reference_characters(entries, s, refs),
+        Some(given) => {
+            let mut seen: HashSet<String> = HashSet::new();
+            given.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty() && seen.insert(fold(n))).collect()
+        }
+    };
+    let mut plan: Vec<(String, bool, bool)> = Vec::new();
+    let mut no_appearance = Vec::new();
+    for name in names {
+        let (user, drawn) = refs.character_images(&name);
+        let mut need_profile = o.profile && (o.regenerate || refs.profile_text(&name).is_empty());
+        // a character without art gets every reference sheet the profile plans (its outfits and
+        // accessories, up to Reference sheets per character); one with any art (yours, or sheets
+        // Glossarion drew) gets none: only Add additional art adds the sheets it has not got yet
+        let mut need_art = o.art && draws && (o.regenerate || run_draws_art(&user, &drawn));
+        // "Not a visible thing": a run never asks again (a card's own button asks anyway)
+        if !named && refs.is_not_visible(&name) {
+            need_profile = false;
+            need_art = false;
+        }
+        // a run draws no picture of a character whose profile gives no appearance
+        if need_art && !need_profile && !named && skips_unspecified_art(s, refs, &name) {
+            need_art = false;
+            no_appearance.push(name.clone());
+        }
+        if need_profile || need_art {
+            plan.push((name, need_profile, need_art));
+        }
+    }
+    (plan, no_appearance)
+}
+
 /// What [`Ctx::build_references_with`] made.
 #[derive(Default, Clone)]
 struct RefOutcome {
@@ -8316,39 +8360,7 @@ impl Ctx<'_> {
     /// What [`Ctx::build_references_with`] does for `o`: `(name, its profile, its art)`, and the entries a run draws no
     /// picture of because their profile gives no appearance.
     fn reference_plan(&self, o: &RefOptions) -> (Vec<(String, bool, bool)>, Vec<String>) {
-        // a card's button names its entries and draws them whatever their profile says
-        let named = o.names.is_some();
-        let names: Vec<String> = match &o.names {
-            None => selected_reference_characters(&self.entries, &self.s, &self.refs),
-            Some(given) => {
-                let mut seen: HashSet<String> = HashSet::new();
-                given.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty() && seen.insert(fold(n))).collect()
-            }
-        };
-        let mut plan: Vec<(String, bool, bool)> = Vec::new();
-        let mut no_appearance = Vec::new();
-        for name in names {
-            let (user, drawn) = self.refs.character_images(&name);
-            let mut need_profile = o.profile && (o.regenerate || self.refs.profile_text(&name).is_empty());
-            // a character without art gets every reference sheet the profile plans (its outfits and
-            // accessories, up to Reference sheets per character); one with any art (yours, or sheets
-            // Glossarion drew) gets none: only Add additional art adds the sheets it has not got yet
-            let mut need_art = o.art && self.route.is_some() && (o.regenerate || run_draws_art(&user, &drawn));
-            // "Not a visible thing": a run never asks again (a card's own button asks anyway)
-            if !named && self.refs.is_not_visible(&name) {
-                need_profile = false;
-                need_art = false;
-            }
-            // a run draws no picture of a character whose profile gives no appearance
-            if need_art && !need_profile && !named && skips_unspecified_art(&self.s, &self.refs, &name) {
-                need_art = false;
-                no_appearance.push(name.clone());
-            }
-            if need_profile || need_art {
-                plan.push((name, need_profile, need_art));
-            }
-        }
-        (plan, no_appearance)
+        reference_plan(&self.entries, &self.s, &self.refs, self.route.is_some(), o)
     }
 
     /// [`Ctx::build_references`] for the names and steps of `o`: a run (the selected characters, what they lack),
@@ -9963,6 +9975,16 @@ fn pending_work(
         .into_iter()
         .partition(|c| media_plan.get(&c.key) != Some(&crate::interactive_gifs::ChapterMedia::None));
     (work, ranged, media_plan)
+}
+
+/// How many characters a run makes a missing profile or reference picture for before its chapters (0 when *Make
+/// missing profiles and pictures when a run starts* is off): the other number in **Build pending**'s question.
+pub fn missing_reference_count(entries: &[GEntry], cfg: &Map<String, Value>, out_dir: &Path) -> usize {
+    let s = Settings::from_map(cfg);
+    if !s.reference_auto || !s.wants_images() {
+        return 0;
+    }
+    reference_plan(entries, &s, &References::load(out_dir), true, &RefOptions::run()).0.len()
 }
 
 /// How many chapters **Build pending** would make pictures for (its question's number).
@@ -12991,6 +13013,16 @@ mod tests {
         let run = RefOptions { names: None, regenerate: false, profile: true, art: true, expand: false };
         ctx.refs.picked = Some(vec!["Silver Key".to_string()]);
         ctx.refs.save(out).unwrap();
+        // the number in Build pending's question
+        let mut settings = Map::new();
+        assert_eq!(missing_reference_count(&ctx.entries, &settings, out), 0, "never asked again");
+        let mut asked_again = References::load(out);
+        asked_again.set_not_visible("Silver Key", false);
+        let other = tempfile::tempdir().unwrap();
+        asked_again.save(other.path()).unwrap();
+        assert_eq!(missing_reference_count(&ctx.entries, &settings, other.path()), 1);
+        settings.insert("interactive_images_reference_auto".into(), json!(false));
+        assert_eq!(missing_reference_count(&ctx.entries, &settings, other.path()), 0);
         let chapters = ctx.chapters.clone();
         ctx.build_references_with(&chapters, &run).await.unwrap();
         assert_eq!((text.seen.lock().unwrap().len(), server.seen.lock().unwrap().len()), (1, 1));

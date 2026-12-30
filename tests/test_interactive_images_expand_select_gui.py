@@ -210,16 +210,25 @@ def test_build_pending_asks_with_the_number_once_together_with_the_existing_imag
     assert pending
     asked.answer = False
     panel.build_btn.click()
-    assert asked == [(core.BUILD_PENDING_TITLE, core.build_pending_question(pending))] and not calls
+    missing = panel._missing_characters()
+    question = core.build_pending_question(pending, missing)
+    assert missing and f"pictures of {missing} character" in question
+    assert asked == [(core.BUILD_PENDING_TITLE, question)] and not calls
     monkeypatch.setattr(core, 'existing_images_warning', lambda _s: "It has pictures.\n\nThey stay. Continue?")
     panel.build_btn.click()
-    assert len(asked) == 2 and asked[1][1] == core.build_pending_question(pending) + "\n\nIt has pictures.\n\nThey stay."
+    assert len(asked) == 2 and asked[1][1] == question + "\n\nIt has pictures.\n\nThey stay."
     monkeypatch.setattr(core, 'existing_images_warning', lambda _s: '')
     asked.answer = True
     panel.build_btn.click()
     _wait_run(owner)
     assert calls == [1] and len(asked) == 3
-    monkeypatch.setattr(ipc, 'needs_build', lambda _row: False)               # nothing pending: no question
+    monkeypatch.setattr(ipc, 'needs_build', lambda _row: False)               # the run would still draw characters
+    asked.answer = False
+    panel.build_btn.click()
+    assert asked[3][1].startswith("No chapter is pending. Make the missing profiles") and calls == [1]
+    asked.answer = True
+    del asked[3:]
+    owner.config['interactive_images_reference_auto'] = False                  # nothing to make: no question
     panel.build_btn.click()
     _wait_run(owner)
     assert len(asked) == 3 and calls == [1, 1]

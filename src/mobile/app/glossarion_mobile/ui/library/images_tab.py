@@ -415,7 +415,7 @@ class ImagesTab:
 
         book, service = self.page.book or {}, self.page.service
         sources = [str(book.get("raw_source_path") or "")]
-        if not await (confirm_build_pending(self.ctx, sources, lambda: pm.pending_chapters(service, book))
+        if not await (confirm_build_pending(self.ctx, sources, lambda: pm.pending_counts(service, book))
                       if keys is None else confirm_existing_images(self.ctx, sources)) \
                 or self.build_reason() is not None:
             return None

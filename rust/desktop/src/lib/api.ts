@@ -1911,9 +1911,9 @@ export class Api {
   /** ✨ Expand Art style reference: starts the job; its output is the new picture, already stored as the art style. */
   interactiveExpandStyle = (folder: string) =>
     this.request<JobInfo>("/api/interactive-images/expand-style", { method: "POST", body: JSON.stringify({ folder }) });
-  /** How many chapters an Interactive Images run of the book would make pictures for. */
+  /** How many chapters an Interactive Images run of the book would make pictures for, and how many characters it makes first. */
   interactivePending = (folder: string) =>
-    this.request<{ chapters: number }>("/api/interactive-images/pending", { method: "POST", body: JSON.stringify({ folder }) });
+    this.request<{ chapters: number; characters: number }>("/api/interactive-images/pending", { method: "POST", body: JSON.stringify({ folder }) });
   /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
   interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>
     this.request<JobInfo>("/api/interactive-images/regenerate-sheet", {

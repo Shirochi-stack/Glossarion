@@ -330,23 +330,32 @@ async def ask_yes_no(ctx: Any, title: str, body: str, extras: Optional[Sequence[
     return await ask(ctx, title=title, body=body, centered=True, extras=extras)
 
 
-async def confirm_build_pending(ctx: Any, sources: Sequence[str], count: Callable[[], int]) -> bool:
-    """**Build pending**: one question with the number of chapters (``count``: blocking). Nothing pending asks nothing,
-    and a book whose existing pictures are asked about gets only that question."""
+def missing_characters(config: Any, folder: str) -> int:
+    """Blocking: how many characters a run makes a missing profile or picture for before its chapters."""
+    import interactive_images_runner as runner
+
+    core = _core()
+    return runner.missing_reference_count(config, folder,
+                                          core.find_book_glossary(folder, core.glossary_resolver(config)) or "")
+
+
+async def confirm_build_pending(ctx: Any, sources: Sequence[str], count: Callable[[], tuple]) -> bool:
+    """**Build pending**: one question with the number of chapters and of characters whose missing profile or picture is
+    made first (``count``: both, blocking). Nothing to make asks nothing, and a book whose existing pictures are asked about gets only that question."""
     core = _core()
     if ctx.extras.get("counting_pending"):
         return False   # a second tap while the chapters are counted: one question is enough
     ctx.extras["counting_pending"] = True
     try:
         warned = await ctx.io(core.existing_images_warning, [str(s) for s in sources or () if s])
-        chapters = 0 if warned else await ctx.io(count)
+        question = "" if warned else core.build_pending_question(*await ctx.io(count))
     except Exception:
         log.exception("the pending chapters could not be counted")
-        warned, chapters = "", 0
+        warned, question = "", ""
     finally:
         ctx.extras["counting_pending"] = False
-    if chapters:
-        return await ask_yes_no(ctx, core.BUILD_PENDING_TITLE, core.build_pending_question(chapters))
+    if question:
+        return await ask_yes_no(ctx, core.BUILD_PENDING_TITLE, question)
     return not warned or await confirm_existing_images(ctx, sources)
 
 
@@ -1560,7 +1569,7 @@ class InteractiveImagesScreen(Screen):
             self.ctx.say(reason)
             return None
         target = self.target
-        if not await confirm_build_pending(self.ctx, [self.source()], self._pending_chapters) \
+        if not await confirm_build_pending(self.ctx, [self.source()], self._pending_counts) \
                 or self.target is not target or self.build_reason() is not None:
             return None
         from glossarion_mobile.services.jobs import JobSpec
@@ -1572,13 +1581,14 @@ class InteractiveImagesScreen(Screen):
         self._render_book()
         return job_id
 
-    def _pending_chapters(self) -> int:
-        """Blocking: how many chapters Build pending works on (as the job counts them)."""
+    def _pending_counts(self) -> tuple:
+        """Blocking: how many chapters Build pending works on and how many characters it makes first (as the job counts
+        them)."""
         import interactive_images_progress_core as ipc
 
         config = self.ctx.config_snapshot()
         rules = ipc.glossary_skip_rules(config, _core().glossary_resolver(config))
-        return len(ipc.pending_keys(ipc.open_progress(self.folder, rules)))
+        return len(ipc.pending_keys(ipc.open_progress(self.folder, rules))), missing_characters(config, self.folder)
 
     def _on_job_end(self, snap: Any) -> None:
         if getattr(snap, "id", None) in (self.refs_job, self.expand_job):

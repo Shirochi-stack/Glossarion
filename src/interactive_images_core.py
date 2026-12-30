@@ -2979,10 +2979,19 @@ _GENERATE_REFERENCES_ONE_STEP = {
 BUILD_PENDING_TITLE = "Build pending"
 
 
-def build_pending_question(chapters):
-    """The **Build pending** question for ``chapters`` chapters (a count)."""
-    return (f"Make the pictures of {chapters} pending chapter{'' if chapters == 1 else 's'}?\n\n"
-            "This sends text and image requests to your models.")
+def build_pending_question(chapters, characters=0):
+    """The **Build pending** question: ``chapters`` to build and ``characters`` whose missing profile or reference
+    picture the run makes first (counts; '' when both are 0: nothing is sent, nothing is asked)."""
+    who = f"{characters} character{'' if characters == 1 else 's'}"
+    if chapters:
+        text = f"Make the pictures of {chapters} pending chapter{'' if chapters == 1 else 's'}?"
+        if characters:
+            text += f"\n\nThe missing profiles and reference pictures of {who} are made first."
+    elif characters:
+        text = f"No chapter is pending. Make the missing profiles and reference pictures of {who}?"
+    else:
+        return ''
+    return text + "\n\nThis sends text and image requests to your models."
 
 
 def generate_references_question(choice='both'):

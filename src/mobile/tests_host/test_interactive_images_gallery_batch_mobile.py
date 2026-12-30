@@ -885,8 +885,14 @@ def test_a_second_tap_on_build_pending_does_not_ask_twice_and_expand_stops_only_
             await screen.load_references()
             ctx.extras["answers"] = [False, False]
             asked = len(ctx.extras.get("asked") or ())
-            answers = await asyncio.gather(*(ix.confirm_build_pending(ctx, [], lambda: 3) for _ in range(2)))
+            answers = await asyncio.gather(*(ix.confirm_build_pending(ctx, [], lambda: (3, 0)) for _ in range(2)))
             assert answers == [False, False] and len(ctx.extras["asked"]) == asked + 1
+            # no chapter pending, but the run would draw characters: asked too; nothing at all: not asked
+            ctx.extras["answers"] = [False]
+            assert not await ix.confirm_build_pending(ctx, [], lambda: (0, 86))
+            assert "No chapter is pending" in ctx.extras["asked"][-1][2] and "86 characters" in ctx.extras["asked"][-1][2]
+            assert await ix.confirm_build_pending(ctx, [], lambda: (0, 0)) and len(ctx.extras["asked"]) == asked + 2
+            assert ix.missing_characters(ctx.config_snapshot(), str(folder)) >= 0
             # a book run is running and the expansion waits behind it (both adopted by a reopened page)
             running = await screen.generate_references(["Mira"], ("art",), True)
             screen._show_expanding("waiting")
