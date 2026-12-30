@@ -273,3 +273,20 @@ def test_the_expand_text_frames_no_character_and_an_unedited_old_copy_migrates_o
     assert not core.migrate_placeholder_texts(config) and core.placeholder_text(config, name) == core.OLD_EXPAND_STYLE_TEXT
     edited = {core.PLACEHOLDER_TEXTS_KEY: {name: 'mine'}}
     assert not core.migrate_placeholder_texts(edited) and core.placeholder_text(edited, name) == 'mine'
+
+
+def test_a_chapter_picture_gets_the_art_style_images_only_without_a_character_picture():
+    refs = {'characters': {'Mira': ['references/mira.png']}, 'generated': ['references/mira.png'],
+            'style': ['references/cover.png']}
+    # Tomas may well be on the cover: with Mira's sheet attached neither the cover nor its line goes along
+    picked = core.select_references(refs, ['Mira', 'Tomas'], 5)
+    assert picked == [('Mira', 'references/mira.png')]
+    label = core.placeholder_default('style_reference')
+    assert 'art style reference' not in core.reference_list_text(picked, 'Image {n}: {name}.', label)
+    # an object's picture is no character: the art style stays
+    extra = [('Silver Key', 'ch1_1.png')]
+    assert core.select_references(refs, ['Tomas'], 5, extra=extra) == extra + [(None, 'references/cover.png')]
+    assert core.select_references(refs, ['Mira'], 5, extra=extra) == [('Mira', 'references/mira.png')] + extra
+    alone = core.select_references(refs, ['Tomas'], 5)
+    assert alone == [(None, 'references/cover.png')]
+    assert 'Do not reuse any of its characters' in core.reference_list_text(alone, 'Image {n}: {name}.', label)
