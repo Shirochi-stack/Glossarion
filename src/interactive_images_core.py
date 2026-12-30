@@ -2846,8 +2846,9 @@ def clamp_viewer_zoom(scale, fit_scale):
 def select_references(refs, scene_characters, max_refs, sheets_sent=None, extra=()):
     """``[(name, relative path)]`` for one image: the first image of each scene character (plan order), then
     each one's second image, and so on up to ``max_refs``; then the ``extra`` pictures (``[(name, path)]``: the
-    gallery pictures of objects, :func:`gallery_picture`) in the slots left; the remaining slots take the style
-    references in order (name ``None``).
+    gallery pictures of objects, :func:`gallery_picture`) in the slots left; without any character picture the
+    remaining slots take the style references in order (name ``None``). A character's picture shows the art style
+    already, and a style picture beside it could give the scene one of its own characters twice or not at all.
 
     A character's images are in its card's order (:func:`character_pictures`: the order you set, else your own
     images then the reference sheets Glossarion drew in their plan order), with at most ``sheets_sent`` of the drawn
@@ -2882,12 +2883,13 @@ def select_references(refs, scene_characters, max_refs, sheets_sent=None, extra=
             if depth < len(paths) and len(picked) < max_refs:
                 picked.append(paths[depth])
         depth += 1
+    styles = () if picked else (refs or {}).get('style') or ()
     for name, path in extra or ():
         if len(picked) >= max_refs:
             break
         if path not in [rel for _n, rel in picked]:
             picked.append((name, path))
-    for path in (refs or {}).get('style') or ():
+    for path in styles:
         if len(picked) >= max_refs:
             break
         picked.append((None, path))

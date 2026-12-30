@@ -380,7 +380,7 @@ def test_every_word_of_every_request_comes_from_a_template_a_placeholder_text_or
             checked += 1
     assert checked >= 6
     first_image = [r for r in sent if r['kind'] == 'image'][0]['messages'][-1]['content'][0]['text']
-    assert 'zqstylereference' in first_image          # the art-style reference label is the placeholder text
+    assert 'zqwho' in first_image and 'zqstylereference' not in first_image   # no art style beside Mira's picture
 
 
 def test_no_request_text_literals_remain_in_the_runner_and_core():

@@ -2357,7 +2357,9 @@ def _image_record(output_dir, name):
 
 def _fix_references(output_dir, record, limit):
     """``[(name or None, relative path)]``: the reference images the picture was drawn with (its record's
-    ``refs``) that still exist, named after the character whose images hold them (None = an art-style image)."""
+    ``refs``) that still exist, named after the character whose images hold them (None = an art-style image or an
+    object's gallery picture). The book's art-style images are left out beside a character's picture
+    (:func:`core.select_references`), also for a picture drawn before that rule."""
     refs = core.load_references(output_dir)
     folder = core.interactive_dir(output_dir)
     owners = {}
@@ -2365,10 +2367,14 @@ def _fix_references(output_dir, record, limit):
         for rel in paths:
             owners.setdefault(rel, name)
     picked = []
-    for rel in record.get('refs') or ():
-        rel = str(rel)
+    used = [str(rel) for rel in record.get('refs') or ()]
+    styles = set(refs.get('style') or ()) if any(
+        rel in owners and os.path.isfile(os.path.join(folder, rel)) for rel in used) else ()
+    for rel in used:
         if len(picked) >= limit:
             break
+        if rel in styles:
+            continue
         if os.path.isfile(os.path.join(folder, rel)):
             picked.append((owners.get(rel), rel))
     return picked
