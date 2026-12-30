@@ -173,7 +173,7 @@ def _gallery(tmp_path, monkeypatch, painter, **extra):
     return gallery, ctx, jobs, folder
 
 
-async def _until(check, limit=8.0):
+async def _until(check, limit=45.0):   # (the first read imports the whole backend: 14 s on a busy PC)
     end = time.monotonic() + limit
     while not check():
         assert time.monotonic() < end, "timed out"
@@ -850,6 +850,48 @@ def test_cards_show_each_finished_character_while_the_job_runs(tmp_path):
             views[-1](None)
             await _until(lambda: core.profile_text(screen.refs, "Mira") == "A new profile.")
             assert screen.cards["Mira"].status.value == "" and screen.cards["Tomas"].status.value == "working…"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_character_whose_profile_failed_and_art_was_drawn_counts_once(tmp_path, monkeypatch):
+    from glossarion_mobile import job_kinds
+
+    def build(*_a, on_progress=None, **_k):
+        for name, status in (("Mira", "start"), ("Mira", "failed"), ("Mira", "done"), ("Tomas", "done")):
+            on_progress(name, status)
+        return runner.ReferenceBuildResult(images=2)
+
+    folder, sent = _chars()._book_with_references(tmp_path), []
+    monkeypatch.setattr(runner, "build_character_references", build)
+    job = _base()._u7().FakeCtx(
+        types.SimpleNamespace(config={}), inputs=(str(folder),), config={},
+        params={"references": {"names": ["Mira", "Tomas"], "steps": ["profile", "art"], "regenerate": True}},
+        host=types.SimpleNamespace(emit=lambda kind, **data: sent.append((kind, data.get("completed")))))
+    assert job_kinds.get_kind("interactive_images").run(job)["ok"] is True
+    assert [n for kind, n in sent if kind == "progress"] == [0, 1, 1, 2]
+
+
+def test_a_second_tap_on_build_pending_does_not_ask_twice_and_expand_stops_only_its_own_job(tmp_path):
+    folder = _chars()._book_with_references(tmp_path)
+
+    async def scenario():
+        from glossarion_mobile.ui.tools import interactive_images as ix
+
+        screen, ctx, _store, jobs = _chars()._screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            ctx.extras["answers"] = [False, False]
+            asked = len(ctx.extras.get("asked") or ())
+            answers = await asyncio.gather(*(ix.confirm_build_pending(ctx, [], lambda: 3) for _ in range(2)))
+            assert answers == [False, False] and len(ctx.extras["asked"]) == asked + 1
+            # a book run is running and the expansion waits behind it (both adopted by a reopened page)
+            running = await screen.generate_references(["Mira"], ("art",), True)
+            screen._show_expanding("waiting")
+            await screen.expand_style_reference()
+            assert jobs.stops == ["waiting"] and running != "waiting"
         finally:
             screen.dispose()
 

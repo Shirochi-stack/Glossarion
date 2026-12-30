@@ -348,12 +348,17 @@ async def confirm_build_pending(ctx: Any, sources: Sequence[str], count: Callabl
     """**Build pending**: one question with the number of chapters (``count``: blocking). Nothing pending asks nothing,
     and a book whose existing pictures are asked about gets only that question."""
     core = _core()
+    if ctx.extras.get("counting_pending"):
+        return False   # a second tap while the chapters are counted: one question is enough
+    ctx.extras["counting_pending"] = True
     try:
         warned = await ctx.io(core.existing_images_warning, [str(s) for s in sources or () if s])
         chapters = 0 if warned else await ctx.io(count)
     except Exception:
         log.exception("the pending chapters could not be counted")
         warned, chapters = "", 0
+    finally:
+        ctx.extras["counting_pending"] = False
     if chapters:
         return await ask_yes_no(ctx, core.BUILD_PENDING_TITLE, core.build_pending_question(chapters))
     return not warned or await confirm_existing_images(ctx, sources)
@@ -3149,14 +3154,14 @@ class InteractiveImagesScreen(Screen):
         self._render_book()
         return job_id
 
-    def stop_references(self) -> bool:
-        """⏹ Stop: ends the job after the current request."""
-        snap = self.watch.active()
+    def stop_references(self, job_id: Optional[str] = None) -> bool:
+        """⏹ Stop: ends the job (``job_id``: that one, not the one running before it) after the current request."""
+        job_id = job_id or getattr(self.watch.active(), "id", None)
         jobs = self.ctx.jobs
-        if snap is None or jobs is None:
+        if job_id is None or jobs is None:
             return False
-        jobs.request_stop(snap.id)
-        if snap.id == self.expand_job:
+        jobs.request_stop(job_id)
+        if job_id == self.expand_job:
             self._show_expand_note("Stopping…", running=True)
         else:
             self._show_refs_status("Stopping after the current request…")
@@ -3179,7 +3184,7 @@ class InteractiveImagesScreen(Screen):
                 self.cards_dirty[name] = True
         if not str(getattr(snap.state, "value", snap.state)).endswith("STOPPING"):
             total = int(getattr(snap.progress, "total", 0) or 0)
-            self._show_refs_status(f"{len(finished)} of {total} done" if finished and total else "Working…")
+            self._show_refs_status(f"{len(set(finished))} of {total} done" if finished and total else "Working…")
         self._settle()
         if finished:
             self.refs_behind = True
@@ -3464,7 +3469,7 @@ class InteractiveImagesScreen(Screen):
         """**✨ Expand Art style reference** (its Stop while it runs): asks, then the job draws one picture in the
         shown art style and stores it as the art style reference."""
         if self.expand_job is not None:
-            self.stop_references()
+            self.stop_references(self.expand_job)
             return None
         core = _core()
         if self.expand_reason() is not None \

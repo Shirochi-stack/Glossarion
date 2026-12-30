@@ -270,7 +270,7 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
     else:
         total = len(core.selected_reference_characters(core.load_glossary_entries(folder, glossary or None, owner, config), config,
                                                        core.load_references(folder)))
-    done, finished, lock = [0], [], threading.Lock()
+    finished, lock = [], threading.Lock()
     ctx.phase("Character references")
     ctx.host.emit("progress", label="Character references", completed=0, total=total)
 
@@ -279,10 +279,9 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
             ctx.phase(f"Character references: {name}")
             return
         with lock:
-            done[0] += 1
-            finished.append(name)
+            finished.append(name)   # (twice when a character's profile failed and its art was still drawn)
             ctx.set_result(references_finished=list(finished))   # these cards stop saying "working…"
-            ctx.host.emit("progress", label="Character references", completed=min(done[0], max(total, 1)),
+            ctx.host.emit("progress", label="Character references", completed=min(len(set(finished)), max(total, 1)),
                           total=total)
 
     result = runner.build_character_references(
