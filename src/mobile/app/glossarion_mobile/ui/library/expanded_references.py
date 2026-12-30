@@ -142,6 +142,8 @@ class ExpandedReferences:
         self.none_button.disabled = not any(row["on"] for row in rows)
         self._push(*self.column, *(card.tile.control for card in self.shown))
         self.filler.start()
+        if self.viewer is not None and self.viewer._remove_keys is not None:   # it is open: the new set
+            self.viewer.refresh_items()
 
     def _push(self, *controls: Any) -> None:
         if self.sheet is not None:

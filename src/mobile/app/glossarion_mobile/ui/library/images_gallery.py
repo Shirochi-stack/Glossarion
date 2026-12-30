@@ -1556,11 +1556,14 @@ class ImageViewer:
         image = self.image
 
         def say(text: str) -> None:
-            if self.image is image:
+            if self.image.path == image.path:   # (the same picture may have been read again meanwhile)
                 self.info.value = self.info.tooltip = text
                 self._push(self.info)
 
-        return await save_image(self.ctx, image.path, say)
+        name = os.path.basename(str(getattr(image, "file", "") or ""))   # (a cropped copy's own name is a hash)
+        same_type = os.path.splitext(name)[1].lower() == os.path.splitext(image.path)[1].lower()
+        return await save_image(self.ctx, image.path, say,
+                                name if same_type and name != os.path.basename(image.path) else "")
 
     async def export(self, path: str) -> Any:
         """Per-clip export: the file's export options (share / save), the app's own FileBridge."""

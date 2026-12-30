@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import logging
 import os
 import time
@@ -752,14 +753,19 @@ class _CharacterCard:
         self.control = IsolatedContainer(
             content=self.column, padding=ft.Padding.symmetric(horizontal=10, vertical=6),
             bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{n}")
+        self.phone: Optional[bool] = None
         self.arrange(surface.size_class(getattr(ctx, "page", None)) is SizeClass.PHONE)
 
-    def arrange(self, phone: bool) -> None:
+    def arrange(self, phone: bool) -> bool:
         """Priority and Narrator stand after the name; on a phone, under the picture on a line of their own (beside
-        the 16:9 picture there is no room for them)."""
+        the 16:9 picture there is no room for them). False: nothing moved."""
+        if phone == self.phone:
+            return False
+        self.phone = phone
         self.top.controls = [*self.facts] if phone else [*self.facts, *self.choices]
         self.choices_row.controls = [*self.choices] if phone else []
         self.choices_row.visible = phone
+        return True
 
     # ---- the folded row -----------------------------------------------------------------------------
 
@@ -1563,6 +1569,9 @@ class InteractiveImagesScreen(Screen):
         if value == core.STYLE_REFERENCE_NONE or value != self.style_ref_read.get("value") or not path:
             return None
         image = ipc.viewer_picture(path, f"Art style reference: {core.style_reference_label(value)}")
+        if path != self.style_ref_read.get("path"):   # the cropped copy has no name of its own
+            stem = os.path.splitext(os.path.basename(self.style_ref_read["path"]))[0]
+            image = dataclasses.replace(image, file=f"{stem}_crop.png")
         viewer = ImageViewer(self.ctx, image, key="ix-style")
         self.sheet = self.viewer = viewer
         if self.ctx.page is not None:
@@ -2302,8 +2311,8 @@ class InteractiveImagesScreen(Screen):
     def apply_size_class(self, size_class: Any) -> None:
         """Two columns on wide windows, one list below (the cards and what is typed in them are kept)."""
         for card in self.cards.values():
-            card.arrange(size_class is SizeClass.PHONE)
-            self.ctx.push(card.control)
+            if card.arrange(size_class is SizeClass.PHONE):
+                self.ctx.push(card.control)
         wide = is_wide(size_class)
         if getattr(self, "characters_layout", None) is None or wide == self.characters_wide:
             return
@@ -3295,16 +3304,17 @@ class InteractiveImagesScreen(Screen):
         return core.find_book_glossary(self.folder, core.glossary_resolver(self.ctx.config_snapshot())) \
             if self.folder else None
 
-    async def pick_image_paths(self, title: str = "Select reference images", multiple: bool = True) -> list:
-        files = self.ctx.files
+    async def pick_image_paths(self, title: str = "Select reference images", multiple: bool = True,
+                               say: Optional[Callable[[str], Any]] = None) -> list:
+        files, say = self.ctx.files, say or self.ctx.say
         if files is None:
-            self.ctx.say("Picking files is not available in this session")
+            say("Picking files is not available in this session")
             return []
         try:
             picked = await files.pick_files(target="inbox", allowed_extensions=IMAGE_EXTENSIONS,
                                             allow_multiple=multiple, dialog_title=title)
         except Exception as exc:
-            self.ctx.say(f"Could not pick the file: {exc}")
+            say(f"Could not pick the file: {exc}")
             return []
         return [getattr(f, "path", None) for f in picked or () if getattr(f, "path", None)]
 
@@ -3509,7 +3519,8 @@ class InteractiveImagesScreen(Screen):
     async def add_expanded(self) -> None:
         """**📁 Add pictures…**: your own files, copied into the app's data folder like Your own image."""
         core = _core()
-        picked = await self.pick_image_paths("Add pictures to the expanded references")
+        picked = await self.pick_image_paths("Add pictures to the expanded references",
+                                             say=self.expanded_gallery.say)
         if not picked:
             return
         folder = os.path.join(getattr(self.ctx, "data_dir", "") or os.getcwd(), core.STYLE_REFERENCE_FOLDER, "expanded")
@@ -3535,8 +3546,9 @@ class InteractiveImagesScreen(Screen):
                 refused.append(os.path.basename(path))
                 continue
             os.makedirs(folder, exist_ok=True)
-            target = os.path.join(folder, os.path.basename(path))
-            if not same_content(path, target):
+            # by content: two pictures of one name are kept as "name" and "name (2)"
+            target = next((entry.path for entry in os.scandir(folder) if same_content(path, entry.path)), None)
+            if target is None:
                 target = unique_destination(folder, os.path.basename(path))
                 shutil.copyfile(path, target)
             kept.append(target)

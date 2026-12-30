@@ -56,15 +56,16 @@ class Files:
     """The file bridge: scripted picks, and the save dialog's answers."""
 
     def __init__(self, picks=(), saves=()):
-        self.picks, self.saves, self.asked, self.saved = list(picks), list(saves), [], []
+        self.picks, self.saves, self.asked, self.saved, self.names = list(picks), list(saves), [], [], []
 
     async def pick_files(self, **kwargs):
         self.asked.append(kwargs)
         return [types.SimpleNamespace(path=p) for p in (self.picks.pop(0) if self.picks else [])]
 
-    async def export(self, option, path, confirmed=False):
+    async def export(self, option, path, confirmed=False, name=None):
         from glossarion_mobile.services.files import SaveResult
 
+        self.names.append(name)
         self.saved.append((option, path))
         return self.saves.pop(0) if self.saves else SaveResult(True, location=path)
 
@@ -133,6 +134,59 @@ def test_the_gallery_ticks_adds_crops_and_removes(tmp_path):
                 gallery.remove(row["path"])
             await screen.load_style_thumb()
             assert store[core.STYLE_REFERENCE_KEY] == "halgakos_human" and not screen.expanded_button.visible
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_pictures_of_one_name_are_kept_once_each_and_an_open_viewer_follows(tmp_path):
+    first = _picture(tmp_path / "a.png")
+    (tmp_path / "one").mkdir(), (tmp_path / "two").mkdir()
+    same_name = [_picture(tmp_path / "one" / "hero.png", (1, 2, 3)), _picture(tmp_path / "two" / "hero.png", (9, 9, 9))]
+
+    async def scenario():
+        screen, ctx, store, _jobs, _folder = _screen(tmp_path, [_row(first)], [same_name, [same_name[1]]])
+        try:
+            gallery = screen.open_expanded()
+            await gallery.load()
+            await gallery.add()
+            assert [Path(r["path"]).name for r in store[core.STYLE_REFERENCE_EXPANDED_KEY]] == \
+                ["a.png", "hero.png", "hero (2).png"]
+            await gallery.add()   # the second one again: its copy is there already
+            assert len(core.expanded_references(store)) == 3
+            # a job that ends while the viewer is open: its picture joins the set (also mid-save)
+            viewer = gallery.open_viewer(first)
+            viewer._remove_keys = lambda: None
+            core.add_reference_sheet(store, _picture(tmp_path / "reference_sheet_1.png"))
+            await gallery.load()
+            assert len(viewer.items) == 4 and viewer.image.path == first
+
+            async def failing(**_kwargs):
+                raise OSError("no picker")
+            ctx.files.pick_files = failing
+            await gallery.add()
+            assert "no picker" in gallery.note.value   # in the sheet: a snackbar is behind it
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_cropped_art_style_picture_is_saved_under_a_readable_name(tmp_path):
+    first = _picture(tmp_path / "hero.png")
+
+    async def scenario():
+        screen, ctx, store, _jobs, _folder = _screen(tmp_path, [_row(first)])
+        try:
+            await screen.set_style_reference("expanded")
+            viewer = screen.open_style_reference()
+            assert await viewer.save_image() and ctx.files.names[-1] is None   # its own name
+            await screen.crop_style_reference()._on_save((0.0, 0.0, 0.5, 1.0))
+            viewer = screen.open_style_reference()
+            assert viewer.info.value == "hero_crop.png"
+            assert await viewer.save_image()
+            assert ctx.files.names[-1] == "hero_crop.png" and ctx.files.saved[-1][1] != first
         finally:
             screen.dispose()
 
@@ -248,6 +302,8 @@ def test_the_real_save_writes_the_same_bytes(tmp_path):
         said = []
         files = FileBridge(inbox_dir=str(tmp_path), platform="windows", picker_factory=Picker)
         assert await save_image(types.SimpleNamespace(files=files, say=said.append), path)
+        await save_image(types.SimpleNamespace(files=files, say=lambda text: None), path, name="hero_crop.png")
+        assert asked[1]["file_name"] == "hero_crop.png"
         assert asked[0]["file_name"] == "art.png" and target.read_bytes() == Path(path).read_bytes()
         assert said == ["Image saved"]
         assert not await save_image(types.SimpleNamespace(files=files, say=said.append), str(tmp_path / "gone.png"))
@@ -274,6 +330,7 @@ def test_a_card_shows_the_whole_sheet_and_a_phone_card_keeps_room(tmp_path):
             screen.apply_size_class(SizeClass.PHONE)
             assert card.choices_row.visible and card.narrator in card.choices_row.controls
             assert card.narrator not in card.top.controls
+            assert not card.arrange(True)   # already so: the card is not sent again
             screen.apply_size_class(SizeClass.TABLET)
             assert not card.choices_row.visible and card.narrator in card.top.controls
         finally:
