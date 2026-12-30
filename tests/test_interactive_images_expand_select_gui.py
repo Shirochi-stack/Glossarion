@@ -332,7 +332,7 @@ def test_the_bar_waits_while_a_job_runs(book):
 
 def test_the_card_buttons_sit_in_the_same_place_whatever_the_first_line_says(book):
     _owner_, editor = _editor(book)
-    editor.resize(1500, 800)
+    editor.resize(2600, 800)   # wide enough for one line whatever the fonts
     editor.show()
     names = _names(editor)
     cards = [editor._cards[name] for name in names[:2]]
@@ -341,6 +341,8 @@ def test_the_card_buttons_sit_in_the_same_place_whatever_the_first_line_says(boo
     cards[1].gender.hide()
     core.set_profile(editor.refs, names[1], 'x', 'auto')
     cards[1].refresh(editor.refs, '', '', None)
+    for card in cards:
+        card.thumb.setFixedHeight(140)   # taller than the text beside it, as with small fonts
     for _ in range(3):
         _app().processEvents()
     places = [[button.mapTo(card, button.rect().topLeft()).toTuple() for button in (card.profile_btn, card.art_btn)]

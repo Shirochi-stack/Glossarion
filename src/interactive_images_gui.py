@@ -2953,6 +2953,7 @@ class CharacterCard(QFrame):
         self.entry_more.linkActivated.connect(self._toggle_entry)
         entry_row.addWidget(self.entry_more, 0, Qt.AlignBottom)
         column.addLayout(entry_row)
+        column.addStretch(1)   # a thumbnail taller than the text: the lines stay at the top
         self._entry_text = ""
         self._entry_open = False
         outer.addWidget(self.head)

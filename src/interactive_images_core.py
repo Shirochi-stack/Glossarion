@@ -22,7 +22,6 @@ import os
 import re
 import shutil
 import tempfile
-import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -3116,6 +3115,7 @@ def cropped_style_reference(path, box):
         target = os.path.join(folder, name[:32] + '.png')
         if not os.path.isfile(target):
             os.makedirs(folder, exist_ok=True)
+            import threading   # here, not at load: the core stays loadable in a subinterpreter
             temp = f"{target}.{os.getpid()}.{threading.get_ident()}.part"
             image = crop_picture(path, box)
             (image if image.mode in ('RGB', 'RGBA', 'L') else image.convert('RGBA')).save(temp, 'PNG')
@@ -6713,5 +6713,5 @@ def load_glossary_entries(output_dir, path=None, owner=None, config=None):
 
 
 __all__ = [name for name in dir() if not name.startswith('_') and name not in (
-    'copy', 'difflib', 'hashlib', 'json', 'math', 'os', 're', 'shutil', 'threading', 'dataclass', 'field',
+    'copy', 'difflib', 'hashlib', 'json', 'math', 'os', 're', 'shutil', 'tempfile', 'threading', 'dataclass', 'field',
     'Dict', 'List', 'Optional', 'Tuple')]
