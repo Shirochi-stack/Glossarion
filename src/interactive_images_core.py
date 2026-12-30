@@ -2971,12 +2971,12 @@ def style_reference_options(config):
 
 #: the Yes / No questions of the buttons that send requests (all three apps)
 EXPAND_STYLE_LABEL = "✨ Expand Art style reference"
-EXPAND_STYLE_TIP = ("Draw one picture with over 8 new characters in the art style of the selected picture and use it as "
-                    "the art style reference")
+EXPAND_STYLE_TIP = ("Draw one picture with over 8 new characters in the art style of the selected picture and add it to "
+                    "your expanded references")
 EXPAND_STYLE_TITLE = "Expand Art style reference"
 EXPAND_STYLE_QUESTION = ("Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
-                         "This sends 1 image request to your image model. The new picture becomes the art style "
-                         "reference; the current one is kept and can be picked again.")
+                         "This sends 1 image request to your image model. The new picture is added to your "
+                         "expanded references, which become the art style reference.")
 CREATE_SHEET_LABEL = "📋 Create Reference sheet"
 CREATE_SHEET_TIP = "Pick a picture of a character and draw a reference sheet of it for your expanded references"
 CREATE_SHEET_TITLE = "Create Reference sheet"

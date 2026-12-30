@@ -3604,6 +3604,8 @@ class _ExpandedTile(QFrame):
         blocked = self.on_cb.blockSignals(True)
         self.on_cb.setChecked(row['on'])
         self.on_cb.blockSignals(blocked)
+        if hasattr(self.on_cb, '_update_checkmark'):   # its ✓ follows a signal, blocked here (Select all / none)
+            self.on_cb._update_checkmark()
 
     def show_picture(self):
         """The picture ``key`` (:func:`_portrait_key`; None: no file), once it is read."""
@@ -4127,7 +4129,7 @@ class ReferencesEditor(QWidget):
         self.expand_note.setWordWrap(True)
         self.expand_note.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
         self.expand_note.hide()
-        self.expand_note.linkActivated.connect(lambda _href: self._expanded_gallery or self.open_expanded_gallery())
+        self.expand_note.linkActivated.connect(lambda _href: self.open_expanded_gallery(toggle=False))
         # the gallery: while Expanded reference is chosen, the button beside the dropdown opens it
         expanded_row = QHBoxLayout()
         self.expanded_count = QLabel("")
@@ -4353,8 +4355,13 @@ class ReferencesEditor(QWidget):
         if self._expanded_gallery is not None:
             self._expanded_gallery.refresh()
 
-    def open_expanded_gallery(self):
-        """🖼 Expanded references…: the gallery (:class:`ExpandedReferencesDialog`); a second click closes it."""
+    def open_expanded_gallery(self, _checked=False, toggle=True):
+        """🖼 Expanded references…: the gallery (:class:`ExpandedReferencesDialog`); a second click closes it (``toggle``
+        False: the open one comes to the front)."""
+        if not toggle and self._expanded_gallery is not None and self._expanded_gallery.isVisible():
+            self._expanded_gallery.raise_()
+            self._expanded_gallery.activateWindow()
+            return self._expanded_gallery
         return toggle_window(self, '_expanded_gallery', lambda: ExpandedReferencesDialog(self, self.window()))
 
     def _sync_style_reference(self):
@@ -4877,7 +4884,7 @@ class ReferencesEditor(QWidget):
             self._work_cards(self.CARD_SLICE_S, settings)
         self._sync_empty_label()
         # while this page generates, the label is its Stop and stays clickable
-        generating = bool(self._running) and self._running.get('kind') != 'expand'
+        generating = bool(self._running) and not self._style_job()
         self.generate_split.setEnabled(generating or (enabled and bool(names) and not self._running
                                                       and not self._others_running()))
         self.add_char_btn.setEnabled(enabled and not self._running)

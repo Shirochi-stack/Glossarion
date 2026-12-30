@@ -90,6 +90,25 @@ def test_every_change_is_saved_at_once_and_shown_on_the_page(book, tmp_path):
     assert all(row['on'] for row in saved[-1][LIST]) and len(saved) == 3
 
 
+def test_the_drawn_tick_follows_select_all_and_none(book, tmp_path):
+    _owner, _page, gallery, _paths, _saved = _gallery(book, tmp_path)
+    ticks = [tile.on_cb._checkmark_label for tile in gallery.tiles.values()]     # the box's ✓ is a label over it
+    gallery.none_btn.click()
+    assert all(tick.isHidden() for tick in ticks)
+    gallery.all_btn.click()
+    assert not any(tick.isHidden() for tick in ticks)
+
+
+def test_the_notes_link_brings_the_open_gallery_to_the_front(book, tmp_path, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _owner, editor, gallery, _paths, _saved = _gallery(book, tmp_path)
+    raised = []
+    monkeypatch.setattr(ixg.ExpandedReferencesDialog, 'raise_', lambda self: raised.append(self))
+    editor.expand_note.linkActivated.emit('gallery')
+    assert raised == [gallery] and gallery.isVisible() and editor._expanded_gallery is gallery
+
+
 def test_added_pictures_are_your_own_and_in_rotation(book, tmp_path, monkeypatch):
     import interactive_images_gui as ixg
 
@@ -229,6 +248,8 @@ def test_create_reference_sheet_stops_and_says_so(book, asked, picked, monkeypat
     owner, editor = _editor(book)
     editor.sheet_btn.click()
     assert started.wait(10)
+    editor._render()                                                            # a filter changed meanwhile
+    assert not editor.generate_split.isEnabled()                                # Generate is not this job's Stop
     editor.sheet_btn.click()
     assert len(asked) == 1 and editor.sheet_btn.text() == 'Stopping…'
     _wait(editor)
@@ -248,6 +269,25 @@ def test_create_reference_sheet_waits_for_another_job_and_refuses_other_files(bo
     editor._sync_idle()
     assert not editor.sheet_btn.isEnabled()
     assert editor.create_reference_sheet() is False and 'Another job' in editor.expand_note.text()
+
+
+def test_the_sheet_is_kept_when_the_page_and_its_gallery_closed_meanwhile(book, tmp_path, asked, picked, monkeypatch):
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    gate = threading.Event()
+    monkeypatch.setattr(runner, 'create_reference_sheet',
+                        lambda *_a, **_k: gate.wait(10) and runner.FixResult(path=picked))
+    owner, editor, gallery, paths, saved = _gallery(book, tmp_path, count=1)
+    editor.sheet_btn.click()
+    job = editor._running
+    gallery.close()
+    editor.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    gate.set()
+    job['thread'].join(10)
+    assert _until(lambda: len(owner.config[LIST]) == 2)
+    assert owner.config[LIST][1] == {'path': picked, 'on': False, 'kind': 'sheet'} and saved[-1][LIST] == owner.config[LIST]
+    assert owner.config[LIST][0]['path'] == paths[0] and owner.config[core.STYLE_REFERENCE_KEY] == 'expanded'
 
 
 # ---- Save image… ---------------------------------------------------------------------------------------------------
