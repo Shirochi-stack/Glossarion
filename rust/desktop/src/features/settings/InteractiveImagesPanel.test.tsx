@@ -7,7 +7,7 @@ import { CARD_SHEET_LABEL } from "./interactiveQuestions";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { isTauri, pickPaths, pickSavePath } from "../../lib/platform";
-import { ADD_CHARACTER_LABEL, characterMatches, InteractiveImagesPanel, MAX_REGENERATE_VERSIONS, NEXT_VERSION_LABEL, PREVIOUS_VERSION_LABEL, REPLACE_ART_LABEL, USE_VERSION_LABEL,
+import { ADD_CHARACTER_LABEL, characterMatches, CharacterSearch, InteractiveImagesPanel, MAX_REGENERATE_VERSIONS, NEXT_VERSION_LABEL, PREVIOUS_VERSION_LABEL, REPLACE_ART_LABEL, USE_VERSION_LABEL,
   REGENERATE_IMAGE_LABEL, REGENERATE_IMAGE_TIP, REGENERATE_IMAGE_WORKING, STYLE_GENERATED_CHOOSE, STYLE_GENERATED_NONE, STYLE_GENERATED_PICKER_TITLE,
   VIEW_VERSIONS_LABEL, replaceArtPickerTitle, versionsToDraw, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, PROFILE_TYPE_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, shareRefs, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
@@ -1123,6 +1123,24 @@ describe("Sheet tools", () => {
     expect(screen.queryByTestId("viewer-title")).toBeNull();
   });
 
+  it("stays on a moved picture's place when a sheet replaces that picture", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    fireEvent.click(img("references/m3.png"));
+    expect(screen.getByTestId("viewer-title").textContent).toBe("Mira — armour (3 / 3)");
+    const [m1, m2] = toolRefs.characters[0].pictures!;
+    const withLast = (rel: string, label: string) => ({ ...toolRefs, characters: [{ ...toolRefs.characters[0],
+      pictures: [m1, sheetPic(rel, label, 1), { ...m2, title: "Mira — Red coat (3 / 3)" }] }, toolRefs.characters[1]] });
+    api.editInteractiveReferences.mockImplementation(async () => withLast("references/m3.png", "armour"));
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    await waitFor(() => expect(screen.getByTestId("viewer-title").textContent).toBe("Mira — armour (2 / 3)"));
+    // a job ends: the list is read again
+    api.interactiveReferences.mockImplementation(async () => withLast("references/m8.png", "Reference sheet"));
+    act(() => useWorkspace.setState({ currentJob: { ...job, id: "other", kind: "translate" } }));
+    act(() => useWorkspace.setState({ currentJob: null }));
+    await waitFor(() => expect(screen.getByTestId("viewer-title").textContent).toBe("Mira — Reference sheet (2 / 3)"));
+  });
+
   it("draws a chapter picture again from the gallery viewer and steps through its versions", async () => {
     const api = setup();
     const withVersions: InteractiveGallery = {
@@ -1847,6 +1865,44 @@ describe("Character search", () => {
     const c = { ...ch("Tomas Vale", "토마스"), profile: "A knight." };
     expect(["vale TOMAS", "tom", "토마", "vale 토마스"].map((q) => characterMatches(c, q))).toEqual([true, true, true, true]);
     expect(["knight", "tomas mira"].map((q) => characterMatches(c, q))).toEqual([false, false]);
+  });
+
+  it("keeps what is typed while the cards still follow the last search", async () => {
+    const onSearch = vi.fn();
+    const view = render(<CharacterSearch value="" onSearch={onSearch} />);
+    fireEvent.change(field(), { target: { value: "ab" } });
+    await waitFor(() => expect(onSearch).toHaveBeenLastCalledWith("ab"));
+    // hundreds of cards are being filtered for "ab" when the next letter comes
+    fireEvent.change(field(), { target: { value: "abc" } });
+    view.rerender(<CharacterSearch value="ab" onSearch={onSearch} />);
+    expect(field().value).toBe("abc");
+    await waitFor(() => expect(onSearch).toHaveBeenLastCalledWith("abc"));
+    view.rerender(<CharacterSearch value="abc" onSearch={onSearch} />);
+    view.rerender(<CharacterSearch value="" onSearch={onSearch} />);
+    expect(field().value).toBe("");
+    expect(onSearch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps watching the size of the cards it hides", async () => {
+    let watched: string[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      observe(el: HTMLElement) { if (el.dataset.card) watched.push(el.dataset.card); }
+      unobserve() {}
+      disconnect() { watched = []; }
+    });
+    try {
+      const api = setup();
+      await screen.findByTestId("card-Old Tomas");
+      await type("hana", ["Hana"]);
+      // a list read again under the search brings a new card
+      api.editInteractiveReferences.mockResolvedValue({ ...cast, characters: [...cast.characters, ch("Hana Two")] });
+      fireEvent.click(screen.getByLabelText("Narrator of Hana"));
+      await waitFor(() => expect(watched).toContain("Hana Two"));
+      expect(watched).toContain("Kael");
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("filters while typing, keeps the cards and their drafts, and says when nothing matches", async () => {

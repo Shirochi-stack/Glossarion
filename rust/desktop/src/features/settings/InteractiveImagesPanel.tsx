@@ -491,15 +491,21 @@ export function characterMatches(c: Pick<InteractiveCharacter, "name" | "raw_nam
 }
 
 /** The search field above the cards. It keeps what is typed itself, so the cards wait for a pause; Ctrl+F focuses it, Esc clears it. */
-function CharacterSearch({ value, onSearch }: { value: string; onSearch: (text: string) => void }) {
+export function CharacterSearch({ value, onSearch }: { value: string; onSearch: (text: string) => void }) {
   const [text, setText] = useState(value);
   const box = useRef<HTMLInputElement>(null);
-  useEffect(() => setText(value), [value]);
+  // the search last asked for: `value` follows it later, when more may be typed already
+  const sent = useRef(value);
   useEffect(() => {
-    if (text === value) return;
-    const timer = setTimeout(() => onSearch(text), SEARCH_DELAY_MS);
+    // cleared from outside (Clear search, a card to go to)
+    if (value || !sent.current) return;
+    sent.current = "";
+    setText("");
+  }, [value]);
+  useEffect(() => {
+    if (text === sent.current) return;
+    const timer = setTimeout(() => { sent.current = text; onSearch(text); }, SEARCH_DELAY_MS);
     return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [text, onSearch]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -514,7 +520,7 @@ function CharacterSearch({ value, onSearch }: { value: string; onSearch: (text: 
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
-  const clear = () => { setText(""); onSearch(""); };
+  const clear = () => { sent.current = ""; setText(""); onSearch(""); };
   return (
     <div className="relative min-w-40 flex-1">
       <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
@@ -1486,7 +1492,8 @@ function useCardScrollAnchor(list: React.RefObject<HTMLDivElement | null>, shown
     el.addEventListener("mouseleave", onLeave);
     // a card's own change (a picture loading, Read more) does not render the list: watch the card sizes too
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => restore());
-    const watch = () => { observer?.disconnect(); for (const c of cards()) observer?.observe(c); };
+    // (the cards a search hides too: they may show again without a change of the list)
+    const watch = () => { observer?.disconnect(); for (const c of el.querySelectorAll(":scope > [data-card]")) observer?.observe(c); };
     watch();
     const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(watch);
     mutations?.observe(el, { childList: true });
@@ -2165,8 +2172,11 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     const c = refs.characters.find((x) => x.name === name);
     return c ? cardPictures(c).find((p) => p.rel === rel) : undefined;
   };
-  const moveBy = (name: string, rel: string, delta: number) =>
-    void edit({ folder: bookRef, action: "move_picture", name, rel, delta });
+  const moveBy = async (name: string, rel: string, delta: number) => {
+    const moved = await edit({ folder: bookRef, action: "move_picture", name, rel, delta });
+    // the viewer's place moves along: a sheet that replaces the picture shows there
+    if (moved) setViewer((v) => (v?.mode === "card" && v.rel === rel ? { ...v, index: v.index + delta } : v));
+  };
   // a picture's menu (card right-click) and the viewer's buttons (PySide6 card picture menu)
   const pictureActions = (name: string, p: InteractivePicture, inViewer: boolean): PictureAction[] => {
     const out: PictureAction[] = [];
@@ -2193,8 +2203,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       });
     }
     out.push({ label: p.drawn ? "✏ Rename sheet…" : "✏ Rename image…", onClick: () => setRenaming({ name, pic: p }) });
-    out.push({ label: "◀ Move left", disabled: !p.can_left, title: p.can_left ? "Alt+←" : "This is the first picture", onClick: () => moveBy(name, p.rel, -1) });
-    out.push({ label: "Move right ▶", disabled: !p.can_right, title: p.can_right ? "Alt+→" : "This is the last picture", onClick: () => moveBy(name, p.rel, 1) });
+    out.push({ label: "◀ Move left", disabled: !p.can_left, title: p.can_left ? "Alt+←" : "This is the first picture", onClick: () => void moveBy(name, p.rel, -1) });
+    out.push({ label: "Move right ▶", disabled: !p.can_right, title: p.can_right ? "Alt+→" : "This is the last picture", onClick: () => void moveBy(name, p.rel, 1) });
     out.push({
       label: p.drawn ? "🗑 Delete sheet…" : "🗑 Delete image…", danger: true, title: "Delete",
       onClick: () => setDeleting([{ name, rel: p.rel, label: p.label }]),
@@ -2205,7 +2215,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const pictureKeys = (name: string, p: InteractivePicture) => (e: KeyboardEvent) => {
     if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
       const delta = e.key === "ArrowLeft" ? -1 : 1;
-      if (delta < 0 ? p.can_left : p.can_right) moveBy(name, p.rel, delta);
+      if (delta < 0 ? p.can_left : p.can_right) void moveBy(name, p.rel, delta);
       return true;
     }
     if (e.key === "Delete") {

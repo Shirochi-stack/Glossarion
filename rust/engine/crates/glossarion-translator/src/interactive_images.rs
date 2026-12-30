@@ -7535,6 +7535,9 @@ pub async fn create_card_sheets(
                         return Err(anyhow!(STOPPED));
                     }
                     let picture = interactive_dir(out_dir).join(rel);
+                    if !is_reference_image(&picture) {
+                        return Err(anyhow!("the picture is missing or not an image"));
+                    }
                     let picture = if let Some(crop) = crop { cropped_copy(&picture, *crop)? } else { picture };
                     let (data, ext) = request.send(env, &picture).await?;
                     let _guard = references_lock();
@@ -14743,6 +14746,13 @@ mod tests {
         let own = refs.character_images("Mira").0;
         assert!(own.len() == 3 && own[2] == c && !own.contains(&a) && !own.contains(&b));
         assert_eq!(refs.art_versions("Mira").len(), 3);
+        // a file that is no picture is not sent
+        std::fs::write(interactive_dir(out).join(&c), b"<html>not a picture</html>").unwrap();
+        let r = create_card_sheets(&env, "Mira", &[(c.clone(), None)], |_, _, _| {}).await.unwrap();
+        assert_eq!((r.images, r.failed), (0, 1));
+        assert!(r.redraw_failed.contains("the picture is missing or not an image"), "{}", r.redraw_failed);
+        assert_eq!(References::load(out).character_images("Mira").0, own);
+        assert_eq!(server.seen.lock().unwrap().len(), 3);
 
         // Stop: no request, nothing changed
         cancel.cancel();
