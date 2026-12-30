@@ -6937,9 +6937,10 @@ pub fn image_record(output_dir: &Path, name: &str) -> (String, Value) {
 }
 
 /// `_fix_references`: the reference images the picture was drawn with (its record's `refs`) that
-/// still exist, named after the character whose images hold them (None = an art-style image or an
-/// object's gallery picture). The book's art-style images are left out beside a character's picture
-/// ([`select_references`]), also for a picture drawn before that rule.
+/// still exist, named after the character whose images hold them, else as the record's `ref_names` has
+/// them (an object's gallery picture); None = an art-style image. Beside a character's picture the
+/// unnamed ones are left out ([`select_references`]), also for a picture drawn before that rule and
+/// for an art-style image the book no longer lists.
 pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(Option<String>, String)> {
     let refs = References::load(output_dir);
     let folder = interactive_dir(output_dir);
@@ -6956,11 +6957,13 @@ pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(O
         if picked.len() >= limit {
             break;
         }
-        if with_character && refs.style.contains(&rel) {
+        let recorded = || record.get("ref_names")?.get(&rel)?.as_str().filter(|n| !n.is_empty()).map(String::from);
+        let name = owners.get(&rel).cloned().or_else(recorded);
+        if with_character && name.is_none() {
             continue;
         }
         if folder.join(&rel).is_file() {
-            picked.push((owners.get(&rel).cloned(), rel));
+            picked.push((name, rel));
         }
     }
     picked
@@ -9524,6 +9527,9 @@ impl Ctx<'_> {
             record.insert("characters".into(), json!(item.characters));
             record.insert("prompt".into(), json!(item.prompt));
             record.insert("refs".into(), json!(picked.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()));
+            let names: Map<String, Value> =
+                picked.iter().filter_map(|(name, rel)| name.as_ref().map(|n| (rel.clone(), json!(n)))).collect();
+            record.insert("ref_names".into(), Value::Object(names));
             record.insert("status".into(), json!("failed"));
             record.insert("error".into(), json!(""));
             record.insert("scene".into(), json!(scene));
@@ -13631,17 +13637,23 @@ mod tests {
         refs.style = vec![style.into()];
         refs.save(tmp.path()).unwrap();
         let mira_picked = (Some("Mira".to_string()), mira.to_string());
-        let (style_picked, key_picked) = ((None, style.to_string()), (None, key.to_string()));
+        let (style_picked, key_unnamed) = ((None, style.to_string()), (None, key.to_string()));
+        let key_picked = (Some("Silver Key".to_string()), key.to_string());
+        // an art-style image the book no longer lists stays out too; the object keeps its name
+        let gone = "references/old_style.png";
+        std::fs::write(folder.join(gone), b"x").unwrap();
+        let named = json!({"refs": [mira, key, style, gone], "ref_names": {mira: "Mira", key: "Silver Key"}});
+        assert_eq!(fix_references(tmp.path(), &named, 5), vec![mira_picked.clone(), key_picked.clone()]);
         // a record from before the rule holds both: the art style stays out, wherever it is listed
         let old = json!({"refs": [style, mira, key]});
-        assert_eq!(fix_references(tmp.path(), &old, 5), vec![mira_picked.clone(), key_picked.clone()]);
+        assert_eq!(fix_references(tmp.path(), &old, 5), vec![mira_picked.clone()]);
         assert_eq!(fix_references(tmp.path(), &old, 1), vec![mira_picked]);
         // an object's gallery picture is no character
-        let object = json!({"refs": [key, style]});
-        assert_eq!(fix_references(tmp.path(), &object, 5), vec![key_picked.clone(), style_picked.clone()]);
+        let object = json!({"refs": [key, style], "ref_names": {key: "Silver Key"}});
+        assert_eq!(fix_references(tmp.path(), &object, 5), vec![key_picked, style_picked.clone()]);
         // the character's picture is gone: the art style is sent again
         std::fs::remove_file(folder.join(mira)).unwrap();
-        assert_eq!(fix_references(tmp.path(), &old, 5), vec![style_picked, key_picked]);
+        assert_eq!(fix_references(tmp.path(), &old, 5), vec![style_picked, key_unnamed]);
     }
 
     #[tokio::test]
