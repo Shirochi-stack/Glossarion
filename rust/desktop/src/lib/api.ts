@@ -675,6 +675,8 @@ export interface InteractiveCharacter {
   entry?: string;
   /** The glossary gender ("Female", "Male"…), '' when none is given or the entries disagree. */
   gender?: string;
+  /** The glossary's original name ('' when none): the character search finds it too. */
+  raw_name?: string;
   /** The folded card's picture: the first of the user's own, else the first drawn one. */
   thumb?: string | null;
   /** `<size>-<change time>` of that picture ('' when it cannot be read), for the picture URL's cache. */

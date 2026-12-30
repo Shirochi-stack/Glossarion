@@ -2653,6 +2653,18 @@ impl<'a> SpellingIndex<'a> {
     pub fn gender(&self, name: &str) -> String {
         gender_of(&self.entries_of(name))
     }
+
+    /// The original (raw) name of `name`'s entry (several entries: each once, ", " between them), '' when it has none.
+    pub fn raw_name(&self, name: &str) -> String {
+        let mut raws: Vec<String> = Vec::new();
+        for e in self.entries_of(name) {
+            let raw = norm_space(&e.raw);
+            if !raw.is_empty() && !raws.contains(&raw) {
+                raws.push(raw);
+            }
+        }
+        raws.join(", ")
+    }
 }
 
 /// The words of a name (split at spaces and hyphens).
@@ -7476,8 +7488,8 @@ async fn draw_style_picture(
 /// **📋 Create reference sheet…** of a character's own pictures (the card picture's menu, the viewer, Replace art): one
 /// request for each of `pictures` (its relative path; the part of it to send, None = all of it), in parallel like any
 /// card job. Each sheet takes the place of its picture as the character's own, all as one new art version
-/// ([`References::replace_with_sheets`]). A failed or stopped one leaves its picture as it was. `on_progress(finished,
-/// total, failed)`.
+/// ([`References::replace_with_sheets`]). A failed or stopped one leaves its picture as it was. The result's `note` says
+/// how it went. `on_progress(finished, total, failed)`.
 pub async fn create_card_sheets(
     env: &RunEnv<'_>,
     name: &str,
@@ -7493,7 +7505,8 @@ pub async fn create_card_sheets(
         Ok(request) => request,
         Err(error) => {
             log("error", format!("❌ Interactive Images: {error}"));
-            return Err(anyhow!(error));
+            let note = card_sheet_note(0, total, false, &error, 0);
+            return Ok(RunResult { failed: total, redraw_failed: note.clone(), note, ..Default::default() });
         }
     };
     let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
@@ -7529,35 +7542,61 @@ pub async fn create_card_sheets(
         match drawn {
             Ok(sheet) => sheets.push((i, sheet)),
             Err(_) if env.stopping() => result.stopped = true,
-            Err(e) => failed.push(format!("{}: {e}", pictures[i].0)),
+            Err(e) => {
+                log("warn", format!("⚠️ Interactive Images: the reference sheet from {} of {name} failed, the picture is unchanged: {e}", pictures[i].0));
+                failed.push(format!("{name}: reference sheet: {e}"));
+            }
         }
         on_progress(sheets.len() + failed.len(), total, failed.len());
     }
     drop(running);
+    let mut as_version = 0;
     if !sheets.is_empty() {
         sheets.sort();
         let sheets: Vec<(String, String)> = sheets.iter().map(|(i, sheet)| (pictures[*i].0.clone(), sheet.clone())).collect();
         let _guard = references_lock();
         let mut refs = References::load(&out_dir);
-        refs.replace_with_sheets(&out_dir, name, &sheets);
+        let placed = refs.replace_with_sheets(&out_dir, name, &sheets);
         refs.save(&out_dir)?;
+        for ((rel, sheet), placed) in sheets.iter().zip(placed) {
+            as_version += usize::from(!placed);
+            let place = if placed { format!(" in place of {rel}") } else { format!("; {rel} is no longer on the card, so it is kept as another version") };
+            log("info", format!("✅ Interactive Images: reference sheet of {name} saved as {sheet}{place}"));
+        }
     }
     result.images = sheets.len();
     result.failed = failed.len();
-    let mut summary = format!("{} of {total} reference sheet(s) of {name} created", sheets.len());
-    if !failed.is_empty() {
-        summary += &format!(", {} failed and left the picture as it was ({})", failed.len(), failed.join("; "));
+    if result.stopped {
+        log("info", format!("⏹ Interactive Images: creating the reference sheets was stopped{}", if sheets.is_empty() { "; the pictures are unchanged" } else { "" }));
     }
-    let left = total - sheets.len() - failed.len();
-    if left > 0 {
-        summary += &format!(", {left} stopped (the picture is unchanged)");
-    }
-    let mark = if result.stopped { "⏹" } else if failed.is_empty() { "✅" } else { "⚠️" };
-    log(if failed.is_empty() { "info" } else { "warn" }, format!("{mark} Interactive Images: {summary}"));
+    result.note = card_sheet_note(result.images, result.failed, result.stopped, failed.first().map_or("", String::as_str), as_version);
     if !failed.is_empty() {
-        result.redraw_failed = summary;
+        result.redraw_failed = result.note.clone();
     }
     Ok(result)
+}
+
+/// The card's status line after [`create_card_sheets`] (PySide6 `picture_sheet_note`): `images` drawn, `as_version` of
+/// them kept as another version, `error` the first failure.
+fn card_sheet_note(images: usize, failed: usize, stopped: bool, error: &str, as_version: usize) -> String {
+    let mut parts = Vec::new();
+    if images > as_version {
+        parts.push(format!("✅ {} reference sheet(s) created; ◀ Previous brings the old art back.", images - as_version));
+    }
+    if as_version > 0 {
+        parts.push(format!("{as_version} reference sheet(s) kept as another version: the picture is no longer on the card."));
+    }
+    if failed > 0 {
+        let reason = if error.is_empty() { String::new() } else { format!(": {}", error.trim_end_matches('.')) };
+        parts.push(if failed > 1 {
+            format!("{failed} reference sheets were not created{reason}. Their pictures are unchanged.")
+        } else {
+            format!("The reference sheet was not created{reason}. The picture is unchanged.")
+        });
+    } else if stopped {
+        parts.push(if images > 0 { "Stopped; the pictures without a sheet are unchanged." } else { "Stopped; the picture is unchanged." }.into());
+    }
+    parts.join(" ")
 }
 
 /// Pictures redrawn at once when neither Batch Translation nor Parallel image requests asks for more.
@@ -7939,6 +7978,8 @@ pub struct RunResult {
     pub recompile: bool,
     /// Fix / Regenerate selected: the end line when pictures failed ("6 of 8 pictures fixed, 2 failed (…)").
     pub redraw_failed: String,
+    /// Create reference sheet of a card's pictures: the card's status line.
+    pub note: String,
 }
 
 /// A translated chapter of the book.
@@ -14620,6 +14661,7 @@ mod tests {
         // the middle picture, half of it
         let r = create_card_sheets(&env, "Mira", &[(b.clone(), Some([0.0, 0.0, 0.5, 1.0]))], |_, _, _| {}).await.unwrap();
         assert_eq!((r.images, r.failed, r.stopped), (1, 0, false));
+        assert_eq!(r.note, "✅ 1 reference sheet(s) created; ◀ Previous brings the old art back.");
         let seen = server.seen.lock().unwrap().clone();
         assert_eq!((seen.len(), seen[0].0.as_str(), seen[0].1.len()), (1, CREATE_SHEET_TEXT, 1));
         let sent = image::load_from_memory(&seen[0].1[0]).unwrap();
@@ -14645,7 +14687,8 @@ mod tests {
         std::fs::write(interactive_dir(out).join(&c), b"\x89PNG-broken").unwrap();
         let r = create_card_sheets(&env, "Mira", &[(a.clone(), None), (b.clone(), None), (c.clone(), Some([0.0, 0.0, 0.5, 1.0]))], |_, _, _| {}).await.unwrap();
         assert_eq!((r.images, r.failed), (2, 1));
-        assert!(r.redraw_failed.starts_with("2 of 3 reference sheet(s) of Mira created, 1 failed and left the picture as it was"), "{}", r.redraw_failed);
+        assert!(r.redraw_failed.starts_with("✅ 2 reference sheet(s) created; ◀ Previous brings the old art back. The reference sheet was not created: Mira: reference sheet: "), "{}", r.redraw_failed);
+        assert!(r.redraw_failed.ends_with(". The picture is unchanged."), "{}", r.redraw_failed);
         assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 2, "in parallel, as the batch size allows");
         let refs = References::load(out);
         let own = refs.character_images("Mira").0;
@@ -14656,6 +14699,10 @@ mod tests {
         cancel.cancel();
         let r = create_card_sheets(&env, "Mira", &[(own[0].clone(), None)], |_, _, _| {}).await.unwrap();
         assert!(r.stopped && r.images == 0 && r.redraw_failed.is_empty());
+        assert_eq!(r.note, "Stopped; the picture is unchanged.");
+        assert_eq!(card_sheet_note(2, 0, true, "", 1), "✅ 1 reference sheet(s) created; ◀ Previous brings the old art back. \
+            1 reference sheet(s) kept as another version: the picture is no longer on the card. Stopped; the pictures without a sheet are unchanged.");
+        assert_eq!(card_sheet_note(0, 2, false, "no image model.", 0), "2 reference sheets were not created: no image model. Their pictures are unchanged.");
         assert_eq!(References::load(out).character_images("Mira").0, own);
         assert_eq!(server.seen.lock().unwrap().len(), 3);
     }

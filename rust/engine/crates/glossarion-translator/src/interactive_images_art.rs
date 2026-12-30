@@ -1008,27 +1008,30 @@ impl References {
 
     /// **📋 Create reference sheet…**: each of `sheets` (`(the own picture it was made from, the new file)`, both relative)
     /// takes the place of its picture as `name`'s own picture, named [`CREATED_SHEET_NAME`]; the pictures go to the art
-    /// history. A sheet whose picture is no longer on the card is added after the others. One new version.
-    pub fn replace_with_sheets(&mut self, output_dir: &Path, name: &str, sheets: &[(String, String)]) {
+    /// history. One new version. The sheets whose picture is no longer on the card (removed, or another version was
+    /// picked) are filed as a version at the end, not the current one. Whether each took its picture's place
+    /// (PySide6 `place_picture_sheets`).
+    pub fn replace_with_sheets(&mut self, output_dir: &Path, name: &str, sheets: &[(String, String)]) -> Vec<bool> {
         let key = self.char_key(name);
-        self.art_change(output_dir, &key, ART_STEP_CREATE_SHEET, |r| {
-            if lookup(&r.characters, &key).is_none() {
-                r.characters.push((key.clone(), Vec::new()));
-            }
-            for (old, new) in sheets {
-                let Some(i) = lookup(&r.characters, &key) else { continue };
+        let placed: Vec<bool> = self.art_change(output_dir, &key, ART_STEP_CREATE_SHEET, |r| {
+            let mut place = |old: &String, new: &String| {
+                let i = lookup(&r.characters, &key)?;
                 let pictures = &mut r.characters[i].1;
-                match pictures.iter().position(|p| p == old) {
-                    Some(at) => {
-                        pictures.insert(at, new.clone());
-                        r.replace_picture(&key, old, new);
-                        r.retire_picture(output_dir, old, Some(&key));
-                    }
-                    None => pictures.push(new.clone()),
-                }
+                let at = pictures.iter().position(|p| p == old)?;
+                pictures.insert(at, new.clone());
+                r.replace_picture(&key, old, new);
+                r.retire_picture(output_dir, old, Some(&key));
                 r.rename_picture(new, CREATED_SHEET_NAME);
-            }
+                Some(())
+            };
+            sheets.iter().map(|(old, new)| place(old, new).is_some()).collect()
         });
+        let late: Vec<String> = sheets.iter().zip(&placed).filter(|(_, placed)| !**placed).map(|((_, new), _)| new.clone()).collect();
+        if !late.is_empty() {
+            let names = late.iter().map(|new| (new.clone(), CREATED_SHEET_NAME.to_string())).collect();
+            self.add_art_version(output_dir, &key, ArtState { pictures: late, names, ..Default::default() }, ART_STEP_CREATE_SHEET);
+        }
+        placed
     }
 
     /// **↶ Undo art**'s tooltip ("Undo Regenerate art: restore the 4 sheets from 21:15"; the date is
@@ -2014,7 +2017,7 @@ mod tests {
     }
 
     #[test]
-    fn a_created_sheet_takes_its_pictures_place_or_is_added_when_that_is_gone() {
+    fn a_created_sheet_takes_its_pictures_place_or_is_a_version_of_its_own_when_that_is_gone() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path();
         let mut refs = References::default();
@@ -2029,16 +2032,30 @@ mod tests {
             format!("references/{name}")
         };
         let sheet = made("mira_8.png");
-        refs.replace_with_sheets(out, "mira", &[(own[0].clone(), sheet.clone())]);
+        assert_eq!(refs.replace_with_sheets(out, "mira", &[(own[0].clone(), sheet.clone())]), [true]);
         assert_eq!(rels_of(&refs, "Mira"), [own[1].clone(), sheet.clone()]);
         assert_eq!((refs.picture_name(&sheet), refs.picture_name(&own[0])), (CREATED_SHEET_NAME, ""));
         assert!(refs.generated.is_empty());
-        // its picture was deleted meanwhile: the sheet is a new version all the same
+        // its picture was deleted meanwhile: the card stays as it is, the sheet is a version at the end
         refs.delete_picture(out, "Mira", &own[1]);
-        let before = refs.art_version_position("Mira").1;
+        let (current, count) = refs.art_version_position("Mira");
         let late = made("mira_9.png");
-        refs.replace_with_sheets(out, "Mira", &[(own[1].clone(), late.clone())]);
-        assert_eq!(rels_of(&refs, "Mira"), [sheet, late]);
-        assert_eq!(refs.art_version_position("Mira"), (before, before + 1));
+        assert_eq!(refs.replace_with_sheets(out, "Mira", &[(own[1].clone(), late.clone())]), [false]);
+        assert_eq!(rels_of(&refs, "Mira"), [sheet.clone()]);
+        assert_eq!(refs.art_version_position("Mira"), (current, count + 1));
+        assert_eq!(refs.art_versions("Mira").last().unwrap().label, ART_STEP_CREATE_SHEET);
+        assert!(refs.switch_art_version(out, "Mira", count));
+        assert_eq!(rels_of(&refs, "Mira"), [late.clone()]);
+        assert_eq!(refs.picture_name(&late), CREATED_SHEET_NAME);
+        assert!(interactive_dir(out).join(&late).is_file() && refs.generated.is_empty());
+        // one of two is gone: the other takes its place, the late one is its own version
+        assert!(refs.switch_art_version(out, "Mira", current));
+        let (a, b) = (made("mira_10.png"), made("mira_11.png"));
+        assert_eq!(refs.replace_with_sheets(out, "Mira", &[(own[1].clone(), a), (sheet, b.clone())]), [false, true]);
+        assert_eq!(rels_of(&refs, "Mira"), [b]);
+        // a character that is gone comes back only as versions
+        let c = made("nobody_1.png");
+        assert_eq!(refs.replace_with_sheets(out, "Nobody", &[("references/x.png".into(), c)]), [false]);
+        assert!(lookup(&refs.characters, "Nobody").is_none());
     }
 }

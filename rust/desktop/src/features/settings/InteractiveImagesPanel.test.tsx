@@ -7,7 +7,7 @@ import { CARD_SHEET_LABEL } from "./interactiveQuestions";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { isTauri, pickPaths, pickSavePath } from "../../lib/platform";
-import { InteractiveImagesPanel, MAX_REGENERATE_VERSIONS, NEXT_VERSION_LABEL, PREVIOUS_VERSION_LABEL, REPLACE_ART_LABEL, USE_VERSION_LABEL,
+import { ADD_CHARACTER_LABEL, characterMatches, InteractiveImagesPanel, MAX_REGENERATE_VERSIONS, NEXT_VERSION_LABEL, PREVIOUS_VERSION_LABEL, REPLACE_ART_LABEL, USE_VERSION_LABEL,
   REGENERATE_IMAGE_LABEL, REGENERATE_IMAGE_TIP, REGENERATE_IMAGE_WORKING, STYLE_GENERATED_CHOOSE, STYLE_GENERATED_NONE, STYLE_GENERATED_PICKER_TITLE,
   VIEW_VERSIONS_LABEL, replaceArtPickerTitle, versionsToDraw, NOT_VISIBLE_CLEAR_LABEL, NOT_VISIBLE_LABEL, PRIORITY_TOOLTIP, PROFILE_TYPE_TOOLTIP, batchButtonText, editedProfileNames, rangeSelection, selectionInOrder, shareRefs, STYLE_WRITING_TEXT, pickGenderOptions, pickLabel, promptIsCustom } from "./InteractiveImagesPanel";
 
@@ -115,8 +115,9 @@ describe("InteractiveImagesPanel", () => {
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "delete_picture", name: "Mira", rel: "references/mira_1.png" }),
     );
 
-    fireEvent.change(screen.getByLabelText("New character"), { target: { value: "Kael" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add character" }));
+    fireEvent.click(screen.getByRole("button", { name: ADD_CHARACTER_LABEL }));
+    fireEvent.change(screen.getByLabelText("Character name"), { target: { value: "Kael" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
     await waitFor(() =>
       expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "add_character", name: "Kael" }),
     );
@@ -1080,9 +1081,16 @@ describe("Sheet tools", () => {
     expect(screen.queryByRole("button", { name: CARD_SHEET_LABEL })).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
     // it fails: the card and the page say so
-    api.jobs.mockResolvedValue({ current: null, queue: [], history: [{ ...job, state: "failed", error: "0 of 1 reference sheet(s) of Kael created" }] });
-    await waitFor(() => expect(screen.getByTestId("card-status-Kael").textContent).toBe("failed: a picture without its sheet is unchanged"), { timeout: 3000 });
-    expect(screen.getByText("Create reference sheet: 0 of 1 reference sheet(s) of Kael created")).toBeTruthy();
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [{ ...job, state: "failed", error: "The reference sheet was not created: HTTP 500. The picture is unchanged." }] });
+    await waitFor(() => expect(screen.getByTestId("card-status-Kael").textContent).toBe("The reference sheet was not created: HTTP 500. The picture is unchanged."), { timeout: 3000 });
+    expect(screen.getByText("Create reference sheet: The reference sheet was not created: HTTP 500. The picture is unchanged.")).toBeTruthy();
+    // it ends well: the card shows the engine's line
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Crop the picture" })).getByRole("button", { name: "OK" }));
+    await waitFor(() => expect(screen.getByTestId("card-status-Kael").textContent).toBe("working…"));
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [{ ...job, state: "done", phase: "✅ 1 reference sheet(s) created; ◀ Previous brings the old art back." }] });
+    await waitFor(() => expect(screen.getByTestId("card-status-Kael").textContent).toBe("✅ 1 reference sheet(s) created; ◀ Previous brings the old art back."), { timeout: 3000 });
   });
 
   it("opens the viewer with the title, steps with the keys and moves or deletes the shown sheet", async () => {
@@ -1395,8 +1403,9 @@ describe("The gallery's ticked pictures and its refresh", () => {
     const added = { ...refs, characters: [...refs.characters, { ...refs.characters[0], name: "Newcomer" }] };
     api.editInteractiveReferences.mockImplementation(async () => added);
     api.interactiveReferences.mockImplementation(async () => added);
-    fireEvent.change(screen.getByLabelText("New character"), { target: { value: "Newcomer" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add character" }));
+    fireEvent.click(screen.getByRole("button", { name: ADD_CHARACTER_LABEL }));
+    fireEvent.change(screen.getByLabelText("Character name"), { target: { value: "Newcomer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
     await screen.findByTestId("card-Newcomer");
     await act(async () => answer(refs));
     expect(screen.getByTestId("card-Newcomer")).toBeTruthy();
@@ -1656,7 +1665,7 @@ describe("Replace art and the art style viewer", () => {
 });
 
 describe("Characters layout", () => {
-  it("puts Which Characters, Pick characters and the art style left, the cards and Add character right", async () => {
+  it("puts Which Characters, Pick characters and the art style left, the cards, their search and Add character right", async () => {
     useSettings.setState({ api: makeApi() as unknown as Api, config: {}, state: {} });
     useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
     render(<InteractiveImagesPanel whichCharacters={{ title: "Which Characters", rows: <div data-testid="which-row">Max Characters</div> }} />);
@@ -1670,7 +1679,8 @@ describe("Characters layout", () => {
     expect(which.contains(screen.getByTestId("pick-state"))).toBe(true);
     expect(settings.contains(screen.getByLabelText("Art style reference"))).toBe(true);
     expect(cards.contains(screen.getByTestId("card-Mira"))).toBe(true);
-    expect(cards.contains(screen.getByLabelText("New character"))).toBe(true);
+    expect(cards.contains(screen.getByLabelText("Search characters"))).toBe(true);
+    expect(cards.contains(screen.getByRole("button", { name: ADD_CHARACTER_LABEL }))).toBe(true);
     expect(settings.contains(screen.getByTestId("card-Mira"))).toBe(false);
   });
 
@@ -1814,6 +1824,133 @@ describe("Selecting several cards", () => {
     await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Mira"], "art"));
     expect(screen.getByTestId("selection-text").textContent).toBe("0 selected");
   });
+});
+
+describe("Character search", () => {
+  const ch = (name: string, raw_name = "") => ({ name, raw_name, profile: "Tall.", profile_source: "generated", profile_updated: "", user_images: [] as string[], drawn_images: [] as string[] });
+  const cast = { ...refs, characters: [ch("Mira Vale", "미라"), ch("Kael"), ch("Tomas Vale"), ch("Hana", "하나"), ch("Old Tomas")] };
+  function setup(shown: InteractiveReferences = cast) {
+    const api = { ...makeApi(), interactiveReferences: vi.fn(async () => shown), interactiveGenerate: vi.fn(() => new Promise<JobInfo>(() => undefined)) };
+    useSettings.setState({ api: api as unknown as Api, config: {}, state: {} });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub", currentJob: null });
+    render(<InteractiveImagesPanel />);
+    return api;
+  }
+  const field = () => screen.getByLabelText("Search characters") as HTMLInputElement;
+  const visible = () => screen.getAllByTestId(/^card-(?!row|art|status|version)/).filter((el) => el.dataset.card && !el.hidden).map((el) => el.dataset.card);
+  const type = async (text: string, shown: string[]) => {
+    fireEvent.change(field(), { target: { value: text } });
+    await waitFor(() => expect(visible()).toEqual(shown));
+  };
+
+  it("matches every word, in any order, in the name and the original name only", () => {
+    const c = { ...ch("Tomas Vale", "토마스"), profile: "A knight." };
+    expect(["vale TOMAS", "tom", "토마", "vale 토마스"].map((q) => characterMatches(c, q))).toEqual([true, true, true, true]);
+    expect(["knight", "tomas mira"].map((q) => characterMatches(c, q))).toEqual([false, false]);
+  });
+
+  it("filters while typing, keeps the cards and their drafts, and says when nothing matches", async () => {
+    setup();
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Kael" }));
+    fireEvent.change(await screen.findByLabelText("Profile of Kael"), { target: { value: "Short." } });
+    const kael = screen.getByTestId("card-Kael");
+    const list = screen.getByTestId("character-cards");
+    list.scrollTop = 40;
+    await type("vale", ["Mira Vale", "Tomas Vale"]);
+    expect(list.scrollTop).toBe(0);
+    expect(screen.getByTestId("search-count").textContent).toBe("2 of 5");
+    await type("하나", ["Hana"]);
+    fireEvent.change(field(), { target: { value: "zzz" } });
+    expect((await screen.findByTestId("search-none")).textContent).toContain('No character matches "zzz"');
+    expect(screen.queryByTestId("search-count")!.textContent).toBe("0 of 5");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(visible().length).toBe(5));
+    expect(field().value).toBe("");
+    expect(screen.queryByTestId("search-count")).toBeNull();
+    expect(screen.getByTestId("card-Kael")).toBe(kael);
+    expect((screen.getByLabelText("Profile of Kael") as HTMLTextAreaElement).value).toBe("Short.");
+  });
+
+  it("Ctrl+F focuses it before the settings' own search, Esc and ✕ clear it", async () => {
+    setup();
+    await screen.findByTestId("card-Kael");
+    const settingsSearch = vi.fn();
+    window.addEventListener("keydown", settingsSearch);
+    try {
+      fireEvent.keyDown(document.body, { key: "f", ctrlKey: true });
+      expect(document.activeElement).toBe(field());
+      expect(settingsSearch).not.toHaveBeenCalled();
+      fireEvent.keyDown(field(), { key: "f", ctrlKey: true });
+      expect(settingsSearch).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("keydown", settingsSearch);
+    }
+    await type("hana", ["Hana"]);
+    fireEvent.keyDown(field(), { key: "Escape" });
+    expect([field().value, visible().length]).toEqual(["", 5]);
+    await type("hana ", ["Hana"]);
+    expect(field().value).toBe("hana ");
+    fireEvent.click(screen.getByRole("button", { name: "Clear the character search" }));
+    expect([field().value, visible().length]).toEqual(["", 5]);
+  });
+
+  it("ticks survive it: Select all and Shift ranges take the shown cards, the jobs all ticked ones", async () => {
+    const api = setup();
+    fireEvent.click(await screen.findByTestId("select-Kael"));
+    await type("tomas", ["Tomas Vale", "Old Tomas"]);
+    const count = () => screen.getByTestId("selection-text").textContent;
+    expect(count()).toBe("1 selected (1 hidden)");
+    // Kael, the last ticked card, is hidden: the range starts at the clicked one
+    fireEvent.click(screen.getByTestId("select-Tomas Vale"), { shiftKey: true });
+    fireEvent.click(screen.getByTestId("select-Old Tomas"), { shiftKey: true });
+    expect(count()).toBe("3 selected (1 hidden)");   // Hana, between them, is hidden and stays unticked
+    fireEvent.click(screen.getByRole("button", { name: "Select none" }));
+    expect(count()).toBe("0 selected");
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(count()).toBe("2 selected");
+    await type("hana", ["Hana"]);
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(count()).toBe("3 selected (2 hidden)");
+    fireEvent.click(screen.getByTestId("selected-art"));
+    const question = screen.getByRole("dialog", { name: "Regenerate art" });
+    expect(question.textContent).toContain("the 3 selected characters");
+    fireEvent.click(within(question).getByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(api.interactiveGenerate).toHaveBeenCalledWith("/books/a.epub", ["Tomas Vale", "Hana", "Old Tomas"], "art"));
+    await type("", ["Mira Vale", "Kael", "Tomas Vale", "Hana", "Old Tomas"]);
+    expect(count()).toBe("3 selected");
+  });
+
+  it("+ Add character… goes to a card that is there, and shows a new one; both clear a search that hides them", async () => {
+    const api = setup();
+    await screen.findByTestId("card-Kael");
+    const add = (name: string) => {
+      fireEvent.click(screen.getByRole("button", { name: ADD_CHARACTER_LABEL }));
+      expect((screen.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+      const input = screen.getByLabelText("Character name");
+      fireEvent.change(input, { target: { value: name } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.queryByRole("dialog", { name: "Add character" })).toBeNull();
+    };
+    await type("vale", ["Mira Vale", "Tomas Vale"]);
+    add("  tomas  vale ");
+    expect(visible()).toEqual(["Mira Vale", "Tomas Vale"]);
+    add("KAEL");
+    await waitFor(() => expect(visible().length).toBe(5));
+    expect(api.editInteractiveReferences).not.toHaveBeenCalled();
+    await type("vale", ["Mira Vale", "Tomas Vale"]);
+    api.editInteractiveReferences.mockResolvedValue({ ...cast, characters: [...cast.characters, ch("Newcomer")] });
+    add("Newcomer");
+    await waitFor(() => expect(visible()).toContain("Newcomer"));
+    expect(field().value).toBe("");
+    expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "add_character", name: "Newcomer" });
+  });
+
+  it("finds a card that is not built yet among hundreds at once", async () => {
+    setup({ ...refs, characters: Array.from({ length: 600 }, (_, i) => ch(`Person ${i}`)) });
+    await screen.findByTestId("card-Person 0");
+    fireEvent.change(field(), { target: { value: "598" } });
+    await waitFor(() => expect(visible()).toEqual(["Person 598"]));
+  }, 20000);
 });
 
 describe("Expand Art style reference", () => {

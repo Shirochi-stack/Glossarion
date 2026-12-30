@@ -1929,7 +1929,10 @@ impl JobEngine {
                     })
                 }
                 CardWork::CardSheets { name, pictures } => {
-                    crate::interactive_images::create_card_sheets(&env, &name, &pictures, progress).await
+                    // the ended job's phase is the card's status line
+                    crate::interactive_images::create_card_sheets(&env, &name, &pictures, progress)
+                        .await
+                        .inspect(|r| engine.update_job_phase(&jid, &r.note))
                 }
                 CardWork::Picture { file } => crate::interactive_images::regenerate_picture(&env, &file, progress).await,
                 CardWork::Fix { file, prompt } => crate::interactive_images::fix_picture(&env, &file, &prompt, progress).await,

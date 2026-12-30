@@ -449,20 +449,85 @@ function PictureMenu({ actions, at, onClose }: { actions: PictureAction[]; at: {
 /** Rename sheet… / Rename image…: an empty name brings the sheet label back (PySide6 MAX_PICTURE_NAME). */
 const MAX_PICTURE_NAME = 120;
 function RenamePictureModal({ pic, onSave, onClose }: { pic: InteractivePicture; onSave: (text: string) => void; onClose: () => void }) {
-  const [text, setText] = useState(pic.name || pic.label);
-  const title = pic.drawn ? "Rename sheet" : "Rename image";
+  return (
+    <NameModal title={pic.drawn ? "Rename sheet" : "Rename image"} label="Picture name" initial={pic.name || pic.label} maxLength={MAX_PICTURE_NAME} saveLabel="Rename"
+      hint="The name shows on the card, in the viewer and the gallery, and names this picture to the model. Leave it empty for the default name."
+      onSave={onSave} onClose={onClose} />
+  );
+}
+
+/** A small window that asks for a name (`required`: an empty one cannot be saved). */
+function NameModal({ title, hint, label, initial = "", maxLength, saveLabel, required = false, onSave, onClose }: {
+  title: string; hint: string; label: string; initial?: string; maxLength?: number; saveLabel: string; required?: boolean;
+  onSave: (text: string) => void; onClose: () => void;
+}) {
+  const [text, setText] = useState(initial);
+  const name = text.trim();
+  const save = () => { if (name || !required) onSave(name); };
   return (
     <Modal onClose={onClose} label={title} maxWidth={420} scroll className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
-      <p className="mt-1.5 text-[12.5px] text-muted">The name shows on the card, in the viewer and the gallery, and names this picture to the model. Leave it empty for the default name.</p>
-      <input autoFocus aria-label="Picture name" value={text} maxLength={MAX_PICTURE_NAME}
-        onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") onSave(text.trim()); if (e.key === "Escape") onClose(); }}
+      <p className="mt-1.5 text-[12.5px] text-muted">{hint}</p>
+      <input autoFocus aria-label={label} value={text} maxLength={maxLength}
+        onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") onClose(); }}
         className="mt-3 w-full rounded-[7px] border border-hairline bg-card px-2.5 py-1.5 text-[13px] text-fg" />
       <div className="mt-5 flex justify-end gap-2">
         <button type="button" onClick={onClose} className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover">Cancel</button>
-        <button type="button" onClick={() => onSave(text.trim())} className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95">Rename</button>
+        <button type="button" onClick={save} disabled={required && !name} className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40">{saveLabel}</button>
       </div>
     </Modal>
+  );
+}
+
+/** How long the character search waits after the last key before it filters the cards. */
+const SEARCH_DELAY_MS = 150;
+export const ADD_CHARACTER_LABEL = "+ Add character…";
+export const ADD_CHARACTER_TIP = "Add a character that is not in the glossary";
+
+/** Whether `c` has every word of `search` (any order, any case) in its name or its original (raw) name. */
+export function characterMatches(c: Pick<InteractiveCharacter, "name" | "raw_name">, search: string): boolean {
+  const names = `${c.name}\n${c.raw_name ?? ""}`.toLowerCase();
+  return search.toLowerCase().split(/\s+/).every((word) => names.includes(word));
+}
+
+/** The search field above the cards. It keeps what is typed itself, so the cards wait for a pause; Ctrl+F focuses it, Esc clears it. */
+function CharacterSearch({ value, onSearch }: { value: string; onSearch: (text: string) => void }) {
+  const [text, setText] = useState(value);
+  const box = useRef<HTMLInputElement>(null);
+  useEffect(() => setText(value), [value]);
+  useEffect(() => {
+    if (text === value) return;
+    const timer = setTimeout(() => onSearch(text), SEARCH_DELAY_MS);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [text, onSearch]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "f" || document.querySelector(".modal-panel")) return;
+      // a second Ctrl+F goes on to the settings' own search
+      if (!box.current || document.activeElement === box.current) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      box.current.focus();
+      box.current.select();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+  const clear = () => { setText(""); onSearch(""); };
+  return (
+    <div className="relative min-w-40 flex-1">
+      <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
+      <input ref={box} aria-label="Search characters" className={`${FIELD} pr-7 pl-7`} placeholder="Search characters…" value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => { if (e.key === "Escape" && text) { e.stopPropagation(); clear(); } }} />
+      {text && (
+        <button type="button" aria-label="Clear the character search" title="Clear search" onClick={() => { clear(); box.current?.focus(); }}
+          className="absolute top-1/2 right-2 -translate-y-1/2 text-muted hover:text-fg">
+          <X size={13} />
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -829,7 +894,7 @@ export function PickCharactersModal({ pool: loaded, error = "", onSave, onClose,
         </div>
       )}
       <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
-        Characters added with Add character are always included. Unticking a character keeps the profile and pictures it already has.
+        Characters added with + Add character… are always included. Unticking a character keeps the profile and pictures it already has.
       </p>
       <div className="mt-3 flex items-center gap-2">
         <button type="button" className={BTN} onClick={() => setShown(true)}>Select all</button>
@@ -1116,8 +1181,7 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
   const versionCount = c.version_count ?? 1;
   const showVersions = !!c.version_text || versionCount > 1;
   return (
-    <div className={`rounded-[8px] border px-2.5 py-2 ${selected ? "border-accent bg-card-hover" : "border-hairline"}`}
-      data-testid={`card-${c.name}`} data-card={c.name} data-selected={selected ? "true" : "false"}>
+    <div className={`rounded-[8px] border px-2.5 py-2 ${selected ? "border-accent bg-card-hover" : "border-hairline"}`}>
       <div className="flex cursor-pointer items-start gap-2" onClick={toggle} data-testid={`card-row-${c.name}`}
         onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}>
         <input type="checkbox" className="mt-1 accent-[var(--accent)]" aria-label={`Select ${c.name}`} checked={selected}
@@ -1359,12 +1423,13 @@ function scrollBox(el: HTMLElement): HTMLElement | null {
  * Keeps the visible card where it is while cards change height (PySide6 ReferencesEditor's scroll anchor): the card
  * under the pointer, else the first card whose top is in view, keeps its top on screen when a status line, a
  * picture or a refreshed list changes the heights above it. The browser's own scroll anchoring is off for the list
- * (WebKit has none, so every platform behaves the same).
+ * (WebKit has none, so every platform behaves the same). A new `search` starts at the top instead. Returns `goTo`: scroll
+ * the card of a name into the middle (false: it is not in the list).
  */
-function useCardScrollAnchor(list: React.RefObject<HTMLDivElement | null>, shown: boolean) {
+function useCardScrollAnchor(list: React.RefObject<HTMLDivElement | null>, shown: boolean, search: string) {
   const anchor = useRef<{ name: string; top: number } | null>(null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
-  const cards = useCallback(() => Array.from(list.current?.querySelectorAll<HTMLElement>(":scope > [data-card]") ?? []), [list]);
+  const cards = useCallback(() => Array.from(list.current?.querySelectorAll<HTMLElement>(":scope > [data-card]:not([hidden])") ?? []), [list]);
   const pick = useCallback(() => {
     const el = list.current;
     if (!el) return;
@@ -1394,7 +1459,16 @@ function useCardScrollAnchor(list: React.RefObject<HTMLDivElement | null>, shown
     pick();
   }, [list, cards, pick]);
   // after every render of the list (statuses, a refreshed list, an unfolded card)
-  useLayoutEffect(restore);
+  const searched = useRef(search);
+  useLayoutEffect(() => {
+    if (searched.current === search) {
+      restore();
+      return;
+    }
+    searched.current = search;
+    if (list.current) list.current.scrollTop = 0;
+    pick();
+  });
   useEffect(() => {
     const el = list.current;
     if (!el) return;
@@ -1424,6 +1498,19 @@ function useCardScrollAnchor(list: React.RefObject<HTMLDivElement | null>, shown
       mutations?.disconnect();
     };
   }, [list, cards, pick, restore, shown]);
+  return useCallback((name: string) => {
+    const card = cards().find((c) => c.dataset.card === name);
+    if (!card || !list.current) return false;
+    const box = scrollBox(list.current);
+    if (box) {
+      const [view, at] = [box.getBoundingClientRect(), card.getBoundingClientRect()];
+      box.scrollTop += at.top - view.top - Math.max(0, (view.height - at.height) / 2);
+    }
+    // the end of the cards' own box may be below the window's edge
+    card.scrollIntoView?.({ block: "nearest" });
+    pick();
+    return true;
+  }, [list, cards, pick]);
 }
 
 /** Character references of the active book: profiles, the user's own pictures, drawn sheets, the book's art-style picture. */
@@ -1455,11 +1542,15 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       else takeRefs(next);
     }).catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, [api, bookRef, takeRefs]);
-  // the cards built so far (a slice at a time)
-  const [built, setBuilt] = useState(CARD_SLICE);
+  // the cards built so far, by name (a slice at a time)
+  const [built, setBuilt] = useState<ReadonlySet<string>>(() => new Set());
+  // the character search hides the other cards; `goTo`: the card to scroll to once it is built
+  const [query, setQuery] = useState("");
+  const search = query.trim();
+  const [goTo, setGoTo] = useState("");
+  const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [newName, setNewName] = useState("");
   const [pathInput, setPathInput] = useState<Record<string, string>>({});
   const [picking, setPicking] = useState(false);
   // Pick characters' mention counts (counted by the engine once per book and glossary, then cached there too)
@@ -1493,6 +1584,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const anchor = useRef("");
+  // the shown cards for a Shift click's range
+  const shownRef = useRef<ReadonlySet<string>>(new Set());
   // the one question before paid work (Yes / No)
   const [question, setQuestion] = useState<Question | null>(null);
   // Expand Art style reference / Create Reference sheet: why it was not done, or where the sheet is ('' = nothing to say)
@@ -1505,12 +1598,21 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   useEffect(() => {
     if (bookRef) readRefs();
   }, [bookRef, readRefs]);
-  const cardCount = refs?.characters.length ?? 0;
+  const allNames = useMemo(() => (refs?.characters ?? []).map((c) => c.name), [refs]);
+  // the names the search shows, in the cards' order
+  const shownNames = useMemo(() => new Set(search ? (refs?.characters ?? []).filter((c) => characterMatches(c, search)).map((c) => c.name) : allNames),
+    [refs, allNames, search]);
+  shownRef.current = shownNames;
+  // the next cards to build: the one to go to, then the shown ones, then the rest
+  const slice = useMemo(() => {
+    const wanted = allNames.filter((n) => !built.has(n));
+    return wanted.sort((a, b) => Number(b === goTo) - Number(a === goTo) || Number(shownNames.has(b)) - Number(shownNames.has(a))).slice(0, CARD_SLICE);
+  }, [allNames, built, shownNames, goTo]);
   useEffect(() => {
-    if (built >= cardCount) return;
-    const timer = setTimeout(() => setBuilt((n) => n + CARD_SLICE), 0);
+    if (!slice.length) return;
+    const timer = setTimeout(() => setBuilt((b) => new Set([...b, ...slice])), 0);
     return () => clearTimeout(timer);
-  }, [built, cardCount]);
+  }, [slice]);
 
   /** One references edit; its answer, or null (the error shows above the cards). */
   const editRefs = useCallback(async (body: Parameters<Api["editInteractiveReferences"]>[0]) => {
@@ -1598,7 +1700,29 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const otherJob = !!currentJob && currentJob.id !== cardJob?.id && ["queued", "running", "waiting", "stopping"].includes(currentJob.state);
   const busy = !!cardJob || otherJob;
   const cardsRef = useRef<HTMLDivElement>(null);
-  useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
+  const showCard = useCardScrollAnchor(cardsRef, !!bookRef && !!refs, search);
+  useLayoutEffect(() => {
+    if (goTo && showCard(goTo)) setGoTo("");
+  });
+  /** The card of `name` scrolled into view, also when the search hides it. */
+  const goToCard = (name: string) => {
+    if (!shownNames.has(name)) setQuery("");
+    setGoTo(name);
+  };
+  /** + Add character…: a name that has a card goes to that card. */
+  const addCharacter = async (name: string) => {
+    setAdding(false);
+    const find = (list: InteractiveCharacter[]) => list.find((c) => foldName(c.name) === foldName(name))?.name;
+    const there = find(refsRef.current?.characters ?? []);
+    if (there) {
+      goToCard(there);
+      return;
+    }
+    const added = find((await editRefs({ folder: bookRef, action: "add_character", name }))?.characters ?? []);
+    if (!added) return;
+    setQuery("");
+    setGoTo(added);
+  };
   // a card's job: Add additional art, Regenerate sheet (from…)
   const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean, style?: string, step?: GenerateStep, sheet?: boolean) => {
     // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
@@ -1654,11 +1778,11 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     } else runGenerate(names, step, versions);
   }, [generateNames, runGenerate, askRegenerate]);
   const onSelect = useCallback((name: string, how: "toggle" | "range") => {
-    const order = (refsRef.current?.characters ?? []).map((c) => c.name);
+    const order = [...shownRef.current];
     setSelected((s) => {
       if (how === "range") {
         const range = rangeSelection(order, anchor.current, name);
-        if (!anchor.current) anchor.current = name;
+        if (!order.includes(anchor.current)) anchor.current = name;
         return new Set([...s, ...range]);
       }
       const n = new Set(s);
@@ -1810,9 +1934,9 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       endedJobs.current.add(id);
       setCardJob(null);
       for (const n of worked) setStatus(n, job.state === "done" ? "done" : job.state === "stopped" ? "stopped" : "failed (see the log)");
-      if (mine.sheet && job.state !== "done") {
-        // what was not drawn left its picture as it was
-        for (const n of worked) setStatus(n, job.state === "stopped" ? "Stopped: a picture without its sheet is unchanged." : "failed: a picture without its sheet is unchanged");
+      if (mine.sheet) {
+        // the engine's own line: what was drawn, what left its picture as it was (the ended job's phase)
+        for (const n of worked) setStatus(n, (job.state === "failed" ? job.error : job.phase) || job.state);
         if (job.state === "failed") setError(`${CARD_SHEET_TITLE}: ${job.error || "failed (see the log)"}`);
       }
       if (pictures) {
@@ -1986,9 +2110,9 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   });
   const sheets = referenceSheetsSetting(config.interactive_images_reference_sheets);
   // the ticked cards that are still in the list, in the cards' order
-  const selectedNames = selectionInOrder((refs?.characters ?? []).map((c) => c.name), selected);
-
+  const selectedNames = selectionInOrder(allNames, selected);
   const selectedSet = new Set(selectedNames);
+  const hiddenTicks = selectedNames.filter((n) => !shownNames.has(n)).length;
 
   // the settings column's first box: Pick characters (once the book's references are loaded), then the settings
   const whichBox = (pickRow?: React.ReactNode) => (pickRow || whichCharacters) && (
@@ -2379,20 +2503,20 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.
         </div>
         {refs.glossary_note && <div className="mt-0.5 text-[11.5px] text-muted" data-testid="glossary-note">{refs.glossary_note}</div>}
-        <div className="mt-3 flex items-center gap-2">
-          <input aria-label="New character" className={`${FIELD} max-w-60`} placeholder="Character name" value={newName} onChange={(e) => setNewName(e.target.value)} />
-          <button type="button" className={`${BTN} whitespace-nowrap`} disabled={!newName.trim()}
-            onClick={() => { const n = newName.trim(); setNewName(""); void edit({ folder: bookRef, action: "add_character", name: n }); }}>
-            Add character
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <CharacterSearch value={query} onSearch={setQuery} />
+          {search && <span className="text-[12px] text-muted tabular-nums" data-testid="search-count">{shownNames.size} of {allNames.length}</span>}
+          <button type="button" className={`${BTN} whitespace-nowrap`} title={ADD_CHARACTER_TIP} onClick={() => setAdding(true)}>
+            {ADD_CHARACTER_LABEL}
           </button>
         </div>
         {error && <p className="mt-2 text-[12.5px] text-danger">{error}</p>}
         <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[12px] text-fg" data-testid="selection-bar">
-          <button type="button" className={CARD_BTN} disabled={!refs.characters.length}
-            onClick={() => setSelected(new Set(refs.characters.map((c) => c.name)))}>Select all</button>
+          <button type="button" className={CARD_BTN} disabled={!shownNames.size}
+            onClick={() => setSelected(new Set([...selected, ...shownNames]))}>Select all</button>
           <button type="button" className={CARD_BTN} disabled={!selectedNames.length} onClick={() => setSelected(new Set())}>Select none</button>
           <span className="px-1 text-muted tabular-nums" data-testid="selection-text" title="Ctrl click ticks a card, Shift click a range">
-            {selectedNames.length} selected
+            {selectedNames.length} selected{hiddenTicks > 0 && ` (${hiddenTicks} hidden)`}
           </span>
           {BATCH_BUTTONS.map(({ step, label, tip }) => (
             <button key={step} type="button" className={ACCENT_BTN} disabled={busy || !selectedNames.length} title={tip}
@@ -2411,19 +2535,32 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         {/* the cards' own scroll on wide windows; focusable only so a card button that turns off can park the focus */}
         <div ref={cardsRef} tabIndex={-1} className="mt-3 min-h-0 flex-1 space-y-1.5 outline-none [overflow-anchor:none] @4xl:overflow-y-auto @4xl:pr-1"
           data-testid="character-cards">
-          {refs.characters.slice(0, built).map((c) => (
-            <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
-              onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic}
-              onPicture={onPicture} onReorder={onReorder} onArt={onArt} replaceArt={refs.replace_art}
-              onReplaceArt={onReplaceArt}
-              sheets={sheets} job={cardJob && (cardJob.names ?? [cardJob.name]).includes(c.name) ? cardJob : undefined} busy={busy}
-              status={cardStatus(c)} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
-              selected={selectedSet.has(c.name)} selectedCount={selectedSet.has(c.name) ? selectedNames.length : 0} onSelect={onSelect}
-              onGenerate={onGenerate} notVisibleLabel={refs.not_visible_label ?? NOT_VISIBLE_LABEL}
-              notVisibleClear={refs.not_visible_clear_label ?? NOT_VISIBLE_CLEAR_LABEL}
-              notVisibleTip={refs.not_visible_tooltip ?? NOT_VISIBLE_TOOLTIP} />
+          {search && allNames.length > 0 && shownNames.size === 0 && (
+            <div className="flex flex-wrap items-center gap-2 py-4 text-[12.5px] text-muted" data-testid="search-none">
+              No character matches &quot;{search}&quot;
+              <button type="button" className={BTN} onClick={() => setQuery("")}>Clear search</button>
+            </div>
+          )}
+          {/* a card the search leaves out is only hidden: it keeps its state and costs no new drawing */}
+          {refs.characters.filter((c) => built.has(c.name) || slice.includes(c.name)).map((c) => (
+            <div key={c.name} hidden={!shownNames.has(c.name)} data-testid={`card-${c.name}`} data-card={c.name} data-selected={selectedSet.has(c.name)}>
+              <CharacterCard c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
+                onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic}
+                onPicture={onPicture} onReorder={onReorder} onArt={onArt} replaceArt={refs.replace_art}
+                onReplaceArt={onReplaceArt}
+                sheets={sheets} job={cardJob && (cardJob.names ?? [cardJob.name]).includes(c.name) ? cardJob : undefined} busy={busy}
+                status={cardStatus(c)} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
+                selected={selectedSet.has(c.name)} selectedCount={selectedSet.has(c.name) ? selectedNames.length : 0} onSelect={onSelect}
+                onGenerate={onGenerate} notVisibleLabel={refs.not_visible_label ?? NOT_VISIBLE_LABEL}
+                notVisibleClear={refs.not_visible_clear_label ?? NOT_VISIBLE_CLEAR_LABEL}
+                notVisibleTip={refs.not_visible_tooltip ?? NOT_VISIBLE_TOOLTIP} />
+            </div>
           ))}
         </div>
+        {adding && (
+          <NameModal title="Add character" hint={`${ADD_CHARACTER_TIP}.`} label="Character name" saveLabel="Add" required
+            onSave={(name) => void addCharacter(name)} onClose={() => setAdding(false)} />
+        )}
         {galleryOpen && (
           <InteractiveGalleryModal api={api} bookRef={bookRef} refresh={galleryRefresh} onItems={onGalleryItems} versionsOf={versionsOf}
             onClose={() => { setGalleryOpen(false); setVersionsOf(""); }}

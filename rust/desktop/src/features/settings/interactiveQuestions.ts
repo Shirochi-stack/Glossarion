@@ -9,7 +9,7 @@ export const EXPAND_STYLE_QUESTION =
 export const EXPAND_STYLE_WORKING = "✨ Drawing the expanded art style reference…";
 
 export const CREATE_SHEET_LABEL = "📋 Create Reference sheet";
-export const CREATE_SHEET_TIP = "Pick a picture of your own and draw a reference sheet of the character in it";
+export const CREATE_SHEET_TIP = "Pick a picture of a character and draw a reference sheet of it for your expanded references";
 export const CREATE_SHEET_TITLE = "Create Reference sheet";
 export const createSheetQuestion = (file: string): string =>
   `Create a reference sheet of the character in this picture?\n\n${file}\n\n`
@@ -21,7 +21,7 @@ export const createSheetDone = (alone: boolean): string =>
 
 /** 📋 Create reference sheet… of a card's own pictures (its menu, the viewer, after Replace art). */
 export const CARD_SHEET_LABEL = "📋 Create reference sheet…";
-export const CARD_SHEET_TIP = "Draw a reference sheet from this picture; the sheet takes its place on the card";
+export const CARD_SHEET_TIP = "Draw a reference sheet from this picture; it takes the picture's place (◀ Previous brings it back)";
 export const CARD_SHEET_TITLE = "Create reference sheet";
 export const cardSheetQuestion = (name: string, count: number): string => (count === 1
   ? `Create a reference sheet from this picture of ${name}?\n\n`

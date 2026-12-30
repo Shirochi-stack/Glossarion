@@ -806,6 +806,8 @@ fn references_json(
             json!({
                 "name": name,
                 "gender": index.gender(&name),
+                // the glossary's original name (the character search finds it too)
+                "raw_name": index.raw_name(&name),
                 "thumb": thumb,
                 "thumb_version": thumb_version,
                 "profile": profile.map(|p| p.text.clone()).unwrap_or_default(),
@@ -1897,6 +1899,7 @@ mod tests {
         let card = |n: &str| v["characters"].as_array().unwrap().iter().find(|c| c["name"] == n).unwrap().clone();
         assert_eq!(card("Mira")["gender"], "Female");
         assert_eq!(card("Tomas")["gender"], "Male");
+        assert_eq!(card("Mira")["raw_name"], "Mira-raw");
         let thumb = card("Mira")["thumb"].as_str().unwrap().to_string();
         assert_eq!(card("Mira")["user_images"][0], thumb.as_str());
         let version = card("Mira")["thumb_version"].as_str().unwrap().to_string();
