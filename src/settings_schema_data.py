@@ -6584,6 +6584,7 @@ SETTINGS = {
      'ui_sites': ('other.meta_data',)},
     'interactive_images_style_reference': {'type': 'str', 'ui_sites': ('other.meta_data',)},
     'interactive_images_style_reference_crops': {'type': 'str', 'ui_sites': ('other.meta_data',)},
+    'interactive_images_style_reference_expanded': {'type': 'str', 'ui_sites': ('other.meta_data',)},
     'interactive_images_style_reference_expanded_path': {'type': 'path', 'ui_sites': ('other.meta_data',)},
     'interactive_images_style_reference_path': {'type': 'path', 'ui_sites': ('other.meta_data',)},
     'interactive_images_subjects': {'default': 'characters',
