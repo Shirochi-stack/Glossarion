@@ -4,7 +4,7 @@ Layers (a ``Stack``): the page (``flet_webview.WebView`` loading the document
 from ``ReaderServer``, or the native ``FallbackPage``) in a ``SafeArea`` (the app
 runs edge to edge on Android 15+: the page never lies under the status or
 navigation bar, so its viewport is the area the reader sees), the chrome bars
-(edge to edge, each with its own ``SafeArea``), the floating selection chips and
+(edge to edge, each with its own ``SafeArea``), the floating selection menu and
 a loading / error overlay. The chapters drawer
 is the View's ``end_drawer`` on phones; on a tablet (>= 900 dp, UI_SPEC §3.11) ☰ toggles the same
 drawer content as a persistent 320 dp side panel to the right of the page instead.
@@ -24,7 +24,7 @@ while the Reader is on screen. Reading positions are saved to Prefs
 ``reader_bookmarks``, highlights to ``reader_highlights`` (``annotations``).
 
 The chapters drawer has Lithium-style tabs, Contents · Bookmarks · Highlights (``open_bookmarks`` opens it on
-Bookmarks). The selection chips start with the highlight colours: in the page view a dot marks the
+Bookmarks). The selection menu has the highlight colours behind its dots menu: in the page view a dot marks the
 selection (``GLRDR.hlSelect``) and the page reports the anchor (``hl``), which is stored; a tap on a mark
 (``hltap``) opens its colour / note / delete sheet. The lightweight reader marks a long-pressed paragraph and
 draws the highlights as span backgrounds. A highlight in the list opens its chapter and pages to it.
@@ -70,7 +70,7 @@ import flet as ft
 
 from glossarion_mobile.services.library import CoreMissing
 from glossarion_mobile.ui import motion
-from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
+from glossarion_mobile.ui.components.action_sheet import ActionItem
 from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.reader import bridge
@@ -144,7 +144,6 @@ DETAILS_TOOLTIP = "Book Details"  # the title of the explanation shown when the 
 DETAILS_LABEL = "Open Book Details"
 NOT_A_LIBRARY_BOOK = "Not a Library book"
 IMAGE_UNAVAILABLE = "This image cannot be shown full screen"
-RAW_VIEW_ONLY = "Only the raw text can be added: switch to Original first"
 HIGHLIGHT_MISSING = "This highlight's text was not found on this page"
 PAGE_VIEW_REASON = "The page view needs Android, iOS, macOS or the Windows app"
 SHARE_REASON = "No translated file for this chapter"
@@ -559,7 +558,7 @@ class ReaderScreen(Screen):
 
     def _stack_rect(self, rect: Optional[tuple]) -> Optional[tuple]:
         """A page selection rect (fractions of the page viewport) as fractions of the full-screen Stack
-        the selection chips float in: the page area starts ``left`` / ``top`` into the Stack."""
+        the selection menu floats in: the page area starts ``left`` / ``top`` into the Stack."""
         if rect is None:
             return None
         width, height = self._size()
@@ -570,6 +569,9 @@ class ReaderScreen(Screen):
         x, y, w, h = (float(v) for v in rect)
         return ((left + x * inner_width) / width, (top + y * inner_height) / height,
                 w * inner_width / width, h * inner_height / height)
+
+    def _stack_width(self) -> float:
+        return self._size()[0] - (TOC_PANEL_WIDTH if self.panel_open else 0)
 
     def _effective_layout(self) -> str:
         width, height = self._size()
@@ -601,6 +603,7 @@ class ReaderScreen(Screen):
             on_highlight=lambda text, colour: self.highlight_selection(colour),
             on_note=lambda text, colour: self.highlight_selection(colour, note=True),
             on_redact=self._add_to_redaction,
+            on_hide=lambda: self.fallback.mark_selected(None),
         )
         self.toc = ChaptersDrawer(on_open=self._on_toc_row, on_native_toc=self._on_native_toc,
                                   on_special_files=self._on_special_files, dark=bool(self._app_dark()),
@@ -1894,7 +1897,7 @@ class ReaderScreen(Screen):
             self._selection_lines = [str(line) for line in lines] if isinstance(lines, list) else []
             if self.selection.visible and event.rect is not None:
                 self.selection.min_top = self._page_insets()[1]
-                self.selection.place(self._stack_rect(event.rect), self._size()[1])
+                self.selection.place(self._stack_rect(event.rect), self._size()[1], self._stack_width())
         elif kind == "pinch":
             for _ in range(abs(event.step)):
                 self._on_pinch_step(1 if event.step > 0 else -1)
@@ -1934,9 +1937,11 @@ class ReaderScreen(Screen):
         session = self.session
         original = session is not None and session.flavor == rm.ORIGINAL
         self.selection.min_top = self._page_insets()[1]
+        platform = str(getattr(getattr(self.page, "platform", None), "value", getattr(self.page, "platform", None)) or "")
         self.selection.show(text, original_mode=original, target_language=self._target_language(),
                             rect=self._stack_rect(self._selection_rect), height=self._size()[1],
-                            can_redact=self._can_redact())
+                            width=self._stack_width(), can_redact=self._can_redact(),
+                            above=platform.lower() in ("windows", "macos", "linux"))  # a phone's own toolbar is there
 
     def _can_redact(self) -> bool:
         """The AI is sent the raw text: a translated page is not what to list when the book has its raw text too."""
@@ -2045,6 +2050,9 @@ class ReaderScreen(Screen):
     # ---- fallback events ---------------------------------------------------------------------------
 
     def _on_fallback_tap(self, zone: str) -> None:
+        if self.selection.visible:  # a tap beside the menu closes it, as on the page view
+            self.selection.hide()
+            return
         if zone == "centre" or not self.settings.tap_zones:
             self._toggle_bars()
             return
@@ -2064,6 +2072,7 @@ class ReaderScreen(Screen):
         self._turn_chapter(direction)
 
     def _on_fallback_scroll(self, fraction: float) -> None:
+        self.selection.hide()  # its paragraph moved away from it
         self._bars_touched()
         self.fraction = fraction
         if fraction and fraction > 0:
@@ -2071,28 +2080,28 @@ class ReaderScreen(Screen):
         self.schedule_position_save()
 
     def _on_paragraph(self, text: str) -> None:
+        """A long press (a right click with a mouse) on a paragraph of the lightweight reader: the selection menu at
+        that point, with the paragraph marked as what it is for."""
         session = self.session
-        original = session is not None and session.flavor == rm.ORIGINAL
-        language = self._target_language()
-        items = [
-            ActionItem("Copy", lambda: self._copy(text), icon="CONTENT_COPY"),
-            ActionItem(f"Google Translate → {language}" if original else "Define on web",
-                       (lambda: self._google_translate(text)) if original else (lambda: self._define(text)),
-                       icon="TRANSLATE" if original else "MENU_BOOK"),
-            ActionItem("Add to glossary", lambda: self._add_to_glossary(text), icon="PLAYLIST_ADD"),
-            ActionItem("Add to auto redaction", lambda: self._add_to_redaction(text, lines=text.splitlines()), icon="BORDER_COLOR",
-                       disabled_reason=None if self._can_redact() else RAW_VIEW_ONLY),
-            ActionItem("Ask in chat", lambda: self._ask_in_chat(text), icon="CHAT_BUBBLE_OUTLINE"),
-            ActionItem("Highlight", lambda: self.highlight_selection(self.selection.colour), icon="BORDER_COLOR"),
-            ActionItem("Highlight with note", lambda: self.highlight_selection(self.selection.colour, note=True),
-                       icon="EDIT_NOTE"),
-        ]
+        extra = []
         for hid in self.fallback.paragraph_highlights:  # the highlights already on this paragraph
             entry = self._find_highlight(hid)
             if entry is not None:
-                items.append(ActionItem(f"Edit highlight \u201c{highlight_snippet(entry, 24)}\u201d",
-                                        lambda h=hid: self.edit_highlight(h), icon="BORDER_COLOR"))
-        ActionSheet(items, title=text[:80] + ("…" if len(text) > 80 else "")).show(self.page)
+                extra.append((f"Edit highlight \u201c{highlight_snippet(entry, 24)}\u201d", ft.Icons.EDIT,
+                              lambda h=hid: self._edit_from_menu(h)))
+        self._bars_touched()
+        self._selection_lines = text.splitlines()
+        width, height = self._stack_width(), self._size()[1]
+        point = self.fallback.paragraph_point
+        rect = (point[0] / width, (point[1] - 12) / height, 0.0, 24 / height) if point is not None else None
+        self.selection.min_top = self._page_insets()[1]
+        self.selection.show(text, original_mode=session is not None and session.flavor == rm.ORIGINAL,
+                            target_language=self._target_language(), rect=rect, height=height, width=width,
+                            can_redact=self._can_redact(), above=True, extra=extra)
+
+    def _edit_from_menu(self, hid: str) -> None:
+        self.selection.hide()
+        self.edit_highlight(hid)
 
     # ---- pinch / Aa ------------------------------------------------------------------------------------
 

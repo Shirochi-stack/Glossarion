@@ -91,6 +91,8 @@ class FallbackPage:
         self.block_boxes: dict = {}  # block index -> the Container drawing it (the read-aloud mark)
         self.tts_index: Optional[int] = None  # the block being read aloud (set_tts_paragraph)
         self.paragraph_anchor: Optional[dict] = None  # the anchor of the paragraph long-pressed last
+        self.paragraph_point: Optional[tuple] = None  # where it was pressed, in the window
+        self.selected_index: Optional[int] = None  # the paragraph the selection menu is open for
         self.paragraph_highlights: list = []  # the ids of the highlights on that paragraph
         self.on_image = on_image
         self.on_pinch = on_pinch
@@ -191,13 +193,25 @@ class FallbackPage:
         anchor["fraction"] = start / float(len(self.canon) or 1)
         return anchor
 
-    def _on_long_press(self, index: int, text: str) -> None:
+    def mark_selected(self, index: Optional[int]) -> None:
+        """Tint the paragraph the selection menu is open for (None: no longer)."""
+        for i, colour in ((self.selected_index, None), (index, ft.Colors.with_opacity(0.35, ft.Colors.PRIMARY))):
+            box = self.block_boxes.get(i) if i is not None else None
+            if box is not None and i != self.tts_index:
+                box.bgcolor = colour
+                self._push(box)
+        self.selected_index = index
+
+    def _on_long_press(self, index: int, text: str, event: Any = None) -> None:
+        point = getattr(event, "global_position", None)
+        self.paragraph_point = (float(point.x), float(point.y)) if point is not None else None
         self.paragraph_anchor = self.paragraph_anchor_for(index)
         seen: list = []
         for _s, _e, _c, hid in self.block_marks.get(index, ()):
             if hid and hid not in seen:
                 seen.append(hid)
         self.paragraph_highlights = seen
+        self.mark_selected(index)
         call_handler(self.on_paragraph, text)
 
     def _spans(self, text: str, spans: Sequence[tuple], ranges: Sequence[tuple], prefix: str,
@@ -285,8 +299,8 @@ class FallbackPage:
                 box = self.block_boxes[index] = ft.Container(content=text, padding=ft.Padding.symmetric(vertical=4))
                 controls.append(ft.GestureDetector(
                     content=box,
-                    on_long_press=lambda e, t=block.text, i=index: self._on_long_press(i, t),
-                    on_secondary_tap_up=lambda e, t=block.text, i=index: self._on_long_press(i, t),
+                    on_long_press_start=lambda e, t=block.text, i=index: self._on_long_press(i, t, e),
+                    on_secondary_tap_up=lambda e, t=block.text, i=index: self._on_long_press(i, t, e),
                     key=f"reader-fallback-b{index}" if ranges else None,
                 ))
         if not controls:
