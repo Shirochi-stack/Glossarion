@@ -2,7 +2,9 @@ import { useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, FileText, Pencil, Plus, Trash2, X } from "lucide-react";
 import { ConfirmModal, Toggle } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import { Modal, useEscape } from "../../components/Modal";
+import { SHORT_HINTS } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 
 export const AUTO_REDACTION_WORDS_KEY = "auto_redaction_words";
@@ -198,15 +200,15 @@ export function AutoRedactionModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal onClose={close} label="Auto Redaction management" maxWidth={680} maxHeight={640} fill className="rounded-[14px] p-5 shadow-2xl surface-card">
       <div className="mb-2 flex items-center justify-between">
-        <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-fg">Auto Redaction Management</h2>
+        <div>
+          <HelpText name="Auto Redaction" short={SHORT_HINTS.auto_redaction}
+            label={<h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-fg">Auto Redaction Management</h2>}
+            full={"Words and phrases to hide from the AI. Each one is sent as a placeholder such as <Context_0001>, and your own word is put back in the reply. Only the words below are redacted (case-insensitive). The glossary is not redacted."} />
+        </div>
         <button type="button" aria-label="Close Auto Redaction management" onClick={close} className="rounded-[6px] p-1 text-muted hover:bg-card-hover hover:text-fg">
           <X size={15} />
         </button>
       </div>
-      <p className="mb-3 text-[12px] leading-relaxed text-muted">
-        Words and phrases to hide from the AI. Each one is sent as a placeholder such as {"<Context_0001>"}, and your own word is
-        put back in the reply. Only the words below are redacted (case-insensitive). The glossary is not redacted.
-      </p>
       <div className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px] text-fg">
         <Toggle checked={on} onChange={setOn} label="Enable Auto Redaction" />
         <span>Enable Auto Redaction</span>

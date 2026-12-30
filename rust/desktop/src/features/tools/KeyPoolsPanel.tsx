@@ -18,12 +18,14 @@ import {
   Zap,
 } from "lucide-react";
 import { SelectDropdown, Toggle } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import type { KeyPoolsView, PoolKeyEntry, ProviderManifest } from "../../lib/api";
 import { readFontScale } from "../../lib/guiScale";
 import {
   adjustedTreeFontSize, TREE_FONT_SIZE_KEY, TREE_HEIGHTS_KEY, boundedTreeHeight, treeFontRatio, treeHeights,
   treeIdForPool, withTreeHeight,
 } from "../../lib/keyTreeView";
+import { SHORT_HINTS, SHORT_POOLS } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 
@@ -482,13 +484,12 @@ export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string 
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <div className="flex items-center gap-2 text-[14px] font-semibold text-fg">
-            <KeyRound size={15} className="text-accent" />
-            <span>Multi-API Key Pools &amp; Connection Testing</span>
-          </div>
-          <div className="mt-0.5 text-[12px] text-muted">
-            Route keys across {data.pools.length} specialized pools with cross-provider fallback, per-key cooldowns, and live completion probes.
-          </div>
+          <HelpText name="Multi-API Key Pools" short={SHORT_HINTS.key_pools}
+            label={<span className="flex items-center gap-2 text-[14px] font-semibold text-fg">
+              <KeyRound size={15} className="text-accent" />
+              <span>Multi-API Key Pools &amp; Connection Testing</span>
+            </span>}
+            full={`Route keys across ${data.pools.length} specialized pools with cross-provider fallback, per-key cooldowns, and live completion probes.`} />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <input
@@ -603,8 +604,7 @@ export function KeyPoolsPanel({ initialPool = "multi" }: { initialPool?: string 
       <div className="rounded-[10px] border border-hairline bg-field/70 p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="text-[13.5px] font-semibold text-fg">{pool.title}</div>
-            {pool.description && <div className="text-[12px] text-muted">{pool.description}</div>}
+            <HelpText label={pool.title} full={pool.description} short={SHORT_POOLS[pool.id]} labelClass="text-[13.5px] font-semibold text-fg" />
           </div>
           <div className="flex items-center gap-3">
             <label className="flex items-center gap-2 text-[12.5px] text-muted">

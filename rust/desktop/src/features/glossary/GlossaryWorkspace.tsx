@@ -5,10 +5,12 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
 import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, SpellCheck, Trash2, Upload, Wand2, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, SettingControl, Toggle } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import { Modal } from "../../components/Modal";
 import type { GenderStatus, GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
 import { DEFAULT_GLOSSARY_TEMPERATURE } from "../../lib/defaults";
+import { SHORT_DESCRIPTIONS } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 import { glossaryRowHeight, glossaryTreeFontPx, zoomGlossaryTreeFont } from "./treeFont";
 import { glossaryMaxOutputTokens, manualContextLimit } from "./requestSizing";
@@ -1599,10 +1601,8 @@ export function GlossaryWorkspace() {
 
             <div className="flex items-center justify-between gap-3">
               <div>
-                <div className="text-[13px] font-medium text-fg">Description tracker</div>
-                <div className="text-[11.5px] text-muted">
-                  Keep the descriptions dedup, merges and refinement replaced; refinement and Generate profile get them. Uses more tokens.
-                </div>
+                <HelpText label="Description tracker" short={SHORT_DESCRIPTIONS.glossary_description_tracker} labelClass="text-[13px] font-medium text-fg"
+                  full="Keep the descriptions dedup, merges and refinement replaced; refinement and Generate profile get them. Uses more tokens." />
               </div>
               <Toggle
                 checked={!!config.glossary_description_tracker}

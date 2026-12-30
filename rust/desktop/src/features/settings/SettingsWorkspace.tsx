@@ -1,11 +1,13 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, RotateCcw, Search, Sun, Upload, X } from "lucide-react";
 import { ConfirmModal, isMultilineDefault, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import { CategoryIcon } from "../../components/icons";
 import type { ConfigImportRequest, SettingMeta } from "../../lib/api";
 import { isMacTauri, isTauri, openFile, pickPaths, revealPath } from "../../lib/platform";
 import { describeImportResult, importRequestFor, withKeyFile } from "./configImport";
 import { filterSettings, groupSettings, relativeTime, type FlatSetting } from "../../lib/settings";
+import { SHORT_DESCRIPTIONS, SHORT_HINTS, plain, shortLine } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { CloudSharingPanel } from "../tools/CloudSharingPanel";
@@ -62,10 +64,12 @@ function typeRowDimmed(key: string, config: Record<string, unknown>): boolean {
 }
 
 /**
- * `stacked`: the control goes under its label (a narrow column, such as Interactive Images' settings column).
+ * One setting: its label with the control at the right edge of the same line, and one short line of description
+ * (the full one is the tooltip). A control that does not fit beside the label goes under it. In a narrow card the
+ * short line takes the row's whole width, under the control.
  * `dimmed`: greyed and not editable (its toggle is off), without the lock icon of a setting another one locks.
  */
-const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimmed = false }: { meta: SettingMeta; crumb?: string; stacked?: boolean; dimmed?: boolean }) {
+const SettingRow = memo(function SettingRow({ meta, dimmed = false }: { meta: SettingMeta; dimmed?: boolean }) {
   const value = useSettings((s) => s.valueOf(meta));
   const info = useSettings((s) => s.state[meta.key]);
   const focused = useSettings((s) => s.focusKey === meta.key);
@@ -83,42 +87,49 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
   const locked = !!info?.locked;
   const Control = SUBTITLE_CONTROLS[meta.key] ?? SettingControl;
   const Note = SUBTITLE_NOTES[meta.key];
-  const wide = meta.key !== AUTO_REDACTION_WORDS_KEY && (stacked || (Control === SettingControl && isWide(meta, value)));
+  const wide = meta.key !== AUTO_REDACTION_WORDS_KEY && Control === SettingControl && isWide(meta, value);
+  // a switch or a number is no higher than the label and its line together, and leaves them enough width
+  const beside = !wide && (meta.type === "bool" || ((meta.type === "int" || meta.type === "float") && meta.widget !== "slider"));
   const ner = NER_TOGGLE_KEYS.has(meta.key);
+  const lineId = `setting-line-${meta.key}`;
   const row = (
     <div
       ref={ref}
       data-setting={meta.key}
       aria-disabled={dimmed || undefined}
-      className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${dimmed ? "opacity-50" : ""} ${
-        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(160px,1fr)_auto] items-center gap-x-6 gap-y-2"
-      }`}
+      className={`@container ${focused ? "hl" : "row-cv"} px-5 [--field-h:28px] [--segment-py:2px] transition-colors ${wide ? "py-2" : "py-1"} ${dimmed ? "opacity-50" : ""}`}
     >
-      <div className="min-w-0 flex-1">
-        <div className="flex items-start gap-1.5 text-[13.5px] font-medium leading-snug tracking-[-0.01em] text-fg">
-          <span className="break-words">{meta.label}</span>
-          {locked && <Lock size={12} className="mt-1 shrink-0 text-warn" aria-label="Locked" />}
-          {RESET_ROWS.has(meta.key) && (
-            <button
-              type="button"
-              disabled={locked || dimmed}
-              onClick={() => setValue(meta.key, meta.default)}
-              className="ml-auto flex shrink-0 items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
-            >
-              <RotateCcw size={12} /> Reset to default
-            </button>
+      <div className="flex min-h-7 flex-wrap items-center gap-x-3">
+        <div className={wide ? "w-full" : beside ? "min-w-0 grow basis-36" : "contents @xl:block @xl:min-w-0 @xl:grow @xl:basis-36"}>
+          <HelpText
+            label={meta.label}
+            full={meta.tooltip}
+            short={SHORT_DESCRIPTIONS[meta.key]}
+            line={(locked && info?.locked) || meta.readonly || undefined}
+            lineId={lineId}
+            labelClass="order-1 min-w-0 grow basis-36 text-[13px] font-medium leading-snug tracking-[-0.01em] text-fg"
+            lineClass="order-3 basis-full"
+          >
+            {locked && <Lock size={12} className="shrink-0 text-warn" aria-label="Locked" />}
+            {RESET_ROWS.has(meta.key) && (
+              <button
+                type="button"
+                disabled={locked || dimmed}
+                onClick={() => setValue(meta.key, meta.default)}
+                className="ml-auto flex shrink-0 items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+              >
+                <RotateCcw size={12} /> Reset to default
+              </button>
+            )}
+          </HelpText>
+          {(Note || ner) && (
+            <div className="order-4 basis-full">
+              {Note && <Note />}
+              {ner && <NerToggleExtras on={Boolean(value)} />}
+            </div>
           )}
         </div>
-        {crumb && <div className="mt-0.5 text-[11.5px] font-medium text-accent">{crumb}</div>}
-        {(locked || meta.readonly || meta.tooltip) && (
-          <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted" title={meta.tooltip}>
-            {locked ? info!.locked : meta.readonly || meta.tooltip}
-          </div>
-        )}
-        {Note && <Note />}
-        {ner && <NerToggleExtras on={Boolean(value)} />}
-      </div>
-      <div className={wide ? "w-full" : "justify-self-end"}>
+        <div className={wide ? "mt-1 w-full" : "order-2 flex max-w-full"} role="group" aria-describedby={lineId}>
         {meta.key === AUTO_REDACTION_WORDS_KEY ? (
           <AutoRedactionButton />
         ) : meta.key === CUSTOM_FIELDS_KEY ? (
@@ -126,6 +137,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb, stacked = false, dimm
         ) : (
           <Control meta={meta} value={value} locked={locked || dimmed} onChange={(v) => setValue(meta.key, v)} />
         )}
+        </div>
       </div>
     </div>
   );
@@ -244,10 +256,10 @@ function SearchResults({ results }: { results: FlatSetting[] }) {
       <Card>
         {results.map((m) => (
           <button key={m.key} onClick={() => goTo(m.key)} className="block w-full text-left transition-colors hover:bg-card-hover">
-            <div className="px-5 py-3">
-              <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">{m.label}</div>
+            <div className="px-5 py-1.5">
+              <div className="text-[13px] font-medium tracking-[-0.01em] text-fg">{m.label}</div>
               <div className="mt-0.5 text-[11.5px] font-medium text-accent">{m.categoryTitle} › {m.subtab}</div>
-              {m.tooltip && <div className="mt-0.5 line-clamp-1 text-[12.5px] text-muted">{m.tooltip}</div>}
+              {m.tooltip && <div className="mt-0.5 line-clamp-1 text-[12px] text-muted">{shortLine(plain(m.tooltip), SHORT_DESCRIPTIONS[m.key])}</div>}
             </div>
           </button>
         ))}
@@ -681,17 +693,15 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                 // Auto Expand Profiles' entry types (TOGGLED_TYPE_ROWS)
                 rows: whichCharacters.items
                   .filter((m) => typeRowShown(m.key, config))
-                  .map((m) => <SettingRow key={m.key} meta={m} stacked dimmed={typeRowDimmed(m.key, config)} />),
+                  .map((m) => <SettingRow key={m.key} meta={m} dimmed={typeRowDimmed(m.key, config)} />),
               }} />
             )}
             {showContextModePanel && (
-              <section className="surface-card mb-5 rounded-[12px] px-5 py-4">
+              <section className="surface-card mb-4 rounded-[12px] px-5 py-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-4 sm:flex-nowrap">
                   <div className="min-w-0 flex-1">
-                    <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">Context Mode</div>
-                    <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">
-                      Controls Contextual translation, Rolling summary, and summary update mode together. Default is Off.
-                    </div>
+                    <HelpText label="Context Mode" labelClass="text-[13.5px] font-medium tracking-[-0.01em] text-fg" short={SHORT_HINTS.context_mode}
+                      full="Controls Contextual translation, Rolling summary, and summary update mode together. Default is Off." />
                   </div>
                   <div className="shrink-0">
                     <SelectDropdown

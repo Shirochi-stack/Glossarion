@@ -8,7 +8,9 @@
 // here; None shows the Remove of the build that is here (behind the same question).
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Download, Lock, Trash2, X } from "lucide-react";
+import { HelpText } from "../../components/HelpTip";
 import type { PackageStatus, PackagesStatus } from "../../lib/api";
+import { SHORT_PACKAGES } from "../../lib/shortDescriptions";
 import { useWorkspace } from "../../state/workspace";
 
 export const BUTTON =
@@ -96,17 +98,16 @@ function PackageRow({ pkg, busy, onInstall, onCancel, onRemove, title, choice, n
     <li className="py-3" aria-label={title ?? pkg.title}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-baseline gap-2 text-[13px]">
-            <span className="font-medium text-fg">{title ?? pkg.title}</span>
+          <HelpText label={title ?? pkg.title} full={bare ? "" : pkg.purpose} short={SHORT_PACKAGES[pkg.id]}
+            labelClass="flex-wrap text-[13px] font-medium text-fg" lineClass="mt-0.5">
             {!bare && (
-              <span className={`text-[11.5px] font-medium ${badge}`} data-testid={`state-${pkg.id}`}>
+              <span className={`ml-1 text-[11.5px] font-medium ${badge}`} data-testid={`state-${pkg.id}`}>
                 {pkg.locked && <Lock size={11} className="mr-1 inline align-[-1px]" />}
                 {pkg.label}
               </span>
             )}
-            {pkg.size_text && !none && <span className="tabular-nums text-[11.5px] text-muted">{pkg.size_text}</span>}
-          </div>
-          {!bare && <p className="mt-0.5 text-[11.5px] leading-snug text-muted">{pkg.purpose}</p>}
+            {pkg.size_text && !none && <span className="ml-1 tabular-nums text-[11.5px] font-normal text-muted">{pkg.size_text}</span>}
+          </HelpText>
           {choice}
           {!none && pkg.state === "missing" && pkg.items.length > 0 && (
             <ul className="mt-1 space-y-0.5" aria-label={`${pkg.title} downloads`}>
