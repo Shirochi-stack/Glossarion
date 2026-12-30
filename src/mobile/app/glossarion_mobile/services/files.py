@@ -626,8 +626,9 @@ class FileBridge:
             return False
         return True
 
-    async def save_as(self, path: str, *, confirmed: bool = False) -> SaveResult:
-        """FilePicker.save_file with the file's bytes (mobile needs ``src_bytes``)."""
+    async def save_as(self, path: str, *, confirmed: bool = False, name: Optional[str] = None) -> SaveResult:
+        """FilePicker.save_file with the file's bytes (mobile needs ``src_bytes``). ``name``: the suggested file name
+        (default: the file's own)."""
         try:
             size = os.path.getsize(path)
         except OSError as exc:
@@ -642,7 +643,7 @@ class FileBridge:
         data = await self.run_io(read)
         picker = self._get_picker()
         try:
-            location = await picker.save_file(file_name=os.path.basename(path), src_bytes=data)
+            location = await picker.save_file(file_name=name or os.path.basename(path), src_bytes=data)
         except Exception as exc:
             return SaveResult(False, error=str(exc), size=size)
         if not location and self.platform in ("android", "ios"):
@@ -712,11 +713,11 @@ class FileBridge:
             return False
         return True
 
-    async def export(self, option_id: str, path: str, *, confirmed: bool = False) -> Any:
+    async def export(self, option_id: str, path: str, *, confirmed: bool = False, name: Optional[str] = None) -> Any:
         if option_id == "share":
             return await self.share([path])
         if option_id == "save":
-            return await self.save_as(path, confirmed=confirmed)
+            return await self.save_as(path, confirmed=confirmed, name=name)
         if option_id == "downloads":
             return await self.save_to_downloads(path)
         if option_id == "files":

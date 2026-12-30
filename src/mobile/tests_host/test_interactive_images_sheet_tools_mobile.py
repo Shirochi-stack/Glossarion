@@ -133,7 +133,7 @@ def test_the_card_strip_reorders_with_undo_and_its_menu_follows_the_sheet(tmp_pa
             keys = [i.key for i in first_menu.items if i.key]
             base0 = os.path.basename(order[0])
             assert keys == [f"ix-ref-thumb-Mira-{base0}-{w}" for w in
-                            ("open", "regenerate", "regenerate_from", "rename", "left", "right", "delete")]
+                            ("open", "regenerate", "regenerate_from", "rename", "left", "right", "save", "delete")]
             by_key = {i.key: i for i in first_menu.items if i.key}
             assert by_key[f"ix-ref-thumb-Mira-{base0}-regenerate_from"].disabled
             assert by_key[f"ix-ref-thumb-Mira-{base0}-regenerate_from"].content.tooltip == core.FIRST_SHEET_NOTE
