@@ -3827,7 +3827,7 @@ class ReferencesEditor(QWidget):
         preset_row = QHBoxLayout()
         preset_row.addWidget(QLabel("Art style reference:"))
         self.style_ref_combo = _house_combo(QComboBox())
-        for value, label in core.STYLE_REFERENCE_OPTIONS:
+        for value, label in core.style_reference_options(config):
             self.style_ref_combo.addItem(label, value)
         self.style_ref_combo.setMinimumWidth(160)   # the narrow column: it shares the line with its label
         self.style_ref_combo.setToolTip(core.STYLE_REFERENCE_HINT)

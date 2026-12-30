@@ -2614,6 +2614,73 @@ class RedrawResult:
         return self.error or ', '.join(parts)
 
 
+#: the ratio of the expanded art style picture (over 8 characters side by side)
+EXPANDED_STYLE_RATIO = '16:9'
+
+
+def expand_style_reference(config, output_dir, *, stop_event=None, log=None, client_factory=None, batch=None):
+    """**Expand Art style reference**: one request draws a new picture (``expand_style_reference`` text) in the style
+    of the selected art style picture (its crop included), kept as ``references/art_style_expanded_<n>`` of the book.
+    Nothing is replaced and ``config`` is not changed: the app calls :func:`core.set_expanded_style_reference` with
+    the result's ``path``. Returns a :class:`FixResult`; never raises for a failed request."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    result = FixResult(ratio=EXPANDED_STYLE_RATIO)
+    settings = core.settings_from_config(config)
+    source = core.style_reference_file(settings, output_dir)
+    prompt = core.placeholder_text(settings, 'expand_style_reference').strip()
+    choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
+    if not source:
+        result.error = "the selected art style reference has no picture"
+    elif not prompt:
+        result.error = "the expand_style_reference placeholder text is empty"
+    elif not choice.model:
+        result.error = ("no image-capable model found: set an Interactive Images image model or an Image Gen / Edit "
+                        "pool model")
+    if result.error:
+        log(f"❌ Interactive Images: {result.error}")
+        return result
+    result.model, result.references = choice.model, 1
+    configure_image_key_pool(config, log)
+    batch, env_batch = split_batch(batch, settings.image_workers)
+    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    log(f"✨ Interactive Images: expanding the art style reference {core.style_reference_label(settings.style_reference)}")
+    try:
+        content = [{'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': _data_url(source)}}]
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            with dispatcher.request('image'), clients.checkout('image') as client:
+                _set_image_aspect(client, result.ratio)
+                reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
+                _check_stop(stop_event)
+                data, ext = _image_bytes_from_response(client, reply)
+        if not data:
+            raise RuntimeError("the image model returned no image")
+        folder = os.path.join(core.interactive_dir(output_dir), 'references')
+        os.makedirs(folder, exist_ok=True)
+        ext = '.' + str(ext).lstrip('.')
+        used = {os.path.splitext(name)[0].lower() for name in os.listdir(folder)}
+        number = next(n for n in range(1, len(used) + 2) if f'art_style_expanded_{n}' not in used)
+        result.path = os.path.abspath(os.path.join(folder, f'art_style_expanded_{number}{ext}'))
+        temp = result.path + '.part'
+        with open(temp, 'wb') as handle:
+            handle.write(data)
+        os.replace(temp, result.path)
+        result.file = os.path.basename(result.path)
+        log(f"✅ Interactive Images: expanded art style reference saved as {result.path}")
+    except _Stop:
+        result.stopped = True
+        log("⏹ Interactive Images: Expand Art style reference was stopped")
+    except Exception as exc:
+        if stop_event.is_set():   # a request Stop cancelled is the stop, not a failure
+            result.stopped = True
+        else:
+            result.path, result.error = '', str(exc)
+            log(f"❌ Interactive Images: the art style reference was not expanded: {exc}")
+    return result
+
+
 #: pictures redrawn at once when neither Batch Translation nor Parallel image requests asks for more
 REDRAW_WORKERS = 4
 
@@ -2816,5 +2883,6 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
 __all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'RedrawResult', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
            'build_character_references', 'fix_image', 'global_stop_requested',
            'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
-           'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'redraw_images', 'run_after_translation',
+           'image_pool_model', 'expand_style_reference', 'owner_recompiler',
+           'prepare_stylesheet', 'redraw_images', 'run_after_translation',
            'run_interactive_images']
