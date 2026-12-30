@@ -1436,9 +1436,14 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   }, [api, bookRef]);
   // a list read while an edit is stored may be from before it: it is dropped and read again after the edit
   const edits = useRef({ count: 0, running: 0, missed: false });
+  // (each finished card reads the list: an answer that comes after a newer one is dropped)
+  const reads = useRef({ asked: 0, shown: 0 });
   const readRefs = useCallback(() => {
     const at = edits.current.count;
+    const turn = ++reads.current.asked;
     api.interactiveReferences(bookRef).then((next) => {
+      if (turn < reads.current.shown) return;
+      reads.current.shown = turn;
       if (edits.current.running) edits.current.missed = true;
       else if (edits.current.count !== at) readRefs();
       else takeRefs(next);

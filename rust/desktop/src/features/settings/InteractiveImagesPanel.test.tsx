@@ -1655,6 +1655,16 @@ describe("Selecting several cards", () => {
     await waitFor(() => expect(api.interactiveReferences.mock.calls.length).toBe(loads + 1), { timeout: 3000 });
     expect(screen.getByTestId("cards-job").textContent).toBe("Working on 3 selected characters… 1 of 3 done");
     expect(screen.getByTestId("selection-text").textContent).toBe("3 selected");
+    // two more finish, and the older answer comes last: the newer one stays
+    let late: (r: InteractiveReferences) => void = () => undefined;
+    const drawn = (n: number) => ({ ...multiRefs, characters: multiRefs.characters.map((c, i) => (i < n ? { ...c, version_count: 2, version_text: `v2 / 2 of ${n}` } : c)) });
+    api.interactiveReferences.mockImplementationOnce(() => new Promise((r) => { late = r; })).mockImplementationOnce(async () => drawn(3));
+    act(() => useWorkspace.setState({ currentJob: { ...job("running"), progress: { completed: 2, total: 3 } } }));
+    act(() => useWorkspace.setState({ currentJob: { ...job("running"), progress: { completed: 3, total: 3 } } }));
+    await waitFor(() => expect(screen.getByTestId("version-Tomas").textContent).toBe("v2 / 2 of 3"));
+    await act(async () => late(drawn(2)));
+    expect(screen.getByTestId("version-Tomas").textContent).toBe("v2 / 2 of 3");
+    act(() => useWorkspace.setState({ currentJob: null }));
     fireEvent.click(screen.getByTestId("references-stop"));
     expect(api.stopJob).toHaveBeenCalledWith("j9", true);
     // stopped: the character whose new art is there says done, the others stopped

@@ -893,13 +893,15 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let (out, source) = book_output(&st2, &folder)?;
-        let mut refs = ii::References::load(&out);
         let cfg = st2.config.get_all().unwrap_or_default();
         let (entries, note) = book_entries(&st2, &folder, &out, &cfg);
+        let guard = ii::references_lock();
+        let mut refs = ii::References::load(&out);
         // profiles saved before the "type" field get theirs (PySide6 ReferencesEditor._render_cards)
         if ii::migrate_profile_types(&mut refs, &entries, &ii::Settings::from_map(&cfg).entry_types) {
             refs.save(&out).map_err(|e| e.to_string())?;
         }
+        drop(guard);
         let mut answer = references_json(&out, &source, &refs, &cfg, &entries);
         answer["glossary_note"] = json!(note);
         Ok(answer)
@@ -962,9 +964,11 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let (out, source) = book_output(&st2, &text("folder"))?;
-        let mut refs = ii::References::load(&out);
         let cfg = st2.config.get_all().unwrap_or_default();
         let (entries, note) = book_entries(&st2, &text("folder"), &out, &cfg);
+        // a card job saves its results meanwhile
+        let guard = ii::references_lock();
+        let mut refs = ii::References::load(&out);
         let name = text("name");
         let character = (!name.trim().is_empty()).then(|| name.trim().to_string());
         match text("action").as_str() {
@@ -1049,6 +1053,7 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
             other => art_edit(&out, &mut refs, other, &body)?,
         }
         refs.save(&out).map_err(|e| e.to_string())?;
+        drop(guard);
         let mut answer = references_json(&out, &source, &refs, &cfg, &entries);
         answer["glossary_note"] = json!(note);
         Ok(answer)

@@ -5104,13 +5104,29 @@ pub(crate) fn lookup<'a, T>(list: &'a [(String, T)], name: &str) -> Option<usize
     })
 }
 
+/// Held while references.json is read, changed and written: a job's result and an edit made on the page meanwhile
+/// both stay. Never held over an await.
+pub fn references_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl References {
     pub fn load(output_dir: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(references_path(output_dir)) else {
-            return Self::default();
-        };
+        Self::read(output_dir).unwrap_or_default()
+    }
+
+    /// Take over what the page stored since this copy was read (nothing when the file cannot be read).
+    fn reload(&mut self, output_dir: &Path) {
+        if let Some(stored) = Self::read(output_dir) {
+            *self = stored;
+        }
+    }
+
+    fn read(output_dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(references_path(output_dir)).ok()?;
         let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&text) else {
-            return Self::default();
+            return None;
         };
         let mut refs = Self::default();
         if let Some(Value::Object(chars)) = data.get("characters") {
@@ -5188,7 +5204,7 @@ impl References {
         }
         crate::interactive_images_art::load_picture_tools(&data, &mut refs);
         refs.extra = data.into_iter().filter(|(k, _)| !REFERENCES_KEYS.contains(&k.as_str())).collect();
-        refs
+        Some(refs)
     }
 
     /// The book's narrator (the character "I" is in a first-person novel), or None (PySide6
@@ -8343,11 +8359,14 @@ impl Ctx<'_> {
     async fn build_references_with(&mut self, chapters: &[BookChapter], o: &RefOptions) -> Result<RefOutcome> {
         let mut outcome = RefOutcome::default();
         // profiles saved before the "type" field get theirs (Character / Object / Other)
+        let guard = references_lock();
+        self.refs.reload(&self.out_dir);
         if migrate_profile_types(&mut self.refs, &self.entries, &self.s.entry_types) {
             if let Err(e) = self.refs.save(&self.out_dir) {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
             }
         }
+        drop(guard);
         let named = o.names.is_some();
         let (plan, no_appearance) = self.reference_plan(o);
         for name in no_appearance {
@@ -8445,6 +8464,8 @@ impl Ctx<'_> {
                 if reply.as_ref().is_err_and(|e| this.stopped() || e.to_string() == STOPPED) {
                     continue;
                 }
+                let guard = references_lock();
+                refs.reload(&this.out_dir);
                 let object = is_object_entry(&this.entries, &name, &this.s.entry_types);
                 // the profile's type: Character by the glossary type (the model is not asked), else the reply's
                 // Object or Other
@@ -8484,6 +8505,7 @@ impl Ctx<'_> {
                 if let Err(e) = refs.save(&this.out_dir) {
                     this.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
                 }
+                drop(guard);
                 if kind == TYPE_OTHER || plan.iter().any(|(n, _, art)| *n == name && !*art) {
                     this.entry_ended(ok);
                 }
@@ -8491,6 +8513,8 @@ impl Ctx<'_> {
             drop(replies);
             // the new ones in the order asked for, not the order the replies came in
             let place = |name: &String| wanted.iter().position(|w| fold(w) == fold(name));
+            let guard = references_lock();
+            refs.reload(&this.out_dir);
             if refs.profiles.len() > known {
                 refs.profiles[known..].sort_by_key(|(n, _)| place(n));
             }
@@ -8498,6 +8522,7 @@ impl Ctx<'_> {
             if let Err(e) = self.refs.save(&self.out_dir) {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
             }
+            drop(guard);
             self.profile_step = outcome.clone();
             if self.env.stopping() {
                 return Err(anyhow!(STOPPED));
@@ -8577,8 +8602,18 @@ impl Ctx<'_> {
             }
             todo
         };
+        if self.persist && todo.iter().any(|item| item.parents_changed) {
+            let _guard = references_lock();
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
         let known = self.refs.characters.len();
         let outcome = self.draw_sheet_levels(&mut todo, limit, style_reference).await;
+        let guard = self.persist.then(references_lock);
+        if guard.is_some() {
+            self.refs.reload(&self.out_dir);
+        }
         // new cards in the order asked for, not the order their pictures came in
         if self.refs.characters.len() > known {
             self.refs.characters[known..].sort_by_key(|(n, _)| names.iter().position(|w| fold(w) == fold(n)));
@@ -8587,18 +8622,19 @@ impl Ctx<'_> {
         let out = self.out_dir.clone();
         let mut changed = self.refs.characters.len() > known;
         for item in todo.iter().filter(|item| !item.filed) {
-            let drawn = self.refs.art_state(&item.name) != item.before;
-            if self.persist {
+            let drawn = item.drew || item.parents_changed;
+            if self.persist && drawn {
                 changed |= self.refs.push_art_step(&out, &item.name, &item.label, item.before.clone(), None);
-            }
-            if drawn || !self.env.stopping() {
-                self.entry_ended(drawn);
             }
         }
         if changed && self.persist {
             if let Err(e) = self.refs.save(&self.out_dir) {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
             }
+        }
+        drop(guard);
+        for item in todo.iter().filter(|item| !item.filed && (item.drew || !self.env.stopping())) {
+            self.entry_ended(item.drew);
         }
         outcome?;
         for item in &todo {
@@ -8643,6 +8679,8 @@ impl Ctx<'_> {
             targets: Vec::new(),
             label: label.to_string(),
             before: self.refs.art_state(name),
+            parents_changed: false,
+            drew: false,
             filed: false,
         }
     }
@@ -8708,7 +8746,9 @@ impl Ctx<'_> {
             parents: self.refs.sheet_parents_of(name),
             targets: replaced,
             label,
+            parents_changed: before != self.refs.art_state(name),
             before,
+            drew: false,
             filed: false,
         }
     }
@@ -8771,6 +8811,14 @@ impl Ctx<'_> {
                 } else {
                     item.name.clone()
                 };
+                let guard = this.persist.then(references_lock);
+                if guard.is_some() {
+                    refs.reload(&this.out_dir);
+                    if !item.drew && !item.parents_changed {
+                        // an edit of this card since the job started is its own step
+                        item.before = refs.art_state(&item.name);
+                    }
+                }
                 let saved = r.and_then(|(data, ext)| {
                     // the picture this sheet had before (a redraw replaces it)
                     let mut old: Vec<String> = refs
@@ -8805,6 +8853,7 @@ impl Ctx<'_> {
                 match saved {
                     Ok(rel) => {
                         item.files.push((sheet.id.clone(), rel.clone()));
+                        item.drew = true;
                         this.log("info", format!("🎨 Interactive Images: reference image of {shown} saved as {rel}"));
                     }
                     Err(e) if e.to_string() == STOPPED => return,
@@ -8815,15 +8864,16 @@ impl Ctx<'_> {
                 }
                 // its last picture: the card is done, whatever the others still wait for
                 let ended = left[t] == 0 && item.pending.is_empty();
-                if ended {
+                if ended && (item.drew || item.parents_changed) {
                     refs.push_art_step(&this.out_dir, &item.name, &item.label, item.before.clone(), None);
-                    item.filed = true;
                 }
+                item.filed = ended;
                 if let Err(e) = refs.save(&this.out_dir) {
                     this.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
                 }
+                drop(guard);
                 if ended {
-                    this.entry_ended(refs.art_state(&item.name) != item.before);
+                    this.entry_ended(item.drew);
                 }
             })
             .await;
@@ -9320,6 +9370,10 @@ struct SheetTodo {
     /// the art undo step's label and the art before the drawing
     label: String,
     before: crate::interactive_images_art::ArtState,
+    /// Regenerate sheet from…: a chosen parent was stored
+    parents_changed: bool,
+    /// a picture was drawn
+    drew: bool,
     /// its last picture is there: saved with its undo step
     filed: bool,
 }
@@ -9843,6 +9897,7 @@ async fn draw_art_versions(
     .collect()
     .await;
     // file every version that drew anything (also when stopped); a card edit meanwhile is kept
+    let guard = references_lock();
     let mut live = References::load(&out_dir);
     let mut filed = 0;
     let mut outcome: Result<()> = Ok(());
@@ -9869,6 +9924,7 @@ async fn draw_art_versions(
             ctx.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
         }
     }
+    drop(guard);
     ctx.refs = live;
     if outcome.is_err() && env.stopping() {
         ctx.log("info", "⏹ Interactive Images: drawing the versions was stopped".to_string());
@@ -12934,6 +12990,7 @@ mod tests {
         assert!(!missing.iter().any(|(n, _)| n == "Silver Key"));
         let run = RefOptions { names: None, regenerate: false, profile: true, art: true, expand: false };
         ctx.refs.picked = Some(vec!["Silver Key".to_string()]);
+        ctx.refs.save(out).unwrap();
         let chapters = ctx.chapters.clone();
         ctx.build_references_with(&chapters, &run).await.unwrap();
         assert_eq!((text.seen.lock().unwrap().len(), server.seen.lock().unwrap().len()), (1, 1));
@@ -13318,6 +13375,7 @@ mod tests {
         let plan = sheet_plan(&outfits_profile(), Some(1));
         let old = ctx.refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
         ctx.refs.record_sheet(&old, &plan[0], 0);
+        ctx.refs.save(out).unwrap();
         let names = vec!["Mira".to_string(), "Hana".to_string(), "Silver Key".to_string()];
         let options = RefOptions { names: Some(names.clone()), regenerate: true, profile: false, art: true, expand: false };
         let chapters = ctx.chapters.clone();
@@ -13848,6 +13906,68 @@ mod tests {
             assert_eq!((r.images, r.stopped), (0, false));
             assert_eq!(asked, (server.seen.lock().unwrap().len(), text.seen.lock().unwrap().len()));
         }
+    }
+
+    /// The page stays usable while a card job runs: what is edited meanwhile is not undone by the job's saves.
+    #[tokio::test]
+    async fn an_edit_made_while_a_card_job_runs_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let own = out.join("own.png");
+        image::DynamicImage::new_rgb8(10, 10).save(&own).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(20))).await;
+        let text = fake_text(vec!["{\"appearance\": {\"hair\": \"red\"}, \"outfits\": []}"]).await;
+        let st = stores(out);
+        let mut cfg = card_config(&server, &text);
+        cfg["batch_translation"] = json!(false);
+        st.config.patch(cfg.as_object().unwrap()).unwrap();
+        let mut refs = References::default();
+        refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
+        refs.add_generated_image(out, "Hana", b"\x89PNG-old", "png").unwrap();
+        refs.save(out).unwrap();
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            soft_stop: &RUNNING,
+            data_dir: out,
+        };
+        let names: Vec<String> = ["Mira", "Hana", "Tomas"].map(String::from).to_vec();
+        for step in [CardStep::Profile, CardStep::Art] {
+            // Mira is done, Hana and Tomas are still to come
+            let edit = |done: usize, total: usize, _: usize| {
+                if (done, total) != (1, 3) {
+                    return;
+                }
+                let _guard = references_lock();
+                let mut refs = References::load(out);
+                refs.set_character_priority("Tomas", 3);
+                refs.set_profile_from("Mira", "My own text.", "edited");
+                if step == CardStep::Art {
+                    refs.art_change(out, "Hana", crate::interactive_images_art::ART_STEP_ADD_OWN, |r| {
+                        r.add_reference_image(out, &own, Some("Hana")).unwrap()
+                    });
+                }
+                refs.save(out).unwrap();
+            };
+            let r = build_card_references(&env, Some(&names), step, 1, edit).await.unwrap();
+            assert_eq!((r.images, r.failed), (3, 0), "{step:?}");
+            let saved = References::load(out);
+            assert_eq!(saved.priority, [("Tomas".to_string(), 3)], "{step:?}");
+            assert_eq!(saved.profile_text("Mira"), "My own text.");
+            assert!(saved.profile_text("Hana").contains("red"));
+        }
+        let saved = References::load(out);
+        let (own_pictures, drawn) = saved.character_images("Hana");
+        assert_eq!((own_pictures.len(), drawn.len()), (1, 1));
+        // the old sheet, that with the own picture, the new sheet
+        assert_eq!(saved.art_versions("Hana").len(), 3);
     }
 
     #[tokio::test]
