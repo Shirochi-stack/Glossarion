@@ -149,9 +149,11 @@ def test_images_tab_build_asks_and_cancel_submits_nothing(tmp_path):
         assert await tab.build_pending() is None and service.specs == []
         ctx.extras["answers"] = [True]
         await tab.build_pending()
-        assert len(service.specs) == 1
-        await tab.build_pending()                   # already confirmed: no second question
-        assert len(_asked(ctx)) == 2 and len(service.specs) == 2
+        assert len(service.specs) == 1 and len(_asked(ctx)) == 2   # one question per click
+        ctx.extras["answers"] = [True]
+        await tab.build_pending()                   # already confirmed: the usual question
+        assert _asked(ctx)[2][1:] == (core.BUILD_PENDING_TITLE, core.build_pending_question(2))
+        assert len(_asked(ctx)) == 3 and len(service.specs) == 2
 
     asyncio.run(scenario())
 

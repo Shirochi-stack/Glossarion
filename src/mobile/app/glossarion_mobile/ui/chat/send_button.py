@@ -14,7 +14,6 @@ force stop).
 
 from __future__ import annotations
 
-import math
 from dataclasses import field
 from typing import Any, Callable, Optional
 
@@ -22,18 +21,14 @@ import flet as ft
 
 from glossarion_mobile.ui import motion, tokens
 from glossarion_mobile.ui.chat.send_state import SendAction, SendInputs, SendState, SendStopMachine
-from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
+from glossarion_mobile.ui.components.loader import spin_image, spin_more
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, semantic
 
 __all__ = ["SendStopButton"]
 
 _MUTED = ft.Colors.with_opacity(0.38, ft.Colors.ON_SURFACE)
 
-#: owner #17: while a job runs, Stop is the Halgakos mascot turning (one turn per SPIN_TURN_MS). Each
-#: linear rotation covers SPIN_TURNS turns; its ``on_animation_end`` queues the next, so the client turns
-#: the image smoothly and the server only hears from it once per SPIN_TURNS turns.
-SPIN_TURN_MS = 1600
-SPIN_TURNS = 8
+#: owner #17: while a job runs, Stop is the Halgakos mascot turning (``components.loader``)
 SPIN_SIZE = 36
 
 
@@ -79,12 +74,7 @@ class SendStopButton(ft.Container):
 
     def _spinner(self, key: str, tooltip: str) -> ft.Control:
         """RUNNING: the mascot turning (still under reduce motion), tappable to stop, read out as "Stop"."""
-        self.spin_image = ft.Image(
-            src=HALGAKOS_ASSET, width=SPIN_SIZE, height=SPIN_SIZE, fit=ft.BoxFit.CONTAIN,
-            semantics_label="Stop", gapless_playback=True, rotate=ft.Rotate(angle=0),
-            animate_rotation=motion.spin_animation(SPIN_TURN_MS * SPIN_TURNS),
-            on_animation_end=self._spin_more, key=f"{key}-mascot",
-        )
+        self.spin_image = spin_image(SPIN_SIZE, label="Stop", on_end=self._spin_more, key=f"{key}-mascot")
         return ft.Container(
             key=key,
             width=tokens.SIZES["hit_target"],
@@ -100,14 +90,9 @@ class SendStopButton(ft.Container):
     def _spin_more(self, e: Any = None) -> None:
         """Queue the next SPIN_TURNS turns while the spinner is on screen (not under reduce motion)."""
         image = self.spin_image
-        if image is None or motion.reduced() or self.rendered_state is not SendState.RUNNING:
+        if image is None or self.rendered_state is not SendState.RUNNING:
             return
-        before = image.rotate
-        image.rotate = ft.Rotate(angle=float(getattr(before, "angle", 0) or 0) + SPIN_TURNS * 2 * math.pi)
-        try:
-            image.update()
-        except Exception:  # not mounted (yet / any more): turn from the angle the client has once mounted
-            image.rotate = before
+        spin_more(image)
 
     def _visual_control(self, state: SendState) -> ft.Control:
         visual = self.machine.visual

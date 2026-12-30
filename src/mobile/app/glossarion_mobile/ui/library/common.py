@@ -100,6 +100,11 @@ class LibraryContext:
             except Exception:  # not mounted (tests) or detached
                 pass
 
+    def show_dialog(self, dialog: Any) -> None:
+        """What the shared full-screen editors (``ui.settings.editors``) open their sheet with."""
+        if self.page is not None:
+            self.page.show_dialog(dialog)
+
     # ---- feedback / navigation ---------------------------------------------------------------
 
     def say(self, message: str, action_label: Optional[str] = None, on_action: Any = None) -> Any:

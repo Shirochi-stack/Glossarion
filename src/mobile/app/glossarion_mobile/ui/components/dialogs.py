@@ -137,8 +137,9 @@ class ConfirmDialog:
         self.body = body
         self.items = [str(item) for item in items or ()]
         content: list[ft.Control] = []
+        self.body_text = ft.Text(body, theme_style=ft.TextThemeStyle.BODY_MEDIUM)
         if body:
-            content.append(ft.Text(body, theme_style=ft.TextThemeStyle.BODY_MEDIUM))
+            content.append(self.body_text)
         for item in items or ():
             content.append(ft.Text(f"• {item}", theme_style=ft.TextThemeStyle.BODY_SMALL, selectable=True))
         content.extend(extras or ())

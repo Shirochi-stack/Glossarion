@@ -1651,6 +1651,12 @@ def images_skip_rules(service: Any, ipc: Any) -> dict:
     return ipc.glossary_skip_rules(config, owner)
 
 
+def pending_chapters(service: Any, book: Mapping[str, Any]) -> int:
+    """Blocking: how many chapters Build pending works on."""
+    ipc = _images_core(service)
+    return len(ipc.pending_keys(ipc.open_progress(book_workspace(service, book), images_skip_rules(service, ipc))))
+
+
 def load_images_view(service: Any, book: Mapping[str, Any], *, previous: Optional[ImagesView] = None) -> ImagesView:
     """Blocking: the Images tab model (rows, stats, staleness) over ``interactive_images_progress_core``."""
     try:

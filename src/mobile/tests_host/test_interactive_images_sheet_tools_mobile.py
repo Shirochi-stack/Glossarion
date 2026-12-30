@@ -90,7 +90,7 @@ def _pictures(screen, name="Mira"):
     return [rel for rel, _drawn in core.character_pictures(screen.refs, name)]
 
 
-async def _settle(times=6):
+async def _settle(times=25):
     for _ in range(times):
         await asyncio.sleep(0.01)
 
@@ -293,6 +293,7 @@ def test_the_viewer_walks_pictures_and_characters_zooms_and_offers_the_sheet_act
             await screen.load_references()
             order = _pictures(screen)
             viewer = screen.open_reference_image(order[0], "Mira")
+            await viewer.loading   # the file is read off the UI thread
             assert [i.file for i in viewer.items] == order and viewer.index == 0
             assert viewer.title.value == f"Mira — {plan[0]['label']} (1 / 3)"
             # a sheet: the sheet actions, no chapter buttons; the first sheet has no "from…"
