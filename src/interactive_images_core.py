@@ -2896,6 +2896,10 @@ STYLE_REFERENCE_BOOK = 'book'
 #: one of the pictures Interactive Images made for the book (the Gallery's; the first unless one was picked:
 #: :func:`generated_style_image`)
 STYLE_REFERENCE_GENERATED = 'generated'
+#: the picture **Expand Art style reference** drew (:data:`STYLE_REFERENCE_EXPANDED_PATH_KEY`; the dropdown lists it
+#: once there is one)
+STYLE_REFERENCE_EXPANDED = 'expanded'
+STYLE_REFERENCE_EXPANDED_PATH_KEY = 'interactive_images_style_reference_expanded_path'
 STYLE_REFERENCE_DEFAULT = 'halgakos_human'
 #: the folder beside this module that holds the built-in pictures (the PyInstaller specs and the Flet bundle's
 #: ``[data].files`` ship it)
@@ -2910,7 +2914,7 @@ STYLE_REFERENCE_BUILTINS = (
 STYLE_REFERENCE_OPTIONS = ((STYLE_REFERENCE_NONE, 'None'),) + tuple(
     (value, label) for value, label, _file in STYLE_REFERENCE_BUILTINS) + (
     (STYLE_REFERENCE_BOOK, "Book's own image"), (STYLE_REFERENCE_GENERATED, "Generated image"),
-    (STYLE_REFERENCE_CUSTOM, 'Your own image'))
+    (STYLE_REFERENCE_CUSTOM, 'Your own image'), (STYLE_REFERENCE_EXPANDED, 'Expanded reference'))
 #: the thumbnail's text when the book has no picture for the choice
 STYLE_REFERENCE_NO_BOOK_IMAGES = "This book has no pictures"
 STYLE_REFERENCE_NO_GENERATED = "This book has no generated images"
@@ -2946,12 +2950,47 @@ def builtin_style_reference_path(value):
     return None
 
 
-def style_reference_choice_path(value, own_path='', output_dir=None, refs=None):
+def style_reference_options(config):
+    """The dropdown's ``(stored value, label)`` rows for ``config``: Expanded reference only once one was drawn."""
+    expanded = str((config or {}).get(STYLE_REFERENCE_EXPANDED_PATH_KEY) or '').strip()
+    return tuple(row for row in STYLE_REFERENCE_OPTIONS if row[0] != STYLE_REFERENCE_EXPANDED or expanded)
+
+
+#: the Yes / No questions of the buttons that send requests (all three apps)
+EXPAND_STYLE_LABEL = "✨ Expand Art style reference"
+EXPAND_STYLE_TIP = ("Draw one picture with over 8 new characters in the art style of the selected picture and use it as "
+                    "the art style reference")
+EXPAND_STYLE_TITLE = "Expand Art style reference"
+EXPAND_STYLE_QUESTION = ("Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
+                         "This sends 1 image request to your image model. The new picture becomes the art style "
+                         "reference; the current one is kept and can be picked again.")
+GENERATE_REFERENCES_TITLE = "Generate references"
+GENERATE_REFERENCES_QUESTION = ("Write the missing character profiles and draw the missing reference pictures of this "
+                                "book?\n\nThis sends text and image requests to your models. Your own art and written "
+                                "profiles are kept.")
+BUILD_PENDING_TITLE = "Build pending"
+
+
+def build_pending_question(chapters):
+    """The **Build pending** question for ``chapters`` chapters (a count)."""
+    return (f"Make the pictures of {chapters} pending chapter{'' if chapters == 1 else 's'}?\n\n"
+            "This sends text and image requests to your models.")
+
+
+def set_expanded_style_reference(config, path):
+    """The picture **Expand Art style reference** drew becomes the art style (the other choices keep theirs)."""
+    config[STYLE_REFERENCE_EXPANDED_PATH_KEY] = str(path)
+    config[STYLE_REFERENCE_KEY] = STYLE_REFERENCE_EXPANDED
+
+
+def style_reference_choice_path(value, own_path='', output_dir=None, refs=None, expanded_path=''):
     """The picture a choice stands for (may not exist): the built-in file, ``own_path`` for Your own image, the
     book's picture for Book's own image (``output_dir``; None without a book), None for None."""
     value = coerce_style_reference(value)
     if value == STYLE_REFERENCE_CUSTOM:
         return str(own_path or '').strip() or None
+    if value == STYLE_REFERENCE_EXPANDED:
+        return str(expanded_path or '').strip() or None
     if value == STYLE_REFERENCE_BOOK:
         return book_style_image(output_dir, refs)
     if value == STYLE_REFERENCE_GENERATED:
@@ -3052,11 +3091,13 @@ def style_reference_file(source, output_dir=None, refs=None):
         crops = _cfg(source, STYLE_REFERENCE_CROPS_KEY)
         value = _cfg(source, STYLE_REFERENCE_KEY)
         own = _cfg(source, STYLE_REFERENCE_PATH_KEY)
+        expanded = _cfg(source, STYLE_REFERENCE_EXPANDED_PATH_KEY)
     else:
         crops = getattr(source, 'style_reference_crops', None)
         value = getattr(source, 'style_reference', STYLE_REFERENCE_DEFAULT)
         own = getattr(source, 'style_reference_path', '')
-    path = style_reference_choice_path(value, own, output_dir, refs)
+        expanded = getattr(source, 'style_reference_expanded_path', '')
+    path = style_reference_choice_path(value, own, output_dir, refs, expanded)
     # absolute: callers join it onto the Interactive_Images folder, and a relative book folder (the desktop app opens
     # books relative to its working folder) would point the join at a file that does not exist
     if not (path and os.path.isfile(path) and is_reference_image(path)):
@@ -3160,6 +3201,7 @@ DEFAULTS = {
     # built-in picture, or 'custom' = the file under ..._path); a book's own art-style images take its place
     'interactive_images_style_reference': 'halgakos_human',
     'interactive_images_style_reference_path': '',
+    'interactive_images_style_reference_expanded_path': '',
     'interactive_images_style_reference_crops': {},   # the ✂ Crop… of each picture
     'interactive_css_enabled': False,
     'interactive_css_preset': 'Classic Book',
@@ -3225,6 +3267,7 @@ def settings_values(config):
         'interactive_images_video_model': s.video_model,
         STYLE_REFERENCE_KEY: s.style_reference,
         STYLE_REFERENCE_PATH_KEY: s.style_reference_path,
+        STYLE_REFERENCE_EXPANDED_PATH_KEY: s.style_reference_expanded_path,
         STYLE_REFERENCE_CROPS_KEY: dict(s.style_reference_crops),
     }
 
@@ -3611,6 +3654,7 @@ class InteractiveImagesSettings:
     video_resolution: str = '480p'   # clip resolution (the Video output mode's key)
     style_reference: str = STYLE_REFERENCE_DEFAULT   # the Art style reference choice (STYLE_REFERENCE_OPTIONS)
     style_reference_path: str = ''   # the "Your own image" file
+    style_reference_expanded_path: str = ''   # the picture Expand Art style reference drew
     style_reference_crops: Dict[str, dict] = field(default_factory=dict)   # the crops (style_reference_crop)
 
 
@@ -4109,6 +4153,7 @@ def settings_from_config(config):
         video_resolution=video_value(config, VIDEO_RESOLUTION_KEY),
         style_reference=coerce_style_reference(_cfg(config, STYLE_REFERENCE_KEY)),
         style_reference_path=str(_cfg(config, STYLE_REFERENCE_PATH_KEY) or '').strip(),
+        style_reference_expanded_path=str(_cfg(config, STYLE_REFERENCE_EXPANDED_PATH_KEY) or '').strip(),
         style_reference_crops=dict(_cfg(config, STYLE_REFERENCE_CROPS_KEY) or {})
         if isinstance(_cfg(config, STYLE_REFERENCE_CROPS_KEY), dict) else {},
     )
@@ -4163,6 +4208,8 @@ _STYLE_REFERENCE_TEXT = ("art style reference: use only its art style (line weig
                          "not its character: draw the character as described, like this picture's character only "
                          "where the description matches")
 #: the ``style_reference`` default before 2026-12-20 (:data:`STYLE_REFERENCE_ART_ONLY_MIGRATION` replaces a stored copy)
+_EXPAND_STYLE_TEXT = ("Create 1 image with over 8 unique characters in the same art style as the attached art style "
+                      "reference, excluding the characters seen in the reference.")
 OLD_STYLE_REFERENCE_TEXT = ("art style reference: draw in exactly this picture's art style, with the same line "
                             "weight, eye style, shading and colours")
 _SHEET_OUTFIT_WITH_TEXT = '{outfit}, wearing {accessories}.'
@@ -4196,6 +4243,8 @@ def placeholder_text_defs():
          'note': "{image_subjects} in the planner prompt when Image subjects is Both."},
         {'name': 'style_reference', 'default': _STYLE_REFERENCE_TEXT,
          'note': "{name} in a reference line for an art-style image (a character image uses the character's name)."},
+        {'name': 'expand_style_reference', 'default': _EXPAND_STYLE_TEXT,
+         'note': "The whole request of Expand Art style reference, sent with the selected art style picture."},
         {'name': 'reference_line', 'default': _REFERENCE_LINE_TEXT,
          'note': ("One line of {reference_list} in the image prompt per attached reference image. "
                   "Tokens: {n} (1, 2, ...), {name}.")},
