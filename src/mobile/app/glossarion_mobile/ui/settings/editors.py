@@ -745,6 +745,10 @@ class EntryTypesEditor(FullScreenEditor):
         return {name: dict(config) for name, config in self.types.items()}
 
 
+#: the checklist's filter dropdowns: "All genders (1100)" fits
+FILTER_PADDING = ft.Padding.only(left=7)
+
+
 class CheckRow:
     """One option of a ``ChecklistEditor``: its tick and whether the filters show it. The row outlives its checkbox
     (``box``), which exists only while the row is mounted in the list."""
@@ -864,6 +868,12 @@ class ChecklistEditor(FullScreenEditor):
         self.save_button.disabled = False
         self.ctx.push(self.host, self.save_button)
 
+    def set_failed(self, message: str) -> None:
+        """What the sheet was waiting for could not be read: ``message`` instead of the loader, Save stays off."""
+        self.host.content = None
+        self.ctx.push(self.host)
+        self.set_error(message)
+
     def save(self) -> Any:
         return False if self.loading else super().save()   # half-loaded options are no answer
 
@@ -894,7 +904,7 @@ class ChecklistEditor(FullScreenEditor):
             for kind in self.kinds.values():
                 counts[kind] = counts.get(kind, 0) + 1
             self.kind_dropdown = ft.Dropdown(
-                value="", dense=True, width=170, text_size=13, key=f"{self.key_prefix}-kind",
+                value="", dense=True, width=173, text_size=12, content_padding=FILTER_PADDING, key=f"{self.key_prefix}-kind",
                 options=[ft.DropdownOption(key="", text=f"All types ({len(self.kinds)})")]
                 + [ft.DropdownOption(key=kind, text=f"{kind.capitalize()} ({count})") for kind, count in counts.items()],
                 on_select=lambda e: self.apply_filter())
@@ -908,7 +918,7 @@ class ChecklistEditor(FullScreenEditor):
                 else:
                     missing += 1
             self.group_dropdown = ft.Dropdown(
-                value=self.GROUP_ALL, dense=True, width=170, text_size=13, key=f"{self.key_prefix}-group",
+                value=self.GROUP_ALL, dense=True, width=173, text_size=12, content_padding=FILTER_PADDING, key=f"{self.key_prefix}-group",
                 options=[ft.DropdownOption(key=self.GROUP_ALL, text=f"{self.group_texts[0]} ({len(self.options)})")]
                 + [ft.DropdownOption(key=group, text=f"{group} ({count})")
                    for group, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold()))]
@@ -918,7 +928,7 @@ class ChecklistEditor(FullScreenEditor):
         sort_controls: list = []
         if self.sorts and self.options:
             self.sort_dropdown = ft.Dropdown(
-                value="0", dense=True, width=170, text_size=13, key=f"{self.key_prefix}-sort",
+                value="0", dense=True, width=173, text_size=12, content_padding=FILTER_PADDING, key=f"{self.key_prefix}-sort",
                 tooltip=self.sort_tooltip or None,
                 options=[ft.DropdownOption(key=str(i), text=text) for i, text in enumerate(self.sorts)],
                 on_select=lambda e: self.apply_order())

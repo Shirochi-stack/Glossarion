@@ -1413,6 +1413,9 @@ class InteractiveImagesScreen(Screen):
         self.refs_saves += 1   # (a load of the book before is dropped by its folder)
         self.cards, self.cards_open, self.entries_open, self.selected = {}, set(), set(), set()
         self.thumb_keys = {}
+        if self._book_style():
+            self.style_ref_read = {}   # the other book's picture: not to be shown or cropped here
+            self._render_style_reference()
         editor, self.pick_editor = self.pick_editor, None
         if editor is not None and not editor.closed:
             editor.close()
@@ -2132,6 +2135,7 @@ class InteractiveImagesScreen(Screen):
                                             on_click=lambda e: self.open_style_reference())
         #: the chosen picture as last read: ``{"value", "path", "box", "file", "data"}`` (``file``: the cropped copy)
         self.style_ref_read: dict = {}
+        self.style_ref_lock = asyncio.Lock()
         self._render_style_reference()
         self.characters_bottom = [
             card("Art style", [
@@ -2322,6 +2326,8 @@ class InteractiveImagesScreen(Screen):
             self.refs, self.glossary_file, self.glossary_entries, self.glossary_names = \
                 core.empty_references(), None, [], ()
             self._render_refs()
+            if self._book_style():
+                await self.load_style_thumb()
             return self.refs
         self.refs_loading = True
         saves = self.refs_saves
@@ -2357,6 +2363,8 @@ class InteractiveImagesScreen(Screen):
         if self.cards_task is not None and not self.cards_task.done():
             await asyncio.shield(self.cards_task)   # a long list: its remaining cards
         await self.load_thumbs()
+        if self._book_style():   # this book's own picture: known only now
+            await self.load_style_thumb()
         return self.refs
 
     def card_rows(self) -> list:
@@ -2418,14 +2426,17 @@ class InteractiveImagesScreen(Screen):
         try:
             if self.book_loading:
                 await self.load_references()
-            if editor.closed or folder != self.folder or self.book_loading:
+            if editor.closed or folder != self.folder:
+                return
+            if self.book_loading:
+                editor.set_failed(self.refs_error or "The characters could not be read")
                 return
             pool, names, current, genders, spellings, remembered = await self.ctx.io(
                 self._read_pick, folder, list(self.glossary_entries), self.character_settings(),
                 copy.deepcopy(self.refs))
         except Exception as exc:
             log.exception("the glossary entries could not be listed")
-            editor.set_error(f"The characters could not be read: {exc}")
+            editor.set_failed(f"The characters could not be read: {exc}")
             return
         if editor.closed or folder != self.folder:
             return
@@ -3220,6 +3231,12 @@ class InteractiveImagesScreen(Screen):
         return core.style_reference_choice_path(values[core.STYLE_REFERENCE_KEY], values[core.STYLE_REFERENCE_PATH_KEY],
                                                 self.folder or None, self.refs)   # Book's own image: this book's cover
 
+    def _book_style(self) -> bool:
+        """The chosen art style picture is the book's own one (each book another)."""
+        core = _core()
+        return core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_KEY] in (
+            core.STYLE_REFERENCE_BOOK, core.STYLE_REFERENCE_GENERATED)
+
     def _render_style_reference(self) -> None:
         """The dropdown, Choose image (Your own image only) and the thumbnail from the cache (``load_style_thumb``
         fills it off the UI loop)."""
@@ -3293,9 +3310,13 @@ class InteractiveImagesScreen(Screen):
 
     async def load_style_thumb(self) -> Optional[bytes]:
         """Read the chosen picture's thumbnail (off the UI loop) and show it; a missing file shows as not found."""
-        self.style_ref_read = await self.ctx.io(self._read_style_reference)
-        self._render_style_reference()
-        return self.style_ref_read["data"]
+        async with self.style_ref_lock:   # one after the other: the last one started is the last one shown
+            folder = self.folder
+            read = await self.ctx.io(self._read_style_reference)
+            if folder == self.folder or not self._book_style():   # (another book's picture follows with its load)
+                self.style_ref_read = read
+                self._render_style_reference()
+        return read["data"]
 
     async def set_style_reference(self, value: Any) -> str:
         """Pick an Art style reference (stored right away, like the other settings here); Your own image with no file

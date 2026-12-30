@@ -45,6 +45,7 @@ THUMB_BATCH = 12      # thumbnails read per step (then the cards show them)
 TILE_BATCH = 48       # cards made per step in a long gallery
 SHEET_WIDTH = 1180    # the widest a gallery sheet gets on a desktop window
 POLL_INTERVAL = 2.0   # seconds between the open sheet's checks for new images (the Book page's poll)
+STOPPING_NOTE = "Stopping after the pictures under way…"
 ALL_CHARACTERS = "All characters"
 ALL_CHAPTERS = "All chapters"
 _ANY = "*"   # the dropdowns' "no filter" key (a dropdown option needs a non-empty key)
@@ -682,11 +683,8 @@ class ImagesGallery:
     # ---- several pictures at once ---------------------------------------------------------------------
 
     def _take_selected(self) -> list:
-        """The ticked pictures a redraw can take; ``_left_out`` tells about the others."""
+        """The ticked pictures a redraw can take."""
         images = self.redrawable()
-        left = len(self.selected) - len(images)
-        self._left_out = (f" · {left} left out (only chapter pictures can be redrawn, not GIFs or character pictures)"
-                          if left else "")
         return images if images and self._can_redraw(self._redraw_images, images[0]) else []
 
     def fix_selected(self) -> Any:
@@ -715,8 +713,11 @@ class ImagesGallery:
     async def _start_redraw(self, images: list, prompt: Optional[str] = None) -> Any:
         if not self._can_redraw(self._redraw_images, images[0]):
             return None
+        left = len(self.selected) - len(images)
         job = await self._redraw_images(images, prompt)
         if job:
+            self._left_out = (f" · {left} left out (only chapter pictures can be redrawn, not GIFs or character pictures)"
+                              if left > 0 else "")
             self._say(self._redraw_text(0, len(images), prompt is not None), stop=self._watch_job(job))
             self.exit_selection()
         return job
@@ -758,7 +759,10 @@ class ImagesGallery:
         redraw = (getattr(snap.spec, "params", None) or {}).get("redraw_images")
         if isinstance(redraw, dict):
             files = list(redraw.get("files") or ())
-            self._say(self._redraw_text(done, total or len(files), redraw.get("prompt") is not None), stop=True)
+            if str(getattr(snap.state, "value", snap.state)).endswith("STOPPING"):
+                self._say(STOPPING_NOTE)   # a picture that still finishes does not take the answer to Stop away
+            else:
+                self._say(self._redraw_text(done, total or len(files), redraw.get("prompt") is not None), stop=True)
         if (snap.id, done) != self._progress_seen:
             self._progress_seen = (snap.id, done)
             if done:
@@ -770,7 +774,7 @@ class ImagesGallery:
         if snap is None:
             return False
         self.ctx.jobs.request_stop(snap.id)
-        self._say("Stopping after the pictures under way…")
+        self._say(STOPPING_NOTE)
         return True
 
     async def on_job_finished(self, snap: Any) -> None:
@@ -785,6 +789,8 @@ class ImagesGallery:
             if failed:
                 verb = "fixed" if told.get("fix") else "regenerated"
                 note = f"{told.get('done', 0)} of {told.get('total', 0)} pictures {verb}. Failed: " + ", ".join(failed)
+                left = told.get("total", 0) - told.get("done", 0) - len(failed)
+                note += f". {left} stopped (unchanged)" if left > 0 else ""
             else:
                 note = str(told.get("summary") or getattr(snap, "error", "") or "")
             note += self._left_out if note else ""
@@ -808,7 +814,7 @@ class ImagesGallery:
         Returns ``(index, count)`` or None."""
         if not _is_chapter_picture(image) or self.pictures.busy():
             return None
-        moved = await self.ctx.io(_ipc().step_picture_version, self.folder, image.file, int(delta))
+        moved = await self.ctx.io(thumbs.moving_files, _ipc().step_picture_version, self.folder, image.file, int(delta))
         if moved is not None:
             await self.load()
         return moved
@@ -949,7 +955,8 @@ def _size_of(data: Optional[bytes]) -> tuple:
         from safe_image import open_image
 
         with open_image(BytesIO(data)) as picture:
-            return tuple(picture.size)
+            width, height = picture.size   # (the client shows a turned photo upright)
+            return (height, width) if thumbs.turned(picture) >= 5 else (width, height)
     except Exception:
         return 0, 0
 
@@ -1242,6 +1249,8 @@ class ImageViewer:
         core = _core()
         width, height = self.size = size
         self.fit_scale = min(self.area[0] / width, self.area[1] / height) if width and height else 1.0
+        if final:   # a tiny picture is not blown up to a blur
+            self.fit_scale = min(self.fit_scale, core.VIEWER_MAX_ZOOM)
         if data:
             box = (max(1.0, width * self.fit_scale), max(1.0, height * self.fit_scale))
             least = min(1.0, core.VIEWER_MIN_ZOOM / self.fit_scale)
@@ -1249,10 +1258,12 @@ class ImageViewer:
             key = f"{self.key}-viewer-zoomer-{_image_id(self.image)}"
             if self.interactive is not None and self.interactive.key == key and self.picture is not None:
                 self.picture.src = data   # the same picture, sharper (or redrawn): its zoom stays
+                self.picture.width, self.picture.height = box
                 self.interactive.min_scale, self.interactive.max_scale = least, most
             else:
                 self.zoom, self._pinch = 1.0, 1.0
                 self.picture = ft.Image(src=data, fit=ft.BoxFit.CONTAIN, gapless_playback=True,
+                                        width=box[0], height=box[1],   # (a small one shows at its own size otherwise)
                                         key=f"{self.key}-viewer-image")
                 # each picture its own InteractiveViewer: a new one starts fitted
                 self.interactive = ft.InteractiveViewer(

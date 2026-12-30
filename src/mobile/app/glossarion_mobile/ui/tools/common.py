@@ -261,11 +261,12 @@ class JobWatch:
         return found
 
     def active(self) -> Optional[Any]:
-        """The watched job still queued or running (from the JobService)."""
+        """The watched job still queued or running (from the JobService); the one that runs before one that waits."""
         jobs = self.ctx.jobs
         snapshot = getattr(jobs, "snapshot", None) if jobs is not None else None
         if not callable(snapshot):
             return None
+        waiting = None
         for job_id in list(self.job_ids):
             if job_id in self.ended:
                 continue
@@ -274,8 +275,10 @@ class JobWatch:
             except Exception:
                 snap = None
             if snap is not None and not getattr(snap, "is_terminal", True):
-                return snap
-        return None
+                if getattr(getattr(snap, "state", None), "value", "") != "QUEUED":
+                    return snap
+                waiting = waiting or snap
+        return waiting
 
 
 # ---- widgets -------------------------------------------------------------------------------------

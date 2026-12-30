@@ -527,3 +527,123 @@ def test_the_tools_context_can_show_a_dialog():
     from glossarion_mobile.ui.tools.common import ToolsContext
 
     assert issubclass(ToolsContext, LibraryContext) and callable(ToolsContext.show_dialog)
+
+
+# ---- odd cases ---------------------------------------------------------------------------------------
+
+
+def _turned_jpeg(size=(120, 40)):
+    """A phone photo: stored ``size`` with "turn me 90 degrees"; left half red, so upright its top half is red."""
+    from PIL import Image
+
+    image = Image.new("RGB", size, (0, 0, 220))
+    image.paste((220, 0, 0), (0, 0, size[0] // 2, size[1]))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", exif=exif, quality=95)
+    return buffer.getvalue()
+
+
+def test_a_turned_photo_is_upright_in_thumbnail_viewer_and_crop(tmp_path):
+    from PIL import Image
+
+    from glossarion_mobile.ui.library.images_gallery import _size_of
+
+    path = tmp_path / "photo.jpg"
+    path.write_bytes(_turned_jpeg())
+    with Image.open(BytesIO(thumbs.read(str(path), 100))) as thumb:
+        assert thumb.size[1] > thumb.size[0]
+        assert thumb.getpixel((thumb.width // 2, 5))[0] > 150   # red on top
+    assert _size_of(path.read_bytes()) == (40, 120)
+    assert core.crop_picture(str(path), (0, 0, 1, 0.5)).size == (40, 60)
+    assert thumbs.read(str(path), 100) and _size_of(_png((1, 2, 3), (1, 1))) == (1, 1)
+
+
+def test_the_books_own_style_picture_follows_the_chosen_book(tmp_path):
+    """Its thumbnail and Crop were read before the book was, and stayed the book's before."""
+    from glossarion_mobile.ui.tools import targets as tg
+
+    books = []
+    for name, color in (("One", (250, 0, 0)), ("Two", (0, 250, 0))):
+        folder = _long_book(tmp_path, name, 5)
+        (folder / "images").mkdir()
+        (folder / "images" / "cover.png").write_bytes(_png(color, (300, 400)))
+        books.append(folder)
+
+    async def scenario():
+        screen, _ctx, store, _jobs = _chars()._screen(tmp_path, books[0])
+        try:
+            screen.set_value(core.STYLE_REFERENCE_KEY, core.STYLE_REFERENCE_BOOK)
+            await screen.load_references()
+            assert screen.style_ref_crop.visible and str(books[0]) in screen.style_ref_read["path"]
+            screen.set_target(tg.ToolTarget(title="Two", folder=str(books[1]), bid="ba9876543210"))
+            assert not screen.style_ref_crop.visible and screen.crop_style_reference() is None
+            await _until(lambda: screen.style_ref_crop.visible)
+            assert str(books[1]) in screen.style_ref_read["path"]
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_picker_whose_book_cannot_be_read_says_so(tmp_path):
+    folder = _long_book(tmp_path, count=5)
+
+    async def scenario():
+        screen, _ctx, _store, _jobs = _chars()._screen(tmp_path, folder)
+        try:
+            def broken(_folder):
+                raise OSError("disk gone")
+            screen._read_characters = broken
+            editor = screen.open_pick()
+            await screen.pick_task
+            assert "disk gone" in editor.error_text.value and editor.host.content is None   # no endless loader
+            assert editor.save() is False and editor.save_button.disabled
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_the_answer_to_stop_stays_while_pictures_finish(tmp_path, monkeypatch):
+    async def scenario():
+        from glossarion_mobile.services.jobs import JobState, Progress
+
+        gallery, ctx, jobs, _folder = _gallery(tmp_path, monkeypatch, Painter())
+        gallery.show(ctx.page)
+        await gallery.load()
+        spec = types.SimpleNamespace(params={"redraw_images": {"files": ["a", "b", "c"], "prompt": None}})
+        snap = types.SimpleNamespace(id="x", state=JobState.RUNNING, progress=Progress(completed=1, total=3), spec=spec,
+                                     is_terminal=False)
+        queued = types.SimpleNamespace(id="w", state=JobState.QUEUED, progress=Progress(), spec=spec, is_terminal=False)
+        monkeypatch.setattr(jobs, "snapshot", lambda job_id=None: {"x": snap, "w": queued}.get(job_id), raising=False)
+        gallery._watch_job("w")
+        assert gallery._watch.active() is queued
+        gallery._watch_job("x")
+        assert gallery._watch.active() is snap   # Stop and the count belong to the job that runs
+        gallery._follow_progress()
+        assert "1 of 3 done" in gallery.note.value and gallery.stop_button.visible
+        snap.state, snap.progress = JobState.STOPPING, Progress(completed=2, total=3)
+        gallery._follow_progress()
+        assert gallery.note.value.startswith("Stopping") and not gallery.stop_button.visible
+        gallery.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_tiny_picture_fills_its_box_in_the_viewer(tmp_path, monkeypatch):
+    async def scenario():
+        gallery, ctx, _jobs, folder = _gallery(tmp_path, monkeypatch, Painter())
+        path = Path(core.interactive_dir(str(folder))) / CHAPTER_1
+        path.write_bytes(_png((1, 2, 3), (24, 18)))
+        gallery.show(ctx.page)
+        await gallery.load()
+        viewer = gallery.open_viewer(next(i for i in gallery.images if i.file == CHAPTER_1))
+        await viewer.loading
+        assert viewer.fit_scale == core.VIEWER_MAX_ZOOM
+        assert (viewer.picture.width, viewer.picture.height) == (192, 144)
+        assert (viewer.picture_box.width, viewer.picture_box.height) == (192, 144)
+        gallery.close()
+
+    asyncio.run(scenario())

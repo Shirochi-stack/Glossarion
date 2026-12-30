@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from typing import Any, Iterable, Optional
 
-__all__ = ["cached", "file_bytes", "file_stamp", "moving_files", "read", "read_many", "stamp_of"]
+__all__ = ["cached", "file_bytes", "file_stamp", "moving_files", "read", "read_many", "stamp_of", "turned"]
 
 #: The JPEG bytes kept (the oldest used go first)
 MAX_BYTES = 64 * 1024 * 1024
@@ -63,6 +63,31 @@ def cached(path: Any, stamp: Optional[tuple], size: int) -> Optional[bytes]:
         return data
 
 
+def turned(picture: Any) -> int:
+    """The EXIF orientation of an open picture that is stored turned or mirrored (a phone photo), else 0."""
+    if picture.format == "PNG" and "exif" not in picture.info:
+        return 0   # (asking a PNG would decode all of it)
+    value = picture.getexif().get(0x0112, 1)
+    return value if value in range(2, 9) else 0
+
+
+def _upright(data: bytes, size: int) -> BytesIO:
+    """The file for ``gallery_thumbnail``, which ignores the EXIF rotation: a turned picture is made upright here."""
+    from PIL import ImageOps
+    from safe_image import open_image
+
+    try:
+        with open_image(BytesIO(data)) as picture:
+            if turned(picture):
+                upright, out = ImageOps.exif_transpose(picture).convert("RGB"), BytesIO()
+                upright.thumbnail((size, size))
+                upright.save(out, format="PNG")
+                return BytesIO(out.getvalue())
+    except Exception:
+        pass   # not a picture: the thumbnail says so
+    return BytesIO(data)
+
+
 def read(path: Any, size: int) -> Optional[bytes]:
     """Blocking: the thumbnail (the shared ``gallery_thumbnail``), decoded once per file state; None: no picture."""
     import interactive_images_progress_core as ipc
@@ -73,7 +98,7 @@ def read(path: Any, size: int) -> Optional[bytes]:
     data = cached(path, stamp, size)
     if data is None:
         try:
-            picture = BytesIO(file_bytes(path))
+            picture = _upright(file_bytes(path), size)
         except OSError:
             return None
         data = ipc.gallery_thumbnail(picture, size)
