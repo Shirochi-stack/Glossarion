@@ -469,7 +469,7 @@ function NameModal({ title, hint, label, initial = "", maxLength, saveLabel, req
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
       <p className="mt-1.5 text-[12.5px] text-muted">{hint}</p>
       <input autoFocus aria-label={label} value={text} maxLength={maxLength}
-        onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") onClose(); }}
+        onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.nativeEvent.isComposing) return; if (e.key === "Enter") save(); if (e.key === "Escape") onClose(); }}
         className="mt-3 w-full rounded-[7px] border border-hairline bg-card px-2.5 py-1.5 text-[13px] text-fg" />
       <div className="mt-5 flex justify-end gap-2">
         <button type="button" onClick={onClose} className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover">Cancel</button>
@@ -526,7 +526,7 @@ export function CharacterSearch({ value, onSearch }: { value: string; onSearch: 
       <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
       <input ref={box} aria-label="Search characters" className={`${FIELD} pr-7 pl-7`} placeholder="Search characters…" value={text}
         onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => { if (e.key === "Escape" && text) { e.stopPropagation(); clear(); } }} />
+        onKeyDown={(e) => { if (e.key === "Escape" && text && !e.nativeEvent.isComposing) { e.stopPropagation(); clear(); } }} />
       {text && (
         <button type="button" aria-label="Clear the character search" title="Clear search" onClick={() => { clear(); box.current?.focus(); }}
           className="absolute top-1/2 right-2 -translate-y-1/2 text-muted hover:text-fg">
@@ -1715,22 +1715,18 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   });
   /** The card of `name` scrolled into view, also when the search hides it. */
   const goToCard = (name: string) => {
-    if (!shownNames.has(name)) setQuery("");
+    if (!shownRef.current.has(name)) setQuery("");
     setGoTo(name);
   };
-  /** + Add character…: a name that has a card goes to that card. */
+  /** + Add character…: a name that has a card (also its original name or an alias, which the engine knows) goes to that card. */
   const addCharacter = async (name: string) => {
     setAdding(false);
-    const find = (list: InteractiveCharacter[]) => list.find((c) => foldName(c.name) === foldName(name))?.name;
-    const there = find(refsRef.current?.characters ?? []);
-    if (there) {
-      goToCard(there);
-      return;
-    }
-    const added = find((await editRefs({ folder: bookRef, action: "add_character", name }))?.characters ?? []);
-    if (!added) return;
-    setQuery("");
-    setGoTo(added);
+    const cards = (refsRef.current?.characters ?? []).map((c) => c.name);
+    const card = cards.find((n) => foldName(n) === foldName(name))
+      ?? (await editRefs({ folder: bookRef, action: "add_character", name }))?.character;
+    if (!card) return;
+    if (!cards.includes(card)) setQuery("");   // a new one shows whatever was searched
+    goToCard(card);
   };
   // a card's job: Add additional art, Regenerate sheet (from…)
   const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean, style?: string, step?: GenerateStep, sheet?: boolean) => {
@@ -1961,7 +1957,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           void adoptExpandedPicture(api, mine.style)
             .then((items) => { setStyleDrawn(true); setStyleNote(sheet ? createSheetDone(items.length === 1) : EXPAND_STYLE_DONE); })
             .catch((e) => { setStyleDrawn(false); setStyleNote(e instanceof Error ? e.message : String(e)); });
-        } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped: no reference sheet was created." : "Stopped: the art style reference is unchanged.");
+        } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped; no reference sheet was created." : "Stopped; the art style reference is unchanged.");
         else setStyleNote(`${sheet ? "The reference sheet was not created" : "The art style reference was not expanded"}: ${job.error || "failed (see the log)"}`);
       } else if (!pictures && !worked.length && job.state === "failed") setError(job.error || "failed (see the log)");
       readRefs();
@@ -2493,7 +2489,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           )}
           {cardJob?.style
             ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{cardJob.style === CREATE_SHEET_JOB ? CREATE_SHEET_WORKING : EXPAND_STYLE_WORKING}</span>
-            : styleNote && <span className={`text-[12px] ${styleDrawn || styleNote.startsWith("Stopped:") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">
+            : styleNote && <span className={`text-[12px] ${styleDrawn || styleNote.startsWith("Stopped;") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">
               {styleNote}
               {styleDrawn && <> <button type="button" className="text-accent hover:underline" onClick={openGallery}>Open the gallery</button></>}
             </span>}
