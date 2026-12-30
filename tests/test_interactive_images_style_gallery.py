@@ -290,3 +290,20 @@ def test_a_chapter_picture_gets_the_art_style_images_only_without_a_character_pi
     alone = core.select_references(refs, ['Tomas'], 5)
     assert alone == [(None, 'references/cover.png')]
     assert 'Do not reuse any of its characters' in core.reference_list_text(alone, 'Image {n}: {name}.', label)
+
+
+def test_a_picture_drawn_again_or_fixed_keeps_the_rule_and_the_objects_name(tmp_path):
+    folder = core.interactive_dir(str(tmp_path))
+    mira, style, gone, key = 'references/mira.png', 'references/style.png', 'references/old_style.png', 'ch1_1.png'
+    os.makedirs(os.path.join(folder, 'references'))
+    for rel in (mira, style, gone, key):
+        with open(os.path.join(folder, rel), 'wb') as handle:
+            handle.write(b'x')
+    core.save_references(str(tmp_path), {'characters': {'Mira': [mira]}, 'style': [style]})
+    record = {'refs': [mira, key, style, gone], 'ref_names': {mira: 'Mira', key: 'Silver Key'}}
+    assert runner._fix_references(str(tmp_path), record, 5) == [('Mira', mira), ('Silver Key', key)]
+    # a record from before the names: what is not a character's own picture stays out
+    assert runner._fix_references(str(tmp_path), {'refs': [style, gone, key, mira]}, 5) == [('Mira', mira)]
+    # no character's picture: the art style goes along, after the object under its own name
+    record = {'refs': [key, style], 'ref_names': {key: 'Silver Key'}}
+    assert runner._fix_references(str(tmp_path), record, 5) == [('Silver Key', key), (None, style)]

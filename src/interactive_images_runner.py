@@ -2176,6 +2176,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             else:
                 picked = core.select_references(refs, scene, limit, settings.reference_sheets_sent)
             record['refs'] = [rel for _name, rel in picked]
+            record['ref_names'] = {rel: name for name, rel in picked if name}
             ratio = core.pick_aspect_ratio(settings, chapter.position, k)
             record['aspect_ratio'] = ratio
             content = _picture_content(settings, folder, refs, entries, genders, scene, item.prompt, picked,
@@ -2357,9 +2358,10 @@ def _image_record(output_dir, name):
 
 def _fix_references(output_dir, record, limit):
     """``[(name or None, relative path)]``: the reference images the picture was drawn with (its record's
-    ``refs``) that still exist, named after the character whose images hold them (None = an art-style image or an
-    object's gallery picture). The book's art-style images are left out beside a character's picture
-    (:func:`core.select_references`), also for a picture drawn before that rule."""
+    ``refs``) that still exist, named after the character whose images hold them, else as the record's ``ref_names`` has them (an
+    object's gallery picture); None = an art-style image. Beside a character's picture the unnamed ones are left out
+    (:func:`core.select_references`), also for a picture drawn before that rule and for an art-style image the book
+    no longer lists."""
     refs = core.load_references(output_dir)
     folder = core.interactive_dir(output_dir)
     owners = {}
@@ -2368,15 +2370,17 @@ def _fix_references(output_dir, record, limit):
             owners.setdefault(rel, name)
     picked = []
     used = [str(rel) for rel in record.get('refs') or ()]
-    styles = set(refs.get('style') or ()) if any(
-        rel in owners and os.path.isfile(os.path.join(folder, rel)) for rel in used) else ()
+    named = record.get('ref_names')
+    named = named if isinstance(named, dict) else {}
+    with_character = any(rel in owners and os.path.isfile(os.path.join(folder, rel)) for rel in used)
     for rel in used:
         if len(picked) >= limit:
             break
-        if rel in styles:
+        name = owners.get(rel) or named.get(rel) or None
+        if with_character and not name:
             continue
         if os.path.isfile(os.path.join(folder, rel)):
-            picked.append((owners.get(rel), rel))
+            picked.append((name, rel))
     return picked
 
 
