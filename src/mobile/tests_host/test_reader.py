@@ -1100,7 +1100,7 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         assert not screen.chrome.visible
         screen.handle_payload({"type": "selection", "seq": 5, "text": "rain", "chapter": 1})
         assert screen.selection.visible and screen.selection.text == "rain"
-        assert screen.selection.web_chip.label.value == "Define on web"
+        assert screen.selection.web_item.text == "Define on web"
         screen.handle_payload({"type": "selrect", "seq": 6, "doc": "d1", "x": 0.2, "y": 0.5, "w": 0.1, "h": 0.03})
         from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, SEL_HANDLE_CLEARANCE, TOP_BAR_HEIGHT
 
@@ -1342,7 +1342,7 @@ def test_fallback_page_live_panel_aa_sheet_and_drawer():
     controls[2].on_double_tap(None)
     para = controls[1].content.content
     assert para.size == 16 and [s.text for s in para.spans] == ["a ", "b"]
-    controls[1].on_long_press(None)
+    controls[1].on_long_press_start(None)
     assert paragraphs == ["a b"]
     for x in (10, 150, 290):
         page._on_tap(types.SimpleNamespace(local_position=types.SimpleNamespace(x=x)))
@@ -1818,7 +1818,7 @@ def _all_texts(control) -> list:
 @needs_flet
 def test_fallback_text_is_not_selectable_so_taps_and_long_press_arrive():
     """A SelectableText wins the gesture arena: with it the tap zones and the paragraph long-press
-    sheet never fire. Every fallback text is plain, with tap zones on or off."""
+    menu never fire. Every fallback text is plain, with tap zones on or off."""
     from glossarion_mobile.ui.reader.fallback_view import FallbackPage
 
     paragraphs = []
@@ -1829,7 +1829,7 @@ def test_fallback_text_is_not_selectable_so_taps_and_long_press_arrive():
         page.render(blocks, theme=DESKTOP_THEMES[0], settings=rm.ReaderSettings(tap_zones=zones))
         texts = [t for c in page.list_view.controls for t in _all_texts(c)]
         assert len(texts) >= 4 and all(t.selectable is False for t in texts)
-    page.list_view.controls[1].on_long_press(None)
+    page.list_view.controls[1].on_long_press_start(None)
     assert paragraphs == ["one two"]
 
 

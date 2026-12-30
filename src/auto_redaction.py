@@ -18,12 +18,14 @@ import os
 import re
 import threading
 import time
+from bisect import bisect_right
 from collections import OrderedDict
 
 __all__ = [
     "ENABLED_KEY", "WORDS_KEY", "load_enabled", "load_words", "clean_word", "add_word", "edit_word",
     "merge_word_lines", "read_word_file", "register_glossary_text", "Redaction", "redact_messages",
-    "redact_with", "restore_text", "restore_saved", "button_text",
+    "redact_with", "restore_text", "restore_saved", "button_text", "add_lines", "added_message", "LINES_JS",
+    "MENU_TEXT", "MENU_TEXT_RAW_ONLY",
 ]
 
 ENABLED_KEY = "auto_redaction_enabled"
@@ -97,6 +99,113 @@ def read_word_file(path):
         data = handle.read()
     encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
     return data.decode(encoding).splitlines()
+
+
+# ---- "Add to auto redaction" in the EPUB readers ---------------------------------------------------
+
+MENU_TEXT = "Add to auto redaction"
+#: In the translated view of a book that has its raw text too: the AI is sent the raw text, so that is what to list
+MENU_TEXT_RAW_ONLY = "Add to auto redaction (raw view only)"
+
+
+def add_lines(config, lines):
+    """Put whole lines of a book at the top of the configured words, in *config* itself: ``(added, skipped)``."""
+    words = load_words(config)
+    fresh = list(words)
+    added, skipped = merge_word_lines(fresh, lines)
+    if added:
+        config[WORDS_KEY] = fresh[len(words):] + words
+    return added, skipped
+
+
+def added_message(lines, added, enabled):
+    """What a reader says after :func:`add_lines`."""
+    lines = [line for line in map(clean_word, lines) if line]
+    if not lines:
+        return "There is no text here to add"
+    line = lines[0] if len(lines[0]) <= 60 else lines[0][:59] + "\u2026"
+    if not added:
+        return f"Already in the redaction list: {line}" if len(lines) == 1 else "Already in the redaction list"
+    text = f"Added to auto redaction: {line}" if added == 1 and len(lines) == 1 else (
+        f"Added {added} line{'' if added == 1 else 's'} to auto redaction")
+    return text if enabled else text + " (Auto Redaction is off in Settings)"
+
+
+#: ``glLines(range)``: the whole lines of a page a DOM range touches; a collapsed range (a click) gives the one it is
+#: in. A line is a paragraph, or the part of it between two <br>; furigana readings are left out.
+#: ``glLinesAt(x, y)``: the line at a point, or every selected line when the point is in the selection.
+LINES_JS = r"""
+function glLines(range) {
+  var SKIP = {RT: 1, RP: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1};
+  function tag(n) { return String(n.nodeName || '').toUpperCase(); }
+  function inline(el) {
+    var d = '';
+    try { d = String(window.getComputedStyle(el).display || ''); } catch (e) {}
+    return d === '' || d === 'contents' || d.indexOf('inline') === 0 || d.indexOf('ruby') === 0;
+  }
+  var root = range.commonAncestorContainer;
+  if (root.nodeType !== 1) { root = root.parentNode; }
+  while (root && root !== document.body && root.parentNode && root.parentNode.nodeType === 1 && inline(root)) {
+    root = root.parentNode;
+  }
+  if (!root) { return []; }
+  var out = [], text = '', hit = false;
+  function touches(n) {
+    if (!range.intersectsNode(n)) { return false; }
+    if (range.collapsed) { return true; }
+    if (n === range.endContainer && range.endOffset === 0) { return false; }
+    return !(n === range.startContainer && range.startOffset >= (n.nodeValue || '').length);
+  }
+  function end() {
+    var line = text.replace(/\s+/g, ' ').trim();
+    if (hit && line) { out.push(line); }
+    text = ''; hit = false;
+  }
+  (function walk(el) {
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3) {
+        text += n.nodeValue || '';
+        if (!hit && touches(n)) { hit = true; }
+      } else if (n.nodeType === 1) {
+        var t = tag(n);
+        if (SKIP[t]) {
+          if (range.collapsed && range.intersectsNode(n)) { hit = true; }
+        } else if (t === 'BR') { end(); }
+        else if (inline(n)) { walk(n); }
+        else { end(); walk(n); end(); }
+      }
+    }
+  })(root);
+  end();
+  return out;
+}
+function glLinesAt(x, y) {
+  var sel = window.getSelection ? window.getSelection() : null, i, b, range = null;
+  if (sel && sel.rangeCount && !sel.isCollapsed) {
+    var boxes = sel.getRangeAt(0).getClientRects();
+    for (i = 0; i < boxes.length; i++) {
+      b = boxes[i];
+      if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) { return glLines(sel.getRangeAt(0)); }
+    }
+  }
+  var el = document.elementFromPoint(x, y);
+  if (!el || el === document.body || el === document.documentElement) { return []; }
+  if (document.caretRangeFromPoint) { range = document.caretRangeFromPoint(x, y); }
+  if (!range || !el.contains(range.startContainer)) {
+    range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(true);
+    if (!(el.textContent || '').trim()) { return []; }
+  }
+  var node = range.startContainer;
+  if (node.nodeType === 1 && node.childNodes.length) {
+    node = node.childNodes[Math.min(range.startOffset, node.childNodes.length - 1)];
+    while (node.nodeType === 1 && node.firstChild) { node = node.firstChild; }
+    if (node.nodeType === 3) { range = document.createRange(); range.setStart(node, 0); range.collapse(true); }
+  }
+  return glLines(range);
+}
+"""
 
 
 def button_text(enabled):
@@ -176,6 +285,102 @@ def compile_words(words):
     return re.compile("|".join(parts), re.IGNORECASE) if parts else None
 
 
+# A listed line of a book can have markup in it ("...<b>...</b>...", furigana, "&amp;"). It is looked for a second
+# time in the text without that markup, and what it covers is replaced as a whole when the tags in it are complete.
+_INLINE_TAGS = ("a abbr acronym b bdi bdo big cite code del dfn em font i ins kbd label mark q rb ruby s samp small "
+                "span strike strong sub sup time tt u var wbr")
+_MARKUP = re.compile(
+    r"(?P<reading><r[tp]\b[^<>]*>[^<]*</r[tp]\s*>)"
+    rf"|(?P<inline></?(?:{_INLINE_TAGS.replace(' ', '|')})\b[^<>]*>)"
+    r"|(?P<tag></?[A-Za-z!][^<>]*>)"
+    r"|(?P<entity>&(?:amp|lt|gt|quot|apos|nbsp|#39|#160);)", re.IGNORECASE)
+_ENTITIES = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'", "#39": "'", "nbsp": " ", "#160": " "}
+_TAG_BEFORE = re.compile(r"<[A-Za-z][^<>]*>\Z")
+_TAG_AFTER = re.compile(r"(?:<r[tp]\b[^<>]*>[^<]*</r[tp]\s*>)*</[^<>]*>", re.IGNORECASE)
+_TAG = re.compile(r"<(/?)([A-Za-z][\w:-]*)[^<>]*?(/?)>")
+
+
+def _unmarked(text):
+    """*text* without its inline markup, and where its parts were: ``[(start in the result, start in text)]``.
+    Other tags stay a break no word reaches over."""
+    out, starts, size, last = [], [], 0, 0
+
+    def put(piece, at):
+        nonlocal size
+        if piece:
+            starts.append((size, at))
+            out.append(piece)
+            size += len(piece)
+
+    for match in _MARKUP.finditer(text):
+        put(text[last:match.start()], last)
+        if match.lastgroup == "tag":
+            put("\0", match.start())
+        elif match.lastgroup == "entity":
+            put(_ENTITIES[match.group(0)[1:-1].lower()], match.start())
+        last = match.end()
+    put(text[last:], last)
+    return "".join(out), starts
+
+
+def _open_tags(piece):
+    """``(closing tags without their start, opening tags without their end)`` in *piece*."""
+    closing, opened = 0, []
+    for match in _TAG.finditer(piece):
+        name = match.group(2).lower()
+        if match.group(3) or name == "wbr":
+            continue
+        if not match.group(1):
+            opened.append(name)
+        elif opened and opened[-1] == name:
+            opened.pop()
+        elif opened:
+            return None
+        else:
+            closing += 1
+    return closing, len(opened)
+
+
+def _marked_spans(pattern, text):
+    """The matches that have markup in them, as spans of *text*."""
+    if "<" not in text and "&" not in text:
+        return []
+    plain, starts = _unmarked(text)
+    if plain == text:
+        return []
+    at = [start for start, _ in starts]
+
+    def place(index):
+        part = bisect_right(at, index) - 1
+        start, origin = starts[part]
+        return origin + index - start, part
+
+    spans = []
+    for match in pattern.finditer(plain):
+        start, _ = place(match.start())
+        last, part = place(match.end() - 1)
+        entity = _MARKUP.match(text, last)
+        end = entity.end() if entity and entity.lastgroup == "entity" else last + 1
+        if text[start:end] == match.group(0):
+            continue                       # no markup in it: found in the text itself
+        tags = _open_tags(text[start:end])
+        while tags and tags[0]:            # "<b>Ann</b> Lee": the <b> belongs to it
+            before = _TAG_BEFORE.search(text, max(0, start - 500), start)
+            if not before:
+                break
+            start = before.start()
+            tags = _open_tags(text[start:end])
+        while tags and tags[1]:
+            after = _TAG_AFTER.match(text, end)
+            if not after:
+                break
+            end = after.end()
+            tags = _open_tags(text[start:end])
+        if tags == (0, 0):
+            spans.append((start, end))
+    return spans
+
+
 _OPEN, _CLOSE = r"(?:<|&lt;|\\u003c|＜)", r"(?:>|&gt;|\\u003e|＞)"
 _NAME = r"context[ _-]?(\d{1,9})"
 #: A placeholder as models send it back: escaped, other case, closed like a tag, or without its brackets
@@ -252,19 +457,41 @@ class Redaction:
             return text
         spans = _glossary_spans(text) if keep_glossary else []
 
-        def replace(match):
-            start, end = match.span()
-            if any(start < b and end > a for a, b in spans):
-                return match.group(0)
-            word = match.group(0)
-            if word.lower() in _HTML_TAGS and text[max(0, start - 2):start].endswith(("<", "</")):
-                return word
+        def free(start, end, taken):
+            return not any(start < b and end > a for a, b in taken)
+
+        def placeholder(word):
             number = _number_of(word, self.literal)
             self.mapping[number] = word
             self.count += 1
             return f"<Context_{number:04d}>"
 
-        return self.pattern.sub(replace, text)
+        marked = []
+        for start, end in _marked_spans(self.pattern, text):
+            if free(start, end, spans) and free(start, end, marked):
+                marked.append((start, end))
+        taken = spans + marked
+
+        def replace(match):
+            start, end = match.span()
+            word = match.group(0)
+            if not free(start, end, taken):
+                return word
+            if word.lower() in _HTML_TAGS and text[max(0, start - 2):start].endswith(("<", "</")):
+                return word
+            return placeholder(word)
+
+        if not marked:
+            return self.pattern.sub(replace, text)
+        found = [(start, end, None) for start, end in marked]
+        found += [(m.start(), m.end(), m) for m in self.pattern.finditer(text)]
+        out, last = [], 0
+        for start, end, match in sorted(found, key=lambda item: item[:2]):
+            if start < last:
+                continue
+            out += [text[last:start], placeholder(text[start:end]) if match is None else replace(match)]
+            last = end
+        return "".join(out) + text[last:]
 
     def saved(self):
         """What :func:`restore_saved` needs, for a reply that arrives in a later session (async batches)."""

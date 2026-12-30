@@ -18,15 +18,15 @@ them from the page in use (``model.bar_colours``).
 
 A small bookmark icon leads the bottom strip while the page on screen has a bookmark (``set_bookmarked``).
 
-``SelectionChipRow`` floats above (or below) the page selection: the highlight colour dots (one tap marks the
-selection in that colour) · Note (marks it and opens the note) · Copy · Google Translate → {language} (Original
-mode) or Define on web · Add to glossary · Ask in chat. The row swipes sideways with no scrollbar drawn.
+``SelectionChipRow`` is the menu that floats at the selection, a pill like the system's own on a phone: Copy ·
+Highlight · Add to auto redaction · Google Translate → {language} (Original mode) or Define on web · Add to glossary ·
+Highlight with note · Ask in chat. What does not fit the window is in a list behind ⋮, with the highlight colours.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import flet as ft
 
@@ -52,7 +52,12 @@ SLIDER_ROW_HEIGHT = 44  # the chapter slider row
 BOTTOM_BAR_HEIGHT = BOTTOM_TOP_PADDING + TITLE_ROW_HEIGHT + SLIDER_ROW_HEIGHT
 SEL_HANDLE_CLEARANCE = 32  # below the selection: the system's drag handles hang about 24 dp under it
 SEL_SYSTEM_TOOLBAR_CLEARANCE = 64  # above the selection: the system text toolbar (48 dp + its gap) sits there
-SEL_ROW_HEIGHT = 56  # the selection chip row (chips + padding)
+SEL_ROW_HEIGHT = 52  # the selection menu's pill
+SEL_TILE_HEIGHT = 46  # a row of the list behind its ⋮
+SEL_LIST_WIDTH = 264
+SEL_MORE_WIDTH = 48  # HIT_TARGET
+SEL_BUTTON_PADDING = 12
+SEL_PILL_MAX = 640  # a wide window shows more actions on the pill, not all of them in one long line
 MODE_ICON = ft.Icons.TRANSLATE
 MODE_TOOLTIP = "Original / Translated / Bilingual"
 ICON_SIZE = 24  # Material's icon size in a 48 dp IconButton
@@ -455,8 +460,36 @@ class ReaderChrome:
                 pass
 
 
+class _MenuAction:
+    """One action of the selection menu: a word on the pill, or a row of the list behind ⋮."""
+
+    def __init__(self, text: str, icon: Any, run: Callable[[], Any], key: str) -> None:
+        self.text, self.icon, self.run, self.key = text, icon, run, key
+        self.disabled = False
+        self.visible = True
+
+    def button(self) -> ft.TextButton:
+        return ft.TextButton(content=ft.Text(self.text, no_wrap=True, size=14, weight=ft.FontWeight.W_500,
+                                             color=ft.Colors.ON_SURFACE),
+                             on_click=lambda e: self.run(), height=SEL_ROW_HEIGHT - 8, key=self.key,
+                             style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=SEL_BUTTON_PADDING)))
+
+    def tile(self) -> ft.Container:
+        colour = ft.Colors.with_opacity(0.45, ft.Colors.ON_SURFACE) if self.disabled else ft.Colors.ON_SURFACE
+        return ft.Container(
+            content=ft.Row([ft.Icon(self.icon, size=18, color=colour),
+                            ft.Text(self.text, size=14, color=colour, expand=True)], spacing=12),
+            height=SEL_TILE_HEIGHT, padding=ft.Padding.symmetric(horizontal=16), ink=not self.disabled,
+            on_click=None if self.disabled else (lambda e: self.run()), key=self.key)
+
+    @property
+    def width(self) -> float:
+        return sum(14.0 if ord(c) > 0x2E7F else 8.0 for c in self.text) + 2 * SEL_BUTTON_PADDING
+
+
 class SelectionChipRow:
-    """The floating chip row for a page selection (shown while a selection exists)."""
+    """The menu floating at a selection, like the system's own on a phone: a pill of the actions that fit the window,
+    the others in a list behind ⋮. Shown for a page selection and for a paragraph of the lightweight reader."""
 
     def __init__(
         self,
@@ -468,81 +501,149 @@ class SelectionChipRow:
         on_chat: Callable[[str], Any],
         on_highlight: Optional[Callable[[str, str], Any]] = None,  # (text, colour)
         on_note: Optional[Callable[[str, str], Any]] = None,  # (text, colour): highlight and open the note
+        on_redact: Optional[Callable[[str], Any]] = None,  # the selected lines go to the Auto Redaction list
+        on_hide: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.text = ""
         self.original_mode = False
-        self.colour = DEFAULT_COLOUR  # the colour Note uses (the last dot tapped)
-        self.min_top = 80.0  # the page area's top in the Stack (the Reader sets it): the row never covers the top bar
+        self.colour = DEFAULT_COLOUR  # the colour Highlight and Note use (the last dot tapped)
+        self.min_top = 80.0  # the page area's top in the Stack (the Reader sets it): the menu never covers the top bar
+        self.above = False  # over the selection; under it where the system's own text toolbar is over it
         self.handlers = {"copy": on_copy, "translate": on_translate, "define": on_define, "glossary": on_glossary,
-                         "chat": on_chat}
+                         "chat": on_chat, "redact": on_redact}
         self.on_highlight = on_highlight
         self.on_note = on_note
+        self.on_hide = on_hide
+        self.expanded = False
+        self._rect: Optional[tuple] = None
+        self._size = (400.0, 800.0)
         self.dots = [colour_dot(name, on_click=lambda e, n=name: self._highlight(n), key=f"sel-hl-{name}")
                      for name in HIGHLIGHT_COLOURS]
-        self.note_chip = ft.Chip(label=ft.Text("Note"), leading=ft.Icon(ft.Icons.EDIT_NOTE, size=16),
-                                 on_click=lambda e: self._note(), key="sel-note")
-        highlight = self.dots + [self.note_chip] if on_highlight is not None else []
-        self.copy_chip = ft.Chip(label=ft.Text("Copy"), leading=ft.Icon(ft.Icons.CONTENT_COPY, size=16),
-                                 on_click=lambda e: self._fire("copy"), key="sel-copy")
-        self.web_chip = ft.Chip(label=ft.Text("Define on web"), leading=ft.Icon(ft.Icons.MENU_BOOK, size=16),
-                                on_click=lambda e: self._fire("translate" if self.original_mode else "define"),
-                                key="sel-web")
-        self.glossary_chip = ft.Chip(label=ft.Text("Add to glossary"),
-                                     leading=ft.Icon(ft.Icons.PLAYLIST_ADD, size=16),
-                                     on_click=lambda e: self._fire("glossary"), key="sel-glossary")
-        self.chat_chip = ft.Chip(label=ft.Text("Ask in chat"), leading=ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=16),
-                                 on_click=lambda e: self._fire("chat"), key="sel-chat")
-        self.row = ft.Row([*highlight, self.copy_chip, self.web_chip, self.glossary_chip, self.chat_chip], spacing=6,
-                          scroll=ft.ScrollMode.HIDDEN, vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sel-chips")
+        self.copy_item = _MenuAction("Copy", ft.Icons.CONTENT_COPY, lambda: self._fire("copy"), "sel-copy")
+        self.highlight_item = _MenuAction("Highlight", ft.Icons.BORDER_COLOR, lambda: self._highlight(self.colour),
+                                          "sel-highlight")
+        self.redact_item = _MenuAction("Add to auto redaction", ft.Icons.VISIBILITY_OFF, lambda: self._fire("redact"),
+                                       "sel-redact")
+        self.web_item = _MenuAction("Define on web", ft.Icons.MENU_BOOK,
+                                    lambda: self._fire("translate" if self.original_mode else "define"), "sel-web")
+        self.glossary_item = _MenuAction("Add to glossary", ft.Icons.PLAYLIST_ADD, lambda: self._fire("glossary"),
+                                         "sel-glossary")
+        self.note_item = _MenuAction("Highlight with note", ft.Icons.EDIT_NOTE, self._note, "sel-note")
+        self.chat_item = _MenuAction("Ask in chat", ft.Icons.CHAT_BUBBLE_OUTLINE, lambda: self._fire("chat"), "sel-chat")
+        self.highlight_item.visible = self.note_item.visible = on_highlight is not None
+        self.redact_item.visible = on_redact is not None
+        self.extra: list = []  # this selection's own actions ("Edit highlight …")
+        self.pill: list = []  # the actions on the pill
+        self.more: list = []  # the ones behind ⋮
+        self.more_button = ft.IconButton(icon=ft.Icons.MORE_VERT, icon_color=ft.Colors.ON_SURFACE, tooltip="More",
+                                         on_click=lambda e: self.expand(), size_constraints=HIT_TARGET,
+                                         key="sel-more")
         self.container = ft.Container(
-            content=self.row,
             left=8,
-            right=8,
             top=80,
             visible=False,
-            padding=ft.Padding.symmetric(horizontal=8, vertical=6),
-            bgcolor=ft.Colors.with_opacity(0.96, ft.Colors.SURFACE_CONTAINER_HIGHEST),
-            border_radius=tokens.RADII["card"],
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            shadow=ft.BoxShadow(blur_radius=12, offset=ft.Offset(0, 4),
+                                color=ft.Colors.with_opacity(0.35, ft.Colors.BLACK)),
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             key="sel-row",
         )
 
+    @property
+    def actions(self) -> list:
+        return [item for item in (self.copy_item, self.highlight_item, self.redact_item, self.web_item,
+                                  self.glossary_item, self.note_item, self.chat_item, *self.extra) if item.visible]
+
     def show(self, text: str, *, original_mode: bool, target_language: str, rect: Optional[tuple],
-             height: float) -> None:
+             height: float, width: float = 400.0, can_redact: bool = True, above: bool = False,
+             extra: Sequence[tuple] = ()) -> None:
+        """``extra``: more actions for this selection, ``(text, icon, run)``."""
         self.text = text
+        self.above = bool(above)
+        self.expanded = False
+        self.redact_item.disabled = not can_redact
+        self.redact_item.text = "Add to auto redaction" + ("" if can_redact else " (raw view only)")
         self.original_mode = bool(original_mode)
-        label = self.web_chip.label
-        if isinstance(label, ft.Text):
-            label.value = f"Google Translate → {target_language}" if original_mode else "Define on web"
-        self.web_chip.leading = ft.Icon(ft.Icons.TRANSLATE if original_mode else ft.Icons.MENU_BOOK, size=16)
-        self.container.top = self._top_for(rect, height, self.min_top)
+        self.web_item.text = f"Google Translate → {target_language}" if original_mode else "Define on web"
+        self.web_item.icon = ft.Icons.TRANSLATE if original_mode else ft.Icons.MENU_BOOK
+        self.extra = [_MenuAction(label, icon, run, f"sel-extra-{i}") for i, (label, icon, run) in enumerate(extra)]
         self.container.visible = True
+        self._layout(rect, width, height)
+
+    def expand(self) -> None:
+        """⋮: the actions that are not on the pill, as a list where the pill was."""
+        self.expanded = True
+        self._layout(self._rect, *self._size)
+
+    def _layout(self, rect: Optional[tuple], width: float, height: float) -> None:
+        self._rect, self._size = rect, (float(width or 400), float(height or 800))
+        room = max(200.0, min(self._size[0] - 16, SEL_PILL_MAX))
+        self.pill, used = [], float(SEL_MORE_WIDTH)
+        for item in self.actions:
+            if item.disabled or used + item.width > room:
+                break
+            self.pill.append(item)
+            used += item.width
+        self.more = [item for item in self.actions if item not in self.pill]
+        if self.expanded:
+            used, tall = SEL_LIST_WIDTH, SEL_TILE_HEIGHT * len(self.more) + 12.0
+            rows: list = [item.tile() for item in self.more]
+            if self.on_highlight is not None:
+                rows.insert(0, ft.Container(ft.Row(self.dots, spacing=0, alignment=ft.MainAxisAlignment.CENTER),
+                                            height=SEL_TILE_HEIGHT))
+                tall += SEL_TILE_HEIGHT
+            tall = min(tall, self._size[1] - self.min_top - 16)
+            self.container.content = ft.Column(rows, spacing=0, tight=True, scroll=ft.ScrollMode.HIDDEN)
+            self.container.padding = ft.Padding.symmetric(vertical=6)
+            self.container.border_radius = 20
+        else:
+            tall = float(SEL_ROW_HEIGHT)
+            self.container.content = ft.Row([*(item.button() for item in self.pill), self.more_button], spacing=0,
+                                            tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+            self.container.padding = ft.Padding.symmetric(horizontal=4)
+            self.container.border_radius = SEL_ROW_HEIGHT / 2
+        self.container.width = used if self.expanded else None
+        self.container.height = tall
+        middle = (float(rect[0]) + float(rect[2]) / 2) * self._size[0] if rect is not None else self._size[0] / 2
+        self.container.left = max(8.0, min(middle - used / 2, self._size[0] - used - 8))
+        top = self._top_for(rect, self._size[1], self.min_top, above=self.above)
+        self.container.top = max(8.0, min(top, self._size[1] - tall - 8))
         self._push()
 
     @staticmethod
-    def _top_for(rect: Optional[tuple], height: float, min_top: float = 80.0) -> float:
-        """The row's top: below the selection, clear of its drag handles, because the system's own text toolbar
-        (Copy · Share · Select all) floats just above the selection and covered the row there. Near the bottom
-        it goes above the selection, high enough to clear that toolbar too; never above ``min_top`` (the page
-        area's top, under the top bar) by more than a little."""
+    def _top_for(rect: Optional[tuple], height: float, min_top: float = 80.0, *, above: bool = False) -> float:
+        """The menu's top. ``above``: just over the selection, under it when the top bar is in the way. Otherwise under
+        the selection, clear of its drag handles, because the system's own text toolbar (Copy · Share · Select all)
+        floats just above a page selection on a phone and covered the menu there; near the bottom it goes over the
+        selection, high enough to clear that toolbar too. Never above ``min_top`` (the page area's top) by more than a
+        little."""
         height = max(200.0, float(height or 800))
         top = float(min_top)
         if rect is not None:
             y, h = float(rect[1]) * height, float(rect[3]) * height
             below = y + h + SEL_HANDLE_CLEARANCE
-            top = below if below <= height - 140 else y - SEL_SYSTEM_TOOLBAR_CLEARANCE - SEL_ROW_HEIGHT
-        return max(float(min_top) - 24.0, min(top, height - 140))
+            if above:
+                top = y - SEL_ROW_HEIGHT - 8
+                if top < float(min_top):
+                    top = y + h + 8
+            else:
+                top = below if below <= height - 140 else y - SEL_SYSTEM_TOOLBAR_CLEARANCE - SEL_ROW_HEIGHT
+        return max(float(min_top) - 24.0, min(top, height - 140 if not above else height - SEL_ROW_HEIGHT - 8))
 
-    def place(self, rect: Optional[tuple], height: float) -> None:
-        """Move the row next to the selection (the page reports the rect separately)."""
-        self.container.top = self._top_for(rect, height, self.min_top)
-        self._push()
+    def place(self, rect: Optional[tuple], height: float, width: Optional[float] = None) -> None:
+        """Move the menu to the selection (the page reports the rect separately)."""
+        self._layout(rect, width or self._size[0], height)
 
     def hide(self) -> None:
         if not self.container.visible:
             return
         self.text = ""
+        self.expanded = False
         self.container.visible = False
         self._push()
+        if self.on_hide is not None:
+            self.on_hide()
 
     @property
     def visible(self) -> bool:

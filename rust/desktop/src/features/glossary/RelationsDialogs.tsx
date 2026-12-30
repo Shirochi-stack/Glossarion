@@ -91,11 +91,13 @@ export type MenuItem = { text: string; run: () => void } | null;
 export function ContextMenu({ at, items, onClose }: { at: Point; items: MenuItem[]; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null);
   useDismiss(true, onClose, [box]);
+  // the mouse is in window pixels, a style in the page's own: they differ when the GUI scale is a CSS zoom
+  const zoom = Number(document.documentElement.style.getPropertyValue("zoom")) || 1;
   return (
     <div
       ref={box}
       role="menu"
-      style={{ left: Math.min(at.x, window.innerWidth - 300), top: Math.min(at.y, window.innerHeight - 230) }}
+      style={{ left: Math.min(at.x / zoom, window.innerWidth / zoom - 300), top: Math.min(at.y / zoom, window.innerHeight / zoom - 230) }}
       className="fixed z-[90] min-w-[200px] rounded-[9px] border border-hairline-strong bg-popover p-1 shadow-[var(--shadow)]"
     >
       {items.map((item, i) =>

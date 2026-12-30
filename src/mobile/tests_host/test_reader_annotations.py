@@ -58,17 +58,13 @@ def _panel(settings=None, **kw):
 
 
 @needs_flet
-def test_the_theme_row_never_scrolls_and_the_chip_row_swipes_with_no_scrollbar():
+def test_the_theme_row_never_scrolls():
     """The card shows as many theme circles as fit (⋯ opens the Themes page for the rest): no sideways scrolling,
-    so no scrollbar workaround. The selection chip row still swipes with Flet's own ``ScrollMode.HIDDEN``."""
-    import flet as ft
+    so no scrollbar workaround."""
     from glossarion_mobile.ui import theme
-    from glossarion_mobile.ui.reader.chrome import SelectionChipRow
 
     sheet, _ = _panel()
     assert sheet.swatch_row.scroll is None and len(sheet.swatch_row.controls) > 1
-    chips = SelectionChipRow(on_copy=print, on_translate=print, on_define=print, on_glossary=print, on_chat=print)
-    assert chips.row.scroll == ft.ScrollMode.HIDDEN
     assert not hasattr(theme, "hidden_scrollbar")
 
 
@@ -647,6 +643,141 @@ def test_the_page_script_highlights_in_a_real_browser(tmp_path):
     assert out["late"]["ok"] is False
 
 
+def test_the_whole_lines_of_a_selection_in_a_real_browser(tmp_path):
+    """``auto_redaction.LINES_JS`` (the desktop and Flet readers): the line at a point, and the lines of a selection."""
+    import html as html_lib
+
+    from auto_redaction import LINES_JS
+
+    chrome = _browser()
+    if chrome is None or os.environ.get("GLOSSARION_TEST_NO_BROWSER") == "1":
+        pytest.skip("no Chrome / Chromium / Edge for the page script")
+    body = ("<div id='columns'><h2 id='h'>제1장</h2><p id='a'>나는 <b>문을</b> 열었다.</p>\n"
+            "<p id='r'><ruby id='k'>漢字<rt id='rt'>かんじ</rt></ruby>を読む</p>"
+            "<p>첫째<br><span id='s'>둘째 줄</span><br>셋째</p><div>바깥 <p id='in'>안쪽</p> 뒤</div></div>")
+    script = """
+      var out = {}, $ = function (id) { return document.getElementById(id); };
+      function at(el) { var b = el.getBoundingClientRect(); return glLinesAt(b.left + 4, b.top + b.height / 2); }
+      ['h', 'a', 'r', 'rt', 's', 'in'].forEach(function (id) { out[id] = at($(id)); });
+      out.empty = glLinesAt(5, 590);
+      var r = document.createRange(); r.setStart($('a').firstChild, 1); r.setEnd($('s').firstChild, 1);
+      out.range = glLines(r);
+      var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      out.selected = at($('r')); out.outside = at($('in'));
+      $('out').textContent = JSON.stringify(out);"""
+    page = tmp_path / "page.html"
+    page.write_text("<!doctype html><html><head><meta charset='utf-8'></head><body>" + body + "<pre id='out'></pre><script>"
+                    + LINES_JS + "</script><script>" + script + "</script></body></html>", encoding="utf-8")
+    result = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-sandbox",
+                             f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=5000",
+                             "--window-size=800,600", "--dump-dom", page.as_uri()],
+                            capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
+    if '<pre id="out">' not in result.stdout:
+        pytest.skip(f"the browser did not run the page: {result.stderr[-300:]}")
+    out = json.loads(html_lib.unescape(result.stdout.split('<pre id="out">', 1)[1].split("</pre>", 1)[0]))
+    assert out["h"] == ["제1장"] and out["a"] == ["나는 문을 열었다."] and out["s"] == ["둘째 줄"] and out["in"] == ["안쪽"]
+    assert out["r"] == out["rt"] == ["漢字を読む"] and out["empty"] == []
+    assert out["range"] == out["selected"] == ["나는 문을 열었다.", "漢字を読む", "첫째", "둘째 줄"]
+    assert out["outside"] == ["안쪽"]
+
+
+def test_add_to_auto_redaction_takes_the_whole_line():
+    from glossarion_mobile.ui.reader import model as rm
+    from glossarion_mobile.ui.reader.chrome import SelectionChipRow
+    from glossarion_mobile.ui.reader.reader_view import ReaderScreen
+
+    stored, notes = {}, []
+    reader = types.SimpleNamespace(
+        deps=types.SimpleNamespace(config=types.SimpleNamespace(set=stored.__setitem__)), _config_get=stored.get,
+        selection=types.SimpleNamespace(hide=lambda: None), notify=notes.append, _selection_lines=["나는 문을 열었다."])
+    ReaderScreen._add_to_redaction(reader, "문을")
+    assert stored == {"auto_redaction_words": ["나는 문을 열었다."]} and notes[-1].startswith("Added to auto redaction")
+    ReaderScreen._add_to_redaction(reader, "문을")
+    assert notes[-1].startswith("Already in the redaction list")
+
+    def can(flavor, alternate):
+        return ReaderScreen._can_redact(types.SimpleNamespace(
+            session=types.SimpleNamespace(flavor=flavor, has_alternate=alternate)))
+
+    assert can(rm.ORIGINAL, True) and can(rm.TRANSLATED, False) and not can(rm.TRANSLATED, True)
+    chips = SelectionChipRow(on_copy=print, on_translate=print, on_define=print, on_glossary=print, on_chat=print,
+                             on_redact=notes.append)
+    chips.show("x", original_mode=False, target_language="English", rect=None, height=800, can_redact=False)
+    assert chips.redact_item in chips.more and "raw view only" in chips.redact_item.text
+    chips.expand()
+    row = next(c for c in chips.container.content.controls if c.key == "sel-redact")
+    assert row.on_click is None  # shown, but it does nothing
+    chips.show("x", original_mode=True, target_language="English", rect=None, height=800)
+    assert not chips.redact_item.disabled and chips.redact_item.text == "Add to auto redaction" and not chips.expanded
+
+
+def test_a_right_click_on_the_page_selects_its_line_in_a_real_browser(tmp_path):
+    """The desktop page view: the mouse's right button selects the line under it, which opens the selection menu."""
+    import html as html_lib
+
+    from auto_redaction import LINES_JS
+
+    chrome = _browser()
+    if chrome is None or os.environ.get("GLOSSARION_TEST_NO_BROWSER") == "1":
+        pytest.skip("no Chrome / Chromium / Edge for the page script")
+    script = """
+      var b = document.getElementById('b').getBoundingClientRect();
+      var e = new MouseEvent('contextmenu', {bubbles: true, cancelable: true, button: 2, clientX: b.left + 4,
+                                             clientY: b.top + b.height / 2});
+      document.getElementById('b').dispatchEvent(e);
+      setTimeout(function () {
+        document.getElementById('out').textContent = JSON.stringify({prevented: e.defaultPrevented, posts: posts,
+          text: String(window.getSelection()).trim()});
+      }, 900);"""
+    page = tmp_path / "page.html"
+    page.write_text("<!doctype html><html><head><meta charset='utf-8'></head><body><div id='columns'><p>앞 줄</p>"
+                    "<p>나는 <b id='b'>문을</b> 열었다.</p><p>뒤 줄</p></div><pre id='out'></pre>"
+                    "<script>var posts = []; window.GLRDR = {post: function (o) { posts.push(o); }};"
+                    'window.__GLRDR_CFG = {"doc": "d1"};</script><script>' + LINES_JS + bridge.READER_EXTRAS_JS
+                    + "</script><script>" + script + "</script></body></html>", encoding="utf-8")
+    result = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-sandbox",
+                             f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=5000",
+                             "--window-size=800,600", "--dump-dom", page.as_uri()],
+                            capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
+    if '<pre id="out">' not in result.stdout:
+        pytest.skip(f"the browser did not run the page: {result.stderr[-300:]}")
+    out = json.loads(html_lib.unescape(result.stdout.split('<pre id="out">', 1)[1].split("</pre>", 1)[0]))
+    assert out["prevented"] and out["text"] == "나는 문을 열었다."
+    kinds = {p["type"]: p for p in out["posts"]}
+    assert kinds["selrect"]["lines"] == ["나는 문을 열었다."]
+
+
+@needs_flet
+def test_the_selection_menu_fits_a_phone_and_a_desktop_window():
+    """A pill at the selection on both; what does not fit is behind ⋮, and nothing leaves the window."""
+    from glossarion_mobile.ui.reader.chrome import SEL_ROW_HEIGHT, SelectionChipRow
+
+    chosen = []
+    menu = SelectionChipRow(on_copy=chosen.append, on_translate=print, on_define=print, on_glossary=print, on_chat=print,
+                            on_redact=print, on_highlight=print, on_note=print)
+    seen = {}
+    for name, width, height in (("phone", 360, 780), ("desktop", 1280, 800)):
+        for x in (0.02, 0.5, 0.98):
+            for y in (0.12, 0.5, 0.97):
+                rect = (x, y, 0.0, 0.03)
+                menu.show("line", original_mode=True, target_language="English", rect=rect, height=height, width=width,
+                          above=True)
+                assert menu.container.left >= 8 and menu.container.top >= 8
+                assert menu.container.top + SEL_ROW_HEIGHT <= height
+                assert [*menu.pill, *menu.more] == menu.actions and menu.pill[0] is menu.copy_item
+                menu.expand()
+                assert menu.container.left + menu.container.width <= width
+                assert menu.container.top + menu.container.height <= height
+        seen[name] = len(menu.pill)
+    assert 2 <= seen["phone"] < seen["desktop"]
+    menu.show("line", original_mode=True, target_language="English", rect=(0.5, 0.5, 0, 0.03), height=800, above=True)
+    assert menu.container.top + SEL_ROW_HEIGHT <= 0.5 * 800  # over the text, as on a phone
+    menu.container.content.controls[0].on_click(None)
+    assert chosen == ["line"]
+    menu.hide()
+    assert not menu.visible and menu.text == ""
+
+
 class _ListRecorder:
     """``ListView.scroll_to`` of a lazy list: it records the calls; a scroll reports the list's extent."""
 
@@ -719,24 +850,22 @@ def test_with_tap_zones_on_a_native_highlight_takes_no_tap_and_the_paragraph_men
         control = next(c for c in page.list_view.controls if getattr(c, "key", None) == f"reader-fallback-b{index}")
         marked = [s for s in control.content.content.spans if s.style is not None and s.style.bgcolor]
         assert marked and all(s.on_click is None for s in marked)  # a tap there turns the page
-        items = []
-        import glossarion_mobile.ui.reader.reader_view as rv
-
-        class Spy(rv.ActionSheet):
-            def show(self, page_):
-                items.extend(self.items)
-
-        rv.ActionSheet, old = Spy, rv.ActionSheet
-        try:
-            page._on_long_press(index, page.blocks[index].text)
-        finally:
-            rv.ActionSheet = old
+        point = types.SimpleNamespace(global_position=types.SimpleNamespace(x=120, y=400))
+        page._on_long_press(index, page.blocks[index].text, point)
+        menu = screen.selection
+        assert menu.visible and menu.text == page.blocks[index].text and menu.container.top < 400  # at the finger
+        assert page.block_boxes[index].bgcolor
+        screen._on_fallback_tap("next")  # a tap beside it closes it and turns no page
+        assert not menu.visible and page.block_boxes[index].bgcolor is None
+        page._on_long_press(index, page.blocks[index].text, point)
+        items = menu.actions
         assert page.paragraph_highlights == [hid]
-        edit = [i for i in items if i.label.startswith("Edit highlight")]
+        edit = [i for i in items if i.text.startswith("Edit highlight")]
         assert len(edit) == 1
         opened = []
         screen.edit_highlight = lambda h, **kw: opened.append(h)
-        edit[0].on_select()
+        edit[0].run()
+        assert not menu.visible
         assert opened == [hid]
         screen.dispose()
 

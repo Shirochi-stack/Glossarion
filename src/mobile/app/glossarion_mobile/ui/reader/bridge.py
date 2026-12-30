@@ -550,10 +550,26 @@ READER_EXTRAS_JS = ANCHOR_JS + r"""
       try {
         if (s && s.rangeCount) {
           var b = s.getRangeAt(0).getBoundingClientRect(), w = window.innerWidth || 1, h = window.innerHeight || 1;
-          post({type: 'selrect', x: b.left / w, y: b.top / h, w: b.width / w, h: b.height / h});
+          post({type: 'selrect', x: b.left / w, y: b.top / h, w: b.width / w, h: b.height / h,
+                lines: window.glLines ? window.glLines(s.getRangeAt(0)).slice(0, 200) : []});
         }
       } catch (e) {}
     }, 360);
+  });
+  // A right click with a mouse selects the line it is on, and the selection's chips appear (a phone selects with
+  // a long press)
+  document.addEventListener('contextmenu', function (e) {
+    if (e.pointerType && e.pointerType !== 'mouse') { return; }
+    if (e.button !== 2 || selText()) { return; }
+    var el = document.elementFromPoint(e.clientX, e.clientY);
+    if (!el || el === document.body || el === document.documentElement || !document.caretRangeFromPoint) { return; }
+    var r = document.caretRangeFromPoint(e.clientX, e.clientY);
+    if (!r || !el.contains(r.startContainer) || !window.getSelection) { return; }
+    var s = window.getSelection();
+    s.removeAllRanges(); s.addRange(r);
+    try { s.modify('move', 'backward', 'paragraphboundary'); s.modify('extend', 'forward', 'paragraphboundary'); }
+    catch (x) { s.removeAllRanges(); }
+    if (selText()) { e.preventDefault(); }
   });
   function chapterTops() {
     var hs = document.querySelectorAll('[data-glrdr-ch]'), out = [];
@@ -709,9 +725,11 @@ def has_shell_bridge(html: str) -> bool:
 
 def inject_extras(html: str, cfg: Mapping[str, Any], *, live_css: str = "") -> str:
     """Add the live style element, this page's config and the extras before ``</body>``."""
+    from auto_redaction import LINES_JS  # shared with the desktop reader: the whole lines of a selection
+
     tail = (f'<style id="glrdr-live">{live_css}</style>'
             f"<script>window.__GLRDR_CFG={_script_json(dict(cfg))};</script>"
-            f"<script>{READER_EXTRAS_JS}</script>")
+            f"<script>{LINES_JS}{READER_EXTRAS_JS}</script>")
     matches = list(_BODY_CLOSE.finditer(html))
     if matches:
         at = matches[-1].start()

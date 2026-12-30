@@ -32,6 +32,50 @@ export function mergeWordLines(words: string[], lines: string[]): { words: strin
   return { words: out, added: out.length - words.length, skipped };
 }
 
+/** Put whole lines of a book at the top of the words (`auto_redaction.add_lines`). */
+export function addLines(value: unknown, lines: string[]): { words: string[]; added: number } {
+  const words = storedWords(value);
+  const merged = mergeWordLines(words, lines);
+  return { words: [...merged.words.slice(words.length), ...words], added: merged.added };
+}
+
+/** What the reader says after it (`auto_redaction.added_message`). */
+export function addedMessage(lines: string[], added: number, enabled: boolean): string {
+  const real = lines.map(cleanWord).filter(Boolean);
+  if (!real.length) return "There is no text here to add";
+  const chars = [...real[0]];
+  const line = chars.length <= 60 ? real[0] : `${chars.slice(0, 59).join("")}\u2026`;
+  if (!added) return real.length === 1 ? `Already in the redaction list: ${line}` : "Already in the redaction list";
+  const text = added === 1 && real.length === 1 ? `Added to auto redaction: ${line}` : `Added ${added} line${added === 1 ? "" : "s"} to auto redaction`;
+  return enabled ? text : `${text} (Auto Redaction is off in Settings)`;
+}
+
+/** The lines of a paragraph (cut at <br>, without furigana readings), each with the end of its part of `textContent`. */
+export function blockLines(el: Element): { text: string; end: number }[] {
+  const lines: { text: string; end: number }[] = [];
+  let text = "";
+  let at = 0;
+  const finish = () => {
+    if (cleanWord(text)) lines.push({ text: cleanWord(text), end: at });
+    text = "";
+  };
+  const walk = (node: Node, reading: boolean) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        at += child.nodeValue?.length ?? 0;
+        if (!reading) text += child.nodeValue ?? "";
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const tag = child.nodeName.toUpperCase();
+        if (tag === "BR") finish();
+        else walk(child, reading || tag === "RT" || tag === "RP");
+      }
+    }
+  };
+  walk(el, false);
+  finish();
+  return lines;
+}
+
 /** The words of the config, cleaned and without repeats. */
 export function storedWords(value: unknown): string[] {
   return mergeWordLines([], Array.isArray(value) ? value.filter((w): w is string => typeof w === "string") : []).words;
