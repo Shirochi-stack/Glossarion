@@ -31,6 +31,8 @@ export const cardSheetQuestion = (name: string, count: number): string => (count
 export const CARD_SHEET_CROP_TITLE = "Crop the picture";
 export const CARD_SHEET_CROP_HINT = "Crop the picture first, or keep all of it.";
 
+export const EXPAND_STYLE_DONE = "The new picture is in your expanded references, in rotation.";
+
 export const GENERATE_REFERENCES_TITLE = "Generate references";
 export type ReferenceChoice = "profile" | "art" | "both";
 /** The ▾ of Generate all missing. */

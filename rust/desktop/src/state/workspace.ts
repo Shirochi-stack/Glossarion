@@ -584,7 +584,8 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
             const job = data.job as JobInfo;
             const isActive = ["queued", "running", "waiting", "stopping"].includes(job.state);
             if (!isActive) etaTracker.reset("");
-            if ([EXPAND_STYLE_JOB, CREATE_SHEET_JOB].includes(job.kind) && job.state === "done") void adoptExpandedPicture(api, job.kind).catch(() => {});
+            // (a Stop that came after its picture: "stopped", with the picture)
+            if ([EXPAND_STYLE_JOB, CREATE_SHEET_JOB].includes(job.kind) && job.outputs?.length) void adoptExpandedPicture(api, job.kind).catch(() => {});
             set((s) => ({
               currentJob: isActive ? job : null,
               etaText: isActive ? s.etaText : "",

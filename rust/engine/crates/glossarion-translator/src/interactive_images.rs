@@ -5960,7 +5960,7 @@ pub struct ExpandedReference {
 
 impl ExpandedReference {
     pub fn new(path: &str, on: bool, kind: &str) -> Self {
-        let kind = EXPANDED_KINDS.iter().map(|k| k.0).find(|k| *k == kind).unwrap_or(EXPANDED_KIND_OWN);
+        let kind = EXPANDED_KINDS.iter().map(|k| k.0).find(|k| *k == kind).unwrap_or(EXPANDED_KIND_EXPANDED);
         Self { path: path.trim().to_string(), on, kind }
     }
 
@@ -6022,6 +6022,19 @@ pub fn update_expanded_references(
     }
     cfg.patch(&updates)?;
     Ok(list)
+}
+
+/// 📁 Add pictures…: your own pictures join the gallery and the rotation; one that is listed keeps its place and is
+/// ticked.
+pub fn add_own_pictures(cfg: &ConfigStore, paths: &[&str]) -> Result<Vec<ExpandedReference>> {
+    update_expanded_references(cfg, false, |list| {
+        for path in paths {
+            match list.iter_mut().find(|e| e.is(path)) {
+                Some(listed) => listed.on = true,
+                None => list.push(ExpandedReference::new(path, true, EXPANDED_KIND_OWN)),
+            }
+        }
+    })
 }
 
 /// The picture Expand Art style reference drew joins the gallery and the rotation, and the art style is Expanded
@@ -8933,13 +8946,14 @@ impl Ctx<'_> {
         Ok(outcome)
     }
 
-    /// The art style picture each of `names` gets (a name once for every drawing of it), decided before anything is drawn (none: the setting is None, its
-    /// picture is missing, or the book has art-style images of its own). With Expanded reference the ticked pictures
-    /// take turns, one per drawing; the turn goes on from the last job (kept in references.json).
-    fn plan_styles(&mut self, names: &[String]) -> Vec<Option<String>> {
+    /// The art style picture of each drawing (`names`: its character; a name comes once per version of Regenerate art ▾),
+    /// decided before anything is drawn (empty: the setting is None, its picture is missing, or the book has art-style
+    /// images of its own). With Expanded reference the ticked pictures take turns, one per drawing; the turn goes on
+    /// from the last job (kept in references.json).
+    fn plan_styles(&mut self, names: &[String]) -> Vec<String> {
         let source = PathBuf::from(&self.env.book.source_path);
         if names.is_empty() || !self.refs.style.is_empty() {
-            return vec![None; names.len()];
+            return Vec::new();
         }
         let rotate = self.s.style_reference == STYLE_REFERENCE_EXPANDED;
         let pictures: Vec<PathBuf> = if rotate {
@@ -8948,15 +8962,17 @@ impl Ctx<'_> {
             style_reference_original(&self.s, Some(&self.out_dir), &self.refs, Some(&source)).into_iter().collect()
         };
         if pictures.is_empty() {
-            return vec![None; names.len()];
+            return Vec::new();
         }
-        self.log(
-            "info",
-            format!(
-                "🎨 Interactive Images: art style reference {} is attached to the reference images",
-                style_reference_label(&self.s.style_reference)
-            ),
-        );
+        if !rotate {
+            self.log(
+                "info",
+                format!(
+                    "🎨 Interactive Images: art style reference {} is attached to the reference images",
+                    style_reference_label(&self.s.style_reference)
+                ),
+            );
+        }
         let mut turn = 0;
         if rotate {
             let _guard = references_lock();
@@ -8974,7 +8990,7 @@ impl Ctx<'_> {
                 let file = picture.file_name().unwrap_or_default().to_string_lossy();
                 self.log("info", format!("🎨 Interactive Images: art style reference of {name}: {file}"));
             }
-            plan.push(Some(style_reference_to_send(&self.s, picture.clone()).to_string_lossy().into_owned()));
+            plan.push(style_reference_to_send(&self.s, picture.clone()).to_string_lossy().into_owned());
         }
         plan
     }
@@ -9025,7 +9041,7 @@ impl Ctx<'_> {
             None => {
                 let first: Vec<String> = todo.iter().filter(|item| item.draws_first()).map(|item| item.name.clone()).collect();
                 let pictures = self.plan_styles(&first);
-                first.into_iter().zip(pictures).filter_map(|(name, picture)| Some((name, picture?))).collect()
+                first.into_iter().zip(pictures).collect()
             }
         };
         for item in &mut todo {
@@ -10289,14 +10305,14 @@ async fn draw_art_versions(
         .map(|name| lookup(&ctx.refs.characters, name).map(|k| ctx.refs.characters[k].0.clone()).unwrap_or_else(|| name.clone()))
         .collect();
     let limit = ctx.max_refs;
-    // every version is a drawing of its own: the expanded references take turns over them (its sheets share the picture)
-    let turns: Vec<String> = keys.iter().flat_map(|key| std::iter::repeat(key.clone()).take(count)).collect();
-    let mut styles = if limit == 0 { vec![None; turns.len()] } else { ctx.plan_styles(&turns) }.into_iter();
+    // each version is a new drawing: the expanded references take turns over them too
+    let drawings: Vec<String> = keys.iter().flat_map(|key| vec![key.clone(); count]).collect();
+    let mut styles = if limit == 0 { Vec::new() } else { ctx.plan_styles(&drawings) }.into_iter();
     // the image workers (Batch Translation off: 1; on: Batch Size, or the Interactive Images setting) bound
     // the versions drawn at once and, through the shared slots, every picture request of all of them
     let workers = ctx.workers.max(1);
     let slots = Arc::new(tokio::sync::Semaphore::new(workers));
-    // (name, number, the drawn pictures on the card, its art style picture, the copy drawing the version)
+    // (name, number, the drawn pictures on the card, the version's art style picture, the copy drawing the version)
     let mut shadows: Vec<(String, usize, HashSet<String>, StylePlan, Ctx<'_>)> = Vec::new();
     for key in &keys {
         let drawn: HashSet<String> = ctx.refs.character_images(key).1.into_iter().collect();
@@ -10311,7 +10327,7 @@ async fn draw_art_versions(
             shadow.persist = false;
             shadow.workers = workers;
             shadow.image_slots = Some(slots.clone());
-            let style = styles.next().flatten().map(|picture| (key.clone(), picture)).into_iter().collect();
+            let style = styles.next().map(|picture| (key.clone(), picture)).into_iter().collect();
             shadows.push((key.clone(), number, drawn.clone(), style, shadow));
         }
     }
@@ -10320,10 +10336,10 @@ async fn draw_art_versions(
     // stream holding the closure is not Send for tokio::spawn
     let versions: Vec<_> = shadows
         .iter_mut()
-        .map(|(key, _, _, styles, shadow)| {
+        .map(|(key, _, _, style, shadow)| {
             let names = vec![key.clone()];
-            let (styles, job) = (&*styles, &job);
-            async move { shadow.draw_sheets(&names, limit, Some(styles), job).await }
+            let (style, job) = (&*style, &job);
+            async move { shadow.draw_sheets(&names, limit, Some(style), job).await }
         })
         .collect();
     let runs: Vec<Result<()>> = futures::stream::iter(versions)
@@ -14555,7 +14571,7 @@ mod tests {
         let again = a.replace('\\', "/");
         let rows = json!([3, {"on": true}, {"path": " "}, {"path": a, "on": false, "kind": "sheet"}, {"path": again}, {"path": b, "kind": "?"}]);
         let found = list(json!({STYLE_REFERENCE_EXPANDED_KEY: rows, STYLE_REFERENCE_EXPANDED_PATH_KEY: "old.png"}));
-        assert_eq!(found, [ExpandedReference::new(&a, false, "sheet"), ExpandedReference::new(&b, true, "own")]);
+        assert_eq!(found, [ExpandedReference::new(&a, false, "sheet"), ExpandedReference::new(&b, true, "expanded")]);
         // the older versions' picture: the first in the rotation, else the first, else none
         assert_eq!(expanded_settings(&found)[STYLE_REFERENCE_EXPANDED_PATH_KEY], json!(b));
         assert_eq!(expanded_settings(&found[..1])[STYLE_REFERENCE_EXPANDED_PATH_KEY], json!(a));
@@ -14594,7 +14610,7 @@ mod tests {
     }
 
     /// Expanded reference: the ticked pictures take turns, one per character, also in parallel; the turn goes on in the
-    /// next job, and every version of one character takes the next turn.
+    /// next job, and over the versions of one character.
     #[tokio::test]
     async fn the_expanded_references_take_turns_one_per_drawing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -14640,11 +14656,11 @@ mod tests {
         // the unticked and the missing one are left out; the second goes cropped
         assert_eq!((sent("Mira"), sent("Hana"), sent("Tomas")), (vec![11], vec![6], vec![11]));
         assert_eq!(References::load(out).style_turn(), 3);
-        // one character again: the next picture; each of its versions the next one too
+        // one character again: the next picture; its versions take turns too
         build_card_references(&env, Some(&names[..1]), CardStep::Art, 1, |_, _, _| {}).await.unwrap();
         assert_eq!(sent("Mira"), vec![11, 6]);
         build_card_references(&env, Some(&names[..1]), CardStep::Art, 2, |_, _, _| {}).await.unwrap();
-        let mut versions = sent("Mira")[2..].to_vec();
+        let mut versions = sent("Mira").split_off(2);   // drawn at once: their requests come in any order
         versions.sort();
         assert_eq!(versions, vec![6, 11]);
         assert_eq!(References::load(out).style_turn(), 6);
