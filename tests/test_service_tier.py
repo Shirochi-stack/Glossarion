@@ -588,3 +588,153 @@ def test_nanogpt_flex_sent_without_catalog_metadata(monkeypatch, tmp_path, use_s
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def flex_refusing_server(monkeypatch):
+    """An OpenAI-style server whose model refuses flex, as api.openai.com does for GPT-6.3 Astra."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    tiers = []
+    answer = {'status': 400, 'code': None, 'refuses': ['flex'], 'message': (
+        'This model does not support service_tier=flex. Use background=true with '
+        'background_options.completion_window instead.')}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            tiers.append(body.get('service_tier'))
+            status, kind = 200, 'application/json'
+            if body.get('service_tier') in answer['refuses']:
+                status = answer['status']
+                reply = json.dumps({'error': {'message': answer['message'], 'type': 'invalid_request_error',
+                                              'param': 'service_tier', 'code': answer['code']}})
+            elif body.get('stream'):
+                kind = 'text/event-stream'
+                chunk = {'id': 'x', 'object': 'chat.completion.chunk', 'created': 1, 'model': body['model'],
+                         'choices': [{'index': 0, 'delta': {'content': 'OK'}, 'finish_reason': 'stop'}]}
+                reply = f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'
+            else:
+                reply = json.dumps({'id': 'x', 'object': 'chat.completion', 'created': 1, 'model': body['model'],
+                                    'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'OK'},
+                                                 'finish_reason': 'stop'}]})
+            data = reply.encode()
+            self.send_response(status)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(UnifiedClient, '_flex_refused_models', {})
+    yield SimpleNamespace(url=f'http://127.0.0.1:{server.server_port}/v1', tiers=tiers, answer=answer)
+    server.shutdown()
+    server.server_close()
+
+
+def _flex_client(monkeypatch, tmp_path, streaming, use_sdk, key_tier=None):
+    monkeypatch.setenv('GEMINI_SERVICE_TIER', 'off' if key_tier else 'flex')
+    monkeypatch.setenv('USE_CUSTOM_OPENAI_ENDPOINT', '0')
+    client = UnifiedClient('test-key', 'gpt-6.3-astra', str(tmp_path))
+    if key_tier:
+        client._apply_key_runtime_overrides(key_entry=APIKeyEntry(
+            'test-key', 'gpt-6.3-astra', request_parameters={'service_tier': key_tier},
+        ))
+    monkeypatch.setattr(client, '_get_max_retries', lambda: 1)
+    monkeypatch.setattr(client, '_get_send_interval', lambda: 0)
+    monkeypatch.setattr(client, '_streaming_enabled', lambda: streaming)
+    monkeypatch.setattr(client, '_is_stop_requested', lambda: False)
+    if not use_sdk:
+        monkeypatch.setattr(api, 'openai', None)
+    return client
+
+
+@pytest.mark.parametrize('use_sdk,streaming,key_tier', [
+    (True, False, None), (True, True, None), (True, False, 'flex'), (False, False, None), (False, False, 'flex'),
+])
+def test_a_model_that_refuses_flex_is_sent_at_the_normal_tier(
+    monkeypatch, tmp_path, flex_refusing_server, use_sdk, streaming, key_tier
+):
+    logs = []
+    monkeypatch.setattr(api, 'print', lambda *args, **_kwargs: logs.append(' '.join(map(str, args))))
+    client = _flex_client(monkeypatch, tmp_path, streaming, use_sdk, key_tier)
+    for _ in range(2):
+        result = client._send_openai_compatible(
+            [{'role': 'user', 'content': 'Reply OK.'}], 0.5, 100,
+            flex_refusing_server.url, 'flex-test', provider='openai',
+        )
+        assert result.content == 'OK'
+    # refused once, repeated at the normal tier, and the next request does not ask for flex again
+    assert flex_refusing_server.tiers == ['flex', 'default', 'default']
+    assert sum('does not support the flex tier' in line for line in logs) == 1
+
+
+def test_flex_without_capacity_is_not_a_refusal(monkeypatch, tmp_path, flex_refusing_server):
+    flex_refusing_server.answer.update(status=429, code='flex_unavailable', message='Flex is unavailable.')
+    client = _flex_client(monkeypatch, tmp_path, False, False)
+    with pytest.raises(api.UnifiedClientError):
+        client._send_openai_compatible(
+            [{'role': 'user', 'content': 'Reply OK.'}], 0.5, 100,
+            flex_refusing_server.url, 'flex-test', provider='openai',
+        )
+    assert set(flex_refusing_server.tiers) == {'flex'}
+    assert not UnifiedClient._flex_refused_models
+
+
+def test_only_a_flex_refusal_changes_the_tier(monkeypatch):
+    monkeypatch.setattr(UnifiedClient, '_flex_refused_models', {})
+    repair = UnifiedClient._repair_refused_flex
+    assert not repair({'model': 'm', 'service_tier': 'flex'}, 'openai', 400, 'Invalid image')
+    assert not repair({'model': 'm', 'service_tier': 'default'}, 'openai', 400, 'service_tier is not supported')
+    assert not repair({'model': 'm', 'service_tier': 'priority'}, 'openai', 400, 'service_tier is not supported')
+    payload = {'model': 'm', 'service_tier': 'flex'}
+    assert repair(payload, 'openai', 400, 'Flex is not available for this model.')
+    assert payload == {'model': 'm', 'service_tier': 'default'}
+    other = {'model': 'm', 'service_tier': 'flex'}
+    assert repair(other, 'deepseek', 400, 'unknown field service_tier') and 'service_tier' not in other
+
+
+@pytest.mark.parametrize('use_sdk', [True, False])
+def test_a_refusal_that_comes_back_sends_no_tier(monkeypatch, tmp_path, flex_refusing_server, use_sdk):
+    flex_refusing_server.answer['refuses'] = ['flex', 'default']
+    client = _flex_client(monkeypatch, tmp_path, False, use_sdk)
+    for _ in range(2):
+        assert client._send_openai_compatible(
+            [{'role': 'user', 'content': 'Reply OK.'}], 0.5, 100,
+            flex_refusing_server.url, 'flex-test', provider='openai',
+        ).content == 'OK'
+    assert flex_refusing_server.tiers == ['flex', 'default', None, None]
+
+
+@pytest.mark.parametrize('batch', ['0', '1'])
+def test_flex_refusal_through_send_with_batch_mode_off_and_on(
+    monkeypatch, tmp_path, flex_refusing_server, batch
+):
+    """The app's own entry point; batch mode sends from several threads, each with its own client."""
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.chdir(tmp_path)
+    for name, value in {
+        'BATCH_TRANSLATION': batch, 'BATCH_SIZE': '4', 'GEMINI_SERVICE_TIER': 'flex', 'ENABLE_STREAMING': '1',
+        'SEND_INTERVAL_SECONDS': '0', 'USE_CUSTOM_OPENAI_ENDPOINT': '1', 'USE_MULTI_API_KEYS': '0',
+        'OPENAI_CUSTOM_BASE_URL': flex_refusing_server.url, 'MAX_RETRIES': '1',
+    }.items():
+        monkeypatch.setenv(name, value)
+    logs = []
+    monkeypatch.setattr(api, 'print', lambda *args, **_kwargs: logs.append(' '.join(map(str, args))))
+
+    def one(number):
+        client = UnifiedClient('test-key', 'gpt-6.3-astra', str(tmp_path))
+        return client.send([{'role': 'user', 'content': f'Reply OK {number}.'}], 0.5, 100, context='translation')[0]
+
+    with ThreadPoolExecutor(4 if batch == '1' else 1) as pool:
+        assert list(pool.map(one, range(4))) == ['OK'] * 4
+    tiers = flex_refusing_server.tiers
+    assert tiers.count('default') == 4 and set(tiers) == {'flex', 'default'}
+    if batch == '0':
+        assert tiers.count('flex') == 1
+    assert sum('does not support the flex tier' in line for line in logs) == 1
