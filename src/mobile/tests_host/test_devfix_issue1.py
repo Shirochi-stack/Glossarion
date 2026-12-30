@@ -1216,20 +1216,11 @@ def test_owner_report_1_lightweight_reader_turns_chapters_at_the_list_edges(phon
     tap); with tap edges off every tap is the chrome. Back to the page view, chapters load again."""
     import flet as ft
 
-    from glossarion_mobile.ui.components.action_sheet import ActionSheet
     from glossarion_mobile.ui.reader import fallback_view
 
     async def scenario():
         await phone.start()
         phone.app.prefs.set("reader_prefs", {**TAP_ZONES_ON, "lightweight": True})
-        sheets: list = []
-        show = ActionSheet.show
-
-        def recording(self, page):
-            sheets.append(self)
-            return show(self, page)
-
-        phone.monkeypatch.setattr(ActionSheet, "show", recording)
         holder: dict = {}
 
         def native_list() -> Any:
@@ -1267,9 +1258,12 @@ def test_owner_report_1_lightweight_reader_turns_chapters_at_the_list_edges(phon
             assert texts() and all(t.selectable is False for t in texts())
             # a paragraph's long-press opens its actions (a SelectableText would have taken the gesture)
             paragraph = next(c for c in screen.fallback.list_view.controls if isinstance(c, ft.GestureDetector))
-            await _fire(phone, paragraph, "long_press")
-            assert sheets and [i.label for i in sheets[-1].items][:1] == ["Copy"]
-            sheets[-1].close()
+            where = {"x": 120.0, "y": float(TAP_Y)}
+            await _fire(phone, paragraph, "long_press_start", {"l": dict(where), "g": dict(where)})
+            menu = screen.selection
+            assert menu.visible and menu.pill[0].text == "Copy" and screen.fallback.paragraph_point == (120.0, TAP_Y)
+            await tap(200)  # a tap beside the menu closes it
+            assert not menu.visible and shows(0)
             # the centre toggles the chrome
             screen.chrome.set_visible(True)
             await tap(CENTRE)

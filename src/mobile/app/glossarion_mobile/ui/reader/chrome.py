@@ -55,7 +55,7 @@ SEL_SYSTEM_TOOLBAR_CLEARANCE = 64  # above the selection: the system text toolba
 SEL_ROW_HEIGHT = 52  # the selection menu's pill
 SEL_TILE_HEIGHT = 46  # a row of the list behind its ⋮
 SEL_LIST_WIDTH = 264
-SEL_MORE_WIDTH = 44
+SEL_MORE_WIDTH = 48  # HIT_TARGET
 SEL_BUTTON_PADDING = 12
 SEL_PILL_MAX = 640  # a wide window shows more actions on the pill, not all of them in one long line
 MODE_ICON = ft.Icons.TRANSLATE
@@ -536,8 +536,8 @@ class SelectionChipRow:
         self.pill: list = []  # the actions on the pill
         self.more: list = []  # the ones behind ⋮
         self.more_button = ft.IconButton(icon=ft.Icons.MORE_VERT, icon_color=ft.Colors.ON_SURFACE, tooltip="More",
-                                         on_click=lambda e: self.expand(), width=SEL_MORE_WIDTH,
-                                         height=SEL_ROW_HEIGHT - 8, key="sel-more")
+                                         on_click=lambda e: self.expand(), size_constraints=HIT_TARGET,
+                                         key="sel-more")
         self.container = ft.Container(
             left=8,
             top=80,
