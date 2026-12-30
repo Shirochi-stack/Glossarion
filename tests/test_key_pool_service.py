@@ -687,7 +687,9 @@ def _compare(legacy, live, harness_names, recorded, setup, call, answers, *, ret
     legacy_cls = _harness_class(legacy.MultiAPIKeyDialog if "MultiAPIKeyDialog" in harness_names[0] else
                                 legacy.RefusalPatternsDialog, harness_names[1:], recorded, returns)
     live_cls = _harness_class(live.MultiAPIKeyDialog if "MultiAPIKeyDialog" in harness_names[0] else
-                              live.RefusalPatternsDialog, harness_names[1:], recorded, returns)
+                              live.RefusalPatternsDialog,
+                              harness_names[1:] + (_REFUSAL_LIVE_PARTS if harness_names is _REFUSAL_NAMES else ()),
+                              recorded, returns)
     old = _run_side(legacy, legacy_cls, lambda o, l: setup(o, l, legacy), call, answers, legacy_patches)
     new = _run_side(live, live_cls, lambda o, l: setup(o, l, live), call, answers, live_patches)
     assert old == new, label
@@ -1125,6 +1127,9 @@ def test_parity_key_tests(modules, monkeypatch):
 _REFUSAL_NAMES = ("RefusalPatternsDialog", "_load_patterns", "_get_default_patterns", "_load_disable_refusal_checks",
                   "_load_refusal_length_limit", "_reset_to_defaults", "_load_patterns_from_file", "_save_and_close")
 _REFUSAL_RECORDED = ("_refresh_tree",)
+#: Parts the live dialog splits out, so that AutoRedactionDialog can be the same window for another list (2026-12-30)
+_REFUSAL_LIVE_PARTS = ("ITEM", "ITEMS", "LOAD_TITLE", "SAVE_TEXT", "RESET_QUESTION", "_merge_file", "_store_settings",
+                       "_update_buttons")
 
 
 def test_parity_refusal_patterns_dialog(modules, tmp_path):

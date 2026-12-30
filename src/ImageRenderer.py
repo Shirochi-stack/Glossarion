@@ -1,4 +1,5 @@
 
+from auto_redaction import register_glossary_text  # used by manga_editor_core's functions, which run in this module
 from safe_image import open_image, open_page_image, cv2_imread
 import sys
 import os

@@ -7832,6 +7832,56 @@ _ASYNC_GLOSSARY_FORMATS = [
      "                logger.info(\"Glossary translation is disabled\")\n", ""),
 ]
 
+
+_REGISTER_GLOSSARY_BLOCK = (
+    ('glossary_block = f"{str(append_prompt).rstrip()}\\n{glossary_text}"',
+     'glossary_block = f"{str(append_prompt).rstrip()}\\n{register_glossary_text(glossary_text)}"'),
+)
+
+_ASYNC_AUTO_REDACTION = (
+    ("import requests\nimport uuid\n", "import auto_redaction\nimport requests\nimport uuid\n"),
+    *((f"            return self._retrieve_{name}_results(job)\n", f"            results = self._retrieve_{name}_results(job)\n")
+      for name in ("openai", "gemini", "anthropic")),
+    ("            results = self._retrieve_anthropic_results(job)\n"
+     "        else:\n"
+     "            raise ValueError(f\"Unknown provider: {provider}\")\n",
+     "            results = self._retrieve_anthropic_results(job)\n"
+     "        else:\n"
+     "            raise ValueError(f\"Unknown provider: {provider}\")\n"
+     "        mapping = (job.metadata or {}).get('chapter_mapping') or {}\n"
+     "        for result in results:\n"
+     "            saved = (mapping.get(result.get('custom_id')) or {}).get('auto_redaction')\n"
+     "            result['content'] = auto_redaction.restore_saved(result.get('content'), saved)\n"
+     "        return results\n"),
+    *((f"messages = self._prepare_chapter_messages({text}, env_vars)\n",
+       f"messages, redaction = auto_redaction.redact_messages(self._prepare_chapter_messages({text}, env_vars))\n")
+      for text in ("chunk_html", "content")),
+    ("                                'chunk_total': total\n"
+     "                            }\n"
+     "                        continue",
+     "                                'chunk_total': total\n"
+     "                            }\n"
+     "                            if redaction is not None:\n"
+     "                                chapter_mapping[part_custom_id]['auto_redaction'] = redaction.saved()\n"
+     "                        continue"),
+    ("                    'detected_chapter_num': chapter_num\n"
+     "                }\n"
+     "                \n"
+     "        except",
+     "                    'detected_chapter_num': chapter_num\n"
+     "                }\n"
+     "                if redaction is not None:\n"
+     "                    chapter_mapping[custom_id]['auto_redaction'] = redaction.saved()\n"
+     "                \n"
+     "        except"),
+    ("                if glossary_text and glossary_text.strip():\n"
+     "                    if append_prompt:",
+     "                if glossary_text and glossary_text.strip():\n"
+     "                    auto_redaction.register_glossary_text(glossary_text)\n"
+     "                    if append_prompt:"),
+)
+
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -9921,6 +9971,16 @@ APPROVED = (
         "what": "Async Batch sends a glossary of any format (it only read JSON), also with automatic glossary "
                 "generation off, and its cost estimate counts the glossary",
         "source": {"src/async_api_processor.py": _ASYNC_GLOSSARY_FORMATS},
+        "values": {},
+    },
+    {
+        "date": "2026-12-30",
+        "what": "Auto Redaction (off by default): the user's listed words are sent as <Context_0001> and put back in the "
+                "reply; every glossary block put into a prompt is marked, so it is sent as it is",
+        "source": {
+            "src/async_api_processor.py": _ASYNC_AUTO_REDACTION,
+            "src/ImageRenderer.py": _REGISTER_GLOSSARY_BLOCK,
+        },
         "values": {},
     },
 )
