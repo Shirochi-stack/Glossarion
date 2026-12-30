@@ -2142,7 +2142,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             tmp = target + '.tmp'
             with open(tmp, 'wb') as handle:
                 handle.write(data)
-            os.replace(tmp, target)
+            ipc.replace_file(tmp, target)
             for other in core.chapter_images_on_disk(output_dir, chapter.position):
                 if other != name and other.rsplit('.', 1)[0] == name.rsplit('.', 1)[0]:
                     _remove(os.path.join(folder, other))  # same k, older extension
@@ -2429,10 +2429,12 @@ def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, c
         current = 'jpg' if current == 'jpeg' else current
         if current in ('png', 'jpg', 'webp') and ext != current:
             data = _convert_image(data, current)
+        if not os.path.isfile(path):   # deleted in the gallery while it was drawn: it does not come back
+            return fail("the picture was deleted meanwhile")
         tmp = path + '.tmp'
         with open(tmp, 'wb') as handle:
             handle.write(data)
-        os.replace(tmp, path)
+        ipc.replace_file(tmp, path)
     except Exception as exc:
         _remove(path + '.tmp')
         if isinstance(exc, _Stop) or stop_event.is_set():

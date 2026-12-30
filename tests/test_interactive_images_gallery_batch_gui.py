@@ -227,7 +227,141 @@ def test_fix_selected_asks_once_uses_one_text_and_names_the_failed_pictures(book
     assert '1 of 3 pictures fixed' in note and names[1] in note and names[2] in note
 
 
+def test_stop_ends_the_whole_job_and_a_second_one_waits(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    names = _more_pictures(book, 6)
+    before = {name: (book / core.INTERACTIVE_FOLDER / name).read_bytes() for name in names}
+    owner = _owner()
+    gallery = ixg.InteractiveImagesGalleryDialog(owner, str(book), None, background=True)
+    gallery.show()
+    _wait(gallery.fully_loaded)
+    painter = Painter(reply=_picture(NEW), release=threading.Event())
+    gallery.client_factory, gallery.confirm = painter.factory, False
+    gallery.select_all()
+    ended = []
+    ixg.run_bridge(owner).fix_finished.connect(lambda *args: ended.append(args))
+    assert gallery.regenerate_selected()
+    _wait(lambda: len(painter.sent) == 4)                                   # 4 at a time
+    assert not gallery.regenerate_selected()                                # one job at a time
+    ixg.request_stop(owner)
+    _wait_idle(owner, lambda: ended)
+    result = ended[0][1]
+    assert result.stopped and not result.done and len(painter.sent) == 4 and 'stopped' in gallery.note.text()
+    assert {name: (book / core.INTERACTIVE_FOLDER / name).read_bytes() for name in names} == before
+    _wait(lambda: gallery.regenerate_btn.isEnabled())
+
+
+def test_a_job_goes_on_when_its_gallery_closes(book):
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    import interactive_images_gui as ixg
+
+    _app()
+    names = _more_pictures(book, 3)
+    owner = _owner()
+    gallery = ixg.InteractiveImagesGalleryDialog(owner, str(book), None, background=True)
+    gallery.show()
+    _wait(gallery.fully_loaded)
+    release, ended = threading.Event(), []
+    painter = Painter(reply=_picture(NEW), release=release)
+    ixg.run_bridge(owner).fix_finished.connect(lambda *args: ended.append(args))
+    assert ixg.start_redraw(owner, str(book), gallery.images[:3], client_factory=painter.factory)
+    _wait(lambda: painter.sent)
+    gallery.close()
+    gallery.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    release.set()
+    _wait_idle(owner, lambda: ended)
+    assert ended[0][1].done == 3
+    again = ixg.InteractiveImagesGalleryDialog(owner, str(book), None, background=True)
+    again.show()
+    _wait(again.fully_loaded)
+    assert all(_shown(again, row) == NEW for row in range(3)) and names
+
+
+def test_a_fixed_picture_is_kept_while_the_gallery_reads_the_old_one(book):
+    path = book / core.INTERACTIVE_FOLDER / IMAGE
+    reading = open(path, 'rb')                                              # Windows: it cannot be replaced meanwhile
+    timer = threading.Timer(0.4, reading.close)
+    timer.start()
+    try:
+        result = runner.fix_image({'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview'},
+                                  str(book), IMAGE, 'Fix it.', client_factory=Painter(reply=_picture(NEW)).factory,
+                                  log=lambda _m: None)
+    finally:
+        timer.join()
+    assert result.ok, result.error
+    assert path.read_bytes() == _picture(NEW)
+
+
+def test_a_picture_deleted_while_it_is_fixed_does_not_come_back(book):
+    path = book / core.INTERACTIVE_FOLDER / IMAGE
+    result = runner.fix_image({'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview'},
+                              str(book), IMAGE, 'Fix it.', log=lambda _m: None,
+                              client_factory=Painter(reply=_picture(NEW), on_send=path.unlink).factory)
+    assert 'deleted' in result.error and not path.exists()
+
+
+def test_pictures_in_view_come_back_when_the_cache_is_full(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    _more_pictures(book, 6)
+    ixg._PORTRAIT_CACHE.clear()
+    monkeypatch.setattr(ixg, '_PORTRAIT_BYTES', 60 * 90 * 4 * 3)            # room for three of them
+    gallery = ixg.InteractiveImagesGalleryDialog(_owner(), str(book), None, background=True)
+    gallery.resize(700, 330)                                                # a row of them is in view
+    gallery.show()
+    _wait(lambda: gallery._loaded and gallery.list.count())
+    _wait(lambda: _shown(gallery) is not None)
+    from PySide6.QtTest import QTest
+    QTest.qWait(300)
+    key = gallery.list._facts[gallery.images[0].id][0]
+    ixg._PORTRAIT_CACHE.pop(key, None)                                      # it had to go: a paint asks for it again
+    gallery.list.viewport().update()
+    _wait(lambda: key in ixg._PORTRAIT_CACHE)
+
+
 # ---- Crop --------------------------------------------------------------------------------------------------------
+
+def test_a_rotated_photo_and_a_tiny_picture_are_cropped_as_they_are_seen(book):
+    from PIL import Image
+
+    import interactive_images_gui as ixg
+
+    _app()
+    photo = Image.new('RGB', (400, 200), (255, 0, 0))
+    photo.paste((0, 0, 255), (0, 0, 200, 200))
+    exif = Image.Exif()
+    exif[0x0112] = 6                                                        # shown turned: 200 x 400, blue on top
+    path = book / 'photo.jpg'
+    photo.save(path, exif=exif, quality=95)
+    dialog = ixg.CropPictureDialog(str(path), (0.0, 0.0, 1.0, 0.5))
+    assert '200 × 200 of 200 × 400 px' in dialog.size_label.text()
+    seen = dialog.selection.picture.toImage()
+    assert seen.height() == 2 * seen.width() and seen.pixelColor(5, 5).blue() > 200
+    with Image.open(core.cropped_style_reference(str(path), dialog.box())) as cut:
+        assert cut.size == (200, 200) and cut.convert('RGB').getpixel((100, 190))[2] > 200
+    tiny = book / 'tiny.png'
+    tiny.write_bytes(_picture(size=(1, 3)))
+    dialog = ixg.CropPictureDialog(str(tiny), (0.0, 0.4, 0.5, 0.6))
+    dialog.show()
+    _app().processEvents()
+    with Image.open(core.cropped_style_reference(str(tiny), dialog.box())) as cut:
+        assert cut.size[0] == 1 and 1 <= cut.size[1] <= 2
+
+
+def test_a_crop_of_a_picture_that_is_gone_saves_nothing(book):
+    own = book / 'own.png'
+    own.write_bytes(_picture())
+    owner, editor = _editor(book, interactive_images_style_reference='custom',
+                            interactive_images_style_reference_path=str(own))
+    own.unlink()
+    editor.set_style_reference_crop(str(own), (0, 0, .5, .5))
+    assert not owner.config.get(core.STYLE_REFERENCE_CROPS_KEY) and not editor.style_ref_crop.isEnabled()
+
 
 def _editor(book, **extra):
     import interactive_images_gui as ixg
@@ -364,6 +498,18 @@ def test_switching_the_book_or_closing_while_it_loads_is_safe(book, slow_glossar
     from PySide6.QtTest import QTest
     QTest.qWait(200)
     assert core.load_references(str(book))['characters'] == {'Mira': ['refs/mira.png']}
+
+
+def test_the_page_follows_the_relations_tracker_too(book):
+    """The glossary file stays the same; the tracker beside it (or its setting) changes who is listed."""
+    import relations_tracking as rt
+
+    glossary = str(book / 'glossary.csv')
+    off = ipc.glossary_signature(glossary, {})
+    on = ipc.glossary_signature(glossary, {rt.CONFIG_ENABLE: True})
+    Path(rt.tracker_path_for_glossary(glossary)).write_text('{}', encoding='utf-8')
+    assert len({off, on, ipc.glossary_signature(glossary, {rt.CONFIG_ENABLE: True})}) == 3
+    assert ipc.glossary_signature(glossary, {}) == off
 
 
 def test_many_cards_are_made_in_slices_in_the_list_order(book):

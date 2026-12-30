@@ -2240,8 +2240,11 @@ def count_pick_mentions(dialog, output_dir, spellings_by_name):
         elif not isinstance(found, tuple):   # a book that cannot be read: glossary order, no counts
             dialog.sort_note.hide()
 
-    dialog.pick_count_thread = _work_for_dialog(
-        dialog, lambda stop: ipc.pick_frequencies(output_dir, spellings_by_name, stop), counted, 'pick-counts')
+    def count(stop):
+        stop.wait(0.06)   # the list is painted first: both at once held the window up
+        return ipc.pick_frequencies(output_dir, spellings_by_name, stop)
+
+    dialog.pick_count_thread = _work_for_dialog(dialog, count, counted, 'pick-counts')
 
 
 def _work_for_dialog(dialog, work, done, name):
@@ -2299,7 +2302,7 @@ def _remember_portrait(key, pixmap):
         return one.width() * one.height() * 4 if one is not None else 0
 
     held = sum(map(weight, _PORTRAIT_CACHE.values())) + weight(pixmap)
-    while _PORTRAIT_CACHE and held > _PORTRAIT_BYTES:   # the oldest ones go
+    while _PORTRAIT_CACHE and held > _PORTRAIT_BYTES:   # the ones not shown for the longest time go
         held -= weight(_PORTRAIT_CACHE.pop(next(iter(_PORTRAIT_CACHE))))
     _PORTRAIT_CACHE[key] = pixmap
 
@@ -3988,6 +3991,7 @@ class ReferencesEditor(QWidget):
         self._style_ref_number += 1
         number, bridge = self._style_ref_number, self._bridge
         look = self._style_picture(value)
+        self.style_ref_crop.setEnabled(False)   # until this choice's picture is there (_on_style_picture)
         if not self._background or not (custom or book or generated or self.style_ref_crops):
             self._on_style_picture(number, look())
             return
@@ -4069,7 +4073,12 @@ class ReferencesEditor(QWidget):
         return box
 
     def set_style_reference_crop(self, path, box):
-        self.style_ref_crops = core.with_style_reference_crop(self.style_ref_crops, path, box)
+        try:
+            self.style_ref_crops = core.with_style_reference_crop(self.style_ref_crops, path, box)
+        except OSError as exc:   # the picture was moved while the dialog was open
+            self.status.setText(f"The crop could not be saved: {exc}")
+            self._sync_style_reference()
+            return
         _config(self.owner)[core.STYLE_REFERENCE_CROPS_KEY] = dict(self.style_ref_crops)
         _persist(self.owner)
         self._sync_style_reference()
@@ -4255,7 +4264,7 @@ class ReferencesEditor(QWidget):
 
         def read(known=None):
             path = lookup()
-            signature = (path, ipc.progress_signature(path) if path else None)
+            signature = (path, ipc.glossary_signature(path, config))
             if known is not None and signature == known:
                 return None
             entries = core.load_glossary_entries(output_dir, path, config=config) if path else []
@@ -4277,8 +4286,7 @@ class ReferencesEditor(QWidget):
 
     def _glossary_state(self):
         path = self.glossary_path()
-        signature = ipc.progress_signature(path) if path else None
-        return path, (path, signature)
+        return path, (path, ipc.glossary_signature(path, self.config_source()))
 
     def _poll_glossary(self):
         if not self.isVisible() or not self.output_dir or self._running or self.loading():
@@ -5663,7 +5671,10 @@ class _PictureGrid(QListWidget):
         key = self._facts.get(name, (None, 0))[0]
         if key in _PORTRAIT_CACHE:
             self._stale.pop(name, None)
-            return _PORTRAIT_CACHE[key]
+            pixmap = _PORTRAIT_CACHE[key] = _PORTRAIT_CACHE.pop(key)   # shown last: it leaves the cache last
+            return pixmap
+        if key is not None and not self._queue_timer.isActive():   # it left the cache meanwhile
+            self._queue_timer.start()
         return self._stale.get(name)
 
     def waiting(self, item):
@@ -6870,7 +6881,7 @@ class InteractiveImagesGalleryDialog(QDialog):
             versions = ipc.gallery_art_versions(output_dir, versions_of, refs) if versions_of else []
             images = ipc.gallery_images(book) + sheets + versions
             path = find_glossary()
-            known = (path, ipc.progress_signature(path) if path else None)
+            known = (path, ipc.glossary_signature(path, config))
             names = glossary if known == glossary[0] else (known, core.character_names(
                 core.load_glossary_entries(output_dir, path, config=config) if path else []))
             facts = {image.id: _picture_facts(image.path, ratio) for image in images}
